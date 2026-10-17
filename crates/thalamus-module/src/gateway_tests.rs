@@ -218,6 +218,7 @@ fn proxy_state(
         reduce_sink: thalamus_core::empty_reduce_sink_slot(),
         reduce_stats: Arc::new(ReduceStats::default()),
         ingress_allocator: Arc::new(IngressAllocator::new()),
+        codex: thalamus_core::proxy::empty_codex_route_slot(),
     }
 }
 async fn exchange(port: u16, registered: bool) -> Vec<u8> {

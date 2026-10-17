@@ -85,17 +85,24 @@ pub(super) fn has_lane_dummy(lane: Lane, headers: &HeaderMap) -> bool {
 /// credential header goes, the harness dummy included, together with the launch
 /// token and hop-by-hop headers; then exactly one `authorization: Bearer <access
 /// token>` is added. The gateway attaches nothing else that is secret: never a
-/// refresh token, never an API key. Everything else Codex sent is forwarded unchanged.
+/// refresh token, never an API key. Everything else Codex sent is forwarded unchanged
+/// and in Codex's order: the result is rebuilt from the incoming headers rather than
+/// edited in place, because removing from a `HeaderMap` moves its last header into
+/// the gap.
 pub fn assemble_codex_headers(
     incoming: &HeaderMap,
     access_token: &SecretBytes,
 ) -> Result<HeaderMap, CredentialError> {
-    let mut headers = strip_transport(incoming)?;
-    // Remove the client's credentials explicitly rather than relying on a later
-    // replace: the attach below appends, so a dummy that survived this step would be
-    // sent upstream next to the real token.
-    for name in ["authorization", "x-api-key"] {
-        headers.remove(name);
+    let kept = strip_transport(incoming)?;
+    let mut headers = HeaderMap::new();
+    for (name, value) in incoming {
+        // Remove the client's credentials explicitly rather than relying on a later
+        // replace: the attach below appends, so a dummy that survived this step would
+        // be sent upstream next to the real token.
+        if kept.contains_key(name) && !matches!(name.as_str(), "authorization" | "x-api-key")
+        {
+            headers.append(name, value.clone());
+        }
     }
     let token = access_token.bytes();
     if token.is_empty() || !token.iter().all(u8::is_ascii_graphic) {

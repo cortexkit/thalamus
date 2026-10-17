@@ -678,6 +678,30 @@ impl fmt::Debug for CodexRequest {
     }
 }
 
+/// What the Codex route attaches to one admitted request: the ChatGPT access token
+/// and the account it belongs to, sent upstream as `authorization: Bearer <token>`
+/// and `chatgpt-account-id`. Never cloneable or printable; the token is scrubbed on
+/// drop like every other secret in this seam.
+pub struct CodexAccess {
+    pub access_token: SecretBytes,
+    pub account_id: String,
+}
+
+impl fmt::Debug for CodexAccess {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CodexAccess").finish_non_exhaustive()
+    }
+}
+
+/// Where the Codex route gets the credential for an admitted request. Choosing the
+/// thread's ChatGPT account and reading its lease belong to the module, which
+/// implements this; the route only attaches what it returns. Failures use the fixed
+/// reasons of [`CredentialError`] and never carry vault text.
+#[async_trait]
+pub trait CodexCredentialSource: Send + Sync {
+    async fn access(&self, request: &CodexRequest) -> Result<CodexAccess, CredentialError>;
+}
+
 pub enum RequestPlan {
     Passthrough(HeaderMap),
     Registered(RegisteredRequest),

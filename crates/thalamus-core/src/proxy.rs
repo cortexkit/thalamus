@@ -22,6 +22,9 @@
 //! `.../unreported`, through which the Thalamus plugin collects and reports messages
 //! sent into a running conversation (see [`crate::steer_ledger`]).
 //!
+//! Paths under `/codex/` belong to the Codex lane ([`codex`]), which is chosen before
+//! every decision above and forwards only to the ChatGPT backend, never to Anthropic.
+//!
 //! Byte-honesty rules:
 //!   - The request body is forwarded verbatim; only hop-by-hop headers and the
 //!     Host (which the upstream requires) are recomputed. Content-Length is
@@ -36,6 +39,10 @@
 //! not a shortcut. The RESPONSE is what must never be buffered.
 
 use crate::transform::CompletionUncleanReason;
+
+pub mod codex;
+pub use codex::{empty_codex_route_slot, CodexRoute, CodexRouteSlot, CodexUpstream};
+
 use std::{
     convert::Infallible,
     net::SocketAddr,
@@ -543,6 +550,10 @@ pub struct ProxyState {
     pub reduce_stats: Arc<ReduceStats>,
     /// Allocates request ordering numbers and arrival timestamps before body collection.
     pub ingress_allocator: Arc<IngressAllocator>,
+    /// The Codex lane (see [`codex`]): `/codex/` requests from harness-launched Codex
+    /// sessions, forwarded only to the ChatGPT backend. Empty unless explicitly
+    /// installed, and then every `/codex/` request is refused, never forwarded.
+    pub codex: CodexRouteSlot,
 }
 
 /// A shared, late-filled holder for the transform pipeline. The listener starts
@@ -648,6 +659,12 @@ async fn serve_connection(stream: TcpStream, state: ProxyState) {
 /// malformed local request body is rejected with a local 4xx response. A panic or
 /// propagated `Err` here would tear down the connection with no visible reason.
 pub async fn handle(req: Request<Incoming>, state: ProxyState) -> Response<ProxyBody> {
+    // The Codex lane is decided first and owns its whole prefix, so no later decision
+    // can send a `/codex/` request to the Anthropic upstream.
+    if codex::is_codex_path(req.uri().path()) {
+        let outcome = codex::forward(req, &state).await;
+        return forward_outcome(outcome, &state);
+    }
     // Read refused uploads so the client receives the response, without consulting the
     // pipeline or writing any capture.
     if req.uri().path().starts_with("/thalamus/v1/")
@@ -669,7 +686,17 @@ pub async fn handle(req: Request<Incoming>, state: ProxyState) -> Response<Proxy
             serde_json::json!({ "error": "not found" }),
         );
     }
-    match forward(req, &state).await {
+    let outcome = forward(req, &state).await;
+    forward_outcome(outcome, &state)
+}
+
+/// The client's answer for a forwarding outcome: upstream failures are recorded and
+/// become a 504 for a header timeout or a 502 otherwise.
+fn forward_outcome(
+    outcome: Result<Response<ProxyBody>, ForwardError>,
+    state: &ProxyState,
+) -> Response<ProxyBody> {
+    match outcome {
         Ok(resp) => resp,
         Err(ForwardError::Local(resp)) => *resp,
         Err(ForwardError::Upstream(reason)) => {
@@ -2288,6 +2315,8 @@ fn overloaded_response(message: String) -> Response<ProxyBody> {
 pub enum ProxyBody {
     Tee(Box<TeeBody<Incoming>>),
     Fixed(Full<Bytes>),
+    /// A Codex-lane response, streamed without a capture tee.
+    Codex(Box<codex::CodexBody>),
 }
 
 impl Body for ProxyBody {
@@ -2302,6 +2331,7 @@ impl Body for ProxyBody {
         // Unpin), so we can match on the mutable reference directly.
         match self.get_mut() {
             ProxyBody::Tee(tee) => Pin::new(tee.as_mut()).poll_frame(cx),
+            ProxyBody::Codex(body) => Pin::new(body.as_mut()).poll_frame(cx),
             ProxyBody::Fixed(full) => Pin::new(full)
                 .poll_frame(cx)
                 .map_err(|never| match never {}),
@@ -2971,6 +3001,10 @@ mod tests {
 
     mod credential_tests {
         include!("proxy/credential_tests.rs");
+    }
+
+    mod codex_route_tests {
+        include!("proxy/codex_route_tests.rs");
     }
 
     /// Guidance is appended and the anchor follows it, still inside the provider's budget.
@@ -5594,6 +5628,7 @@ mod tests {
             reduce_sink: empty_reduce_sink_slot(),
             reduce_stats: Arc::new(ReduceStats::default()),
             ingress_allocator: Arc::new(IngressAllocator::with_boot_id("test-boot")),
+            codex: empty_codex_route_slot(),
         }
     }
 

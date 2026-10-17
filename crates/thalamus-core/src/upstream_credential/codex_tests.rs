@@ -705,10 +705,14 @@ async fn codex_rebind_and_reuse_are_refused() {
     );
 
     rig.registry.unregister(OWNER, b"token-a").await.unwrap();
+    // An ended launch's thread is resumable under a new registration (see
+    // `codex_ended_holder_thread_is_taken_over_and_old_token_stays_refused`). Take it
+    // over with a third token so token-b stays unbound for the checks below.
+    rig.register("token-d").await;
     assert_eq!(
-        rig.registry.bind_thread(OWNER, b"token-b", THREAD).await,
-        Err(CredentialError::ThreadBindingConflict),
-        "an unregistered launch's thread stays held while its tombstone lives"
+        rig.registry.bind_thread(OWNER, b"token-d", THREAD).await,
+        Ok(()),
+        "an unregistered launch's thread can be resumed by a new registration"
     );
     assert_eq!(
         rig.registry
@@ -1000,5 +1004,146 @@ async fn unregistered_claude_code_traffic_stays_byte_identical_beside_codex_laun
         rig.calls.total(),
         0,
         "unregistered traffic asked the vault or routing"
+    );
+}
+
+/// A relaunched process resumes its thread under a new launch token. The new
+/// registration may take the thread over once the old one has ended, and the old
+/// token never comes back: its requests, renewals and re-registrations are refused.
+#[tokio::test]
+async fn codex_ended_holder_thread_is_taken_over_and_old_token_stays_refused() {
+    let rig = Rig::new();
+    rig.launch("token-a", THREAD).await;
+    rig.register("token-b").await;
+    assert_eq!(
+        rig.registry.bind_thread(OWNER, b"token-b", THREAD).await,
+        Err(CredentialError::ThreadBindingConflict),
+        "a live holder keeps its thread"
+    );
+
+    rig.registry.unregister(OWNER, b"token-a").await.unwrap();
+    assert_eq!(
+        rig.registry
+            .bind_thread("other-owner", b"token-b", THREAD)
+            .await,
+        Err(CredentialError::OwnerMismatch)
+    );
+    rig.registry
+        .bind_thread(OWNER, b"token-b", THREAD)
+        .await
+        .unwrap();
+    rig.registry
+        .report_codex_admission(OWNER, b"token-b", AdmissionStatus::Admitted)
+        .await
+        .unwrap();
+    let resumed = rig
+        .registry
+        .prepare_codex(&codex_headers("token-b", THREAD))
+        .await
+        .expect("the new registration serves the resumed thread");
+    assert_eq!(resumed.thread_id(), THREAD);
+    drop(resumed);
+
+    let stale = rig
+        .registry
+        .prepare_codex(&codex_headers("token-a", THREAD))
+        .await
+        .unwrap_err();
+    assert_eq!(stale.public_reason(), "upstream_credential_unavailable");
+    assert_eq!(
+        rig.registry
+            .register_codex(codex_registration("token-a"))
+            .await
+            .unwrap_err(),
+        CredentialError::RegistrationConflict
+    );
+    // Unregistering the old token again must not hand the thread back to it.
+    let _ = rig.registry.unregister(OWNER, b"token-a").await;
+    rig.registry
+        .prepare_codex(&codex_headers("token-b", THREAD))
+        .await
+        .expect("the takeover survives the old token's cleanup");
+    assert_eq!(rig.calls.total(), 0);
+}
+
+#[tokio::test]
+async fn codex_expired_holder_thread_is_taken_over_and_cannot_be_renewed_back() {
+    let rig = Rig::new();
+    rig.launch("token-a", THREAD).await;
+    rig.clock
+        .0
+        .fetch_add(REGISTRATION_TTL_MS, Ordering::SeqCst);
+    rig.launch("token-b", THREAD).await;
+    rig.registry
+        .prepare_codex(&codex_headers("token-b", THREAD))
+        .await
+        .expect("the new registration serves the resumed thread");
+    assert_eq!(
+        rig.registry
+            .renew_codex(OWNER, b"token-a", REGISTRATION_TTL_MS)
+            .await,
+        Err(CredentialError::ThreadBindingConflict),
+        "an expired holder cannot renew a thread it lost"
+    );
+    assert_eq!(
+        rig.registry
+            .register_codex(codex_registration("token-a"))
+            .await
+            .unwrap_err(),
+        CredentialError::ThreadBindingConflict,
+        "an expired holder cannot re-register a thread it lost"
+    );
+    let stale = rig
+        .registry
+        .prepare_codex(&codex_headers("token-a", THREAD))
+        .await
+        .unwrap_err();
+    assert_eq!(stale.public_reason(), "upstream_credential_unavailable");
+}
+
+/// An expired holder renewing at the same moment a new registration tries to take
+/// its thread: the registry lock orders the two, and exactly one wins.
+#[tokio::test]
+async fn codex_takeover_racing_a_renewal_has_exactly_one_winner() {
+    for renew_first in [true, false] {
+        let rig = Rig::new();
+        rig.launch("token-a", THREAD).await;
+        rig.clock
+            .0
+            .fetch_add(REGISTRATION_TTL_MS, Ordering::SeqCst);
+        rig.register("token-b").await;
+        let renew = rig
+            .registry
+            .renew_codex(OWNER, b"token-a", REGISTRATION_TTL_MS);
+        let bind = rig.registry.bind_thread(OWNER, b"token-b", THREAD);
+        let (renewed, bound) = if renew_first {
+            let renewed = renew.await;
+            (renewed, bind.await)
+        } else {
+            let bound = bind.await;
+            (renew.await, bound)
+        };
+        assert_eq!(
+            (renewed.is_ok(), bound.is_ok()),
+            (renew_first, !renew_first),
+            "renew first: {renew_first}; renewal {renewed:?}, takeover {bound:?}"
+        );
+        let losing = if renew_first { bound } else { renewed.map(|_| ()) };
+        assert_eq!(losing, Err(CredentialError::ThreadBindingConflict));
+    }
+    let rig = Rig::new();
+    rig.launch("token-a", THREAD).await;
+    rig.clock
+        .0
+        .fetch_add(REGISTRATION_TTL_MS, Ordering::SeqCst);
+    rig.register("token-b").await;
+    let (renewed, bound) = tokio::join!(
+        rig.registry
+            .renew_codex(OWNER, b"token-a", REGISTRATION_TTL_MS),
+        rig.registry.bind_thread(OWNER, b"token-b", THREAD)
+    );
+    assert!(
+        renewed.is_ok() != bound.is_ok(),
+        "renewal {renewed:?}, takeover {bound:?}"
     );
 }

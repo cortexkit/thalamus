@@ -869,6 +869,7 @@ async fn rig_in_dir(dir: std::path::PathBuf, selected_bundle: Value, mc: Arc<Fak
         reduce_sink: empty_reduce_sink_slot(),
         reduce_stats: Arc::clone(&reduce_stats),
         ingress_allocator: Arc::new(IngressAllocator::new()),
+        codex: thalamus_core::proxy::empty_codex_route_slot(),
     };
     *state.pipeline.write().unwrap() = Some(Arc::new(TransformPipeline::new(Box::new(lane))));
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();

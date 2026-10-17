@@ -45,6 +45,12 @@ impl RegistrationState {
             AdmissionStatus::Refused | AdmissionStatus::Unregistered
         )
     }
+    /// Whether the registration is over for good or for now: unregistered by its
+    /// owner, or past its deadline. A refused admission is not an end; it stays
+    /// closed until the registration itself ends.
+    fn ended(&self, now_ms: u64) -> bool {
+        *self.admission.borrow() == AdmissionStatus::Unregistered || now_ms >= self.expires_at_ms()
+    }
 }
 
 struct Entry {
@@ -78,6 +84,17 @@ struct CodexEntry {
 }
 
 impl CodexEntry {
+    /// Whether this entry's bound thread has been taken over by another registration
+    /// (see `bind_thread`). Such an entry can no longer be renewed or re-registered,
+    /// and must not put its thread back in the index.
+    fn lost_thread(&self, threads: &HashMap<String, Arc<CodexEntry>>) -> bool {
+        self.thread.as_ref().is_some_and(|thread| {
+            threads
+                .get(thread)
+                .is_some_and(|holder| holder.token != self.token)
+        })
+    }
+
     fn replaced(&self, thread: Option<String>, retire_at_ms: u64) -> Arc<Self> {
         Arc::new(Self {
             thread,
@@ -434,6 +451,9 @@ impl MemoryInstanceRegistry {
             {
                 return Err(CredentialError::RegistrationConflict);
             }
+            if existing.lost_thread(&indexes.codex_threads) {
+                return Err(CredentialError::ThreadBindingConflict);
+            }
             existing
                 .registration
                 .expires_at_ms
@@ -463,8 +483,12 @@ impl MemoryInstanceRegistry {
 
     /// Bind the thread Codex chose to a registered launch, after `thread/start` or
     /// `thread/resume` replies. A registration binds one thread for its life:
-    /// binding the same thread again succeeds, binding another thread is refused,
-    /// and a thread another registration holds (tombstones included) is refused.
+    /// binding the same thread again succeeds and binding another thread is refused.
+    /// A thread another live registration holds is refused. A thread whose holder has
+    /// ended (unregistered, or past its deadline) may be taken over by a new
+    /// registration of the same owner: that is how a relaunched process resumes the
+    /// thread. The takeover never revives the old token; requests carrying it stay
+    /// refused, and it can no longer be renewed or re-registered.
     pub async fn bind_thread(
         &self,
         owner: &str,
@@ -501,8 +525,10 @@ impl MemoryInstanceRegistry {
             Some(_) => return Err(CredentialError::ThreadBindingConflict),
             None => {}
         }
-        if indexes.codex_threads.contains_key(thread_id) {
-            return Err(CredentialError::ThreadBindingConflict);
+        if let Some(holder) = indexes.codex_threads.get(thread_id) {
+            if !holder.registration.ended(now) || holder.registration.owner != owner {
+                return Err(CredentialError::ThreadBindingConflict);
+            }
         }
         let bound = entry.replaced(Some(thread_id.to_owned()), entry.retire_at_ms);
         indexes.codex_tokens.insert(token, bound.clone());
@@ -527,6 +553,9 @@ impl MemoryInstanceRegistry {
         let entry = owned_codex_entry(&indexes, owner, token)?;
         if entry.registration.revoked() {
             return Err(CredentialError::AdmissionRefused);
+        }
+        if entry.lost_thread(&indexes.codex_threads) {
+            return Err(CredentialError::ThreadBindingConflict);
         }
         let expires = now.saturating_add(lifetime_ms);
         entry
@@ -1032,7 +1061,8 @@ impl InstanceRegistry for MemoryInstanceRegistry {
                 .admission
                 .send_replace(AdmissionStatus::Unregistered);
             // Keep the token and thread as tombstones so neither can be registered
-            // or bound again while a stale request could still present them.
+            // or bound again while a stale request could still present them. A thread
+            // another registration has already taken over stays with its new holder.
             let retired = entry.replaced(
                 entry.thread.clone(),
                 self.services
@@ -1041,9 +1071,11 @@ impl InstanceRegistry for MemoryInstanceRegistry {
                     .saturating_add(TOMBSTONE_TTL_MS),
             );
             if let Some(thread) = &retired.thread {
-                indexes
-                    .codex_threads
-                    .insert(thread.clone(), retired.clone());
+                if !entry.lost_thread(&indexes.codex_threads) {
+                    indexes
+                        .codex_threads
+                        .insert(thread.clone(), retired.clone());
+                }
             }
             indexes.codex_tokens.insert(token, retired);
             return Ok(());

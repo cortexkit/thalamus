@@ -591,6 +591,7 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
         reduce_sink: Arc::clone(&reduce_sink_slot),
         reduce_stats: Arc::clone(&reduce_stats),
         ingress_allocator: Arc::clone(&ingress_allocator),
+        codex: thalamus_core::proxy::empty_codex_route_slot(),
     };
     let proxy_task = tokio::spawn(async move {
         if let Err(e) = run_listener(listener, proxy_state).await {
@@ -4185,6 +4186,7 @@ mod tests {
                 reduce_sink: empty_reduce_sink_slot(),
                 reduce_stats: Arc::new(ReduceStats::default()),
                 ingress_allocator: Arc::new(IngressAllocator::new()),
+                codex: thalamus_core::proxy::empty_codex_route_slot(),
             },
         ));
         let body = br#"{"model":"m","system":[{"type":"text","text":"Primary working directory: /w/p"}],"messages":[{"role":"user","content":"hello"}]}"#;

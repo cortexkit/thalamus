@@ -175,6 +175,7 @@ async fn spawn_proxy(
         reduce_sink: thalamus_core::empty_reduce_sink_slot(),
         reduce_stats: Arc::new(thalamus_core::ReduceStats::default()),
         ingress_allocator: Arc::new(thalamus_core::IngressAllocator::with_boot_id("test-boot")),
+        codex: thalamus_core::proxy::empty_codex_route_slot(),
     };
     let task = tokio::spawn(async move {
         let _ = run_listener(listener, state).await;
