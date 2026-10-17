@@ -124,7 +124,11 @@ def text_block(text):
 
 
 class Conversation:
-    """One Claude Code lineage whose message array grows the way the harness grows it."""
+    """One Claude Code conversation lineage (a parent session or one subagent).
+
+    Claude Code resends the whole history every turn, appending to it, so each
+    body is the previous one plus the newest messages.
+    """
 
     def __init__(self, rng, project_root, session_id, in_array_scope=False, subagent=None):
         self.rng, self.project_root, self.session_id = rng, project_root, session_id
@@ -168,10 +172,11 @@ class Conversation:
                     % (self.project_root, self.date))
         self.messages.append({"role": "user", "content": [text_block(reminder), text_block(prompt)]})
         if self.in_array_scope:
-            # Newer Claude Code sends the environment as a system message between turns.
-            self.messages.append({"role": "assistant", "content": [text_block("I'll start by looking around.")]})
+            # Newer Claude Code sends the environment as a role=system message inside
+            # the array. The provider accepts such a message only when an assistant
+            # message follows it or it ends the array, so the harness sends it last,
+            # and the model's reply then follows it on later turns.
             self.messages.append({"role": "system", "content": [text_block(environment(self.project_root, self.date))]})
-            self.messages.append({"role": "user", "content": [text_block("Go ahead.")]})
 
     def assistant_tool_turn(self, name, tool_input, result, thinking=True):
         content = []

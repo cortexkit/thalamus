@@ -323,7 +323,8 @@ class Stack:
     def wait_ready(self):
         """Wait until the gateway has bound, installed the transform and answered its
         attach-time epoch check, or the startup budget runs out. A gateway that never
-        gets there is still replayed: refusing every turn is the finding."""
+        gets there is still replayed, because a gateway that refuses every turn is
+        exactly what the report must show."""
         deadline = time.monotonic() + self.args.startup_timeout
         status = None
         daemon = cast(subprocess.Popen, self.daemon)
@@ -472,6 +473,7 @@ def observe_turn(index, capture, status, response, forwarded):
                  "forwarded_messages": len(json.loads(body).get("messages") or []),
                  "forwarded_view": rep.prefix_view(body),
                  "forwarded_fields": rep.field_checksums(body),
+                 "forwarded_system_blocks": rep.system_blocks(body, source),
                  "validator": None if body == source else rep.validate_outbound(body),
                  "signed": rep.signed_fidelity(rep.signed_blocks(rep.parse_spans(source)),
                                                rep.signed_blocks(rep.parse_spans(body)))})

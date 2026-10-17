@@ -194,14 +194,12 @@ class Validator(CorpusCase):
             {"type": "text", "text": "x", "cache_control": {"type": "ephemeral"}}]}]}
         self.assertEqual(rep.cache_marker_count(json.loads(body([nested], system=SYSTEM))), 2)
 
-    def test_realistic_parent_and_subagent_bodies_pass(self):
+    def test_every_synthetic_body_is_one_the_provider_would_accept(self):
+        # Including the in-array system shape: real Claude Code sends nothing the
+        # provider refuses, so a fixture that does would report refusals that
+        # production never sees.
         for capture in self.captures:
-            obj = json.loads(capture["body"])
-            in_array_scope = any(m["role"] == "system" and i + 1 < len(obj["messages"])
-                                 and obj["messages"][i + 1]["role"] == "user"
-                                 for i, m in enumerate(obj["messages"]))
-            if not in_array_scope:
-                self.assertIsNone(rep.validate_outbound(capture["body"]))
+            self.assertIsNone(rep.validate_outbound(capture["body"]))
 
 
 class Prefix(unittest.TestCase):
@@ -270,7 +268,8 @@ class Prefix(unittest.TestCase):
 
 
 def synthetic_turns(captures, outcomes=None, refuse=()):
-    """Observe each capture as if the gateway forwarded it with a two-message head."""
+    """Observe each capture as if the gateway forwarded it with two extra messages
+    in front of the harness's own, the way an MC rewrite prepends its material."""
     turns = []
     for index, capture in enumerate(captures):
         if index in refuse:
@@ -289,7 +288,7 @@ def decision_rows(captures, refuse=(), reason="transform error: store_opening \u
     rows = []
     for index, capture in enumerate(captures):
         if "tools" not in json.loads(capture["body"]):
-            continue  # a title side request: the gateway plans no transform for it
+            continue  # a title-generation request (no tools): the gateway plans no transform for it
         refused = index in refuse
         rows.append({"exchange_id": index, "outcome": "unavailable" if refused else "rewritten",
                      "reason": reason if refused else None, "agent_class": "parent", "nmsgs": 1})
@@ -322,7 +321,7 @@ class Reports(CorpusCase):
         self.assertEqual(t["refused"], 1)
         self.assertEqual(t["refused_reasons"], {"unavailable: transform error": 1})
         self.assertEqual(report["mc"]["error_codes"], {"store_opening": 1})
-        self.assertEqual(t["outcomes"][rep.NO_ROW], 2)  # the two title side requests
+        self.assertEqual(t["outcomes"][rep.NO_ROW], 2)  # the two title-generation requests, which the gateway does not plan
         self.assertGreater(report["signed_thinking"]["forwarded"], 10)
         self.assertEqual(report["signed_thinking"]["mismatches"], 0)
         self.assertIn("refused_turns", report["health"])
@@ -387,6 +386,28 @@ class Diff(CorpusCase):
         self.assertEqual(result["verdict"], "changed")
         self.assertEqual(result["turns_with_different_forwarded_bytes"], 1)
         self.assertEqual(result["forwarded_fields_differing"], {"messages": 1})
+
+    def test_system_blocks_are_described_by_origin_and_their_differences_located(self):
+        source = body([user("q")], system=SYSTEM)
+        guidance = {"type": "text", "text": "guidance v1"}
+        forwarded = body([user("q")], system=[dict(SYSTEM[0], cache_control={"type": "ephemeral"}), SYSTEM[1], guidance])
+        blocks = rep.system_blocks(forwarded, source)
+        self.assertEqual([b["origin"] for b in blocks], ["source:0", "source:1", "added"])
+        reordered = body([user("q")], system=[{"text": "billing", "type": "text"}])
+        self.assertEqual(rep.system_blocks(reordered, source)[0]["origin"], "source_reencoded:0")
+        self.assertEqual(blocks[2]["bytes"], len(json.dumps(guidance, separators=(",", ":"))))
+        newer = rep.system_blocks(body([user("q")], system=SYSTEM + [{"type": "text", "text": "guidance v2!"}]), source)
+        baseline = make_report(self.captures)
+        candidate = copy.deepcopy(baseline)
+        baseline["per_turn"][2]["forwarded_system_blocks"] = blocks
+        candidate["per_turn"][2]["forwarded_system_blocks"] = newer
+        candidate["per_turn"][2]["forwarded_sha"] = "0" * 16
+        result = rep.diff_reports(baseline, candidate)
+        self.assertEqual(len(result["system_blocks_differing"]), 1)
+        entry = result["system_blocks_differing"][0]
+        self.assertEqual((entry["index"], entry["turns"]), (2, 1))
+        self.assertEqual(list(entry["baseline"]), ["added bytes:%d sha:%s" % (blocks[2]["bytes"], blocks[2]["sha"])])
+        self.assertTrue(list(entry["candidate"])[0].startswith("added bytes:%d " % newer[2]["bytes"]))
 
     def test_runs_over_different_captures_are_flagged_incomparable(self):
         baseline = make_report(self.captures)

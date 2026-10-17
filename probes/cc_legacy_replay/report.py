@@ -355,6 +355,35 @@ def field_checksums(raw: bytes):
     return {key: short(child.raw()) for key, child in (root.children or {}).items()}
 
 
+def system_blocks(raw: bytes, source: bytes):
+    """Describe each forwarded top-level system block without its text.
+
+    `origin` is `source:K` when the block is byte-identical (cache markers aside)
+    to the harness's own block K; `source_reencoded:K` when it is the same JSON
+    value as block K spelled differently (key order, escapes); and `added`
+    otherwise: material the gateway or MC put there, such as guidance, or a
+    harness block whose content they changed. With length and checksum, that is
+    enough to say which block two builds disagree on.
+    """
+    def blocks(data):
+        system = _children(parse_spans(data), "system")
+        if system is None or not isinstance(system.children, list):
+            return []
+        return [unmarked(block) for block in system.children]
+    original = blocks(source)
+    values = [json.loads(block) for block in original]
+    out = []
+    for block in blocks(raw):
+        if block in original:
+            origin = "source:%d" % original.index(block)
+        elif json.loads(block) in values:
+            origin = "source_reencoded:%d" % values.index(json.loads(block))
+        else:
+            origin = "added"
+        out.append({"origin": origin, "bytes": len(block), "sha": short(block)})
+    return out
+
+
 def prefix_view(raw: bytes):
     root = parse_spans(raw)
     tools = _children(root, "tools")
@@ -598,7 +627,8 @@ def build_report(turns, status, startup_status, rows, malformed_rows, inputs):
                          "source_sha": turn["source_sha"], "forwarded_sha": turn.get("forwarded_sha"),
                          "source_messages": turn["source_messages"],
                          "forwarded_messages": turn.get("forwarded_messages"),
-                         "forwarded_fields": turn.get("forwarded_fields")})
+                         "forwarded_fields": turn.get("forwarded_fields"),
+                         "forwarded_system_blocks": turn.get("forwarded_system_blocks")})
     st = parse_status(status)
     start = parse_status(startup_status)
     report = {
@@ -732,7 +762,7 @@ def diff_reports(baseline, candidate):
         regressions.append("mc.epoch_check_final")
     turns_b = {t["turn"]: t for t in baseline.get("per_turn", [])}
     turns_c = {t["turn"]: t for t in candidate.get("per_turn", [])}
-    outcome_changes, forwarded_bytes_differ, differing_fields = [], 0, {}
+    outcome_changes, forwarded_bytes_differ, differing_fields, system_blocks_differ = [], 0, {}, {}
     for index in sorted(set(turns_b) | set(turns_c)):
         tb, tc = turns_b.get(index, {}), turns_c.get(index, {})
         if tb.get("outcome") != tc.get("outcome") or tb.get("forwarded") != tc.get("forwarded"):
@@ -746,6 +776,8 @@ def diff_reports(baseline, candidate):
             for field in sorted(set(fb) | set(fc)):
                 if fb.get(field) != fc.get(field):
                     _bump(differing_fields, field)
+            _system_block_differences(tb.get("forwarded_system_blocks") or [],
+                                      tc.get("forwarded_system_blocks") or [], system_blocks_differ)
     new_problems = sorted(set(candidate.get("health", [])) - set(baseline.get("health", [])))
     return {"comparable": not notes, "notes": notes, "arm_inputs_differ": arm_inputs_differ,
             "verdict": "regression" if regressions or new_problems else (
@@ -755,7 +787,27 @@ def diff_reports(baseline, candidate):
             "resolved_problems": sorted(set(baseline.get("health", [])) - set(candidate.get("health", []))),
             "changed": changed, "turn_outcome_changes": outcome_changes,
             "turns_with_different_forwarded_bytes": forwarded_bytes_differ,
-            "forwarded_fields_differing": differing_fields}
+            "forwarded_fields_differing": differing_fields,
+            "system_blocks_differing": _finish_block_differences(system_blocks_differ)}
+
+
+def _system_block_differences(baseline, candidate, table):
+    """Accumulate, per system block index, how the two builds' blocks differ."""
+    for index in range(max(len(baseline), len(candidate))):
+        b = baseline[index] if index < len(baseline) else None
+        c = candidate[index] if index < len(candidate) else None
+        if b == c:
+            continue
+        entry = table.setdefault(index, {"turns": 0, "baseline": {}, "candidate": {}})
+        entry["turns"] += 1
+        for side, block in (("baseline", b), ("candidate", c)):
+            key = "absent" if block is None else "%s bytes:%d sha:%s" % (block["origin"], block["bytes"], block["sha"])
+            _bump(entry[side], key)
+
+
+def _finish_block_differences(table):
+    """Index-ordered list; each side lists its distinct block forms with turn counts."""
+    return [{"index": index, **table[index]} for index in sorted(table)]
 
 
 # ---------------------------------------------------------------------------

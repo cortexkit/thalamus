@@ -107,7 +107,11 @@ Bodies are sent byte-for-byte.
   missing counter is listed as absent, never read as zero.
 - `per_turn`: each turn's index, hashed session and agent ids, outcome, reason
   class, MC code, gateway status, and short checksums of the source, the
-  forwarded body and each forwarded top-level field.
+  forwarded body and each forwarded top-level field. Each forwarded system
+  block is listed with its length, checksum and origin: `source:K` (the
+  harness's block K, byte-identical), `source_reencoded:K` (the same JSON value,
+  spelled differently) or `added` (material from the gateway or MC, such as
+  guidance).
 - `health`: named problems. An empty list means nothing was seen.
 
 Reason text never leaves the parser. A reason is cut to its leading phrase,
@@ -125,6 +129,8 @@ bodies, apart from checksums and labels.
 - `turn_outcome_changes`: which turns changed outcome;
 - `turns_with_different_forwarded_bytes`, and `forwarded_fields_differing` to
   show which top-level field differed;
+- `system_blocks_differing`: for each system block index that differs, each
+  side's origin, length and checksum, with turn counts;
 - `comparable: false` when the captures, gateway or daemon differ between arms;
 - `arm_inputs_differ`.
 
