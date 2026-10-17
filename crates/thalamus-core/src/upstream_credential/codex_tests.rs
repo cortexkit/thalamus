@@ -877,7 +877,8 @@ async fn codex_and_claude_code_registrations_never_serve_the_other_lane() {
         CredentialError::LaneMismatch
     );
 
-    // Lane-specific management calls do not reach the other lane's registration.
+    // Codex management calls refuse a Claude Code token, and Claude Code management
+    // calls refuse a Codex token.
     assert_eq!(
         rig.registry
             .bind_thread(OWNER, b"cc-token", OTHER_THREAD)
@@ -922,7 +923,8 @@ async fn codex_and_claude_code_registrations_never_serve_the_other_lane() {
         CredentialError::RegistrationConflict
     );
 
-    // Each lane still serves its own registration.
+    // After all those refusals, the Claude Code registration is still served on the
+    // Claude Code route and the Codex registration on the Codex route.
     let RequestPlan::Registered(served) = rig
         .prepare_claude_code(&claude_code_headers("cc-token", "cc-session"))
         .await

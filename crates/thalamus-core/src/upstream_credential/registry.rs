@@ -392,10 +392,11 @@ impl MemoryInstanceRegistry {
     }
 
     /// Register a Codex launch before spawn. The registration has no thread yet and
-    /// holds model traffic until `bind_thread` and an admitted report. Selecting
-    /// and warming the launch's ChatGPT account is not done here; it attaches to
-    /// this registration once the vault and routing clients for the Codex lane exist.
-    /// Registering the same token again by its owner only extends the deadline.
+    /// holds model traffic until `bind_thread` and an admitted report. It makes no
+    /// vault or routing call: choosing the launch's ChatGPT account and fetching its
+    /// access token are not implemented in core yet, and will be added to this
+    /// registration once ChatGPT vault and routing clients exist. Registering the
+    /// same token again by its owner only extends the deadline.
     pub async fn register_codex(
         &self,
         registration: CodexRegistration,
