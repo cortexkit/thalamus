@@ -1,11 +1,20 @@
 // Magic Context (MC) proves its replacement covers source history and fits the next
 // request, then writes OpenCode's compaction boundary; this plugin never writes its database.
-// Public contract at MC 919bc986: host-runner/bridge-types.ts:114-117 and
-// host-runner/fallback-admissibility.ts:9-22.
-export const MAGIC_CONTEXT_REV = "919bc9862839c3c1820b4e673e3ba210782a1d7c";
+// Public contract at MC 46688430: host-runner/bridge-types.ts:122-128 (marker inputs),
+// marker-envelope.ts:47-57 (material) and host-runner/bridge-adapter.ts:312-327, where
+// MC counts the material itself and defers when it is absent or unusable.
+export const MAGIC_CONTEXT_REV = "46688430740a04ab30cbc33b0edc83d448fd53bb";
 
 const positive = (value) => Number.isSafeInteger(value) && value > 0;
 const nonnegative = (value) => Number.isSafeInteger(value) && value >= 0;
+const plain = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+
+/** A request's final system strings and every tool it carries, as raw strings and schemas. */
+export function completeMaterial(material) {
+  return plain(material) && Array.isArray(material.system) && material.system.every((text) => typeof text === "string") &&
+    Array.isArray(material.tools) && material.tools.every((tool) => plain(tool) &&
+      typeof tool.name === "string" && tool.name && typeof tool.description === "string" && plain(tool.inputSchema));
+}
 
 export async function advanceMarker(adapter, sessionId, receipt, inputs) {
   const deferred = (reason) => ({ kind: "deferred", reason });
@@ -20,11 +29,11 @@ export async function advanceMarker(adapter, sessionId, receipt, inputs) {
         !current || JSON.stringify(current) !== JSON.stringify(receipt)) {
       return deferred("no-current-applied-receipt");
     }
+    // Absent material means the request's system strings or some tool schema
+    // were not observable; MC must not price the cut from a partial envelope.
     if (!Array.isArray(inputs?.messages) || !inputs.messages.length ||
         typeof inputs.model !== "string" || !inputs.model ||
-        typeof inputs.envelope !== "string" || !inputs.envelope ||
-        !positive(inputs.contextWindow) || !nonnegative(inputs.systemPromptTokens) ||
-        !nonnegative(inputs.toolDefinitionTokens)) return deferred("host-envelope-unavailable");
+        !positive(inputs.contextWindow) || !completeMaterial(inputs.material)) return deferred("host-envelope-unavailable");
     // The provider need not have finished, and its acknowledged message count
     // need not advance. MC rechecks the stored applied view, covered source,
     // request size and completed boundary/summary pair under its writer lease.

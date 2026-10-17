@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { loadPinnedAdapter, magicContextLane, mcFailureCode } from "./magic-context.mjs";
+import { createMaterialTracker, requestMaterial } from "./mc-material.mjs";
+import { resolvedModel } from "./mc-host-facts.mjs";
 import { nativeTools } from "./native-tools.mjs";
 import { createHistorianExecutor, createHistorianHost, historianConfig } from "./historian.mjs";
 import {
@@ -43,12 +45,13 @@ export function createBridge({ env = process.env, openCodeClient, directory, now
   let nativeReady = false;
   const historian = createHistorianExecutor({ client: openCodeClient, directory });
   const historianInstance = randomUUID();
+  const material = createMaterialTracker();
   const factTasks = new Set();
   function hostFact(sessionID, operation) {
     const task = Promise.resolve().then(async () => {
       const state = sessions.get(sessionID);
       try { await state?.pending; } catch { return; }
-      if (state?.lane) await operation(state.lane.facts);
+      if (state?.lane) await operation(state.lane.facts, state.lane);
     }).catch(() => diagnostic("THALAMUS_MC_HOST_FACT_FAILED", "host-fact", undefined, "observation_failed"));
     factTasks.add(task);
     void task.finally(() => factTasks.delete(task));
@@ -217,6 +220,7 @@ export function createBridge({ env = process.env, openCodeClient, directory, now
       }
       const after = event?.type === "session.deleted" ? () => {
         sessions.delete(sessionID);
+        material.forget(sessionID);
         void state?.historian?.stop();
         void Promise.resolve().then(() => state?.lane?.dispose()).catch(() => {
           diagnostic("THALAMUS_MC_DISPOSE_FAILED", "session.deleted", undefined, "dispose_failed");
@@ -226,16 +230,35 @@ export function createBridge({ env = process.env, openCodeClient, directory, now
     },
     "chat.message"(input, output) {
       if (historian.children.has(input?.sessionID)) return;
+      material.message(input?.sessionID);
       startAdmission(input?.sessionID);
       observe("chat.message", input?.sessionID, { input, output });
     },
     "chat.params"(input) {
-      return hostFact(input?.sessionID, (facts) => facts.model(input));
+      // OpenCode fires this after the request's system hook and its in-place
+      // fold (session/llm/request.ts:68-132), so the material is final here.
+      const step = material.request(input);
+      return hostFact(input?.sessionID, async (facts, lane) => {
+        facts.model(input);
+        if (!step) return;
+        const envelope = await requestMaterial(step, openCodeClient);
+        const resolved = resolvedModel(input.model);
+        const marker = await lane.advance(input.sessionID, {
+          messages: step.claim.messages,
+          model: resolved ? `${resolved.model.providerID}/${resolved.model.modelID}` : undefined,
+          contextWindow: resolved?.contextWindow,
+          ...(envelope ? { material: envelope } : {}),
+        });
+        report({ code: "THALAMUS_MC_MARKER", ...marker });
+      });
     },
     "experimental.chat.system.transform"(input, output) {
+      material.system(input?.sessionID, output);
       return hostFact(input?.sessionID, (facts) => facts.system(input, output));
     },
     "experimental.chat.messages.transform"(_input, output) {
+      // Take this step's tool definitions before any await, for every session.
+      const definitions = material.rotate(output?.messages?.[0]?.info?.sessionID);
       if (output?.messages?.length && output.messages.every((m) => historian.children.has(m.info?.sessionID))) return;
       return gate("experimental.chat.messages.transform", "THALAMUS_MODEL_SEND_REFUSED", () => {
         const messages = output?.messages;
@@ -249,12 +272,14 @@ export function createBridge({ env = process.env, openCodeClient, directory, now
         return { sessionID, payload: { message_ids: messageIDs, message_count: messages.length } };
       }, async (sessionID, state) => {
         if (!state.lane) return;
+        const window = [...output.messages];
+        material.claim(sessionID, undefined, window);
         try {
           const result = await state.lane.transform({ session: sessionID, messages: output.messages, kind: state.firstStep ? "bootstrap" : "ordinary" });
+          material.claim(sessionID, definitions, window);
           // OpenCode serializes the existing output.messages array, so replace its contents in place.
           output.messages.splice(0, output.messages.length, ...result.view);
           state.firstStep = false;
-          report({ code: "THALAMUS_MC_MARKER", ...result.marker });
           report({ code: "THALAMUS_MC_STEP", kind: result.kind, last_failure: result.lastFailure });
           observe("event", sessionID, { magic_context: { last_failure: result.lastFailure, kind: result.kind } });
         } catch (error) {
@@ -304,7 +329,17 @@ export function createBridge({ env = process.env, openCodeClient, directory, now
       try {
         const lane = await nativeTools({ settings, env, now, admit: (sessionID) => admit(sessionID, now() + DEADLINE_MS) });
         if (lane) {
-          Object.assign(hooks, lane);
+          const { "tool.definition": define, ...rest } = lane;
+          Object.assign(hooks, rest, {
+            // Every registry tool passes through here once per model step
+            // (OpenCode v1.18.35 tool/registry.ts:310-339). Record each call so
+            // the step's request material can list every tool it carries.
+            "tool.definition"(input, output) {
+              define(input, output);
+              material.definition(input, output, Object.hasOwn(rest.tool, input?.toolID) ? output?.jsonSchema : undefined);
+            },
+          });
+          material.observe();
           nativeReady = true;
         }
       } catch {

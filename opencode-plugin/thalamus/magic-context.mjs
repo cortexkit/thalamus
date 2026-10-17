@@ -29,8 +29,8 @@ export async function loadPinnedAdapter(binding, { openCodeClient, settings } = 
     configPath: binding.config_path,
   });
   // Reject older adapters that cannot record host observations or validate native
-  // cuts. MC 919bc986 host-runner/bridge-adapter.ts:162-187,270-279 adds these APIs;
-  // host-runner/bridge-types.ts:26-36 keeps the constructor options unchanged.
+  // cuts. MC 46688430 host-runner/bridge-adapter.ts:167-210,308-327 provides these
+  // APIs; host-runner/bridge-types.ts:27-37 keeps the constructor options unchanged.
   for (const method of ["run", "isFallbackAdmissible", "recordProviderUsage", "recordHostFact", "receipt", "advanceNativeMarker", "onOutcome", "dispose"]) {
     if (typeof adapter?.[method] !== "function") {
       await adapter?.dispose?.();
@@ -89,15 +89,24 @@ export function magicContextLane(adapter, { now = () => performance.now(), openC
           view = fallback.view;
         }
         if (!Array.isArray(view) || !view.length) throw failure("magic_context_invalid_view");
-        // Hooks cannot attest every sent system/tool byte. MC's standalone tool
-        // estimates even exclude array overhead (919bc986 tool-definition-tokens.ts:
-        // 213-218; docs/integrations/host-runner.md:299-309). Do not treat them as
-        // upper bounds: absent counts leave the marker unchanged, never underpriced.
-        const marker = await advanceMarker(adapter, input.session, receipt, input.markerInputs);
-        return { view, kind, lastFailure, marker };
+        return { view, kind, lastFailure };
       } finally {
         busy = false;
       }
+    },
+    /**
+     * Called from `chat.params`, after this request's view is published and its
+     * system strings are final. `inputs.material` is omitted when any part of
+     * the request's system/tool material was not observable, so the marker
+     * defers. The provider_response fact for the same request carries the same
+     * material, letting MC match its usage to this exact envelope.
+     */
+    async advance(sessionId, inputs) {
+      let outcome = { kind: "deferred", reason: "native-marker-evidence-unavailable" };
+      await facts.request(inputs?.material, async (receipt) => {
+        outcome = await advanceMarker(adapter, sessionId, receipt, inputs);
+      });
+      return outcome;
     },
     // Evidence includes the exact sent messages, model and system/tool envelope.
     // A session's latest message.updated token counts alone cannot identify that request.

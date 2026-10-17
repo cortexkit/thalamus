@@ -65,6 +65,8 @@ export function createHostFacts(adapter, { client, now = Date.now, report = () =
   let current;
   let pendingReply;
   let requestReply;
+  // The material the marker evaluated for a published request, keyed by that receipt.
+  let bound;
   const reported = new Set();
   const calls = new Map();
   function enqueue(operation) {
@@ -96,7 +98,7 @@ export function createHostFacts(adapter, { client, now = Date.now, report = () =
       }
       // Claim the reply identity when selecting the request, not from the latest
       // session sample. Its token counts tell Magic Context how full the input was;
-      // without the exact sent envelope they cannot certify that a replay fits.
+      // only with that request's exact material can they also inform a fit check.
       if (info.id !== requestReply || reported.has(info.id)) return;
       const selected = receipt;
       return enqueue(async () => {
@@ -105,10 +107,15 @@ export function createHostFacts(adapter, { client, now = Date.now, report = () =
             info.providerID !== base.model.providerID || info.modelID !== base.model.modelID ||
             typeof info.finish !== "string" || !info.finish || info.time.completed > base.observedAt) return;
         const usage = providerUsage(info.tokens);
+        // MC reuses this reading only for the request whose material matches
+        // (MC host-runner/bridge-adapter.ts:184-209); without material it stays
+        // scheduling pressure.
+        const material = bound?.receipt === selected ? bound.material : undefined;
         const fact = { ...base, kind: "provider_response", requestId: receipt.request_id,
           completedAt: info.time.completed, finishReason: info.finish,
           outcome: info.error ? (info.error.name === "MessageAbortedError" ? "aborted" : "failed") : "success",
-          ...(info.error ? { error: info.error } : {}), ...(usage ? { usage } : {}), contextWindow: current.contextWindow };
+          ...(info.error ? { error: info.error } : {}), ...(usage ? { usage } : {}), contextWindow: current.contextWindow,
+          ...(material ? { material } : {}) };
         await adapter.recordHostFact(fact);
         // These events expose reply meters, not HTTP status or a clean stream end.
         // Keep tags pending: MC's ctx_reduce checks that references actually appeared
@@ -127,6 +134,17 @@ export function createHostFacts(adapter, { client, now = Date.now, report = () =
         if (result?.accepted && Array.isArray(result.system) && result.system.every((text) => typeof text === "string")) {
           output.system.splice(0, output.system.length, ...result.system);
         }
+      });
+    },
+    /**
+     * Serializes a marker attempt after earlier facts. It binds `material` to
+     * the currently published request so that request's provider_response fact
+     * carries the same object, and passes that request's receipt on.
+     */
+    request(material, operation) {
+      return enqueue(async () => {
+        bound = { receipt, material };
+        await operation(receipt);
       });
     },
     beforeTool(input, output) {

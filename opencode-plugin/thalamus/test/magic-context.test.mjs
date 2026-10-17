@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { createBridge } from "../bridge.mjs";
 import { advanceMarker, MAGIC_CONTEXT_REV } from "../mc-marker.mjs";
 import { createHostFacts } from "../mc-host-facts.mjs";
+import { createMaterialTracker, requestMaterial } from "../mc-material.mjs";
 import { magicContextLane, loadPinnedAdapter, STEP_WATCHDOG_MS } from "../magic-context.mjs";
 import { mkdtemp, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -446,10 +447,10 @@ test("MC bridge always injects relay and never opens a direct connection on refu
 });
 
 const appliedReceipt = () => ({ request_id: "request-current", delivery: "pending", lineage_id: "lineage-current", served_through_ordinal: 0, unserved_subjects: [], last_applied: { compaction_id: "compaction-current", version: 3, range: { from: 1, to: 4 } }, coverage: { end_mid: "msg_test", ordinal: 2 } });
-const markerInputs = () => ({ messages: history().messages, model: "probe/probe", envelope: JSON.stringify({ system: ["actual system"], tools: [] }), contextWindow: 32000, systemPromptTokens: 13, toolDefinitionTokens: 2 });
+const markerInputs = () => ({ messages: history().messages, model: "probe/probe", contextWindow: 32000, material: { system: ["actual system"], tools: [] } });
 
 test("native marker requires a durable applied covering receipt", async () => {
-  assert.equal(MAGIC_CONTEXT_REV, "919bc9862839c3c1820b4e673e3ba210782a1d7c");
+  assert.equal(MAGIC_CONTEXT_REV, "46688430740a04ab30cbc33b0edc83d448fd53bb");
   let calls = 0;
   let current;
   const fake = adapter({ receipt: () => current, advanceNativeMarker: async () => { calls++; return { kind: "applied" }; } });
@@ -487,12 +488,19 @@ test("native marker waits for every missing envelope input and optional writer f
     const inputs = markerInputs(); delete inputs[key];
     assert.equal((await advanceMarker(fake, "ses_test", receipt, inputs)).kind, "deferred", key);
   }
+  for (const material of [{ system: ["actual system"] }, { tools: [] }, { system: [1], tools: [] },
+    { system: [], tools: [{ name: "read", description: "read" }] }]) {
+    assert.equal((await advanceMarker(fake, "ses_test", receipt, { ...markerInputs(), material })).kind, "deferred", JSON.stringify(material));
+  }
   fake.advanceNativeMarker = () => { throw Error("optional writer unavailable"); };
   assert.equal((await advanceMarker(fake, "ses_test", receipt, markerInputs())).kind, "deferred");
-  const lane = magicContextLane(adapter({ run: async ({ messages }) => ({ messages, kind: "ordinary", receipt }), receipt: () => receipt }));
+  const lane = magicContextLane(adapter({ run: async ({ messages }) => ({ messages, kind: "ordinary", receipt }), receipt: () => receipt,
+    advanceNativeMarker: () => assert.fail("absent material reached MC") }));
   const result = await lane.transform({ session: "ses_test", messages: history().messages });
   assert.deepEqual(result.view, history().messages);
-  assert.equal(result.marker.reason, "host-envelope-unavailable");
+  // A request whose material was not observable carries no `material` key.
+  const { material: _absent, ...withoutMaterial } = markerInputs();
+  assert.equal((await lane.advance("ses_test", withoutMaterial)).reason, "host-envelope-unavailable");
 });
 
 const factModel = { providerID: "probe", id: "probe", limit: { input: 32000, context: 32768, output: 768 } };
@@ -630,4 +638,145 @@ test("OpenCode hooks forward scoped host facts only on the enabled MC lane", asy
   const unchanged = { system: ["host system"] };
   await off.hooks["experimental.chat.system.transform"]({ sessionID: "ses_test", model: factModel }, unchanged);
   assert.deepEqual(unchanged.system, ["host system"]);
+});
+
+// One OpenCode 1.18.35 model step in hook order: prompt, the registry's
+// tool.definition pass, MC's messages pass, the system hook, then chat.params.
+const nativeCatalog = [
+  { name: "read", description: "AFT read description", input_schema: { type: "object", properties: { filePath: { type: "string" } }, required: ["filePath"] } },
+  { name: "bash", description: "AFT bash description", input_schema: { type: "object", properties: { command: { type: "string", description: "command bytes" } } } },
+];
+const requestModel = { ...factModel, api: { npm: "@ai-sdk/anthropic", id: "probe" } };
+const stepUser = { id: "msg_test", sessionID: "ses_test", role: "user", agent: "build", time: { created: 1 } };
+const stepHistory = () => ({ messages: [{ info: { ...stepUser }, parts: [{ type: "text", text: "PRIVATE_HISTORY" }] }] });
+const noMcp = { mcp: { status: async () => ({ data: {} }) } };
+
+async function materialBridge(t) {
+  const module = await fakeModule((request) => request.url.endsWith("/catalog")
+    ? { catalog: { owner: "aft", tools: nativeCatalog, fallback_ms: 120_000, relay_margin_ms: 10 } }
+    : request.url === "/bridge/v2/admit" ? { decision: "prepare", magic_context: binding } : {});
+  t.after(() => module.close());
+  const receipt = appliedReceipt();
+  const markers = [];
+  const facts = [];
+  const reports = [];
+  const bridge = createBridge({ env: { ...envFor(module.url), THALAMUS_NATIVE_TOOLS: "true" }, report: (entry) => reports.push(entry), openCodeClient: noMcp,
+    loadMagicContext: async () => adapter({
+      run: async ({ messages }) => ({ messages: structuredClone(messages), kind: "ordinary", receipt }),
+      receipt: () => receipt,
+      recordHostFact: async (fact) => { facts.push(fact); return { accepted: true }; },
+      advanceNativeMarker: async (...args) => { markers.push(args); return { kind: "applied" }; },
+    }) });
+  await bridge.initializeNativeTools();
+  return { bridge, markers, facts, reports };
+}
+
+async function modelStep(bridge, { builtin = ["glob"], user = { tools: { glob: false } }, afterOurs = () => {}, afterSystem = () => {} } = {}) {
+  bridge.hooks["chat.message"]({ sessionID: "ses_test", agent: "build" }, {});
+  bridge.hooks.event({ event: responseEvent({ ...responseInfo(), time: { created: 100 } }) });
+  // OpenCode's registry passes every tool, in its own order, through the hook.
+  for (const name of ["read", ...builtin, "bash"]) {
+    const output = { description: `${name} host description`, parameters: {} };
+    bridge.hooks["tool.definition"]({ toolID: name }, output);
+    afterOurs(name, output);
+  }
+  await bridge.hooks["experimental.chat.messages.transform"]({}, stepHistory());
+  const output = { system: ["host system", "instructions"] };
+  await bridge.hooks["experimental.chat.system.transform"]({ sessionID: "ses_test", model: requestModel }, output);
+  // A plugin after this one, or OpenCode's own fold, may still change the array in place.
+  afterSystem(output.system);
+  await bridge.hooks["chat.params"]({ sessionID: "ses_test", agent: "build", model: requestModel, provider: {}, message: { ...stepUser, ...user } }, {});
+  bridge.hooks.event({ event: responseEvent(responseInfo()) });
+  await bridge.idle();
+}
+
+const nativeMaterial = (tool) => ({ name: tool.name, description: tool.description, inputSchema: tool.input_schema });
+
+test("marker material carries the final system strings and every carried tool in request order", async (t) => {
+  const { bridge, markers } = await materialBridge(t);
+  await modelStep(bridge, { afterSystem: (system) => system.push("appended by a later plugin") });
+  assert.equal(markers.length, 1, "complete material did not reach MC");
+  const [session, receipt, inputs] = markers[0];
+  assert.equal(session, "ses_test");
+  assert.deepEqual(receipt, appliedReceipt());
+  // OpenCode sorts the request's tools by name (session/llm/request.ts:184);
+  // the disabled built-in is not carried and so is not listed.
+  assert.deepEqual(inputs, { messages: stepHistory().messages, model: "probe/probe", contextWindow: 32000, material: {
+    system: ["host system", "instructions", "appended by a later plugin"],
+    tools: [nativeMaterial(nativeCatalog[1]), nativeMaterial(nativeCatalog[0])],
+  } });
+});
+
+test("one unobservable tool schema omits the request material", async (t) => {
+  for (const step of [
+    // A built-in tool carries only OpenCode's internal schema object.
+    { user: {} },
+    // A later plugin replaced the schema this plugin set.
+    { builtin: [], user: {}, afterOurs: (name, output) => { if (name === "bash") output.jsonSchema = { type: "object", properties: {} }; } },
+  ]) {
+    const { bridge, markers, facts, reports } = await materialBridge(t);
+    await modelStep(bridge, step);
+    assert.equal(markers.length, 0, "partial tool material reached MC");
+    assert.deepEqual(reports.find((entry) => entry.code === "THALAMUS_MC_MARKER"), { code: "THALAMUS_MC_MARKER", kind: "deferred", reason: "host-envelope-unavailable" });
+    const response = facts.find((fact) => fact.kind === "provider_response");
+    assert(response && !Object.hasOwn(response, "material"), "usage fact carried material the marker lacked");
+  }
+});
+
+test("a request without tools sends an explicit empty tool list", async (t) => {
+  const { bridge, markers } = await materialBridge(t);
+  await modelStep(bridge, { user: { tools: { glob: false, read: false, bash: false } } });
+  assert.equal(markers.length, 1);
+  assert.deepEqual(markers[0][2].material, { system: ["host system", "instructions"], tools: [] });
+});
+
+test("the provider usage fact carries the same material as that request's marker", async (t) => {
+  const { bridge, markers, facts } = await materialBridge(t);
+  await modelStep(bridge);
+  const response = facts.find((fact) => fact.kind === "provider_response");
+  assert.deepEqual(response.usage, { input: 19, cacheRead: 8, cacheWrite: 3, output: 4 });
+  assert.equal(response.requestId, appliedReceipt().request_id);
+  assert.strictEqual(response.material, markers[0][2].material);
+});
+
+const ownedTool = (name) => {
+  const output = { description: `${name} description`, jsonSchema: { type: "object", properties: {} } };
+  return { input: { toolID: name }, output, owned: output.jsonSchema };
+};
+
+async function trackedMaterial(change = {}) {
+  const tracker = createMaterialTracker();
+  if (change.observe !== false) tracker.observe();
+  if (change.prompt !== false) tracker.message("ses_test");
+  for (const definition of change.definitions ?? [ownedTool("read")]) tracker.definition(definition.input, definition.output, definition.owned);
+  change.beforeStep?.(tracker);
+  tracker.claim("ses_test", tracker.rotate("ses_test"), stepHistory().messages);
+  change.beforeSystem?.(tracker);
+  for (let i = 0; i < (change.systems ?? 1); i++) tracker.system("ses_test", { system: ["host system"] });
+  const step = tracker.request({ sessionID: "ses_test", agent: "build", model: change.model ?? requestModel, message: { ...stepUser, ...change.user } });
+  return step && requestMaterial(step, change.client ?? noMcp);
+}
+
+test("material is omitted when the request may carry anything the hooks cannot see", async () => {
+  assert.deepEqual(await trackedMaterial(), { system: ["host system"], tools: [{ name: "read", description: "read description", inputSchema: { type: "object", properties: {} } }] });
+  // The forked title request reuses the session ID; run before the step's own
+  // system hook, it does not take that request's material.
+  const title = (tracker) => { tracker.system("ses_test", { system: ["title prompt"] }); tracker.request({ sessionID: "ses_test", agent: "title", message: stepUser }); };
+  assert.deepEqual((await trackedMaterial({ beforeSystem: title })).system, ["host system"]);
+  for (const [name, change] of Object.entries({
+    "another session's pass took this step's definitions": { beforeStep: (tracker) => tracker.rotate("ses_other") },
+    "the tool ID appears twice": { definitions: [ownedTool("read"), ownedTool("read")] },
+    "no prompt opened this step's window": { prompt: false },
+    "tool definitions are not observed": { observe: false },
+    "two requests of the session overlap": { systems: 2 },
+    "the title request overlaps the step": { beforeSystem: (tracker) => tracker.system("ses_test", { system: ["title prompt"] }) },
+    "the system hook did not run for this request": { systems: 0 },
+    "chat.params is for another user message": { user: { id: "msg_other" } },
+    "a description is appended after the hook": { definitions: [ownedTool("task")] },
+    "an MCP server is present": { client: { mcp: { status: async () => ({ data: { docs: { status: "failed" } } }) } } },
+    "MCP status is unavailable": { client: {} },
+    "a structured-output tool is added": { user: { format: { type: "json_schema", schema: {} } } },
+    "the provider rewrites tool schemas": { model: { ...requestModel, api: { npm: "@ai-sdk/openai", id: "gpt-5" } } },
+    "Gemini schemas are rewritten": { model: { ...requestModel, api: { npm: "@ai-sdk/anthropic", id: "gemini-3" } } },
+  })) assert.equal(await trackedMaterial(change), undefined, name);
 });
