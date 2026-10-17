@@ -419,9 +419,23 @@ fn start_credential_daemon(gateway: bool) -> (Daemon, PathBuf) {
         exe, built,
         "daemon fixture must use the published test copy"
     );
+    // cortexkit-test-support publishes its copies under $TMPDIR when that is set,
+    // absolute and (on macOS) outside the per-user /var/folders tree, and under
+    // /tmp otherwise. The build server sets TMPDIR, so a literal /tmp check would
+    // fail there.
+    let temp_root = std::env::var_os("TMPDIR")
+        .map(std::path::PathBuf::from)
+        .filter(|path| {
+            path.is_absolute()
+                && !(cfg!(target_os = "macos")
+                    && (path.starts_with("/var/folders")
+                        || path.starts_with("/private/var/folders")))
+        })
+        .unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
     assert!(
-        exe.starts_with("/tmp"),
-        "daemon fixture must be on the internal temporary volume"
+        exe.starts_with(&temp_root),
+        "daemon fixture must be under the published-copy root {}",
+        temp_root.display()
     );
     assert!(
         !exe.starts_with(built.parent().unwrap()),
