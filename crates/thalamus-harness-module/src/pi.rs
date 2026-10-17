@@ -8,8 +8,8 @@ use std::{
     sync::Arc,
 };
 use thalamus_harness::contract::*;
-use thalamus_harness_opencode::runner as oc;
 use thalamus_harness_opencode::host::MagicContextLaunch;
+use thalamus_harness_opencode::runner as oc;
 use thalamus_harness_pi::{host, runner};
 
 pub const NATIVE_TOOLS_UNAVAILABLE: &str = "pi_native_tools_adapter_unavailable";

@@ -681,8 +681,7 @@ async fn pi_mc_lane_refuses_without_relay_and_binds_the_session_root() {
     assert_eq!(binding["project_root"], project.to_str().unwrap());
     assert_eq!(binding["host_runner"], host_runner.to_str().unwrap());
     let settings: Value =
-        serde_json::from_slice(&fs::read(record.agent_dir.join("settings.json")).unwrap())
-            .unwrap();
+        serde_json::from_slice(&fs::read(record.agent_dir.join("settings.json")).unwrap()).unwrap();
     assert_eq!(settings["compaction"], json!({"enabled": false}));
     drop(guard);
     let session: SessionHandle = serde_json::from_value(opened["session"].clone()).unwrap();
@@ -808,18 +807,31 @@ async fn real_pi_magic_context_lane() {
     let host_runner = mc_dir.join("host-runner.mjs");
     fs::write(&host_runner, PI_MC_STUB).unwrap();
     let control = |deadline_ms: u64| {
-        fs::write(mc_dir.join("control.json"), json!({"deadline_ms":deadline_ms}).to_string()).unwrap()
+        fs::write(
+            mc_dir.join("control.json"),
+            json!({"deadline_ms":deadline_ms}).to_string(),
+        )
+        .unwrap()
     };
     control(5_000);
     let (_store, ledger) = open(&root.0.join("ledger.db"));
     let fake = Arc::new(FakeMc::default());
     let (bridge, launch, mc) = pi_mc_launch(&project, ledger.clone(), host_runner, &fake);
     let (host, stdio, handle, native) = crate::pi::start(
-        &config, &root.0, "launch-mc", &project, None, &bridge.url, &launch, Some(&mc),
+        &config,
+        &root.0,
+        "launch-mc",
+        &project,
+        None,
+        &bridge.url,
+        &launch,
+        Some(&mc),
     )
     .await
     .unwrap();
-    let Host::Pi(pi_host) = &host else { unreachable!() };
+    let Host::Pi(pi_host) = &host else {
+        unreachable!()
+    };
     let stderr = pi_host.lock().await.stderr_log_path();
     let runner = crate::pi::runner(
         ledger,
@@ -839,7 +851,12 @@ async fn real_pi_magic_context_lane() {
             },
         )
         .await
-        .unwrap_or_else(|error| panic!("Pi was not admitted: {error:?}; {}", fs::read_to_string(&stderr).unwrap_or_default()));
+        .unwrap_or_else(|error| {
+            panic!(
+                "Pi was not admitted: {error:?}; {}",
+                fs::read_to_string(&stderr).unwrap_or_default()
+            )
+        });
     let runner = Runner::Pi(runner);
     launch.attach(runner.clone(), session.clone()).unwrap();
     let wait = |what: &'static str, done: Box<dyn Fn() -> bool + Send>| {
@@ -873,17 +890,31 @@ async fn real_pi_magic_context_lane() {
     // Magic Context's memory reaches the model through the module.
     fake.push(Answer::Bytes(b"MC_MEMORY_PI_LIVE".to_vec()));
     runner
-        .submit(&session, request(&session, "mc-memory", DeliveryClass::Steer, DeliveryOrigin::Person))
+        .submit(
+            &session,
+            request(
+                &session,
+                "mc-memory",
+                DeliveryClass::Steer,
+                DeliveryOrigin::Person,
+            ),
+        )
         .await
         .unwrap();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     while provider_report(port).await["requests"].as_u64().unwrap() < 1 {
-        assert!(tokio::time::Instant::now() < deadline, "no model request; Pi stderr: {}", fs::read_to_string(&stderr).unwrap_or_default());
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no model request; Pi stderr: {}",
+            fs::read_to_string(&stderr).unwrap_or_default()
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let capture = provider_report(port).await;
     assert!(
-        capture["captures"][0]["body"]["messages"].to_string().contains("MC_MEMORY_PI_LIVE"),
+        capture["captures"][0]["body"]["messages"]
+            .to_string()
+            .contains("MC_MEMORY_PI_LIVE"),
         "Magic Context's view did not reach the model: {capture}"
     );
     let first: Value = serde_json::from_slice(&fake.seen.lock().unwrap()[0]).unwrap();
@@ -891,37 +922,66 @@ async fn real_pi_magic_context_lane() {
     assert!(!ids.is_empty());
     for id in ids {
         assert!(
-            id.as_str().is_some_and(|id| id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit())),
+            id.as_str()
+                .is_some_and(|id| id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit())),
             "not a Pi journal entry ID: {id}"
         );
-        assert!(first["branch"].as_array().unwrap().contains(id), "bound entry {id} is not on the reloaded branch");
+        assert!(
+            first["branch"].as_array().unwrap().contains(id),
+            "bound entry {id} is not on the reloaded branch"
+        );
     }
     assert_eq!(first["host"]["model"]["provider"], "probe");
     assert_eq!(first["host"]["contextWindow"], 32768 - 1024);
     assert!(!first["host"]["tools"].as_array().unwrap().is_empty());
-    wait("the clean completion", Box::new({
-        let log = mc_dir.join("completions.log");
-        move || fs::read_to_string(&log).is_ok_and(|log| log.contains("\"status\":200"))
-    }))
+    wait(
+        "the clean completion",
+        Box::new({
+            let log = mc_dir.join("completions.log");
+            move || fs::read_to_string(&log).is_ok_and(|log| log.contains("\"status\":200"))
+        }),
+    )
     .await;
     let sent = || async move { provider_report(port).await["requests"].as_u64().unwrap() };
     let before = sent().await;
 
     // A relay deadline fails the step by name; Magic Context's late reply is never applied.
     control(300);
-    fake.push(Answer::Late(Duration::from_millis(1_500), b"LATE_MEMORY".to_vec()));
+    fake.push(Answer::Late(
+        Duration::from_millis(1_500),
+        b"LATE_MEMORY".to_vec(),
+    ));
     runner
-        .submit(&session, request(&session, "mc-deadline", DeliveryClass::Steer, DeliveryOrigin::Person))
+        .submit(
+            &session,
+            request(
+                &session,
+                "mc-deadline",
+                DeliveryClass::Steer,
+                DeliveryOrigin::Person,
+            ),
+        )
         .await
         .unwrap();
     wait("the deadline call", seen(2)).await;
-    wait("the deadline refusal", Box::new({
-        let stderr = stderr.clone();
-        move || fs::read_to_string(&stderr).unwrap_or_default().contains("\"reason\":\"deadline\"")
-    }))
+    wait(
+        "the deadline refusal",
+        Box::new({
+            let stderr = stderr.clone();
+            move || {
+                fs::read_to_string(&stderr)
+                    .unwrap_or_default()
+                    .contains("\"reason\":\"deadline\"")
+            }
+        }),
+    )
     .await;
     tokio::time::sleep(Duration::from_millis(2_000)).await;
-    assert_eq!(fake.late_ready.load(Ordering::SeqCst), 0, "the module still awaited the late reply");
+    assert_eq!(
+        fake.late_ready.load(Ordering::SeqCst),
+        0,
+        "the module still awaited the late reply"
+    );
     assert_eq!(sent().await, before, "the deadline step reached the model");
 
     // Interrupting Pi mid-pass cancels the relay call by name.
@@ -929,20 +989,41 @@ async fn real_pi_magic_context_lane() {
     let abandoned = fake.abandoned.load(Ordering::SeqCst);
     fake.push(Answer::Hold);
     runner
-        .submit(&session, request(&session, "mc-cancel", DeliveryClass::Steer, DeliveryOrigin::Person))
+        .submit(
+            &session,
+            request(
+                &session,
+                "mc-cancel",
+                DeliveryClass::Steer,
+                DeliveryOrigin::Person,
+            ),
+        )
         .await
         .unwrap();
     wait("the held call", seen(3)).await;
-    runner.interrupt(&session, "live test cancel").await.unwrap();
-    wait("the relay cancel", Box::new({
-        let fake = fake.clone();
-        move || fake.abandoned.load(Ordering::SeqCst) > abandoned
-    }))
+    runner
+        .interrupt(&session, "live test cancel")
+        .await
+        .unwrap();
+    wait(
+        "the relay cancel",
+        Box::new({
+            let fake = fake.clone();
+            move || fake.abandoned.load(Ordering::SeqCst) > abandoned
+        }),
+    )
     .await;
-    wait("the abort refusal", Box::new({
-        let stderr = stderr.clone();
-        move || fs::read_to_string(&stderr).unwrap_or_default().contains("\"reason\":\"aborted\"")
-    }))
+    wait(
+        "the abort refusal",
+        Box::new({
+            let stderr = stderr.clone();
+            move || {
+                fs::read_to_string(&stderr)
+                    .unwrap_or_default()
+                    .contains("\"reason\":\"aborted\"")
+            }
+        }),
+    )
     .await;
     assert_eq!(sent().await, before, "the cancelled step reached the model");
 
@@ -950,29 +1031,55 @@ async fn real_pi_magic_context_lane() {
     control(5_000);
     fake.push(Answer::Lost);
     runner
-        .submit(&session, request(&session, "mc-outage", DeliveryClass::Steer, DeliveryOrigin::Person))
+        .submit(
+            &session,
+            request(
+                &session,
+                "mc-outage",
+                DeliveryClass::Steer,
+                DeliveryOrigin::Person,
+            ),
+        )
         .await
         .unwrap();
     wait("the outage call", seen(4)).await;
-    wait("the outage refusal", Box::new({
-        let stderr = stderr.clone();
-        move || fs::read_to_string(&stderr).unwrap_or_default().contains("\"reason\":\"relay_unavailable\"")
-    }))
+    wait(
+        "the outage refusal",
+        Box::new({
+            let stderr = stderr.clone();
+            move || {
+                fs::read_to_string(&stderr)
+                    .unwrap_or_default()
+                    .contains("\"reason\":\"relay_unavailable\"")
+            }
+        }),
+    )
     .await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(sent().await, before, "the outage step reached the model");
-    assert!(!mc_dir.join("fallbacks.log").exists(), "a relay failure asked for a fallback");
+    assert!(
+        !mc_dir.join("fallbacks.log").exists(),
+        "a relay failure asked for a fallback"
+    );
     let reasons = refusals();
     for reason in ["deadline", "aborted", "relay_unavailable"] {
-        assert!(reasons.iter().any(|r| r == reason), "no {reason} refusal in {reasons:?}");
+        assert!(
+            reasons.iter().any(|r| r == reason),
+            "no {reason} refusal in {reasons:?}"
+        );
     }
-    assert!(!mc.connection_file.exists(), "something created a direct Magic Context connection file");
+    assert!(
+        !mc.connection_file.exists(),
+        "something created a direct Magic Context connection file"
+    );
     for (_, opened_root, harness, _) in fake.opened.lock().unwrap().iter() {
         assert_eq!(opened_root, &project);
         assert_eq!(harness, "pi");
     }
     bridge.revoke(&launch);
-    let Host::Pi(pi_host) = host else { unreachable!() };
+    let Host::Pi(pi_host) = host else {
+        unreachable!()
+    };
     let _ = pi_host.lock().await.shutdown().await;
     println!(
         "real Pi 1.1.0 Magic Context lane: memory via the module relay, {} relay calls, deadline/aborted/relay_unavailable refused with no model request, no fallback",

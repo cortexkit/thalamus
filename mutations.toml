@@ -8656,3 +8656,19 @@ expect_message = "with the relay off"
 select = "expected"
 timeout_s = 600
 build_timeout_s = 1800
+
+[[control]]
+id = "pi-mc-relay-answer-byte-unchanged"
+guards = "The module's MC relay endpoint returns Magic Context's answer bytes exactly; Pi's recorded relay-pi-v1 exchanges replay byte for byte."
+file = "crates/thalamus-harness-module/src/bridge/mc.rs"
+old = '''        .body(Full::new(Bytes::from(bytes)))'''
+new = '''        .body(Full::new(Bytes::from({ let mut bytes = bytes; if let Some(byte) = bytes.last_mut() { *byte ^= 1; } bytes }))) // NON-VACUITY BREAK: flip one answer byte'''
+test_file = "crates/thalamus-harness-module/src/pi_mc_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["pi::mc_tests::relay_pi_v1_replays_every_exchange_byte_for_byte"]
+expect_message = "answer bytes changed in transit"
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800

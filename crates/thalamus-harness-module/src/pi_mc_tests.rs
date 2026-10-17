@@ -1,14 +1,13 @@
-//! Pi's Magic Context lane through the module: the pinned Pi vector file and the HTTP relay
-//! endpoint the Pi extension calls, with a fake Magic Context behind the real relay session.
+//! Pi's Magic Context lane through the module: Magic Context's Pi relay vectors replayed byte
+//! for byte through the HTTP relay endpoint the Pi extension calls and the real relay session
+//! behind it, with a fake Magic Context answering from the recorded bytes.
 //!
-//! `relay-pi-v1.json` holds only the outcomes Magic Context's own generator recorded when it ran
-//! its Pi adapter against its real ck-mc oracle: receipts, returned-message digests and counts.
-//! Unlike `relay-v1.json` it carries no exchange bytes, so nothing in it can be served through
-//! this relay. Replaying those outcomes is Magic Context's job, on its side. The module's part
-//! is opaque transport, so these tests pin the file and classify every case, then drive one
-//! scripted exchange sequence per case through the endpoint, covering the transport behaviour
-//! the case depends on: exact bytes both ways, Magic Context's own errors, deadlines with a
-//! late reply, cancellation, a lost route and a session that is not the admitted one.
+//! `relay-pi-v1.json` (Magic Context commit 47d03523) records every exchange its Pi bridge
+//! adapter made with the real ck-mc oracle: the exact request bytes ck-mc received and the
+//! exact answer bytes it sent. Unlike `relay-v1.json`, its six cases are one ordered session in
+//! one Magic Context store, so they replay in order through one relay session. The `expected`
+//! blocks describe the adapter's own results; the module is opaque transport and cannot see
+//! them, so they are classified here, not interpreted.
 use super::*;
 use crate::{
     bridge::Bridge,
@@ -35,34 +34,70 @@ const FIXTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/testdata/mc-relay-pi-v1/relay-pi-v1.json"
 );
-const SHA256: &str = "e23e6be35115206e5bee84280fb4771fba54d62bf2661ae6bedd05ade0fcd5d2";
-const SIZE: usize = 7748;
+const SHA256: &str = "2516c1de5137a011cd1fbc71ab1995e7f09575dc47e9e4f9f762cf21000baca1";
+const SIZE: usize = 52_628;
+const EXCHANGES: usize = 17;
 
-/// What each case's recorded outcome depends on, and so which transport behaviour this
-/// module's replay of that case covers. An unknown case is refused rather than skipped.
-fn case_transport(id: &str) -> Result<&'static str, &'static str> {
-    match id {
-        "single-op-retry" => Ok("a retried operation's identical bytes and answer"),
-        "hook-timeout-fallback-freeze" => Ok("a deadline whose late reply is dropped"),
-        "receipt-publish-and-complete" => Ok("an answer and a Magic Context error frame"),
-        "native-cut-applied-and-recovered" => Ok("a lost route that the next call reopens"),
-        "tree-branch-switch" => Ok("opaque Pi entry bytes in both directions"),
-        "forked-session" => Ok("refusal of a session other than the admitted one"),
-        _ => Err("unclassified relay-pi-v1 case"),
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Vectors {
+    schema: String,
+    generator: Value,
+    cases: Vec<Case>,
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Case {
+    id: String,
+    steps: Vec<Step>,
+    expected: Value,
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Step {
+    action: Value,
+    exchanges: Vec<Exchange>,
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Exchange {
+    method: String,
+    request_bytes: String,
+    answer_bytes: String,
+    delivery: String,
+}
+
+/// Who owns each recorded action. Only an adapter pass talks to Magic Context, so only `run`
+/// steps may carry exchanges; every other action is the adapter's or the oracle's own work.
+/// An unknown action is refused rather than treated as an empty exchange list.
+fn action_owner(action: &Value) -> Result<&'static str, &'static str> {
+    match action["kind"].as_str() {
+        Some("bind") if action["harness"] == "pi" => Ok("oracle control: bind the MC session"),
+        Some("run") => Ok("adapter model pass: its Magic Context calls go through the relay"),
+        Some("delivery") => Ok("adapter completeRequest against its saved receipt"),
+        Some("publish") => Ok("oracle-only compartment seeding in the MC store"),
+        Some("native_marker") => Ok("adapter native cut through its journal owner"),
+        Some("fallback_check") => Ok("adapter fallback admission from its saved record"),
+        Some("branch") => Ok("host journal /tree selection"),
+        _ => Err("unclassified relay-pi-v1 action"),
     }
 }
 
-fn expected_keys(id: &str) -> &'static [&'static str] {
-    match id {
+fn expected_keys(id: &str) -> Result<&'static [&'static str], &'static str> {
+    Ok(match id {
         "single-op-retry" => &["hook_calls", "receipt", "wire_sha256"],
         "hook-timeout-fallback-freeze" | "tree-branch-switch" => &["receipt", "wire_sha256"],
         "receipt-publish-and-complete" => &["complete", "headers", "pending"],
-        "native-cut-applied-and-recovered" => {
-            &["appends", "receipt", "recovered", "uncertain", "wire_sha256"]
-        }
+        "native-cut-applied-and-recovered" => &[
+            "appends",
+            "receipt",
+            "recovered",
+            "uncertain",
+            "wire_sha256",
+        ],
         "forked-session" => &["kind", "receipt", "wire_sha256"],
-        _ => &[],
-    }
+        _ => return Err("unclassified relay-pi-v1 case"),
+    })
 }
 
 fn sha256(bytes: &[u8]) -> String {
@@ -73,38 +108,85 @@ fn sha256(bytes: &[u8]) -> String {
         .collect()
 }
 
-#[test]
-fn relay_pi_vectors_are_pinned_and_every_case_is_classified() {
+/// The pinned file, checked before it is parsed, with every case, action, method and delivery
+/// mode classified.
+fn vectors() -> Vectors {
     let bytes = std::fs::read(FIXTURE).unwrap();
     assert_eq!(bytes.len(), SIZE);
     assert_eq!(sha256(&bytes), SHA256, "fixture SHA256 before parsing");
-    let vectors: Value = serde_json::from_slice(&bytes).unwrap();
+    let vectors: Vectors = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(
-        vectors["schema"], "mc-relay-pi/v1",
+        vectors.schema, "mc-relay-pi/v1",
         "unknown schemas are not replayable"
     );
-    assert_eq!(vectors["generator"]["version"], 1);
-    let cases = vectors["cases"].as_array().unwrap();
-    assert_eq!(cases.len(), 6);
-    for case in cases {
-        let id = case["id"].as_str().unwrap();
-        case_transport(id).expect("every case has an explicit transport replay");
-        let object = case.as_object().unwrap();
-        assert_eq!(
-            object.keys().map(String::as_str).collect::<Vec<_>>(),
-            ["expected", "id"],
-            "{id}: exchange bytes appeared; this file can now be replayed byte for byte"
-        );
-        let mut keys: Vec<_> = case["expected"]
+    assert_eq!(vectors.generator["version"], 1);
+    assert_eq!(
+        vectors
+            .cases
+            .iter()
+            .map(|c| c.id.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "single-op-retry",
+            "hook-timeout-fallback-freeze",
+            "receipt-publish-and-complete",
+            "native-cut-applied-and-recovered",
+            "tree-branch-switch",
+            "forked-session"
+        ],
+        "the cases are one ordered session; their order is part of the contract"
+    );
+    for case in &vectors.cases {
+        let mut keys: Vec<_> = case
+            .expected
             .as_object()
             .unwrap()
             .keys()
             .map(String::as_str)
             .collect();
         keys.sort_unstable();
-        assert_eq!(keys, expected_keys(id), "{id}: unclassified expectation");
+        assert_eq!(
+            keys,
+            expected_keys(&case.id).unwrap(),
+            "{}: unclassified expectation",
+            case.id
+        );
+        for step in &case.steps {
+            action_owner(&step.action).expect("every action has an explicit owner");
+            assert!(
+                step.exchanges.is_empty() || step.action["kind"] == "run",
+                "{}: a non-pass action carried Magic Context exchanges",
+                case.id
+            );
+            for exchange in &step.exchanges {
+                assert!(matches!(
+                    exchange.method.as_str(),
+                    "transform.declare"
+                        | "compaction.setup"
+                        | "state_sync"
+                        | "transform.hook"
+                        | "compaction.step"
+                ));
+                assert!(matches!(exchange.delivery.as_str(), "answer" | "timeout"));
+            }
+        }
     }
-    assert!(case_transport("a-new-case").is_err());
+    vectors
+}
+
+#[test]
+fn relay_pi_vectors_are_pinned_and_every_step_is_classified() {
+    let vectors = vectors();
+    let exchanges: usize = vectors
+        .cases
+        .iter()
+        .flat_map(|c| &c.steps)
+        .map(|s| s.exchanges.len())
+        .sum();
+    assert_eq!(exchanges, EXCHANGES);
+    assert!(action_owner(&json!({"kind":"a-new-action"})).is_err());
+    assert!(action_owner(&json!({"kind":"bind","harness":"opencode"})).is_err());
+    assert!(expected_keys("a-new-case").is_err());
 }
 
 /// One scripted Magic Context reply.
@@ -197,10 +279,8 @@ impl Route for McRoute {
 }
 
 pub(crate) fn scope() -> SessionScope {
-    serde_json::from_value(
-        json!({"owner":"reserved:prefrontal-core","ref":"pi-mc-lane","epoch":3}),
-    )
-    .unwrap()
+    serde_json::from_value(json!({"owner":"reserved:prefrontal-core","ref":"pi-mc-lane","epoch":3}))
+        .unwrap()
 }
 
 pub(crate) struct HttpReply {
@@ -273,7 +353,10 @@ pub(crate) fn pi_mc_launch(
     };
     let launch = bridge.launch_with_magic_context(Some(mc.clone())).unwrap();
     launch.select(Lane::Pi, ledger);
-    launch.relay_scope(fake.relay().session(Some(scope()), root.to_owned(), "pi".into()));
+    launch.relay_scope(
+        fake.relay()
+            .session(Some(scope()), root.to_owned(), "pi".into()),
+    );
     (bridge, launch, mc)
 }
 
@@ -337,34 +420,18 @@ impl Endpoint<'_> {
                 ("Content-Type", "application/octet-stream".into()),
                 ("x-thalamus-session", session.into()),
                 ("x-thalamus-request-id", id.into()),
-                ("x-thalamus-project-root", self.root.to_string_lossy().into()),
+                (
+                    "x-thalamus-project-root",
+                    self.root.to_string_lossy().into(),
+                ),
                 ("x-thalamus-deadline-ms", unix_ms(deadline)),
             ],
             body.to_vec(),
         )
         .await
     }
-    async fn cancel(&self, id: &str) -> HttpReply {
-        http(
-            &self.bridge.url,
-            &self.launch.token,
-            "/bridge/v2/mc/cancel",
-            &[
-                ("x-thalamus-session", SESSION.into()),
-                ("x-thalamus-request-id", id.into()),
-            ],
-            vec![],
-        )
-        .await
-    }
 }
 
-fn answered(reply: &HttpReply, source: &str, bytes: &[u8]) {
-    assert_eq!(reply.status, StatusCode::OK);
-    assert_eq!(reply.headers["content-type"], "application/octet-stream");
-    assert_eq!(reply.headers["x-thalamus-mc-source"], source);
-    assert_eq!(reply.body, bytes, "the relay changed Magic Context's bytes");
-}
 fn refused(reply: &HttpReply, code: &str) {
     assert_eq!(reply.status, StatusCode::OK);
     assert_eq!(reply.headers["content-type"], "application/json");
@@ -374,116 +441,113 @@ fn refused(reply: &HttpReply, code: &str) {
     );
 }
 
-/// Opaque Pi-shaped request bytes for one case: a journal entry with CRLF, non-ASCII text and
-/// one byte that is not UTF-8, which the relay must carry without decoding.
-fn pi_request(case: &str, step: usize) -> Vec<u8> {
-    let mut bytes = json!({"method":"transform.hook","params":{"case":case,"step":step,
-        "message":{"id":"9471c07c","type":"message","parentId":null,
-            "message":{"role":"user","content":[{"type":"text","text":"Pi entry \r\n\u{e9}\u{2028}"}]}}}})
-    .to_string()
-    .into_bytes();
-    bytes.push(0xff);
-    bytes
+/// One recorded exchange as the fake Magic Context plays it. ck-mc reports its own refusals in
+/// an Error frame; the oracle that recorded the file writes such an answer as
+/// `{"oracle_error": ...}`, so that answer goes back on the Error-frame path, bytes unchanged.
+fn scripted(exchange: &Exchange) -> Answer {
+    let bytes = exchange.answer_bytes.as_bytes().to_vec();
+    match exchange.delivery.as_str() {
+        "timeout" => Answer::Late(Duration::from_millis(400), bytes),
+        _ if serde_json::from_slice::<Value>(&bytes)
+            .is_ok_and(|a| a.get("oracle_error").is_some()) =>
+        {
+            Answer::Error(bytes)
+        }
+        _ => Answer::Bytes(bytes),
+    }
 }
 
 #[tokio::test]
-async fn relay_pi_cases_replay_their_transport_through_the_module_endpoint() {
+async fn relay_pi_v1_replays_every_exchange_byte_for_byte() {
+    let vectors = vectors();
     let root = tempfile::tempdir().unwrap();
     let fake = Arc::new(FakeMc::default());
     let (_store, ledger) = crate::tests::open(&root.path().join("ledger.db"));
-    let (bridge, launch, _) = pi_mc_launch(root.path(), ledger, root.path().join("host-runner.js"), &fake);
-    let binding = admit(&bridge, &launch).await;
-    assert_eq!(binding["harness"], "pi");
+    let (bridge, launch, _) = pi_mc_launch(
+        root.path(),
+        ledger,
+        root.path().join("host-runner.js"),
+        &fake,
+    );
+    assert_eq!(admit(&bridge, &launch).await["harness"], "pi");
     let endpoint = Endpoint {
         bridge: &bridge,
         launch: &launch,
         root: root.path(),
     };
-    let vectors: Value = serde_json::from_slice(&std::fs::read(FIXTURE).unwrap()).unwrap();
-    let mut exchanges = 0;
-    for (index, case) in vectors["cases"].as_array().unwrap().iter().enumerate() {
-        let id = case["id"].as_str().unwrap();
-        let call = |n: usize| format!("00000000-0000-4000-8000-{:012}", index * 10 + n);
-        let request = pi_request(id, 0);
-        let answer = [b"{\"answer\":\"".as_slice(), id.as_bytes(), b"\"}\r\n\xfe"].concat();
-        let seen_before = fake.seen.lock().unwrap().len();
-        eprintln!("{id}: {}", case_transport(id).unwrap());
-        match id {
-            "single-op-retry" => {
-                for n in 0..2 {
-                    fake.push(Answer::Bytes(answer.clone()));
-                    let reply = endpoint.send(SESSION, &call(n), Duration::from_secs(3), &request).await;
-                    answered(&reply, "answer", &answer);
-                }
-                let seen = fake.seen.lock().unwrap();
-                assert_eq!(seen[seen_before..], [request.clone(), request.clone()]);
-            }
-            "hook-timeout-fallback-freeze" => {
-                fake.push(Answer::Late(Duration::from_millis(400), b"LATE".to_vec()));
-                let reply = endpoint.send(SESSION, &call(0), Duration::from_millis(150), &request).await;
-                refused(&reply, "deadline");
+    let (mut exchanges, mut module_errors, mut timeouts) = (0, 0, 0);
+    // One relay session for all six cases, in file order: they share one Magic Context store.
+    for case in &vectors.cases {
+        for (index, step) in case.steps.iter().enumerate() {
+            eprintln!(
+                "{} step {index}: {} => {}; {} exchanges",
+                case.id,
+                step.action["kind"],
+                action_owner(&step.action).unwrap(),
+                step.exchanges.len()
+            );
+            for exchange in &step.exchanges {
+                let request = exchange.request_bytes.as_bytes();
+                let id = format!("00000000-0000-4000-8000-{exchanges:012}");
+                let answer = scripted(exchange);
+                let late = matches!(answer, Answer::Late(..));
+                let module = matches!(answer, Answer::Error(_));
+                fake.push(answer);
                 let abandoned = fake.abandoned.load(Ordering::SeqCst);
-                tokio::time::sleep(Duration::from_millis(400)).await;
-                assert_eq!(fake.late_ready.load(Ordering::SeqCst), 0, "a late reply was still awaited");
-                assert!(abandoned >= 1, "the relay kept waiting after the deadline");
-                fake.push(Answer::Bytes(answer.clone()));
-                let next = endpoint.send(SESSION, &call(1), Duration::from_secs(3), &request).await;
-                answered(&next, "answer", &answer);
-            }
-            "receipt-publish-and-complete" => {
-                fake.push(Answer::Bytes(answer.clone()));
-                answered(&endpoint.send(SESSION, &call(0), Duration::from_secs(3), &request).await, "answer", &answer);
-                let error = br#"{"code":"receipt_superseded","message":"MC's own words"}"#;
-                fake.push(Answer::Error(error.to_vec()));
-                answered(&endpoint.send(SESSION, &call(1), Duration::from_secs(3), &request).await, "module", error);
-                // A held call cancelled through the endpoint fails as aborted, not as an answer.
-                fake.push(Answer::Hold);
-                let held_id = call(2);
-                let held = endpoint.send(SESSION, &held_id, Duration::from_secs(3), &request);
-                let cancel = async {
-                    // Cancel only once Magic Context holds the call, so the cancel has a target.
-                    while fake.seen.lock().unwrap().len() < seen_before + 3 {
-                        tokio::time::sleep(Duration::from_millis(5)).await;
-                    }
-                    endpoint.cancel(&held_id).await
+                let deadline = if late {
+                    Duration::from_millis(100)
+                } else {
+                    Duration::from_secs(3)
                 };
-                let (held, cancelled) = tokio::join!(held, cancel);
-                assert_eq!(cancelled.status, StatusCode::OK);
-                refused(&held, "aborted");
-            }
-            "native-cut-applied-and-recovered" => {
-                let opens = fake.opened.lock().unwrap().len();
-                fake.push(Answer::Lost);
-                refused(&endpoint.send(SESSION, &call(0), Duration::from_secs(3), &request).await, "relay_unavailable");
-                fake.push(Answer::Bytes(answer.clone()));
-                answered(&endpoint.send(SESSION, &call(1), Duration::from_secs(3), &request).await, "answer", &answer);
-                assert_eq!(fake.opened.lock().unwrap().len(), opens + 1, "the lost route was not reopened");
-            }
-            "tree-branch-switch" => {
-                for step in 0..2 {
-                    let request = pi_request(id, step);
-                    fake.push(Answer::Bytes(request.clone()));
-                    answered(&endpoint.send(SESSION, &call(step), Duration::from_secs(3), &request).await, "answer", &request);
+                let reply = endpoint.send(SESSION, &id, deadline, request).await;
+                let context = format!("{} step {index} {}", case.id, exchange.method);
+                assert_eq!(
+                    fake.seen.lock().unwrap()[exchanges],
+                    request,
+                    "{context}: request bytes changed in transit"
+                );
+                if late {
+                    refused(&reply, "deadline");
+                    assert!(
+                        fake.abandoned.load(Ordering::SeqCst) > abandoned,
+                        "{context}: the relay kept waiting after the deadline"
+                    );
+                    timeouts += 1;
+                } else {
+                    assert_eq!(reply.status, StatusCode::OK, "{context}");
+                    assert_eq!(
+                        reply.headers["x-thalamus-mc-source"],
+                        if module { "module" } else { "answer" },
+                        "{context}: a Magic Context error became a relay error, or the reverse"
+                    );
+                    assert_eq!(
+                        reply.body,
+                        exchange.answer_bytes.as_bytes(),
+                        "{context}: answer bytes changed in transit"
+                    );
+                    module_errors += usize::from(module);
                 }
+                exchanges += 1;
             }
-            "forked-session" => {
-                let reply = endpoint.send("pi-forked-session", &call(0), Duration::from_secs(3), &request).await;
-                assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
-                assert_eq!(fake.seen.lock().unwrap().len(), seen_before, "another session reached Magic Context");
-                fake.push(Answer::Bytes(answer.clone()));
-                answered(&endpoint.send(SESSION, &call(1), Duration::from_secs(3), &request).await, "answer", &answer);
-            }
-            other => panic!("unhandled case {other}"),
         }
-        exchanges += fake.seen.lock().unwrap().len() - seen_before;
     }
-    assert_eq!(exchanges, 12);
-    assert!(fake.script.lock().unwrap().is_empty(), "all scripted answers consumed");
-    for (opened_scope, opened_root, harness, session) in fake.opened.lock().unwrap().iter() {
-        assert_eq!(opened_scope, &scope());
-        assert_eq!(opened_root, root.path());
-        assert_eq!(harness, "pi");
-        assert_eq!(session, SESSION);
-    }
+    assert_eq!((exchanges, module_errors, timeouts), (EXCHANGES, 1, 1));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        fake.late_ready.load(Ordering::SeqCst),
+        0,
+        "the timed-out exchange's late answer was still awaited"
+    );
+    assert!(
+        fake.script.lock().unwrap().is_empty(),
+        "all recorded answers consumed"
+    );
+    let opened = fake.opened.lock().unwrap();
+    assert_eq!(opened.len(), 1, "the session's route was reopened");
+    assert_eq!(
+        opened[0],
+        (scope(), root.path().to_owned(), "pi".into(), SESSION.into())
+    );
+    drop(opened);
     bridge.revoke(&launch);
 }
