@@ -5,6 +5,7 @@ pub mod ledger;
 pub mod liveness;
 pub mod mc_ui;
 pub mod process_identity;
+pub mod session_events;
 
 pub use contract::*;
 pub use ledger::{Ledger, LedgerError, LedgerRefusal};

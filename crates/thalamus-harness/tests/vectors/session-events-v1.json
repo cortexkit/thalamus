@@ -1,0 +1,638 @@
+{
+  "contract": "thalamus-harness session events v1 (docs/harness-session-events.md)",
+  "planted": {
+    "secret": "sk-planted-SECRET-7f3a9c",
+    "text": "please summarise the planted private message",
+    "path": "/home/dev/planted/private-notes.txt",
+    "project_root": "/home/dev/planted-project/"
+  },
+  "vectors": [
+    {
+      "name": "turn_started_strong",
+      "acct": "acme",
+      "kind": "turn_started",
+      "bind": {
+        "harness": "opencode",
+        "project_root": "/home/dev/planted-project/",
+        "session": "ses_01JPLANTED",
+        "scope": {
+          "owner": "reserved:prefrontal-core",
+          "ref": "head-7",
+          "epoch": 3
+        }
+      },
+      "session_ref": "e61613c3d843ef32f2a892c34d4d96dc",
+      "adapter_event": {
+        "session": "thalamus-session-1",
+        "sequence": 11,
+        "quality": "strong",
+        "source": "protocol",
+        "kind": {
+          "event": "turn_started",
+          "turn_id": "turn_01"
+        }
+      },
+      "observation": {
+        "at_ms": 1767225599950
+      },
+      "subject": "ck.acme.event.thalamus-harness.turn_started.v1",
+      "payload": "{\"session_ref\":\"e61613c3d843ef32f2a892c34d4d96dc\",\"scope\":{\"owner\":\"reserved:prefrontal-core\",\"ref\":\"head-7\",\"epoch\":3},\"harness\":\"opencode\",\"seq\":11,\"at_ms\":1767225599950,\"turn_id\":\"turn_01\",\"quality\":\"strong\",\"source\":\"protocol_event\"}"
+    },
+    {
+      "name": "turn_started_weak_heuristic_scope_null",
+      "acct": "acme",
+      "kind": "turn_started",
+      "bind": {
+        "harness": "claude-code",
+        "project_root": "/home/dev/planted-project/",
+        "session": "7c1e2d4a-planted",
+        "scope": null
+      },
+      "session_ref": "f8d309b532e033de02f3ad64ada4b606",
+      "adapter_event": {
+        "session": "thalamus-session-1",
+        "sequence": 7,
+        "quality": "weak",
+        "source": "heuristic",
+        "kind": {
+          "event": "turn_started",
+          "turn_id": "turn_c"
+        }
+      },
+      "observation": {
+        "at_ms": 1767225600050
+      },
+      "subject": "ck.acme.event.thalamus-harness.turn_started.v1",
+      "payload": "{\"session_ref\":\"f8d309b532e033de02f3ad64ada4b606\",\"scope\":null,\"harness\":\"claude-code\",\"seq\":7,\"at_ms\":1767225600050,\"turn_id\":\"turn_c\",\"quality\":\"weak\",\"source\":\"heuristic\"}"
+    },
+    {
+      "name": "turn_ended_completed_strong",
+      "acct": "acme",
+      "kind": "turn_ended",
+      "bind": {
+        "harness": "opencode",
+        "project_root": "/home/dev/planted-project/",
+        "session": "ses_01JPLANTED",
+        "scope": {
+          "owner": "reserved:prefrontal-core",
+          "ref": "head-7",
+          "epoch": 3
+        }
+      },
+      "session_ref": "e61613c3d843ef32f2a892c34d4d96dc",
+      "adapter_event": {
+        "session": "thalamus-session-1",
+        "sequence": 12,
+        "quality": "strong",
+        "source": "protocol",
+        "kind": {
+          "event": "turn_ended",
+          "turn_id": "turn_01",
+          "outcome": "succeeded"
+        }
+      },
+      "observation": {
+        "at_ms": 1767225600000
+      },
+      "subject": "ck.acme.event.thalamus-harness.turn_ended.v1",
+      "payload": "{\"session_ref\":\"e61613c3d843ef32f2a892c34d4d96dc\",\"scope\":{\"owner\":\"reserved:prefrontal-core\",\"ref\":\"head-7\",\"epoch\":3},\"harness\":\"opencode\",\"seq\":12,\"at_ms\":1767225600000,\"turn_id\":\"turn_01\",\"quality\":\"strong\",\"source\":\"protocol_event\",\"outcome\":\"completed\",\"ended_at_ms\":1767225600000}"
+    },
+    {
+      "name": "turn_ended_failed_with_error_class_and_detail",
+      "acct": "acme",
+      "kind": "turn_ended",
+      "bind": {
+        "harness": "codex",
+        "project_root": "/work/project",
+        "session": "thread-0193",
+        "scope": {
+          "owner": "reserved:prefrontal-core",
+          "ref": "head-7",
+          "epoch": 3
+        }
+      },
+      "session_ref": "f908db68413e7bd2f55c7adb36d103e8",
+      "adapter_event": {
+        "session": "thalamus-session-1",
+        "sequence": 30,
+        "quality": "strong",
+        "source": "protocol",
+        "kind": {
+          "event": "turn_ended",
+          "turn_id": "turn_9",
+          "outcome": "failed"
+        }
+      },
+      "observation": {
+        "at_ms": 1767225600005,
+        "error_class": "provider_quota",
+        "detail": "http_429"
+      },
+      "subject": "ck.acme.event.thalamus-harness.turn_ended.v1",
+      "payload": "{\"session_ref\":\"f908db68413e7bd2f55c7adb36d103e8\",\"scope\":{\"owner\":\"reserved:prefrontal-core\",\"ref\":\"head-7\",\"epoch\":3},\"harness\":\"codex\",\"seq\":30,\"at_ms\":1767225600005,\"turn_id\":\"turn_9\",\"quality\":\"strong\",\"source\":\"protocol_event\",\"outcome\":\"failed\",\"ended_at_ms\":1767225600005,\"error_class\":\"provider_quota\",\"detail\":\"http_429\"}"
+    },
+    {
+      "name": "turn_ended_failed_without_known_class_is_unknown",
+      "acct": "acme",
+      "kind": "turn_ended",
+      "bind": {
+        "harness": "pi",
+        "project_root": "/work/project",
+        "session": "pi-session-42",
+        "scope": null
+      },
+      "session_ref": "1a947ea32397962c463140b13e7f7cfe",
+      "adapter_event": {
+        "session": "thalamus-session-1",
+        "sequence": 3,
+        "quality": "strong",
+        "source": "protocol",
+        "kind": {
+          "event": "turn_ended",
+          "turn_id": "turn_p",
+          "outcome": "failed"
+        }
+      },
+      "observation": {
+        "at_ms": 1767225600007
+      },
+      "subject": "ck.acme.event.thalamus-harness.turn_ended.v1",
+      "payload": "{\"session_ref\":\"1a947ea32397962c463140b13e7f7cfe\",\"scope\":null,\"harness\":\"pi\",\"seq\":3,\"at_ms\":1767225600007,\"turn_id\":\"turn_p\",\"quality\":\"strong\",\"source\":\"protocol_event\",\"outcome\":\"failed\",\"ended_at_ms\":1767225600007,\"error_class\":\"unknown\"}"
+    },
+    {
+      "name": "turn_ended_stopped_drops_error_class_and_detail",
+      "acct": "acme",
+      "kind": "turn_ended",
+      "bind": {
+        "harness": "codex",
+        "project_root": "/work/project",
+        "session": "thread-0193",
+        "scope": {
+          "owner": "reserved:prefrontal-core",
+          "ref": "head-7",
+          "epoch": 3
+        }
+      },
+      "session_ref": "f908db68413e7bd2f55c7adb36d103e8",
+      "adapter_event": {
+        "session": "thalamus-session-1",
+        "sequence": 31,
+        "quality": "strong",
+        "source": "protocol",
+        "kind": {
+          "event": "turn_ended",
+          "turn_id": "turn_10",
+          "outcome": "interrupted"
+        }
+      },
+      "observation": {
+        "at_ms": 1767225600006,
+        "error_class": "transport",
+        "detail": "reset"
+      },
+      "subject": "ck.acme.event.thalamus-harness.turn_ended.v1",
+      "payload": "{\"session_ref\":\"f908db68413e7bd2f55c7adb36d103e8\",\"scope\":{\"owner\":\"reserved:prefrontal-core\",\"ref\":\"head-7\",\"epoch\":3},\"harness\":\"codex\",\"seq\":31,\"at_ms\":1767225600006,\"turn_id\":\"turn_10\",\"quality\":\"strong\",\"source\":\"protocol_event\",\"outcome\":\"stopped\",\"ended_at_ms\":1767225600006}"
+    },
+    {
+      "name": "turn_ended_weak_uses_reconciled_outcome_scope_null",
+      "acct": "acme",
+      "kind": "turn_ended",
+      "bind": {
+        "harness": "claude-code",
+        "project_root": "/home/dev/planted-project/",
+        "session": "7c1e2d4a-planted",
+        "scope": null
+      },
+      "session_ref": "f8d309b532e033de02f3ad64ada4b606",
+      "adapter_event": {
+        "session": "thalamus-session-1",
+        "sequence": 8,
+        "quality": "weak",
+        "source": "heuristic",
+        "kind": {
+          "event": "turn_ended",
+          "turn_id": "turn_c",
+          "outcome": "succeeded"
+        }
+      },
+      "observation": {
+        "at_ms": 1767225600900,
+        "ended_at_ms": 1767225600100,
+        "reconciled_outcome": "interrupted"
+      },
+      "subject": "ck.acme.event.thalamus-harness.turn_ended.v1",
+      "payload": "{\"session_ref\":\"f8d309b532e033de02f3ad64ada4b606\",\"scope\":null,\"harness\":\"claude-code\",\"seq\":8,\"at_ms\":1767225600900,\"turn_id\":\"turn_c\",\"quality\":\"weak\",\"source\":\"heuristic\",\"outcome\":\"stopped\",\"ended_at_ms\":1767225600100}"
+    },
+    {
+      "name": "turn_ended_weak_without_reconciled_outcome_not_emitted",
+      "acct": "acme",
+      "kind": "turn_ended",
+      "bind": {
+        "harness": "claude-code",
+        "project_root": "/home/dev/planted-project/",
+        "session": "7c1e2d4a-planted",
+        "scope": null
+      },
+      "session_ref": "f8d309b532e033de02f3ad64ada4b606",
+      "adapter_event": {
+        "session": "thalamus-session-1",
+        "sequence": 9,
+        "quality": "weak",
+        "source": "hook",
+        "kind": {
+          "event": "turn_ended",
+          "turn_id": "turn_d",
+          "outcome": "succeeded"
+        }
+      },
+      "observation": {
+        "at_ms": 1767225600950
+      },
+      "subject": "ck.acme.event.thalamus-harness.turn_ended.v1",
+      "payload": null
+    },
+    {
+      "name": "turn_ended_none_quality_without_reconciled_outcome_not_emitted",
+      "acct": "acme",
+      "kind": "turn_ended",
+      "bind": {
+        "harness": "opencode",
+        "project_root": "/home/dev/planted-project/",
+        "session": "ses_01JPLANTED",
+        "scope": {
+          "owner": "reserved:prefrontal-core",
+          "ref": "head-7",
+          "epoch": 3
+        }
+      },
+      "session_ref": "e61613c3d843ef32f2a892c34d4d96dc",
+      "adapter_event": {
+        "session": "thalamus-session-1",
+        "sequence": 10,
+        "quality": "none",
+        "source": "heuristic",
+        "kind": {
+          "event": "turn_ended",
+          "turn_id": "turn_e",
+          "outcome": "failed"
+        }
+      },
+      "observation": {
+        "at_ms": 1767225600960,
+        "error_class": "auth"
+      },
+      "subject": "ck.acme.event.thalamus-harness.turn_ended.v1",
+      "payload": null
+    },
+    {
+      "name": "idle_scope_null",
+      "acct": "acme",
+      "kind": "idle",
+      "bind": {
+        "harness": "pi",
+        "project_root": "/work/project",
+        "session": "pi-session-42",
+        "scope": null
+      },
+      "session_ref": "1a947ea32397962c463140b13e7f7cfe",
+      "adapter_event": {
+        "session": "thalamus-session-1",
+        "sequence": 4,
+        "quality": "strong",
+        "source": "protocol",
+        "kind": {
+          "event": "idle"
+        }
+      },
+      "observation": {
+        "at_ms": 1767225600010
+      },
+      "subject": "ck.acme.event.thalamus-harness.idle.v1",
+      "payload": "{\"session_ref\":\"1a947ea32397962c463140b13e7f7cfe\",\"scope\":null,\"harness\":\"pi\",\"seq\":4,\"at_ms\":1767225600010,\"quality\":\"strong\",\"source\":\"protocol_event\"}"
+    },
+    {
+      "name": "idle_weak_wire",
+      "acct": "acme",
+      "kind": "idle",
+      "bind": {
+        "harness": "opencode",
+        "project_root": "/home/dev/planted-project/",
+        "session": "ses_01JPLANTED",
+        "scope": {
+          "owner": "reserved:prefrontal-core",
+          "ref": "head-7",
+          "epoch": 3
+        }
+      },
+      "session_ref": "e61613c3d843ef32f2a892c34d4d96dc",
+      "adapter_event": {
+        "session": "thalamus-session-1",
+        "sequence": 13,
+        "quality": "weak",
+        "source": "wire",
+        "kind": {
+          "event": "idle"
+        }
+      },
+      "observation": {
+        "at_ms": 1767225600011
+      },
+      "subject": "ck.acme.event.thalamus-harness.idle.v1",
+      "payload": "{\"session_ref\":\"e61613c3d843ef32f2a892c34d4d96dc\",\"scope\":{\"owner\":\"reserved:prefrontal-core\",\"ref\":\"head-7\",\"epoch\":3},\"harness\":\"opencode\",\"seq\":13,\"at_ms\":1767225600011,\"quality\":\"weak\",\"source\":\"wire\"}"
+    },
+    {
+      "name": "host_exited_free_text_reason_becomes_unknown",
+      "acct": "acme",
+      "kind": "host_exited",
+      "bind": {
+        "harness": "pi",
+        "project_root": "/work/project",
+        "session": "pi-session-42",
+        "scope": null
+      },
+      "session_ref": "1a947ea32397962c463140b13e7f7cfe",
+      "adapter_event": {
+        "session": "thalamus-session-1",
+        "sequence": 6,
+        "quality": "strong",
+        "source": "protocol",
+        "kind": {
+          "event": "host_exited",
+          "reason": "please summarise the planted private message at /home/dev/planted/private-notes.txt: sk-planted-SECRET-7f3a9c"
+        }
+      },
+      "observation": {
+        "at_ms": 1767225600030
+      },
+      "subject": "ck.acme.event.thalamus-harness.host_exited.v1",
+      "payload": "{\"session_ref\":\"1a947ea32397962c463140b13e7f7cfe\",\"scope\":null,\"harness\":\"pi\",\"seq\":6,\"at_ms\":1767225600030,\"reason\":\"unknown\"}"
+    },
+    {
+      "name": "host_exited_typed_reason",
+      "acct": "acme",
+      "kind": "host_exited",
+      "bind": {
+        "harness": "codex",
+        "project_root": "/work/project",
+        "session": "thread-0193",
+        "scope": {
+          "owner": "reserved:prefrontal-core",
+          "ref": "head-7",
+          "epoch": 3
+        }
+      },
+      "session_ref": "f908db68413e7bd2f55c7adb36d103e8",
+      "adapter_event": {
+        "session": "thalamus-session-1",
+        "sequence": 32,
+        "quality": "strong",
+        "source": "protocol",
+        "kind": {
+          "event": "host_exited",
+          "reason": "Codex process is not running"
+        }
+      },
+      "observation": {
+        "at_ms": 1767225600031,
+        "exit_reason": "stopped"
+      },
+      "subject": "ck.acme.event.thalamus-harness.host_exited.v1",
+      "payload": "{\"session_ref\":\"f908db68413e7bd2f55c7adb36d103e8\",\"scope\":{\"owner\":\"reserved:prefrontal-core\",\"ref\":\"head-7\",\"epoch\":3},\"harness\":\"codex\",\"seq\":32,\"at_ms\":1767225600031,\"reason\":\"stopped\"}"
+    },
+    {
+      "name": "host_exited_attach_failed_with_error",
+      "acct": "acme",
+      "kind": "host_exited",
+      "bind": {
+        "harness": "opencode",
+        "project_root": "/home/dev/planted-project/",
+        "session": "ses_01JPLANTED",
+        "scope": {
+          "owner": "reserved:prefrontal-core",
+          "ref": "head-7",
+          "epoch": 3
+        }
+      },
+      "session_ref": "e61613c3d843ef32f2a892c34d4d96dc",
+      "adapter_event": {
+        "session": "thalamus-session-1",
+        "sequence": 1,
+        "quality": "strong",
+        "source": "protocol",
+        "kind": {
+          "event": "host_exited",
+          "reason": "attach refused: sk-planted-SECRET-7f3a9c"
+        }
+      },
+      "observation": {
+        "at_ms": 1767225600032,
+        "exit_reason": "attach_failed",
+        "error_class": "auth",
+        "detail": "token_rejected"
+      },
+      "subject": "ck.acme.event.thalamus-harness.host_exited.v1",
+      "payload": "{\"session_ref\":\"e61613c3d843ef32f2a892c34d4d96dc\",\"scope\":{\"owner\":\"reserved:prefrontal-core\",\"ref\":\"head-7\",\"epoch\":3},\"harness\":\"opencode\",\"seq\":1,\"at_ms\":1767225600032,\"reason\":\"attach_failed\",\"error_class\":\"auth\",\"detail\":\"token_rejected\"}"
+    },
+    {
+      "name": "tool_started_not_published",
+      "acct": "acme",
+      "kind": null,
+      "bind": {
+        "harness": "opencode",
+        "project_root": "/home/dev/planted-project/",
+        "session": "ses_01JPLANTED",
+        "scope": {
+          "owner": "reserved:prefrontal-core",
+          "ref": "head-7",
+          "epoch": 3
+        }
+      },
+      "session_ref": "e61613c3d843ef32f2a892c34d4d96dc",
+      "adapter_event": {
+        "session": "thalamus-session-1",
+        "sequence": 15,
+        "quality": "strong",
+        "source": "hook",
+        "kind": {
+          "event": "tool_started",
+          "call_id": "call_1",
+          "tool": "bash /home/dev/planted/private-notes.txt sk-planted-SECRET-7f3a9c"
+        }
+      },
+      "observation": {
+        "at_ms": 1767225600040
+      },
+      "subject": null,
+      "payload": null
+    },
+    {
+      "name": "message_appended_not_published",
+      "acct": "acme",
+      "kind": null,
+      "bind": {
+        "harness": "opencode",
+        "project_root": "/home/dev/planted-project/",
+        "session": "ses_01JPLANTED",
+        "scope": {
+          "owner": "reserved:prefrontal-core",
+          "ref": "head-7",
+          "epoch": 3
+        }
+      },
+      "session_ref": "e61613c3d843ef32f2a892c34d4d96dc",
+      "adapter_event": {
+        "session": "thalamus-session-1",
+        "sequence": 16,
+        "quality": "strong",
+        "source": "wire",
+        "kind": {
+          "event": "message_appended",
+          "message_id": "please summarise the planted private message",
+          "usage": null
+        }
+      },
+      "observation": {
+        "at_ms": 1767225600041
+      },
+      "subject": null,
+      "payload": null
+    }
+  ],
+  "refused": [
+    {
+      "name": "unknown_field_turn_started_outcome",
+      "kind": "turn_started",
+      "payload": "{\"session_ref\":\"e61613c3d843ef32f2a892c34d4d96dc\",\"scope\":{\"owner\":\"reserved:prefrontal-core\",\"ref\":\"head-7\",\"epoch\":3},\"harness\":\"opencode\",\"seq\":11,\"at_ms\":1767225599950,\"turn_id\":\"turn_01\",\"quality\":\"strong\",\"source\":\"protocol_event\",\"outcome\":\"completed\"}"
+    },
+    {
+      "name": "unknown_field_turn_ended_text",
+      "kind": "turn_ended",
+      "payload": "{\"session_ref\":\"e61613c3d843ef32f2a892c34d4d96dc\",\"scope\":{\"owner\":\"reserved:prefrontal-core\",\"ref\":\"head-7\",\"epoch\":3},\"harness\":\"opencode\",\"seq\":12,\"at_ms\":1767225600000,\"turn_id\":\"turn_01\",\"quality\":\"strong\",\"source\":\"protocol_event\",\"outcome\":\"completed\",\"ended_at_ms\":1767225600000,\"text\":\"please summarise the planted private message\"}"
+    },
+    {
+      "name": "unknown_field_idle",
+      "kind": "idle",
+      "payload": "{\"session_ref\":\"1a947ea32397962c463140b13e7f7cfe\",\"scope\":null,\"harness\":\"pi\",\"seq\":4,\"at_ms\":1767225600010,\"quality\":\"strong\",\"source\":\"protocol_event\",\"extra\":1}"
+    },
+    {
+      "name": "unknown_field_host_exited_message",
+      "kind": "host_exited",
+      "payload": "{\"session_ref\":\"f908db68413e7bd2f55c7adb36d103e8\",\"scope\":{\"owner\":\"reserved:prefrontal-core\",\"ref\":\"head-7\",\"epoch\":3},\"harness\":\"codex\",\"seq\":32,\"at_ms\":1767225600031,\"reason\":\"stopped\",\"message\":\"please summarise the planted private message\"}"
+    },
+    {
+      "name": "unknown_field_in_scope",
+      "kind": "turn_ended",
+      "payload": "{\"session_ref\":\"e61613c3d843ef32f2a892c34d4d96dc\",\"scope\":{\"owner\":\"reserved:prefrontal-core\",\"ref\":\"head-7\",\"epoch\":3,\"agent_id\":\"a\"},\"harness\":\"opencode\",\"seq\":12,\"at_ms\":1767225600000,\"turn_id\":\"turn_01\",\"quality\":\"strong\",\"source\":\"protocol_event\",\"outcome\":\"completed\",\"ended_at_ms\":1767225600000}"
+    },
+    {
+      "name": "unknown_harness",
+      "kind": "idle",
+      "payload": "{\"session_ref\":\"1a947ea32397962c463140b13e7f7cfe\",\"scope\":null,\"harness\":\"mcp:opencode\",\"seq\":4,\"at_ms\":1767225600010,\"quality\":\"strong\",\"source\":\"protocol_event\"}"
+    },
+    {
+      "name": "unknown_outcome",
+      "kind": "turn_ended",
+      "payload": "{\"session_ref\":\"e61613c3d843ef32f2a892c34d4d96dc\",\"scope\":{\"owner\":\"reserved:prefrontal-core\",\"ref\":\"head-7\",\"epoch\":3},\"harness\":\"opencode\",\"seq\":12,\"at_ms\":1767225600000,\"turn_id\":\"turn_01\",\"quality\":\"strong\",\"source\":\"protocol_event\",\"outcome\":\"succeeded\",\"ended_at_ms\":1767225600000}"
+    },
+    {
+      "name": "unknown_quality",
+      "kind": "turn_started",
+      "payload": "{\"session_ref\":\"e61613c3d843ef32f2a892c34d4d96dc\",\"scope\":{\"owner\":\"reserved:prefrontal-core\",\"ref\":\"head-7\",\"epoch\":3},\"harness\":\"opencode\",\"seq\":11,\"at_ms\":1767225599950,\"turn_id\":\"turn_01\",\"quality\":\"medium\",\"source\":\"protocol_event\"}"
+    },
+    {
+      "name": "unknown_source",
+      "kind": "idle",
+      "payload": "{\"session_ref\":\"1a947ea32397962c463140b13e7f7cfe\",\"scope\":null,\"harness\":\"pi\",\"seq\":4,\"at_ms\":1767225600010,\"quality\":\"strong\",\"source\":\"protocol\"}"
+    },
+    {
+      "name": "unknown_turn_error_class",
+      "kind": "turn_ended",
+      "payload": "{\"session_ref\":\"f908db68413e7bd2f55c7adb36d103e8\",\"scope\":{\"owner\":\"reserved:prefrontal-core\",\"ref\":\"head-7\",\"epoch\":3},\"harness\":\"codex\",\"seq\":30,\"at_ms\":1767225600005,\"turn_id\":\"turn_9\",\"quality\":\"strong\",\"source\":\"protocol_event\",\"outcome\":\"failed\",\"ended_at_ms\":1767225600005,\"error_class\":\"overloaded\",\"detail\":\"http_429\"}"
+    },
+    {
+      "name": "unknown_host_error_class",
+      "kind": "host_exited",
+      "payload": "{\"session_ref\":\"e61613c3d843ef32f2a892c34d4d96dc\",\"scope\":{\"owner\":\"reserved:prefrontal-core\",\"ref\":\"head-7\",\"epoch\":3},\"harness\":\"opencode\",\"seq\":1,\"at_ms\":1767225600032,\"reason\":\"attach_failed\",\"error_class\":\"rate_limited\",\"detail\":\"token_rejected\"}"
+    },
+    {
+      "name": "unknown_exit_reason",
+      "kind": "host_exited",
+      "payload": "{\"session_ref\":\"f908db68413e7bd2f55c7adb36d103e8\",\"scope\":{\"owner\":\"reserved:prefrontal-core\",\"ref\":\"head-7\",\"epoch\":3},\"harness\":\"codex\",\"seq\":32,\"at_ms\":1767225600031,\"reason\":\"crashed\"}"
+    },
+    {
+      "name": "missing_scope",
+      "kind": "idle",
+      "payload": "{\"session_ref\":\"1a947ea32397962c463140b13e7f7cfe\",\"harness\":\"pi\",\"seq\":4,\"at_ms\":1767225600010,\"quality\":\"strong\",\"source\":\"protocol_event\"}"
+    },
+    {
+      "name": "missing_seq",
+      "kind": "host_exited",
+      "payload": "{\"session_ref\":\"f908db68413e7bd2f55c7adb36d103e8\",\"scope\":{\"owner\":\"reserved:prefrontal-core\",\"ref\":\"head-7\",\"epoch\":3},\"harness\":\"codex\",\"at_ms\":1767225600031,\"reason\":\"stopped\"}"
+    },
+    {
+      "name": "missing_turn_id",
+      "kind": "turn_started",
+      "payload": "{\"session_ref\":\"e61613c3d843ef32f2a892c34d4d96dc\",\"scope\":{\"owner\":\"reserved:prefrontal-core\",\"ref\":\"head-7\",\"epoch\":3},\"harness\":\"opencode\",\"seq\":11,\"at_ms\":1767225599950,\"quality\":\"strong\",\"source\":\"protocol_event\"}"
+    },
+    {
+      "name": "failed_turn_without_error_class",
+      "kind": "turn_ended",
+      "payload": "{\"session_ref\":\"f908db68413e7bd2f55c7adb36d103e8\",\"scope\":{\"owner\":\"reserved:prefrontal-core\",\"ref\":\"head-7\",\"epoch\":3},\"harness\":\"codex\",\"seq\":30,\"at_ms\":1767225600005,\"turn_id\":\"turn_9\",\"quality\":\"strong\",\"source\":\"protocol_event\",\"outcome\":\"failed\",\"ended_at_ms\":1767225600005,\"detail\":\"http_429\"}"
+    },
+    {
+      "name": "error_class_on_completed_turn",
+      "kind": "turn_ended",
+      "payload": "{\"session_ref\":\"e61613c3d843ef32f2a892c34d4d96dc\",\"scope\":{\"owner\":\"reserved:prefrontal-core\",\"ref\":\"head-7\",\"epoch\":3},\"harness\":\"opencode\",\"seq\":12,\"at_ms\":1767225600000,\"turn_id\":\"turn_01\",\"quality\":\"strong\",\"source\":\"protocol_event\",\"outcome\":\"completed\",\"ended_at_ms\":1767225600000,\"error_class\":\"auth\"}"
+    },
+    {
+      "name": "detail_on_completed_turn",
+      "kind": "turn_ended",
+      "payload": "{\"session_ref\":\"e61613c3d843ef32f2a892c34d4d96dc\",\"scope\":{\"owner\":\"reserved:prefrontal-core\",\"ref\":\"head-7\",\"epoch\":3},\"harness\":\"opencode\",\"seq\":12,\"at_ms\":1767225600000,\"turn_id\":\"turn_01\",\"quality\":\"strong\",\"source\":\"protocol_event\",\"outcome\":\"completed\",\"ended_at_ms\":1767225600000,\"detail\":\"http_429\"}"
+    },
+    {
+      "name": "detail_short_free_text",
+      "kind": "turn_ended",
+      "payload": "{\"session_ref\":\"f908db68413e7bd2f55c7adb36d103e8\",\"scope\":{\"owner\":\"reserved:prefrontal-core\",\"ref\":\"head-7\",\"epoch\":3},\"harness\":\"codex\",\"seq\":30,\"at_ms\":1767225600005,\"turn_id\":\"turn_9\",\"quality\":\"strong\",\"source\":\"protocol_event\",\"outcome\":\"failed\",\"ended_at_ms\":1767225600005,\"error_class\":\"provider_quota\",\"detail\":\"quota hit\"}"
+    },
+    {
+      "name": "detail_short_path",
+      "kind": "host_exited",
+      "payload": "{\"session_ref\":\"e61613c3d843ef32f2a892c34d4d96dc\",\"scope\":{\"owner\":\"reserved:prefrontal-core\",\"ref\":\"head-7\",\"epoch\":3},\"harness\":\"opencode\",\"seq\":1,\"at_ms\":1767225600032,\"reason\":\"attach_failed\",\"error_class\":\"auth\",\"detail\":\"/etc/passwd\"}"
+    },
+    {
+      "name": "detail_uppercase",
+      "kind": "turn_ended",
+      "payload": "{\"session_ref\":\"f908db68413e7bd2f55c7adb36d103e8\",\"scope\":{\"owner\":\"reserved:prefrontal-core\",\"ref\":\"head-7\",\"epoch\":3},\"harness\":\"codex\",\"seq\":30,\"at_ms\":1767225600005,\"turn_id\":\"turn_9\",\"quality\":\"strong\",\"source\":\"protocol_event\",\"outcome\":\"failed\",\"ended_at_ms\":1767225600005,\"error_class\":\"provider_quota\",\"detail\":\"HTTP_429\"}"
+    },
+    {
+      "name": "detail_free_text",
+      "kind": "host_exited",
+      "payload": "{\"session_ref\":\"e61613c3d843ef32f2a892c34d4d96dc\",\"scope\":{\"owner\":\"reserved:prefrontal-core\",\"ref\":\"head-7\",\"epoch\":3},\"harness\":\"opencode\",\"seq\":1,\"at_ms\":1767225600032,\"reason\":\"attach_failed\",\"error_class\":\"auth\",\"detail\":\"upstream said: sk-planted-SECRET-7f3a9c please summarise the planted private message\"}"
+    },
+    {
+      "name": "detail_too_long",
+      "kind": "turn_ended",
+      "payload": "{\"session_ref\":\"f908db68413e7bd2f55c7adb36d103e8\",\"scope\":{\"owner\":\"reserved:prefrontal-core\",\"ref\":\"head-7\",\"epoch\":3},\"harness\":\"codex\",\"seq\":30,\"at_ms\":1767225600005,\"turn_id\":\"turn_9\",\"quality\":\"strong\",\"source\":\"protocol_event\",\"outcome\":\"failed\",\"ended_at_ms\":1767225600005,\"error_class\":\"provider_quota\",\"detail\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"
+    },
+    {
+      "name": "detail_empty",
+      "kind": "host_exited",
+      "payload": "{\"session_ref\":\"e61613c3d843ef32f2a892c34d4d96dc\",\"scope\":{\"owner\":\"reserved:prefrontal-core\",\"ref\":\"head-7\",\"epoch\":3},\"harness\":\"opencode\",\"seq\":1,\"at_ms\":1767225600032,\"reason\":\"attach_failed\",\"error_class\":\"auth\",\"detail\":\"\"}"
+    },
+    {
+      "name": "session_ref_uppercase",
+      "kind": "idle",
+      "payload": "{\"session_ref\":\"1A947EA32397962C463140B13E7F7CFE\",\"scope\":null,\"harness\":\"pi\",\"seq\":4,\"at_ms\":1767225600010,\"quality\":\"strong\",\"source\":\"protocol_event\"}"
+    },
+    {
+      "name": "session_ref_raw_session_id",
+      "kind": "idle",
+      "payload": "{\"session_ref\":\"pi-session-42\",\"scope\":null,\"harness\":\"pi\",\"seq\":4,\"at_ms\":1767225600010,\"quality\":\"strong\",\"source\":\"protocol_event\"}"
+    },
+    {
+      "name": "negative_seq",
+      "kind": "idle",
+      "payload": "{\"session_ref\":\"1a947ea32397962c463140b13e7f7cfe\",\"scope\":null,\"harness\":\"pi\",\"seq\":-1,\"at_ms\":1767225600010,\"quality\":\"strong\",\"source\":\"protocol_event\"}"
+    }
+  ]
+}
