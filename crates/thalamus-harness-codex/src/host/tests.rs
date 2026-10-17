@@ -248,7 +248,8 @@ fn real_codex_private_host() {
     let binary = std::env::var_os("THALAMUS_CODEX_BIN")
         .expect("set THALAMUS_CODEX_BIN to the pinned installed Codex executable");
     let provider = Provider::start();
-    // TMPDIR, so a sandboxed shell can run it; its ancestors are audited like any root.
+    // Scratch lives under TMPDIR rather than a fixed /tmp path, which a sandboxed shell
+    // may not be allowed to write; the root's ancestors are audited like any root.
     let temp = tempfile::tempdir().unwrap();
     let config = SealedConfig::create(&temp.path().join("sealed"), &provider.url).unwrap();
     let mut host = Host::launch(Path::new(&binary), config, Duration::from_secs(20)).unwrap();
@@ -367,8 +368,9 @@ for line in sys.stdin:
 }
 
 /// A scripted app-server: `results` maps a method to its result, `errors` to a JSON-RPC
-/// error object, and a request for `exit_on` makes it exit without answering. The audit
-/// replies are the clean fixtures for this root.
+/// error object, and a request for `exit_on` makes it exit without answering. Its
+/// `config/read` and `skills/list` replies are the clean audit fixtures
+/// (`effective-clean.json`), pointed at this sealed root.
 #[cfg(unix)]
 fn scripted_host(temp: &Path, results: Value, errors: Value, exit_on: &str) -> Host {
     use std::os::unix::fs::PermissionsExt;

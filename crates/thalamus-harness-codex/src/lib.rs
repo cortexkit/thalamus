@@ -5,8 +5,8 @@
 //! extra skills, instructions and rules. The runner tracks message delivery in the
 //! shared harness receipt ledger, but nothing registers its sessions with the module
 //! yet. The transcript reader reads Codex's own rollout files. This crate does not supply
-gateway credentials or replace
-//! every native tool. Those features require separate module integrations.
+//! gateway credentials or replace every native tool. Those features require separate
+//! module integrations.
 
 pub mod config;
 pub mod host;

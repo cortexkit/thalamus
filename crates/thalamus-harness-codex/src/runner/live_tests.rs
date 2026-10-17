@@ -187,7 +187,8 @@ fn real_codex_runner_send_steer_queue_and_interrupt() {
     let binary = std::env::var_os("THALAMUS_CODEX_BIN")
         .expect("set THALAMUS_CODEX_BIN to the pinned installed Codex executable");
     let provider = Provider::start();
-    // TMPDIR, so a sandboxed shell can run it; its ancestors are audited like any root.
+    // Scratch lives under TMPDIR rather than a fixed /tmp path, which a sandboxed shell
+    // may not be allowed to write; the root's ancestors are audited like any root.
     let temp = tempfile::tempdir().unwrap();
     let (_store, ledger) = open_ledger(&temp.path().join("ledger.sqlite"));
     let launcher = Arc::new(HostLauncher::new(

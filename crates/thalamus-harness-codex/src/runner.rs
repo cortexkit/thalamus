@@ -343,7 +343,7 @@ impl Runner {
 
     /// `active` from a turn's start to its correlated terminal event, `idle` after,
     /// `lapsed` when a running turn sent nothing within `turn_event_timeout`, `gone` once
-    /// the process is.
+    /// the process has exited or been stopped.
     pub fn liveness(&self, handle: &SessionHandle) -> Result<Option<LivenessFact>, RunnerError> {
         let session = self.session(handle)?;
         let state = lock(&session);

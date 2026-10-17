@@ -162,7 +162,8 @@ impl Runner {
             match reply {
                 // A refusal means the turn had already ended; its terminal event decides.
                 Ok(_) | Err(CallError::Rejected { .. } | CallError::Refused(_)) => {}
-                // Not proof of interruption; nothing is withdrawn.
+                // Losing the process does not prove the turn was interrupted, so nothing is
+                // withdrawn.
                 Err(error @ (CallError::Unavailable(_) | CallError::Uncertain(_))) => {
                     self.host_gone(state, error.reason())?;
                     return Err(RunnerError::Transport);
