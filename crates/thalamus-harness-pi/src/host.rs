@@ -939,14 +939,9 @@ fn abandon(mut child: Child, stdin: Option<Box<dyn StdinHandle>>, cause: HostErr
 }
 
 fn signal_group(pid: u32, signal: i32) -> Result<bool, HostError> {
-    if unsafe { libc::killpg(pid as i32, signal) } != 0 {
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() == Some(libc::ESRCH) {
-            return Ok(false);
-        }
-        return Err(error.into());
-    }
-    Ok(true)
+    Ok(thalamus_harness::process_identity::signal_owned_group(
+        pid, signal,
+    )?)
 }
 
 /// A pipe holding exactly the token, write end already closed; returns the read end. A

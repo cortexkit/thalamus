@@ -161,19 +161,37 @@ pub fn signal_checked(recorded: &ProcessIdentity, signal: i32) -> Result<bool, I
     verify_recorded(recorded, &current, current_uid()?)?;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        if unsafe { libc::kill(-(recorded.group as i32), signal) } != 0 {
-            let error = io::Error::last_os_error();
-            if error.raw_os_error() == Some(libc::ESRCH) {
-                return Ok(false);
-            }
-            return Err(error.into());
-        }
-        Ok(true)
+        Ok(signal_owned_group(recorded.group, signal)?)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = signal;
         Err(IdentityError::UnsupportedPlatform)
+    }
+}
+
+/// Signals a process group that this user's own child leads. `Ok(false)` means no member was
+/// left to signal.
+///
+/// Besides ESRCH (the group no longer exists), macOS answers EPERM when every member of the
+/// group has exited but the leader is not yet reaped, which is exactly the state an owner
+/// keeps on purpose so the PID and group number can't be reused. A group of our own processes
+/// can't otherwise refuse us, so on macOS EPERM also means nothing is left. Linux signals a
+/// zombie-only group successfully, so it never takes that branch.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn signal_owned_group(group: u32, signal: i32) -> io::Result<bool> {
+    if group == 0 || group > i32::MAX as u32 {
+        return Err(io::Error::other("invalid process group"));
+    }
+    if unsafe { libc::kill(-(group as i32), signal) } == 0 {
+        return Ok(true);
+    }
+    let error = io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::ESRCH) => Ok(false),
+        #[cfg(target_os = "macos")]
+        Some(libc::EPERM) => Ok(false),
+        _ => Err(error),
     }
 }
 

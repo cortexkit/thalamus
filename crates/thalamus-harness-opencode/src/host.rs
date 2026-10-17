@@ -1061,13 +1061,7 @@ fn prepare_spawn_inner(
 fn reap_uninventoried_child(child: &mut Child) -> Result<(), HostError> {
     // The unreaped Child reserves its PID and its private group number, even if the
     // initial kernel identity read failed. Never use this exception for ledger recovery.
-    let signalled = unsafe { libc::killpg(child.id() as i32, libc::SIGKILL) };
-    if signalled != 0 {
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() != Some(libc::ESRCH) {
-            return Err(error.into());
-        }
-    }
+    thalamus_harness::process_identity::signal_owned_group(child.id(), libc::SIGKILL)?;
     child.wait()?;
     Ok(())
 }

@@ -370,14 +370,9 @@ fn reserved_group_signal(group: u32, signal: i32) -> Result<()> {
     }
     #[cfg(unix)]
     {
-        if unsafe { libc::kill(-(group as i32), signal) } == 0 {
-            return Ok(());
-        }
-        let error = std::io::Error::last_os_error();
-        if error.raw_os_error() == Some(libc::ESRCH) {
-            return Ok(());
-        }
-        Err(error.to_string())
+        identity::signal_owned_group(group, signal)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
     #[cfg(not(unix))]
     {

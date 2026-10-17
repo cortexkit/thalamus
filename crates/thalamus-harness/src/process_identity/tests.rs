@@ -191,3 +191,34 @@ fn start_stamps_order_only_within_one_boot() {
     }
     assert!(!started_after("garbage", "100:0"));
 }
+
+/// A child that has exited but is not yet reaped keeps its group number reserved. macOS answers
+/// a signal to that zombie-only group with EPERM and Linux with success; either way the owner's
+/// signal must report the group as handled, never as an error that aborts its stop path.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn zombie_only_group_signal_is_not_an_error() {
+    use std::os::unix::process::CommandExt;
+    let mut child = std::process::Command::new("/usr/bin/true")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let group = child.id();
+    // Wait for the exit without reaping, so the leader stays a zombie that holds its group.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let waited = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            group as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOWAIT,
+        )
+    };
+    assert_eq!(waited, 0, "waitid: {}", io::Error::last_os_error());
+    signal_owned_group(group, libc::SIGKILL).expect("a zombie-only group is not a signal error");
+    child.wait().unwrap();
+    assert!(
+        !signal_owned_group(group, libc::SIGKILL).unwrap(),
+        "a reaped group is gone"
+    );
+}
