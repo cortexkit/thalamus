@@ -192,7 +192,7 @@ remaining expectations concern the record MC's adapter keeps of each step, and t
 record is kept by MC's public adapter, which this plugin loads rather than
 reimplements. The MC tests below, under
 `packages/plugin/src/hooks/magic-context/host-runner/` at MC commit
-`919bc9862839c3c1820b4e673e3ba210782a1d7c`,
+`46688430740a04ab30cbc33b0edc83d448fd53bb`,
 cover those expectations:
 
 | Obligation | MC source test |
@@ -210,11 +210,14 @@ adapter snapshot in `relay-v1.json` itself. Plugin tests independently
 assert opaque bytes, cancel correlation, absolute deadlines, error provenance,
 no retries, no direct transport, and commit/frozen-view publication fences.
 
-The released receipt/host-fact shapes, native marker admission and the current
-OpenCode 1 envelope limitation are documented in
+The released receipt/host-fact shapes, native marker admission and the OpenCode 1
+request material are documented in
 [`docs/harness-bridge-protocol.md`](../../docs/harness-bridge-protocol.md).
-**Native markers currently defer:** hook tool estimates cannot prove a complete
-sent envelope. The live probe below checks host facts, not a crossing-fold cut.
+**Native markers advance only with complete material:** the plugin sends MC the
+request's final system strings and every carried tool definition, and omits the
+material when any part cannot be observed. Requests that carry OpenCode's
+built-in tools always omit it, so their markers defer. The live probe below
+checks host facts and the material, not a crossing-fold cut.
 
 ### Local real-module proof
 
@@ -229,15 +232,15 @@ refuses the relay without it.
 Only the model is fake. No paid provider or operator state is used.
 
 Build MC on a Mac volume with enough free space (these are staging commands,
-not part of the Linux gate). `MC_ROOT` must be the clean 919bc986 checkout,
+not part of the Linux gate). `MC_ROOT` must be the clean 46688430 checkout,
 `MC_TARGET` an absolute build directory on that volume, `MC_STAGE` a private
 staging directory, and `MC_V100_FIXTURE` the already approved schema-100 fixture:
 
 ```sh
 export RUSTC_WRAPPER= CARGO_BUILD_RUSTC_WRAPPER=
-test "$(git -C "$MC_ROOT" rev-parse HEAD)" = 919bc9862839c3c1820b4e673e3ba210782a1d7c
+test "$(git -C "$MC_ROOT" rev-parse HEAD)" = 46688430740a04ab30cbc33b0edc83d448fd53bb
 (cd "$MC_ROOT" && bun install --frozen-lockfile && bun run --cwd packages/plugin build)
-MC_BUILD_SHA=919bc9862839c3c1820b4e673e3ba210782a1d7c CARGO_TARGET_DIR="$MC_TARGET" \
+MC_BUILD_SHA=46688430740a04ab30cbc33b0edc83d448fd53bb CARGO_TARGET_DIR="$MC_TARGET" \
   cargo build --locked --release --manifest-path "$MC_ROOT/Cargo.toml" -p mc-module --bin ck-mc
 staged="$(cd "$MC_ROOT" && bun packages/e2e-tests/scripts/stage-executable.ts "$MC_TARGET/release/ck-mc" ckdev-mc ck-mc)"
 mkdir -p "$MC_STAGE" && chmod 700 "$MC_STAGE"
@@ -262,7 +265,7 @@ assuming its configured target directory:
 ```sh
 export THALAMUS_SUBCONSCIOUS_ROOT=<subconscious checkout at the pinned test-daemon commit>
 export THALAMUS_MC_HOST_RUNNER=<magic-context checkout at the pinned commit, built>/packages/plugin/dist/host-runner.js
-export THALAMUS_MC_BIN=<staged MC 919bc986 test build directory>/ckdev-mc
+export THALAMUS_MC_BIN=<staged MC 46688430 test build directory>/ckdev-mc
 export THALAMUS_MC_SHA256=<independently recorded SHA256 from that staging run>
 export THALAMUS_MC_CONTEXT_FIXTURE=<staged MC test build directory>/context-v100.db
 export THALAMUS_OPENCODE_BIN=<OpenCode 1.18.35 executable>
@@ -283,13 +286,19 @@ Expected final output:
 ```text
 MC memory and transform: reached fake provider through real module; direct connections=0
 MC host facts: system_prompt and provider_response accepted; completion receipts=0
-MC native marker: deferred (complete final system/tool envelope unavailable); fold advancement NOT exercised
+MC native marker: deferred; material omitted while built-in tools are carried; fold advancement NOT exercised
 MC relay deadline: named deadline; failed provider sends=0; late results not applied
 MC relay abort: named aborted; failed provider sends=0; late results not applied
+MC request material: usage fact carried the provider's exact system strings and tools=[]; fold advancement NOT exercised
 MC stopped: relay_unavailable; provider sends=0; no direct fallback
 OpenCode 1.18.35 port 9999: unchanged before/after
 1 real module/MC/OpenCode relay end-to-end flow passed
 ```
+
+The material prompt disables every registry tool, so that request's material is
+observable; earlier prompts carry built-in tools and must send none. No
+compaction is applied in this flow, so it is not a crossing-fold proof. This
+run has not yet been recorded at the 46688430 pin.
 
 Deadline and abort controls suspend the real MC process mid-call; the module's
 real cancellation/deadline path is exercised. After resuming MC, the next model

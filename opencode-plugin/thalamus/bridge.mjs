@@ -235,12 +235,19 @@ export function createBridge({ env = process.env, openCodeClient, directory, now
       observe("chat.message", input?.sessionID, { input, output });
     },
     "chat.params"(input) {
-      // OpenCode fires this after the request's system hook and its in-place
-      // fold (session/llm/request.ts:68-132), so the material is final here.
+      // OpenCode fires this after the request's system hook and after folding
+      // that hook's array in place (session/llm/request.ts:68-132). Both the
+      // system strings and the tool definitions are final here, so this is the
+      // first point where the request's complete material can be read.
       const step = material.request(input);
       return hostFact(input?.sessionID, async (facts, lane) => {
         facts.model(input);
         if (!step) return;
+        if (!step.claim) {
+          // Unbind the earlier attempt's material from this request's usage fact.
+          await facts.request(undefined, async () => {});
+          return;
+        }
         const envelope = await requestMaterial(step, openCodeClient);
         const resolved = resolvedModel(input.model);
         const marker = await lane.advance(input.sessionID, {
@@ -322,6 +329,16 @@ export function createBridge({ env = process.env, openCodeClient, directory, now
       void hostFact(input?.sessionID, (facts) => facts.afterTool(input));
     },
   };
+  // Every registry tool passes through `tool.definition` once per model step
+  // (OpenCode v1.18.35 tool/registry.ts:310-339). The launcher sets
+  // THALAMUS_MAGIC_CONTEXT_HOST_RUNNER only when Magic Context manages this
+  // launch's history. Then record each call, without changing it: those calls
+  // are the only record of which tools a request carries, and Magic Context
+  // needs the complete list before it moves the native compaction marker.
+  if (env.THALAMUS_MAGIC_CONTEXT_HOST_RUNNER) {
+    hooks["tool.definition"] = (input, output) => material.definition(input, output, undefined);
+    material.observe();
+  }
 
   return {
     hooks,
@@ -331,11 +348,10 @@ export function createBridge({ env = process.env, openCodeClient, directory, now
         if (lane) {
           const { "tool.definition": define, ...rest } = lane;
           Object.assign(hooks, rest, {
-            // Every registry tool passes through here once per model step
-            // (OpenCode v1.18.35 tool/registry.ts:310-339). Record each call so
-            // the step's request material can list every tool it carries.
             "tool.definition"(input, output) {
               define(input, output);
+              // The native handler has just set a fresh schema object for its
+              // own tools; only those schemas count as observed.
               material.definition(input, output, Object.hasOwn(rest.tool, input?.toolID) ? output?.jsonSchema : undefined);
             },
           });

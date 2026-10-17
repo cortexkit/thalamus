@@ -651,7 +651,7 @@ const stepUser = { id: "msg_test", sessionID: "ses_test", role: "user", agent: "
 const stepHistory = () => ({ messages: [{ info: { ...stepUser }, parts: [{ type: "text", text: "PRIVATE_HISTORY" }] }] });
 const noMcp = { mcp: { status: async () => ({ data: {} }) } };
 
-async function materialBridge(t) {
+async function materialBridge(t, { native = true } = {}) {
   const module = await fakeModule((request) => request.url.endsWith("/catalog")
     ? { catalog: { owner: "aft", tools: nativeCatalog, fallback_ms: 120_000, relay_margin_ms: 10 } }
     : request.url === "/bridge/v2/admit" ? { decision: "prepare", magic_context: binding } : {});
@@ -660,7 +660,9 @@ async function materialBridge(t) {
   const markers = [];
   const facts = [];
   const reports = [];
-  const bridge = createBridge({ env: { ...envFor(module.url), THALAMUS_NATIVE_TOOLS: "true" }, report: (entry) => reports.push(entry), openCodeClient: noMcp,
+  // The launcher names MC's host runner whenever MC is configured for the launch.
+  const env = { ...envFor(module.url), THALAMUS_MAGIC_CONTEXT_HOST_RUNNER: binding.host_runner, ...(native ? { THALAMUS_NATIVE_TOOLS: "true" } : {}) };
+  const bridge = createBridge({ env, report: (entry) => reports.push(entry), openCodeClient: noMcp,
     loadMagicContext: async () => adapter({
       run: async ({ messages }) => ({ messages: structuredClone(messages), kind: "ordinary", receipt }),
       receipt: () => receipt,
@@ -671,7 +673,7 @@ async function materialBridge(t) {
   return { bridge, markers, facts, reports };
 }
 
-async function modelStep(bridge, { builtin = ["glob"], user = { tools: { glob: false } }, afterOurs = () => {}, afterSystem = () => {} } = {}) {
+async function modelStep(bridge, { builtin = ["glob"], user = { tools: { glob: false } }, afterOurs = () => {}, afterSystem = () => {}, attempts = 1 } = {}) {
   bridge.hooks["chat.message"]({ sessionID: "ses_test", agent: "build" }, {});
   bridge.hooks.event({ event: responseEvent({ ...responseInfo(), time: { created: 100 } }) });
   // OpenCode's registry passes every tool, in its own order, through the hook.
@@ -681,11 +683,14 @@ async function modelStep(bridge, { builtin = ["glob"], user = { tools: { glob: f
     afterOurs(name, output);
   }
   await bridge.hooks["experimental.chat.messages.transform"]({}, stepHistory());
-  const output = { system: ["host system", "instructions"] };
-  await bridge.hooks["experimental.chat.system.transform"]({ sessionID: "ses_test", model: requestModel }, output);
-  // A plugin after this one, or OpenCode's own fold, may still change the array in place.
-  afterSystem(output.system);
-  await bridge.hooks["chat.params"]({ sessionID: "ses_test", agent: "build", model: requestModel, provider: {}, message: { ...stepUser, ...user } }, {});
+  // A provider retry reruns the request hooks without a new messages pass.
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    const output = { system: ["host system", "instructions"] };
+    await bridge.hooks["experimental.chat.system.transform"]({ sessionID: "ses_test", model: requestModel }, output);
+    // A plugin after this one, or OpenCode's own fold, may still change the array in place.
+    afterSystem(output.system);
+    await bridge.hooks["chat.params"]({ sessionID: "ses_test", agent: "build", model: requestModel, provider: {}, message: { ...stepUser, ...user } }, {});
+  }
   bridge.hooks.event({ event: responseEvent(responseInfo()) });
   await bridge.idle();
 }
@@ -724,10 +729,13 @@ test("one unobservable tool schema omits the request material", async (t) => {
 });
 
 test("a request without tools sends an explicit empty tool list", async (t) => {
-  const { bridge, markers } = await materialBridge(t);
-  await modelStep(bridge, { user: { tools: { glob: false, read: false, bash: false } } });
-  assert.equal(markers.length, 1);
-  assert.deepEqual(markers[0][2].material, { system: ["host system", "instructions"], tools: [] });
+  // With native tools off, MC's launch still records the registry's pass.
+  for (const native of [true, false]) {
+    const { bridge, markers } = await materialBridge(t, { native });
+    await modelStep(bridge, { user: { tools: { glob: false, read: false, bash: false } } });
+    assert.equal(markers.length, 1, `native=${native}`);
+    assert.deepEqual(markers[0][2].material, { system: ["host system", "instructions"], tools: [] });
+  }
 });
 
 test("the provider usage fact carries the same material as that request's marker", async (t) => {
@@ -737,6 +745,11 @@ test("the provider usage fact carries the same material as that request's marker
   assert.deepEqual(response.usage, { input: 19, cacheRead: 8, cacheWrite: 3, output: 4 });
   assert.equal(response.requestId, appliedReceipt().request_id);
   assert.strictEqual(response.material, markers[0][2].material);
+  // After a retried request, the reply belongs to the retry, whose material was not evaluated.
+  const retried = await materialBridge(t);
+  await modelStep(retried.bridge, { attempts: 2 });
+  assert.equal(retried.markers.length, 1);
+  assert(!Object.hasOwn(retried.facts.find((fact) => fact.kind === "provider_response"), "material"), "retried request reused the first attempt's material");
 });
 
 const ownedTool = (name) => {

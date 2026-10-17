@@ -24,9 +24,11 @@ assert spec is not None and spec.loader is not None
 probe = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(probe)
 ProcessGroupManager = probe.ProcessGroupManager
-command_points_into_runtime = probe.command_points_into_runtime
-process_identity = probe.process_identity
-MC_REV = "919bc9862839c3c1820b4e673e3ba210782a1d7c"
+# probe.py put process_guard on sys.path when it loaded; these helpers live there.
+from process_guard import command_points_into_runtime, process_identity  # noqa: E402
+# The plugin names its MC adapter revision once, in mc-marker.mjs; the staged
+# binary's --version must carry the same revision.
+MC_REV = re.search(r'^export const MAGIC_CONTEXT_REV = "([0-9a-f]{40})";$', (ROOT / "opencode-plugin/thalamus/mc-marker.mjs").read_text(), re.M).group(1)
 FIXTURE_SHA = "7aaa7b583c9a7820c3bd545fb61b2094723fa480447c596612d38f1ff0e4531f"
 
 
@@ -193,7 +195,10 @@ export default async function(input) {{
 ''')
         (plugin / "host-runner.mjs").write_text(f'''import {{createBridgeAdapter as realAdapter}} from {json.dumps(self.host_runner.as_uri())};
 import {{appendFileSync, readFileSync}} from "node:fs";
+import {{createHash}} from "node:crypto";
 const log = (entry) => appendFileSync({json.dumps(str(self.root / "relay.jsonl"))}, JSON.stringify(entry)+"\\n", {{mode:0o600}});
+// Evidence keeps a digest of the system strings and the tool names, not their text.
+const summary = (material) => material ? {{system_sha256: createHash("sha256").update(JSON.stringify(material.system)).digest("hex"), tools: material.tools.map((tool) => tool.name)}} : null;
 const originalFetch = globalThis.fetch;
 globalThis.fetch = (url, opts) => {{
   if (String(url).endsWith("/mc/cancel")) log({{cancel: opts.headers["x-thalamus-request-id"]}});
@@ -224,13 +229,13 @@ export async function createBridgeAdapter(options) {{
     }},
     async recordHostFact(fact) {{
       const result = await adapter.recordHostFact(fact);
-      log({{host_fact:fact.kind, accepted:result.accepted, usage:fact.usage ?? null}});
+      log({{host_fact:fact.kind, accepted:result.accepted, usage:fact.usage ?? null, material:summary(fact.material)}});
       return result;
     }},
     completeRequest() {{ log({{completion:true}}); throw Error("OpenCode 1 cannot certify clean provider delivery"); }},
     async advanceNativeMarker(...args) {{
       const result = await adapter.advanceNativeMarker(...args);
-      log({{native_marker:result}});
+      log({{native_marker:result, material:summary(args[2]?.material)}});
       return result;
     }},
   }};
@@ -253,9 +258,12 @@ export async function createBridgeAdapter(options) {{
         path = self.root / "relay.jsonl"
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
-    def prompt(self, text):
+    def prompt(self, text, tools=None):
         before = len(probe.Mock.requests)
-        status, result = probe.request(self.base, "POST", "/session/" + self.session["native_id"] + "/message", {"model": {"providerID": "probe", "modelID": "probe"}, "parts": [{"type": "text", "text": text}]}, password=self.password, timeout=45)
+        body = {"model": {"providerID": "probe", "modelID": "probe"}, "parts": [{"type": "text", "text": text}]}
+        if tools is not None:
+            body["tools"] = tools
+        status, result = probe.request(self.base, "POST", "/session/" + self.session["native_id"] + "/message", body, password=self.password, timeout=45)
         return status, result, probe.Mock.requests[before:]
 
     def frozen(self):
@@ -281,10 +289,11 @@ export async function createBridgeAdapter(options) {{
                 assert usage["input"] + usage["cacheRead"] + usage["cacheWrite"] > 0, "zero usage fact"
         assert all(event["published"]["delivery"] == "pending" for event in self.events() if "published" in event)
         print("MC host facts: system_prompt and provider_response accepted; completion receipts=0", flush=True)
-        # The current hooks cannot attest the complete sent tool envelope. This is
-        # a deferral check, not a claim that a fold advanced OpenCode's native cut.
-        assert not any(event.get("native_marker", {}).get("kind") == "applied" for event in self.events())
-        print("MC native marker: deferred (complete final system/tool envelope unavailable); fold advancement NOT exercised", flush=True)
+        # Built-in tools carry only OpenCode's internal schema objects, so these
+        # requests' material is not observable. The plugin must send none: no
+        # marker attempt reaches MC and no usage fact carries material.
+        assert not any(event.get("native_marker") or event.get("material") for event in self.events()), "material sent for a request carrying built-in tools"
+        print("MC native marker: deferred; material omitted while built-in tools are carried; fold advancement NOT exercised", flush=True)
         frozen = self.frozen()
         assert frozen and any(json.loads(value).get("outcomes") for value in frozen.values()), "no durable MC hook outcomes"
         prefix = second[0]["body"]["messages"]
@@ -312,6 +321,7 @@ export async function createBridgeAdapter(options) {{
             assert recovered[0]["body"]["messages"][:len(prefix)] == prefix, "late/cancelled reply changed frozen provider prefix"
             assert all(self.frozen().get(key) == value for key, value in frozen.items()), "late/cancelled reply changed durable outcomes"
             print("MC relay " + mode + ": named " + code + "; failed provider sends=0; late results not applied", flush=True)
+        self.prove_material()
         (self.root / "mc-disable").touch()
         self.guard.signal_external(self.mc_pid, signal.SIGKILL)
         before = len(self.events())
@@ -319,6 +329,29 @@ export async function createBridgeAdapter(options) {{
         assert not sent and "THALAMUS_MODEL_SEND_REFUSED" in json.dumps(result), result
         assert any(event.get("error", {}).get("code") == "relay_unavailable" for event in self.events()[before:]), self.events()[before:]
         print("MC stopped: relay_unavailable; provider sends=0; no direct fallback", flush=True)
+
+    def prove_material(self):
+        # Disable every registry tool for one request, so the request carries no
+        # tools and its material is observable. The usage fact for that request
+        # must carry material whose system strings are exactly the system
+        # messages the fake provider received, and an empty tool list. This flow
+        # has no applied compaction, so the plugin's marker helper stops at the
+        # receipt check before calling MC: it is not a crossing-fold proof.
+        status, ids = probe.request(self.base, "GET", "/experimental/tool/ids", password=self.password)
+        assert status == 200 and isinstance(ids, list) and ids and all(isinstance(name, str) for name in ids), ids
+        before = len(self.events())
+        _, result, sent = self.prompt("MC_RELAY_MATERIAL", tools={name: False for name in ids})
+        assert len(sent) == 1, result
+        body = sent[0]["body"]
+        assert not body.get("tools"), "a disabled tool reached the fake provider"
+        system = [message["content"] for message in body["messages"] if message.get("role") == "system"]
+        assert system and all(isinstance(text, str) for text in system), system
+        # Same bytes as JSON.stringify in the adapter wrapper's digest.
+        expected = {"system_sha256": hashlib.sha256(json.dumps(system, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest(), "tools": []}
+        until(lambda: any(event.get("host_fact") == "provider_response" and event.get("material") for event in self.events()[before:]), "usage fact with material")
+        fact = next(event for event in self.events()[before:] if event.get("host_fact") == "provider_response" and event.get("material"))
+        assert fact["material"] == expected, (fact, expected)
+        print("MC request material: usage fact carried the provider's exact system strings and tools=[]; fold advancement NOT exercised", flush=True)
 
     def close(self):
         if getattr(self, "closed", False):
@@ -398,7 +431,7 @@ export async function createBridgeAdapter(options) {{
                     event = json.loads(line)
                 except ValueError:
                     continue
-                safe = {key: event[key] for key in ("request", "answer", "mode", "cancel", "host_fact", "accepted", "usage", "published", "raw_ids", "completion", "native_marker") if key in event}
+                safe = {key: event[key] for key in ("request", "answer", "mode", "cancel", "host_fact", "accepted", "usage", "published", "raw_ids", "completion", "native_marker", "material") if key in event}
                 if isinstance(event.get("error"), dict):
                     safe["error"] = {key: event["error"][key] for key in ("source", "code") if key in event["error"]}
                 entries.append(redact(json.dumps(safe)))

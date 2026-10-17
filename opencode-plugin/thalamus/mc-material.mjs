@@ -150,18 +150,23 @@ export function createMaterialTracker() {
       state.claim = undefined;
       // This session's next tool pass starts after this request is sent.
       state.windowStart = ++sequence;
-      if (!claim) return;
+      // A request without a fresh claim, such as a provider retry that reruns
+      // the request hooks (session/processor.ts:674), still reaches the caller
+      // so the earlier attempt's material is not reused for its usage fact.
+      if (!claim) return { claim: undefined };
       return { claim, system: Array.isArray(array) ? [...array] : undefined, input };
     },
     forget(sessionID) { sessions.delete(sessionID); },
   };
 }
 
-// session/tools.ts:98 passes each registry schema through ProviderTransform.schema,
-// which rewrites schemas for these models (provider/transform.ts:1575-1713).
+// OpenCode changes some requests' tools after `tool.definition` has run, so the
+// hook output no longer matches what is sent. session/tools.ts:98 passes each
+// registry schema through ProviderTransform.schema, which adds, removes or
+// rewrites schema keywords for these models (provider/transform.ts:1575-1713).
 // session/llm/request.ts:152-158 adds `strict:false` to every tool for the
-// OpenAI-family packages, and request.ts:159-175 can add a `_noop` tool for
-// GitHub Copilot. The hook output is then not what the request carries.
+// OpenAI-family packages, and request.ts:159-175 can add a whole `_noop` tool
+// for GitHub Copilot.
 function changesToolsAfterHooks(model) {
   const npm = model?.api?.npm;
   const api = model?.api?.id;
@@ -172,10 +177,12 @@ function changesToolsAfterHooks(model) {
     provider === "google" || api.includes("gemini") || provider.includes("github-copilot");
 }
 
-// MCP tools and MCP resource tools join the request without `tool.definition`
-// (session/tools.ts:136-387 and 390-489). MCP.status lists every configured or
-// dynamically added server (mcp/index.ts:591-608), and only those servers can
-// have clients, so an empty status means neither kind is in the request.
+// MCP tools and MCP resource tools are added to the request directly, without
+// passing through `tool.definition` (session/tools.ts:136-387 and 390-489), so
+// the recorded definitions cannot list them. Such tools need an MCP client, and
+// clients exist only for servers that MCP.status lists (every configured or
+// dynamically added server, mcp/index.ts:591-608). An empty status therefore
+// means the request carries no MCP tool.
 async function withoutMcp(client) {
   if (typeof client?.mcp?.status !== "function") return false;
   try {
@@ -192,20 +199,24 @@ export async function requestMaterial({ claim, system, input }, client) {
   if (!claim?.attributed || typeof claim.agent !== "string" || claim.agent !== input.agent ||
       typeof claim.userID !== "string" || claim.userID !== user?.id) return;
   if (!Array.isArray(system) || !system.every((text) => typeof text === "string")) return;
-  // session/prompt.ts:1243-1249 adds a StructuredOutput tool outside the hook.
+  // Structured output adds a StructuredOutput tool that never passes through
+  // `tool.definition` (session/prompt.ts:1243-1249), so the set would be partial.
   if (user.format?.type === "json_schema" || changesToolsAfterHooks(input.model)) return;
   const tools = [];
   for (const { id, output, owned } of claim.definitions) {
-    // request.ts:210-216 drops tools the user message disables. Tools that
-    // permissions drop stay in this set: an extra tool overcounts, never under.
+    // A tool the user message disables is not sent (request.ts:210-216). Tools
+    // removed by permissions are not visible here and stay listed; MC then
+    // counts a tool the request lacks, which can only raise its estimate.
     if (user.tools?.[id] === false) continue;
+    // After all hooks ran, OpenCode appends the subagent list to `task` and the
+    // MCP catalogue to `execute` (registry.ts:325-331); the hook never sees it.
+    if (SUFFIXED_TOOLS.has(id)) return;
     // Only schemas this plugin set are provably the ones OpenCode sends.
     // registry.ts:319-322 ignores a hook's jsonSchema when another plugin
     // replaced `parameters` but left the original jsonSchema, and built-in
     // tools carry only an Effect schema (tool/json-schema.ts:24-26). This
     // plugin's handler always sets a fresh object, which OpenCode then uses.
-    if (SUFFIXED_TOOLS.has(id) || owned === undefined || output?.jsonSchema !== owned ||
-        typeof output.description !== "string") return;
+    if (owned === undefined || output?.jsonSchema !== owned || typeof output.description !== "string") return;
     let inputSchema;
     try {
       inputSchema = JSON.parse(JSON.stringify(owned));
