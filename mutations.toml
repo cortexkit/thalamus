@@ -9256,3 +9256,59 @@ test_count_pattern = "# tests {count}\n# suites"
 expect_red = ["a compaction Pi would have to complete with a guess, or fail to write, leaves the branch unchanged"]
 expect_message = "a compaction was accepted for"
 timeout_s = 30
+
+[[control]]
+id = "harness-module-engram-catalog-user-bridge-portable"
+guards = "The harness backup catalog declares user-bridge only as a deliberate exclusion, so the per-start bridge secret and session tokens never enter an off-machine backup."
+file = "crates/thalamus-harness-module/src/engram_catalog.rs"
+old = '''
+
+    r#"{"entry_id":"thalamus-harness/user-bridge","class":"excluded","mechanism":"filetree","#,'''
+new = '''
+
+    r#"{"entry_id":"thalamus-harness/user-bridge","class":"portable","mechanism":"filetree","# /* NON-VACUITY BREAK: make the secret capturable */'''
+test_file = "crates/thalamus-harness-module/src/engram_catalog.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["engram_catalog::tests::user_bridge_is_declared_excluded_and_never_capturable"]
+expect_message = "user-bridge must be declared excluded"
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "harness-module-engram-catalog-write-failure-aborts-startup"
+guards = "A backup catalog that cannot be written is reported in health and logged; it never aborts the module's startup."
+file = "crates/thalamus-harness-module/src/engram_catalog.rs"
+old = '''pub fn write_at_start_in(data_dir: &Path) -> Option<String> {
+    match write(data_dir) {'''
+new = '''pub fn write_at_start_in(data_dir: &Path) -> Option<String> {
+    match write(data_dir).map_err(|reason| panic!("NON-VACUITY BREAK: a failed backup catalog write aborted startup: {reason}")) {'''
+test_file = "crates/thalamus-harness-module/src/engram_catalog.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["engram_catalog::tests::read_only_data_dir_reports_instead_of_aborting"]
+expect_message = "a failed backup catalog write aborted startup"
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "thalamus-module-engram-catalog-write-failure-aborts-startup"
+guards = "A backup catalog that cannot be written is reported on the gateway status surface; it never aborts the gateway's startup."
+file = "crates/thalamus-module/src/engram_catalog.rs"
+old = '''pub fn write_at_start(data_dir: &Path) -> Option<String> {
+    match write(data_dir) {'''
+new = '''pub fn write_at_start(data_dir: &Path) -> Option<String> {
+    match write(data_dir).map_err(|reason| panic!("NON-VACUITY BREAK: a failed backup catalog write aborted startup: {reason}")) {'''
+test_file = "crates/thalamus-module/src/engram_catalog.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["engram_catalog::tests::read_only_data_dir_reports_instead_of_aborting"]
+expect_message = "a failed backup catalog write aborted startup"
+select = "expected"
+timeout_s = 900
+build_timeout_s = 1800

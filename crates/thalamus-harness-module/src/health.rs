@@ -8,6 +8,11 @@ use subc_protocol::session::HealthStatus;
 #[derive(Clone)]
 struct Readiness {
     store: Option<String>,
+    /// Why the startup write of the backup catalog failed. Reported beside the other
+    /// components but deliberately kept out of the aggregate verdict: a module that
+    /// cannot write the file still serves, and a degraded report can drive a restart
+    /// that would cut off live sessions.
+    catalog: Option<String>,
     lease: Option<String>,
     migration: Option<String>,
     outbox: Option<String>,
@@ -41,6 +46,7 @@ impl Default for Health {
             observed: AtomicU64::new(0),
             readiness: RwLock::new(Readiness {
                 store: Some("store not opened".into()),
+                catalog: None,
                 lease: Some("writer lease not acquired".into()),
                 migration: Some("ledger migrations not ready".into()),
                 outbox: None,
@@ -173,6 +179,17 @@ impl Health {
         log_error_change("receipt_outbox", &r.outbox, &error);
         r.outbox = error;
     }
+    /// Record why the backup catalog could not be written, or `None` when it holds the
+    /// pinned bytes.
+    ///
+    /// Logged like any other component failure and exposed in the component detail, but
+    /// never part of the aggregate verdict: the module is serving, and what a failed
+    /// write costs is a backup that will not contain the store.
+    pub fn engram_catalog(&self, error: Option<String>) {
+        let mut r = self.readiness.write().unwrap_or_else(|p| p.into_inner());
+        log_error_change("engram_catalog", &r.catalog, &error);
+        r.catalog = error;
+    }
     pub fn host(&self, error: Option<String>) {
         let mut r = self.readiness.write().unwrap_or_else(|p| p.into_inner());
         log_error_change("host_readiness", &r.host, &error);
@@ -258,6 +275,7 @@ impl Health {
         // which independent component needs repair without expanding every metric.
         let mut metrics = json!({"reason":detail,"components":{
             "store":component(&r.store),"lease":component(&r.lease),"migration":component(&r.migration),
+            "engram_catalog":component(&r.catalog),
             "control":component(&control),"receipt_outbox":component(&r.outbox),
             "host_readiness":component(&r.host),"bridge_handshake":component(&r.bridge),
             "observation_quality":component(&r.observation),

@@ -269,6 +269,11 @@ pub async fn run(connection_file_path: PathBuf) -> Result<(), Error> {
     let (ledger, drainer, manager, door, participant) = match boot {
         Ok((store, ledger, root)) => {
             health.storage(None);
+            // Declare this module's backup catalog before anything is served: Engram
+            // reads the file beside `store.db` at capture time, and a module that never
+            // wrote one is absent from every backup. The write is best effort, so its
+            // failure is reported on health and the module keeps serving.
+            health.engram_catalog(crate::engram_catalog::write_at_start_in(&root));
             let door: Arc<dyn thalamus_harness::agent_data::Door + Send + Sync> = Arc::new(
                 crate::engram_door::EngramDoor::new(crate::engram_door::LiveClient::new(
                     connection_file_path.clone(),

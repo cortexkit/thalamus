@@ -69,6 +69,7 @@ mod cc_step_codec;
 mod cc_step_lane;
 mod ck_map;
 mod command_client;
+mod engram_catalog;
 #[cfg(test)]
 mod gateway_tests;
 mod guidance_client;
@@ -184,19 +185,24 @@ fn install_logger(config: &ModuleConfig) -> Option<cortexkit_log::Handle> {
     }
 }
 
-/// Where this instance's log segments belong, derived from its state directory.
+/// This instance's module data directory, derived from its state directory.
 ///
-/// The fleet shape is `<module data dir>/logs/`, and `state_dir` is `<module data
-/// dir>/aiproxy-state` by default, so its parent is that directory. Deriving from the
-/// state directory rather than resolving the data home again is what keeps an isolated
+/// The fleet shape is `<module data dir>/aiproxy-state` and `<module data dir>/logs/`,
+/// so the state directory's parent is the data directory. Deriving from the state
+/// directory rather than resolving the data home again is what keeps an isolated
 /// instance isolated: a test rig or container that redirects `AIPROXY_STATE_DIR` gets
-/// its logs beside its own state, instead of appending to the segment an operator's
-/// supervised gateway is writing.
-fn logs_dir_for(state_dir: &Path) -> PathBuf {
+/// its logs and its backup catalog beside its own state, instead of writing into the
+/// directory an operator's supervised gateway is using.
+fn module_data_dir(state_dir: &Path) -> PathBuf {
     match state_dir.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.join("logs"),
-        _ => state_dir.join("logs"),
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => state_dir.to_path_buf(),
     }
+}
+
+/// Where this instance's log segments belong.
+fn logs_dir_for(state_dir: &Path) -> PathBuf {
+    module_data_dir(state_dir).join("logs")
 }
 
 #[cfg(test)]
@@ -479,6 +485,11 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
     if let Some(parent) = config.failure_state_path().parent() {
         let _ = thalamus_core::private_fs::create_private_dir_all(parent);
     }
+    // Declare this module's backup catalog now that the data directory exists, and
+    // before anything is served: Engram reads the file at capture time, and a gateway
+    // that never wrote one is missing from every backup. A failure here is reported on
+    // the status surface and in the log; it never stops the gateway from serving.
+    let catalog_failure = engram_catalog::write_at_start(&module_data_dir(&config.state_dir));
     // The inherited pipe can be read only once. Use the process-wide cached
     // accessor shared with the SDK, before any connection can consume the nonce.
     let launch_nonce =
@@ -631,6 +642,7 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
         // investigator would read an empty directory as an absence of events rather
         // than an absence of capture.
         capture_dir: capture.dir().map(|d| d.display().to_string()),
+        catalog_failure,
         decision_log_path: decision_log.path().map(|p| p.display().to_string()),
         decision_log: decision_log.clone(),
         capture: capture.clone(),
@@ -837,6 +849,14 @@ struct StatusView {
     listen: String,
     bound_addr: String,
     capture_dir: Option<String>,
+    /// Why the startup write of the backup catalog failed, or `None` when the file
+    /// holds the pinned bytes.
+    ///
+    /// The catalog is the only statement of what a fleet backup contains, and it is
+    /// written by a best-effort startup step whose failure changes nothing else this
+    /// process does. Without this field the failure would be a log line and nothing
+    /// more, and the first sign of trouble would be a backup missing the store.
+    catalog_failure: Option<String>,
     /// The decision log's own file, or `None` when the log could not start.
     ///
     /// Reported because the log is the durable per-turn trail an investigation reads
@@ -1193,6 +1213,14 @@ impl StatusView {
             "decision_log_dropped_rows": self.decision_log.dropped_rows(),
             "decision_log_write_failures": self.decision_log.write_failures(),
             "state_path": self.state_path,
+            // The backup catalog is written once at startup by a step that never fails
+            // the launch, so without this key a catalog that could not be written reads
+            // exactly like one that was: the store is in no backup either way, and the
+            // only difference is whether anyone can find out before a restore.
+            "engram_catalog": {
+                "ok": self.catalog_failure.is_none(),
+                "reason": self.catalog_failure,
+            },
             // Legacy lifetime fields remain for compatibility. The structured blocks
             // below make their persistence scope explicit and expose exact boot-local state.
             "failure_count": failure.failure_count,
@@ -2991,6 +3019,7 @@ mod tests {
             listen: "127.0.0.1:0".into(),
             bound_addr: "127.0.0.1:0".into(),
             capture_dir: None,
+            catalog_failure: None,
             decision_log_path: None,
             decision_log: DecisionLog::disabled(),
             capture: CaptureSink::disabled(),
