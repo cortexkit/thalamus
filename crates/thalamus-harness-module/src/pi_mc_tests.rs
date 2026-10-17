@@ -2,12 +2,12 @@
 //! for byte through the HTTP relay endpoint the Pi extension calls and the real relay session
 //! behind it, with a fake Magic Context answering from the recorded bytes.
 //!
-//! `relay-pi-v1.json` (Magic Context commit 47d03523) records every exchange its Pi bridge
-//! adapter made with the real ck-mc oracle: the exact request bytes ck-mc received and the
-//! exact answer bytes it sent. Unlike `relay-v1.json`, its six cases are one ordered session in
-//! one Magic Context store, so they replay in order through one relay session. The `expected`
-//! blocks describe the adapter's own results; the module is opaque transport and cannot see
-//! them, so they are classified here, not interpreted.
+//! `relay-pi-v1.json` (Magic Context commit b058b08e, unchanged since 47d03523) records every
+//! exchange its Pi bridge adapter made with the real ck-mc oracle: the exact request bytes
+//! ck-mc received and the exact answer bytes it sent. Unlike `relay-v1.json`, its six cases
+//! are one ordered session in one Magic Context store, so they replay in order through one
+//! relay session. The `expected` blocks describe the adapter's own results; the module is
+//! opaque transport and cannot see them, so they are classified here, not interpreted.
 use super::*;
 use crate::{
     bridge::Bridge,

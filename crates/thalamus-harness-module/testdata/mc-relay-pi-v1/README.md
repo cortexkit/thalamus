@@ -1,8 +1,10 @@
 # MC Pi relay vectors
 
 `relay-pi-v1.json` is Magic Context's unmodified Pi fixture from commit
-`47d0352353a04be150981f23aa2bfdebc7d0fb7d`
+`b058b08e38099ff80c4076309d3ee5c50407be37`
 (`packages/plugin/src/hooks/magic-context/host-runner/conformance/vectors/relay-pi-v1.json`),
+byte-identical to the copy at the previous pin
+`47d0352353a04be150981f23aa2bfdebc7d0fb7d`;
 schema `mc-relay-pi/v1`, generator 1. SHA256:
 `2516c1de5137a011cd1fbc71ab1995e7f09575dc47e9e4f9f762cf21000baca1`, 52,628 bytes. The
 Rust test checks both before parsing.

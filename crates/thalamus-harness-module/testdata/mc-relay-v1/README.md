@@ -1,12 +1,35 @@
 # MC relay vectors: module transport slice
 
-`relay-v1.json` is the unmodified public MC fixture, schema `mc-relay/v1`,
-generator 1, source baseline `282d9c08bce490346583a3b8c145c402499f980f`.
-SHA256: `99ffa0fa08a4fb49c0057f80b82fbc9c6d2b8a4c7fda1be1bb892035038a78ee`.
-The Rust replay checks the digest before parsing. It runs all 8 cases, classifies
-all 52 actions explicitly and replays all 59 recorded exchanges through the real
-module session and raw SubC actor, with a scripted TCP MC peer. Unknown actions,
-delivery modes, methods, schema versions or snapshot fields fail the runner.
+`relay-v1.json` is the unmodified public MC fixture from commit
+`b058b08e38099ff80c4076309d3ee5c50407be37`
+(`packages/plugin/src/hooks/magic-context/host-runner/conformance/vectors/relay-v1.json`),
+schema `mc-relay/v1`, generator 1, source baseline
+`282d9c08bce490346583a3b8c145c402499f980f`.
+SHA256: `e01149344fbe2df85d0a78bf4d5b63edfb7c6ef5c4628926a48d68e25094aaad`,
+430,326 bytes. The Rust replay checks the digest before parsing. It runs all 10
+cases, classifies all 64 actions explicitly and replays all 72 recorded exchanges
+through the real module session and raw SubC actor, with a scripted TCP MC peer.
+Unknown actions, delivery modes, methods, schema versions or snapshot fields fail
+the runner.
+
+Compared with the previous pin (SHA256 `99ffa0fa…a78ee`, 8 cases, 52 actions, 59
+exchanges), MC commit `987b8faa` ("persist delivered bridge receipts before
+native markers") changed the fixture in three ways. The header and schema are
+unchanged:
+
+* Every snapshot gained a `receipt` field: the carrying request's ID, its
+  `pending`/`clean` delivery, lineage, served-through ordinal, unserved subjects,
+  last applied view and coverage.
+* Served ordinals are acknowledged only after a terminal clean HTTP 200 of the
+  carrying request. So in the `serve` step of seven existing cases the
+  `transform.hook` requests now carry `served_through_ordinal` 0 instead of 1
+  or 2: 17 request byte strings changed, and no answer bytes. The
+  `pi-entry-alias-never-renumbers` case is unchanged apart from `receipt`.
+* Two new cases come first, `receipt-clean-stream-not-headers-or-failure` and
+  `receipt-covering-applied-view-after-clean-delivery`. They add a `delivery`
+  action (the host's report of how the carrying response ended: status, clean
+  end, stop reason) and an optional `defer_delivery` on `serve`. A `delivery`
+  action makes no module call; the runner classifies it as adapter-owned.
 
 The module checks exact request and answer bytes, including a computed answer
 whose delivery was lost, transport refusal and hard timeout/cancellation. A

@@ -9,7 +9,7 @@ const FIXTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/testdata/mc-relay-v1/relay-v1.json"
 );
-const SHA256: &str = "99ffa0fa08a4fb49c0057f80b82fbc9c6d2b8a4c7fda1be1bb892035038a78ee";
+const SHA256: &str = "e01149344fbe2df85d0a78bf4d5b63edfb7c6ef5c4628926a48d68e25094aaad";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -55,6 +55,9 @@ fn action_owner(action: &Value) -> Result<&'static str, &'static str> {
         Some("publish") => Ok("MC oracle-only compartment publication"),
         Some("pi") => Ok("plugin native entry/branch projection"),
         Some("alias") => Ok("plugin stable entry aliases without ordinal/tag renumbering"),
+        // The host's report of how the carrying provider response ended. Only the
+        // adapter's receipt store reads it; it makes no module call.
+        Some("delivery") => Ok("plugin carrying-request completion receipt"),
         _ => Err("unhandled conformance action"),
     }
 }
@@ -62,6 +65,7 @@ fn action_owner(action: &Value) -> Result<&'static str, &'static str> {
 fn snapshot_requirements(expected: &Value) -> Result<(), String> {
     let object = expected.as_object().ok_or("snapshot is not an object")?;
     let fields = [
+        "receipt",
         "served_bytes",
         "lineage_id",
         "served_through_ordinal",
@@ -97,6 +101,13 @@ async fn replay(case: &Case) -> (usize, usize) {
     for (index, step) in case.steps.iter().enumerate() {
         let owner = action_owner(&step.action).expect("every step must have an explicit handler");
         snapshot_requirements(&step.expected).unwrap();
+        if step.action["kind"] == "delivery" {
+            assert!(
+                step.exchanges.is_empty(),
+                "{} step {index}: a delivery report must not reach the module",
+                case.id
+            );
+        }
         eprintln!("{} step {index}: {} => {owner}; {} opaque exchanges; snapshot expectations delegated to plugin", case.id, step.action["kind"], step.exchanges.len());
         for exchange in &step.exchanges {
             assert!(matches!(
@@ -173,7 +184,7 @@ async fn mc_vectors_replay_all_steps_and_exact_transport_bytes() {
         "unknown schemas are not replayable"
     );
     assert_eq!(vectors.generator["version"], 1);
-    assert_eq!(vectors.cases.len(), 8);
+    assert_eq!(vectors.cases.len(), 10);
     let mut steps = 0;
     let mut exchanges = 0;
     for case in &vectors.cases {
@@ -181,7 +192,7 @@ async fn mc_vectors_replay_all_steps_and_exact_transport_bytes() {
         steps += s;
         exchanges += e;
     }
-    assert_eq!((steps, exchanges), (52, 59));
+    assert_eq!((steps, exchanges), (64, 72));
 }
 
 #[test]

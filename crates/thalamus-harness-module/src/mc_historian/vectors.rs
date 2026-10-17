@@ -1,6 +1,7 @@
 //! Magic Context historian v1 compatibility vectors frozen at upstream commit
-//! 22e0df5c, based on revision 919bc9862839c3c1820b4e673e3ba210782a1d7c.
-//! fixtures/historian-claim-v1.json SHA-256:
+//! 22e0df5c and pinned at revision b058b08e38099ff80c4076309d3ee5c50407be37,
+//! whose copy is byte-identical. fixtures/historian-claim-v1.json SHA-256
+//! (228,642 bytes):
 //! 91f89a1d72d559b361c1456bb7ab984f21a07eb386756a4ad2283b2fbb9d37e3
 //! The JSON is unmodified so its upstream checksum remains reproducible. These
 //! tests replay the client boundary, not MC's store, attestation or CAS internals.
