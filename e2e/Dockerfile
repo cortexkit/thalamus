@@ -37,8 +37,8 @@ ENV CARGO_NET_GIT_FETCH_WITH_CLI=true
 # common case cannot silently reuse a stale layer.
 ARG SUBC_REV=master
 ARG COMMONS_REV=master
-# Public Broca release v0.3.208, pinned to its immutable commit.
-ARG BROCA_REV=005792f109f54aae40f69e9e43c5f11c99e272ff
+# Public Broca master, pinned to an immutable commit (the same rev as Cargo.toml).
+ARG BROCA_REV=75959eec1d6bb3c07f22c91cb09a1244f919fda2
 ARG MC_REV=master
 ARG THALAMUS_REV=master
 # Extra cargo features for magic-context. Empty by default.

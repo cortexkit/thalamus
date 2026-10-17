@@ -32,8 +32,9 @@ for the data flow and the rules that hold it together.
 
 ## Build and test
 
-Cargo resolves three dependencies from the public `cortexkit/broca` repository
-at the immutable v0.3.208 commit. Everything else comes from crates.io through
+Cargo resolves two dependencies, `broca-ck` and `broca-provider`, from the public
+`cortexkit/broca` repository at an immutable commit. Everything else, including
+`cortexkit-anthropic-policy`, comes from crates.io through
 the committed `Cargo.lock`. Building and running the library and binary tests
 needs only a stable Rust toolchain:
 

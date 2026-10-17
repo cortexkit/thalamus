@@ -36,9 +36,9 @@ name = "cc-thinking-proof"
 version = "0.0.0"
 edition = "2021"
 [dependencies]
-# Public Broca v0.3.208, pinned to its immutable release commit.
-broca-ck = { git = "https://github.com/cortexkit/broca.git", rev = "005792f109f54aae40f69e9e43c5f11c99e272ff" }
-broca-provider = { git = "https://github.com/cortexkit/broca.git", rev = "005792f109f54aae40f69e9e43c5f11c99e272ff" }
+# Public Broca master, pinned to the same immutable commit as the workspace Cargo.toml.
+broca-ck = { git = "https://github.com/cortexkit/broca.git", rev = "75959eec1d6bb3c07f22c91cb09a1244f919fda2" }
+broca-provider = { git = "https://github.com/cortexkit/broca.git", rev = "75959eec1d6bb3c07f22c91cb09a1244f919fda2" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.10"
