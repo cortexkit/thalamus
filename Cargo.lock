@@ -1279,11 +1279,16 @@ dependencies = [
 name = "thalamus-harness-codex"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "cortexkit-store",
  "libc",
+ "rand",
  "serde",
  "serde_json",
  "tempfile",
  "thalamus-harness",
+ "tokio",
+ "tokio-stream",
 ]
 
 [[package]]

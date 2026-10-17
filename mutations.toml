@@ -8242,6 +8242,51 @@ timeout_s = 60
 build_timeout_s = 1800
 
 [[control]]
+id = "codex-runner-stale-steer-lands"
+guards = "A turn/steer that Codex refuses for naming a stale turn is recorded not_sent and never landed."
+file = "crates/thalamus-harness-codex/src/runner/delivery.rs"
+old = 'let refused = self.refuse(&id, method)?;'
+new = 'let refused = self.land(state, &handed)?; /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-codex/src/runner/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-codex"
+target = "--lib"
+expect_red = ["runner::tests::stale_steer_is_not_sent_and_never_lands", "runner::tests::stale_steer_with_the_measured_error_bytes_is_not_sent"]
+select = "expected"
+timeout_s = 60
+build_timeout_s = 1800
+
+[[control]]
+id = "codex-runner-retry-double-sends"
+guards = "A retry of a delivery whose handoff outcome is unknown reads Codex history; it never writes the delivery again."
+file = "crates/thalamus-harness-codex/src/runner/delivery.rs"
+old = 'ReceiptState::OutcomeUnknown => return self.check_unknown(state, receipt),'
+new = 'ReceiptState::OutcomeUnknown => { let client = self.client_id(&receipt)?; return self.write(state, receipt, &client); } /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-codex/src/runner/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-codex"
+target = "--lib"
+expect_red = ["runner::tests::retry_with_the_same_delivery_id_never_double_sends"]
+select = "expected"
+timeout_s = 60
+build_timeout_s = 1800
+
+[[control]]
+id = "codex-runner-unknown-becomes-not-sent"
+guards = "A possibly written delivery missing from Codex history stays outcome_unknown; absence is never recorded as not_sent."
+file = "crates/thalamus-harness-codex/src/runner/delivery.rs"
+old = 'ReceiptState::OutcomeUnknown => self.record(id),'
+new = 'ReceiptState::OutcomeUnknown => self.transition(id, ReceiptState::NotSent { reason: NotSentReason::HostExitedBeforeLanding }), /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-codex/src/runner/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-codex"
+target = "--lib"
+expect_red = ["runner::tests::disconnect_before_codex_acted_stays_outcome_unknown", "runner::tests::retry_with_the_same_delivery_id_never_double_sends"]
+select = "expected"
+timeout_s = 60
+build_timeout_s = 1800
+
+[[control]]
 id = "harness-owned-group-zombie-eperm"
 guards = "On macOS a signal to an owned group whose members have all exited but whose leader is unreaped answers EPERM; the shared helper treats that as nothing left, so a host's stop path doesn't fail."
 file = "crates/thalamus-harness/src/process_identity.rs"

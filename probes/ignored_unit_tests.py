@@ -67,6 +67,9 @@ LOCAL_HOST_BINARY = {
     # THALAMUS_CODEX_BIN: pinned codex-cli 0.144.0 with fresh HOME/CODEX_HOME/XDG;
     # loopback fake Responses provider, no operator auth or provider quota.
     "thalamus-harness-codex host::tests::real_codex_private_host",
+    # THALAMUS_CODEX_BIN: the runner on the same sealed host and loopback fake provider;
+    # send, held steer, module-held queue and a winning interrupt. No operator auth or quota.
+    "thalamus-harness-codex runner::live_tests::real_codex_runner_send_steer_queue_and_interrupt",
     # Claude Code at /opt/homebrew/bin/claude (2.1.291) and Node: record dummy-key
     # requests with new empty HOME/config directories and a private Thalamus plugin
     # copy against fake_provider.mjs. THALAMUS_NODE_BIN optionally names Node.
