@@ -70,6 +70,9 @@ LIVE_STATES = {
     "state: set true on connect and false on disconnect, never held after it changes",
     ("crates/thalamus-harness-module/src/native_tools.rs", "route"): "cached route handle: "
     "reopened after disconnect and cleared on close, never a verdict that the owner is healthy",
+    ("crates/thalamus-harness-module/src/agent_data/opencode.rs", "activating"): "in-flight "
+    "activation marker: set when an activation starts and cleared by a drop guard when it "
+    "ends on any path, so status never reads a stale verdict",
     ("crates/thalamus-harness-module/src/mc_relay.rs", "route"): "cached MC route handle: "
     "cleared on relay_unavailable and closed on revocation; a later call reopens it, "
     "not a verdict that MC is healthy",
@@ -304,6 +307,8 @@ CONTROL_LIVE = [
     ("crates/thalamus-harness-module/src/native_tools.rs", "route", "live"),
     ("crates/other/src/native_tools.rs", "route", "UNCLASSIFIED"),
     ("crates/thalamus-harness-module/src/mc_relay.rs", "route", "live"),
+    ("crates/thalamus-harness-module/src/agent_data/opencode.rs", "activating", "live"),
+    ("crates/other/src/agent_data/opencode.rs", "activating", "UNCLASSIFIED"),
     ("crates/other/src/mc_relay.rs", "route", "UNCLASSIFIED"),
     ("crates/thalamus-module/src/main.rs", "replay_lane", "publication"),
     ("crates/other/src/main.rs", "replay_lane", "UNCLASSIFIED"),
