@@ -1302,7 +1302,9 @@ mod tests {
             ))
         }
         fn close(&self) {
-            self.log.lock().unwrap().push("close".into());
+            // Runs from destructors too, so it must not panic on a poisoned lock.
+            let mut log = self.log.lock().unwrap_or_else(|p| p.into_inner());
+            log.push("close".into());
         }
     }
     struct OwnershipProvider(Arc<OwnershipRoute>);
@@ -1350,10 +1352,8 @@ mod tests {
         let route = Arc::new(OwnershipRoute::default());
         let (launch, _) = declared_launch(&bridge, route.clone()).await;
         bridge.close_launch(&launch).await;
-        assert_eq!(
-            *route.log.lock().unwrap(),
-            ["declare", "pending", "withdraw", "close"]
-        );
+        let log = route.log.lock().unwrap().clone();
+        assert_eq!(log, ["declare", "pending", "withdraw", "close"]);
     }
     #[tokio::test(start_paused = true)]
     async fn a_hung_mc_does_not_hold_launch_close_past_the_withdraw_budget() {
@@ -1370,10 +1370,8 @@ mod tests {
             waited <= crate::mc_dreamer::WITHDRAW_BUDGET + Duration::from_millis(100),
             "close waited {waited:?}"
         );
-        assert_eq!(
-            *route.log.lock().unwrap(),
-            ["declare", "pending", "withdraw", "close"]
-        );
+        let log = route.log.lock().unwrap().clone();
+        assert_eq!(log, ["declare", "pending", "withdraw", "close"]);
         assert!(!launch.admitted(&NativeSessionId("session-1".into())));
         assert_eq!(
             mc.diagnostics().snapshot()["last_failure"]["reason"],
