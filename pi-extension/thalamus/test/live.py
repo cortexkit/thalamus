@@ -378,10 +378,12 @@ def phase_compaction_owned(scratch, url, token):
 # `@cortexkit/pi-magic-context/host-runner`), with every method the extension's lane calls. It
 # does NOT run Magic Context's own adapter logic: it serves the bound messages unchanged,
 # records each host fact, usage binding and marker request in records.jsonl, and, when
-# control.json says the view is applied and a cut is wanted, does what MC's Pi marker owner
+# control.json says the view is applied and a cut is wanted, does what Magic Context's Pi marker
+# owner (bridge-marker-pi.ts, the only writer of Pi's compaction entries in a bridged session)
 # does: it reloads the journal through the extension's owner and appends one compaction that
-# keeps the newest user message. The phase therefore checks the extension's side (facts,
-# material and the journal write) against what real Pi sends and stores, nothing of MC's.
+# keeps the newest user message. `phase_mc_facts`, which loads it, therefore checks the
+# extension's side (facts, material and the journal write) against what real Pi sends and
+# stores, and nothing of Magic Context's own logic.
 MC_STUB = r'''
 import { appendFileSync, readFileSync } from "node:fs";
 const file = (name) => new URL(name, import.meta.url);

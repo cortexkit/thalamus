@@ -33,7 +33,8 @@ function openAiCompletions(payload) {
     if (tool.type === "function" && plain(fn) && typeof fn.name === "string" && fn.name &&
         (fn.description === undefined || typeof fn.description === "string") &&
         (fn.parameters === undefined || plain(fn.parameters))) {
-      // An absent description or schema is sent as nothing, which is what "" and {} count.
+      // A tool sent without a description or schema carries no bytes for it; "" and {} give
+      // Magic Context the same nothing to count.
       tools.push({ name: fn.name, description: fn.description ?? "", inputSchema: fn.parameters ?? {} });
       return true;
     }
@@ -70,7 +71,8 @@ const READERS = { "openai-completions": openAiCompletions };
  * The request's final system strings and every tool it sends, or undefined when the body's
  * API has no reader here or the body is not in the shape its reader knows. Other APIs
  * (Anthropic's, for one, which can add and remove tools inside system blocks) are not read:
- * their material stays missing, so the native marker waits.
+ * their material stays missing, and without complete material the lane never asks Magic
+ * Context to move Pi's native compaction boundary (mc-marker.mjs, `advanceMarker`).
  */
 export function requestMaterial(api, payload) {
   try {

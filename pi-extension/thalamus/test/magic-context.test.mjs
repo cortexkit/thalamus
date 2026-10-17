@@ -707,7 +707,8 @@ test("the native marker waits when any required value is missing and the turn is
   const cut = { summary: "Covered history", tokensBefore: 40, firstKeptEntryId: (branch) => branch.at(-1).id };
   const { lane, adapter } = recordedLane(t, step, { cut, receipt: APPLIED });
   const before = sm.entries.length;
-  // A body with no reader leaves the material missing.
+  // A request body in no shape `requestMaterial` reads yields no material, so the marker is
+  // never asked and no system prompt is reported.
   const view = await recordedStep(lane, step, sm, { payload: { model: "probe", system: "unread shape" } });
   assert.deepEqual(view.messages, step.context.messages);
   assert.deepEqual(adapter.record.markers, []);
@@ -762,7 +763,8 @@ test("a compaction Pi would have to complete with a guess, or fail to write, lea
       assert.throws(() => owner.reload("cut-session").appendCompaction(...args), { code: "journal_compaction_incomplete" }, `a compaction was accepted for ${JSON.stringify(args)}`);
       assert.equal(sm.entries.length, before, `an incomplete compaction was written for ${JSON.stringify(args)}`);
     }
-    // Pi adds the entry and moves the leaf before writing its line; a failed write goes back.
+    // Pi adds the entry and moves the leaf before writing its line, so when that write fails
+    // (simulated here with ENOSPC) the leaf must be moved back to where it was.
     const leaf = sm.getLeafId();
     const failing = { ...sm, appendCompaction(...args) { sm.appendCompaction(...args); throw new Error("ENOSPC"); } };
     owner.attach(failing);
