@@ -15,7 +15,7 @@ const integer = (value) => Number.isSafeInteger(value) && value >= 0;
  * reports them without overlap: `input` excludes cache reads and writes (pi-ai
  * dist/api/openai-completions.js:1166-1189). A reading whose prompt total is zero is no
  * reading: Pi starts every response at all-zero usage and keeps it when the provider reports
- * none (openai-completions.js:160-168), so zero stays missing rather than becoming a sample.
+ * none (openai-completions.js:155-170), so zero stays missing rather than becoming a sample.
  */
 export function providerUsage(usage) {
   const values = [usage?.input, usage?.cacheRead, usage?.cacheWrite, usage?.output];

@@ -606,7 +606,7 @@ test("the request material is the recorded body's system strings and exactly the
   const material = requestMaterial("openai-completions", payload);
   assert.deepEqual(material.system, payload.messages.filter((m) => m.role === "system").map((m) => m.content));
   assert.deepEqual(material.tools, payload.tools.map(({ function: fn }) => ({ name: fn.name, description: fn.description, inputSchema: fn.parameters })));
-  assert.deepEqual(material.unobserved_tools, []);
+  assert.deepEqual(material.unobserved_tools, [], "an unsent tool was named");
   // Pi registers eight tools and sends four (the active ones); the four it does not send are
   // named nowhere.
   const sent = payload.tools.map((tool) => tool.function.name);
@@ -628,7 +628,7 @@ test("unobserved_tools names exactly the sent tools whose definition cannot be c
   body.tools.push(grammar);
   body.messages.push({ role: "system", tools: [anchored, { type: "function", function: { name: "late", description: "Late", parameters: { type: "object" } } }] });
   const material = requestMaterial("openai-completions", body);
-  assert.deepEqual(material.unobserved_tools, ["apply", "patch"]);
+  assert.deepEqual(material.unobserved_tools, ["apply", "patch"], "an unsent tool was named");
   assert.deepEqual(material.tools.map((tool) => tool.name), ["read", "bash", "edit", "write", "late"]);
   assert.equal(completeMaterial(material), true);
   body.tools.push(grammar);
@@ -664,7 +664,7 @@ test("a zero provider total is never sent as a usage reading", async (t) => {
   const recorded = step.message_end.message;
   // Pi starts every response at all-zero usage and keeps it when the provider reports none.
   const zero = { ...recorded.usage, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 };
-  assert.equal(providerUsage(zero), undefined);
+  assert.equal(providerUsage(zero), undefined, "a zero reading was sent");
   assert.equal(providerUsage({ ...zero, output: 5 }), undefined, "output alone was sent as prompt usage");
   assert.equal(providerUsage({ ...zero, cacheRead: 3 }).cacheRead, 3);
   assert.equal(providerUsage(undefined), undefined);
@@ -759,7 +759,7 @@ test("a compaction Pi would have to complete with a guess, or fail to write, lea
       ["summary", question, 10, [1]], ["summary", question, 10, undefined, "yes"],
     ]) {
       const before = sm.entries.length;
-      assert.throws(() => owner.reload("cut-session").appendCompaction(...args), { code: "journal_compaction_incomplete" }, JSON.stringify(args));
+      assert.throws(() => owner.reload("cut-session").appendCompaction(...args), { code: "journal_compaction_incomplete" }, `a compaction was accepted for ${JSON.stringify(args)}`);
       assert.equal(sm.entries.length, before, `an incomplete compaction was written for ${JSON.stringify(args)}`);
     }
     // Pi adds the entry and moves the leaf before writing its line; a failed write goes back.

@@ -1,6 +1,6 @@
 // The system and tool content one Pi provider request carries, read from the request body Pi
 // hands to its `before_provider_request` extension event (Pi 1.3.0
-// dist/core/extensions/types.d.ts:692-696, emitted from runner.js:1066-1092 with the body the
+// dist/core/extensions/types.d.ts:692-696, emitted from runner.js:1066-1093 with the body the
 // provider adapter built: pi-ai dist/api/openai-completions.js:186-191). That body is the one
 // the provider receives unless a later extension replaces it; in a bridged session this
 // extension is the only one registered. Magic Context uses this material to prove that a
@@ -14,7 +14,7 @@ const SYSTEM_ROLES = new Set(["system", "developer"]);
  * not in a shape this reader knows. Pi 1.3.0 builds that body in
  * pi-ai dist/api/openai-completions.js: top-level `tools` from the current tool declarations
  * (buildParams, lines 568-610), system text as `system` or `developer` messages and tool
- * additions anchored on a `{ role: "system", tools }` message (convertMessages, lines 911-925),
+ * additions anchored on a `{ role: "system", tools }` message (convertMessages, lines 913-925),
  * and each tool as a JSON-schema `function` or a grammar `custom` tool (convertTools, lines
  * 1133-1165). A `function` tool's name, description and schema are exact, so it goes into
  * `tools`; any other tool shape that names itself is sent but has no JSON schema to count, so

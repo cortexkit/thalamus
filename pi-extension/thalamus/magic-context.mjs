@@ -64,7 +64,7 @@ export async function loadPinnedPiAdapter(binding, { settings, journal, currentS
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
 // Pi 1.3.0's compaction-aware entry list for the selected branch (`buildContextEntries`,
-// dist/core/session-manager.js:200-229): with a compaction on the branch, the newest one comes
+// dist/core/session-manager.js:201-229): with a compaction on the branch, the newest one comes
 // first, then the entries before it from its `firstKeptEntryId` on (system messages left out),
 // then every entry after it. Older summarized entries are not in the model context.
 function contextEntries(branch) {

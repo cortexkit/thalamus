@@ -9192,3 +9192,67 @@ expect_red = ["cc_step_lane::tests::descent_tests::steps_and_hooks_name_the_head
 select = "expected"
 timeout_s = 600
 build_timeout_s = 1800
+
+# Pi Magic Context host facts and native marker (pi-extension/thalamus).
+[[control]]
+id = "pi-mc-zero-usage-never-a-reading"
+guards = "A Pi response whose prompt total is zero (Pi's all-zero default when the provider reports nothing) is never sent to Magic Context as a usage reading."
+file = "pi-extension/thalamus/mc-host-facts.mjs"
+old = '''  if (!values.every(integer) || values[0] + values[1] + values[2] <= 0) return undefined;'''
+new = '''  if (!values.every(integer)) return undefined; // NON-VACUITY BREAK: zero total sent as a reading'''
+test_file = "pi-extension/thalamus/test/magic-context.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "pi-extension/thalamus/test/magic-context.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["a zero provider total is never sent as a usage reading"]
+expect_message = "a zero reading was sent"
+timeout_s = 30
+
+[[control]]
+id = "pi-mc-marker-needs-applied-receipt"
+guards = "Pi's native compaction marker is never attempted unless Magic Context's current receipt is the in-flight request's and records a durably applied covering view."
+file = "pi-extension/thalamus/mc-marker.mjs"
+old = '''    if (!receipt || receipt.request_id !== published?.request_id || receipt.lineage_id !== published?.lineage_id ||
+        !applied || !coverage || receipt.last_not_applied ||
+        !positive(applied.version) || typeof applied.compaction_id !== "string" || !applied.compaction_id ||
+        !nonnegative(applied.range?.from) || !positive(applied.range?.to) || applied.range.from >= applied.range.to ||
+        !positive(coverage.ordinal) || typeof coverage.end_mid !== "string" || !coverage.end_mid) {'''
+new = '''    if (false) { // NON-VACUITY BREAK: marker attempted without an applied view'''
+test_file = "pi-extension/thalamus/test/magic-context.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "pi-extension/thalamus/test/magic-context.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["the native marker waits without a durably applied covering view"]
+expect_message = "Magic Context was asked to cut without an applied view"
+timeout_s = 30
+
+[[control]]
+id = "pi-mc-material-names-only-sent-tools"
+guards = "The Pi marker material's unobserved_tools names exactly the sent tools without a countable definition, never a tool the request does not carry."
+file = "pi-extension/thalamus/mc-material.mjs"
+old = '''  return { system, tools, unobserved_tools: unobserved.sort() };'''
+new = '''  return { system, tools, unobserved_tools: [...unobserved, "invalid"].sort() }; // NON-VACUITY BREAK: an unsent tool named'''
+test_file = "pi-extension/thalamus/test/magic-context.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "pi-extension/thalamus/test/magic-context.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = [
+  "the request material is the recorded body's system strings and exactly the tools it sends",
+  "unobserved_tools names exactly the sent tools whose definition cannot be counted",
+]
+expect_message = "an unsent tool was named"
+timeout_s = 30
+
+[[control]]
+id = "pi-mc-journal-refuses-incomplete-compaction"
+guards = "The Pi journal owner never asks Pi to write a compaction it would complete with a default, such as a missing first kept entry."
+file = "pi-extension/thalamus/journal.mjs"
+old = '''          if (!completeCompaction(entries, summary, firstKeptEntryId, tokensBefore, details, fromHook)) {'''
+new = '''          if (false) { // NON-VACUITY BREAK: incomplete compaction passed to Pi'''
+test_file = "pi-extension/thalamus/test/magic-context.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "pi-extension/thalamus/test/magic-context.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["a compaction Pi would have to complete with a guess, or fail to write, leaves the branch unchanged"]
+expect_message = "a compaction was accepted for"
+timeout_s = 30

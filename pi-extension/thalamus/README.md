@@ -38,12 +38,16 @@ exceptions included, into an abort. The extension registers:
 | `transport.mjs` | v2 envelope over loopback HTTP; a copy of the OpenCode plugin's, kept identical in its rules. |
 | `magic-context.mjs` | Loads MC's Pi adapter from the binding, binds context messages to journal entries, runs the pass, fallback and completion rules. |
 | `mc-relay.mjs` | MC calls over the module's relay endpoint; byte-identical to the OpenCode plugin's (a test enforces it). |
-| `journal.mjs` | The one journal owner per session behind MC's `reloadSession`. |
+| `journal.mjs` | The one journal owner per session behind MC's `reloadSession`; refuses an incomplete compaction and restores the leaf when Pi's write fails. |
+| `mc-material.mjs` | The system strings and sent tools of the request body Pi hands to `before_provider_request` (`openai-completions` only). |
+| `mc-host-facts.mjs` | The `system_prompt` and `provider_response` facts MC's Pi adapter accepts, from Pi's own events. |
+| `mc-marker.mjs` | When the extension may ask MC to move Pi's native compaction boundary, and with what. |
 | `check.mjs` | Syntax check of every file. |
 | `test/unit.test.mjs` | `node:test` suite against a fake module and a fake Pi runner with Pi's measured fail-open semantics. |
 | `test/magic-context.test.mjs` | The Magic Context lane against a fake module relay, a stand-in host runner and a Pi-shaped journal. |
 | `test/live.py` | Local-only test with real Pi 1.3.0, the probes' mock provider and a fake module. |
 | `test/fixtures/sabotage.mjs` | Test-only extension the live test loads first to make the bridge's own code throw. |
+| `test/fixtures/pi-1.3.0-request.json` | Two model steps recorded from real Pi 1.3.0 and the mock provider: `context`, the `before_provider_request` body (identical to what the provider received) and `message_end`. |
 
 ## Verification
 
@@ -65,6 +69,14 @@ adapter call travels through the module's MC relay. Each model step binds Pi's c
 to their real journal entries and sends MC's view; any failure aborts the step, and only a
 non-relay MC failure may send a fallback MC admits. The protocol, refusal codes and the local
 real-Pi command are in `docs/harness-bridge-protocol.md` ("Pi Magic Context").
+
+With the lane on, the extension also reports host facts and drives Pi's native compaction
+marker ("Pi Magic Context host facts and native marker" in the same document): the system
+strings of the body Pi sends, each finished response's outcome and provider meters (a zero
+prompt total is never a reading), and, only once MC's receipt records a durably applied view
+covering the cut and the request's material is complete, MC's marker owner writes one
+complete compaction entry through `journal.mjs`. Pi 1.3.0 has no todo surface, so no todo
+fact is sent. None of this can stop or delay a turn.
 
 The live test is **local-only**. It needs Python 3.9+, `node` on PATH, and the Pi 1.3.0 release
 executable named by `THALAMUS_PI_BIN`. A private npm install keeps the run off the operator's
