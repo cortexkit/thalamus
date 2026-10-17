@@ -18,6 +18,19 @@ pub enum Request {
     Interrupt { params: SessionParams },
     #[serde(rename = "harness.deliver")]
     Deliver { params: DeliveryParams },
+    #[serde(rename = "harness.user_session.enroll")]
+    UserEnroll {
+        params: crate::user_bridge::EnrollParams,
+    },
+    #[serde(rename = "harness.user_session.unenroll")]
+    UserUnenroll {
+        params: crate::user_bridge::UnenrollParams,
+    },
+    #[serde(rename = "harness.user_session.list")]
+    UserList {
+        #[serde(default)]
+        params: crate::user_bridge::ListParams,
+    },
 }
 
 /// Harnesses `harness.open` can name. OpenCode's major version is a host fact the module
@@ -228,6 +241,10 @@ pub fn describe() -> serde_json::Value {
 
 pub fn dispatch(request: Request, ledger: &SharedLedger) -> Result<serde_json::Value, Error> {
     match request {
+        // Without a running adapter manager there is no bridge listener to admit on.
+        Request::UserEnroll { .. } | Request::UserUnenroll { .. } | Request::UserList { .. } => {
+            Ok(serde_json::json!({"ok":false,"error":"user_bridge_disabled"}))
+        }
         Request::Describe {} => Ok(describe()),
         Request::Open { params } => Ok(match params.check() {
             Err(refusal) => refusal.reply(),
@@ -268,6 +285,17 @@ pub fn dispatch(request: Request, ledger: &SharedLedger) -> Result<serde_json::V
 pub async fn dispatch_live(
     request: Request,
     caller: Option<&str>,
+    manager: &crate::opencode::Manager,
+) -> Result<serde_json::Value, Error> {
+    dispatch_live_as(request, caller, None, manager).await
+}
+
+/// `dispatch_live` with the daemon-stamped principal of the caller's route, which the
+/// user-session operations check. Without a principal they refuse the caller.
+pub async fn dispatch_live_as(
+    request: Request,
+    caller: Option<&str>,
+    principal: Option<&subc_protocol::Principal>,
     manager: &crate::opencode::Manager,
 ) -> Result<serde_json::Value, Error> {
     let Some(caller) = caller else {
@@ -327,5 +355,14 @@ pub async fn dispatch_live(
             Ok(()) => Ok(serde_json::json!({"ok":true})),
             Err(error) => Ok(serde_json::json!({"ok":false,"error":error})),
         },
+        Request::UserEnroll { params } => {
+            Ok(manager.user_session(principal, crate::user_bridge::Op::Enroll(params)))
+        }
+        Request::UserUnenroll { params } => {
+            Ok(manager.user_session(principal, crate::user_bridge::Op::Unenroll(params)))
+        }
+        Request::UserList { .. } => {
+            Ok(manager.user_session(principal, crate::user_bridge::Op::List))
+        }
     }
 }

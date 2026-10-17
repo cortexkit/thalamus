@@ -23,6 +23,7 @@ pub mod native_tools;
 pub mod opencode;
 pub mod opencode_rows;
 mod pi;
+pub mod user_bridge;
 pub mod wire;
 
 pub const MODULE_ID: &str = "thalamus-harness";

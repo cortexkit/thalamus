@@ -212,6 +212,9 @@ pub(crate) struct FakeMc {
     pub opened: Mutex<Vec<(SessionScope, PathBuf, String, String)>>,
     pub abandoned: AtomicUsize,
     pub late_ready: AtomicUsize,
+    /// When set, opening a route fails as if the daemon refused it with these error-frame
+    /// bytes, after recording the attempted opening.
+    pub refuse_open: Mutex<Option<Vec<u8>>>,
 }
 impl FakeMc {
     pub fn push(&self, answer: Answer) {
@@ -237,6 +240,9 @@ impl mc_relay::Provider for McProvider {
             harness.into(),
             session.into(),
         ));
+        if let Some(refusal) = self.0.refuse_open.lock().unwrap().as_deref() {
+            return Err(Failure::upstream("route_open_refused", refusal));
+        }
         Ok(Arc::new(McRoute(self.0.clone())))
     }
 }

@@ -47,6 +47,9 @@ struct LaunchState {
     dreamer_journal: Option<Arc<crate::mc_dreamer::Journal>>,
     dreamer_host: bool,
     dreamer: Option<Arc<crate::mc_dreamer::Session>>,
+    /// Issued by `/bridge/v2/user/admit` to an enrolled session of a user-run OpenCode,
+    /// not by a launch. Such a credential may call only `user::ENDPOINTS`.
+    user: bool,
 }
 #[derive(Clone)]
 pub struct Launch {
@@ -140,6 +143,9 @@ struct State {
     ui_workers: Option<Arc<crate::mc_ui::Workers>>,
     historian_journal: Option<Arc<crate::mc_historian::Journal>>,
     dreamer_journal: Option<Arc<crate::mc_dreamer::Journal>>,
+    /// Set once at start-up when the user bridge is enabled; empty means
+    /// `/bridge/v2/user/admit` refuses as disabled.
+    user: std::sync::OnceLock<Arc<user::UserAdmission>>,
 }
 pub struct Bridge {
     pub url: String,
@@ -224,6 +230,7 @@ impl Bridge {
             ui_workers: ui,
             historian_journal: historian,
             dreamer_journal: dreamer,
+            user: std::sync::OnceLock::new(),
         });
         let (stop, stopped) = oneshot::channel();
         let shared = state.clone();
@@ -302,9 +309,7 @@ impl Bridge {
         magic_context: Option<MagicContextLaunch>,
         native_tools: Option<Arc<crate::native_tools::Lane>>,
     ) -> Result<Launch, Error> {
-        let mut entropy = [0u8; 32];
-        rand::rngs::OsRng.fill_bytes(&mut entropy);
-        let token: String = entropy.iter().map(|b| format!("{b:02x}")).collect();
+        let token = secret_hex();
         let state = Arc::new(Mutex::new(LaunchState {
             active: true,
             magic_context,
@@ -346,6 +351,18 @@ impl Drop for Bridge {
             let _ = thread.join();
         }
     }
+}
+/// 32 bytes from the operating system's generator, as 64 lowercase hex characters.
+fn secret_hex() -> String {
+    let mut entropy = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut entropy);
+    entropy.iter().map(|b| format!("{b:02x}")).collect()
+}
+/// The `magic_context` binding an admission reply carries, for module-launched sessions
+/// and enrolled user-run sessions alike.
+fn magic_context_binding(lane: Lane, session: &str, mc: &MagicContextLaunch) -> Value {
+    let (harness, profile) = lane.mc_binding();
+    json!({"enabled":true,"session":session,"harness":harness,"project_root":mc.project_root,"host_runner":mc.host_runner,"storage_dir":mc.storage_dir,"config_path":mc.config_path,"subc":{"connection_file":mc.connection_file},"serializer_profile":profile,"observation":"answer"})
 }
 fn response(status: StatusCode, body: Value) -> Response<Full<Bytes>> {
     crate::logging::refusal("bridge", &body);
@@ -407,6 +424,9 @@ async fn dispatch(
     request: Request<&mut upload::Upload>,
 ) -> Response<ResponseBody> {
     let denied = || response(StatusCode::UNAUTHORIZED, json!({"error":"unauthorized"}));
+    if request.uri().path() == user::ADMIT {
+        return user::admit(&state, request).await.map(BodyExt::boxed);
+    }
     let token = request
         .headers()
         .get("Authorization")
@@ -416,6 +436,15 @@ async fn dispatch(
     let Some(launch) = launch else {
         return denied().map(BodyExt::boxed);
     };
+    if launch.lock().is_ok_and(|launch| launch.user)
+        && !user::ENDPOINTS.contains(&request.uri().path())
+    {
+        return response(
+            StatusCode::FORBIDDEN,
+            json!({"error":"user_bridge_endpoint_refused"}),
+        )
+        .map(BodyExt::boxed);
+    }
     if request.uri().path().starts_with("/bridge/v2/ui/") {
         return ui::exchange(&launch, request).await;
     }
@@ -478,6 +507,12 @@ mod mc;
 use mc::exchange as mc_exchange;
 #[path = "bridge/ui.rs"]
 mod ui;
+#[path = "bridge/user.rs"]
+mod user;
+#[cfg(test)]
+pub(crate) fn same_root_for_tests(enrolled: &std::path::Path, requested: &std::path::Path) -> bool {
+    user::same_root(enrolled, requested)
+}
 
 async fn native_exchange(
     launch: &Mutex<LaunchState>,
@@ -618,8 +653,7 @@ fn handle(
                         && launch.dreamer_journal.is_some()
                 );
                 if let Some(mc) = &launch.magic_context {
-                    let (harness, profile) = launch.lane.mc_binding();
-                    let binding = json!({"enabled":true,"session":session,"harness":harness,"project_root":mc.project_root,"host_runner":mc.host_runner,"storage_dir":mc.storage_dir,"config_path":mc.config_path,"subc":{"connection_file":mc.connection_file},"serializer_profile":profile,"observation":"answer"});
+                    let binding = magic_context_binding(launch.lane, session, mc);
                     launch.recorded = false;
                     reply["decision"] = json!("prepare");
                     reply["magic_context"] = binding;

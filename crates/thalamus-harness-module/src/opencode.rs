@@ -52,6 +52,10 @@ pub struct Config {
     /// `magic_context` (which itself requires `mc_relay`).
     #[serde(default)]
     pub mc_dreamer: bool,
+    /// Off by default. Bridges enrolled sessions of an OpenCode server the user runs
+    /// himself; it requires `magic_context` and `mc_relay`.
+    #[serde(default)]
+    pub user_bridge: crate::user_bridge::Config,
 }
 
 #[derive(Clone, Deserialize)]
@@ -84,7 +88,7 @@ pub struct MagicContextConfig {
 }
 
 impl MagicContextConfig {
-    fn launch(&self) -> Result<Option<host::MagicContextLaunch>, Error> {
+    pub(crate) fn launch(&self) -> Result<Option<host::MagicContextLaunch>, Error> {
         if !self.enabled {
             return Ok(None);
         }
@@ -184,6 +188,12 @@ impl Config {
         if self.mc_ui.enabled && !self.mc_relay.enabled {
             return Err("mc_ui_requires_relay".into());
         }
+        if self.user_bridge.enabled && !self.magic_context.enabled {
+            return Err("user_bridge_requires_mc_lane".into());
+        }
+        if self.user_bridge.enabled && !self.mc_relay.enabled {
+            return Err("user_bridge_requires_relay".into());
+        }
         if !self.providers.is_object()
             || self
                 .opencode2
@@ -208,6 +218,7 @@ impl Config {
             && self.opencode2.is_none()
             && self.pi.is_none()
             && self.claude_code.is_none()
+            && !self.user_bridge.enabled
         {
             return Err("no harness configured".into());
         }
@@ -278,6 +289,7 @@ pub struct Manager {
     callers: Mutex<BTreeMap<String, Slot>>,
     native_provider: Option<Arc<dyn crate::native_tools::Provider>>,
     claude: Option<crate::claude::Manager>,
+    user: Option<crate::user_bridge::UserBridge>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -404,6 +416,11 @@ impl Manager {
         } else {
             None
         };
+        let user_store = if config.user_bridge.enabled {
+            Some(store.clone().ok_or("user_bridge_store_unavailable")?)
+        } else {
+            None
+        };
         let bridge = Bridge::with_claimants(
             health.clone(),
             &config.mc_relay,
@@ -412,7 +429,19 @@ impl Manager {
             historian,
             dreamer,
         )?;
+        let user = user_store
+            .map(|store| {
+                crate::user_bridge::UserBridge::start(
+                    &config.magic_context,
+                    &root,
+                    store,
+                    &bridge,
+                    None,
+                )
+            })
+            .transpose()?;
         Ok(Self {
+            user,
             claude,
             config,
             root,
@@ -1123,7 +1152,25 @@ impl Manager {
                 0
             }
     }
+    /// Runs a user-session management operation. `principal` is the daemon-stamped
+    /// caller identity from the route binding, never one claimed in the request.
+    pub fn user_session(
+        &self,
+        principal: Option<&subc_protocol::Principal>,
+        op: crate::user_bridge::Op,
+    ) -> Value {
+        if !crate::user_bridge::permitted(principal) {
+            return json!({"ok":false,"error":"caller_not_permitted"});
+        }
+        match &self.user {
+            Some(user) => user.dispatch(&self.bridge, principal, op),
+            None => json!({"ok":false,"error":"user_bridge_disabled"}),
+        }
+    }
     pub async fn shutdown(&self) {
+        if let Some(user) = &self.user {
+            user.shutdown();
+        }
         if let Some(claude) = &self.claude {
             claude.shutdown().await;
         }

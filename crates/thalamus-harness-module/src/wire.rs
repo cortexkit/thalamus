@@ -89,6 +89,15 @@ pub(crate) fn manifest_declaring(
                     kind: ManagementOperationKind::Mutate,
                     description: None,
                 },
+                ManagementOperation {
+                    name: "harness.user_session.enroll".into(), kind: ManagementOperationKind::Mutate, description: None,
+                },
+                ManagementOperation {
+                    name: "harness.user_session.unenroll".into(), kind: ManagementOperationKind::Mutate, description: None,
+                },
+                ManagementOperation {
+                    name: "harness.user_session.list".into(), kind: ManagementOperationKind::Query, description: None,
+                },
             ],
             // The supervisor supplies THALAMUS_HARNESS_CONFIG with these module-owned launch settings.
             config_schema: serde_json::json!({"type":"object","properties":{"executable":{"type":"string"},"plugin":{"type":"string"},"providers":{"type":"object"},"opencode_rows":{"type":"object","properties":{"database":{"type":"string"},"server_url":{"type":"string"},"busy_timeout_ms":{"type":"integer","minimum":0}},"required":["database","server_url"],"additionalProperties":false},"native_tools":{"type":"object","properties":{"enabled":{"type":"boolean","default":false},"connection_file":{"type":"string"},"project_root":{"type":"string"}},"additionalProperties":false},"magic_context":{"type":"object","properties":{"enabled":{"type":"boolean","default":false},"host_runner":{"type":"string"},"project_root":{"type":"string"},"connection_file":{"type":"string"},"storage_dir":{"type":"string"},"config_path":{"type":"string"}},"additionalProperties":false}},"required":["executable","plugin"],"additionalProperties":false}),
@@ -475,8 +484,13 @@ async fn serve_with_participant<R: AsyncRead + Unpin>(
                     }
                     request => match manager {
                         Some(manager) => {
-                            management::dispatch_live(request, job.caller.as_deref(), &manager)
-                                .await
+                            management::dispatch_live_as(
+                                request,
+                                job.caller.as_deref(),
+                                job.principal.as_ref(),
+                                &manager,
+                            )
+                            .await
                         }
                         None => tokio::task::spawn_blocking(move || {
                             management::dispatch(request, &shared.ok_or("ledger unavailable")?)

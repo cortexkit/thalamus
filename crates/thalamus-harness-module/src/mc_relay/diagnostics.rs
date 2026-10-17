@@ -34,7 +34,7 @@ impl Failure {
             upstream_code: None,
         }
     }
-    pub(super) fn upstream(reason: &'static str, bytes: &[u8]) -> Self {
+    pub(crate) fn upstream(reason: &'static str, bytes: &[u8]) -> Self {
         let body: Value = serde_json::from_slice(bytes).unwrap_or(Value::Null);
         let code = body
             .get("code")

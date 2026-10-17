@@ -199,6 +199,7 @@ fn fake_config(root: &Path) -> Config {
         mc_ui: Default::default(),
         mc_historian: false,
         mc_dreamer: false,
+        user_bridge: Default::default(),
     }
 }
 /// Stops the manager's private hosts even when an assertion fails first. A separate runtime
