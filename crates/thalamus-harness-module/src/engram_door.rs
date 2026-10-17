@@ -5,6 +5,7 @@ use cortexkit_role_agent_data::{errors::*, refs::*};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::io::Write;
+pub use thalamus_harness::agent_data::CutRange;
 use thalamus_harness::agent_data::{
     digest, CutItem, CutSource, DigestWriter, Door, MemorySource, FORMAT, STREAM,
 };
@@ -240,6 +241,30 @@ impl<C: Client> EngramDoor<C> {
 }
 
 impl<C: Client> Door for EngramDoor<C> {
+    fn cover_source(
+        &self,
+        session_ref: &str,
+        stream: &str,
+        source: &dyn CutSource,
+    ) -> Result<(), ErrorBody> {
+        EngramDoor::cover_source(self, session_ref, stream, source)
+    }
+    fn admit_source(
+        &self,
+        session_ref: &str,
+        stream: &str,
+        source: &dyn CutSource,
+    ) -> Result<(), ErrorBody> {
+        EngramDoor::admit_source(self, session_ref, stream, source)
+    }
+    fn read_to(
+        &self,
+        session_ref: &str,
+        cut: &CutId,
+        sink: &mut dyn Write,
+    ) -> Result<CutRange, ErrorBody> {
+        EngramDoor::read_to(self, session_ref, cut, sink)
+    }
     fn cover(&self, session_ref: &str, stream: &str, bytes: &[u8]) -> Result<(), ErrorBody> {
         self.cover_source(
             session_ref,
@@ -280,11 +305,6 @@ impl<C: Client> Door for EngramDoor<C> {
     }
 }
 
-/// Length and verified SHA-256 of bytes written by a streaming read.
-pub struct CutRange {
-    pub end_offset: u64,
-    pub digest: String,
-}
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ReadReply {

@@ -8228,3 +8228,139 @@ target = "--lib"
 select = "expected"
 platforms = ["macos"]
 expect_red = ["process_identity::tests::zombie_only_group_signal_is_not_an_error"]
+
+[[control]]
+id = "opencode-activation-excludes-open-writer"
+guards = "A stopped-receiver activation refuses while another process holds an idle WAL connection, without writing rows"
+file = "crates/thalamus-harness-module/src/opencode_rows/activation.rs"
+old = '        let conn = self.receiver_connection()?;'
+new = '        let conn = Connection::open(&self.config.database)?; conn.execute_batch("BEGIN EXCLUSIVE;")?; // NON-VACUITY BREAK: bypass exclusive locking mode admission'
+test_file = "crates/thalamus-harness-module/src/opencode_rows/tests/activation.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["opencode_rows::tests::activation::open_writer_refuses_activation_without_writes"]
+expect_message = 'called `Result::unwrap_err()` on an `Ok` value'
+
+[[control]]
+id = "opencode-activation-begins-exclusive"
+guards = "Cut and divergence re-verification runs under BEGIN EXCLUSIVE, excluding competing SQLite writers"
+file = "crates/thalamus-harness-module/src/opencode_rows/activation.rs"
+old = '        conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA locking_mode=EXCLUSIVE; PRAGMA cache_size=-2048; PRAGMA temp_store=FILE; BEGIN EXCLUSIVE;")?;'
+new = '        conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA locking_mode=EXCLUSIVE; PRAGMA cache_size=-2048; PRAGMA temp_store=FILE; BEGIN DEFERRED;")?; // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-module/src/opencode_rows/tests/activation.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["opencode_rows::tests::activation::activation_rechecks_advanced_rows_inside_exclusive_transaction"]
+expect_message = "activation must begin a write transaction before re-verifying"
+
+[[control]]
+id = "opencode-activation-rechecks-divergence"
+guards = "Rows edited after diverged answered at_cut are not overwritten during activation"
+file = "crates/thalamus-harness-module/src/opencode_rows/activation.rs"
+old = '            if self.diverged_snapshot(&snapshot, &durable.cut)? != Diverged::AtCut {'
+new = '            if false { // NON-VACUITY BREAK: skip in-transaction row re-verification'
+test_file = "crates/thalamus-harness-module/src/opencode_rows/tests/activation.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["opencode_rows::tests::activation::activation_rechecks_advanced_rows_inside_exclusive_transaction"]
+expect_message = 'called `Result::unwrap_err()` on an `Ok` value'
+
+[[control]]
+id = "opencode-activation-inserts-foreign-key-order"
+guards = "Stock foreign keys stay enabled and messages are inserted before the parts that reference them"
+file = "crates/thalamus-harness-module/src/opencode_rows/activation.rs"
+old = '    for table in ["message", "part", "todo"] {'
+new = '    for table in ["part", "message", "todo"] { // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-module/src/opencode_rows/tests/activation.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["opencode_rows::tests::activation::stock_foreign_key_order_round_trip"]
+expect_message = "FOREIGN KEY constraint failed"
+
+[[control]]
+id = "opencode-activation-never-creates-project"
+guards = "A missing receiver project refuses before content writes and never fabricates a project row"
+file = "crates/thalamus-harness-module/src/opencode_rows/activation.rs"
+old = '''    if missing {
+        return fail("missing_project: open the project in OpenCode on this Mac once, then stop OpenCode and retry");
+    }'''
+new = '''    if missing {
+        conn.execute("INSERT INTO project(id) SELECT DISTINCT project FROM moved WHERE project NOT IN (SELECT id FROM project)", [])?; // NON-VACUITY BREAK
+    }'''
+test_file = "crates/thalamus-harness-module/src/opencode_rows/tests/activation.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["opencode_rows::tests::activation::missing_project_refuses_without_creating_rows"]
+expect_message = 'called `Result::unwrap_err()` on an `Ok` value'
+
+[[control]]
+id = "opencode-activation-never-touches-private-lease"
+guards = "Activation works on stock OpenCode without a lease table and leaves unrelated private runtime tables untouched"
+file = "crates/thalamus-harness-module/src/opencode_rows/activation.rs"
+old = '        let root = validate_fold(&snapshot.conn, &durable)?;'
+new = '''        snapshot.conn.execute("DELETE FROM session_run_lease", [])?; // NON-VACUITY BREAK
+        let root = validate_fold(&snapshot.conn, &durable)?;'''
+test_file = "crates/thalamus-harness-module/src/opencode_rows/tests/activation.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["opencode_rows::tests::activation::stock_activation_never_touches_private_lease_table"]
+expect_message = "no such table: session_run_lease"
+
+[[control]]
+id = "opencode-agent-data-refuses-legacy-framing"
+guards = "Enabling native row moves cannot splice the row container format into an existing ledger-only stream"
+file = "crates/thalamus-harness-module/src/agent_data/opencode.rs"
+old = '            if !bytes.is_empty()'
+new = '            if false && !bytes.is_empty() // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-module/src/agent_data/opencode/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["agent_data::opencode::tests::enabling_rows_refuses_an_existing_ledger_only_stream_before_appending"]
+expect_message = 'called `Result::unwrap_err()` on an `Ok` value'
+
+[[control]]
+id = "opencode-activation-exclusive-locking-mode"
+guards = "WAL activation requires exclusive locking mode, not just BEGIN EXCLUSIVE, to exclude an idle connection held by another process"
+file = "crates/thalamus-harness-module/src/opencode_rows/activation.rs"
+old = '        conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA locking_mode=EXCLUSIVE; PRAGMA cache_size=-2048; PRAGMA temp_store=FILE; BEGIN EXCLUSIVE;")?;'
+new = '        conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA cache_size=-2048; PRAGMA temp_store=FILE; BEGIN EXCLUSIVE;")?; // NON-VACUITY BREAK: allow idle WAL connections'
+test_file = "crates/thalamus-harness-module/src/opencode_rows/tests/activation.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["opencode_rows::tests::activation::open_writer_refuses_activation_without_writes"]
+expect_message = 'called `Result::unwrap_err()` on an `Ok` value'
+
+[[control]]
+id = "opencode-activation-holds-lock-during-install"
+guards = "Activation holds its exclusive transaction while a newly opened connection tries to write, before any re-verification or installation"
+file = "crates/thalamus-harness-module/src/opencode_rows/activation.rs"
+old = '''        let conn = self.receiver_connection()?;
+        admitted(&conn)?;'''
+new = '''        let conn = self.receiver_connection()?;
+        drop(conn); // NON-VACUITY BREAK: release admission before installing
+        let conn = Connection::open(&self.config.database)?;
+        conn.execute_batch("BEGIN DEFERRED;")?;
+        admitted(&conn)?;'''
+test_file = "crates/thalamus-harness-module/src/opencode_rows/tests/activation.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["opencode_rows::tests::activation::exclusive_activation_blocks_new_connection_write"]
+expect_message = 'called `Result::unwrap_err()` on an `Ok` value'

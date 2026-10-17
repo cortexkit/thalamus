@@ -1,0 +1,716 @@
+use super::container;
+use crate::{
+    agent_data_files::NativeFiles,
+    opencode_rows::{Busy, Diverged, Engine, Prepared, Segment, Staged},
+};
+use cortexkit_role_agent_data::{self as role, errors::*, refs::*, request::Request, Op};
+use cortexkit_store::{Migration, SqliteStore};
+use rusqlite::{params, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{collections::BTreeMap, fs::File, path::PathBuf, sync::Arc};
+use thalamus_harness::{
+    agent_data::{
+        self as ledger_data, CutItem, Door, FileSource, HostReader, HostView, SessionRecord,
+    },
+    HarnessIdentity, Ledger, NativeSessionId, SessionId,
+};
+
+type Result<T> = std::result::Result<T, Failure>;
+#[derive(Debug)]
+struct Failure(ErrorBody);
+impl From<ErrorBody> for Failure {
+    fn from(e: ErrorBody) -> Self {
+        Self(e)
+    }
+}
+impl From<crate::Error> for Failure {
+    fn from(e: crate::Error) -> Self {
+        Self(classify(&e.to_string()))
+    }
+}
+impl From<rusqlite::Error> for Failure {
+    fn from(e: rusqlite::Error) -> Self {
+        Self(unavailable(e.to_string()))
+    }
+}
+impl From<cortexkit_store::StoreError> for Failure {
+    fn from(e: cortexkit_store::StoreError) -> Self {
+        Self(unavailable(e.to_string()))
+    }
+}
+impl From<serde_json::Error> for Failure {
+    fn from(e: serde_json::Error) -> Self {
+        Self(unavailable(e.to_string()))
+    }
+}
+impl From<std::io::Error> for Failure {
+    fn from(e: std::io::Error) -> Self {
+        Self(unavailable(e.to_string()))
+    }
+}
+impl From<thalamus_harness::LedgerError> for Failure {
+    fn from(e: thalamus_harness::LedgerError) -> Self {
+        Self(unavailable(e.to_string()))
+    }
+}
+fn unavailable(message: impl Into<String>) -> ErrorBody {
+    ErrorBody::new(RefusalCode::Unavailable, message)
+}
+fn classify(message: &str) -> ErrorBody {
+    if message == "local_advanced" || message == "stale_preparation" {
+        return ErrorBody::new(RefusalCode::LocalAdvanced, message);
+    }
+    if message.starts_with("missing_project") {
+        return ErrorBody::with_typed_detail(
+            Detail::ExternalNotPresent(ExternalNotPresentDetail::new(message)),
+            message,
+        );
+    }
+    unavailable(message)
+}
+fn busy(reference: &Ref, reason: &str) -> ErrorBody {
+    ErrorBody::with_typed_detail(
+        Detail::Busy(BusyDetail::new(vec![BusyRef::new(
+            &reference.ref_kind,
+            &reference.r#ref,
+            reason,
+        )
+        .with_reason_code(role::busy::reason_codes::TURN_IN_FLIGHT)])),
+        reason,
+    )
+}
+fn unknown(reference: &Ref) -> ErrorBody {
+    ErrorBody::with_typed_detail(
+        Detail::UnknownRef(UnknownRefDetail::new(&reference.ref_kind, &reference.r#ref)),
+        "session is not in the configured OpenCode database",
+    )
+}
+fn is_oc(reference: &Ref) -> bool {
+    reference.ref_kind == "opencode-session"
+}
+
+#[derive(Serialize, Deserialize)]
+struct Bundle {
+    stream: Segment,
+    prepared: Option<Prepared>,
+    staged: Option<PathBuf>,
+    ledger: Vec<u8>,
+    #[serde(default)]
+    aborted: bool,
+}
+
+pub(crate) struct Participant {
+    engine: Engine,
+}
+impl Participant {
+    pub(crate) fn open(
+        store: Arc<SqliteStore>,
+        config: Option<crate::opencode_rows::Config>,
+    ) -> crate::opencode_rows::Result<Option<Self>> {
+        let Some(engine) = Engine::open(store.clone(), config)? else {
+            return Ok(None);
+        };
+        if store.migrate("harness_opencode_agent_data", &[Migration {version:1,statements:"
+            CREATE TABLE oc_agent_bundle(cut TEXT NOT NULL,ref TEXT NOT NULL,bundle TEXT NOT NULL,PRIMARY KEY(cut,ref));
+            CREATE TABLE oc_agent_stream(ref TEXT PRIMARY KEY,segment TEXT NOT NULL);
+            CREATE TABLE oc_agent_reply(cut TEXT NOT NULL,op TEXT NOT NULL,reply TEXT NOT NULL,PRIMARY KEY(cut,op));
+        "}])?.store_ahead() { return Err("opencode agent-data schema ahead".into()); }
+        Ok(Some(Self { engine }))
+    }
+
+    pub(crate) fn dispatch(
+        &self,
+        ledger: &mut Ledger,
+        request: &Request,
+        door: &dyn Door,
+    ) -> std::result::Result<Value, ErrorBody> {
+        self.execute(ledger, request, door)
+            .map_err(|e| ledger_data::constrain_refusal(request.op(), e.0))
+    }
+
+    fn bundle(&self, cut: &CutId, reference: &Ref) -> Result<Option<Bundle>> {
+        let data: Option<String> = self.engine.store.with_conn(|c| {
+            c.query_row(
+                "SELECT bundle FROM oc_agent_bundle WHERE cut=?1 AND ref=?2",
+                params![cut.as_str(), reference.r#ref],
+                |r| r.get(0),
+            )
+            .optional()
+        })?;
+        Ok(data.map(|s| serde_json::from_str(&s)).transpose()?)
+    }
+    fn save(&self, cut: &CutId, reference: &Ref, bundle: &Bundle) -> Result<()> {
+        let data = serde_json::to_string(bundle)?;
+        self.engine.store.with_conn(|c| {
+            c.execute(
+                "INSERT OR REPLACE INTO oc_agent_bundle VALUES (?1,?2,?3)",
+                params![cut.as_str(), reference.r#ref, data],
+            )?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+    fn baseline(&self, reference: &Ref) -> Result<Option<Segment>> {
+        let data: Option<String> = self.engine.store.with_conn(|c| {
+            c.query_row(
+                "SELECT segment FROM oc_agent_stream WHERE ref=?1",
+                [&reference.r#ref],
+                |r| r.get(0),
+            )
+            .optional()
+        })?;
+        Ok(data.map(|s| serde_json::from_str(&s)).transpose()?)
+    }
+    fn confirm_stream(&self, reference: &Ref, segment: &Segment) -> Result<()> {
+        self.engine.store.with_conn(|c| {
+            c.execute(
+                "INSERT OR REPLACE INTO oc_agent_stream VALUES (?1,?2)",
+                params![
+                    reference.r#ref,
+                    serde_json::to_string(segment).map_err(|_| rusqlite::Error::InvalidQuery)?
+                ],
+            )?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+    fn source(&self, reference: &Ref, segment: &Segment) -> Result<FileSource> {
+        let _ = reference;
+        Ok(FileSource::new(
+            segment.reader()?,
+            segment.length,
+            segment.sha256.clone(),
+        )?)
+    }
+    fn register(&self, ledger: &mut Ledger, reference: &Ref) -> Result<()> {
+        let root = self.engine.lookup(&reference.r#ref).map_err(|e| {
+            if e.to_string() == "unknown_ref" {
+                Failure(unknown(reference))
+            } else {
+                Failure::from(e)
+            }
+        })?;
+        if !ledger
+            .agent_session_records()?
+            .iter()
+            .any(|r| r.reference().as_ref() == Some(reference))
+        {
+            ledger.register_agent_session(
+                &SessionId(reference.r#ref.clone()),
+                &SessionRecord {
+                    harness: HarnessIdentity::Opencode,
+                    native_id: NativeSessionId(root.id),
+                    project_root: root.directory,
+                    lane: "opencode".into(),
+                },
+                None,
+            )?;
+        }
+        Ok(())
+    }
+    fn native_idle(&self, reference: &Ref, first_import: bool) -> Result<()> {
+        if first_import {
+            match self.engine.lookup(&reference.r#ref) {
+                Ok(_) => {}
+                Err(e) if e.to_string() == "unknown_ref" => return Ok(()),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let result =
+            tokio::runtime::Handle::current().block_on(self.engine.busy(&reference.r#ref))?;
+        if result.state == Busy::Unknown && first_import && self.engine.receiver_stopped().is_ok() {
+            return Ok(());
+        }
+        if result.state != Busy::Idle {
+            return Err(busy(reference, "OpenCode status is busy or unknown").into());
+        }
+        Ok(())
+    }
+    fn divergence(&self, staged: &Staged) -> Result<Diverged> {
+        self.engine.diverged(&staged.cut).map_err(|e| {
+            if e.to_string() == "incompatible_version" {
+                Failure(ErrorBody::with_typed_detail(
+                    Detail::IncompatibleVersion(IncompatibleVersionDetail::new(
+                        &staged.cut.format,
+                        self.engine
+                            .format()
+                            .unwrap_or_else(|_| "unavailable receiver schema".into()),
+                    )),
+                    "OpenCode column schemas must match exactly",
+                ))
+            } else {
+                Failure::from(e)
+            }
+        })
+    }
+    fn receive(&self, cut: &CutId, reference: &Ref, door: &dyn Door) -> Result<Bundle> {
+        if let Some(bundle) = self.bundle(cut, reference)? {
+            return Ok(bundle);
+        }
+        let path = self.engine.scratch("incoming");
+        let mut sink = File::create_new(&path)?;
+        let range = match door.read_to(&reference.r#ref, cut, &mut sink) {
+            Ok(range) => range,
+            Err(e) => {
+                container::remove(&path);
+                return Err(e.into());
+            }
+        };
+        sink.sync_all()?;
+        let stream = Segment {
+            path,
+            length: range.end_offset,
+            sha256: range.digest,
+        };
+        let (staged, ledger) = match container::fold(&self.engine, &stream, &reference.r#ref) {
+            Ok(result) => result,
+            Err(e) => {
+                container::remove(&stream.path);
+                if e.to_string() == "incompatible_version" {
+                    return Err(ErrorBody::with_typed_detail(
+                        Detail::IncompatibleVersion(IncompatibleVersionDetail::new(
+                            "incoming row schema",
+                            self.engine.format()?,
+                        )),
+                        "OpenCode column schemas must match exactly",
+                    )
+                    .into());
+                }
+                return Err(e.into());
+            }
+        };
+        let bundle = Bundle {
+            stream,
+            prepared: None,
+            staged: Some(staged.path),
+            ledger,
+            aborted: false,
+        };
+        self.save(cut, reference, &bundle)?;
+        Ok(bundle)
+    }
+
+    fn execute(&self, ledger: &mut Ledger, request: &Request, door: &dyn Door) -> Result<Value> {
+        let replay = ledger.agent_data_preflight(request)?;
+        if let Some(cut) = request.cut_id() {
+            if request.op().changes_state() {
+                let cached: Option<String> = self.engine.store.with_conn(|c| {
+                    c.query_row(
+                        "SELECT reply FROM oc_agent_reply WHERE cut=?1 AND op=?2",
+                        params![cut.as_str(), request.op().method()],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                })?;
+                if let Some(cached) = cached {
+                    return Ok(serde_json::from_str(&cached)?);
+                }
+            }
+        }
+        let references: Vec<Ref> = request
+            .refs()
+            .map(|refs| refs.iter().filter(|r| is_oc(r)).cloned().collect())
+            .unwrap_or_default();
+        if request.op() == Op::Describe {
+            let mut value = ledger.agent_data(request, &NativeFiles::from_home(), door)?;
+            value["stores"]
+                .as_array_mut()
+                .ok_or_else(|| Failure(unavailable("invalid describe reply")))?
+                .push(serde_json::to_value(role::describe::Store::new(
+                    "opencode-sessions",
+                    ledger_data::STORE_SYNC_CLASS,
+                ))?);
+            // describe.external stays true for Pi and Claude's native files.
+            // prepare.external omits OpenCode because its native rows now move.
+            return Ok(value);
+        }
+        if references.is_empty() {
+            return Ok(ledger.agent_data(request, &NativeFiles::from_home(), door)?);
+        }
+        let cut = request.cut_id();
+        let mut incoming = BTreeMap::new();
+        match request.op() {
+            Op::Busy | Op::Prepare | Op::Export | Op::Release => {
+                for reference in &references {
+                    self.register(ledger, reference)?;
+                }
+            }
+            Op::Diverged | Op::Import => {
+                let cut = cut.expect("cut op");
+                for reference in &references {
+                    let bundle = self.receive(cut, reference, door)?;
+                    let staged = Staged::open(
+                        bundle
+                            .staged
+                            .as_ref()
+                            .ok_or("missing staged fold")
+                            .map_err(crate::Error::from)?,
+                    )?;
+                    if request.op() == Op::Import {
+                        self.native_idle(reference, true)?;
+                        if self.divergence(&staged)? != Diverged::AtCut {
+                            return Err(ErrorBody::new(
+                                RefusalCode::LocalAdvanced,
+                                "OpenCode rows no longer match the baseline",
+                            )
+                            .into());
+                        }
+                    }
+                    incoming.insert(
+                        reference.r#ref.clone(),
+                        small_item(reference, &bundle.ledger),
+                    );
+                }
+            }
+            _ => {}
+        }
+        let virtual_door = LedgerDoor {
+            door,
+            incoming: &incoming,
+            native: &references,
+            participant: self,
+        };
+        let host = MetadataHost(NativeFiles::from_home());
+        if request.op() == Op::Prepare {
+            for reference in &references {
+                self.native_idle(reference, false)?;
+                // An aborted export may have appended half a frame to Engram.
+                // Complete those exact bytes before appending another frame,
+                // without promoting the aborted engine cut to the hash index.
+                let abandoned: Vec<String> = self.engine.store.with_conn(|c| {
+                    let mut q = c.prepare("SELECT bundle FROM oc_agent_bundle WHERE ref=?1")?;
+                    let rows = q.query_map([&reference.r#ref], |r| r.get(0))?;
+                    rows.collect()
+                })?;
+                let mut abandoned: Vec<Bundle> = abandoned
+                    .iter()
+                    .map(|s| serde_json::from_str(s))
+                    .collect::<std::result::Result<_, _>>()?;
+                abandoned.retain(|b| b.aborted);
+                if let Some(last) = abandoned.iter().max_by_key(|b| b.stream.length) {
+                    if self
+                        .baseline(reference)?
+                        .is_none_or(|b| b.length < last.stream.length)
+                    {
+                        door.admit_source(
+                            &reference.r#ref,
+                            ledger_data::STREAM,
+                            &self.source(reference, &last.stream)?,
+                        )?;
+                        self.confirm_stream(reference, &last.stream)?;
+                    }
+                }
+                if let Some(baseline) = self.baseline(reference)? {
+                    door.cover_source(
+                        &reference.r#ref,
+                        ledger_data::STREAM,
+                        &self.source(reference, &baseline)?,
+                    )?;
+                }
+            }
+        }
+        if request.op() == Op::Export {
+            for reference in &references {
+                let bundle = self
+                    .bundle(cut.expect("cut op"), reference)?
+                    .ok_or_else(|| Failure(unavailable("prepared row stream missing")))?;
+                door.admit_source(
+                    &reference.r#ref,
+                    ledger_data::STREAM,
+                    &self.source(reference, &bundle.stream)?,
+                )?;
+                if let Some(prepared) = &bundle.prepared {
+                    if self
+                        .engine
+                        .index(&reference.r#ref)?
+                        .is_none_or(|i| i.cut_id != prepared.cut.cut_id)
+                    {
+                        self.engine.commit(&prepared.token)?;
+                    }
+                }
+                self.confirm_stream(reference, &bundle.stream)?;
+            }
+        }
+        if request.op() == Op::Activate {
+            ledger.agent_data_activation_ready(request, &host)?;
+            for reference in &references {
+                let bundle = self
+                    .bundle(cut.expect("cut op"), reference)?
+                    .ok_or_else(|| Failure(unavailable("imported row stream missing")))?;
+                let staged = Staged::open(
+                    bundle
+                        .staged
+                        .as_ref()
+                        .ok_or("missing staged fold")
+                        .map_err(crate::Error::from)?,
+                )?;
+                if let Err(e) =
+                    tokio::runtime::Handle::current().block_on(self.engine.activate(&staged))
+                {
+                    if e.to_string().starts_with("receiver_busy") {
+                        return Err(busy(reference, &e.to_string()).into());
+                    }
+                    if e.to_string() == "incompatible_version" {
+                        return Err(ErrorBody::with_typed_detail(Detail::ExternalNotPresent(ExternalNotPresentDetail::new("OpenCode column schema changed after import; restore the matching schema before retrying")),"OpenCode column schema changed after import").into());
+                    }
+                    return Err(e.into());
+                }
+                self.confirm_stream(reference, &bundle.stream)?;
+            }
+        }
+        if let Request::Release(r) = request {
+            for reference in &references {
+                tokio::runtime::Handle::current().block_on(self.engine.release(
+                    &reference.r#ref,
+                    &r.holder,
+                    r.cut_id.as_str(),
+                    crate::now().0,
+                ))?;
+            }
+        }
+        let mut value = match replay {
+            Some(reply) => reply,
+            None => ledger.agent_data(request, &host, &virtual_door)?,
+        };
+        match request.op() {
+            Op::Busy => {
+                for (index, reference) in request.refs().unwrap().iter().enumerate() {
+                    if is_oc(reference) {
+                        let result = tokio::runtime::Handle::current()
+                            .block_on(self.engine.busy(&reference.r#ref))?;
+                        let state = match result.state {
+                            Busy::Idle => role::busy::BusyState::Idle,
+                            Busy::Busy => role::busy::BusyState::Busy,
+                            Busy::Unknown => role::busy::BusyState::Unknown,
+                        };
+                        if value["refs"][index]["state"] == "idle" {
+                            let mut entry = role::busy::BusyEntry::new(state);
+                            if state != role::busy::BusyState::Idle {
+                                entry = entry
+                                    .with_reason_code(role::busy::reason_codes::TURN_IN_FLIGHT)
+                                    .with_reason("OpenCode status is busy or unknown");
+                            }
+                            if let Some(reason) = result.reason {
+                                entry = entry.with_reason(reason);
+                            }
+                            value["refs"][index] = serde_json::to_value(entry)?;
+                        }
+                    }
+                }
+            }
+            Op::Prepare => {
+                let cut = cut.expect("cut op");
+                let own = ledger.prepared_agent_items(cut)?;
+                for reference in &references {
+                    let bundle = if let Some(bundle) = self.bundle(cut, reference)? {
+                        bundle
+                    } else {
+                        self.native_idle(reference, false)?;
+                        let prepared = self
+                            .engine
+                            .prepare(&reference.r#ref, &self.engine.scratch("rows"))
+                            .map_err(|e| {
+                                if e.to_string() == "incompatible_version" {
+                                    Failure(ErrorBody::new(
+                                        RefusalCode::NotExportable,
+                                        "source column schema differs from its committed row log",
+                                    ))
+                                } else {
+                                    Failure::from(e)
+                                }
+                            })?;
+                        let bytes = own
+                            .iter()
+                            .find(|i| i.reference == *reference)
+                            .ok_or_else(|| Failure(unavailable("ledger snapshot missing")))?
+                            .bytes
+                            .clone();
+                        let stream = container::append(
+                            &self.engine,
+                            self.baseline(reference)?.as_ref(),
+                            &prepared,
+                            bytes.clone(),
+                        )?;
+                        let bundle = Bundle {
+                            stream,
+                            prepared: Some(prepared),
+                            staged: None,
+                            ledger: bytes,
+                            aborted: false,
+                        };
+                        self.save(cut, reference, &bundle)?;
+                        bundle
+                    };
+                    for item in value["items"].as_array_mut().unwrap() {
+                        if item["ref"] == reference.r#ref {
+                            item["endOffset"] = json!(bundle.stream.length);
+                            item["digest"] = json!(bundle.stream.sha256);
+                            item["format"] = json!(bundle.prepared.as_ref().unwrap().cut.format);
+                            item["frozen"] = json!(false);
+                        }
+                    }
+                }
+                value["external"]
+                    .as_array_mut()
+                    .unwrap()
+                    .retain(|i| i["ref_kind"] != "opencode-session");
+            }
+            Op::Export | Op::Import => {
+                for reference in &references {
+                    let bundle = self
+                        .bundle(cut.expect("cut op"), reference)?
+                        .ok_or_else(|| Failure(unavailable("row stream missing")))?;
+                    for item in value["items"].as_array_mut().unwrap() {
+                        if item["sessionRef"] == reference.r#ref {
+                            item["endOffset"] = json!(bundle.stream.length);
+                            if request.op() == Op::Import {
+                                item["digest"] = json!(bundle.stream.sha256);
+                            }
+                        }
+                    }
+                }
+            }
+            Op::Diverged => {
+                for (index, reference) in request.refs().unwrap().iter().enumerate() {
+                    if is_oc(reference) {
+                        let bundle = self
+                            .bundle(cut.expect("cut op"), reference)?
+                            .ok_or_else(|| Failure(unavailable("row stream missing")))?;
+                        let staged = Staged::open(bundle.staged.as_ref().unwrap())?;
+                        let state = match self.divergence(&staged)? {
+                            Diverged::AtCut => "at_cut",
+                            Diverged::Advanced => "advanced",
+                            Diverged::Unknown => "unknown",
+                        };
+                        if state != "at_cut" {
+                            value["refs"][index] = json!({"state":state});
+                        }
+                    }
+                }
+            }
+            Op::Abort => {
+                for reference in &references {
+                    if let Some(mut bundle) = self.bundle(cut.expect("cut op"), reference)? {
+                        if let Some(prepared) = &bundle.prepared {
+                            self.engine.abort(&prepared.token)?;
+                        }
+                        if let Some(path) = bundle.staged.take() {
+                            container::remove(&path);
+                        }
+                        bundle.aborted = true;
+                        self.save(cut.unwrap(), reference, &bundle)?;
+                    }
+                }
+            }
+            Op::Release => {
+                value["enforced"] = json!(false);
+            }
+            _ => {}
+        }
+        let value = ledger_data::validate_reply(request.op(), value)?;
+        if request.op().changes_state() {
+            self.engine.store.with_conn(|c| {
+                c.execute(
+                    "INSERT OR REPLACE INTO oc_agent_reply VALUES (?1,?2,?3)",
+                    params![
+                        cut.unwrap().as_str(),
+                        request.op().method(),
+                        serde_json::to_string(&value).map_err(|_| rusqlite::Error::InvalidQuery)?
+                    ],
+                )?;
+                Ok(())
+            })?;
+        }
+        Ok(value)
+    }
+}
+
+fn small_item(reference: &Ref, bytes: &[u8]) -> CutItem {
+    CutItem {
+        reference: reference.clone(),
+        session_ref: reference.r#ref.clone(),
+        stream: ledger_data::STREAM.into(),
+        format: ledger_data::FORMAT.into(),
+        end_offset: bytes.len() as u64,
+        digest: ledger_data::digest(bytes),
+        bytes: bytes.to_vec(),
+    }
+}
+struct MetadataHost(NativeFiles);
+impl HostReader for MetadataHost {
+    fn read(&self, record: &SessionRecord, path: Option<&std::path::Path>) -> HostView {
+        if record.harness == HarnessIdentity::Opencode {
+            HostView {
+                busy: role::busy::BusyState::Idle,
+                messages: Some(vec![]),
+            }
+        } else {
+            self.0.read(record, path)
+        }
+    }
+}
+struct LedgerDoor<'a> {
+    door: &'a dyn Door,
+    incoming: &'a BTreeMap<String, CutItem>,
+    native: &'a [Ref],
+    participant: &'a Participant,
+}
+impl Door for LedgerDoor<'_> {
+    fn cover(
+        &self,
+        reference: &str,
+        stream: &str,
+        bytes: &[u8],
+    ) -> std::result::Result<(), ErrorBody> {
+        if let Some(native) = self.native.iter().find(|r| r.r#ref == reference) {
+            // A pre-existing ledger-only stream has different framing. Without
+            // a row-stream baseline, trusting its append offset would splice
+            // incompatible bytes and corrupt the next sealed stream prefix.
+            if !bytes.is_empty()
+                && self
+                    .participant
+                    .baseline(native)
+                    .map_err(|e| e.0)?
+                    .is_none()
+            {
+                return Err(ErrorBody::new(
+                    RefusalCode::NotExportable,
+                    "existing ledger-only stream cannot be extended as an OpenCode row stream",
+                ));
+            }
+            Ok(())
+        } else {
+            self.door.cover(reference, stream, bytes)
+        }
+    }
+    fn admit(&self, item: &CutItem) -> std::result::Result<(), ErrorBody> {
+        if is_oc(&item.reference) {
+            Ok(())
+        } else {
+            self.door.admit(item)
+        }
+    }
+    fn read(&self, cut: &CutId, refs: &Refs) -> std::result::Result<Vec<CutItem>, ErrorBody> {
+        let mut items = Vec::new();
+        for reference in refs {
+            if is_oc(reference) {
+                items.push(
+                    self.incoming
+                        .get(&reference.r#ref)
+                        .cloned()
+                        .ok_or_else(|| unavailable("staged ledger snapshot missing"))?,
+                );
+            } else {
+                items.extend(self.door.read(
+                    cut,
+                    &Refs::new(vec![reference.clone()]).map_err(|e| unavailable(e.to_string()))?,
+                )?);
+            }
+        }
+        Ok(items)
+    }
+}
+
+#[cfg(test)]
+mod tests;

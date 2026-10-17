@@ -24,6 +24,30 @@ pub(crate) fn validate_url(url: &str) -> Result<()> {
     Ok(())
 }
 
+/// Any HTTP response, including authentication failures, proves a live server.
+/// A TCP listener that accepts but never sends headers is also not stopped.
+pub(crate) async fn answers(url: &str) -> Result<bool> {
+    let uri: Uri = url.parse()?;
+    let host = uri.host().ok_or("missing server host")?;
+    let port = uri
+        .port_u16()
+        .unwrap_or(if uri.scheme_str() == Some("https") {
+            443
+        } else {
+            80
+        });
+    match tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::net::TcpStream::connect((host, port)),
+    )
+    .await
+    {
+        Ok(Ok(_)) => Ok(true),
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused => Ok(false),
+        _ => fail("receiver_busy: server availability could not be established"),
+    }
+}
+
 async fn request(url: String, method: Method, body: Bytes) -> Result<Vec<u8>> {
     tokio::time::timeout(Duration::from_secs(5), async {
         let connector = hyper_rustls::HttpsConnectorBuilder::new()

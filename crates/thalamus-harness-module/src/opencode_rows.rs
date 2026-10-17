@@ -1,5 +1,4 @@
-//! File-backed OpenCode v1 row logs. This module never activates sessions or
-//! writes to OpenCode SQLite. Its only mutating server call is release/archive.
+//! File-backed OpenCode v1 row logs with transactional stopped-receiver activation.
 //!
 //! Wire v1: `OCROWS\0\x01`, then a length-prefixed JSON Cut header, then
 //! length-prefixed JSON Records (u64 big-endian byte lengths). Chunk boundaries
@@ -25,6 +24,7 @@
 //! HOME/XDG discovery is performed. Agent-data dispatch wiring is intentionally
 //! left to the caller; staging does not imply safe activation.
 
+mod activation;
 mod codec;
 mod http;
 mod scan;
@@ -93,7 +93,7 @@ impl Segment {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Prepared {
     pub token: String,
     pub cut: Cut,
@@ -136,12 +136,16 @@ pub struct Release {
 }
 
 pub struct Engine {
-    store: Arc<SqliteStore>,
+    pub(crate) store: Arc<SqliteStore>,
     config: Config,
     staging_directory: PathBuf,
 }
 
 impl Engine {
+    pub(crate) fn scratch(&self, extension: &str) -> PathBuf {
+        self.staging_directory
+            .join(format!("opencode-{}.{}", uuid::Uuid::new_v4(), extension))
+    }
     pub fn open(store: Arc<SqliteStore>, config: Option<Config>) -> Result<Option<Self>> {
         let Some(config) = config else {
             return Ok(None);
@@ -273,6 +277,10 @@ impl Engine {
 
     pub fn diverged(&self, incoming: &Cut) -> Result<Diverged> {
         let snapshot = Snapshot::open(&self.config)?;
+        self.diverged_snapshot(&snapshot, incoming)
+    }
+
+    fn diverged_snapshot(&self, snapshot: &Snapshot, incoming: &Cut) -> Result<Diverged> {
         snapshot.compatible(&incoming.format)?;
         let Some(root) = snapshot.lookup(&incoming.reference)? else {
             return Ok(Diverged::AtCut);

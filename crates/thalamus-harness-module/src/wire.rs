@@ -91,7 +91,7 @@ pub(crate) fn manifest_declaring(
                 },
             ],
             // The supervisor supplies THALAMUS_HARNESS_CONFIG with these module-owned launch settings.
-            config_schema: serde_json::json!({"type":"object","properties":{"executable":{"type":"string"},"plugin":{"type":"string"},"providers":{"type":"object"},"native_tools":{"type":"object","properties":{"enabled":{"type":"boolean","default":false},"connection_file":{"type":"string"},"project_root":{"type":"string"}},"additionalProperties":false},"magic_context":{"type":"object","properties":{"enabled":{"type":"boolean","default":false},"host_runner":{"type":"string"},"project_root":{"type":"string"},"connection_file":{"type":"string"},"storage_dir":{"type":"string"},"config_path":{"type":"string"}},"additionalProperties":false}},"required":["executable","plugin"],"additionalProperties":false}),
+            config_schema: serde_json::json!({"type":"object","properties":{"executable":{"type":"string"},"plugin":{"type":"string"},"providers":{"type":"object"},"opencode_rows":{"type":"object","properties":{"database":{"type":"string"},"server_url":{"type":"string"},"busy_timeout_ms":{"type":"integer","minimum":0}},"required":["database","server_url"],"additionalProperties":false},"native_tools":{"type":"object","properties":{"enabled":{"type":"boolean","default":false},"connection_file":{"type":"string"},"project_root":{"type":"string"}},"additionalProperties":false},"magic_context":{"type":"object","properties":{"enabled":{"type":"boolean","default":false},"host_runner":{"type":"string"},"project_root":{"type":"string"},"connection_file":{"type":"string"},"storage_dir":{"type":"string"},"config_path":{"type":"string"}},"additionalProperties":false}},"required":["executable","plugin"],"additionalProperties":false}),
             observability: vec![],
             identity_scope: vec![IdentityScope::Project, IdentityScope::Session],
             concurrency: Concurrency::ModuleManaged,
@@ -203,6 +203,37 @@ pub(crate) fn configure_opencode(
     }
 }
 
+type RuntimeConfig = (
+    Result<crate::opencode::Config, Error>,
+    Option<crate::opencode_rows::Config>,
+);
+
+fn runtime_config() -> Result<RuntimeConfig, Error> {
+    let Some(path) = std::env::var_os("THALAMUS_HARNESS_CONFIG") else {
+        return Ok((crate::opencode::Config::from_env(), None));
+    };
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(_) => return Ok((crate::opencode::Config::from_env(), None)),
+    };
+    match serde_json::from_slice::<serde_json::Value>(&bytes) {
+        Ok(value) if value.get("opencode_rows").is_some() => parse_runtime_config(&bytes),
+        _ => Ok((crate::opencode::Config::from_env(), None)),
+    }
+}
+
+pub(crate) fn parse_runtime_config(bytes: &[u8]) -> Result<RuntimeConfig, Error> {
+    let mut value: serde_json::Value = serde_json::from_slice(bytes)?;
+    let rows = value
+        .as_object_mut()
+        .and_then(|v| v.remove("opencode_rows"));
+    let rows = rows.map(serde_json::from_value).transpose()?;
+    // Manager::new_with_store still validates executable/plugin paths and host
+    // feature combinations. Only the rows block is removed before decoding the
+    // launch settings; their other unknown keys continue to refuse.
+    Ok((serde_json::from_value(value).map_err(Error::from), rows))
+}
+
 pub async fn run(connection_file_path: PathBuf) -> Result<(), Error> {
     // Both module HELLO and SDK consumer authentication use subc_os::launch_nonce().
     // It caches the daemon's secret because the inherited pipe is readable only once.
@@ -226,7 +257,7 @@ pub async fn run(connection_file_path: PathBuf) -> Result<(), Error> {
     let health = Arc::new(Health::default());
     health.connected(true);
     let boot = tokio::task::spawn_blocking(move || open_ledger(&ack)).await?;
-    let (ledger, drainer, manager, door) = match boot {
+    let (ledger, drainer, manager, door, participant) = match boot {
         Ok((store, ledger, root)) => {
             health.storage(None);
             let door: Arc<dyn thalamus_harness::agent_data::Door + Send + Sync> = Arc::new(
@@ -237,8 +268,11 @@ pub async fn run(connection_file_path: PathBuf) -> Result<(), Error> {
                 )),
             );
             let client = Arc::new(SubcCoreClient::new(connection_file_path, root.clone()));
+            let (config, rows) = runtime_config()?;
+            let participant =
+                crate::agent_data::Participant::open(store.clone(), rows)?.map(Arc::new);
             let manager = configure_opencode(
-                crate::opencode::Config::from_env(),
+                config,
                 root,
                 ledger.clone(),
                 store.clone(),
@@ -246,7 +280,7 @@ pub async fn run(connection_file_path: PathBuf) -> Result<(), Error> {
                 health.clone(),
             );
             let drainer = spawn_drainer(ledger.clone(), store, client, health.clone());
-            (Some(ledger), Some(drainer), manager, door)
+            (Some(ledger), Some(drainer), manager, door, participant)
         }
         Err(e) => {
             health.storage(Some(e.to_string()));
@@ -256,6 +290,7 @@ pub async fn run(connection_file_path: PathBuf) -> Result<(), Error> {
                 None,
                 Arc::new(thalamus_harness::agent_data::UnwiredDoor)
                     as Arc<dyn thalamus_harness::agent_data::Door + Send + Sync>,
+                None,
             )
         }
     };
@@ -268,7 +303,7 @@ pub async fn run(connection_file_path: PathBuf) -> Result<(), Error> {
         Ok::<_, Error>(())
     });
     let result = tokio::select! {
-        result = serve_with_door(&mut reader, &tx, ledger.clone(), health.clone(), manager.clone(), door) => result,
+        result = serve_with_participant(&mut reader, &tx, ledger.clone(), health.clone(), manager.clone(), door, participant) => result,
         result = &mut writer_task => match result { Ok(Ok(())) => Ok(()), Ok(Err(e)) => Err(e), Err(e) => Err(e.into()) },
     };
     if let Some(manager) = manager {
@@ -366,6 +401,18 @@ pub async fn serve_with_door<R: AsyncRead + Unpin>(
     health: Arc<Health>,
     manager: Option<Arc<crate::opencode::Manager>>,
     door: Arc<dyn thalamus_harness::agent_data::Door + Send + Sync>,
+) -> Result<(), Error> {
+    serve_with_participant(reader, tx, ledger, health, manager, door, None).await
+}
+
+async fn serve_with_participant<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    tx: &mpsc::Sender<Frame>,
+    ledger: Option<SharedLedger>,
+    health: Arc<Health>,
+    manager: Option<Arc<crate::opencode::Manager>>,
+    door: Arc<dyn thalamus_harness::agent_data::Door + Send + Sync>,
+    participant: Option<Arc<crate::agent_data::Participant>>,
 ) -> Result<(), Error> {
     let mut routes = std::collections::BTreeMap::<
         (u16, u32),
@@ -528,9 +575,10 @@ pub async fn serve_with_door<R: AsyncRead + Unpin>(
                     let shared = ledger.clone();
                     let egress = tx.clone();
                     let door = door.clone();
+                    let participant = participant.clone();
                     agent_jobs.spawn(async move {
                         let bytes = frame.body.clone();
-                        let result = tokio::task::spawn_blocking(move || crate::agent_data::dispatch_with_door(shared.as_ref(), principal.as_ref(), &bytes, door.as_ref())).await;
+                        let result = tokio::task::spawn_blocking(move || crate::agent_data::dispatch_with_participant(shared.as_ref(), principal.as_ref(), &bytes, door.as_ref(), participant.as_deref())).await;
                         let result = result.unwrap_or_else(|e| Err(cortexkit_role_agent_data::errors::ErrorBody::new(cortexkit_role_agent_data::errors::RefusalCode::Unavailable, e.to_string())));
                         let response = match result {
                             Ok(value) => reply(&frame, FrameType::Response, serde_json::json!({"result":value})),

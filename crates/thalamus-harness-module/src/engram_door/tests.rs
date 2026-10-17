@@ -29,6 +29,9 @@ pub(crate) struct FakeClient {
     pub(crate) principal: String,
 }
 impl FakeDoor {
+    pub(crate) fn handoff_complete(&self) {
+        self.state.lock().unwrap().cuts.clear();
+    }
     pub(crate) fn client(self: &Arc<Self>) -> FakeClient {
         FakeClient {
             door: self.clone(),

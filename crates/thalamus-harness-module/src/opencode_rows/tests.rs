@@ -541,7 +541,11 @@ fn large_row_reconstructs_across_transport_chunks_and_corruption_is_refused() {
         ..exported.segment.clone()
     };
     let stage = f.engine.stage(&received, None).unwrap();
-    assert_eq!(stage.path.parent(), Some(f.directory.path()));
+    // macOS spells one temp folder as both /var/... and /private/var/..., so compare resolved paths.
+    assert_eq!(
+        stage.path.parent().map(|p| p.canonicalize().unwrap()),
+        Some(f.directory.path().canonicalize().unwrap())
+    );
     let mut found = false;
     stage
         .visit(|r| {
@@ -686,4 +690,5 @@ fn fifty_thousand_parts_bounded_memory() {
     );
 }
 
+mod activation;
 mod network;

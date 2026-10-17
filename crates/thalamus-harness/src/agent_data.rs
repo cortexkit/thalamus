@@ -140,6 +140,12 @@ pub struct CutItem {
 
 mod source;
 pub use source::{CutSource, DigestWriter, FileSource, MemorySource};
+
+#[derive(Clone, Debug)]
+pub struct CutRange {
+    pub end_offset: u64,
+    pub digest: String,
+}
 #[cfg(feature = "test-support")]
 pub mod allocation_probe;
 
@@ -148,6 +154,33 @@ pub mod allocation_probe;
 /// and read exactly the bytes selected by Entorhinal's sealed cut. Local staging
 /// alone proves none of those network facts.
 pub trait Door {
+    fn cover_source(
+        &self,
+        _session_ref: &str,
+        _stream: &str,
+        _source: &dyn CutSource,
+    ) -> std::result::Result<(), ErrorBody> {
+        Err(unavailable("streaming session-door coverage is not wired"))
+    }
+    fn admit_source(
+        &self,
+        _session_ref: &str,
+        _stream: &str,
+        _source: &dyn CutSource,
+    ) -> std::result::Result<(), ErrorBody> {
+        Err(unavailable("streaming session-door admission is not wired"))
+    }
+    fn read_to(
+        &self,
+        _session_ref: &str,
+        _cut: &CutId,
+        _sink: &mut dyn std::io::Write,
+    ) -> std::result::Result<CutRange, ErrorBody> {
+        Err(ErrorBody::new(
+            RefusalCode::CutNotReady,
+            "streaming sealed cut reading is not wired",
+        ))
+    }
     fn cover(
         &self,
         session_ref: &str,
@@ -231,6 +264,61 @@ pub(crate) fn writable(
     Ok(())
 }
 impl Ledger {
+    /// Read cached replies and validate the requested operation against the saved
+    /// cut, ref set and step before calling native storage. No move state is updated.
+    pub fn agent_data_preflight(
+        &self,
+        request: &Request,
+    ) -> std::result::Result<Option<Value>, ErrorBody> {
+        self.store
+            .with_conn(|c| Ok(preflight(c, request)))
+            .map_err(|e| unavailable(e.to_string()))?
+            .map_err(|e| constrain_refusal(request.op(), e.0))
+    }
+
+    /// Check receipt/steer fingerprints and local activity before replacing native
+    /// rows. Ledger::agent_data repeats these checks when it installs ledger state.
+    pub fn agent_data_activation_ready(
+        &self,
+        request: &Request,
+        host: &dyn HostReader,
+    ) -> std::result::Result<(), ErrorBody> {
+        let Some(cut) = request.cut_id() else {
+            return Err(unavailable("activation cut missing"));
+        };
+        self.store
+            .with_conn(|tx| {
+                Ok((|| -> Result<()> {
+                    let items = payloads(tx, cut)?;
+                    validate_items(
+                        request
+                            .refs()
+                            .ok_or_else(|| Failure(unavailable("activation refs missing")))?,
+                        &items,
+                        Op::Import,
+                    )?;
+                    for item in items {
+                        let snapshot = last_snapshot(&item.bytes)?;
+                        let local = find(tx, &item.reference)?;
+                        let view = activity(
+                            tx,
+                            local.as_ref(),
+                            host.read(
+                                &snapshot.record,
+                                local.as_ref().and_then(|l| l.native_path.as_deref()),
+                            ),
+                        )?;
+                        if view.busy.counts_as_busy() {
+                            return Err(busy_error(&item.reference));
+                        }
+                        recheck(tx, cut, &item.reference, local.as_ref(), &item, &snapshot)?;
+                    }
+                    Ok(())
+                })())
+            })
+            .map_err(|e| unavailable(e.to_string()))?
+            .map_err(|e| constrain_refusal(Op::Activate, e.0))
+    }
     /// The root is retained verbatim: normalising it would change the shared ref hash.
     /// Native paths and adapter handles are local locators, not exported session state.
     pub fn register_agent_session(

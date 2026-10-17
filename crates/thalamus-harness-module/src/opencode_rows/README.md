@@ -2,9 +2,20 @@
 
 This self-contained engine exports only `session`, `message`, `part` and `todo`.
 It opens the explicitly configured database read-only, in a single read
-transaction. There is no discovery from HOME, no agent-data dispatch wiring and
-no activation. An absent configuration leaves the engine unavailable without
-preventing the harness from starting.
+transaction. There is no discovery from HOME. The harness's `agent-data/v1`
+participant uses this engine for `opencode-session` refs only when the optional
+`opencode_rows` block is present in `THALAMUS_HARNESS_CONFIG`:
+
+```json
+{"opencode_rows":{"database":"/explicit/path/opencode.db","server_url":"http://127.0.0.1:12345","busy_timeout_ms":1000}}
+```
+
+These settings accompany the module's existing launch settings. An absent block
+leaves the existing ledger/external-file participant byte-identical and creates
+no row-engine tables. This adapter is for OpenCode 1, not OpenCode 2.
+An already-exported ledger-only stream cannot switch framing in place: prepare
+refuses `not_exportable` before appending or preparing native rows. There is no
+automatic conversion of existing external-only stream history.
 
 ## Compatibility
 
@@ -49,6 +60,27 @@ extends a verified previous fold without modifying that fold. `commit_staged`
 explicitly confirms the receiver index; neither operation writes OpenCode rows.
 Memory is bounded by page caches and a single row/frame, not session size.
 
+The participant pairs each segment with its small per-session harness ledger
+snapshot in a cumulative, file-backed `OCMOVE\0\x01` stream on
+`reserved:thalamus-harness`. Each frame is a u64be header length, a JSON header
+(cut, segment length and digest, ledger snapshot bytes), then the raw segment.
+The prepared digest and endOffset cover the **entire stream prefix**, not just
+the last row segment. The engine's offsets remain internal row-log offsets.
+Aborted frames can remain in append-only history; only the final cut's linked
+ancestry is folded. Transfer uses `admit_source` and `read_to`, capped at 1 MiB
+per door page, and validates the sealed digest before opening a staged fold.
+
+OpenCode needs no external transcript copy: its prepared external list is empty
+and `frozen:false`. The participant still advertises aggregate `external:true`
+because Pi and Claude Code retain their external-file workflow. The module's
+own receipts, steers and session record move with the native rows.
+
+A first move of a large session is a **multi-GB transfer**, not a metadata
+handoff. Budget several GB of source logs, receiver staging, database/WAL space,
+and thousands of door calls. Incremental logs carry changed/deleted rows only,
+but change detection still scans the whole closure and prefix verification and
+folding still revisit cumulative history. There is no log compaction in v1.
+
 ## Busy and release
 
 Busy checks use `/session/status?directory=...` and the newest assistant message
@@ -68,11 +100,39 @@ sessions; only `/experimental/session` hides them by default, and v1 has no HTTP
 unarchive. Archive does not stop prompts. A confirmed archive is not sent again;
 a failed or ambiguous network call may retry the idempotent PATCH.
 
-## Future activation
+## Stopped-receiver activation only
 
-`Staged::visit` iterates by `(table_name, row_key)`, not foreign-key insertion
-order. A future activation implementation must insert sessions first (roots
-before children), then messages, parts and todos, and delete in reverse order.
-It must also ensure that each `session.project_id` references an existing receiver
-project row. Staging preserves those columns unchanged; it does not create
-projects or install session rows.
+Stop OpenCode and close other connections to the configured database before
+activation. The adapter never stops or restarts the server itself. An answering
+configured server URL refuses admission early. SQLite supplies the writer gate:
+the receiver opens with foreign keys on, `PRAGMA locking_mode=EXCLUSIVE`, a busy
+timeout capped at 500 ms, and `BEGIN EXCLUSIVE`. In WAL mode, plain
+`BEGIN EXCLUSIVE` alone would allow an idle connection to remain attached;
+exclusive locking mode requires those connections to close too.
+
+SQLite's lock covers every process, including other users' processes, without
+enumerating open files or depending on process-visibility permissions. The same
+connection holds it throughout re-verification, installation and commit, then
+closes. A newly launching OpenCode waits or fails to attach instead of interleaving
+with activation. Live activation is unsupported: stop the receiver and restart
+or refetch clients afterward because direct SQL emits no OpenCode events.
+
+The receiver re-checks the cut and local row hashes inside that exclusive
+transaction. It deletes todos, parts, messages, and child-before-root
+sessions, then inserts root-before-child sessions, messages, parts and todos.
+All moved sessions have `time_archived` cleared. A missing receiver `project`
+row refuses before changing content: open the project in OpenCode on this Mac
+once, then stop it and retry. Project rows are never created by the adapter.
+
+An open writer or answering server returns typed `busy` on `activate`, preserving
+the `imported` step and staged fold. A changed local row returns `local_advanced`.
+If the process crashes after the OpenCode commit but before recording activation
+in the module store, retry compares installed rows with the fold and confirms the
+cut without deleting/reinstalling already-equal rows. The two databases do not
+share a transaction; per-ref retries recover a partially activated multi-ref move.
+
+No lease table or `.session-locks` path is read, cleared or required. Neither
+event journals nor any other per-machine OpenCode state is shipped. Paths and
+stored JSON remain unchanged. Snapshot and patch parts still point at the source
+snapshot store: **they cannot revert on the receiver**. Restart/refetch clients
+after activation; direct SQL emits no OpenCode events.

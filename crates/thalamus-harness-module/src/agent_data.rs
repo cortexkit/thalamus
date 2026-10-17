@@ -4,6 +4,9 @@ use serde::Deserialize;
 use serde_json::Value;
 use subc_protocol::Principal;
 use thalamus_harness::agent_data::{Door, UnwiredDoor};
+mod container;
+mod opencode;
+pub(crate) use opencode::Participant;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -26,6 +29,16 @@ pub fn dispatch_with_door(
     bytes: &[u8],
     door: &dyn Door,
 ) -> Result<Value, ErrorBody> {
+    dispatch_with_participant(ledger, principal, bytes, door, None)
+}
+
+pub(crate) fn dispatch_with_participant(
+    ledger: Option<&SharedLedger>,
+    principal: Option<&Principal>,
+    bytes: &[u8],
+    door: &dyn Door,
+    participant: Option<&Participant>,
+) -> Result<Value, ErrorBody> {
     if !admitted(principal) {
         return Err(ErrorBody::new(
             RefusalCode::CallerForbidden,
@@ -46,7 +59,10 @@ pub fn dispatch_with_door(
     let mut ledger = ledger
         .lock()
         .map_err(|_| ErrorBody::new(RefusalCode::Unavailable, "ledger mutex poisoned"))?;
-    ledger.agent_data(&request, &NativeFiles::from_home(), door)
+    match participant {
+        Some(participant) => participant.dispatch(&mut ledger, &request, door),
+        None => ledger.agent_data(&request, &NativeFiles::from_home(), door),
+    }
 }
 pub fn admitted(principal: Option<&Principal>) -> bool {
     matches!(principal, Some(Principal::Reserved { module_id }) if role::caller_admitted(&format!("reserved:{module_id}")))

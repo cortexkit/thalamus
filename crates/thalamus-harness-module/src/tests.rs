@@ -42,6 +42,83 @@ pub(crate) fn open(path: &Path) -> (Arc<SqliteStore>, SharedLedger) {
     let (store, ledger, _) = wire::open_ledger(&ack(path)).unwrap();
     (store, ledger)
 }
+
+#[test]
+fn absent_opencode_rows_config_keeps_agent_data_byte_identical() {
+    use cortexkit_role_agent_data::Op;
+    use serde_json::json;
+    use subc_protocol::Principal;
+    use thalamus_harness::agent_data::UnwiredDoor;
+    let root = scratch::scratch("absent-opencode-rows");
+    let (store, ledger) = open(&root.join("ledger.db"));
+    let (_, rows) = wire::parse_runtime_config(br#"{"executable":"","plugin":""}"#).unwrap();
+    assert!(rows.is_none());
+    let participant = crate::agent_data::Participant::open(store.clone(), rows).unwrap();
+    assert!(participant.is_none());
+    let caller = Principal::Reserved {
+        module_id: "entorhinal".into(),
+    };
+    for op in [
+        Op::Describe,
+        Op::Busy,
+        Op::Status,
+        Op::Prepare,
+        Op::Export,
+        Op::Abort,
+    ] {
+        let params = if op == Op::Describe {
+            json!({})
+        } else if op == Op::Busy {
+            json!({"refs":[]})
+        } else {
+            json!({"refs":[],"cutId":"0123456789abcdef0123456789abcdef"})
+        };
+        let bytes = serde_json::to_vec(&json!({"method":op.method(),"params":params})).unwrap();
+        let before = crate::agent_data::dispatch_with_door(
+            Some(&ledger),
+            Some(&caller),
+            &bytes,
+            &UnwiredDoor,
+        );
+        let after = crate::agent_data::dispatch_with_participant(
+            Some(&ledger),
+            Some(&caller),
+            &bytes,
+            &UnwiredDoor,
+            participant.as_ref(),
+        );
+        assert_eq!(
+            serde_json::to_vec(&before).unwrap(),
+            serde_json::to_vec(&after).unwrap()
+        );
+    }
+    assert_eq!(
+        store
+            .with_conn(|c| c.query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name LIKE 'oc_%'",
+                [],
+                |r| r.get::<_, i64>(0)
+            ))
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn runtime_config_extracts_only_the_optional_rows_block() {
+    let (launch,rows)=wire::parse_runtime_config(br#"{"executable":"/bin/oc","plugin":"/plugin","opencode_rows":{"database":"/private/opencode.db","server_url":"http://127.0.0.1:12345"}}"#).unwrap();
+    assert_eq!(launch.unwrap().executable, Path::new("/bin/oc"));
+    let rows = rows.unwrap();
+    assert_eq!(rows.database, Path::new("/private/opencode.db"));
+    assert_eq!(rows.busy_timeout_ms, 1000);
+    assert!(
+        wire::parse_runtime_config(br#"{"executable":"","plugin":"","unknown":true}"#)
+            .unwrap()
+            .0
+            .is_err()
+    );
+    assert!(wire::parse_runtime_config(br#"{"opencode_rows":{"database":"/db","server_url":"http://127.0.0.1:12345","unknown":true}}"#).is_err());
+}
 fn delivery(id: &str) -> DeliveryRequest {
     DeliveryRequest {
         delivery_id: DeliveryId(id.into()),

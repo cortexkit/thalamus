@@ -24,6 +24,20 @@ pub enum Cell {
     Blob(Vec<u8>),
 }
 
+impl rusqlite::ToSql for Cell {
+    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
+        use rusqlite::types::ToSqlOutput;
+        Ok(match self {
+            Self::Null => ToSqlOutput::Borrowed(ValueRef::Null),
+            Self::Integer(n) => ToSqlOutput::Borrowed(ValueRef::Integer(*n)),
+            Self::Real(n) => ToSqlOutput::Borrowed(ValueRef::Real(f64::from_bits(*n))),
+            Self::Text(s) => ToSqlOutput::Borrowed(ValueRef::Text(s.as_bytes())),
+            Self::RawText(b) => ToSqlOutput::Borrowed(ValueRef::Text(b)),
+            Self::Blob(b) => ToSqlOutput::Borrowed(ValueRef::Blob(b)),
+        })
+    }
+}
+
 impl Cell {
     pub(crate) fn from_sql(value: ValueRef<'_>) -> Self {
         match value {
