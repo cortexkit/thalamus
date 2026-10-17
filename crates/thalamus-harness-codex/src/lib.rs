@@ -8,5 +8,6 @@
 pub mod config;
 pub mod host;
 pub mod protocol;
+pub mod transcript;
 
 pub type Result<T> = std::result::Result<T, String>;

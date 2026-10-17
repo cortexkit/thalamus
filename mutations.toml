@@ -8472,3 +8472,33 @@ runner = "command"
 command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/dreamer.test.mjs"]
 test_count_pattern = "# tests {count}\n# suites"
 expect_red = ["dreamer child tools are exactly the descriptor's MC tools", "the fence refuses every other tool from a dreamer child"]
+
+[[control]]
+id = "codex-transcript-partial-tail-read"
+guards = "Bytes after a Codex rollout's last newline are an unfinished write and are held back, never read as a row."
+file = "crates/thalamus-harness-codex/src/transcript.rs"
+old = '''let complete = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);'''
+new = '''let complete = bytes.len(); /* NON-VACUITY BREAK */'''
+test_file = "crates/thalamus-harness-codex/src/transcript/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-codex"
+target = "--lib"
+expect_red = ["transcript::tests::partial_last_line_is_held_back"]
+select = "expected"
+timeout_s = 60
+build_timeout_s = 1800
+
+[[control]]
+id = "codex-transcript-delivery-fuzzy-text"
+guards = "A delivery lands only when the one user_message row with its client id has byte-identical text."
+file = "crates/thalamus-harness-codex/src/transcript.rs"
+old = 'if message.as_bytes() == text.as_bytes() =>'
+new = 'if message.trim() == text.trim() /* NON-VACUITY BREAK */ =>'
+test_file = "crates/thalamus-harness-codex/src/transcript/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-codex"
+target = "--lib"
+expect_red = ["transcript::tests::delivery_text_must_match_byte_for_byte"]
+select = "expected"
+timeout_s = 60
+build_timeout_s = 1800
