@@ -961,7 +961,7 @@ async fn the_relay_opens_lazily_and_only_under_the_enrolled_scope() {
 async fn a_refused_route_is_recorded_and_answers_relay_unavailable() {
     let f = fixture("user-relay-refused");
     *f.fake.refuse_open.lock().unwrap() =
-        Some(br#"{"code":"scope_not_carrier","message":"PRIVATE detail"}"#.to_vec());
+        br#"{"code":"scope_not_carrier","message":"PRIVATE detail"}"#.to_vec();
     let token = f.admitted("ses_a", "not-a-carrier").await;
     let reply = mc_request(
         &f.bridge.url,

@@ -14,7 +14,7 @@ use rand::RngCore;
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 use thalamus_harness::contract::{NativeSessionId, SessionHandle};
@@ -145,7 +145,7 @@ struct State {
     dreamer_journal: Option<Arc<crate::mc_dreamer::Journal>>,
     /// Set once at start-up when the user bridge is enabled; empty means
     /// `/bridge/v2/user/admit` refuses as disabled.
-    user: std::sync::OnceLock<Arc<user::UserAdmission>>,
+    user: OnceLock<Arc<user::UserAdmission>>,
 }
 pub struct Bridge {
     pub url: String,
@@ -230,7 +230,7 @@ impl Bridge {
             ui_workers: ui,
             historian_journal: historian,
             dreamer_journal: dreamer,
-            user: std::sync::OnceLock::new(),
+            user: OnceLock::new(),
         });
         let (stop, stopped) = oneshot::channel();
         let shared = state.clone();

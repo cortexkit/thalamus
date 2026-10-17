@@ -87,6 +87,9 @@ LIVE_STATES = {
     "the paired launch permission is revoked at stop",
     ("crates/thalamus-harness-module/src/claude.rs", "runner"): "published session handle: "
     "installed for one child and cleared on exit or close, not a cached health verdict",
+    ("crates/thalamus-harness-module/src/bridge.rs", "user"): "published user-bridge "
+    "admission handle: set once at module start when the user bridge is configured and "
+    "holds the endpoint secret and enrollment store, not a verdict about any session",
     ("crates/thalamus-harness-module/src/claude.rs", "admission"): "published per-child "
     "admission handle: its launch permission is revoked at stop and the handle is "
     "discarded on close, never reused across launches",
