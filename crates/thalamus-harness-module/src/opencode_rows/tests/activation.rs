@@ -289,6 +289,11 @@ async fn crash_after_commit_retry_does_not_reinstall() {
         )
         .env("OC_TEST_COMMIT_STORE", &path)
         .env("OC_TEST_COMMIT_STAGE", &staged.path)
+        // The helper is this test binary re-run on one test, so its own libtest
+        // header and result lines would otherwise land in the parent's output and
+        // break tools that parse libtest's summary.
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status()
         .unwrap();
     assert_eq!(status.code(), Some(77));
