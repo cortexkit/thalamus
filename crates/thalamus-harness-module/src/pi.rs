@@ -127,6 +127,9 @@ impl runner::Launcher for NoLaunch {
         Err(runner::LaunchError::Unavailable)
     }
 }
+// The launch takes the module-side facts one by one, as the OpenCode hosts do; the Magic
+// Context binding is the eighth.
+#[allow(clippy::too_many_arguments)]
 pub async fn start(
     config: &Config,
     root: &Path,
