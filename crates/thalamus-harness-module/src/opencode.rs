@@ -140,7 +140,8 @@ mod relay_config_tests {
         };
         assert_eq!(
             pi(false).check().unwrap_err().to_string(),
-            "mc_lane_requires_relay"
+            "mc_lane_requires_relay",
+            "the Pi lane passed its check with the relay off"
         );
         // With the relay on, the lane passes its own check and start-up goes on to read the
         // extension, which this configuration names but does not provide.

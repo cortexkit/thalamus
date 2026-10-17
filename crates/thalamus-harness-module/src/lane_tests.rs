@@ -650,9 +650,11 @@ async fn pi_mc_lane_refuses_without_relay_and_binds_the_session_root() {
         )
     };
     assert_eq!(
-        manager(config.clone()).err().unwrap().to_string(),
-        "mc_lane_requires_relay",
-        "the Pi lane started with the relay off"
+        manager(config.clone())
+            .err()
+            .expect("the Pi lane started with the relay off")
+            .to_string(),
+        "mc_lane_requires_relay"
     );
     config.mc_relay = crate::mc_relay::Config {
         enabled: true,

@@ -8562,3 +8562,97 @@ expect_red = ["transcript::tests::delivery_text_must_match_byte_for_byte"]
 select = "expected"
 timeout_s = 60
 build_timeout_s = 1800
+
+[[control]]
+id = "pi-mc-no-direct-ck-mc"
+guards = "Pi's Magic Context adapter always gets the module's relay transport; without it Magic Context would connect to ck-mc directly."
+file = "pi-extension/thalamus/magic-context.mjs"
+old = '''    transport: stepTransport(bridgeTransport(settings, binding), currentSignal),'''
+new = '''    // NON-VACUITY BREAK: no injected transport, so Magic Context dials ck-mc itself'''
+test_file = "pi-extension/thalamus/test/magic-context.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "pi-extension/thalamus/test/magic-context.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["the adapter gets the module relay and the journal owner, never a direct ck-mc connection or migration"]
+expect_message = "direct ck-mc connection attempted"
+timeout_s = 30
+
+[[control]]
+id = "pi-mc-relay-error-never-falls-back"
+guards = "A Pi step whose Magic Context relay call failed is aborted; it never asks for a fallback and sends the raw history."
+file = "pi-extension/thalamus/magic-context.mjs"
+old = '''          if (error?.source === "relay" || error?.code === "EMERGENCY_FAIL_CLOSED" || error?.code === "aborted" || error?.code === "deadline") {'''
+new = '''          if (error?.code === "EMERGENCY_FAIL_CLOSED" || error?.code === "aborted" || error?.code === "deadline") { // NON-VACUITY BREAK: relay errors reach the fallback'''
+test_file = "pi-extension/thalamus/test/magic-context.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "pi-extension/thalamus/test/magic-context.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["a stopped Magic Context gives relay_unavailable and the step is aborted without a fallback send"]
+expect_message = "a relay failure was sent to the provider"
+timeout_s = 30
+
+[[control]]
+id = "pi-mc-late-pass-never-applied"
+guards = "A Magic Context pass that settles after Pi aborted the step is discarded: its view is not served and its receipt is never completed."
+file = "pi-extension/thalamus/magic-context.mjs"
+old = '''          const view = await Promise.race([
+            Promise.resolve().then(() => adapter.run({ sessionId: session, kind: "model", messages: entries, host })),
+            stop,
+          ]);'''
+new = '''          const view = await Promise.resolve().then(() => adapter.run({ sessionId: session, kind: "model", messages: entries, host })); // NON-VACUITY BREAK: wait out an abort'''
+test_file = "pi-extension/thalamus/test/magic-context.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "pi-extension/thalamus/test/magic-context.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["a pass that settles after Pi aborted the step publishes no receipt"]
+expect_message = "a pass that finished after the abort completed a request"
+timeout_s = 30
+
+[[control]]
+id = "pi-mc-journal-stale-snapshot-append"
+guards = "Magic Context's native append for a Pi session is refused once the journal leaf has moved since the snapshot it read."
+file = "pi-extension/thalamus/journal.mjs"
+old = '''          if (manager !== live || live.getSessionId() !== sessionID || live.getLeafId() !== leaf) {'''
+new = '''          if (manager !== live || live.getSessionId() !== sessionID) { // NON-VACUITY BREAK: append to a moved leaf'''
+test_file = "pi-extension/thalamus/test/magic-context.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "pi-extension/thalamus/test/magic-context.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["a stale journal snapshot is refused for append"]
+expect_message = "a stale snapshot was accepted for append"
+timeout_s = 30
+
+[[control]]
+id = "pi-mc-journal-single-owner"
+guards = "A bridged Pi session has one journal owner; a second owner, and so a second appender or adapter, is refused."
+file = "pi-extension/thalamus/journal.mjs"
+old = '''  if (owners.has(sessionID)) throw failure("journal_owner_taken");'''
+new = '''  // NON-VACUITY BREAK: a second owner for the same session'''
+test_file = "pi-extension/thalamus/test/magic-context.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "pi-extension/thalamus/test/magic-context.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["a second appender for a bridged session is refused"]
+expect_message = "a second journal owner was created for a bridged session"
+timeout_s = 30
+
+[[control]]
+id = "pi-mc-lane-requires-relay"
+guards = "The module refuses to start with Pi's Magic Context lane on and the MC relay off."
+file = "crates/thalamus-harness-module/src/pi.rs"
+old = '''        if !relay_enabled {
+            return Err("mc_lane_requires_relay".into());
+        }'''
+new = '''        let _ = relay_enabled; // NON-VACUITY BREAK: start the lane without the relay'''
+test_file = "crates/thalamus-harness-module/src/opencode.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = [
+  "opencode::relay_config_tests::pi_mc_lane_requires_relay_before_extension_read",
+  "opencode::tests::lanes::pi_mc_lane_refuses_without_relay_and_binds_the_session_root",
+]
+expect_message = "with the relay off"
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800

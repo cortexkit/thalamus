@@ -244,7 +244,7 @@ test("a stopped Magic Context gives relay_unavailable and the step is aborted wi
   // Magic Context would admit the raw history if it were asked; a relay failure must not ask.
   stub.fallback = { admissible: true, view: [{ message: user("UNMANAGED FALLBACK") }] };
   const outcome = await step();
-  assert.equal(outcome.sent, false);
+  assert.equal(outcome.sent, false, "a relay failure was sent to the provider");
   assert.equal(pi.providerRequests.length, 0, "a relay failure reached the provider");
   assert.equal(stub.fallbacks.length, 0, "a relay failure asked Magic Context for a fallback");
   assert.deepEqual(refusalReasons(reports), ["relay_unavailable"]);
@@ -400,7 +400,8 @@ test("a stale journal snapshot is refused for append", () => {
     const stale = owner.reload("stale-session");
     sm.appendMessage(assistant("written after the snapshot"));
     const before = sm.entries.length;
-    assert.throws(() => stale.appendCompaction("summary", first, 100), { code: "journal_snapshot_stale" });
+    assert.throws(() => stale.appendCompaction("summary", first, 100), { code: "journal_snapshot_stale" },
+      "a stale snapshot was accepted for append");
     assert.equal(sm.entries.length, before, "a stale snapshot wrote to the journal");
     const fresh = owner.reload("stale-session");
     fresh.appendCompaction("summary", first, 100);
@@ -413,7 +414,8 @@ test("a stale journal snapshot is refused for append", () => {
 
 test("a second appender for a bridged session is refused", async (t) => {
   const owner = createJournalOwner(SESSION);
-  assert.throws(() => createJournalOwner(SESSION), { code: "journal_owner_taken" });
+  assert.throws(() => createJournalOwner(SESSION), { code: "journal_owner_taken" },
+    "a second journal owner was created for a bridged session");
   // The extension's lane loader takes the same owner, so a second lane for the session fails
   // before any adapter is constructed.
   const { file, stub } = await stubRunner(t);
