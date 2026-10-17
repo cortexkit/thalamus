@@ -1,12 +1,13 @@
-//! Pinned vectors for the harness session events contract, `v1`
-//! (`docs/harness-session-events.md`). The expected payload bytes in the vector file were
-//! written independently of this crate's serializer, so a change in field order, naming,
-//! optional-field handling or `session_ref` derivation shows up as a byte mismatch.
+//! Vectors for the harness session events contract, `v1` (`docs/harness-session-events.md`).
+//! The expected payload bytes in `vectors/session-events-v1.json` were produced by a separate
+//! script, not by this crate's serializer, so a change in field order, naming, optional-field
+//! handling, or the `session_ref` or `turn_id` hashing shows up here as a byte mismatch.
 use serde::Deserialize;
 use std::collections::BTreeSet;
 use thalamus_harness::session_events::{
-    from_adapter_event, subject, Detail, ErrorClass, EventKind, ExitReason, Observation, Scope,
-    SessionBinding, SessionEvent, SessionRef,
+    from_adapter_event, stream, subject, Detail, Ending, ErrorClass, EventKind, ExitReason,
+    Observation, Outcome, Scope, ScopeOwner, ScopeRef, SessionBinding, SessionEvent, SessionRef,
+    Source, TurnEnded, TurnToken,
 };
 use thalamus_harness::{
     AdapterEvent, AdapterEventKind, DeliveryId, FactSource, HarnessIdentity, MessageId,
@@ -197,12 +198,13 @@ fn vector_payloads_round_trip_byte_exactly() {
 }
 
 /// Unknown fields, unknown enum values, a missing `scope`, a failed turn without an error
-/// class, an error class or detail on a turn that did not fail, prose in `detail`, and a
-/// malformed `session_ref` are all refused.
+/// class, an error class or detail on a turn that did not fail, and any string outside its
+/// shape (a raw host turn id, a path or prose in `turn_id`, scope owner, scope ref or
+/// `detail`, a malformed `session_ref`) are all refused.
 #[test]
 fn refused_vectors_are_refused() {
     let refused = load().refused;
-    assert!(refused.len() >= 25);
+    assert!(refused.len() >= 40);
     for r in refused {
         assert!(
             SessionEvent::decode(r.kind, r.payload.as_bytes()).is_err(),
@@ -223,16 +225,27 @@ fn assert_no_private_bytes(label: &str, bytes: &[u8], forbidden: &[&str]) {
     }
 }
 
-/// Payloads never carry message text, tool arguments, credentials, or paths: the project
-/// root and native session id reach the wire only inside the `session_ref` hash. The
-/// planted values appear in the vectors' inputs (bind tuple, free-text exit reason, tool
-/// arguments, message ids), so a mapper that copied any of them through would leak them.
+/// The host's turn id carried by a vector's adapter event, if it has one.
+fn adapter_turn_id(event: &AdapterEvent) -> Option<&str> {
+    match &event.kind {
+        AdapterEventKind::TurnStarted { turn_id } | AdapterEventKind::TurnEnded { turn_id, .. } => {
+            Some(&turn_id.0)
+        }
+        _ => None,
+    }
+}
+
+/// Payloads never carry message text, tool arguments, credentials, or paths. The project
+/// root and native session id reach the wire only inside the `session_ref` hash, and the
+/// host's turn id only inside the `turn_id` hash. The planted values appear in the vectors'
+/// inputs (project root, adapter turn ids, free-text exit reasons, tool arguments, message
+/// ids), so a mapper that copied any of them through would leak them.
 #[test]
 fn no_payload_carries_a_planted_secret_text_or_path() {
     let file = load();
     let planted = &file.planted;
     for v in &file.vectors {
-        let forbidden = [
+        let mut forbidden = vec![
             planted.secret.as_str(),
             planted.text.as_str(),
             planted.path.as_str(),
@@ -240,6 +253,7 @@ fn no_payload_carries_a_planted_secret_text_or_path() {
             v.bind.project_root.as_str(),
             v.bind.session.as_str(),
         ];
+        forbidden.extend(adapter_turn_id(&v.adapter_event));
         if let Some(payload) = &v.payload {
             assert_no_private_bytes(&v.name, payload.as_bytes(), &forbidden);
         }
@@ -247,20 +261,23 @@ fn no_payload_carries_a_planted_secret_text_or_path() {
             assert_no_private_bytes(&v.name, &event.to_bytes(), &forbidden);
         }
     }
-    // Every adapter event kind, each carrying planted values wherever it holds a string.
+
+    // Every adapter event kind, each carrying planted values wherever it holds a string,
+    // including the turn id. The scope holds sentinel tokens, which are allowed on the wire.
     let leak = format!("{} {} {}", planted.text, planted.path, planted.secret);
+    let scope = Scope::new("reserved:sentinel-owner", "sentinel-ref.01", 9).unwrap();
     let binding = SessionBinding::new(
         HarnessIdentity::Opencode,
         &planted.project_root,
         &planted.secret,
-        None,
+        Some(scope),
     );
     let kinds = [
         AdapterEventKind::TurnStarted {
-            turn_id: TurnId("t".into()),
+            turn_id: TurnId(leak.clone()),
         },
         AdapterEventKind::TurnEnded {
-            turn_id: TurnId("t".into()),
+            turn_id: TurnId(leak.clone()),
             outcome: TurnOutcome::Failed,
         },
         AdapterEventKind::MessageAppended {
@@ -310,13 +327,137 @@ fn no_payload_carries_a_planted_secret_text_or_path() {
         };
         if let Some(out) = from_adapter_event(&binding, &event, &observed) {
             published += 1;
-            assert_no_private_bytes(out.kind().as_str(), &out.to_bytes(), &forbidden);
+            let bytes = out.to_bytes();
+            assert_no_private_bytes(out.kind().as_str(), &bytes, &forbidden);
+            let text = String::from_utf8(bytes).unwrap();
+            assert!(text.contains(
+                r#""scope":{"owner":"reserved:sentinel-owner","ref":"sentinel-ref.01","epoch":9}"#
+            ));
         }
     }
     assert_eq!(
         published, 4,
         "turn start, turn end, idle and host exit publish; nothing else does"
     );
+
+    // The strings that do reach the wire refuse a path or prose, on construction as on decode.
+    // (A credential shaped like a plain token would fit a scope ref's alphabet; scope values
+    // come from the daemon's scope binding, never from host output.)
+    for value in [planted.path.as_str(), planted.text.as_str()] {
+        assert!(
+            TurnToken::try_from(value).is_err(),
+            "turn_id accepted {value:?}"
+        );
+        assert!(
+            ScopeRef::try_from(value).is_err(),
+            "scope ref accepted {value:?}"
+        );
+        assert!(
+            ScopeOwner::try_from(value).is_err(),
+            "scope owner accepted {value:?}"
+        );
+        assert!(
+            ScopeOwner::try_from(format!("reserved:{value}")).is_err(),
+            "scope owner accepted reserved:{value:?}"
+        );
+        assert!(
+            Detail::try_from(value).is_err(),
+            "detail accepted {value:?}"
+        );
+        assert!(SessionRef::try_from(value.to_owned()).is_err());
+        assert!(Scope::new("reserved:sentinel-owner", value, 1).is_err());
+        assert!(Scope::new(value, "sentinel-ref", 1).is_err());
+    }
+}
+
+/// `turn_id` pairs a turn's start and end: both events of one adapter turn carry the same
+/// token, other turns and other sessions get different ones, and the host's id is not in it.
+#[test]
+fn turn_id_pairs_start_and_end_of_one_turn_and_hides_the_host_id() {
+    let session = SessionBinding::new(HarnessIdentity::Pi, "/work/project", "pi-session-42", None);
+    let other_session =
+        SessionBinding::new(HarnessIdentity::Pi, "/work/project", "pi-session-43", None);
+    let event = |binding: &SessionBinding, turn: &str, end: bool| {
+        let kind = if end {
+            AdapterEventKind::TurnEnded {
+                turn_id: TurnId(turn.into()),
+                outcome: TurnOutcome::Succeeded,
+            }
+        } else {
+            AdapterEventKind::TurnStarted {
+                turn_id: TurnId(turn.into()),
+            }
+        };
+        let adapter = AdapterEvent {
+            session: SessionId("s".into()),
+            sequence: 1,
+            quality: Quality::Strong,
+            source: FactSource::Protocol,
+            kind,
+        };
+        let observed = Observation {
+            at_ms: 1,
+            ..Observation::default()
+        };
+        match from_adapter_event(binding, &adapter, &observed) {
+            Some(SessionEvent::TurnStarted(e)) => e.turn_id,
+            Some(SessionEvent::TurnEnded(e)) => e.turn_id,
+            other => panic!("unexpected {other:?}"),
+        }
+    };
+    let turn = "pi:pi-session-42@pi-host:3";
+    let started = event(&session, turn, false);
+    assert_eq!(started, event(&session, turn, true));
+    assert_ne!(started, event(&session, "pi:pi-session-42@pi-host:4", true));
+    assert_ne!(started, event(&other_session, turn, true));
+    assert_eq!(started, TurnToken::derive(&session.session_ref, turn));
+    assert_eq!(started.as_str().len(), 32);
+    assert!(!started.as_str().contains("pi-session-42"));
+}
+
+/// A turn's ending is one value, so the wire's cross-field rule (an error class exactly when
+/// failed, a detail only when failed) holds for everything that can be built and encoded.
+#[test]
+fn every_encodable_turn_end_satisfies_the_failure_rule_and_decodes() {
+    let session_ref = SessionRef::of(thalamus_harness::session_events::Harness::Codex, "/w", "n");
+    let endings = [
+        Ending::Completed,
+        Ending::Stopped,
+        Ending::Failed {
+            error_class: ErrorClass::Transport,
+            detail: None,
+        },
+        Ending::Failed {
+            error_class: ErrorClass::ProviderCapacity,
+            detail: Some(Detail::try_from("http_529").unwrap()),
+        },
+    ];
+    for ending in endings {
+        let failed = ending.outcome() == Outcome::Failed;
+        let event = SessionEvent::TurnEnded(TurnEnded {
+            turn_id: TurnToken::derive(&session_ref, "t"),
+            session_ref: session_ref.clone(),
+            scope: None,
+            harness: thalamus_harness::session_events::Harness::Codex,
+            seq: u64::MAX,
+            at_ms: 2,
+            quality: thalamus_harness::session_events::Quality::Strong,
+            source: Source::ProtocolEvent,
+            ending,
+            ended_at_ms: 1,
+        });
+        let bytes = event.to_bytes();
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        assert_eq!(text.contains("\"error_class\""), failed, "{text}");
+        if !failed {
+            assert!(!text.contains("\"detail\""), "{text}");
+        }
+        assert!(text.contains("\"seq\":18446744073709551615"), "{text}");
+        assert_eq!(
+            SessionEvent::decode(EventKind::TurnEnded, &bytes).unwrap(),
+            event
+        );
+    }
 }
 
 /// A weak or absent turn-end signal never decides an outcome: without the adapter's
@@ -361,7 +502,7 @@ fn weak_turn_end_never_invents_an_outcome() {
                 else {
                     panic!("a reconciled {quality:?} turn end must publish");
                 };
-                assert_eq!(ended.outcome, reconciled.into());
+                assert_eq!(ended.ending.outcome(), reconciled.into());
             }
         }
     }
@@ -386,11 +527,11 @@ fn weak_turn_end_never_invents_an_outcome() {
     ) else {
         panic!("a strong turn end must publish");
     };
-    assert_eq!(ended.outcome, TurnOutcome::Interrupted.into());
+    assert_eq!(ended.ending, Ending::Stopped);
 }
 
 #[test]
-fn session_ref_is_the_llm_runner_reference_over_the_verbatim_bind_tuple() {
+fn session_ref_is_the_llm_runner_reference_over_the_exact_inputs() {
     for (identity, name) in [
         (HarnessIdentity::Opencode, "opencode"),
         (HarnessIdentity::Pi, "pi"),
@@ -444,10 +585,27 @@ fn subjects_follow_the_flows_convention_and_refuse_non_token_accounts() {
             format!("\"{}\"", kind.as_str())
         );
     }
-    // Errors ride the failed turn or the host exit; there is no separate error event.
+    // A turn's error is part of its turn_ended and an error outside any turn is part of
+    // host_exited, so there is no separate error event.
     assert!(serde_json::from_str::<EventKind>("\"session_error\"").is_err());
-    for bad in ["", "a.b", "*", ">", "ac me", "acme\n"] {
+    let longest = "a".repeat(63);
+    assert!(subject(&longest, EventKind::Idle).is_ok());
+    assert_eq!(stream("acme_2").unwrap(), "CK_ACME_2_EVENT");
+    let too_long = "a".repeat(64);
+    for bad in [
+        "",
+        "a.b",
+        "*",
+        ">",
+        "ac me",
+        "acme\n",
+        "Acme",
+        "ac-me",
+        "_acme",
+        too_long.as_str(),
+    ] {
         assert!(subject(bad, EventKind::Idle).is_err(), "{bad:?} accepted");
+        assert!(stream(bad).is_err(), "{bad:?} accepted");
     }
 }
 

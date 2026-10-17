@@ -8952,8 +8952,8 @@ filter = "upstream_credential::codex_tests"
 id = "harness-session-events-weak-turn-end-outcome-not-invented"
 guards = "A weak or absent turn-end signal publishes no turn_ended until the adapter has a reconciled outcome; the guessed outcome field is never used"
 file = "crates/thalamus-harness/src/session_events.rs"
-old = "Quality::Weak | Quality::None => observed.reconciled_outcome?,"
-new = "Quality::Weak | Quality::None => observed.reconciled_outcome.unwrap_or(*outcome), // NON-VACUITY BREAK"
+old = '''Quality::Weak | Quality::None => observed.reconciled_outcome?,'''
+new = '''Quality::Weak | Quality::None => observed.reconciled_outcome.unwrap_or(*outcome), // NON-VACUITY BREAK'''
 test_file = "crates/thalamus-harness/tests/session_events_v1.rs"
 runner = "cargo"
 package = "thalamus-harness"
@@ -8965,8 +8965,8 @@ select = "expected"
 id = "harness-session-events-weak-turn-end-reconciled-outcome-wins"
 guards = "A reconciled weak turn end publishes the reconciled outcome, not the outcome the weak adapter event happened to carry"
 file = "crates/thalamus-harness/src/session_events.rs"
-old = "Quality::Weak | Quality::None => observed.reconciled_outcome?,"
-new = "Quality::Weak | Quality::None => observed.reconciled_outcome.map(|_| *outcome)?, // NON-VACUITY BREAK"
+old = '''Quality::Weak | Quality::None => observed.reconciled_outcome?,'''
+new = '''Quality::Weak | Quality::None => observed.reconciled_outcome.map(|_| *outcome)?, // NON-VACUITY BREAK'''
 test_file = "crates/thalamus-harness/tests/session_events_v1.rs"
 runner = "cargo"
 package = "thalamus-harness"
@@ -8978,8 +8978,8 @@ select = "expected"
 id = "harness-session-events-bind-tuple-only-hashed"
 guards = "The project root and native session id reach a session event only inside the session_ref hash"
 file = "crates/thalamus-harness/src/session_events.rs"
-old = "Self(cortexkit_role_llm_runner::session_ref("
-new = 'Self(format!("{project_root}{session}") + &cortexkit_role_llm_runner::session_ref( // NON-VACUITY BREAK'
+old = '''Self(cortexkit_role_llm_runner::session_ref('''
+new = '''Self(format!("{project_root}{session}") + &cortexkit_role_llm_runner::session_ref( // NON-VACUITY BREAK'''
 test_file = "crates/thalamus-harness/tests/session_events_v1.rs"
 runner = "cargo"
 package = "thalamus-harness"
@@ -8989,11 +8989,66 @@ expect_message = "payload carries private bytes"
 select = "expected"
 
 [[control]]
-id = "harness-session-events-detail-machine-code-only"
-guards = "detail accepts only ^[a-z0-9_]{1,64}$, so error text, paths and credentials are refused on decode"
+id = "harness-session-events-turn-id-only-hashed"
+guards = "The host's own turn id reaches a session event only inside the turn_id hash"
 file = "crates/thalamus-harness/src/session_events.rs"
-old = "                .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_'));"
-new = "                .all(|b| b.is_ascii_graphic() || b == b' '); // NON-VACUITY BREAK"
+old = '''let mut hasher = Sha256::new();'''
+new = '''let mut hasher = Sha256::new(); if !adapter_turn_id.is_empty() { return Self(adapter_turn_id.to_owned()); } // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness/tests/session_events_v1.rs"
+runner = "cargo"
+package = "thalamus-harness"
+target = "--test session_events_v1"
+expect_red = ["no_payload_carries_a_planted_secret_text_or_path"]
+expect_message = "payload carries private bytes"
+select = "expected"
+
+[[control]]
+id = "harness-session-events-turn-id-length-prefixed"
+guards = "turn_id hashes the session reference and the adapter turn id each with a length prefix, as the published vectors define"
+file = "crates/thalamus-harness/src/session_events.rs"
+old = '''hasher.update((part.len() as u64).to_be_bytes());'''
+new = '''// NON-VACUITY BREAK: length prefix dropped'''
+test_file = "crates/thalamus-harness/tests/session_events_v1.rs"
+runner = "cargo"
+package = "thalamus-harness"
+target = "--test session_events_v1"
+expect_red = ["vectors_map_to_exact_bytes_and_subjects"]
+expect_message = "payload bytes"
+select = "expected"
+
+[[control]]
+id = "harness-session-events-scope-ref-token"
+guards = "A scope ref outside ^[A-Za-z0-9_.:-]{1,128}$ (a path, prose) is refused on construction and decode"
+file = "crates/thalamus-harness/src/session_events.rs"
+old = '''|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-')'''
+new = '''|b| b != 0 // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness/tests/session_events_v1.rs"
+runner = "cargo"
+package = "thalamus-harness"
+target = "--test session_events_v1"
+expect_red = ["refused_vectors_are_refused", "no_payload_carries_a_planted_secret_text_or_path"]
+select = "expected"
+
+[[control]]
+id = "harness-session-events-scope-owner-token"
+guards = "A scope owner other than reserved:{module id} is refused on construction and decode"
+file = "crates/thalamus-harness/src/session_events.rs"
+old = '''|v| v.strip_prefix("reserved:").is_some_and(valid_module_id),'''
+new = '''|v| !v.is_empty(), // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness/tests/session_events_v1.rs"
+runner = "cargo"
+package = "thalamus-harness"
+target = "--test session_events_v1"
+expect_red = ["refused_vectors_are_refused", "no_payload_carries_a_planted_secret_text_or_path"]
+select = "expected"
+
+[[control]]
+id = "harness-session-events-detail-machine-code-only"
+guards = "detail accepts only ^[a-z0-9_]{1,64}$, so error text, paths and credentials are refused on construction and decode"
+file = "crates/thalamus-harness/src/session_events.rs"
+old = '''(1..=DETAIL_MAX_LEN).contains(&v.len())'''
+new = '''return !v.is_empty(); // NON-VACUITY BREAK
+        (1..=DETAIL_MAX_LEN).contains(&v.len())'''
 test_file = "crates/thalamus-harness/tests/session_events_v1.rs"
 runner = "cargo"
 package = "thalamus-harness"
@@ -9005,8 +9060,8 @@ select = "expected"
 id = "harness-session-events-failed-turn-needs-error-class"
 guards = "A turn_ended with outcome failed and no error_class is refused on decode"
 file = "crates/thalamus-harness/src/session_events.rs"
-old = "if f.error_class.is_none() {"
-new = "if false && f.error_class.is_none() { // NON-VACUITY BREAK"
+old = '''(Outcome::Failed, None, _) => {'''
+new = '''(Outcome::Failed, None, detail) => Ending::Failed { error_class: ErrorClass::Unknown, detail }, (Outcome::Completed, Some(_), _) => { // NON-VACUITY BREAK'''
 test_file = "crates/thalamus-harness/tests/session_events_v1.rs"
 runner = "cargo"
 package = "thalamus-harness"
@@ -9019,15 +9074,13 @@ select = "expected"
 id = "harness-session-events-error-class-closed"
 guards = "An error_class value v1 does not define is refused rather than decoded as unknown"
 file = "crates/thalamus-harness/src/session_events.rs"
-old = '''
-    Harness,
-    Unknown,
-}'''
-new = '''
-    Harness,
+old = '''    Harness,
+    /// The cause is not known.
+    Unknown,'''
+new = '''    Harness,
+    /// The cause is not known.
     #[serde(other)] // NON-VACUITY BREAK
-    Unknown,
-}'''
+    Unknown,'''
 test_file = "crates/thalamus-harness/tests/session_events_v1.rs"
 runner = "cargo"
 package = "thalamus-harness"
@@ -9040,15 +9093,13 @@ select = "expected"
 id = "harness-session-events-exit-reason-closed"
 guards = "A host_exited reason v1 does not define is refused rather than decoded as unknown"
 file = "crates/thalamus-harness/src/session_events.rs"
-old = '''
-    AttachFailed,
-    Unknown,
-}'''
-new = '''
-    AttachFailed,
+old = '''    AttachFailed,
+    /// None of the above could be established.
+    Unknown,'''
+new = '''    AttachFailed,
+    /// None of the above could be established.
     #[serde(other)] // NON-VACUITY BREAK
-    Unknown,
-}'''
+    Unknown,'''
 test_file = "crates/thalamus-harness/tests/session_events_v1.rs"
 runner = "cargo"
 package = "thalamus-harness"
