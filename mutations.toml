@@ -3158,6 +3158,20 @@ expect_red = ["opencode::tests::lanes::pi_module_opens_records_root_model_and_de
 expect_message = "harness did not open"
 
 [[control]]
+id = "pi-module-admits-the-host-pinned-version"
+guards = "The module's bridge admits exactly the Pi version the host's gate pins; a module still expecting 1.1.0 refuses every 1.3.0 session"
+file = "crates/thalamus-harness-module/src/lanes.rs"
+old = "Self::Pi => thalamus_harness_pi::host::PINNED_VERSION,"
+new = 'Self::Pi => "1.1.0", // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-module/src/lane_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["opencode::tests::lanes::pi_module_opens_records_root_model_and_delivers"]
+expect_message = "harness did not open"
+
+[[control]]
 id = "module-session-keeps-accepted-project-root"
 guards = "An admitted session records the project root accepted by harness.open"
 file = "crates/thalamus-harness-module/src/opencode.rs"
