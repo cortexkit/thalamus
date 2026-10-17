@@ -66,7 +66,7 @@ export async function fakeModule(decide = () => ({})) {
 }
 
 export function settingsFor(url) {
-  return { origin: url, token: TOKEN, version: "1.1.0" };
+  return { origin: url, token: TOKEN, version: "1.3.0" };
 }
 
 // Every way a module reply can fail, applied by the fake module to one targeted request.
@@ -112,7 +112,7 @@ export function failingReply(mode, response, body, module) {
   }
 }
 
-// A stand-in for Pi 1.1.0's extension runner, reduced to the semantics the bridge relies on and
+// A stand-in for Pi 1.3.0's extension runner, reduced to the semantics the bridge relies on and
 // that probes/pi measured on the real host:
 // - a `context` or `before_provider_request` handler that throws is reported and the request is
 //   sent anyway (fail open); only `ctx.abort()` stops it;

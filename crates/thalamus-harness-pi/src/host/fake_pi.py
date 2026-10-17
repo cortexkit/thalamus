@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Test stand-in for Pi 1.1.0 in RPC mode, driven by options.json beside it.
+"""Test stand-in for Pi 1.3.0 in RPC mode, driven by options.json beside it.
 
-- `--version` prints `version` (default 1.1.0) and exits with `version_exit` (default 0),
+- `--version` prints `version` (default 1.3.0) and exits with `version_exit` (default 0),
   noting its PID in version-pid.txt so the test can find that call's environment.
 - Otherwise it records its argv, working directory and what the bridge token descriptor
   holds in captured-<pid>.json, answers `get_state` on stdin, and exits 0 on stdin end
@@ -61,7 +61,7 @@ def read_token():
 if sys.argv[1:] == ["--version"]:
     with open(os.path.join(HERE, "version-pid.txt"), "w") as handle:
         handle.write(str(PID))
-    sys.stdout.write(OPTIONS.get("version", "1.1.0") + "\n")
+    sys.stdout.write(OPTIONS.get("version", "1.3.0") + "\n")
     sys.exit(OPTIONS.get("version_exit", 0))
 
 

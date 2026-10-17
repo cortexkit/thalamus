@@ -60,7 +60,7 @@ export async function loadPinnedPiAdapter(binding, { settings, journal, currentS
 
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
-// Binds each message of Pi's `context` event to its real journal entry, following Pi 1.1.0's
+// Binds each message of Pi's `context` event to its real journal entry, following Pi 1.3.0's
 // projection of the selected branch (`buildSessionProjection` in session-manager.ts): a
 // `message` entry contributes its message unchanged, a `custom_message` entry a generated
 // `custom` message and a `branch_summary` entry a generated `branchSummary` message; system

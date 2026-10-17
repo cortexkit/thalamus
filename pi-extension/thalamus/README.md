@@ -1,6 +1,6 @@
 # Thalamus Pi bridge extension
 
-Plain ESM with no install, build or package dependency. Pi **1.1.0** loads `index.mjs` as an
+Plain ESM with no install, build or package dependency. Pi **1.3.0** loads `index.mjs` as an
 extension (`--no-extensions --extension <dir>/index.mjs`); the directory imports nothing outside
 itself, so the module can stage it anywhere. It uses a loopback HTTP bridge to connect to
 Thalamus's harness module, the local service that launches and governs Pi sessions. The bridge
@@ -42,7 +42,7 @@ exceptions included, into an abort. The extension registers:
 | `check.mjs` | Syntax check of every file. |
 | `test/unit.test.mjs` | `node:test` suite against a fake module and a fake Pi runner with Pi's measured fail-open semantics. |
 | `test/magic-context.test.mjs` | The Magic Context lane against a fake module relay, a stand-in host runner and a Pi-shaped journal. |
-| `test/live.py` | Local-only test with real Pi 1.1.0, the probes' mock provider and a fake module. |
+| `test/live.py` | Local-only test with real Pi 1.3.0, the probes' mock provider and a fake module. |
 | `test/fixtures/sabotage.mjs` | Test-only extension the live test loads first to make the bridge's own code throw. |
 
 ## Verification
@@ -66,11 +66,13 @@ to their real journal entries and sends MC's view; any failure aborts the step, 
 non-relay MC failure may send a fallback MC admits. The protocol, refusal codes and the local
 real-Pi command are in `docs/harness-bridge-protocol.md` ("Pi Magic Context").
 
-The live test is **local-only**. It needs Python 3.9+, `node` on PATH, and the Pi 1.1.0 release
-executable named by `THALAMUS_PI_BIN`:
+The live test is **local-only**. It needs Python 3.9+, `node` on PATH, and the Pi 1.3.0 release
+executable named by `THALAMUS_PI_BIN`. A private npm install keeps the run off the operator's
+Pi install (the managed `~/.pi/agent/install/releases/1.3.0/node_modules/.bin/pi` also works):
 
 ```sh
-THALAMUS_PI_BIN=~/.pi/agent/install/releases/1.1.0/node_modules/.bin/pi \
+npm install --prefix "$HOME/.cache/thalamus-pi-1.3.0" @earendil-works/pi-coding-agent@1.3.0
+THALAMUS_PI_BIN="$HOME/.cache/thalamus-pi-1.3.0/node_modules/.bin/pi" \
   python3 pi-extension/thalamus/test/live.py
 ```
 
@@ -121,7 +123,7 @@ from Magic Context's own reading; when Magic Context gives none it shows unknown
 never a calculated zero.
 
 Saving results as entries in Pi's session (`persistEntries`) stays off until a run
-with real Pi 1.1.0, in both TUI and RPC mode, confirms that such entries never
+with real Pi 1.3.0, in both TUI and RPC mode, confirms that such entries never
 reach the next model request or change Pi's title and input counts.
 The JS tests exercise the native API boundary with separate TUI and RPC fakes;
 they do not claim those real-host measurements. The pinned Pi executable is not

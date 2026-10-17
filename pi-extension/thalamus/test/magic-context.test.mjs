@@ -14,7 +14,7 @@ import { bridgeTransport } from "../mc-relay.mjs";
 import { SESSION, TOKEN, fakePi } from "./helpers.mjs";
 
 // Magic Context's Pi lane in the extension, against a fake module (bridge and MC relay
-// endpoints), a fake Pi with a journal shaped like Pi 1.1.0's SessionManager, and stand-in
+// endpoints), a fake Pi with a journal shaped like Pi 1.3.0's SessionManager, and stand-in
 // host-runner exports. Nothing here starts Magic Context or opens its store.
 
 const binding = {
@@ -107,7 +107,7 @@ async function fakeModule(t, mc, { magicContext = binding } = {}) {
   await once(server, "listening");
   assert.notEqual(server.address().port, 9999, "never the operator's reserved port");
   t.after(() => { server.close(); server.closeAllConnections(); });
-  const settings = { origin: `http://127.0.0.1:${server.address().port}`, token: TOKEN, version: "1.1.0" };
+  const settings = { origin: `http://127.0.0.1:${server.address().port}`, token: TOKEN, version: "1.3.0" };
   return {
     calls, settings,
     mcCalls: () => calls.filter((call) => call.path.startsWith("/bridge/v2/mc/")),

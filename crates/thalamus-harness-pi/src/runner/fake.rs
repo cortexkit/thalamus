@@ -1,6 +1,7 @@
-//! A scripted stand-in for a Pi 1.1.0 RPC child, using in-memory pipes. It reproduces the
+//! A scripted stand-in for a Pi 1.3.0 RPC child, using in-memory pipes. It reproduces the
 //! measured host behaviors documented in
-//! `.cortexkit/internal-docs/investigations/harness-step3-pi.md`: `prompt` starts a run when
+//! `.cortexkit/internal-docs/investigations/harness-step3-pi.md` (1.1.0) and re-measured unchanged
+//! in `.cortexkit/internal-docs/investigations/harness-pi-1.3.0.md`: `prompt` starts a run when
 //! idle and queues only with `streamingBehavior` when busy; a bare `steer`/`follow_up` is
 //! accepted as `queued` and, when idle, never runs; steers join the running run and one
 //! `agent_settled` closes it; `message_end` is written before the entry is stored; `abort`

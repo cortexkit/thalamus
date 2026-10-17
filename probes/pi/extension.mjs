@@ -1,17 +1,27 @@
-// Probe extension for Pi 1.1.0. It records which extension events fire, in what order and with
-// what shape, and it exercises the levers a harness bridge would use: a per-step message
-// transform, refusal attempts before a model send, a tool gate, a native tool that takes a
-// built-in's name, a slash command that adds a notice row, compaction veto and a loopback call
-// back to the driver. Behaviour is selected by markers in the newest user text (so one Pi
-// process can run many scenarios) and by PROBE_* environment variables set by probe.py.
+// Probe extension for Pi (measured on 1.1.0 and 1.3.0). It records which extension events fire,
+// in what order and with what shape, and it exercises the levers a harness bridge would use: a
+// per-step message transform, refusal attempts before a model send, a tool gate, a native tool
+// that takes a built-in's name, a slash command that adds a notice row, compaction veto and a
+// loopback call back to the driver. Behaviour is selected by markers in the newest user text (so
+// one Pi process can run many scenarios) and by PROBE_* environment variables set by probe.py.
 // This is an experiment, not bridge code.
-import { appendFileSync } from "node:fs";
+import { appendFileSync, closeSync, readFileSync } from "node:fs";
 
 const LOG = process.env.PROBE_EXT_LOG;
 const NAME = process.env.PROBE_EXT_NAME || "main";
 // The bridge credential is read once at load. With PROBE_SCRUB_TOKEN=1 it is then removed from
 // this process's environment, so shells the model starts through Pi's tools cannot inherit it.
-const BRIDGE_TOKEN = process.env.PROBE_BRIDGE_TOKEN;
+// With PROBE_TOKEN_FD set, the token instead arrives on that inherited descriptor (as the harness
+// host delivers it) and the descriptor is closed after reading.
+function tokenFromFd() {
+	const fd = Number(process.env.PROBE_TOKEN_FD);
+	try {
+		return readFileSync(fd, "latin1").replace(/\n$/, "");
+	} finally {
+		closeSync(fd);
+	}
+}
+const BRIDGE_TOKEN = process.env.PROBE_TOKEN_FD ? tokenFromFd() : process.env.PROBE_BRIDGE_TOKEN;
 if (process.env.PROBE_SCRUB_TOKEN === "1") delete process.env.PROBE_BRIDGE_TOKEN;
 
 function log(kind, data = {}) {
@@ -44,6 +54,57 @@ function rewriteParts(message) {
 	}
 }
 
+// The extension API members the Thalamus bridge, its Magic Context lane and the mc-ui surface
+// call, reported as their `typeof`, so a host release that drops or renames one shows up here.
+function apiSurface(pi, ctx) {
+	const sm = ctx?.sessionManager ?? {};
+	const kinds = (object, names) => Object.fromEntries(names.map((name) => [name, typeof object?.[name]]));
+	return {
+		pi: kinds(pi, ["on", "registerCommand", "registerTool", "registerEntryRenderer", "sendMessage", "appendEntry",
+			"getActiveTools", "getAllTools"]),
+		ctx: kinds(ctx, ["abort", "isIdle", "getSystemPrompt", "model", "hasUI", "cwd", "ui", "sessionManager", "signal"]),
+		ui: kinds(ctx?.ui, ["notify", "custom", "setStatus", "setFooter"]),
+		sessionManager: kinds(sm, ["getSessionId", "getSessionFile", "getBranch", "getLeafId", "getEntries",
+			"appendCompaction"]),
+	};
+}
+
+// Pi builds the `context` messages from the selected branch (`buildSessionProjection`): a
+// `message` entry yields its message, a `custom_message` entry a `custom` message and a
+// `branch_summary` entry a `branchSummary` message; other entry kinds yield nothing. This checks
+// that premise, which the bridge's Magic Context lane binds each message to its entry by, against
+// the live journal on every step.
+// It never throws: a throw here would skip the fence markers handled after it in `context`.
+function projection(sessionManager, messages) {
+	try {
+		return projectionOf(sessionManager.getBranch(), messages);
+	} catch (error) {
+		return { error: String(error) };
+	}
+}
+
+function projectionOf(branch, messages) {
+	const projected = [];
+	for (const entry of branch) {
+		if (entry.type === "message" && entry.message?.role !== "system") projected.push([entry.message.role, entry.message]);
+		else if (entry.type === "custom_message") projected.push(["custom", null]);
+		else if (entry.type === "branch_summary" && entry.summary) projected.push(["branchSummary", null]);
+	}
+	const mismatches = [];
+	for (let i = 0; i < Math.max(projected.length, messages.length); i++) {
+		const [role, message] = projected[i] ?? [];
+		const actual = messages[i];
+		const same = role === actual?.role && (message === null || JSON.stringify(message) === JSON.stringify(actual));
+		if (!same) mismatches.push({ index: i, expected: role ?? null, actual: actual?.role ?? null });
+	}
+	return {
+		entry_kinds: [...new Set(branch.map((entry) => entry.type))].sort(),
+		projected: projected.length,
+		messages: messages.length,
+		mismatches: mismatches.slice(0, 3),
+	};
+}
+
 export default function probe(pi) {
 	log("loaded", {
 		bridge_url_visible: Boolean(process.env.PROBE_BRIDGE_URL),
@@ -53,6 +114,7 @@ export default function probe(pi) {
 	pi.on("session_start", async (event, ctx) => {
 		const sessionId = ctx.sessionManager.getSessionId();
 		log("session_start", { reason: event.reason, session_id: sessionId, session_file: ctx.sessionManager.getSessionFile() });
+		log("api_surface", apiSurface(pi, ctx));
 		const url = process.env.PROBE_BRIDGE_URL;
 		if (url) {
 			// Admission over the bridge channel: a loopback HTTP POST to PROBE_BRIDGE_URL (served by the
@@ -72,7 +134,11 @@ export default function probe(pi) {
 	});
 
 	pi.on("before_agent_start", async (event) => {
-		log("before_agent_start", { prompt: event.prompt });
+		log("before_agent_start", { message_type: event.messageType ?? null, prompt: event.prompt ?? null,
+			custom_type: event.message?.customType ?? null });
+		// Holds the run in its starting phase, so the driver can send a second prompt or an abort
+		// before the run's first model request.
+		if ((event.prompt ?? "").includes("SLOW_START")) await new Promise((resolve) => setTimeout(resolve, 800));
 	});
 
 	pi.on("input", async (event) => {
@@ -88,6 +154,8 @@ export default function probe(pi) {
 			// Record which fields the context event's messages carry, to see whether any message id
 			// is available to a transform that must key messages by identity.
 			first_keys: event.messages[0] ? Object.keys(event.messages[0]).sort() : [],
+			projection: projection(ctx.sessionManager, event.messages),
+			api_surface: apiSurface(pi, ctx),
 		});
 		if (newest.includes("SLOW_CONTEXT")) {
 			const started = Date.now();

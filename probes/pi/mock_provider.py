@@ -12,6 +12,9 @@ sent, and answers from markers in the newest user text:
 - `LONG_TOOL`: as `TOOL_TURN`, but the command sleeps for about 42 seconds first.
 - `ENV_TOOL`: as `TOOL_TURN`, but the command prints the bridge token variable, if the
   tool's shell inherited it.
+- `FD_TOOL`: as `TOOL_TURN`, but the command reports whether the descriptor named by
+  `PROBE_TOKEN_FD` is open in the tool's shell (and prints what it holds if so), with the
+  shell's own stderr descriptor as an always-open control.
 - `OVERFLOW`: a 400 whose message reads like a context-length overflow.
 - `FAIL`: a non-retryable 400.
 - otherwise `PROBE_DONE`.
@@ -86,6 +89,10 @@ class Mock(BaseHTTPRequestHandler):
                 command = LONG_TOOL_COMMAND
             elif "ENV_TOOL" in newest_user:
                 command = 'printf "TOKEN=%s" "$PROBE_BRIDGE_TOKEN"'
+            elif "FD_TOOL" in newest_user:
+                command = ('if [ -e /dev/fd/2 ]; then printf "CONTROL_FD_OPEN "; fi; '
+                           'if [ -e "/dev/fd/$PROBE_TOKEN_FD" ]; then printf "TOKEN_FD_OPEN:"; '
+                           'cat <&"$PROBE_TOKEN_FD"; else printf TOKEN_FD_CLOSED; fi')
             delta = {"role": "assistant", "content": None, "tool_calls": [{
                 "index": 0, "id": "call_probe_%d" % len(Mock.requests), "type": "function",
                 "function": {"name": "bash", "arguments": json.dumps({"command": command})}}]}

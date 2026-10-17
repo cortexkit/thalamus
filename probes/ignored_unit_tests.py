@@ -100,10 +100,10 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-opencode host::tests::real_opencode2_bridge_token_stays_out_of_tool_shell",
     "thalamus-harness-opencode host::tests::real_opencode2_kill_escalation_reaps_tool_groups",
     "thalamus-harness-module opencode::tests::lanes::real_opencode2_module_session",
-    # THALAMUS_PI_BIN must name the pinned 1.1.0 release executable, not its managed
+    # THALAMUS_PI_BIN must name the pinned 1.3.0 release executable, not its managed
     # launcher: the module uses a private agent root and probes/pi/mock_provider.py.
     "thalamus-harness-module opencode::tests::lanes::real_pi_module_session",
-    # THALAMUS_PI_BIN (the pinned 1.1.0 release executable) and node on PATH: Pi's Magic
+    # THALAMUS_PI_BIN (the pinned 1.3.0 release executable) and node on PATH: Pi's Magic
     # Context lane with a stand-in host-runner, a fake Magic Context behind the module's real
     # MC relay session and probes/pi/mock_provider.py as the model. No ck-mc, SubC daemon,
     # Magic Context store or operator ~/.pi is used.
@@ -121,10 +121,10 @@ LOCAL_HOST_BINARY = {
     # THALAMUS_OPENCODE2_BIN: a private OpenCode 2.0.26 (probes/opencode2/install.sh), driven
     # with probes/opencode2/host.py's scripted model on a private port and scratch root.
     "thalamus-harness-opencode runner_v2::live_tests::real_opencode2_runner_private_host",
-    # THALAMUS_PI_BIN: the installed Pi 1.1.0, on a private agent dir against the probes'
+    # THALAMUS_PI_BIN: the pinned Pi 1.3.0 release, on a private agent dir against the probes'
     # loopback fake provider (probes/pi/mock_provider.py); never the operator's ~/.pi.
     "thalamus-harness-pi host::tests::real_pi_private_host",
-    # THALAMUS_PI_BIN: Pi 1.1.0 with a private agent dir; probes/pi/mock_provider.py is the model.
+    # THALAMUS_PI_BIN: Pi 1.3.0 with a private agent dir; probes/pi/mock_provider.py is the model.
     "thalamus-harness-pi runner::live_tests::real_pi_runner_delivery_turns_and_interrupt",
     # THALAMUS_CLAUDE_BIN: Claude Code 2.1.291 with private HOME/config and the loopback
     # fake_provider.mjs as the model; init, idle EOF, and cleanup of a busy Claude process

@@ -3,7 +3,8 @@
 //! configuration; callers cannot add arguments or permission rules that could bypass those
 //! controls. It maps deliveries to receipt-tracked prompts, interruption to queue clearing plus
 //! abort, and transcript reads to paged active history; RPC details are recorded in
-//! `.cortexkit/internal-docs/investigations/harness-step3-pi.md` §4.2.
+//! `.cortexkit/internal-docs/investigations/harness-step3-pi.md` §4.2, re-measured for Pi 1.3.0
+//! in `.cortexkit/internal-docs/investigations/harness-pi-1.3.0.md`.
 use super::*;
 use tokio_stream::{wrappers::BroadcastStream, StreamExt};
 

@@ -1,7 +1,9 @@
-//! The runner against a real Pi 1.1.0 RPC child, with `probes/pi/mock_provider.py` as the
+//! The runner against a real Pi 1.3.0 RPC child, with `probes/pi/mock_provider.py` as the
 //! only model and a private agent directory, so no model quota is used and the operator's
 //! `~/.pi` is never read or written. Ignored in CI, which has no Pi: run it by hand with
-//! `THALAMUS_PI_BIN` naming the Pi executable (for example `~/.local/bin/pi`); it fails
+//! `THALAMUS_PI_BIN` naming the pinned release executable (for example
+//! `<prefix>/node_modules/.bin/pi` from `npm install --prefix <prefix>
+//! @earendil-works/pi-coding-agent@1.3.0`); it fails
 //! when that is unset rather than passing without Pi.
 //!
 //! The extension here is a test stand-in for the bridge: it holds a model step until the
@@ -215,7 +217,7 @@ fn write(path: &Path, content: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs a local Pi 1.1.0 named by THALAMUS_PI_BIN"]
+#[ignore = "needs a local Pi 1.3.0 named by THALAMUS_PI_BIN"]
 async fn real_pi_runner_delivery_turns_and_interrupt() {
     let pi = PathBuf::from(
         std::env::var_os("THALAMUS_PI_BIN").expect("THALAMUS_PI_BIN must name the Pi executable"),

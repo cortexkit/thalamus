@@ -61,7 +61,7 @@ test("session_start admits before the first prompt and authenticates every call"
   const admissions = module.paths("/bridge/v2/admit");
   assert.equal(admissions.length, 1);
   assert.equal(admissions[0].body.plugin_version, PLUGIN_VERSION);
-  assert.equal(admissions[0].body.pi_version, "1.1.0");
+  assert.equal(admissions[0].body.pi_version, "1.3.0");
   assert.deepEqual(admissions[0].body.capabilities, capabilities());
   assert.equal(admissions[0].body.capabilities.compaction_veto, false);
   for (const request of module.requests) {
@@ -485,12 +485,12 @@ test("launch settings come from the token descriptor and leave no bridge variabl
   const env = {
     THALAMUS_BRIDGE_URL: "http://127.0.0.1:4555", THALAMUS_BRIDGE_TOKEN_FD: "9",
     THALAMUS_BRIDGE_TOKEN: "stray-token-in-env", THALAMUS_BRIDGE_ANYTHING: "x",
-    THALAMUS_PI_VERSION: "1.1.0", PATH: "/usr/bin",
+    THALAMUS_PI_VERSION: "1.3.0", PATH: "/usr/bin",
   };
   const read = [];
   const taken = takeLaunchSettings(env, { readFd: (fd) => { read.push(fd); return TOKEN; } });
   assert.deepEqual(read, [9]);
-  assert.deepEqual(taken, { settings: { origin: "http://127.0.0.1:4555", token: TOKEN, version: "1.1.0" }, magicContextOwnsHistory: false });
+  assert.deepEqual(taken, { settings: { origin: "http://127.0.0.1:4555", token: TOKEN, version: "1.3.0" }, magicContextOwnsHistory: false });
   assert.deepEqual(Object.keys(env).sort(), ["PATH", "THALAMUS_PI_VERSION"]);
   const owned = takeLaunchSettings({ THALAMUS_MAGIC_CONTEXT_HOST_RUNNER: "/mc/pi-adapter.js" }, { readFd: () => TOKEN });
   assert.equal(owned.magicContextOwnsHistory, true);
@@ -498,7 +498,7 @@ test("launch settings come from the token descriptor and leave no bridge variabl
 });
 
 test("invalid launch settings are refused and still scrubbed", () => {
-  const good = { THALAMUS_BRIDGE_URL: "http://127.0.0.1:4555", THALAMUS_BRIDGE_TOKEN_FD: "9", THALAMUS_PI_VERSION: "1.1.0" };
+  const good = { THALAMUS_BRIDGE_URL: "http://127.0.0.1:4555", THALAMUS_BRIDGE_TOKEN_FD: "9", THALAMUS_PI_VERSION: "1.3.0" };
   const cases = [
     {}, { ...good, THALAMUS_BRIDGE_TOKEN_FD: undefined }, { ...good, THALAMUS_BRIDGE_TOKEN_FD: "2" },
     { ...good, THALAMUS_BRIDGE_TOKEN_FD: "abc" }, { ...good, THALAMUS_BRIDGE_TOKEN_FD: "-1" },
@@ -547,7 +547,7 @@ test("a shell started after load sees neither the token nor its descriptor", asy
   const child = spawn(process.execPath, [fileURLToPath(new URL("./token-child.mjs", import.meta.url))], {
     env: {
       PATH: process.env.PATH, THALAMUS_BRIDGE_URL: "http://127.0.0.1:4555", THALAMUS_BRIDGE_TOKEN_FD: "5",
-      THALAMUS_PI_VERSION: "1.1.0",
+      THALAMUS_PI_VERSION: "1.3.0",
     },
     stdio: ["ignore", "pipe", "inherit", "ignore", "ignore", "pipe"],
   });

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Live local test of the Thalamus Pi bridge extension in real Pi 1.1.0.
+"""Live local test of the Thalamus Pi bridge extension in real Pi 1.3.0.
 
-Requires THALAMUS_PI_BIN: the Pi 1.1.0 release executable (for example
-`~/.pi/agent/install/releases/1.1.0/node_modules/.bin/pi`), and `node` on PATH. The only model is
+Requires THALAMUS_PI_BIN: the Pi 1.3.0 release executable (for example
+`<prefix>/node_modules/.bin/pi` after `npm install --prefix <prefix>
+@earendil-works/pi-coding-agent@1.3.0`), and `node` on PATH. The only model is
 `probes/pi/mock_provider.py` on loopback, so no model quota is used; a small fake harness module
 stands in for the module's bridge server. Every Pi gets a private HOME, agent directory, session
 directory and working directory under one temporary root and an environment built from scratch:
@@ -36,7 +37,7 @@ from mock_provider import Mock  # noqa: E402
 from probe import Rpc, operator_fingerprint, text_of  # noqa: E402
 from process_guard import ProcessGroupManager, ensure_private_port  # type: ignore[reportMissingImports]  # noqa: E402
 
-PI_VERSION = "1.1.0"
+PI_VERSION = "1.3.0"
 # A fixed, unusual descriptor number for the token, so the tool shell's view of it is unambiguous.
 TOKEN_FD = 37
 FAILED = []

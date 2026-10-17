@@ -2443,6 +2443,20 @@ expect_red = ["host::tests::version_gate_accepts_only_measured_versions_with_pri
 expect_message = "unaccepted version must be refused before spawn"
 
 [[control]]
+id = "pi-host-refuses-previously-pinned-version"
+guards = "Pi 1.1.0, measured and pinned before 1.3.0, is refused like any other version: the gate accepts only the pinned release"
+file = "crates/thalamus-harness-pi/src/host.rs"
+old = "pub const ACCEPTED_VERSIONS: &[&str] = &[PINNED_VERSION];"
+new = 'pub const ACCEPTED_VERSIONS: &[&str] = &[PINNED_VERSION, "1.1.0"]; // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-pi/src/host/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-pi"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["host::tests::version_gate_accepts_only_measured_versions_with_private_env"]
+expect_message = "unaccepted version must be refused before spawn: \"1.1.0\""
+
+[[control]]
 id = "pi-host-resume-refuses-missing-session"
 guards = "Resume refuses a session id with no session file for this project instead of letting Pi create an empty one"
 file = "crates/thalamus-harness-pi/src/host.rs"

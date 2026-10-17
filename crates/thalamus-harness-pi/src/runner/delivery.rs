@@ -1,7 +1,8 @@
 //! Pi's bare `steer`/`follow_up` cannot start an idle run, while `prompt` starts one and queues
 //! work during a run only with `streamingBehavior`. Each delivery records a pre-handoff history
 //! anchor because Pi has no idempotency key; it confirms landing only from later history. These
-//! host observations are recorded in `.cortexkit/internal-docs/investigations/harness-step3-pi.md` §2.3 and §5.
+//! host observations are recorded in `.cortexkit/internal-docs/investigations/harness-step3-pi.md` §2.3 and §5,
+//! and re-measured for Pi 1.3.0 in `.cortexkit/internal-docs/investigations/harness-pi-1.3.0.md`.
 use super::*;
 use std::collections::HashMap;
 

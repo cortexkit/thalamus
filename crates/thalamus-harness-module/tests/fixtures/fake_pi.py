@@ -10,7 +10,7 @@ import uuid
 from pathlib import Path
 
 if sys.argv[1:] == ["--version"]:
-    print("1.1.0")
+    print("1.3.0")
     raise SystemExit(0)
 argv = sys.argv[1:]
 sid = argv[argv.index("--session-id")+1]
@@ -30,7 +30,7 @@ def bridge(path, body):
         return json.load(response)
 
 if options.get("bridge",True):
-    admission = bridge("/bridge/v2/admit",{"plugin_version":"0.1.0","pi_version":"1.1.0","capabilities":{"model_send_gate":True,"dispatch_fence":True,"tool_gate":True,"observe_hooks":["pi.session_start","pi.message_end","pi.turn_end","pi.agent_settled","pi.tool_result","pi.session_shutdown"],"history_transform":False,"magic_context":False,"native_tools":False,"compaction_veto":bool(captured["mc_host_runner"])}})
+    admission = bridge("/bridge/v2/admit",{"plugin_version":"0.1.0","pi_version":"1.3.0","capabilities":{"model_send_gate":True,"dispatch_fence":True,"tool_gate":True,"observe_hooks":["pi.session_start","pi.message_end","pi.turn_end","pi.agent_settled","pi.tool_result","pi.session_shutdown"],"history_transform":False,"magic_context":False,"native_tools":False,"compaction_veto":bool(captured["mc_host_runner"])}})
     # With Magic Context owning history the module hands out its binding and waits for the
     # extension's ready report; this stand-in reports ready without loading an adapter.
     if admission["decision"] == "prepare":

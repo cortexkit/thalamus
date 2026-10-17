@@ -1,7 +1,8 @@
-//! The Pi host launches one RPC child and a private agent directory per session. Pi 1.1.0's
+//! The Pi host launches one RPC child and a private agent directory per session. Pi's
 //! shutdown probe found that EOF/SIGTERM stops its shell tools, while SIGKILL leaves them
-//! behind; launch and shutdown observations are recorded in
-//! `.cortexkit/internal-docs/investigations/harness-step3-pi.md` §2.1.
+//! behind (measured on 1.1.0 and again on the pinned 1.3.0); launch and shutdown observations
+//! are recorded in `.cortexkit/internal-docs/investigations/harness-step3-pi.md` §2.1 and
+//! re-measured for 1.3.0 in `.cortexkit/internal-docs/investigations/harness-pi-1.3.0.md`.
 //!
 //! One Pi process serves one session. The module owns it through its stdin pipe: closing
 //! stdin is Pi's clean shutdown, and a module crash closes it too, so Pi never outlives
@@ -18,7 +19,8 @@
 //! signal is identity-checked. The stop ladder closes stdin and sends SIGTERM before SIGKILL:
 //! Pi kills its shell tools on stdin EOF and SIGTERM, but SIGKILL leaves them running outside
 //! the module's process group. These shutdown findings are recorded in
-//! `.cortexkit/internal-docs/investigations/harness-step3-pi.md` §2.1.
+//! `.cortexkit/internal-docs/investigations/harness-step3-pi.md` §2.1 and
+//! `.cortexkit/internal-docs/investigations/harness-pi-1.3.0.md`.
 
 use std::ffi::OsString;
 use std::fmt;
@@ -42,13 +44,21 @@ use tokio::sync::watch;
 pub use identity::ProcessIdentity;
 use thalamus_harness::process_identity as identity;
 
-/// Pi versions whose RPC, session and process behaviour were measured.
-pub const ACCEPTED_VERSIONS: &[&str] = &["1.1.0"];
+/// The one Pi release the adapter runs: its RPC, session, process and extension behaviour were
+/// measured (`.cortexkit/internal-docs/investigations/harness-pi-1.3.0.md`). The harness module
+/// reads this constant for the version the bridge extension must report at admission.
+pub const PINNED_VERSION: &str = "1.3.0";
+/// Pi versions the version gate accepts: only the pinned release. Any other version, earlier
+/// measured releases included, is refused, because each release can change the behaviour the
+/// bridge's fences rely on.
+pub const ACCEPTED_VERSIONS: &[&str] = &[PINNED_VERSION];
 /// Shared deadline for preparation, the version check and the spawn.
 pub const STARTUP_BUDGET: Duration = Duration::from_secs(30);
-/// How long Pi gets to exit after stdin closes (measured: 9-19 ms) before SIGTERM.
+/// How long Pi gets to exit after stdin closes (measured on 1.1.0 and 1.3.0: about 9-19 ms)
+/// before SIGTERM.
 pub const STDIN_GRACE: Duration = Duration::from_secs(5);
-/// How long Pi gets to exit after SIGTERM (measured: about 9 ms) before SIGKILL.
+/// How long Pi gets to exit after SIGTERM (measured on 1.1.0 and 1.3.0: about 9 ms) before
+/// SIGKILL.
 pub const TERM_GRACE: Duration = Duration::from_secs(5);
 const KILL_GRACE: Duration = Duration::from_secs(1);
 /// The child's environment names the inherited descriptor that carries the bridge token.
@@ -668,10 +678,13 @@ fn settings_json(config: &HostConfig) -> serde_json::Value {
 
 /// Pi's argv disables every other extension with `--no-extensions`, so another extension
 /// cannot add hooks that run outside the bridge's model/tool refusal checks. The pinned
-/// 1.1.0 command uses `--mode rpc`, `--session-dir`, `--session-id`, `--extension`,
+/// 1.3.0 command uses `--mode rpc`, `--session-dir`, `--session-id`, `--extension`,
 /// `--no-skills`, `--no-prompt-templates`, `--no-context-files`, `--no-mcp`, `--no-approve`,
 /// `--offline`, `--provider` and `--model`; details are in
-/// `.cortexkit/internal-docs/investigations/harness-step3-pi.md` §2.1.
+/// `.cortexkit/internal-docs/investigations/harness-step3-pi.md` §2.1. Pi 1.3.0's CLI parser is
+/// unchanged from 1.1.0, and `--no-extensions` was re-measured to keep an auto-discovered
+/// extension from loading while the explicit `--extension` still loads
+/// (`.cortexkit/internal-docs/investigations/harness-pi-1.3.0.md`).
 fn pi_arguments(
     session_dir: &Path,
     session_id: &str,

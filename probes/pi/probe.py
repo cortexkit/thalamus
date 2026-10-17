@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Measure the installed Pi (1.1.0) in RPC mode without touching the operator's Pi.
+"""Measure a pinned Pi release in RPC mode without touching the operator's Pi.
+
+Measured on Pi 1.1.0 and 1.3.0; `--expect-version` names the release under test (default
+1.3.0, the version the harness adapter accepts) and `--pi` its release executable.
 
 Every Pi process gets a private HOME, agent directory, session directory and working
 directory under one temporary root, and an environment built from scratch (no inherited
@@ -9,8 +12,8 @@ stops it, deletes the scratch root and checks that the operator's ~/.pi/agent co
 were not modified.
 
 Usage (write output outside the scratch root):
-    python3 probes/pi/probe.py > /tmp/harness-pi-probe.log
-    python3 probes/pi/probe.py --only process     # or sessions, tools, bridge
+    python3 probes/pi/probe.py --pi <release>/node_modules/.bin/pi > /tmp/harness-pi-probe.log
+    python3 probes/pi/probe.py --pi ... --only process     # or sessions, tools, bridge
 
 Each measurement prints one labelled line. Lines starting `CHECK` are assertions the
 design relies on; the run exits non-zero listing every failed check, after cleanup.
@@ -36,6 +39,8 @@ from mock_provider import Mock  # noqa: E402
 HERE = Path(__file__).resolve().parent
 OPERATOR_AGENT = Path.home() / ".pi" / "agent"
 FAILED = []
+# Values one phase records for a later phase to compare against.
+MEASURED = {}
 
 
 def check(name, condition, detail=""):
@@ -105,6 +110,7 @@ class Rpc:
         self.responses = {}
         self.cond = threading.Condition()
         self.next_id = 0
+        self.sent_at = {}
         self.eof = False
         self.reader = threading.Thread(target=self._read, daemon=True)
         self.reader.start()
@@ -135,20 +141,28 @@ class Rpc:
             self.cond.notify_all()
 
     def send(self, command, timeout=15.0):
+        return self.response(self.post(command), timeout)
+
+    def post(self, command):
+        """Write one command without waiting for its response; returns the request id."""
         self.next_id += 1
         rid = "%s-%d" % (self.label, self.next_id)
         command = dict(command, id=rid)
-        sent = time.monotonic()
         self.process.stdin.write((json.dumps(command) + "\n").encode())
         self.process.stdin.flush()
+        self.sent_at[rid] = (time.monotonic(), command["type"])
+        return rid
+
+    def response(self, rid, timeout=15.0):
+        sent, kind = self.sent_at[rid]
         deadline = sent + timeout
         with self.cond:
             while rid not in self.responses:
                 if self.eof:
-                    raise EOFError("Pi closed stdout before answering %s" % command["type"])
+                    raise EOFError("Pi closed stdout before answering %s" % kind)
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise TimeoutError("no response to %s" % command["type"])
+                    raise TimeoutError("no response to %s" % kind)
                 self.cond.wait(remaining)
             at, record = self.responses[rid]
         record = dict(record)
@@ -206,6 +220,10 @@ def requests_count():
         return len(Mock.requests)
 
 
+def tool_names(request):
+    return [t["function"]["name"] for t in request["body"].get("tools", [])]
+
+
 def request_at(index):
     with Mock.lock:
         return Mock.requests[index]
@@ -259,11 +277,12 @@ class Scratch:
         env.update(extra or {})
         return env
 
-    def args(self, session_id, extensions=None, extra=None):
+    def args(self, session_id, extensions=None, extra=None, no_extensions=True):
         args = [str(self.pi), "--mode", "rpc", "--session-dir", str(self.sessions)]
         if session_id:
             args += ["--session-id", session_id]
-        args += ["--no-extensions"]
+        if no_extensions:
+            args += ["--no-extensions"]
         for path in extensions if extensions is not None else [self.extension]:
             args += ["--extension", str(path)]
         args += ["--no-skills", "--no-prompt-templates", "--no-context-files", "--no-mcp", "--no-approve",
@@ -279,15 +298,17 @@ class Scratch:
 class Pi:
     """One owned Pi process in its own process group."""
 
-    def __init__(self, scratch, label, session_id, extensions=None, env=None, extra=None):
+    def __init__(self, scratch, label, session_id, extensions=None, env=None, extra=None, no_extensions=True,
+                 pass_fds=()):
         self.scratch = scratch
         self.label = label
         self.stderr_path = scratch.root / ("%s.stderr" % label)
         self.stderr = self.stderr_path.open("wb")
-        self.argv = scratch.args(session_id, extensions, extra)
+        self.argv = scratch.args(session_id, extensions, extra, no_extensions)
         self.started = time.monotonic()
         self.process = subprocess.Popen(self.argv, cwd=scratch.work, env=scratch.env(env), stdin=subprocess.PIPE,
-                                        stdout=subprocess.PIPE, stderr=self.stderr, start_new_session=True)
+                                        stdout=subprocess.PIPE, stderr=self.stderr, start_new_session=True,
+                                        pass_fds=pass_fds)
         self.rpc = Rpc(self.process, label)
 
     def ready(self):
@@ -336,8 +357,19 @@ class Pi:
 
 
 def long_tool_processes():
-    """Processes running exactly the mock's long tool command (pid, pgid, ppid)."""
-    out = subprocess.run(["ps", "-axo", "pid=,pgid=,ppid=,command="], capture_output=True, text=True).stdout
+    """Processes running exactly the mock's long tool command (pid, pgid, ppid). Falls back to
+    pgrep (ppid reported as null) where a sandbox refuses the setuid `ps`."""
+    try:
+        out = subprocess.run(["ps", "-axo", "pid=,pgid=,ppid=,command="], capture_output=True, text=True).stdout
+    except PermissionError:
+        found = []
+        pids = subprocess.run(["pgrep", "-f", "^sleep 41\\.731$"], capture_output=True, text=True).stdout.split()
+        for pid in pids:
+            try:
+                found.append([int(pid), os.getpgid(int(pid)), None])
+            except ProcessLookupError:
+                pass
+        return found
     found = []
     for line in out.splitlines():
         parts = line.split(None, 3)
@@ -385,6 +417,7 @@ def phase_sessions(scratch, sid):
         say("NORMAL_EVENTS", types)
         check("NORMAL_ONE_MODEL_REQUEST", len(reqs) == 1 and settled, str(len(reqs)))
         say("NORMAL_WIRE", wire_tail(request_at(reqs[0])))
+        MEASURED["first_session_tools"] = tool_names(request_at(reqs[0]))
         state = pi.rpc.send({"type": "get_state"})["data"]
         check("IDLE_AFTER_SETTLED", state["isStreaming"] is False and state["pendingMessageCount"] == 0)
 
@@ -404,6 +437,7 @@ def phase_sessions(scratch, sid):
         fence_scenario(pi)
         gate_scenario(pi)
         interrupt_scenario(pi)
+        start_window_scenario(pi)
         failure_and_compaction_scenario(pi)
 
         entries = pi.rpc.send({"type": "get_entries"})["data"]
@@ -418,6 +452,8 @@ def phase_sessions(scratch, sid):
         # Leave a steer queued while idle, then close: is it kept anywhere across restart?
         stranded = pi.rpc.send({"type": "steer", "message": "STRANDED_BYTES"})
         say("STRANDED_STEER", stranded.get("data"), pi.rpc.send({"type": "get_state"})["data"]["pendingMessageCount"])
+        rpc_shape_checks(pi)
+        extension_surface_checks(scratch)
         code, elapsed = pi.close_stdin()
         say("STDIN_CLOSE_EXIT", {"code": code, "ms": elapsed})
         check("STDIN_CLOSE_EXITS_CLEANLY", code == 0, str(code))
@@ -548,12 +584,19 @@ def receipt_scenario(pi):
 
 
 def notice_scenario(pi):
+    log_mark = len(pi.scratch.ext_entries())
     response, types, reqs, settled = run_turn(pi, {"type": "prompt",
                                                    "message": "/probe-notice IDLE_NOTICE_BYTES\nUnicode: café 🧭"})
     say("NOTICE_IDLE", {"response": response.get("data"), "requests": len(reqs), "settled": settled, "events": types})
     if reqs:
         say("NOTICE_IDLE_WIRE", wire_tail(request_at(reqs[0]), 3))
     check("NOTICE_COMMAND_STARTS_A_TURN_WHEN_IDLE", settled and len(reqs) == 1)
+    # Since Pi 1.2.0 a run started by pi.sendMessage(..., {triggerTurn: true}) while idle goes
+    # through before_agent_start like a prompt, with messageType "custom" (1.1.0 skipped it).
+    starts = [e for e in pi.scratch.ext_entries()[log_mark:] if e["kind"] == "before_agent_start"]
+    say("NOTICE_RUN_BEFORE_AGENT_START", starts)
+    check("NOTICE_RUN_EMITS_BEFORE_AGENT_START_AS_CUSTOM", len(starts) == 1
+          and starts[0].get("message_type") == "custom" and starts[0].get("custom_type") == "thalamus-notice")
     entries = pi.rpc.send({"type": "get_entries"})["data"]["entries"]
     custom = [e for e in entries if e["type"] == "custom_message"]
     say("NOTICE_ENTRY", custom[-1] if custom else None)
@@ -658,6 +701,124 @@ def interrupt_scenario(pi):
     say("CLEAR_QUEUE_AFTER", cleared.get("data"))
 
 
+def start_window_scenario(pi):
+    """Input that arrives while a run is starting, before its first model request.
+
+    The probe extension holds before_agent_start for 0.8 s when the prompt says SLOW_START, so a
+    second command reliably lands in that window. Pi 1.3.0 counts the session as busy from the
+    moment a run starts (1.1.0 did so only after before_agent_start returned)."""
+    mark = pi.rpc.mark()
+    before = requests_count()
+    first = pi.rpc.post({"type": "prompt", "message": "SLOW_START START_WINDOW_BYTES"})
+    time.sleep(0.2)
+    second = pi.rpc.post({"type": "prompt", "message": "START_WINDOW_STEER_BYTES", "streamingBehavior": "steer"})
+    responses = {}
+    for label, rid in (("first", first), ("second", second)):
+        try:
+            record = pi.rpc.response(rid, 10)
+            responses[label] = {k: record.get(k) for k in ("success", "data", "error")}
+        except TimeoutError:
+            responses[label] = "no response"
+    pi.rpc.wait_settled(mark, 20)
+    time.sleep(0.5)
+    reqs = list(range(before, requests_count()))
+    texts = [[t for _, t in wire_tail(request_at(r), 50)] for r in reqs]
+    settles = pi.rpc.types_since(mark).count("agent_settled")
+    say("START_WINDOW", {"responses": responses, "requests": len(reqs), "agent_settled": settles,
+                         "wire_newest": [t[-2:] for t in texts]})
+    # The second prompt joins the starting run: queued, sent in that run's first request after
+    # the starting prompt, and one settle for both.
+    joined = bool(texts) and texts[0][-2:] == ["SLOW_START START_WINDOW_BYTES", "START_WINDOW_STEER_BYTES"]
+    check("PROMPT_DURING_RUN_START_JOINS_THAT_RUN",
+          isinstance(responses["second"], dict) and (responses["second"].get("data") or {}).get("disposition") == "queued"
+          and joined and settles == 1, str(responses["second"]))
+
+    # An abort in the same window: 1.3.0 aborts the run as soon as it exists, so nothing is sent.
+    mark = pi.rpc.mark()
+    before = requests_count()
+    started = pi.rpc.post({"type": "prompt", "message": "SLOW_START ABORT_START_BYTES"})
+    time.sleep(0.2)
+    aborted = pi.rpc.send({"type": "abort"}, timeout=10)
+    try:
+        start_response = pi.rpc.response(started, 10)
+        start_response = {k: start_response.get(k) for k in ("success", "data", "error")}
+    except TimeoutError:
+        start_response = "no response"
+    pi.rpc.wait_settled(mark, 20)
+    time.sleep(0.5)
+    ends = [e for _, e in pi.rpc.events[mark:] if e.get("type") == "agent_settled"]
+    say("ABORT_DURING_RUN_START", {"prompt_response": start_response,
+                                   "abort_response": {k: aborted.get(k) for k in ("success", "error")},
+                                   "requests": requests_count() - before, "agent_settled": ends,
+                                   "events": pi.rpc.types_since(mark)})
+    check("ABORT_DURING_RUN_START_SENDS_NOTHING", requests_count() == before and len(ends) == 1
+          and ends[0].get("aborted") is True)
+    state = pi.rpc.send({"type": "get_state"})["data"]
+    check("IDLE_AFTER_START_WINDOW_ABORT", state["isStreaming"] is False and state["pendingMessageCount"] == 0)
+
+
+def rpc_shape_checks(pi):
+    """The RPC records the harness runner parses keep the fields it reads."""
+    with pi.rpc.cond:
+        responses = [record for _, record in pi.rpc.responses.values()]
+        events = [event for _, event in pi.rpc.events]
+    response_keys = sorted({k for r in responses for k in r})
+    by_command = {}
+    for record in responses:
+        if record.get("success") and isinstance(record.get("data"), dict):
+            by_command.setdefault(record["command"], set()).update(record["data"].keys())
+    say("RPC_RESPONSE_KEYS", response_keys)
+    say("RPC_RESPONSE_DATA_KEYS", {k: sorted(v) for k, v in sorted(by_command.items())})
+    event_types = sorted({e.get("type") for e in events})
+    say("RPC_EVENT_TYPES", event_types)
+    dispositions = sorted({r["data"]["disposition"] for r in responses
+                           if r.get("command") == "prompt" and r.get("success") and isinstance(r.get("data"), dict)})
+    say("RPC_PROMPT_DISPOSITIONS", dispositions)
+    settled = [e for e in events if e.get("type") == "agent_settled"]
+    needed = {"get_state": {"isStreaming", "isCompacting", "pendingMessageCount", "sessionId"},
+              "get_entries": {"entries", "leafId"}, "clear_queue": {"steering", "followUp"},
+              "prompt": {"disposition"}}
+    check("RPC_PROTOCOL_SHAPE",
+          set(response_keys) <= {"type", "id", "command", "success", "data", "error"}
+          and all(fields <= by_command.get(command, set()) for command, fields in needed.items())
+          and {"agent_start", "agent_settled", "message_end", "turn_end", "queue_update",
+               "tool_execution_start", "tool_execution_end", "extension_error"} <= set(event_types)
+          and dispositions == ["handled", "queued", "started"]
+          and all(isinstance(e.get("aborted"), bool) for e in settled))
+
+
+EXPECTED_API = {
+    "pi": {"on", "registerCommand", "registerTool", "registerEntryRenderer", "sendMessage", "appendEntry",
+           "getActiveTools", "getAllTools"},
+    "ctx": {"abort", "isIdle", "getSystemPrompt"},
+    "ui": {"notify", "custom", "setStatus", "setFooter"},
+    "sessionManager": {"getSessionId", "getSessionFile", "getBranch", "getLeafId", "getEntries", "appendCompaction"},
+}
+
+
+def extension_surface_checks(scratch):
+    """The extension API members the bridge calls exist, and `context` messages are exactly the
+    selected branch's projection (the premise the Magic Context lane binds messages by)."""
+    log = scratch.ext_entries()
+    surfaces = [e["api_surface"] for e in log if e["kind"] == "context" and e["ext"] == "main"]
+    surfaces += [e for e in log if e["kind"] == "api_surface"]
+    say("EXTENSION_API_SURFACE_SAMPLE", surfaces[0] if surfaces else None)
+    missing = sorted({"%s.%s" % (group, name) for s in surfaces for group, names in EXPECTED_API.items()
+                      for name in names if s.get(group, {}).get(name) != "function"})
+    in_context = [e["api_surface"]["ctx"] for e in log if e["kind"] == "context" and e["ext"] == "main"]
+    say("EXTENSION_API_MISSING", missing)
+    check("EXTENSION_API_SURFACE_PRESENT", bool(surfaces) and not missing
+          and all(c.get("model") == "object" and c.get("signal") == "object" for c in in_context))
+    contexts = [e for e in log if e["kind"] == "context" and e["ext"] == "main"]
+    bad = [{"newest": e["newest"][:40], **e["projection"]} for e in contexts
+           if e["projection"].get("error") or e["projection"].get("mismatches")]
+    kinds = sorted({k for e in contexts for k in e["projection"].get("entry_kinds", [])})
+    say("PROJECTION_ENTRY_KINDS_SEEN", kinds)
+    say("PROJECTION_STEPS", {"steps": len(contexts), "misaligned": bad[:3]})
+    check("CONTEXT_MESSAGES_ARE_THE_BRANCH_PROJECTION", bool(contexts) and not bad
+          and {"message", "custom_message", "custom"} <= set(kinds))
+
+
 def failure_and_compaction_scenario(pi):
     response, types, reqs, settled = run_turn(pi, {"type": "prompt", "message": "FAIL_BYTES"})
     messages = pi.rpc.send({"type": "get_messages"})["data"]["messages"]
@@ -702,6 +863,11 @@ def phase_restart(scratch, sid, before_entries):
         response, types, reqs, settled = run_turn(pi, {"type": "prompt", "message": "AFTER_RESTART_BYTES"})
         say("AFTER_RESTART_WIRE", wire_tail(request_at(reqs[0]), 4))
         check("RESUMED_HISTORY_SENT_AFTER_RESTART", any("NORMAL_BYTES" == t for _, t in wire_tail(request_at(reqs[0]), 200)))
+        # Pi 1.3.0 restores a resumed session's active tools from its transcript; with no --tools
+        # option that must still be the same default set the session started with.
+        resumed_tools = tool_names(request_at(reqs[0]))
+        say("RESUMED_WIRE_TOOLS", resumed_tools)
+        check("RESUMED_SESSION_KEEPS_ITS_TOOLS", resumed_tools == MEASURED.get("first_session_tools"))
         code, elapsed = pi.close_stdin()
         say("RESTART_CLOSE", {"code": code, "ms": elapsed})
     finally:
@@ -894,6 +1060,69 @@ def phase_token_exposure(scratch):
             pi.cleanup()
 
 
+def phase_token_pipe(scratch):
+    """The harness host hands the bridge token over an inherited pipe, never the environment.
+    Can the extension read it at load, and does the model's tool shell see the descriptor?"""
+    read_end, write_end = os.pipe()
+    os.write(write_end, (Bridge.token + "\n").encode())
+    os.close(write_end)
+    sid = "thalamus-probe-token-fd"
+    pi = Pi(scratch, "p-token-fd", sid, env={"PROBE_TOKEN_FD": str(read_end), "PROBE_BRIDGE_TOKEN": "",
+                                             "PROBE_SCRUB_TOKEN": "1"}, pass_fds=(read_end,))
+    os.close(read_end)
+    try:
+        pi.ready()
+        time.sleep(0.3)
+        check("TOKEN_PIPE_READ_BY_EXTENSION_AUTHENTICATES",
+              any(c["authorized"] and c["body"].get("session_id") == sid for c in Bridge.calls))
+        response, types, reqs, settled = run_turn(pi, {"type": "prompt", "message": "TOOL_TURN FD_TOOL"})
+        tail = wire_tail(request_at(reqs[-1]), 2)
+        output = [t.replace(Bridge.token, "<token>") for r, t in tail if r == "tool"]
+        say("TOKEN_PIPE_IN_TOOL_SHELL", output)
+        check("TOKEN_PIPE_NOT_INHERITED_BY_TOOL_SHELL", bool(output) and output[-1].startswith("CONTROL_FD_OPEN ")
+              and output[-1].endswith("TOKEN_FD_CLOSED") and not any(Bridge.token in t for _, t in tail))
+    finally:
+        pi.close_stdin()
+        pi.cleanup()
+
+
+DISCOVERED_EXTENSION = """
+import { appendFileSync } from "node:fs";
+export default function () {
+  appendFileSync(process.env.PROBE_EXT_LOG, JSON.stringify({ ext: "discovered", kind: "loaded", at: Date.now() }) + "\\n");
+}
+"""
+
+
+def phase_no_extensions(scratch):
+    """`--no-extensions` keeps an extension in the agent directory's auto-discovery folder from
+    loading, while the explicit `--extension` still loads. The run without the flag is the control
+    that shows the discovered extension does load when allowed."""
+    folder = scratch.agent / "extensions"
+    folder.mkdir(exist_ok=True)
+    discovered = folder / "discovered.ts"
+    discovered.write_text(DISCOVERED_EXTENSION)
+    loaded = {}
+    try:
+        for flag in (True, False):
+            mark = len(scratch.ext_entries())
+            label = "with_flag" if flag else "without_flag"
+            pi = Pi(scratch, "p-ne-" + label, "thalamus-probe-ne-" + label.replace("_", "-"), no_extensions=flag)
+            try:
+                pi.ready()
+                time.sleep(0.3)
+            finally:
+                pi.close_stdin()
+                pi.cleanup()
+            loaded[label] = sorted({e["ext"] for e in scratch.ext_entries()[mark:] if e["kind"] == "loaded"})
+    finally:
+        discovered.unlink()
+        folder.rmdir()
+    say("NO_EXTENSIONS_LOADED", loaded)
+    check("NO_EXTENSIONS_SKIPS_DISCOVERED_KEEPS_EXPLICIT", loaded.get("with_flag") == ["main"])
+    check("DISCOVERED_EXTENSION_LOADS_WITHOUT_THE_FLAG", loaded.get("without_flag") == ["discovered", "main"])
+
+
 # ---------------------------------------------------------------------------------------------
 # Phase 5: a missing or broken bridge extension. Does Pi refuse to start, or run without it?
 
@@ -928,6 +1157,7 @@ def phase_missing_bridge(scratch):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pi", help="Pi executable (default: the managed release in ~/.pi/agent/install)")
+    parser.add_argument("--expect-version", default="1.3.0", help="the version `pi --version` must print")
     parser.add_argument("--only", choices=["sessions", "process", "tools", "bridge"], help="run one phase")
     args = parser.parse_args()
     pi_binary = resolve_pi(args.pi)
@@ -943,7 +1173,7 @@ def main():
         say("PI_BINARY", str(pi_binary))
         say("VERSION", version.stdout.strip(), "exit", str(version.returncode))
         say("NODE", subprocess.run([shutil.which("node"), "--version"], capture_output=True, text=True).stdout.strip())
-        check("VERSION_IS_PINNED", version.stdout.strip() == "1.1.0")
+        check("VERSION_IS_PINNED", version.stdout.strip() == args.expect_version)
         if args.only in (None, "sessions"):
             sid = "thalamus-probe-" + secrets.token_hex(4)
             entries = phase_sessions(scratch, sid)
@@ -956,6 +1186,8 @@ def main():
         if args.only in (None, "bridge"):
             phase_missing_bridge(scratch)
             phase_token_exposure(scratch)
+            phase_token_pipe(scratch)
+            phase_no_extensions(scratch)
         say("MODEL_REQUESTS_TOTAL", requests_count())
     finally:
         provider.shutdown()

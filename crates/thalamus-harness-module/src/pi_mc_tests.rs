@@ -367,7 +367,7 @@ async fn admit(bridge: &Bridge, launch: &Launch) -> Value {
     let envelope = |id: &str| json!({"protocol_version":2,"request_id":id,"session_id":SESSION});
     let mut admit = envelope("00000000-0000-4000-8000-000000000001");
     admit["plugin_version"] = json!("0.1.0");
-    admit["pi_version"] = json!("1.1.0");
+    admit["pi_version"] = json!("1.3.0");
     admit["capabilities"] = Lane::Pi.admission_capabilities(false, true);
     let json_headers = [("Content-Type", "application/json".to_owned())];
     let prepared = http(

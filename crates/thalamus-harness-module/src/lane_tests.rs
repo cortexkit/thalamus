@@ -265,7 +265,7 @@ async fn pi_module_opens_records_root_model_and_delivers() {
         &root.0,
         OpenHarness::Pi,
         "rpc",
-        "1.1.0",
+        "1.3.0",
         "weak",
     )
     .await;
@@ -449,8 +449,8 @@ async fn real_session(pi: bool) {
     let config = if pi {
         // The launcher reads the operator's agent install/current-version to select
         // a release. That reads outside this test's scratch state and could select a
-        // version other than 1.1.0. Run the pinned release executable directly.
-        assert!(!fs::read_to_string(&binary).unwrap_or_default().contains("pi_current_file="), "THALAMUS_PI_BIN must name install/releases/1.1.0/node_modules/.bin/pi, not the managed launcher");
+        // version other than 1.3.0. Run the pinned release executable directly.
+        assert!(!fs::read_to_string(&binary).unwrap_or_default().contains("pi_current_file="), "THALAMUS_PI_BIN must name the pinned 1.3.0 release executable (<release>/node_modules/.bin/pi), not the managed launcher");
         let node = std::env::split_paths(&std::env::var_os("PATH").unwrap())
             .find(|dir| dir.join("node").is_file())
             .expect("node on PATH")
@@ -605,14 +605,14 @@ async fn real_session(pi: bool) {
         }
     }
     let facts = manager.sessions().await;
-    assert_eq!(facts[0].version, if pi { "1.1.0" } else { "2.0.26" });
+    assert_eq!(facts[0].version, if pi { "1.3.0" } else { "2.0.26" });
     assert_eq!(
         facts[0].turn_end_quality,
         if pi { Quality::Weak } else { Quality::Strong }
     );
     manager.interrupt("caller", &session.id).await.unwrap();
     manager.close("caller", &session.id).await.unwrap();
-    println!("real module {}: opened one session before provider dispatch, root/model recorded, person and native notice landed, >=2 fake-provider calls, interrupt/close passed",if pi {"Pi 1.1.0"} else {"OpenCode 2.0.26"});
+    println!("real module {}: opened one session before provider dispatch, root/model recorded, person and native notice landed, >=2 fake-provider calls, interrupt/close passed",if pi {"Pi 1.3.0"} else {"OpenCode 2.0.26"});
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs a private OpenCode 2.0.26 from THALAMUS_OPENCODE2_BIN"]
@@ -620,7 +620,7 @@ async fn real_opencode2_module_session() {
     real_session(false).await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs the pinned Pi 1.1.0 release executable from THALAMUS_PI_BIN"]
+#[ignore = "needs the pinned Pi 1.3.0 release executable from THALAMUS_PI_BIN"]
 async fn real_pi_module_session() {
     real_session(true).await;
 }
@@ -773,12 +773,12 @@ export async function createPiBridgeAdapter(options) {
 }
 "#;
 
-/// Real Pi 1.1.0 with the bridge extension, Magic Context's lane on, the module's real bridge and
+/// Real Pi 1.3.0 with the bridge extension, Magic Context's lane on, the module's real bridge and
 /// MC relay session, a fake Magic Context behind that relay and the probes' loopback model. No
 /// ck-mc or SubC daemon runs and the connection file does not exist, so the only Magic Context
 /// any call can reach is the one behind the module's relay.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs the pinned Pi 1.1.0 release executable from THALAMUS_PI_BIN"]
+#[ignore = "needs the pinned Pi 1.3.0 release executable from THALAMUS_PI_BIN"]
 async fn real_pi_magic_context_lane() {
     use crate::pi::mc_tests::{pi_mc_launch, Answer, FakeMc};
     use std::sync::atomic::Ordering;
@@ -788,7 +788,7 @@ async fn real_pi_magic_context_lane() {
     let binary = PathBuf::from(std::env::var_os("THALAMUS_PI_BIN").expect("set THALAMUS_PI_BIN"));
     assert!(
         !fs::read_to_string(&binary).unwrap_or_default().contains("pi_current_file="),
-        "THALAMUS_PI_BIN must name install/releases/1.1.0/node_modules/.bin/pi, not the managed launcher"
+        "THALAMUS_PI_BIN must name the pinned 1.3.0 release executable (<release>/node_modules/.bin/pi), not the managed launcher"
     );
     let node = std::env::split_paths(&std::env::var_os("PATH").unwrap())
         .find(|dir| dir.join("node").is_file())
@@ -1082,7 +1082,7 @@ async fn real_pi_magic_context_lane() {
     };
     let _ = pi_host.lock().await.shutdown().await;
     println!(
-        "real Pi 1.1.0 Magic Context lane: memory via the module relay, {} relay calls, deadline/aborted/relay_unavailable refused with no model request, no fallback",
+        "real Pi 1.3.0 Magic Context lane: memory via the module relay, {} relay calls, deadline/aborted/relay_unavailable refused with no model request, no fallback",
         fake.seen.lock().unwrap().len()
     );
 }

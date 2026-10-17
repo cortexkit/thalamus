@@ -1276,7 +1276,7 @@ pub fn descriptions() -> Vec<Value> {
     let mut pi = describe();
     pi["harness"] = json!("pi");
     pi["lane"] = json!("rpc");
-    pi["version"] = json!("1.1.0");
+    pi["version"] = json!(Lane::Pi.version());
     pi["capabilities"]["system_notice"] = json!("native");
     pi["capabilities"]["transcript_pages"] = json!(true);
     pi["capabilities"]["native_tools_reason"] = json!(crate::pi::NATIVE_TOOLS_UNAVAILABLE);

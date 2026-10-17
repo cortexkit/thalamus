@@ -515,7 +515,7 @@ async fn environment_is_built_from_scratch() {
     );
     let mut expected = fixture.base_env(&host.record().launch_dir);
     expected.insert("THALAMUS_BRIDGE_URL".into(), fixture.bridge.url.clone());
-    expected.insert("THALAMUS_PI_VERSION".into(), "1.1.0".into());
+    expected.insert("THALAMUS_PI_VERSION".into(), "1.3.0".into());
     let fd = env.get(BRIDGE_TOKEN_FD_ENV).cloned().unwrap_or_default();
     assert!(fd.parse::<i32>().is_ok_and(|fd| fd > 2), "token fd {fd:?}");
     expected.insert(BRIDGE_TOKEN_FD_ENV.into(), fd);
@@ -677,14 +677,16 @@ async fn bridge_token_fd_is_not_left_open_in_the_module_isolated() {
 
 #[tokio::test]
 async fn version_gate_accepts_only_measured_versions_with_private_env() {
+    // 1.1.0 was measured and pinned before 1.3.0; it is refused like any other version.
     for (version, exit) in [
-        ("1.1.1", 0),
-        ("1.0.9", 0),
-        ("v1.1.0", 0),
-        ("1.1.0-beta", 0),
-        ("1.1.0 1.1.0", 0),
+        ("1.1.0", 0),
+        ("1.2.0", 0),
+        ("1.3.1", 0),
+        ("v1.3.0", 0),
+        ("1.3.0-beta", 0),
+        ("1.3.0 1.3.0", 0),
         ("", 0),
-        ("1.1.0", 1),
+        ("1.3.0", 1),
     ] {
         let fixture = Fixture::new(serde_json::json!({"version": version, "version_exit": exit}));
         let result = fixture.start(SessionStart::Open(new_session_id())).await;
@@ -696,7 +698,7 @@ async fn version_gate_accepts_only_measured_versions_with_private_env() {
         assert!(fixture.records().is_empty());
     }
 
-    let fixture = Fixture::new(serde_json::json!({"version": "1.1.0"}));
+    let fixture = Fixture::new(serde_json::json!({"version": "1.3.0"}));
     let (mut host, _stdio) = fixture
         .start(SessionStart::Open(new_session_id()))
         .await
@@ -1037,7 +1039,7 @@ async fn startup_sweeps_previous_dead_owner_before_launch() {
 }
 
 // ---------------------------------------------------------------------------------------
-// The real Pi 1.1.0, against the probes' loopback fake provider. Run by hand on a machine
+// The real Pi 1.3.0, against the probes' loopback fake provider. Run by hand on a machine
 // that has Pi; the fake-backed tests above are the CI gate.
 
 /// The probes' fake model. Prompted with `TOOL_TURN LONG_TOOL` it answers with a `bash`
@@ -1176,7 +1178,7 @@ async fn ready_with_long_tool(
 fn real_pi_config(mut config: HostConfig, port: u16) -> HostConfig {
     config.executable = PathBuf::from(
         std::env::var_os("THALAMUS_PI_BIN")
-            .expect("set THALAMUS_PI_BIN to the Pi 1.1.0 executable"),
+            .expect("set THALAMUS_PI_BIN to the Pi 1.3.0 release executable"),
     );
     config.node = match std::env::var_os("THALAMUS_PI_NODE") {
         Some(node) => PathBuf::from(node),
@@ -1219,7 +1221,7 @@ fn operator_pi_fingerprint() -> Vec<(String, Option<(u64, std::time::SystemTime)
 const OWNER_ROLE: &str = "THALAMUS_PI_LIVE_OWNER";
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires THALAMUS_PI_BIN (Pi 1.1.0), node and python3; local smoke test, not a CI gate"]
+#[ignore = "requires THALAMUS_PI_BIN (Pi 1.3.0), node and python3; local smoke test, not a CI gate"]
 async fn real_pi_private_host() {
     if let Some(spec) = std::env::var_os(OWNER_ROLE) {
         return live_owner(spec).await;

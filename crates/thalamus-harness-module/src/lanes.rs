@@ -24,7 +24,7 @@ impl Lane {
         match self {
             Self::V1 => "1.18.35",
             Self::V2 => "2.0.26",
-            Self::Pi => "1.1.0",
+            Self::Pi => thalamus_harness_pi::host::PINNED_VERSION,
         }
     }
     pub fn observe_hooks(self) -> &'static [&'static str] {

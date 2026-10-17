@@ -3,7 +3,8 @@
 //! receipt ledger. Pi has no idempotency key and emits `message_end` before some history rows
 //! are stored, so the runner confirms delivery from history after a saved anchor, not from the
 //! RPC acknowledgement; host behavior is documented in
-//! `.cortexkit/internal-docs/investigations/harness-step3-pi.md` §2.3-§2.6 and §5.
+//! `.cortexkit/internal-docs/investigations/harness-step3-pi.md` §2.3-§2.6 and §5, re-measured
+//! for Pi 1.3.0 in `.cortexkit/internal-docs/investigations/harness-pi-1.3.0.md`.
 //!
 //!
 //! One Pi RPC child serves one session. The runner owns it through the JSONL client in
