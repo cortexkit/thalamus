@@ -499,3 +499,211 @@ async fn fork_reused_tail_keeps_tagged_bytes_without_hooks_after_restart() {
         }
     }).await.expect("reused tail fork and restart completed");
 }
+
+const A1: &str = r#"{"role":"user","content":"a1"}"#;
+const A2: &str = r#"{"role":"assistant","content":"a2"}"#;
+const A3: &str = r#"{"role":"user","content":"a3"}"#;
+const A4: &str = r#"{"role":"assistant","content":"a4"}"#;
+const A5: &str = r#"{"role":"user","content":"a5"}"#;
+const B3: &str = r#"{"role":"user","content":"b3"}"#;
+const B4: &str = r#"{"role":"assistant","content":"b4"}"#;
+const SIDE: &str = r#"{"role":"user","content":"side question"}"#;
+
+fn history(messages: &[&str]) -> String {
+    format!("[{}]", messages.join(","))
+}
+
+/// One role call as Magic Context received it, next to the head lineage the ledger
+/// recorded for the conversation key at the instant the call was made.
+#[derive(Debug, Clone)]
+struct SentCall {
+    method: String,
+    lineage_id: Value,
+    head: Option<String>,
+}
+
+fn head_lineage(
+    ledger: &thalamus_core::mid::cc_step_state::StepLedger,
+    mids: &MidStore,
+) -> Option<String> {
+    let key = mids.current_conversation_key("step-session", None).ok()?;
+    let head = ledger.head(&key).unwrap()?;
+    Some(
+        Scope {
+            project: head.project,
+            conversation_key: key,
+            epoch: head.fork,
+        }
+        .lineage_id(),
+    )
+}
+
+fn record_sent_heads(rig: &Rig) -> Arc<Mutex<Vec<SentCall>>> {
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&sent);
+    let ledger = Arc::clone(&rig.inner.ledger);
+    let mids = Arc::clone(&rig.mids);
+    *rig.mc.call_probe.lock().unwrap() = Some(Box::new(move |op: &Value| {
+        log.lock().unwrap().push(SentCall {
+            method: op["method"].as_str().unwrap_or_default().to_string(),
+            lineage_id: op["params"]["lineage_id"].clone(),
+            head: head_lineage(&ledger, &mids),
+        });
+    }));
+    sent
+}
+
+/// What one request did: the head before and after it, and the role calls it made.
+struct Turn {
+    /// Index of this request's first call in the sent-call log.
+    start: usize,
+    before: Option<String>,
+    after: String,
+    calls: Vec<SentCall>,
+}
+
+impl Turn {
+    fn steps(&self) -> Vec<&SentCall> {
+        self.calls
+            .iter()
+            .filter(|call| call.method == "compaction.step")
+            .collect()
+    }
+}
+
+/// Send one request and check, before anything else about it, that each of its steps
+/// and hooks named the head lineage the ledger held at the instant the call was sent.
+async fn drive(rig: &Rig, sent: &Mutex<Vec<SentCall>>, messages: &str) -> Turn {
+    let before = head_lineage(&rig.inner.ledger, &rig.mids);
+    let start = sent.lock().unwrap().len();
+    // `turn` already waits for the head lineage's newest live completion.
+    let response = rig.turn(messages).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let calls = sent.lock().unwrap()[start..].to_vec();
+    for call in calls
+        .iter()
+        .filter(|call| matches!(call.method.as_str(), "compaction.step" | "transform.hook"))
+    {
+        let head = call
+            .head
+            .as_ref()
+            .expect("a conversation head exists when MC is called");
+        assert_eq!(
+            call.lineage_id,
+            json!(head),
+            "a call names the head lineage as it was sent: {call:?}"
+        );
+    }
+    Turn {
+        start,
+        before,
+        after: head_lineage(&rig.inner.ledger, &rig.mids).unwrap(),
+        calls,
+    }
+}
+
+fn descends_from(rig: &Rig, lineage: &str) -> Option<String> {
+    rig.inner
+        .provider_contexts
+        .load(lineage)
+        .unwrap()
+        .unwrap()
+        .descends_from
+        .map(|descent| descent.lineage_id)
+}
+
+/// Magic Context refuses to step a parent lineage once one of its forks has stepped
+/// in the same conversation. Every step and hook must therefore name the head lineage
+/// as it stands when the call is sent; a later divergence forks again from that head
+/// and never returns to an older lineage, even when the history matches it again.
+async fn assert_steps_follow_the_head(with_side_requests: bool) {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let rig = rig().await;
+        let sent = record_sent_heads(&rig);
+        let mut requests = vec![(false, history(&[A1, A2, A3]))];
+        if with_side_requests {
+            requests.push((true, history(&[A1, A2, SIDE])));
+        }
+        requests.push((false, history(&[A1, A2, B3, B4])));
+        requests.push((false, history(&[A1, A2, A3, A4])));
+        if with_side_requests {
+            requests.push((true, history(&[A1, A2, A3, SIDE])));
+        }
+        requests.push((false, history(&[A1, A2, A3, A4, A5])));
+        let mut admitted = Vec::new();
+        for (side, messages) in &requests {
+            let turn = drive(&rig, &sent, messages).await;
+            if *side {
+                assert_eq!(
+                    turn.before.as_ref(),
+                    Some(&turn.after),
+                    "a side request does not move the head"
+                );
+                assert!(
+                    turn.calls.iter().all(|call| !matches!(
+                        call.method.as_str(),
+                        "compaction.step" | "transform.hook"
+                    )),
+                    "a side request neither steps nor hooks: {:?}",
+                    turn.calls
+                );
+            } else {
+                let steps = turn.steps();
+                assert_eq!(
+                    steps.len(),
+                    1,
+                    "one step per admitted request: {:?}",
+                    turn.calls
+                );
+                assert_eq!(steps[0].lineage_id, json!(turn.after), "{messages}");
+                admitted.push(turn);
+            }
+        }
+        let [original, branch, continued, next] = &admitted[..] else {
+            panic!("four admitted requests")
+        };
+        let (lineage_a, lineage_f, lineage_g) = (&original.after, &branch.after, &continued.after);
+        assert_ne!(lineage_f, lineage_a, "a diverged branch forks");
+        assert_ne!(
+            lineage_g, lineage_f,
+            "returning to the original history forks again"
+        );
+        assert_ne!(
+            lineage_g, lineage_a,
+            "the original lineage is never resumed"
+        );
+        assert_eq!(&next.after, lineage_g, "an append continues the head");
+        assert_eq!(descends_from(&rig, lineage_f).as_ref(), Some(lineage_a));
+        assert_eq!(
+            descends_from(&rig, lineage_g).as_ref(),
+            Some(lineage_f),
+            "the new fork descends from the head it forked from, not the original lineage"
+        );
+
+        let sent = sent.lock().unwrap();
+        assert!(
+            sent.iter().any(|call| call.method == "transform.hook"),
+            "the head check covered hooks as well as steps"
+        );
+        let after_fork = &sent[branch.start..];
+        assert!(!after_fork.is_empty());
+        assert!(
+            after_fork
+                .iter()
+                .all(|call| call.lineage_id != json!(lineage_a)),
+            "no call after the first fork names the original lineage: {after_fork:?}"
+        );
+    })
+    .await
+    .expect("branch and return turns completed");
+}
+
+#[tokio::test]
+async fn steps_and_hooks_name_the_head_lineage_through_a_branch_and_return() {
+    assert_steps_follow_the_head(false).await;
+}
+
+#[tokio::test]
+async fn side_requests_between_forked_turns_neither_step_nor_move_the_head() {
+    assert_steps_follow_the_head(true).await;
+}

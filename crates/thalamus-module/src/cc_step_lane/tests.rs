@@ -138,7 +138,12 @@ struct FakeMc {
     /// `ordinal -> mid`, learned from status pages, so a scripted view can name the
     /// gateway's own message ids.
     mids: Mutex<Vec<(u64, String)>>,
+    /// Runs synchronously on every role call before it is answered, so a test can read
+    /// gateway state (such as the ledger head) at the instant the call was sent.
+    call_probe: Mutex<Option<CallProbe>>,
 }
+
+type CallProbe = Box<dyn Fn(&Value) + Send + Sync>;
 
 #[derive(Clone, Copy)]
 enum HookFailure {
@@ -412,6 +417,9 @@ impl StepTransport for FakeMc {
             serde_json::to_value(&_target).unwrap(),
             serde_json::to_value(&_bind).unwrap(),
         ));
+        if let Some(probe) = self.call_probe.lock().unwrap().as_ref() {
+            probe(&op);
+        }
         if op["method"] == "agent_drops.append" {
             return Ok(br#"{"ok":true,"queued":1}"#.to_vec());
         }

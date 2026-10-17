@@ -9107,3 +9107,20 @@ target = "--test session_events_v1"
 expect_red = ["refused_vectors_are_refused"]
 expect_message = "unknown_exit_reason was accepted"
 select = "expected"
+
+[[control]]
+id = "cc-step-lane-steps-on-current-head"
+guards = "After a request moves the conversation to a new key and forks, the lane steps on that fork, never on the lineage the conversation's first request used, so Magic Context never sees a parent step after its fork has stepped."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = '''drop(held);
+        held = lane.ledger.hold(scope).await'''
+new = '''let first = thalamus_core::mid::cc_step_state::Scope { epoch: 0, ..held.scope().clone() }; let _ = scope; /* NON-VACUITY BREAK: step on the first lineage, not the new head */ drop(held);
+        held = lane.ledger.hold(first).await'''
+test_file = "crates/thalamus-module/src/cc_step_lane/descent_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::descent_tests::steps_and_hooks_name_the_head_lineage_through_a_branch_and_return", "cc_step_lane::tests::descent_tests::side_requests_between_forked_turns_neither_step_nor_move_the_head"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
