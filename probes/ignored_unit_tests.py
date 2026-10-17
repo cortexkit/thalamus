@@ -74,6 +74,10 @@ LOCAL_HOST_BINARY = {
     # calls a fake module tool once through the authenticated MCP front, then apply_patch adds
     # one file inside the private workspace under Codex's network-off workspace-write sandbox.
     "thalamus-harness-codex mcp::tests::live_tests::real_codex_module_tool_and_apply_patch",
+    # THALAMUS_CODEX_BIN: same rig; Codex's own sandboxed shell reads the front's bearer from
+    # the sealed config and tries an authenticated tools/call; the front must see nothing,
+    # while the same command run outside the sandbox (positive control) reaches it.
+    "thalamus-harness-codex mcp::tests::live_tests::real_codex_sandboxed_shell_cannot_reach_the_front",
     # Claude Code at /opt/homebrew/bin/claude (2.1.291) and Node: record dummy-key
     # requests with new empty HOME/config directories and a private Thalamus plugin
     # copy against fake_provider.mjs. THALAMUS_NODE_BIN optionally names Node.

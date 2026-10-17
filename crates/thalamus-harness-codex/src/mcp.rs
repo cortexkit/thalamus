@@ -112,6 +112,23 @@ impl Default for Limits {
     }
 }
 
+/// How many HTTP requests reached this front, split by whether they carried its bearer.
+/// Lets a caller check that nothing but Codex's own MCP client talks to the front.
+#[derive(Debug, Default)]
+pub struct RequestCounts {
+    pub authorized: AtomicU64,
+    pub refused: AtomicU64,
+}
+impl RequestCounts {
+    /// `(authorized, refused)` at this moment.
+    pub fn snapshot(&self) -> (u64, u64) {
+        (
+            self.authorized.load(Ordering::SeqCst),
+            self.refused.load(Ordering::SeqCst),
+        )
+    }
+}
+
 struct Front {
     authorization: String,
     session_id: String,
@@ -121,6 +138,7 @@ struct Front {
     carrier: Arc<dyn ToolCarrier>,
     limits: Limits,
     calls: AtomicU64,
+    counts: Arc<RequestCounts>,
 }
 
 /// One loopback endpoint and bearer per host session. The bearer goes literally into the
@@ -171,6 +189,7 @@ impl McpServer {
             carrier,
             limits,
             calls: AtomicU64::new(0),
+            counts: Arc::default(),
         });
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
         let address = listener.local_addr()?;
@@ -213,6 +232,11 @@ impl McpServer {
         &self.front.authorization
     }
 
+    /// Live counters of the requests this front received.
+    pub fn request_counts(&self) -> Arc<RequestCounts> {
+        self.front.counts.clone()
+    }
+
     /// What `SealedConfig` writes into `[mcp_servers.thalamus]`: this endpoint and bearer,
     /// the frozen tool names as Codex's `enabled_tools`, and a Codex-side tool timeout that
     /// outlasts this front's own attribution wait and call deadline, so the model sees the
@@ -249,6 +273,12 @@ impl Front {
         let mut auth = req.headers().get_all("authorization").iter();
         let authorized = auth.next().map(|h| h.as_bytes()) == Some(self.authorization.as_bytes())
             && auth.next().is_none();
+        let counter = if authorized {
+            &self.counts.authorized
+        } else {
+            &self.counts.refused
+        };
+        counter.fetch_add(1, Ordering::SeqCst);
         if !authorized {
             return response(
                 StatusCode::UNAUTHORIZED,

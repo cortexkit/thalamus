@@ -195,6 +195,8 @@ async fn bearer_checked_on_every_request() {
         StatusCode::UNAUTHORIZED
     );
     assert!(carrier.calls.lock().unwrap().is_empty());
+    // Every refused request is counted, and none of them as authorized.
+    assert_eq!(server.request_counts().snapshot(), (0, 8));
     let (other, _, _) = quick_server().await;
     let mut cross_session = post(&server, "tools/call", call("T-head", "other"));
     cross_session
@@ -208,6 +210,7 @@ async fn bearer_checked_on_every_request() {
     let allowed = rpc(&server, "tools/call", call("T-head", "allowed")).await;
     assert_eq!(allowed["result"]["isError"], false);
     assert_eq!(text(&allowed), r#"{"echo":{"text":"allowed"}}"#);
+    assert_eq!(server.request_counts().snapshot(), (1, 9));
     assert_eq!(carrier.calls.lock().unwrap().len(), 1);
 }
 
