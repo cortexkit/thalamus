@@ -1,4 +1,4 @@
-//! The runner against a real codex-cli 0.144.0 app-server on the slice-2 sealed `Host`, with
+//! The runner against a real codex-cli 0.144.0 app-server on the sealed `crate::host::Host`, with
 //! a loopback fake Responses provider as the only model, so no credentials or quota are used
 //! and the operator's Codex home is never read. Ignored in CI, which has no Codex: run it by
 //! hand with `THALAMUS_CODEX_BIN` naming the pinned executable. It fails when that is unset
@@ -208,7 +208,8 @@ fn real_codex_runner_send_steer_queue_and_interrupt() {
     runner.pump(&handle).unwrap();
     assert!(landed("a"), "first send did not land: {:?}", state("a"));
 
-    // While a model request is held: queue work stays in the module, a steer names the turn.
+    // While a model request is held: a queue delivery is kept by the runner (receipt
+    // `accepted`), and a steer is sent with `expectedTurnId` set to the running turn.
     let previous = provider.hold_next();
     runner
         .submit(
@@ -240,7 +241,7 @@ fn real_codex_runner_send_steer_queue_and_interrupt() {
         state("s")
     );
     assert!(provider.saw("STEER_SYNTHETIC_USER"));
-    // The turn's end handed the queued delivery over as a new turn.
+    // When the held turn ended, the runner started a new turn for the queued delivery.
     runner.pump(&handle).unwrap();
     assert!(
         landed("q"),
@@ -248,7 +249,8 @@ fn real_codex_runner_send_steer_queue_and_interrupt() {
         state("q")
     );
 
-    // An interrupt that wins withdraws work the module still holds.
+    // An interrupt that stops the turn before it finishes withdraws the queued delivery
+    // the runner was still keeping.
     let previous = provider.hold_next();
     runner
         .submit(

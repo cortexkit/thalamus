@@ -18,7 +18,7 @@
 //! sequence, open turn, recorded interrupt intent) is an adapter checkpoint in that same
 //! ledger. Every ledger call goes through `receipts.rs`.
 //!
-//! The runner is synchronous and caller-driven. The slice-2 `Host` ends its process group
+//! The runner is synchronous and caller-driven. The sealed `crate::host::Host` ends its process group
 //! when an event wait reaches its deadline, so the runner waits for events only while a
 //! turn is running (`pump`, `interrupt_session`), never on an idle host. A background pump
 //! that a steer could preempt needs a non-destructive receive in `Host`.
@@ -64,7 +64,8 @@ pub enum CallError {
 
 /// One initialized app-server process, as the runner sees it.
 pub trait Connection: Send {
-    /// `thread/start` parameters matching this process's sealed launch pins.
+    /// `thread/start` parameters equal to the model, provider, instructions, approval
+    /// policy, sandbox and workspace this process was launched with; `Host` refuses others.
     fn thread_start_params(&self) -> Value;
     fn call(
         &mut self,
@@ -73,7 +74,7 @@ pub trait Connection: Send {
         timeout: Duration,
     ) -> Result<Value, CallError>;
     /// The next notification or reverse request. An error means the process is gone; with
-    /// the slice-2 `Host` a missed deadline also ends the process.
+    /// the sealed `Host` a missed deadline also ends the process.
     fn next_event(&mut self, timeout: Duration) -> Result<Event, String>;
     fn answer(&mut self, id: &Id, result: Value, timeout: Duration) -> Result<(), String>;
     fn alive(&self) -> bool;

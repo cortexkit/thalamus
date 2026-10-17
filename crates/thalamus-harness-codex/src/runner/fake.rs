@@ -1,8 +1,8 @@
 //! A scripted Codex app-server for runner tests. Every frame it sends is cloned from the
-//! slice-1 fixtures (normalized excerpts of the measured conversation) with only the thread,
-//! turn, item and client ids replaced, and every request the runner writes passes through
-//! the same `protocol::Reader` checks `Host` applies. Server-side state (the running turn,
-//! accepted steers, the thread's history) mirrors the measured behavior in §1.2 of
+//! protocol fixtures in `fixtures/` (normalized excerpts of the measured conversation) with
+//! only the thread, turn, item and client ids replaced, and every request the runner writes
+//! passes through the same `protocol::Reader` checks `Host` applies. Server-side state (the
+//! running turn, accepted steers, the thread's history) mirrors the measured behavior in §1.2 of
 //! `.cortexkit/internal-docs/investigations/harness-step3-codex.md`.
 use super::*;
 use crate::protocol::{self, Reader};
@@ -219,12 +219,14 @@ impl Process {
                         reply["result"]["turnId"] = json!(active);
                         reply
                     }
-                    // The measured message shape (fixtures/error.jsonl).
+                    // Message format Codex 0.144.0 returned for a stale `expectedTurnId`
+                    // while another turn was running (fixtures/error.jsonl).
                     Some(active) => error(
                         id,
                         format!("expected active turn id {expected} but found {active}"),
                     ),
-                    // Source-derived: codex-rs/app-server turn_processor.rs, NoActiveTurn.
+                    // Not measured: Codex's app-server source (`turn_processor.rs`) answers a
+                    // steer with no running turn with this message.
                     None => error(id, "no active turn to steer".into()),
                 }
             }

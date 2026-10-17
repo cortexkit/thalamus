@@ -1,4 +1,4 @@
-//! The runner's connection to a real app-server: the slice-2 sealed `Host`. `Host` stops its
+//! The runner's connection to a real app-server: the sealed `crate::host::Host`. `Host` stops its
 //! process group on any failed call or missed event deadline, so after one error this
 //! connection reports itself dead.
 use super::*;
