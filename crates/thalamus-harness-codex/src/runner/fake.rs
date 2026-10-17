@@ -378,6 +378,26 @@ impl FakeLauncher {
         let mut process = lock(&process);
         process.finish(&mut lock(&self.home));
     }
+    /// Codex sends this server request (a frame from `fixtures/reverse.jsonl`) on the
+    /// running turn; its thread and turn ids are replaced with the live ones.
+    pub(super) fn server_request(&self, mut frame: Value) {
+        let process = self.process();
+        let mut process = lock(&process);
+        frame["params"]["threadId"] = json!(lock(&self.home).thread.clone());
+        if frame["params"].get("turnId").is_some() {
+            frame["params"]["turnId"] = json!(process.active.clone());
+        }
+        process.outbox.push_back(frame);
+    }
+    /// Every reply the runner wrote to a server request, across processes.
+    pub(super) fn answers(&self) -> Vec<Value> {
+        lock(&self.home)
+            .wire
+            .iter()
+            .filter(|frame| frame.get("method").is_none())
+            .cloned()
+            .collect()
+    }
     pub(super) fn control(&self) -> MutexGuard<'_, Control> {
         lock(&self.control)
     }

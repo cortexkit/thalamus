@@ -1,7 +1,7 @@
 //! The runner's connection to a real app-server: the sealed `crate::host::Host`, whose
 //! typed errors say whether a request was written and whether the process survived.
 use super::*;
-use crate::config::SealedConfig;
+use crate::config::{SealedConfig, ToolFrontBinding};
 use crate::host::{Host, HostError};
 use std::path::PathBuf;
 
@@ -40,7 +40,7 @@ impl Connection for HostConnection {
             "modelProvider": "thalamus",
             "baseInstructions": "Private offline harness session.",
             "approvalPolicy": "never",
-            "sandbox": "read-only",
+            "sandbox": crate::config::SANDBOX_MODE,
         })
     }
     fn locator(&self) -> Option<String> {
@@ -71,6 +71,13 @@ impl Connection for HostConnection {
     }
 }
 
+/// Supplies the module-tool front (`crate::mcp::McpServer`) each launched app-server is
+/// configured to call. The module binds one front per session, with its own bearer, and
+/// returns its `McpServer::binding`; a resumed session may get a new front.
+pub trait ToolFronts: Send + Sync {
+    fn front(&self, host: &HostHandle, mode: &LaunchMode) -> Result<ToolFrontBinding, LaunchError>;
+}
+
 /// Launches each session's app-server from its own sealed private root under `root`, and
 /// relaunches it from that same root to resume the session's thread.
 pub struct HostLauncher {
@@ -78,15 +85,23 @@ pub struct HostLauncher {
     root: PathBuf,
     provider_url: String,
     timeout: Duration,
+    fronts: Arc<dyn ToolFronts>,
     launched: Mutex<Vec<thalamus_harness::process_identity::ProcessIdentity>>,
 }
 impl HostLauncher {
-    pub fn new(binary: PathBuf, root: PathBuf, provider_url: String, timeout: Duration) -> Self {
+    pub fn new(
+        binary: PathBuf,
+        root: PathBuf,
+        provider_url: String,
+        timeout: Duration,
+        fronts: Arc<dyn ToolFronts>,
+    ) -> Self {
         Self {
             binary,
             root,
             provider_url,
             timeout,
+            fronts,
             launched: Mutex::new(Vec::new()),
         }
     }
@@ -113,9 +128,11 @@ impl Launcher for HostLauncher {
         }
         let (name, config) = match mode {
             LaunchMode::Start => {
+                let front = self.fronts.front(host, mode)?;
                 let name = format!("codex-{:032x}", rand::random::<u128>());
-                let config = SealedConfig::create(&self.root.join(&name), &self.provider_url)
-                    .map_err(|_| LaunchError::Unavailable)?;
+                let config =
+                    SealedConfig::create(&self.root.join(&name), &self.provider_url, &front)
+                        .map_err(|_| LaunchError::Unavailable)?;
                 (name, config)
             }
             // Same private home, new process, `thread/resume` by id: the measured resume.
@@ -124,8 +141,9 @@ impl Launcher for HostLauncher {
                     .clone()
                     .filter(|name| root_name(name))
                     .ok_or(LaunchError::SessionGone)?;
+                let front = self.fronts.front(host, mode)?;
                 let config =
-                    SealedConfig::open_existing(&self.root.join(&name), &self.provider_url)
+                    SealedConfig::open_existing(&self.root.join(&name), &self.provider_url, &front)
                         .map_err(|_| LaunchError::SessionGone)?;
                 (name, config)
             }

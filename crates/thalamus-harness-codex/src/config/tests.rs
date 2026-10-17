@@ -2,11 +2,13 @@ use super::*;
 
 fn fixture() -> (tempfile::TempDir, SealedConfig, Value, Value) {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
-    let config =
-        SealedConfig::create(&temp.path().join("sealed"), "http://127.0.0.1:41234/v1").unwrap();
-    let mut audit: Value =
-        serde_json::from_str(include_str!("../../fixtures/effective-clean.json")).unwrap();
-    audit["layers"][0]["name"]["file"] = json!(config.home().join("config.toml"));
+    let config = SealedConfig::create(
+        &temp.path().join("sealed"),
+        "http://127.0.0.1:41234/v1",
+        &test_front(),
+    )
+    .unwrap();
+    let audit = crate::config::clean_audit(&config);
     let skills = json!({"data":[{"cwd":config.workspace(),"skills":[],"errors":[]}]});
     (temp, config, audit, skills)
 }
@@ -41,21 +43,32 @@ fn private_config_has_no_ambient_auth_mcp_or_user_environment() {
         "env_key = \"THALAMUS_CODEX_DUMMY_TOKEN\"",
         "project_doc_max_bytes = 0",
         "plugins = false",
-        "shell_tool = false",
+        // Codex keeps its own shell and apply_patch, under the workspace-write sandbox with
+        // network access off; the goal tools are switched off.
+        "shell_tool = true",
+        "goals = false",
+        "sandbox_mode = \"workspace-write\"",
+        "network_access = false",
+        "exclude_tmpdir_env_var = true",
+        "exclude_slash_tmp = true",
+        "web_search = \"disabled\"",
+        // The module front is the only MCP server, and its tools never stop on approval.
+        "[mcp_servers.thalamus]\nurl = \"http://127.0.0.1:41235/mcp\"",
+        "default_tools_approval_mode = \"approve\"",
+        "enabled_tools = [\"echo\"]",
+        "required = true",
     ] {
         assert!(config.text().contains(line), "missing {line}");
     }
-    for forbidden in [
-        "mcp_servers",
-        "auth.json",
-        "api_key",
-        "profile =",
-        "~/.codex",
-    ] {
+    assert_eq!(config.text().matches("[mcp_servers.").count(), 1);
+    assert!(!config.text().contains("bearer_token_env_var"));
+    for forbidden in ["auth.json", "api_key", "profile =", "~/.codex"] {
         assert!(!config.text().contains(forbidden));
     }
     assert!(!config.home().join("auth.json").exists());
-    assert!(SealedConfig::create(config.root(), "http://127.0.0.1:41234/v1").is_err());
+    assert!(
+        SealedConfig::create(config.root(), "http://127.0.0.1:41234/v1", &test_front()).is_err()
+    );
 }
 
 #[test]
@@ -92,7 +105,7 @@ fn layer_audit_refuses_poisoned_fixtures() {
         }
         checked += 1;
     }
-    assert_eq!(checked, 9);
+    assert_eq!(checked, 17);
     for key in ["layers", "config"] {
         let mut audit = clean.clone();
         audit.as_object_mut().unwrap().remove(key);
@@ -164,34 +177,205 @@ fn replaced_private_directory_and_config_symlink_are_refused() {
 fn reopening_requires_the_same_private_root_and_config_bytes() {
     use std::os::unix::fs::PermissionsExt;
     let url = "http://127.0.0.1:41234/v1";
+    let front = test_front();
     let (temp, config, audit, skills) = fixture();
-    let reopened = SealedConfig::open_existing(config.root(), url).unwrap();
+    let reopened = SealedConfig::open_existing(config.root(), url, &front).unwrap();
     assert_eq!(reopened.root(), config.root());
     assert_eq!(reopened.text(), config.text());
     assert_eq!(reopened.environment(), config.environment());
     reopened.audit_effective(&audit, &skills).unwrap();
 
     // A different provider means different config bytes than this root was created with.
-    assert!(SealedConfig::open_existing(config.root(), "http://127.0.0.1:41235/v1").is_err());
-    assert!(SealedConfig::open_existing(&temp.path().join("absent"), url).is_err());
+    assert!(
+        SealedConfig::open_existing(config.root(), "http://127.0.0.1:41236/v1", &front).is_err()
+    );
+    assert!(SealedConfig::open_existing(&temp.path().join("absent"), url, &front).is_err());
     let link = temp.path().join("link");
     std::os::unix::fs::symlink(config.root(), &link).unwrap();
-    assert!(SealedConfig::open_existing(&link, url).is_err());
+    assert!(SealedConfig::open_existing(&link, url, &front).is_err());
 
     let file = config.home().join("config.toml");
     let mode = |path: &Path, mode| {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
     };
     mode(&file, 0o644);
-    assert!(SealedConfig::open_existing(config.root(), url).is_err());
+    assert!(SealedConfig::open_existing(config.root(), url, &front).is_err());
     mode(&file, 0o600);
     mode(&config.root().join("tmp"), 0o750);
-    assert!(SealedConfig::open_existing(config.root(), url).is_err());
+    assert!(SealedConfig::open_existing(config.root(), url, &front).is_err());
     mode(&config.root().join("tmp"), 0o700);
     std::fs::write(&file, format!("{}\n# appended", config.text())).unwrap();
-    assert!(SealedConfig::open_existing(config.root(), url).is_err());
+    assert!(SealedConfig::open_existing(config.root(), url, &front).is_err());
+    // A second MCP server smuggled in after the front's section is not an earlier front.
+    std::fs::write(
+        &file,
+        format!(
+            "{}[mcp_servers.extra]\nurl = \"http://127.0.0.1:1/mcp\"\n",
+            config.text()
+        ),
+    )
+    .unwrap();
+    assert!(SealedConfig::open_existing(config.root(), url, &front).is_err());
     std::fs::write(&file, config.text()).unwrap();
-    SealedConfig::open_existing(config.root(), url).unwrap();
+    SealedConfig::open_existing(config.root(), url, &front).unwrap();
     std::fs::write(config.home().join("AGENTS.md"), "ambient").unwrap();
-    assert!(SealedConfig::open_existing(config.root(), url).is_err());
+    assert!(SealedConfig::open_existing(config.root(), url, &front).is_err());
+}
+
+/// A new app-server for a resumed session gets a new front: the reopened config names the
+/// new endpoint and bearer, every other byte is unchanged, and the old bearer is gone.
+#[cfg(unix)]
+#[test]
+fn reopening_rebinds_the_module_front() {
+    let url = "http://127.0.0.1:41234/v1";
+    let (_temp, config, _, _) = fixture();
+    let next = ToolFrontBinding {
+        endpoint: "http://127.0.0.1:41299/mcp".into(),
+        authorization: format!("Bearer {}", "f".repeat(64)),
+        tools: vec!["echo".into(), "second_tool".into()],
+        tool_timeout_sec: 70,
+    };
+    let reopened = SealedConfig::open_existing(config.root(), url, &next).unwrap();
+    let on_disk = fs::read_to_string(config.home().join("config.toml")).unwrap();
+    assert_eq!(on_disk, reopened.text());
+    assert!(on_disk.contains("url = \"http://127.0.0.1:41299/mcp\""));
+    assert!(on_disk.contains("enabled_tools = [\"echo\", \"second_tool\"]"));
+    assert!(!on_disk.contains(&test_front().authorization));
+    assert_eq!(
+        on_disk.split("[mcp_servers.thalamus]").next(),
+        config.text().split("[mcp_servers.thalamus]").next()
+    );
+    assert_eq!(reopened.front(), &next);
+    assert!(!config.home().join(".config.toml.new").exists());
+    // The config still has to be one `create` could have written.
+    SealedConfig::open_existing(config.root(), url, &test_front()).unwrap();
+}
+
+#[test]
+fn front_binding_refuses_unsafe_values() {
+    test_front().validate().unwrap();
+    let mut cases = Vec::new();
+    for endpoint in [
+        "http://127.0.0.1:9999/mcp",
+        "http://127.0.0.1:0/mcp",
+        "http://127.0.0.1:041235/mcp",
+        "http://localhost:41235/mcp",
+        "https://127.0.0.1:41235/mcp",
+        "http://127.0.0.1:41235/mcp\"\nrequired = false",
+    ] {
+        let mut front = test_front();
+        front.endpoint = endpoint.into();
+        cases.push(front);
+    }
+    for authorization in [
+        "Bearer short",
+        "Basic 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "Bearer 0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef",
+    ] {
+        let mut front = test_front();
+        front.authorization = authorization.into();
+        cases.push(front);
+    }
+    for tools in [
+        vec!["echo", "echo"],
+        vec!["bad name"],
+        vec!["x\"]"],
+        vec![""],
+    ] {
+        let mut front = test_front();
+        front.tools = tools.into_iter().map(String::from).collect();
+        cases.push(front);
+    }
+    let mut front = test_front();
+    front.tool_timeout_sec = 0;
+    cases.push(front);
+    for front in cases {
+        assert!(front.validate().is_err(), "accepted {front:?}");
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        assert!(
+            SealedConfig::create(&temp.path().join("s"), "http://127.0.0.1:41234/v1", &front)
+                .is_err()
+        );
+    }
+}
+
+/// The effective-layer audit records the sandbox and tool set Codex reports, and refuses the
+/// launch when either differs from the sealed config.
+#[test]
+fn audit_refuses_unexpected_sandbox_or_extra_builtin() {
+    let (_temp, config, clean, skills) = fixture();
+    let policy = config.audit_effective(&clean, &skills).unwrap();
+    assert_eq!(
+        policy,
+        EffectiveToolPolicy {
+            sandbox_mode: "workspace-write".into(),
+            network_access: false,
+            writable_roots: vec![],
+            tmpdir_writable: false,
+            slash_tmp_writable: false,
+            allowed_builtins: vec![
+                "apply_patch".into(),
+                "exec_command".into(),
+                "write_stdin".into()
+            ],
+            disabled_builtins: vec![
+                "web_search".into(),
+                "get_goal".into(),
+                "create_goal".into(),
+                "update_goal".into()
+            ],
+            module_namespace: "mcp__thalamus".into(),
+            module_endpoint: "http://127.0.0.1:41235/mcp".into(),
+            module_tools: vec!["echo".into()],
+            module_tool_approval: "approve".into(),
+        }
+    );
+    let refused = |edit: &dyn Fn(&mut Value)| {
+        let mut audit = clean.clone();
+        edit(&mut audit["config"]);
+        config.audit_effective(&audit, &skills).unwrap_err()
+    };
+    assert!(refused(&|c| c["sandbox_mode"] = json!("read-only")).starts_with("unexpected sandbox"));
+    assert!(
+        refused(&|c| c["sandbox_mode"] = json!("danger-full-access"))
+            .starts_with("unexpected sandbox")
+    );
+    assert!(
+        refused(&|c| c["sandbox_workspace_write"]["network_access"] = json!(true))
+            .starts_with("unexpected sandbox")
+    );
+    assert!(
+        refused(&|c| c["sandbox_workspace_write"]["exclude_slash_tmp"] = json!(false))
+            .starts_with("unexpected sandbox")
+    );
+    assert!(refused(&|c| c["web_search"] = json!("live")).starts_with("unexpected built-in"));
+    for (flag, value) in [
+        ("image_generation", json!(true)),
+        ("goals", json!(true)),
+        ("shell_tool", json!(false)),
+        ("tool_suggest", json!(false)),
+    ] {
+        let error = refused(&|c| c["features"][flag] = value.clone());
+        assert!(
+            error.starts_with("unexpected built-in feature"),
+            "{flag}: {error}"
+        );
+    }
+    assert!(refused(&|c| {
+        c["features"].as_object_mut().unwrap().remove("goals");
+    })
+    .starts_with("feature pin missing"));
+    assert!(refused(
+        &|c| c["mcp_servers"]["thalamus"]["default_tools_approval_mode"] = json!("prompt")
+    )
+    .starts_with("unexpected MCP servers"));
+    assert!(
+        refused(&|c| c["mcp_servers"]["thalamus"]["enabled_tools"] = json!(["echo", "extra"]))
+            .starts_with("unexpected MCP servers")
+    );
+    assert!(
+        refused(&|c| c["mcp_servers"]["other"] = json!({"command": "x"}))
+            .starts_with("unexpected MCP servers")
+    );
+    assert!(refused(&|c| c["tools"] = json!({"web_search": true})).starts_with("unexpected tools"));
 }

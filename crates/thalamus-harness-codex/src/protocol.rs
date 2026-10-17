@@ -435,7 +435,11 @@ impl<R: BufRead> Reader<R> {
             | "configWarning"
             | "warning"
             | "error"
-            | "serverRequest/resolved" => {}
+            | "serverRequest/resolved"
+            // Codex 0.144.0 reports the module front's MCP startup on each thread start
+            // (measured by `mcp::tests::live_tests`). A front that fails to start fails the
+            // launch on its own, because it is registered with `required = true`.
+            | "mcpServer/startupStatus/updated" => {}
             _ => return Err(format!("unsupported notification: {method}")),
         }
         Ok(())

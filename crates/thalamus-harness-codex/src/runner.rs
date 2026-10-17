@@ -21,7 +21,7 @@
 //! The runner is synchronous and caller-driven: events are processed while the caller
 //! pumps a running turn (`pump`, `interrupt_session`). An event wait that reaches its
 //! deadline leaves the process running and reports the session as lapsed, not gone.
-use crate::protocol::{Event, Id, Method, ReverseKind};
+use crate::protocol::{Event, Id, Method};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -48,7 +48,7 @@ mod receipts;
 mod tests;
 mod turns;
 
-pub use host_connection::{HostConnection, HostLauncher};
+pub use host_connection::{HostConnection, HostLauncher, ToolFronts};
 
 /// How a request to the app-server failed, as far as delivery accounting is concerned.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -70,6 +70,17 @@ pub(super) fn facts() -> HostFacts {
         },
     }
 }
+/// Hands every launch the fixture front from `crate::config::test_front`.
+struct FixedFront;
+impl ToolFronts for FixedFront {
+    fn front(
+        &self,
+        _: &HostHandle,
+        _: &LaunchMode,
+    ) -> Result<crate::config::ToolFrontBinding, LaunchError> {
+        Ok(crate::config::test_front())
+    }
+}
 pub(super) fn host() -> HostHandle {
     HostHandle {
         id: HostId("private".into()),
@@ -668,6 +679,7 @@ fn host_errors_map_to_whether_the_request_was_written() {
         "/nonexistent".into(),
         "http://127.0.0.1:1/v1".into(),
         Duration::from_secs(1),
+        Arc::new(FixedFront),
     );
     for locator in [
         None,
@@ -876,4 +888,50 @@ async fn adapter_contract_reports_codex_capabilities_and_uncertain_deliveries() 
         runner.compact(&session, "manual").await,
         Err(CompactError::CompactUnsupported)
     );
+}
+
+/// Approval and question requests are answered at once with a refusal, so the turn keeps
+/// running to its end, and nothing is approved or granted.
+#[test]
+fn approval_and_question_requests_are_denied_without_stalling_the_turn() {
+    let f = Fixture::new();
+    f.launcher.control().hold = true;
+    f.steer("a", "FIRST_SYNTHETIC_USER");
+    let requests: Vec<Value> = include_str!("../../fixtures/reverse.jsonl")
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|record| record["direction"] == "out")
+        .map(|record| record["message"].clone())
+        .collect();
+    assert_eq!(requests.len(), 5);
+    for request in &requests {
+        f.launcher.server_request(request.clone());
+    }
+    f.launcher.complete();
+    f.pump();
+    assert!(matches!(f.receipt("a").state, ReceiptState::Landed { .. }));
+    let answers = f.launcher.answers();
+    assert_eq!(
+        answers.len(),
+        5,
+        "every request must be answered: {answers:?}"
+    );
+    for (request, answer) in requests.iter().zip(&answers) {
+        assert_eq!(answer["id"], request["id"]);
+        let result = &answer["result"];
+        match request["method"].as_str().unwrap() {
+            "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
+                assert_eq!(result["decision"], "decline", "approved: {request}")
+            }
+            "mcpServer/elicitation/request" => assert_eq!(result["action"], "decline"),
+            "item/permissions/requestApproval" => {
+                assert_eq!(result, &json!({"permissions": {}, "scope": "turn"}))
+            }
+            "item/tool/requestUserInput" => assert_eq!(
+                result["answers"]["q"]["answers"],
+                json!([crate::approvals::REFUSAL_REASON])
+            ),
+            other => panic!("unexpected request {other}"),
+        }
+    }
 }

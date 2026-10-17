@@ -68,7 +68,12 @@ fn failed_initialize_and_deadline_clean_up_groups() {
     for malformed in [true, false] {
         let temp = tempfile::tempdir_in("/tmp").unwrap();
         let root = temp.path().join("sealed");
-        let config = SealedConfig::create(&root, "http://127.0.0.1:41234/v1").unwrap();
+        let config = SealedConfig::create(
+            &root,
+            "http://127.0.0.1:41234/v1",
+            &crate::config::test_front(),
+        )
+        .unwrap();
         let script = temp.path().join("fake-codex");
         let pid_file = temp.path().join("pid");
         let reply = if malformed {
@@ -248,13 +253,20 @@ fn real_codex_private_host() {
     let binary = std::env::var_os("THALAMUS_CODEX_BIN")
         .expect("set THALAMUS_CODEX_BIN to the pinned installed Codex executable");
     let provider = Provider::start();
+    // Codex must reach the session's module-tool front at startup (`required = true`).
+    let front = crate::mcp::tests::LiveFront::start();
     // Scratch lives under TMPDIR rather than a fixed /tmp path, which a sandboxed shell
     // may not be allowed to write; the root's ancestors are audited like any root.
     let temp = tempfile::tempdir().unwrap();
-    let config = SealedConfig::create(&temp.path().join("sealed"), &provider.url).unwrap();
+    let config = SealedConfig::create(
+        &temp.path().join("sealed"),
+        &provider.url,
+        &front.server.binding(),
+    )
+    .unwrap();
     let mut host = Host::launch(Path::new(&binary), config, Duration::from_secs(20)).unwrap();
     let id = host.identity().clone();
-    let result = host.call(Method::ThreadStart, json!({"cwd":host.workspace(),"model":"gpt-5.4","modelProvider":"thalamus","baseInstructions":"Private offline harness session.","approvalPolicy":"never","sandbox":"read-only"}), Duration::from_secs(20)).unwrap();
+    let result = host.call(Method::ThreadStart, json!({"cwd":host.workspace(),"model":"gpt-5.4","modelProvider":"thalamus","baseInstructions":"Private offline harness session.","approvalPolicy":"never","sandbox":"workspace-write"}), Duration::from_secs(20)).unwrap();
     let tid = result["thread"]["id"].as_str().unwrap();
     start_turn(&mut host, tid, "FIRST_SYNTHETIC_USER", 1);
     let end = until(&mut host, "turn/completed");
@@ -313,11 +325,13 @@ fn launch_refuses_poisoned_effective_layers() {
         .filter(|p| p.get("instructionSources").is_none())
     {
         let temp = tempfile::tempdir_in("/tmp").unwrap();
-        let config =
-            SealedConfig::create(&temp.path().join("sealed"), "http://127.0.0.1:41234/v1").unwrap();
-        let mut audit: Value =
-            serde_json::from_str(include_str!("../../fixtures/effective-clean.json")).unwrap();
-        audit["layers"][0]["name"]["file"] = json!(config.home().join("config.toml"));
+        let config = SealedConfig::create(
+            &temp.path().join("sealed"),
+            "http://127.0.0.1:41234/v1",
+            &crate::config::test_front(),
+        )
+        .unwrap();
+        let mut audit = crate::config::clean_audit(&config);
         let mut skills = json!({"data":[{"cwd":config.workspace(),"skills":[],"errors":[]}]});
         if let Some(layer) = poison.get("layer") {
             audit["layers"].as_array_mut().unwrap().push(layer.clone());
@@ -374,10 +388,13 @@ for line in sys.stdin:
 #[cfg(unix)]
 fn scripted_host(temp: &Path, results: Value, errors: Value, exit_on: &str) -> Host {
     use std::os::unix::fs::PermissionsExt;
-    let config = SealedConfig::create(&temp.join("sealed"), "http://127.0.0.1:41234/v1").unwrap();
-    let mut audit: Value =
-        serde_json::from_str(include_str!("../../fixtures/effective-clean.json")).unwrap();
-    audit["layers"][0]["name"]["file"] = json!(config.home().join("config.toml"));
+    let config = SealedConfig::create(
+        &temp.join("sealed"),
+        "http://127.0.0.1:41234/v1",
+        &crate::config::test_front(),
+    )
+    .unwrap();
+    let audit = crate::config::clean_audit(&config);
     let skills = json!({"data":[{"cwd":config.workspace(),"skills":[],"errors":[]}]});
     let mut table = json!({"config/read": audit, "skills/list": skills});
     for (method, result) in results.as_object().unwrap() {
@@ -425,14 +442,14 @@ fn rejected_reply_and_event_deadline_keep_the_host_running() {
     let mut host = scripted_host(
         temp.path(),
         json!({
-            "thread/start": {"thread":{"id":"T","turns":[]},"instructionSources":[]},
+            "thread/start": {"thread":{"id":"T","turns":[]},"instructionSources":[],"approvalPolicy":"never","sandbox":SANDBOX_REPLY.clone()},
             "turn/start": {"turn": turn},
             "thread/read": {"thread":{"id":"T","turns":[]}},
         }),
         json!({"turn/steer": {"code":-32600,"message":"expected active turn id U but found V"}}),
         "turn/interrupt",
     );
-    let pins = json!({"cwd":host.workspace(),"model":"gpt-5.4","modelProvider":"thalamus","baseInstructions":"Private offline harness session.","approvalPolicy":"never","sandbox":"read-only"});
+    let pins = json!({"cwd":host.workspace(),"model":"gpt-5.4","modelProvider":"thalamus","baseInstructions":"Private offline harness session.","approvalPolicy":"never","sandbox":"workspace-write"});
     let t = Duration::from_secs(3);
     host.call(Method::ThreadStart, pins, t).unwrap();
     let input = json!([{"type":"text","text":"FIRST_SYNTHETIC_USER"}]);
@@ -481,6 +498,59 @@ fn rejected_reply_and_event_deadline_keep_the_host_running() {
         Err(HostError::Stopped)
     );
     assert_eq!(unsafe { libc::kill(-(group as i32), 0) }, -1);
+}
+
+/// The runtime sandbox codex-cli 0.144.0 reported in a live `thread/start` reply for the
+/// sealed config.
+static SANDBOX_REPLY: std::sync::LazyLock<Value> = std::sync::LazyLock::new(
+    || json!({"type":"workspaceWrite","writableRoots":[],"networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true}),
+);
+
+/// A thread whose reported runtime sandbox or approval policy differs from the sealed one is
+/// refused and the process group stopped, even though the config audit passed.
+#[cfg(unix)]
+#[test]
+fn thread_with_an_unexpected_runtime_sandbox_is_refused() {
+    let mut network = SANDBOX_REPLY.clone();
+    network["networkAccess"] = json!(true);
+    let mut roots = SANDBOX_REPLY.clone();
+    roots["writableRoots"] = json!(["/"]);
+    for (sandbox, approval) in [
+        (json!({"type":"dangerFullAccess"}), "never"),
+        (json!({"type":"readOnly"}), "never"),
+        (network, "never"),
+        (roots, "never"),
+        (SANDBOX_REPLY.clone(), "on-request"),
+    ] {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let mut host = scripted_host(
+            temp.path(),
+            json!({"thread/start": {"thread":{"id":"T","turns":[]},"instructionSources":[],"approvalPolicy":approval,"sandbox":sandbox}}),
+            json!({}),
+            "",
+        );
+        let pins = json!({"cwd":host.workspace(),"model":"gpt-5.4","modelProvider":"thalamus","baseInstructions":"Private offline harness session.","approvalPolicy":"never","sandbox":"workspace-write"});
+        let started = host.call(Method::ThreadStart, pins, Duration::from_secs(3));
+        assert!(
+            matches!(&started, Err(HostError::Policy(m)) if m.starts_with("unexpected thread sandbox")),
+            "{started:?}"
+        );
+        assert!(!host.is_alive());
+    }
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let mut host = scripted_host(
+        temp.path(),
+        json!({"thread/start": {"thread":{"id":"T","turns":[]},"instructionSources":[],"approvalPolicy":"never","sandbox":SANDBOX_REPLY.clone()}}),
+        json!({}),
+        "",
+    );
+    let pins = json!({"cwd":host.workspace(),"model":"gpt-5.4","modelProvider":"thalamus","baseInstructions":"Private offline harness session.","approvalPolicy":"never","sandbox":"workspace-write"});
+    host.call(Method::ThreadStart, pins, Duration::from_secs(3))
+        .unwrap();
+    assert_eq!(
+        host.tool_policy().map(|p| p.sandbox_mode.as_str()),
+        Some("workspace-write")
+    );
 }
 
 #[cfg(unix)]

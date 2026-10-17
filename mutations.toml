@@ -8200,8 +8200,8 @@ build_timeout_s = 1800
 id = "codex-layer-audit-skipped"
 guards = "Effective config layers, skill inventory and provider pins must be audited before host handoff."
 file = "crates/thalamus-harness-codex/src/host.rs"
-old = '.audit_effective(&config, &skills)'
-new = '.audit_effective(&config, &skills).or(Ok::<(), String>(())) /* NON-VACUITY BREAK */'
+old = 'self.policy = Some(audit.map_err(HostError::Policy)?);'
+new = 'self.policy = audit.ok(); /* NON-VACUITY BREAK */'
 test_file = "crates/thalamus-harness-codex/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-codex"
@@ -8297,6 +8297,83 @@ runner = "cargo"
 package = "thalamus-harness-codex"
 target = "--lib"
 expect_red = ["host::tests::rejected_reply_and_event_deadline_keep_the_host_running"]
+select = "expected"
+timeout_s = 60
+build_timeout_s = 1800
+
+[[control]]
+id = "codex-mcp-unattributed-call-reaches-module"
+guards = "A module-tool call whose Codex thread is never registered is refused; it never runs under another session's or the head's scope."
+file = "crates/thalamus-harness-codex/src/mcp.rs"
+old = "return None;"
+new = 'return Some(AgentRef("head".into())); /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-codex/src/mcp/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-codex"
+target = "--lib"
+expect_red = ["mcp::tests::unattributable_calls_are_refused_and_never_reach_the_module"]
+expect_message = "unattributable calls must be refused"
+select = "expected"
+timeout_s = 60
+build_timeout_s = 1800
+
+[[control]]
+id = "codex-mcp-bearer-every-request"
+guards = "Every request to the Codex module-tool front must carry its own session's bearer before discovery or execution."
+file = "crates/thalamus-harness-codex/src/mcp.rs"
+old = "if !authorized {"
+new = "if false && !authorized { /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-codex/src/mcp/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-codex"
+target = "--lib"
+expect_red = ["mcp::tests::bearer_checked_on_every_request"]
+expect_message = "initialize"
+select = "expected"
+timeout_s = 60
+build_timeout_s = 1800
+
+[[control]]
+id = "codex-approval-request-approved"
+guards = "Codex command and file-change approval requests are declined while no in-harness question path exists; nothing is approved."
+file = "crates/thalamus-harness-codex/src/approvals.rs"
+old = 'json!({"decision": "decline"})'
+new = 'json!({"decision": "accept"}) /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-codex/src/approvals/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-codex"
+target = "--lib"
+expect_red = ["approvals::tests::every_approval_and_question_request_is_denied", "runner::tests::approval_and_question_requests_are_denied_without_stalling_the_turn"]
+select = "expected"
+timeout_s = 60
+build_timeout_s = 1800
+
+[[control]]
+id = "codex-audit-extra-builtin-passes"
+guards = "The effective-layer audit refuses any Codex feature flag beyond the pinned and measured-default set, so an extra built-in tool cannot be switched on unnoticed."
+file = "crates/thalamus-harness-codex/src/config.rs"
+old = "if expected.get(name.as_str()) != Some(value) {"
+new = "if false && expected.get(name.as_str()) != Some(value) { /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-codex/src/config/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-codex"
+target = "--lib"
+expect_red = ["config::tests::audit_refuses_unexpected_sandbox_or_extra_builtin", "config::tests::layer_audit_refuses_poisoned_fixtures", "host::tests::launch_refuses_poisoned_effective_layers"]
+select = "expected"
+timeout_s = 60
+build_timeout_s = 1800
+
+[[control]]
+id = "codex-thread-sandbox-unchecked"
+guards = "A Codex thread whose reported runtime sandbox or approval policy differs from the sealed workspace-write, network-off profile is refused."
+file = "crates/thalamus-harness-codex/src/config.rs"
+old = 'if result["sandbox"] != expected || result["approvalPolicy"] != "never" {'
+new = 'if false && (result["sandbox"] != expected || result["approvalPolicy"] != "never") { /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-codex/src/host/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-codex"
+target = "--lib"
+expect_red = ["host::tests::thread_with_an_unexpected_runtime_sandbox_is_refused"]
 select = "expected"
 timeout_s = 60
 build_timeout_s = 1800

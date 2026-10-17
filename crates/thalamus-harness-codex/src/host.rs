@@ -1,5 +1,5 @@
 //! Synchronous, deadline-bounded owner of one stdio app-server and its process group.
-use crate::config::SealedConfig;
+use crate::config::{EffectiveToolPolicy, SealedConfig};
 use crate::protocol::{self, Event, Id, Method, Reader};
 use crate::Result;
 use serde_json::{json, Value};
@@ -65,6 +65,7 @@ pub struct Host {
     decoder: Reader<std::io::Empty>,
     events: VecDeque<Event>,
     audited: bool,
+    policy: Option<EffectiveToolPolicy>,
 }
 
 impl Host {
@@ -158,6 +159,7 @@ impl Host {
             decoder: Reader::new(std::io::empty()),
             events: VecDeque::new(),
             audited: false,
+            policy: None,
         };
         let initialized = host
             .call_unchecked(Method::Initialize, protocol::initialize_params(), timeout)
@@ -183,6 +185,11 @@ impl Host {
     pub fn active(&self) -> Option<(&str, &str)> {
         self.decoder.active()
     }
+    /// The sandbox and tool set the last passing effective-layer audit verified; `None`
+    /// until an audit passes.
+    pub fn tool_policy(&self) -> Option<&EffectiveToolPolicy> {
+        self.policy.as_ref()
+    }
 
     /// The process can still be written to and read from. False once the group was stopped
     /// or Codex closed its output (for example because the process died).
@@ -192,6 +199,7 @@ impl Host {
 
     fn audit(&mut self, timeout: Duration) -> std::result::Result<(), HostError> {
         self.audited = false;
+        self.policy = None;
         let config = self.call_unchecked(
             Method::ConfigRead,
             json!({"includeLayers":true,"cwd":self.config.workspace()}),
@@ -202,9 +210,8 @@ impl Host {
             json!({"cwds":[self.config.workspace()],"forceReload":true}),
             timeout,
         )?;
-        self.config
-            .audit_effective(&config, &skills)
-            .map_err(HostError::Policy)?;
+        let audit = self.config.audit_effective(&config, &skills);
+        self.policy = Some(audit.map_err(HostError::Policy)?);
         self.audited = true;
         Ok(())
     }
@@ -250,7 +257,7 @@ impl Host {
                 || params["modelProvider"] != "thalamus"
                 || params["baseInstructions"] != "Private offline harness session."
                 || params["approvalPolicy"] != "never"
-                || params["sandbox"] != "read-only")
+                || params["sandbox"] != crate::config::SANDBOX_MODE)
         {
             return Err(HostError::Refused(
                 "thread/start attempted to change sealed launch pins".into(),
@@ -260,6 +267,9 @@ impl Host {
         if method == Method::ThreadStart {
             self.config
                 .audit_instruction_sources(&result)
+                .map_err(HostError::Policy)?;
+            self.config
+                .audit_thread_sandbox(&result)
                 .map_err(HostError::Policy)?;
         }
         if method == Method::ThreadResume {
@@ -282,6 +292,9 @@ impl Host {
         }
         if result.get("instructionSources").is_some() {
             self.config.audit_instruction_sources(result)?;
+        }
+        if result.get("sandbox").is_some() {
+            self.config.audit_thread_sandbox(result)?;
         }
         Ok(())
     }

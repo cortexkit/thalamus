@@ -64,17 +64,10 @@ impl Runner {
                 }
                 Ok(())
             }
-            Event::ServerRequest { id, kind, .. } => {
+            Event::ServerRequest { id, kind, params } => {
                 // Approvals and questions are not routed to module asks yet. Refuse each one
-                // explicitly so the turn does not wait forever, and never approve anything.
-                let refusal = match kind {
-                    ReverseKind::CommandApproval | ReverseKind::FileApproval => {
-                        json!({"decision": "decline"})
-                    }
-                    ReverseKind::PermissionsApproval => json!({"permissions": {}, "scope": "turn"}),
-                    ReverseKind::McpElicitation => json!({"action": "decline"}),
-                    ReverseKind::UserInput => json!({"answers": {}}),
-                };
+                // at once so the turn does not wait forever, and never approve anything.
+                let refusal = crate::approvals::refusal(&kind, &params);
                 if let Err(error) = state
                     .conn
                     .answer(&id, refusal, self.inner.options.rpc_timeout)
