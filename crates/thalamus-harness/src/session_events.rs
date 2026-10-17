@@ -569,7 +569,7 @@ pub struct Idle {
 
 /// The host process went away. An error outside any turn, such as a failed attach or a
 /// crash, is carried here as an optional `error_class` and an optional `detail`, which are
-/// independent of each other. Error messages never are.
+/// independent of each other. The error's message text is never carried.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostExited {
