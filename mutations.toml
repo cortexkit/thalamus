@@ -7994,3 +7994,48 @@ target = "--lib"
 select = "expected"
 expect_red = ["opencode_rows::tests::interrupted_export_does_not_advance_index"]
 expect_message = "assertion `left == right` failed"
+
+[[control]]
+id = "omp-exact-version-gate"
+guards = "Only the measured OMP 18.11.1 and Bun 1.4.2 pair can reach launch admission."
+file = "crates/thalamus-harness-omp/src/host/config.rs"
+old = 'if omp.trim() != OMP_VERSION || bun.trim() != BUN_VERSION {'
+new = 'if false && (omp.trim() != OMP_VERSION || bun.trim() != BUN_VERSION) { /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-omp/src/host/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-omp"
+target = "--lib"
+expect_red = ["host::tests::exact_pin_only"]
+select = "expected"
+timeout_s = 120
+build_timeout_s = 600
+
+[[control]]
+id = "omp-private-home-no-user-config"
+guards = "OMP and its version probes use private HOME, never the operator's global config."
+file = "crates/thalamus-harness-omp/src/host/config.rs"
+old = '("HOME".into(), home.to_string_lossy().into_owned()),'
+new = '("HOME".into(), std::env::var("HOME").unwrap_or_else(|_| "/tmp/user-home".into())), /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-omp/src/host/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-omp"
+target = "--lib"
+expect_red = ["host::tests::private_config_never_uses_user_home"]
+select = "expected"
+timeout_s = 120
+build_timeout_s = 600
+
+[[control]]
+id = "omp-stop-always-kills-group"
+guards = "Every OMP stop ladder attempts identity-checked group KILL even after TERM or a TERM error."
+file = "crates/thalamus-harness-omp/src/host/process.rs"
+old = 'let killed = signal(identity::KILL);'
+new = 'let killed: Result<bool> = Ok(false); /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-omp/src/host/process.rs"
+runner = "cargo"
+package = "thalamus-harness-omp"
+target = "--lib"
+expect_red = ["host::process::tests::stop_always_kills_group_after_term"]
+select = "expected"
+timeout_s = 120
+build_timeout_s = 600

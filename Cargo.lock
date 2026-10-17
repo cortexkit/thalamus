@@ -1313,6 +1313,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "thalamus-harness-omp"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "rand",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thalamus-harness",
+ "tokio",
+]
+
+[[package]]
 name = "thalamus-harness-opencode"
 version = "0.1.0"
 dependencies = [

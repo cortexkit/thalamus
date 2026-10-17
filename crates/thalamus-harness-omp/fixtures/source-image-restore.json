@@ -1,0 +1,7 @@
+{
+  "id": "image", "type": "response", "command": "abort_and_restore_queue", "success": true,
+  "data": {
+    "steering": [{"text": "image-bearing", "images": [{"type": "image", "data": "AQID", "mimeType": "image/png"}]}],
+    "followUp": [], "imagesDropped": true, "truncated": true
+  }
+}
