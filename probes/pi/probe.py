@@ -798,7 +798,8 @@ EXPECTED_API = {
 
 def extension_surface_checks(scratch):
     """The extension API members the bridge calls exist, and `context` messages are exactly the
-    selected branch's projection (the premise the Magic Context lane binds messages by)."""
+    selected branch's projection (the premise `bindEntries` in pi-extension/thalamus/magic-context.mjs
+    uses to tie each message to its journal entry)."""
     log = scratch.ext_entries()
     surfaces = [e["api_surface"] for e in log if e["kind"] == "context" and e["ext"] == "main"]
     surfaces += [e for e in log if e["kind"] == "api_surface"]

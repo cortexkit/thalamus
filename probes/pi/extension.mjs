@@ -54,7 +54,8 @@ function rewriteParts(message) {
 	}
 }
 
-// The extension API members the Thalamus bridge, its Magic Context lane and the mc-ui surface
+// The extension API members the Thalamus bridge (pi-extension/thalamus, including its Magic Context
+// history transform in magic-context.mjs) and its status UI (pi-extension/mc-ui)
 // call, reported as their `typeof`, so a host release that drops or renames one shows up here.
 function apiSurface(pi, ctx) {
 	const sm = ctx?.sessionManager ?? {};
@@ -72,8 +73,8 @@ function apiSurface(pi, ctx) {
 // Pi builds the `context` messages from the selected branch (`buildSessionProjection`): a
 // `message` entry yields its message, a `custom_message` entry a `custom` message and a
 // `branch_summary` entry a `branchSummary` message; other entry kinds yield nothing. This checks
-// that premise, which the bridge's Magic Context lane binds each message to its entry by, against
-// the live journal on every step.
+// that premise, which `bindEntries` in pi-extension/thalamus/magic-context.mjs uses to tie each
+// message to its journal entry, against the live journal on every step.
 // It never throws: a throw here would skip the fence markers handled after it in `context`.
 function projection(sessionManager, messages) {
 	try {
