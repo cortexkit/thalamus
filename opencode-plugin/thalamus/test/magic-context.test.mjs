@@ -768,6 +768,23 @@ test("with unobserved_tools counted, a built-in-carrying request names its built
   assert.strictEqual(openai.facts.find((fact) => fact.kind === "provider_response").material, openai.markers[0][2].material);
 });
 
+test("material omits OpenCode's unsent invalid tool and keeps every other tool name", async (t) => {
+  // OpenCode registers `invalid` but filters it out of the provider request
+  // (session/llm.ts:317 at v1.18.35), so naming it would describe a different request.
+  const { bridge, markers, facts } = await materialBridge(t, { unobserved: true });
+  await modelStep(bridge, { builtin: ["invalid", "task", "glob"], user: {} });
+  assert.equal(markers.length, 1, "material did not reach MC");
+  const { material } = markers[0][2];
+  assert.deepEqual(material, { system: ["host system", "instructions"], tools: [nativeMaterial(nativeCatalog[1]), nativeMaterial(nativeCatalog[0])],
+    unobserved_tools: ["glob", "task"] }, "the unsent invalid tool was named");
+  assert.strictEqual(facts.find((fact) => fact.kind === "provider_response").material, material);
+  // With every schema rewritten, all sent tools are named; still not `invalid`.
+  const openai = await materialBridge(t, { unobserved: true });
+  await modelStep(openai.bridge, { builtin: ["invalid", "glob"], user: {}, model: { ...requestModel, api: { npm: "@ai-sdk/openai", id: "gpt-5" } } });
+  assert.deepEqual(openai.markers[0][2].material, { system: ["host system", "instructions"], tools: [], unobserved_tools: ["bash", "glob", "read"] },
+    "the unsent invalid tool was named");
+});
+
 test("a request without tools sends an explicit empty tool list", async (t) => {
   // With native tools off, MC's launch still records the registry's pass.
   for (const native of [true, false]) {

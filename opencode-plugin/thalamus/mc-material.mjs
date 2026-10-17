@@ -48,6 +48,8 @@ export function sideRequest(input) {
 const DEFAULT_TITLE = /^(New session - |Child session - )\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 const realUser = (message) => message?.info?.role === "user" && Array.isArray(message.parts) &&
   !message.parts.every((part) => "synthetic" in part && part.synthetic);
+// The one registered tool OpenCode never sends to the provider (see requestMaterial).
+const UNSENT_TOOL = "invalid";
 // registry.ts:325-331 appends text to these tools' descriptions after the hook.
 const SUFFIXED_TOOLS = new Set(["task", "execute"]);
 
@@ -323,6 +325,11 @@ export async function requestMaterial({ claim, system, input }, client, { unobse
   const tools = [];
   const unobserved = [];
   for (const { id, output, owned } of claim.definitions) {
+    // OpenCode registers `invalid` (tool/registry.ts:101, tool/invalid.ts:10)
+    // but never sends it: session/llm.ts:317 at v1.18.35 passes
+    // `activeTools: Object.keys(prepared.tools).filter((x) => x !== "invalid")`.
+    // Only that exact name is excluded, the same way.
+    if (id === UNSENT_TOOL) continue;
     // Tools the user message disables or a permission denies are not sent.
     if (user.tools?.[id] === false || permissionDisabled(id, rules)) continue;
     // Only schemas this plugin set are provably the ones OpenCode sends.

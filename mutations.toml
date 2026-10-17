@@ -8238,6 +8238,20 @@ expect_message = "an unobserved tool's name is missing"
 timeout_s = 30
 
 [[control]]
+id = "opencode1-mc-material-omits-unsent-invalid-tool"
+guards = "OpenCode 1 marker material names exactly the tools sent to the provider: the registered `invalid` tool, which OpenCode filters out of every request, is never named."
+file = "opencode-plugin/thalamus/mc-material.mjs"
+old = '''    if (id === UNSENT_TOOL) continue;'''
+new = '''    // NON-VACUITY BREAK: name the unsent invalid tool like any other built-in'''
+test_file = "opencode-plugin/thalamus/test/magic-context.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/magic-context.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["material omits OpenCode's unsent invalid tool and keeps every other tool name"]
+expect_message = "the unsent invalid tool was named"
+timeout_s = 30
+
+[[control]]
 id = "opencode1-mc-title-request-no-host-facts"
 guards = "OpenCode 1's forked title request never sends Magic Context a model fact, so the conversation's model and its reply usage facts survive."
 file = "opencode-plugin/thalamus/bridge.mjs"

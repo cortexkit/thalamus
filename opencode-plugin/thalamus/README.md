@@ -308,6 +308,12 @@ git clone --quiet /Users/sampleuser/Work/Projects/CortexKit-scratch/pins/magic-c
 git -C "$MC_ROOT" checkout --quiet --detach b058b08e38099ff80c4076309d3ee5c50407be37
 test "$(git -C "$MC_ROOT" rev-parse HEAD)" = b058b08e38099ff80c4076309d3ee5c50407be37
 (cd "$MC_ROOT" && bun install --frozen-lockfile && bun run --cwd packages/plugin build)
+# The probe seeds a memory with MC's own project-identity and hash helpers, loaded
+# from dist/fixture-helpers next to host-runner.js. MC's normal build does not
+# produce them, so build them separately.
+(cd "$MC_ROOT/packages/plugin" &&
+  bun build src/features/magic-context/memory/project-identity.ts --outfile dist/fixture-helpers/project-identity.js --target node &&
+  bun build src/features/magic-context/memory/normalize-hash.ts --outfile dist/fixture-helpers/normalize-hash.js --target node)
 ```
 
 `--version` must name `b058b08e`. The test never computes its own expected
@@ -331,6 +337,9 @@ export THALAMUS_MC_HOST_RUNNER="$MC_ROOT/packages/plugin/dist/host-runner.js"
 export THALAMUS_MC_BIN="$MC_STAGE/ckdev-mc"
 export THALAMUS_MC_SHA256=a1402cee0fed2be755a14bf279b93046d5c0c3b9c6b279d167a9caee5d164489
 export THALAMUS_MC_CONTEXT_FIXTURE="$MC_STAGE/context-v102.db"
+# The probe requires both digests in SHA256SUMS beside the fixture; write it
+# again here so it matches the staged files the test is about to check.
+(cd "$MC_STAGE" && shasum -a 256 ckdev-mc context-v102.db > SHA256SUMS && cat SHA256SUMS)
 export THALAMUS_OPENCODE_BIN=<OpenCode 1.18.35 executable>
 export RUSTC_WRAPPER= CARGO_BUILD_RUSTC_WRAPPER=
 export THALAMUS_SUBC_BIN="$(CARGO_TARGET_DIR="$PWD/target/local-subc" cargo build --locked --manifest-path "$THALAMUS_SUBCONSCIOUS_ROOT/Cargo.toml" --bin ck-subc --message-format=json | python3 -c 'import sys,json; print(next(m["executable"] for m in map(json.loads,sys.stdin) if m.get("reason")=="compiler-artifact" and m.get("executable") and m["target"]["name"]=="ck-subc"))')"
@@ -361,7 +370,8 @@ OpenCode 1.18.35 port 9999: unchanged before/after
 The material prompt disables every registry tool, so that request's material is
 observable with no tools at all. Earlier prompts carry built-in tools: their usage
 facts must name every tool the provider received, split between `tools` and
-`unobserved_tools`, with none missing. No compaction is applied in this flow, so
+`unobserved_tools`, with none missing and none extra. OpenCode's registered
+`invalid` tool is never sent, so it is never named. No compaction is applied in this flow, so
 it is not a crossing-fold proof and never exercises MC's usage-derived bound for
 unobserved tools. This run has not yet been recorded at the b058b08e pin.
 
