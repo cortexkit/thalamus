@@ -95,6 +95,46 @@ here: OpenCode 2's `title` and `generate` model requests have their own hooks,
 which this bridge does not register, and a compaction that Magic Context does
 not own is left to the host without a module check.
 
+## User-OpenCode entry (OpenCode 1.18.35)
+
+`user.mjs` runs this bridge inside an OpenCode server you started yourself,
+next to Magic Context's own plugin. List its `file://` URL in your OpenCode
+config's `plugin` array **before** Magic Context's plugin. It never reads the
+launch token pipe. Only sessions the Thalamus harness module has enrolled are
+bridged; for every other session each hook returns at once, leaves input and
+output unchanged and sends nothing.
+
+- **Files.** `user-bridge/endpoint.json` and `user-bridge/enrolled.json` in the
+  module's data dir (`THALAMUS_HARNESS_DATA_DIR`, else
+  `${XDG_DATA_HOME:-~/.local/share}/cortexkit/thalamus-harness`). They are read
+  synchronously and cached by mtime, size and inode. A folder that is not 0700,
+  or a file that is not 0600, is refused and reported by path.
+- **Marker.** An enrolled session is recorded in
+  `globalThis[Symbol.for("cortexkit.bridged-sessions")]` (a `Map` of session ID
+  to `{product:"thalamus", version}`) synchronously at the top of the hook, so
+  Magic Context's plugin sees it and stands down. OpenCode 1.18.35 runs each
+  plugin's hook in config order and awaits it (`plugin/index.ts:284-297`); it
+  calls `event` hooks in order without awaiting them (`:255-262`). A value
+  there that is not a `Map` refuses the session's step.
+- **Sticky.** Once marked, a session stays bridged until OpenCode exits, even
+  if it is removed from `enrolled.json`, so it never moves back to Magic
+  Context's plugin mid-life.
+- **Requests.** `USER_MODE_REQUESTS` in `user-bridge.mjs` lists them: admission
+  (`/bridge/v2/user/admit`, with the endpoint secret), then, with the session
+  token in the launch token's place, `magic-context/ready`, the MC relay and
+  cancel, and historian check-ins. No `/bridge/v2/hook` or `/bridge/v2/observe`.
+  `module_instance` identifies one run of the module; a new value means the
+  module restarted and no longer knows the session's token, so the session is
+  admitted again once.
+- **Failing closed.** For a bridged session, a missing or refused endpoint
+  file, an unreachable module, a `not_enrolled` answer, a relay failure or a
+  Magic Context failure refuses the step with `THALAMUS_MODEL_SEND_REFUSED:
+  <reason>`.
+- Not in this mode: native AFT tools, MC UI screens and the dreamer. The
+  historian runs, so bridged sessions can compact.
+
+Live check (private host, never port 9999): `python3 probes/opencode/user_bridge_live.py`.
+
 ## Verification
 
 From the repository root, with Node 22 or newer (no package install):

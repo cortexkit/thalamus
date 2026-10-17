@@ -114,7 +114,9 @@ export async function within(promise, deadline, now = () => performance.now()) {
   }
 }
 
-export async function exchange(settings, path, request, deadline, now = () => performance.now()) {
+// `envelope: false` is for the user-mode admission reply, which the module
+// sends as a bare JSON object without protocol_version or request_id.
+export async function exchange(settings, path, request, deadline, now = () => performance.now(), { envelope = true } = {}) {
   const body = encode(request);
   const controller = new AbortController();
   const remaining = deadline - now();
@@ -158,7 +160,8 @@ export async function exchange(settings, path, request, deadline, now = () => pe
       } catch {
         throw failure("invalid_reply");
       }
-      if (!reply || reply.protocol_version !== PROTOCOL_VERSION || reply.request_id !== request.request_id) {
+      if (!reply || typeof reply !== "object" ||
+          (envelope && (reply.protocol_version !== PROTOCOL_VERSION || reply.request_id !== request.request_id))) {
         throw failure("invalid_reply");
       }
       return reply;

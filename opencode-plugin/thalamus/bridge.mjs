@@ -13,6 +13,7 @@ import {
 
 export const QUEUE_CAPACITY = 64;
 export const SESSION_CAPACITY = 128;
+export const USER_ADMISSION_WAIT_MS = 15_000;
 
 function identity(value) {
   if (typeof value !== "string" || !value.trim() || value.length > 512) {
@@ -21,23 +22,31 @@ function identity(value) {
   return value;
 }
 
-function eventSession(event) {
+export function eventSession(event) {
   const props = event?.properties;
   return typeof event?.type === "string" && event.type.startsWith("session.") && props?.info?.id
     ? props.info.id
     : props?.sessionID ?? props?.info?.sessionID ?? props?.part?.sessionID;
 }
 
+// `user` switches the bridge into user-OpenCode mode (see user-bridge.mjs): no
+// launch credential exists, each enrolled session is admitted through
+// `user.admit` and its Magic Context lane uses the session token it returns.
+// Without `user`, the bridge behaves as in a module-launched OpenCode server.
 export function createBridge({ env = process.env, openCodeClient, directory, dreamer: dreamerEnabled = false, now = () => performance.now(), loadMagicContext = loadPinnedAdapter,
-  consumesUnobservedTools = MC_CONSUMES_UNOBSERVED_TOOLS, report = (entry) => {
+  consumesUnobservedTools = MC_CONSUMES_UNOBSERVED_TOOLS, user = null, report = (entry) => {
   process.stderr.write(JSON.stringify(entry) + "\n");
 } } = {}) {
   let settings;
-  try {
+  // User mode never looks for the launch token pipe or its environment.
+  if (!user) try {
     settings = settingsFromEnv(env);
   } catch {
     // Keep hooks installed: OpenCode can otherwise continue without model-send protection after a loader error.
   }
+  // Magic Context owns the history of every session that reaches these hooks
+  // in user mode: user.mjs passes only enrolled sessions through.
+  const mcOwnsHistory = Boolean(user || env.THALAMUS_MAGIC_CONTEXT_HOST_RUNNER);
   const sessions = new Map();
   const queue = [];
   const waiters = [];
@@ -70,22 +79,53 @@ export function createBridge({ env = process.env, openCodeClient, directory, dre
     report({ code, hook, sequence: seq, reason, loss: { overflow, failed } });
   }
 
+  // A restarted module (new instance in its endpoint file) no longer knows
+  // this session's token or lane, so the session is admitted again from scratch.
+  function retire(state) {
+    const { lane, historian: host } = state;
+    state.admitted = false;
+    state.lane = null;
+    state.historian = null;
+    void host?.stop();
+    void Promise.resolve().then(() => lane?.dispose()).catch(() => {
+      diagnostic("THALAMUS_MC_DISPOSE_FAILED", "readmission", undefined, "dispose_failed");
+    });
+  }
+
   async function admit(sessionID, deadline) {
     identity(sessionID);
-    if (!settings) throw failure("invalid_launch_settings");
+    if (!settings && !user) throw failure("invalid_launch_settings");
     let state = sessions.get(sessionID);
     if (!state) {
       if (sessions.size >= SESSION_CAPACITY) throw failure("session_capacity");
       state = { admitted: false, pending: null, lane: null, firstStep: true };
       sessions.set(sessionID, state);
     }
+    if (user) {
+      // Synchronous file read; throws (refusing the step) when the module's
+      // endpoint file is missing or unusable.
+      const instance = user.instance();
+      if (state.admitted && state.instance !== instance && !state.pending) retire(state);
+    }
     if (state.admitted) return;
     if (!state.pending) {
       state.pending = (async () => {
-        const reply = await exchange(settings, "/bridge/v2/admit", {
-          ...envelope(sessionID), plugin_version: PLUGIN_VERSION,
-           opencode_version: settings.version, capabilities: { ...CAPABILITIES, ...(nativeReady ? { native_tools: true } : {}), ...(historian.capable ? { historian_host: true } : {}), ...(dreamer.capable ? { dreamer_host: true } : {}) },
-        }, now() + DEADLINE_MS, now);
+        // The credential every later request of this session carries: the
+        // launch token, or in user mode the session token from admission.
+        let link = settings;
+        let reply;
+        if (user) {
+          const admitted = await user.admit(sessionID);
+          link = admitted.settings;
+          state.instance = admitted.instance;
+          // A bridged user session always has a Magic Context binding and a historian.
+          reply = { decision: "prepare", magic_context: admitted.binding, historian: true };
+        } else {
+          reply = await exchange(settings, "/bridge/v2/admit", {
+            ...envelope(sessionID), plugin_version: PLUGIN_VERSION,
+             opencode_version: settings.version, capabilities: { ...CAPABILITIES, ...(nativeReady ? { native_tools: true } : {}), ...(historian.capable ? { historian_host: true } : {}), ...(dreamer.capable ? { dreamer_host: true } : {}) },
+          }, now() + DEADLINE_MS, now);
+        }
         if (reply.decision === "prepare") {
           const binding = reply.magic_context;
           if (binding?.enabled !== true || binding.session !== sessionID || binding.harness !== "opencode") throw failure("invalid_reply");
@@ -93,7 +133,7 @@ export function createBridge({ env = process.env, openCodeClient, directory, dre
           let reason = null;
           let versionMismatch;
           try {
-            lane = magicContextLane(await loadMagicContext(binding, { openCodeClient, settings }), { now, openCodeClient, report, consumesUnobservedTools });
+            lane = magicContextLane(await loadMagicContext(binding, { openCodeClient, settings: link }), { now, openCodeClient, report, consumesUnobservedTools });
           } catch (error) {
             if (error?.code === "store_version_mismatch" && Number.isSafeInteger(error.found) && error.found >= 0 && Number.isSafeInteger(error.expected) && error.expected >= 0) {
               reason = "store_version_mismatch";
@@ -101,7 +141,7 @@ export function createBridge({ env = process.env, openCodeClient, directory, dre
             } else reason = mcFailureCode(error, "magic_context_adapter_unavailable");
           }
           try {
-            const ready = await exchange(settings, "/bridge/v2/magic-context/ready", {
+            const ready = await exchange(link, "/bridge/v2/magic-context/ready", {
               ...envelope(sessionID), ready: reason === null, last_failure: reason, version_mismatch: versionMismatch,
             }, now() + DEADLINE_MS, now);
             if (reason || ready.decision !== "allow") throw failure(reason === "store_version_mismatch" ? reason : "magic_context_not_ready");
@@ -117,13 +157,13 @@ export function createBridge({ env = process.env, openCodeClient, directory, dre
         if (reply.historian === true && historian.capable && !state.historian) {
           const executor = createHistorianExecutor({ client: openCodeClient, directory: state.directory, children: historian.children });
           state.historian = createHistorianHost({ executor, send: async (event) => {
-            const result = await exchange(settings, "/bridge/v2/historian/check-in", { ...envelope(sessionID), host_instance: historianInstance, event }, now() + 15_000, now);
+            const result = await exchange(link, "/bridge/v2/historian/check-in", { ...envelope(sessionID), host_instance: historianInstance, event }, now() + 15_000, now);
             return result.command;
           } });
           state.historian.start();
         }
         if (reply.dreamer === true && dreamer.capable && !state.dreamer) {
-          state.dreamer = dreamer.host((path, body) => exchange(settings, path, { ...envelope(sessionID), ...body }, now() + 15_000, now));
+          state.dreamer = dreamer.host((path, body) => exchange(link, path, { ...envelope(sessionID), ...body }, now() + 15_000, now));
           state.dreamer.start();
         }
       })().finally(() => { state.pending = null; });
@@ -138,20 +178,33 @@ export function createBridge({ env = process.env, openCodeClient, directory, dre
   }
 
   async function gate(hook, marker, prepare, transform) {
-    const deadline = now() + DEADLINE_MS;
+    // In user mode the first step usually starts admission itself, which also
+    // loads Magic Context's adapter, so it waits longer than one exchange.
+    const deadline = now() + (user ? USER_ADMISSION_WAIT_MS : DEADLINE_MS);
     try {
       const { sessionID, payload } = prepare();
       await admit(sessionID, deadline);
-      const reply = await exchange(settings, "/bridge/v2/hook", {
-        ...envelope(sessionID), hook, payload,
-      }, deadline, now);
-      if (reply.decision !== "allow") throw failure(reply.decision === "deny" ? "denied" : "invalid_reply");
+      // In user mode (a user-started OpenCode server, see user-bridge.mjs) the
+      // module serves only Magic Context's relay, so there is no per-hook
+      // /bridge/v2/hook dispatch check to ask.
+      if (!user) {
+        const reply = await exchange(settings, "/bridge/v2/hook", {
+          ...envelope(sessionID), hook, payload,
+        }, deadline, now);
+        if (reply.decision !== "allow") throw failure(reply.decision === "deny" ? "denied" : "invalid_reply");
+      }
       if (transform) await transform(sessionID, sessions.get(sessionID));
     } catch (cause) {
       // Without a validated history result from Magic Context, a failed dispatch check must refuse.
       const error = failure(marker);
       error.retryable = true;
       error.reason = cause?.code === "deadline" ? "deadline" : "refused";
+      if (user) {
+        // Name the cause where the user sees the refusal (the step's error text).
+        error.detail = mcFailureCode(cause, "refused");
+        error.message = `${marker}: ${error.detail}`;
+        diagnostic("THALAMUS_USER_BRIDGE_REFUSED", hook, undefined, error.detail);
+      }
       throw error;
     }
   }
@@ -182,6 +235,12 @@ export function createBridge({ env = process.env, openCodeClient, directory, dre
   }
 
   function observe(hook, sessionID, payload, after) {
+    // In user mode nothing goes to /bridge/v2/observe; only the `after`
+    // callback (session cleanup on session.deleted) still runs.
+    if (user) {
+      after?.();
+      return;
+    }
     const seq = ++sequence;
     try {
       identity(sessionID);
@@ -326,7 +385,7 @@ export function createBridge({ env = process.env, openCodeClient, directory, dre
     async "experimental.session.compacting"(input) {
       if (historian.children.has(input?.sessionID)) throw failure("THALAMUS_HISTORIAN_COMPACTION_REFUSED");
       if (dreamer.owns(input?.sessionID)) throw failure("THALAMUS_DREAMER_COMPACTION_REFUSED");
-      if (!env.THALAMUS_MAGIC_CONTEXT_HOST_RUNNER && !sessions.get(input?.sessionID)?.lane) return;
+      if (!mcOwnsHistory && !sessions.get(input?.sessionID)?.lane) return;
       // Native summarization would replace history outside Magic Context's record.
       // Refuse it while the selected provider owns the conversation.
       try {
@@ -362,7 +421,7 @@ export function createBridge({ env = process.env, openCodeClient, directory, dre
   // launch's history. Then record each call, without changing it: those calls
   // are the only record of which tools a request carries, and Magic Context
   // needs the complete list before it moves the native compaction marker.
-  if (env.THALAMUS_MAGIC_CONTEXT_HOST_RUNNER) {
+  if (mcOwnsHistory) {
     hooks["tool.definition"] = (input, output) => material.definition(input, output, undefined);
     material.observe();
   }
@@ -396,5 +455,12 @@ export function createBridge({ env = process.env, openCodeClient, directory, dre
       await Promise.all([...factTasks]);
     },
     stats: () => ({ queued: queue.length, active, overflow, failed, sessions: sessions.size }),
+    // Used by user-bridge.mjs. For a session it leaves to other plugins, the
+    // model step still closes this step's batch of recorded tool definitions
+    // (memory only), so the batch is never credited to a bridged session.
+    // Hidden historian child sessions created by this plugin keep the hooks'
+    // existing handling (tools and compaction refused).
+    rotateDefinitions: (sessionID) => material.rotate(sessionID),
+    ownsChild: (sessionID) => historian.children.has(sessionID),
   };
 }

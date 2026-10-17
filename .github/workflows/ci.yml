@@ -119,7 +119,7 @@ jobs:
         run: |
           node --version
           node opencode-plugin/thalamus/check.mjs
-          node --test opencode-plugin/thalamus/test/unit.test.mjs opencode-plugin/thalamus/test/magic-context.test.mjs opencode-plugin/thalamus/test/native-tools.test.mjs opencode-plugin/thalamus/test/transport.test.mjs opencode-plugin/thalamus/test/bridge-v2.test.mjs opencode-plugin/thalamus/test/native-tools-v2.test.mjs opencode-plugin/thalamus/test/mc-ui.test.mjs opencode-plugin/thalamus/mc-ui/grammar.test.mjs opencode-plugin/thalamus/test/historian.test.mjs opencode-plugin/thalamus/test/dreamer.test.mjs
+          node --test opencode-plugin/thalamus/test/unit.test.mjs opencode-plugin/thalamus/test/magic-context.test.mjs opencode-plugin/thalamus/test/native-tools.test.mjs opencode-plugin/thalamus/test/transport.test.mjs opencode-plugin/thalamus/test/bridge-v2.test.mjs opencode-plugin/thalamus/test/native-tools-v2.test.mjs opencode-plugin/thalamus/test/mc-ui.test.mjs opencode-plugin/thalamus/mc-ui/grammar.test.mjs opencode-plugin/thalamus/test/historian.test.mjs opencode-plugin/thalamus/test/dreamer.test.mjs opencode-plugin/thalamus/test/user-bridge.test.mjs
           python3 probes/mc_import_boundary.py
           python3 -m unittest probes/test_mc_import_boundary.py
 
