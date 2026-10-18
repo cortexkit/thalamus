@@ -243,7 +243,8 @@ export async function createBridgeAdapter(options) {{
     }},
     async recordHostFact(fact) {{
       const result = await adapter.recordHostFact(fact);
-      log({{host_fact:fact.kind, accepted:result.accepted, usage:fact.usage ?? null, material:summary(fact.material)}});
+      const managed = fact.kind === "system_prompt" && result.accepted === true && Array.isArray(result.system) && result.system.every(text => typeof text === "string");
+      log({{host_fact:fact.kind, accepted:result.accepted, usage:fact.usage ?? null, material:summary(fact.material), managed_system_sha256:managed ? createHash("sha256").update(result.system.join("\\n")).digest("hex") : null}});
       return result;
     }},
     completeRequest() {{ log({{completion:true}}); throw Error("OpenCode 1 cannot certify clean provider delivery"); }},
@@ -344,9 +345,17 @@ export async function createBridgeAdapter(options) {{
             finally:
                 self.guard.signal_external(self.mc_pid, signal.SIGCONT)
                 (self.root / "mode").write_text("normal")
+            recovery_start = len(self.events())
             _, result, recovered = self.prompt("MC_RELAY_RECOVER_" + mode.upper())
-            assert len(recovered) == 1, result
-            assert recovered[0]["body"]["messages"][:len(prefix)] == prefix, "late/cancelled reply changed frozen provider prefix"
+            if recovered:
+                assert len(recovered) == 1, result
+                # OpenCode may join the tail segments with one newline; joining all segments the same way preserves their bytes.
+                system = [message["content"] for message in recovered[0]["body"]["messages"] if message.get("role") == "system"]
+                digest = hashlib.sha256("\n".join(system).encode()).hexdigest()
+                assert any(event.get("managed_system_sha256") == digest for event in self.events()[recovery_start:]), "recovery sent a system without MC-managed guidance: " + mode
+                assert recovered[0]["body"]["messages"][:len(prefix)] == prefix, "late/cancelled reply changed frozen provider prefix"
+            else:
+                assert "THALAMUS_MODEL_SEND_REFUSED" in json.dumps(result), result
             assert all(self.frozen().get(key) == value for key, value in frozen.items()), "late/cancelled reply changed durable outcomes"
             print("MC relay " + mode + ": named " + code + "; failed provider sends=0; late results not applied", flush=True)
         self.prove_material()

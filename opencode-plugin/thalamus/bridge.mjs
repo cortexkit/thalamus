@@ -79,6 +79,45 @@ export function createBridge({ env = process.env, openCodeClient, directory, dre
     report({ code, hook, sequence: seq, reason, loss: { overflow, failed } });
   }
 
+  function refusal(hook, marker, cause, reason = cause?.code === "deadline" ? "deadline" : "refused") {
+    const error = failure(marker);
+    error.retryable = true;
+    error.reason = reason;
+    if (user) {
+      // User-mode errors expose only machine-readable cause codes.
+      error.detail = mcFailureCode(cause, "refused");
+      error.message = `${marker}: ${error.detail}`;
+      diagnostic("THALAMUS_USER_BRIDGE_REFUSED", hook, undefined, error.detail);
+    }
+    return error;
+  }
+
+  async function managedSystem(sessionID, input, output) {
+    const hook = "experimental.chat.system.transform";
+    const deadline = now() + DEADLINE_MS;
+    try {
+      const state = sessions.get(sessionID);
+      try {
+        await within(Promise.resolve(state?.pending), deadline, now);
+      } catch (cause) {
+        throw failure(cause?.code === "deadline" ? "deadline" : "admission_failed");
+      }
+      const lane = state?.lane;
+      if (!lane || sessions.get(sessionID) !== state) throw failure("admission_failed");
+      // Keep late results and a retired lane from rewriting OpenCode's array.
+      const managed = { system: [...output.system] };
+      await lane.facts.system(input, managed, { deadline, now });
+      if (sessions.get(sessionID) !== state || state.lane !== lane) throw failure("admission_failed");
+      output.system.splice(0, output.system.length, ...managed.system);
+      // A refused hook never reaches chat.params, so only retain successful requests.
+      material.system(sessionID, output);
+    } catch (cause) {
+      const reason = ["accepted_false", "system_missing", "admission_failed", "deadline"].includes(cause?.code) ? cause.code : "threw";
+      diagnostic("THALAMUS_MODEL_SEND_REFUSED", hook, undefined, reason);
+      throw refusal(hook, "THALAMUS_MODEL_SEND_REFUSED", failure(reason), reason);
+    }
+  }
+
   // A restarted module (new instance in its endpoint file) no longer knows
   // this session's token or lane, so the session is admitted again from scratch.
   function retire(state) {
@@ -196,16 +235,7 @@ export function createBridge({ env = process.env, openCodeClient, directory, dre
       if (transform) await transform(sessionID, sessions.get(sessionID));
     } catch (cause) {
       // Without a validated history result from Magic Context, a failed dispatch check must refuse.
-      const error = failure(marker);
-      error.retryable = true;
-      error.reason = cause?.code === "deadline" ? "deadline" : "refused";
-      if (user) {
-        // Name the cause where the user sees the refusal (the step's error text).
-        error.detail = mcFailureCode(cause, "refused");
-        error.message = `${marker}: ${error.detail}`;
-        diagnostic("THALAMUS_USER_BRIDGE_REFUSED", hook, undefined, error.detail);
-      }
-      throw error;
+      throw refusal(hook, marker, cause);
     }
   }
 
@@ -338,13 +368,13 @@ export function createBridge({ env = process.env, openCodeClient, directory, dre
       });
     },
     "experimental.chat.system.transform"(input, output) {
+      if (historian.children.has(input?.sessionID) || dreamer.owns(input?.sessionID)) return;
       const main = material.mainSystem(input?.sessionID);
-      material.system(input?.sessionID, output);
       // This hook cannot tell a title request from the step's request, so the
       // system_prompt fact, and the model it carries, is sent only when the
       // tracker has ruled the title request out.
-      if (!main) return;
-      return hostFact(input?.sessionID, (facts) => facts.system(input, output));
+      if (!main) { material.system(input?.sessionID, output); return; }
+      return managedSystem(input?.sessionID, input, output);
     },
     "experimental.chat.messages.transform"(_input, output) {
       // Take this step's tool definitions before any await, for every session.

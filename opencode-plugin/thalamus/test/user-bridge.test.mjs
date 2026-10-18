@@ -119,7 +119,9 @@ test("a non-enrolled session is byte-identical with zero network calls", async (
   const { hooks } = plugin({ dir: files.dir });
   for (const [name, input, output] of calls(other)) {
     const before = structuredClone([input, output]);
-    assert.equal(await hooks[name](input, output), undefined, name);
+    const result = hooks[name](input, output);
+    if (name === "experimental.chat.system.transform") assert.equal(result, undefined, "non-enrolled system hook waited");
+    assert.equal(await result, undefined, name);
     assert.deepEqual([input, output], before, name);
   }
   // A missing user-bridge folder enrols nobody.

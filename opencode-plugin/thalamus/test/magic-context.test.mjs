@@ -575,6 +575,211 @@ test("system_prompt host fact uses full effective segments and sends MC normaliz
   assert.deepEqual(output.system, ["frozen date", "full instructions"]);
 });
 
+const systemInput = { sessionID: "ses_test", model: factModel };
+const managedGuidance = ["MC managed guidance", "sticky date"];
+async function systemBridge(t, recordHostFact, options = {}) {
+  const module = await service(t);
+  const reports = [];
+  const bridge = createBridge({ env: envFor(module.url), report: (entry) => reports.push(entry),
+    loadMagicContext: async () => adapter({
+      run: async ({ messages }) => ({ messages, kind: "ordinary", receipt: appliedReceipt() }),
+      recordHostFact,
+    }), ...options });
+  bridge.hooks.event({ event: { type: "session.updated", properties: { info: { id: "ses_test", title: "Named conversation" } } } });
+  await transform(bridge);
+  return { bridge, reports, module };
+}
+async function sendSystem(bridge, output, sent) {
+  await bridge.hooks["experimental.chat.system.transform"](systemInput, output);
+  sent.push([...output.system]);
+}
+
+for (const [name, answer, reason] of [
+  ["threw", () => { throw Error("PRIVATE_ERROR_TEXT"); }, "threw"],
+  ["accepted_false", () => ({ accepted: false, system: managedGuidance }), "accepted_false"],
+  ["missing answer", () => undefined, "accepted_false"],
+  ["non-boolean acceptance", () => ({ accepted: "true", system: managedGuidance }), "accepted_false"],
+  ["missing system", () => ({ accepted: true }), "system_missing"],
+  ["non-array system", () => ({ accepted: true, system: "PRIVATE_SYSTEM" }), "system_missing"],
+  ["non-string segment", () => ({ accepted: true, system: ["PRIVATE_SYSTEM", 1] }), "system_missing"],
+  ["sparse system", () => ({ accepted: true, system: new Array(1) }), "system_missing"],
+  ["relay deadline", () => { throw { code: "deadline", message: "PRIVATE_ERROR_TEXT" }; }, "deadline"],
+]) {
+  test(`main system fact refuses ${name} and recovers next turn`, async (t) => {
+    let failing = true;
+    const { bridge, reports } = await systemBridge(t, async (fact) => fact.kind === "system_prompt"
+      ? failing ? answer() : { accepted: true, system: managedGuidance } : { accepted: true });
+    const output = { system: ["PRIVATE_RAW_SYSTEM"] };
+    const array = output.system;
+    const sent = [];
+    await assert.rejects(sendSystem(bridge, output, sent), { code: "THALAMUS_MODEL_SEND_REFUSED", reason, retryable: true });
+    assert.deepEqual(sent, [], "unmanaged system reached provider");
+    assert.equal(output.system, array);
+    assert.deepEqual(array, ["PRIVATE_RAW_SYSTEM"]);
+    assert(reports.some((entry) => entry.code === "THALAMUS_MODEL_SEND_REFUSED" && entry.reason === reason));
+    assert(!JSON.stringify(reports).includes("PRIVATE"), "refusal logged private content");
+    failing = false;
+    await transform(bridge);
+    await sendSystem(bridge, output, sent);
+    assert.equal(output.system, array);
+    assert.deepEqual(sent, [managedGuidance]);
+    await bridge.idle();
+  });
+}
+
+test("main system fact awaits managed guidance before provider send", async (t) => {
+  let release;
+  let entered;
+  const held = new Promise((resolve) => { release = resolve; });
+  const started = new Promise((resolve) => { entered = resolve; });
+  t.after(() => release({ accepted: true, system: managedGuidance }));
+  const { bridge } = await systemBridge(t, (fact) => {
+    assert.equal(fact.kind, "system_prompt");
+    entered();
+    return held;
+  });
+  const output = { system: ["raw system"] };
+  const array = output.system;
+  const sent = [];
+  const sending = sendSystem(bridge, output, sent);
+  await started;
+  await new Promise(setImmediate);
+  assert.deepEqual(sent, [], "provider send escaped before managed guidance");
+  release({ accepted: true, system: managedGuidance });
+  await sending;
+  assert.equal(output.system, array, "OpenCode's array was replaced instead of spliced");
+  assert.deepEqual(sent, [managedGuidance]);
+  await bridge.idle();
+});
+
+test("main system fact checks the absolute deadline even before its timer runs", async (t) => {
+  let clock = 1000;
+  const { bridge } = await systemBridge(t, () => {
+    clock += 1001;
+    return { accepted: true, system: managedGuidance };
+  }, { now: () => clock });
+  const output = { system: ["raw system"] };
+  const sent = [];
+  await assert.rejects(sendSystem(bridge, output, sent), { code: "THALAMUS_MODEL_SEND_REFUSED", reason: "deadline" });
+  assert.deepEqual(sent, []);
+  assert.deepEqual(output.system, ["raw system"]);
+});
+
+test("main system fact deadline refuses and ignores late guidance without poisoning next turn", async (t) => {
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  let first = true;
+  const { bridge } = await systemBridge(t, () => first ? held : { accepted: true, system: managedGuidance });
+  const output = { system: ["raw system"] };
+  const sent = [];
+  await assert.rejects(sendSystem(bridge, output, sent), { code: "THALAMUS_MODEL_SEND_REFUSED", reason: "deadline" });
+  assert.deepEqual(sent, []);
+  first = false;
+  await transform(bridge);
+  const recovered = { system: ["next raw system"] };
+  await sendSystem(bridge, recovered, sent);
+  release({ accepted: true, system: ["late guidance"] });
+  await new Promise(setImmediate);
+  assert.deepEqual(output.system, ["raw system"], "late result changed a refused request");
+  assert.deepEqual(sent, [managedGuidance]);
+  await bridge.idle();
+});
+
+function readmissionUser(module) {
+  let instance = "first";
+  let admit = async () => ({ instance, settings: { origin: module.url, token: "test", version: "1.18.35" }, binding });
+  return { user: { instance: () => instance, admit: (...args) => admit(...args) },
+    restart(operation) { instance = "restarted"; if (operation) admit = operation; } };
+}
+
+test("main system fact refuses rejected admission and recovers next turn", async (t) => {
+  const module = await service(t);
+  const control = readmissionUser(module);
+  const { bridge, reports } = await systemBridge(t, async () => ({ accepted: true, system: managedGuidance }), { user: control.user });
+  let reject;
+  const pending = new Promise((_, fail) => { reject = fail; });
+  control.restart(() => pending);
+  bridge.hooks["chat.message"]({ sessionID: "ses_test" }, {});
+  const output = { system: ["raw system"] };
+  const sent = [];
+  const sending = sendSystem(bridge, output, sent);
+  reject(Error("PRIVATE_ADMISSION_ERROR"));
+  await assert.rejects(sending, { code: "THALAMUS_MODEL_SEND_REFUSED", reason: "admission_failed", detail: "admission_failed" });
+  assert.deepEqual(sent, []);
+  assert.deepEqual(output.system, ["raw system"]);
+  assert(!JSON.stringify(reports).includes("PRIVATE"));
+  control.restart(async () => ({ instance: "restarted", settings: { origin: module.url, token: "test", version: "1.18.35" }, binding }));
+  await transform(bridge);
+  await sendSystem(bridge, output, sent);
+  assert.deepEqual(sent, [managedGuidance]);
+});
+
+test("main system fact refuses a lane retired while guidance is in flight", async (t) => {
+  const module = await service(t);
+  const control = readmissionUser(module);
+  let release;
+  let entered;
+  const started = new Promise((resolve) => { entered = resolve; });
+  const held = new Promise((resolve) => { release = resolve; });
+  const { bridge } = await systemBridge(t, () => { entered(); return held; }, { user: control.user });
+  const output = { system: ["raw system"] };
+  const sent = [];
+  const sending = sendSystem(bridge, output, sent);
+  await started;
+  control.restart();
+  bridge.hooks["chat.message"]({ sessionID: "ses_test" }, {});
+  release({ accepted: true, system: managedGuidance });
+  await assert.rejects(sending, { code: "THALAMUS_MODEL_SEND_REFUSED", reason: "admission_failed" });
+  assert.deepEqual(sent, []);
+  assert.deepEqual(output.system, ["raw system"]);
+  await bridge.idle();
+});
+
+test("main system fact refuses a lane removed before the fact starts", async (t) => {
+  const module = await service(t);
+  const control = readmissionUser(module);
+  const { bridge } = await systemBridge(t, () => assert.fail("missing lane reached MC"), { user: control.user });
+  const output = { system: ["raw system"] };
+  const sent = [];
+  const sending = sendSystem(bridge, output, sent);
+  bridge.hooks.event({ event: { type: "session.deleted", properties: { info: { id: "ses_test" } } } });
+  await assert.rejects(sending, { code: "THALAMUS_MODEL_SEND_REFUSED", reason: "admission_failed" });
+  assert.deepEqual(sent, []);
+  assert.deepEqual(output.system, ["raw system"]);
+});
+
+test("non-main title and side system hooks do not wait or change raw segments", async (t) => {
+  const { bridge } = await systemBridge(t, () => assert.fail("side request recorded a system fact"));
+  // A default-title session with one user still permits a separate title request.
+  bridge.hooks.event({ event: { type: "session.updated", properties: { info: { id: "ses_test", title: "New session - 2026-01-01T00:00:00.000Z" } } } });
+  await transform(bridge, { messages: [{ info: { id: "msg_user", sessionID: "ses_test", role: "user" }, parts: [{ type: "text", text: "hello" }] }] });
+  const output = { system: ["title raw system"] };
+  const array = output.system;
+  assert.equal(bridge.hooks["experimental.chat.system.transform"](systemInput, output), undefined);
+  assert.equal(output.system, array);
+  assert.deepEqual(array, ["title raw system"]);
+  await bridge.idle();
+});
+
+test("MC-off system hook does not wait for pending admission or change segments", async (t) => {
+  let release;
+  let entered;
+  const held = new Promise((resolve) => { release = resolve; });
+  const started = new Promise((resolve) => { entered = resolve; });
+  const module = await fakeModule(async (req) => { if (req.url === "/bridge/v2/admit") { entered(); await held; } return {}; });
+  t.after(() => module.close());
+  const bridge = createBridge({ env: envFor(module.url), report: () => {}, loadMagicContext: () => assert.fail("MC is off") });
+  bridge.hooks["chat.message"]({ sessionID: "ses_test" }, {});
+  await started;
+  const output = { system: ["raw off system"] };
+  const array = output.system;
+  assert.equal(bridge.hooks["experimental.chat.system.transform"](systemInput, output), undefined);
+  assert.equal(output.system, array);
+  assert.deepEqual(array, ["raw off system"]);
+  release();
+  await bridge.idle();
+});
+
 function todoClient({ deny = false, child = false, owner = true } = {}) {
   return {
     session: {
@@ -654,6 +859,33 @@ test("OpenCode hooks forward scoped host facts only on the enabled MC lane", asy
   assert.deepEqual(unchanged.system, ["host system"]);
 });
 
+test("usage and todo hooks stay fire-and-forget while their facts are pending", async (t) => {
+  let release;
+  let entered;
+  const held = new Promise((resolve) => { release = resolve; });
+  const started = new Promise((resolve) => { entered = resolve; });
+  const received = [];
+  const { bridge } = await systemBridge(t, (fact) => {
+    received.push(fact.kind);
+    if (fact.kind === "system_prompt") return { accepted: true, system: managedGuidance };
+    entered();
+    return held;
+  }, { openCodeClient: todoClient() });
+  t.after(() => release({ accepted: true }));
+  bridge.hooks.event({ event: responseEvent({ ...responseInfo(), time: { created: 100 } }) });
+  await transform(bridge);
+  await bridge.hooks["experimental.chat.system.transform"](systemInput, { system: ["raw system"] });
+  await bridge.hooks["chat.params"](systemInput);
+  assert.equal(bridge.hooks.event({ event: responseEvent(responseInfo()) }), undefined);
+  await started;
+  await bridge.hooks["tool.execute.before"](todoInput, { args: { todos } });
+  assert.equal(bridge.hooks["tool.execute.after"](todoInput, {}), undefined);
+  assert.deepEqual(received, ["system_prompt", "provider_response"]);
+  release({ accepted: true });
+  await bridge.idle();
+  assert.deepEqual(received, ["system_prompt", "provider_response", "todowrite"]);
+});
+
 // One OpenCode 1.18.35 model step in hook order: prompt, the registry's
 // tool.definition pass, MC's messages pass, the system hook, then chat.params.
 const nativeCatalog = [
@@ -686,7 +918,7 @@ async function materialBridge(t, { native = true, unobserved = MC_CONSUMES_UNOBS
     loadMagicContext: async () => adapter({
       run: async ({ messages }) => ({ messages: structuredClone(messages), kind: "ordinary", receipt }),
       receipt: () => receipt,
-      recordHostFact: async (fact) => { facts.push(fact); return { accepted: true }; },
+      recordHostFact: async (fact) => { facts.push(fact); return { accepted: true, ...(fact.kind === "system_prompt" ? { system: [...fact.system] } : {}) }; },
       advanceNativeMarker: async (...args) => { markers.push(args); return { kind: "applied" }; },
     }) });
   await bridge.initializeNativeTools();

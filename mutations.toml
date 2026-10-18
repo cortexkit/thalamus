@@ -9312,3 +9312,45 @@ expect_message = "a failed backup catalog write aborted startup"
 select = "expected"
 timeout_s = 900
 build_timeout_s = 1800
+
+[[control]]
+id = "opencode1-mc-system-fact-error-refused"
+guards = "A main OpenCode request is refused if Magic Context recordHostFact(system_prompt) throws, rather than sending OpenCode's original unmanaged system strings."
+file = "opencode-plugin/thalamus/mc-host-facts.mjs"
+old = '''          throw failure(cause?.code === "deadline" ? "deadline" : "threw");'''
+new = '''          return; // NON-VACUITY BREAK: swallow the system fact failure'''
+test_file = "opencode-plugin/thalamus/test/magic-context.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/magic-context.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["main system fact refuses threw and recovers next turn"]
+expect_message = "Missing expected rejection"
+timeout_s = 30
+
+[[control]]
+id = "opencode1-mc-system-accepted-false-refused"
+guards = "A main OpenCode request requires accepted true from its MC system fact, even when a refused result carries system strings."
+file = "opencode-plugin/thalamus/mc-host-facts.mjs"
+old = '''        if (result?.accepted !== true) throw failure("accepted_false");'''
+new = '''        // NON-VACUITY BREAK: allow rejected system facts'''
+test_file = "opencode-plugin/thalamus/test/magic-context.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/magic-context.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["main system fact refuses accepted_false and recovers next turn"]
+expect_message = "Missing expected rejection"
+timeout_s = 30
+
+[[control]]
+id = "opencode1-mc-system-fact-awaited"
+guards = "The main system hook waits for MC-managed guidance before the provider can send the request."
+file = "opencode-plugin/thalamus/bridge.mjs"
+old = '''      await lane.facts.system(input, managed, { deadline, now });'''
+new = '''      void lane.facts.system(input, managed, { deadline, now }); // NON-VACUITY BREAK: send before guidance arrives'''
+test_file = "opencode-plugin/thalamus/test/magic-context.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/magic-context.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["main system fact awaits managed guidance before provider send"]
+expect_message = "provider send escaped before managed guidance"
+timeout_s = 30

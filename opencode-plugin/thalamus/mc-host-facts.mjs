@@ -1,3 +1,5 @@
+import { DEADLINE_MS, failure, within } from "./transport.mjs";
+
 const integer = (value) => Number.isSafeInteger(value) && value >= 0;
 const positive = (value) => integer(value) && value > 0;
 const data = (response) => response?.data;
@@ -69,10 +71,10 @@ export function createHostFacts(adapter, { client, now = Date.now, report = () =
   let bound;
   const reported = new Set();
   const calls = new Map();
-  function enqueue(operation) {
+  function enqueue(operation, required = false) {
     const result = tail.then(operation);
     tail = result.catch(() => report({ code: "THALAMUS_MC_HOST_FACT_FAILED" }));
-    return tail;
+    return required ? result : tail;
   }
   function scope(sessionId) {
     if (!receipt?.lineage_id || !current?.model) return;
@@ -124,17 +126,24 @@ export function createHostFacts(adapter, { client, now = Date.now, report = () =
         reported.add(info.id);
       });
     },
-    system(input, output) {
-      return enqueue(async () => {
+    system(input, output, { now: clock = () => performance.now(), deadline = clock() + DEADLINE_MS } = {}) {
+      return within(enqueue(async () => {
+        if (clock() >= deadline) throw failure("deadline");
         const next = resolvedModel(input?.model);
         if (next) current = next;
         const base = scope(input?.sessionID);
-        if (!base || !Array.isArray(output?.system) || !output.system.every((text) => typeof text === "string")) return;
-        const result = await adapter.recordHostFact({ ...base, kind: "system_prompt", system: [...output.system] });
-        if (result?.accepted && Array.isArray(result.system) && result.system.every((text) => typeof text === "string")) {
-          output.system.splice(0, output.system.length, ...result.system);
+        if (!base || !Array.isArray(output?.system) || !output.system.every((text) => typeof text === "string")) throw failure("system_missing");
+        let result;
+        try {
+          result = await within(Promise.resolve().then(() => adapter.recordHostFact({ ...base, kind: "system_prompt", system: [...output.system] })), deadline, clock);
+        } catch (cause) {
+          throw failure(cause?.code === "deadline" ? "deadline" : "threw");
         }
-      });
+        if (clock() >= deadline) throw failure("deadline");
+        if (result?.accepted !== true) throw failure("accepted_false");
+        if (!Array.isArray(result.system) || !Array.from(result.system).every((text) => typeof text === "string")) throw failure("system_missing");
+        output.system.splice(0, output.system.length, ...result.system);
+      }, true), deadline, clock);
     },
     /**
      * Serializes a marker attempt after earlier facts. It binds `material` to

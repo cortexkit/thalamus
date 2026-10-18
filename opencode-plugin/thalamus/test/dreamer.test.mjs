@@ -221,6 +221,15 @@ test("dreamer bridge advertises capability, registers only its MC tool and runs 
     return {};
   });
   const bridge = createBridge({ env: envFor(module.url), openCodeClient: f.client, directory: "/wrong-initial-directory", dreamer: true, loadMagicContext: async () => ({ run() {}, isFallbackAdmissible() {}, recordProviderUsage() {} }), report() {} });
+  const prompt = f.client.session.promptAsync;
+  f.client.session.promptAsync = async (input) => {
+    const system = ["dreamer system"];
+    const output = { system };
+    assert.equal(bridge.hooks["experimental.chat.system.transform"]({ sessionID: input.path.id }, output), undefined, "dreamer system hook waited");
+    assert.equal(output.system, system);
+    assert.deepEqual(system, ["dreamer system"]);
+    return prompt(input);
+  };
   t.after(async () => {
     bridge.hooks.event({ event: { type: "session.deleted", properties: { info: { id: "parent" } } } });
     await bridge.idle();
