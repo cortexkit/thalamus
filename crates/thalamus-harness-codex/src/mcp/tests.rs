@@ -1,6 +1,13 @@
 use super::*;
+use async_trait::async_trait;
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full};
+use hyper::{Method, Request, StatusCode};
+use hyper_util::rt::TokioIo;
+use serde_json::{json, Value};
 use std::sync::Mutex;
 use tokio::net::TcpStream;
+use tokio::time::Instant;
 
 #[derive(Default)]
 pub(crate) struct Owners(Mutex<std::collections::HashMap<String, AgentRef>>);
@@ -104,7 +111,7 @@ async fn request(
     server: &McpServer,
     request: Request<Full<Bytes>>,
 ) -> (StatusCode, hyper::HeaderMap, Bytes) {
-    let socket = TcpStream::connect(server.address).await.unwrap();
+    let socket = TcpStream::connect(server.front.address()).await.unwrap();
     let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(socket))
         .await
         .unwrap();
@@ -457,18 +464,18 @@ async fn binding_names_this_front_and_outlasts_its_deadlines() {
 async fn sessions_are_independent_and_shutdown_closes_listener() {
     let (one, _, _) = quick_server().await;
     let (two, _, _) = quick_server().await;
-    assert_eq!(one.address.ip(), std::net::Ipv4Addr::LOCALHOST);
-    assert_ne!(one.address.port(), two.address.port());
+    assert_eq!(one.front.address().ip(), std::net::Ipv4Addr::LOCALHOST);
+    assert_ne!(one.front.address().port(), two.front.address().port());
     assert_ne!(one.authorization(), two.authorization());
     let mut req = post(&two, "tools/list", json!({}));
     req.headers_mut()
-        .insert("mcp-session-id", one.front.session_id.parse().unwrap());
+        .insert("mcp-session-id", one.front.session_id().parse().unwrap());
     assert_eq!(request(&two, req).await.0, StatusCode::NOT_FOUND);
-    let address = one.address;
+    let address = one.front.address();
     let mut shutdown_probe = post(&one, "tools/list", json!({}));
     shutdown_probe
         .headers_mut()
-        .insert("mcp-session-id", one.front.session_id.parse().unwrap());
+        .insert("mcp-session-id", one.front.session_id().parse().unwrap());
     one.shutdown().await;
     if let Some(status) = request_after_shutdown(address, shutdown_probe).await {
         assert!(

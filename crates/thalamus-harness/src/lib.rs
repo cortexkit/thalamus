@@ -4,6 +4,7 @@ pub mod contract;
 pub mod ledger;
 pub mod liveness;
 pub mod mc_ui;
+pub mod mcp_front;
 pub mod process_identity;
 pub mod session_events;
 

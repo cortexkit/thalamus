@@ -10,6 +10,10 @@ test-support = []
 
 [dependencies]
 async-trait = { workspace = true }
+bytes = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
 libc = "0.2"
 rusqlite = { workspace = true }
 cortexkit-store = { workspace = true }
@@ -18,6 +22,8 @@ cortexkit-role-llm-runner = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+subtle = "2.6.1"
+tokio = { workspace = true, features = ["net", "time", "macros", "rt"] }
 tokio-stream = { workspace = true }
 
 [dev-dependencies]

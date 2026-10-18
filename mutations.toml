@@ -2929,7 +2929,7 @@ expect_message = "right: Conflict"
 [[control]]
 id = "claude-mcp-bearer-every-request"
 guards = "Every MCP request must authenticate with the per-session bearer before discovery or execution"
-file = "crates/thalamus-harness-claude/src/mcp.rs"
+file = "crates/thalamus-harness/src/mcp_front.rs"
 old = "if !authorized {"
 new = "if false && !authorized { // NON-VACUITY BREAK"
 test_file = "crates/thalamus-harness-claude/src/mcp/tests.rs"
@@ -2940,9 +2940,23 @@ expect_red = ["mcp::tests::bearer_checked_on_every_request"]
 expect_message = "initialize"
 
 [[control]]
+id = "shared-mcp-wrong-secret-both-adapters"
+guards = "The shared bearer check rejects a wrong secret through both real adapter listeners."
+file = "crates/thalamus-harness/src/mcp_front.rs"
+old = "bool::from(h.as_bytes().ct_eq(self.config.authorization.as_bytes()))"
+new = "true /* NON-VACUITY BREAK: accept a wrong bearer */"
+test_file = "crates/thalamus-harness-claude/src/mcp/tests.rs"
+runner = "command"
+command = ["cargo", "test", "--locked", "-p", "thalamus-harness-claude", "-p", "thalamus-harness-codex", "--lib", "--no-fail-fast", "{test}", "--", "--exact"]
+test_count_pattern = "running {count} test"
+expect_red = ["mcp::tests::bearer_checked_on_every_request"]
+expect_message = "initialize"
+timeout_s = 60
+
+[[control]]
 id = "claude-mcp-unknown-owner-refused"
 guards = "A tool-use id still unknown after the attribution deadline must never execute under the head's scope"
-file = "crates/thalamus-harness-claude/src/mcp.rs"
+file = "crates/thalamus-harness/src/mcp_front.rs"
 old = "return None;"
 new = 'return Some(AgentRef("head".into())); // NON-VACUITY BREAK'
 test_file = "crates/thalamus-harness-claude/src/mcp/tests.rs"
@@ -2955,7 +2969,7 @@ expect_message = "unattributable calls must be refused"
 [[control]]
 id = "claude-mcp-shutdown-closes-listener"
 guards = "Shutting down an MCP server stops that server from answering requests for its session."
-file = "crates/thalamus-harness-claude/src/mcp.rs"
+file = "crates/thalamus-harness/src/mcp_front.rs"
 old = '''    pub async fn shutdown(mut self) {
         if let Some(task) = self.task.take() {
             task.abort();
@@ -8388,7 +8402,7 @@ build_timeout_s = 1800
 [[control]]
 id = "codex-mcp-unattributed-call-reaches-module"
 guards = "A module-tool call whose Codex thread is never registered is refused; it never runs under another session's or the head's scope."
-file = "crates/thalamus-harness-codex/src/mcp.rs"
+file = "crates/thalamus-harness/src/mcp_front.rs"
 old = "return None;"
 new = 'return Some(AgentRef("head".into())); /* NON-VACUITY BREAK */'
 test_file = "crates/thalamus-harness-codex/src/mcp/tests.rs"
@@ -8404,7 +8418,7 @@ build_timeout_s = 1800
 [[control]]
 id = "codex-mcp-bearer-every-request"
 guards = "Every request to the Codex module-tool front must carry its own session's bearer before discovery or execution."
-file = "crates/thalamus-harness-codex/src/mcp.rs"
+file = "crates/thalamus-harness/src/mcp_front.rs"
 old = "if !authorized {"
 new = "if false && !authorized { /* NON-VACUITY BREAK */"
 test_file = "crates/thalamus-harness-codex/src/mcp/tests.rs"
