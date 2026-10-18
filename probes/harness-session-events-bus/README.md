@@ -23,22 +23,13 @@ can receive duplicate publish attempts. It retrieves the same bytes and digest
 using `events_get` through a daemon-attested owner scope, then checks that an
 unscoped caller receives `event_not_visible`.
 
-## Current upstream blocker
+## Status
 
-**Testkit 0.1.0 cannot yet run this test to completion.** Its generated daemon
-configuration omits `storage`, and `DaemonOptions` has no storage/config override.
-The pinned daemon consequently supplies no `HELLO_ACK.storage`; the harness
-reports `HELLO_ACK has no storage descriptor` and never creates the publisher.
-The smoke fails waiting for its first publisher snapshot, before event injection.
+Passes on macOS with cortexkit-bus-testkit 0.1.1, which gives each supervised
+module the daemon's own SQLite storage descriptor, as production does. Verified on
+2026-10-18 with ck-subc and ck-bus built from subconscious
+`668dfbde461d30aa63580dd032c91cf3f1b75f5f` and nats-server 2.15.0 (about 25 s).
 There is deliberately no fixture-synthesized descriptor or storage fallback.
-Use a subsequent kit release exposing daemon storage configuration, configure a
-SQLite backend in the private daemon, and rerun the command below.
-
-Both ck-subc and ck-bus at `668dfbde461d30aa63580dd032c91cf3f1b75f5f` were built
-and exercised on macOS: broker bootstrap, claustrum signing, credential issuance,
-module registration, and the scope owner's `scope.sync` succeeded. No newer
-ck-bus revision is needed for those steps. Publication/retrieval assertions remain
-unexecuted until a testkit release can enable the daemon's SQLite storage backend.
 
 ## Exact Mac command
 
@@ -57,8 +48,6 @@ cargo test --locked --manifest-path probes/harness-session-events-bus/Cargo.toml
   -- --ignored --exact --nocapture
 ```
 
-With the pinned 0.1.0 kit this command **fails at storage** because the kit cannot
-enable the daemon's storage backend, so the harness receives no storage descriptor.
 `CK_BUS_TESTKIT_REQUIRE=1` makes missing prerequisites fail, rather than the kit's
 default early-return skip. The test reads those four kit variables; internally
 generated fixture environment includes `THALAMUS_HARNESS_CONFIG`,

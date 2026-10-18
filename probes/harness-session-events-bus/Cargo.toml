@@ -25,7 +25,7 @@ serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
 
 [dev-dependencies]
-cortexkit-bus-testkit = "=0.1.0"
+cortexkit-bus-testkit = "=0.1.1"
 subc-client-rs = "=0.28.0"
 async-nats = "=0.50.0"
 futures-util = "0.3"
