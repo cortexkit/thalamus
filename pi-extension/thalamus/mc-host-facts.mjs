@@ -1,4 +1,4 @@
-// Host observations Magic Context's Pi adapter accepts through `recordHostFact` (MC f76234b8
+// Provider completion outcomes and meters accepted through `recordHostFact` (MC 8abe83a2
 // packages/pi-plugin/src/bridge-adapter-pi.ts, fact shapes in
 // packages/plugin/src/hooks/magic-context/host-runner/bridge-types.ts:46-98). Every value is
 // read from a Pi 1.3.0 extension event; the citations below name where.
@@ -61,24 +61,5 @@ export function providerResponseFact(step, message, { observedAt }) {
     ...(usage ? { usage } : {}),
     contextWindow: step.host.contextWindow,
     ...(step.material ? { material: step.material } : {}),
-  };
-}
-
-/**
- * The `system_prompt` fact: the system strings of the request body Pi is about to send, as
- * read by `requestMaterial`. Magic Context's returned strings are not written back into
- * Pi's request; the bridge reports what Pi sends and leaves the prompt to Pi.
- */
-export function systemPromptFact(step, system, { observedAt }) {
-  const model = step?.host?.model;
-  if (!Array.isArray(system) || !system.every((text) => typeof text === "string") || typeof step?.receipt?.lineage_id !== "string" ||
-      !model?.provider || !model.id || !integer(observedAt) || observedAt === 0) return undefined;
-  return {
-    kind: "system_prompt",
-    sessionId: step.session,
-    lineageId: step.receipt.lineage_id,
-    model: { providerID: model.provider, modelID: model.id },
-    observedAt,
-    system: [...system],
   };
 }

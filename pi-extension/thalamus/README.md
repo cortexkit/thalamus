@@ -15,8 +15,9 @@ exceptions included, into an abort. The extension registers:
   `THALAMUS_BRIDGE_TOKEN_FD`, which is then closed, and every `THALAMUS_BRIDGE_*` variable removed
   from the environment so the model's shell tools cannot inherit it;
 - admission on `session_start`, joined by any gate that races it;
-- a per-step model-send fence in `context` and a dispatch fence in `before_provider_request` that
-  aborts unless this step's `context` pass recorded a module allow;
+- receipt-free MC system preparation in `before_agent_start`, a per-step model-send fence in
+  `context` and a dispatch fence in `before_provider_request` that aborts unless this step has
+  both a module allow and an MC-checked managed system prompt (when the MC lane is active);
 - a per-call initiation gate in `tool_call` that blocks on any failure;
 - best-effort observations (`session_start`, `message_end`, `turn_end`, `agent_settled`,
   `tool_result`, `session_shutdown`) in one bounded queue with explicit loss reporting;
@@ -40,7 +41,7 @@ exceptions included, into an abort. The extension registers:
 | `mc-relay.mjs` | MC calls over the module's relay endpoint; byte-identical to the OpenCode plugin's (a test enforces it). |
 | `journal.mjs` | The one journal owner per session behind MC's `reloadSession`; refuses an incomplete compaction and restores the leaf when Pi's write fails. |
 | `mc-material.mjs` | The system strings and sent tools of the request body Pi hands to `before_provider_request` (`openai-completions` only). |
-| `mc-host-facts.mjs` | The `system_prompt` and `provider_response` facts MC's Pi adapter accepts, from Pi's own events. |
+| `mc-host-facts.mjs` | The `provider_response` facts MC's Pi adapter accepts, from Pi's own events. System prompts use the receipt-free prepare/check API, never host facts. |
 | `mc-marker.mjs` | When the extension may ask MC to move Pi's native compaction boundary, and with what. |
 | `check.mjs` | Syntax check of every file. |
 | `test/unit.test.mjs` | `node:test` suite against a fake module and a fake Pi runner with Pi's measured fail-open semantics. |
@@ -70,13 +71,28 @@ to their real journal entries and sends MC's view; any failure aborts the step, 
 non-relay MC failure may send a fallback MC admits. The protocol, refusal codes and the local
 real-Pi command are in `docs/harness-bridge-protocol.md` ("Pi Magic Context").
 
-With the lane on, the extension also reports host facts and drives Pi's native compaction
-marker ("Pi Magic Context host facts and native marker" in the same document): the system
-strings of the body Pi sends, each finished response's outcome and provider meters (a zero
+With the lane on, the extension installs MC's system prompt before the agent starts, checks the
+actual provider body's system bytes before every send, and refuses on a mismatch, missing or
+failed preparation/check, or the bridge's one-second deadline. Preparation must run after other
+prompt-mutating extensions; the dispatch check must run after payload-mutating extensions.
+The module's controlled launch uses `--no-extensions` and loads this bridge alone, so neither a
+later prompt writer nor a later payload writer can silently invalidate those bytes. Tool-loop
+steps share one agent run's preparation but check their own payload; `agent_settled` ends that
+run's authorization. A confirmed `session_switch` clears only the outgoing session, never a
+canceled `session_before_switch`. The "Model step" section of `docs/harness-bridge-protocol.md`
+cites Pi 1.3.0's preparation-before-agent and context-before-provider ordering.
+
+Oh My Pi must omit `systemPromptOptions` and the live renderer and return `{systemPrompt}` only
+when MC's `force` is true. The Oh My Pi harness crate is not wired to Magic Context; this
+extension does not invent structured prompt options for hosts that supply none.
+
+The extension also reports host facts and drives Pi's native compaction marker
+("Pi Magic Context host facts and native marker" in the same document): each finished response's
+outcome and provider meters (a zero
 prompt total is never a reading), and, only once MC's receipt records a durably applied view
 covering the cut and the request's material is complete, MC's marker owner writes one
 complete compaction entry through `journal.mjs`. Pi 1.3.0 has no todo surface, so no todo
-fact is sent. None of this can stop or delay a turn.
+fact is sent. These post-check observations cannot stop or delay a turn; system checks can.
 
 The live test is **local-only**. It needs Python 3.9+, `node` on PATH, and the Pi 1.3.0 release
 executable named by `THALAMUS_PI_BIN`. A private npm install keeps the run off the operator's
@@ -100,7 +116,8 @@ tool gate, the token's absence from the model's shell, the notice row's exact by
 
 Its Magic Context phase loads the lane with a **recording stand-in** for MC's Pi adapter, not
 MC: it serves the bound messages unchanged and records what the extension hands it. Against real
-Pi it checks that the `system_prompt` fact is the system text the provider received, that each
+Pi it checks that the prepared and checked system is the system text the provider received,
+that no legacy `system_prompt` fact is sent, that each
 `provider_response` fact carries the provider's own meters and finish reason, that a response
 with no provider usage sends none, that the marker material is the received request's system
 and tools (none unobserved; the four registered tools Pi does not send are not named), that no
@@ -197,7 +214,7 @@ without OpenCode files. Staging only `thalamus/` no longer suffices.
 
 ## Permanent session deletion
 
-The MC adapter pin is `f76234b8b362d3f1ee10850f754020ab991d62e9` (0.49.11).
+The MC adapter pin is `8abe83a20374c61fd5aec4fad552c2e5393985eb`.
 Its `onSessionDeleted(sessionID)` removes only the bound conversation's
 step-provider state through the module relay. It is best-effort and non-blocking;
 a failure logs `THALAMUS_MC_DELETE_FAILED` with fixed reason `delete_failed`.

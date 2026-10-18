@@ -147,6 +147,24 @@ export async function createPiBridgeAdapter(options) {
   if (!options.transport) throw new Error("direct ck-mc connection attempted");
   stub.created++;
   return {
+    async systemPrompt(input) {
+      stub.prepares.push(input);
+      await stub.prepareGate?.();
+      if (stub.prepareError) throw stub.prepareError;
+      if (input.systemPromptOptions?.sections) input.systemPromptOptions.sections.magic_context = "## Magic Context\\nManaged guidance.";
+      const systemPrompt = input.renderSystemPrompt ? input.renderSystemPrompt() :
+        input.systemPrompt.includes("## Magic Context") ? input.systemPrompt : input.systemPrompt + "\\n\\n## Magic Context\\nManaged guidance.";
+      stub.prepared = systemPrompt;
+      return { systemPrompt, force: !input.systemPromptOptions?.sections, skipped: false };
+    },
+    async checkSystemPrompt(input) {
+      stub.checks.push(input);
+      await stub.checkGate?.();
+      if (stub.checkError) throw stub.checkError;
+      return stub.checkResult ?? { managed: input.systemPrompt === stub.prepared,
+        reason: input.systemPrompt === stub.prepared ? undefined : "system_prompt_mismatch" };
+    },
+    clearSystemPrompt(id) { stub.clears.push(id); stub.prepared = undefined; },
     async run(input) {
       stub.runs.push(input);
       const branch = options.reloadSession(input.sessionId).readBranchEntries().map((entry) => entry.id);
@@ -177,7 +195,7 @@ async function stubRunner(t) {
   t.after(() => rm(root, { recursive: true, force: true }));
   const file = join(root, "host-runner.mjs");
   await writeFile(file, STUB);
-  globalThis.piMcStub = { runs: [], fallbacks: [], completions: [], deletions: [], results: 0, created: 0, disposed: 0, deadline: 2_000, fallback: { admissible: false, reason: "covered_range_changed" } };
+  globalThis.piMcStub = { prepares: [], checks: [], clears: [], runs: [], fallbacks: [], completions: [], deletions: [], results: 0, created: 0, disposed: 0, deadline: 2_000, fallback: { admissible: false, reason: "covered_range_changed" } };
   return { file, stub: globalThis.piMcStub };
 }
 
@@ -187,7 +205,7 @@ async function lane(t, mc, { journal = fakeJournal() } = {}) {
   const { file, stub } = await stubRunner(t);
   const module = await fakeModule(t, mc, { magicContext: { ...binding, host_runner: file } });
   const reports = [];
-  const pi = fakePi({ sessionManager: journal, model: MODEL, tools: TOOLS });
+  const pi = fakePi({ sessionManager: journal, model: MODEL, tools: TOOLS, sendSystem: true });
   const bridge = createBridge({
     settings: module.settings, magicContextOwnsHistory: true, report: (entry) => reports.push(entry),
     loadMagicContext: magicContextLoader({ settings: module.settings, pi: pi.api }),
@@ -201,18 +219,129 @@ async function lane(t, mc, { journal = fakeJournal() } = {}) {
     await new Promise(setImmediate);
   });
   if (!journal.entries.length) journal.appendMessage(user("Bridged question."));
-  return { module, pi, bridge, stub, journal, reports, step: () => pi.step(contextMessages(journal)) };
+  return { module, pi, bridge, stub, journal, reports, step: (options) => pi.step(contextMessages(journal), options) };
 }
 
 const refusalReasons = (reports) => reports.filter((r) => r.code === "THALAMUS_MODEL_SEND_REFUSED").map((r) => r.reason);
+
+test("first-turn guidance uses the live Pi sections getter without force-returning", async (t) => {
+  const { stub, step } = await lane(t, (_call, response) => answer(response, Buffer.from("MEMORY")));
+  const options = { cwd: "/project", sections: { identity: "Pi session." } };
+  const event = { systemPromptOptions: options, get systemPrompt() {
+    return Object.entries(options.sections).map(([key, value]) => `<${key}>\n${value}\n</${key}>`).join("\n");
+  } };
+  const result = await step({ promptEvent: event });
+  assert.equal(result.sent, true);
+  assert.equal(stub.prepares.length, 1);
+  assert.equal(stub.prepares[0].systemPromptOptions, options, "the live options must not be serialized");
+  assert.equal(result.payload.messages[0].content, event.systemPrompt);
+  assert.match(result.payload.messages[0].content, /<magic_context>\n## Magic Context/);
+  assert.equal(stub.checks[0].systemPrompt, result.payload.messages[0].content);
+  assert.equal(stub.completions.length, 0, "first-turn preparation needs no delivery receipt");
+});
+
+test("ordinary turns and tool-loop steps check each provider request", async (t) => {
+  const { pi, stub, step } = await lane(t, (_call, response) => answer(response, Buffer.from("MEMORY")));
+  assert.equal((await step()).sent, true);
+  assert.equal((await step({ prepare: false })).sent, true, "a tool-loop step shares its agent run's preparation");
+  await pi.emit("agent_settled");
+  assert.equal((await step()).sent, true);
+  assert.equal(stub.prepares.length, 2);
+  assert.equal(stub.checks.length, 3);
+  assert.equal(pi.providerRequests[0].messages[0].content, "SYSTEM\n\n## Magic Context\nManaged guidance.", "the forced prompt was not installed");
+});
+
+test("failed preparation cannot reuse a previous run's managed system", async (t) => {
+  const { pi, stub, reports, step } = await lane(t, (_call, response) => answer(response, Buffer.from("MEMORY")));
+  assert.equal((await step()).sent, true);
+  stub.prepareError = Object.assign(new Error("PRIVATE prompt"), { code: "private_error" });
+  assert.equal((await step()).sent, false);
+  // Pi can continue after a swallowed hook error; even those paths must hit the dispatch fence.
+  assert.equal((await step({ prepare: false })).sent, false);
+  assert.equal(pi.providerRequests.length, 1);
+  assert.deepEqual(refusalReasons(reports), ["system_prompt_prepare_failed", "system_prompt_not_prepared"]);
+  assert.equal(stub.fallbacks.length, 0, "prompt failures have no raw-history fallback");
+});
+
+test("the final provider system bytes are checked after a later byte change", async (t) => {
+  const { pi, stub, reports, step } = await lane(t, (_call, response) => answer(response, Buffer.from("MEMORY")));
+  const changed = "SYSTEM\n\n## Magic Context\nManaged guidance. ";
+  assert.equal((await step({ laterSystem: changed })).sent, false);
+  assert.deepEqual(stub.checks, [{ sessionId: SESSION, systemPrompt: changed }]);
+  assert.equal(pi.providerRequests.length, 0);
+  assert.deepEqual(refusalReasons(reports), ["system_prompt_mismatch"]);
+});
+
+test("MC system_prompt_mismatch is never success", async (t) => {
+  const { stub, reports, step } = await lane(t, (_call, response) => answer(response, Buffer.from("MEMORY")));
+  stub.checkResult = { managed: false, reason: "system_prompt_mismatch" };
+  assert.equal((await step()).sent, false);
+  assert.deepEqual(refusalReasons(reports), ["system_prompt_mismatch"]);
+});
+
+test("MC refusing or failing the system check aborts with fixed reasons", async (t) => {
+  const { stub, reports, step } = await lane(t, (_call, response) => answer(response, Buffer.from("MEMORY")));
+  stub.checkResult = { managed: false, reason: "system_prompt_not_prepared" };
+  assert.equal((await step()).sent, false);
+  stub.checkError = new Error("PRIVATE context");
+  assert.equal((await step()).sent, false);
+  assert.deepEqual(refusalReasons(reports), ["system_prompt_not_prepared", "system_prompt_check_failed"]);
+});
+
+test("system preparation and final checking reuse the bridge deadline", async (t) => {
+  const { stub, reports, step } = await lane(t, (_call, response) => answer(response, Buffer.from("MEMORY")));
+  let release;
+  stub.prepareGate = () => new Promise((resolve) => { release = resolve; });
+  assert.equal((await step()).sent, false);
+  release();
+  stub.prepareGate = undefined;
+  stub.checkGate = () => new Promise((resolve) => { release = resolve; });
+  assert.equal((await step()).sent, false);
+  release();
+  assert.deepEqual(refusalReasons(reports), ["deadline", "deadline"]);
+});
+
+test("an MC-off session keeps its prompt and provider body unchanged", async (t) => {
+  const { fakeModule: offModule, settingsFor } = await import("./helpers.mjs");
+  const off = await offModule();
+  t.after(() => off.close());
+  const pi = fakePi({ sendSystem: true, systemPrompt: "Unmanaged Pi base." });
+  const bridge = createBridge({ settings: settingsFor(off.url), loadMagicContext: () => { throw new Error("must not load"); } });
+  bridge.register(pi.api);
+  const result = await pi.step();
+  assert.equal(result.sent, true);
+  assert.equal(result.payload.messages[0].content, "Unmanaged Pi base.");
+  assert.deepEqual(pi.aborts, []);
+});
+
+test("only a confirmed session switch clears the outgoing MC prompt", async (t) => {
+  const { pi, stub, journal, step } = await lane(t, (_call, response) => answer(response, Buffer.from("MEMORY")));
+  await pi.emit("session_start");
+  assert.equal((await step()).sent, true);
+  await pi.emit("session_before_switch");
+  assert.deepEqual(stub.clears, [], "a canceled switch preserves the outgoing state");
+  journal.getSessionId = () => "incoming-session";
+  await pi.emit("session_switch");
+  assert.deepEqual(stub.clears, [SESSION]);
+  journal.getSessionId = () => SESSION;
+});
+
+test("missing preparation and stale preparation after agent_settled refuse dispatch", async (t) => {
+  const { pi, reports, step } = await lane(t, (_call, response) => answer(response, Buffer.from("MEMORY")));
+  assert.equal((await step({ prepare: false })).sent, false);
+  assert.equal((await step()).sent, true);
+  await pi.emit("agent_settled");
+  assert.equal((await step({ prepare: false })).sent, false);
+  assert.deepEqual(refusalReasons(reports), ["system_prompt_not_prepared", "system_prompt_not_prepared"]);
+});
 
 test("Magic Context's memory reaches the provider through the module relay with every byte unchanged", async (t) => {
   const memory = Buffer.from("MEMORY \u00e9\r\n\u2028 from MC", "utf8");
   const { module, pi, stub, journal, step } = await lane(t, (call, response) => answer(response, memory));
   const outcome = await step();
   assert.equal(outcome.sent, true);
-  assert.deepEqual(outcome.payload.messages[0].content[0].text, memory.toString("utf8"));
-  assert.deepEqual(outcome.payload.messages.slice(1), contextMessages(journal));
+  assert.deepEqual(outcome.payload.messages[1].content[0].text, memory.toString("utf8"));
+  assert.deepEqual(outcome.payload.messages.slice(2), contextMessages(journal));
   const [call] = module.mcCalls();
   assert.equal(module.mcCalls().length, 1);
   assert.equal(call.path, "/bridge/v2/mc/request");
@@ -222,7 +351,7 @@ test("Magic Context's memory reaches the provider through the module relay with 
   assert.deepEqual(JSON.parse(call.body.toString("utf8")), { ids: [entry.id], branch: [entry.id] });
   assert.deepEqual(stub.runs[0].messages, [entry], "the pass did not get the real journal entry");
   assert.deepEqual(stub.runs[0].host, {
-    model: { provider: "probe", id: "probe", api: "openai-completions" }, contextWindow: 32_768 - 1_024, system: "SYSTEM",
+    model: { provider: "probe", id: "probe", api: "openai-completions" }, contextWindow: 32_768 - 1_024, system: stub.prepared,
     tools: [{ name: "read", description: "Read a file", parameters: TOOLS[0].parameters }],
   });
   assert.equal(pi.providerRequests.length, 1);
@@ -266,7 +395,7 @@ test("Magic Context's own pass failure sends only a fallback Magic Context admit
   stub.fallback = { admissible: true, view: [{ message: user("ADMITTED FALLBACK") }] };
   const outcome = await step();
   assert.equal(outcome.sent, true);
-  assert.deepEqual(outcome.payload.messages, [user("ADMITTED FALLBACK")]);
+  assert.deepEqual(outcome.payload.messages, [{ role: "system", content: stub.prepared }, user("ADMITTED FALLBACK")]);
   assert.equal(pi.providerRequests.length, 1);
 });
 
@@ -508,6 +637,7 @@ test("a step aborted by Pi cancels the in-flight relay call through the step tra
 test("the lane refuses a second pass while one is in flight", async () => {
   let open;
   const adapter = {
+    systemPrompt() {}, checkSystemPrompt() {}, clearSystemPrompt() {},
     run: () => new Promise((resolve) => { open = resolve; }), isFallbackAdmissible: () => ({ admissible: false }),
     completeRequest() {}, receipt() {}, onSessionDeleted() {}, async dispose() {},
   };
@@ -558,6 +688,7 @@ function factsAdapter({ options, receipt = {}, cut } = {}) {
   let current;
   return {
     record,
+    systemPrompt() {}, checkSystemPrompt() {}, clearSystemPrompt() {},
     async run(input) {
       record.runs.push(input);
       current = { lineage_id: LINEAGE, request_id: `request-${record.runs.length}`, delivery: "pending", ...receipt };
@@ -644,10 +775,8 @@ test("each host fact is built from the recorded Pi events", async (t) => {
   await recordedStep(lane, step, sm);
   const message = step.message_end.message;
   const scope = { sessionId: SESSION, lineageId: LINEAGE, model: { providerID: "probe", modelID: "probe" }, observedAt };
-  const system = step.before_provider_request.payload.messages[0].content;
   const material = requestMaterial("openai-completions", step.before_provider_request.payload);
   assert.deepEqual(adapter.record.facts, [
-    { kind: "system_prompt", ...scope, system: [system] },
     {
       kind: "provider_response", ...scope, requestId: "request-1", completedAt: message.timestamp + message.durationMs,
       finishReason: "tool_calls", outcome: "success", usage: { input: 11, cacheRead: 0, cacheWrite: 0, output: 2 }, contextWindow: 32_768 - 1_024, material,
@@ -785,6 +914,7 @@ test("the bridge hands the allowed request body to the lane and serves the turn 
   const module = await fakeModule(t, () => {});
   const seen = [];
   const lane = {
+    async prepareSystemPrompt() {}, async checkSystemPrompt() {},
     async transform({ messages }) { return { messages }; },
     dispatched(session, payload) { seen.push({ session, payload: structuredClone(payload) }); throw new Error("observation failed"); },
     async onSessionDeleted() {},

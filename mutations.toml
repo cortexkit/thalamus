@@ -10249,3 +10249,43 @@ target = "--lib"
 select = "expected"
 expect_red = ["native_tools::tests::native_discovery_never_opens_its_own_tool_provider"]
 expect_message = "self was attempted as a discovery target"
+
+# Pi system-prompt preparation before the first model step and the final provider-byte fence.
+[[control]]
+id = "pi-mc-system-prepare-required"
+guards = "A failed before_agent_start preparation cannot reuse a preceding run's checked prompt."
+file = "pi-extension/thalamus/bridge.mjs"
+old = '''      if (!step.prepared || step.prepared !== preparedRun || step.prepared.sessionID !== sessionID) {'''
+new = '''      if (false) { // NON-VACUITY BREAK: reuse an older managed prompt after preparation failed'''
+test_file = "pi-extension/thalamus/test/magic-context.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "pi-extension/thalamus/test/magic-context.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["failed preparation cannot reuse a previous run's managed system"]
+timeout_s = 30
+
+[[control]]
+id = "pi-mc-final-system-check-required"
+guards = "Each provider request checks the actual final payload system bytes, not the prepared proxy."
+file = "pi-extension/thalamus/bridge.mjs"
+old = '''        Promise.resolve().then(() => state.lane.checkSystemPrompt(sessionID, event?.payload, ctx)), deadline, now,'''
+new = '''        Promise.resolve(), deadline, now, // NON-VACUITY BREAK: skip final-byte check'''
+test_file = "pi-extension/thalamus/test/magic-context.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "pi-extension/thalamus/test/magic-context.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["the final provider system bytes are checked after a later byte change"]
+timeout_s = 30
+
+[[control]]
+id = "pi-mc-system-mismatch-refused"
+guards = "Magic Context's system_prompt_mismatch is a refusal, never a successful check."
+file = "pi-extension/thalamus/magic-context.mjs"
+old = '''        if (checked?.managed !== true || checked.reason !== undefined) {'''
+new = '''        if (checked?.reason !== "system_prompt_mismatch" && (checked?.managed !== true || checked.reason !== undefined)) { // NON-VACUITY BREAK'''
+test_file = "pi-extension/thalamus/test/magic-context.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "pi-extension/thalamus/test/magic-context.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["MC system_prompt_mismatch is never success"]
+timeout_s = 30

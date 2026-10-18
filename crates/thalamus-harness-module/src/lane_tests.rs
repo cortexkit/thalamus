@@ -835,6 +835,17 @@ const file = (name) => new URL(name, import.meta.url);
 export async function createPiBridgeAdapter(options) {
   if (!options.transport) throw new Error("direct ck-mc connection attempted");
   return {
+    systemPrompt(input) {
+      const systemPrompt = input.renderSystemPrompt ? input.renderSystemPrompt() : input.systemPrompt;
+      (this.prepared ??= new Map()).set(input.sessionId, systemPrompt);
+      return { systemPrompt, force: !input.systemPromptOptions?.sections, skipped: true };
+    },
+    checkSystemPrompt(input) {
+      const prepared = this.prepared?.get(input.sessionId);
+      const managed = prepared !== undefined && prepared === input.systemPrompt;
+      return { managed, reason: managed ? undefined : prepared === undefined ? "system_prompt_not_prepared" : "system_prompt_mismatch" };
+    },
+    clearSystemPrompt(sessionId) { this.prepared?.delete(sessionId); },
     async run(input) {
       const branch = options.reloadSession(input.sessionId).readBranchEntries().map((entry) => entry.id);
       const { deadline_ms } = JSON.parse(readFileSync(file("control.json"), "utf8"));

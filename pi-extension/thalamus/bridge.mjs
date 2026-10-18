@@ -65,6 +65,10 @@ export function createBridge({
   // The model step whose `context` pass the module allowed. The next `before_provider_request`
   // consumes it, so one allow can never authorize a second request.
   let allowedStep = null;
+  // Preparation belongs to one agent run, which can contain several tool-loop model steps.
+  // A failed new preparation must never reuse the preceding run's successful one.
+  let preparedRun = null;
+  let activeSession = null;
   const deletionTasks = new Set();
 
   // Pi has no native deletion event. Only an explicit, permanent deletion signal
@@ -208,6 +212,7 @@ export function createBridge({
   }
 
   function release(sessionID) {
+    if (preparedRun?.sessionID === sessionID) preparedRun = null;
     const state = sessions.get(sessionID);
     sessions.delete(sessionID);
     void Promise.resolve().then(() => state?.lane?.dispose?.()).catch(() => {
@@ -218,6 +223,20 @@ export function createBridge({
   async function hook(sessionID, name, payload, deadline) {
     const reply = await exchange(settings, "/bridge/v2/hook", { ...envelope(sessionID), hook: name, payload }, deadline, now);
     if (reply.decision !== "allow") throw failure(reply.decision === "deny" ? "denied" : "invalid_reply");
+  }
+
+  async function preparePrompt(event, ctx) {
+    if (!magicContextOwnsHistory) return;
+    const sessionID = identity(ctx.sessionManager.getSessionId());
+    const deadline = now() + DEADLINE_MS;
+    const state = await admit(sessionID, deadline);
+    if (!state.lane) return;
+    activeSession = sessionID;
+    const result = await within(
+      Promise.resolve().then(() => state.lane.prepareSystemPrompt(sessionID, event, ctx)), deadline, now,
+    );
+    preparedRun = { sessionID };
+    return result;
   }
 
   async function contextGate(event, ctx) {
@@ -240,7 +259,7 @@ export function createBridge({
       if (!Array.isArray(view?.messages)) throw failure("magic_context_invalid_view");
       result = { messages: view.messages };
     }
-    allowedStep = { sessionID, stepID };
+    allowedStep = { sessionID, stepID, prepared: preparedRun };
     return result;
   }
 
@@ -252,11 +271,19 @@ export function createBridge({
     if (stepID === null) throw failure("no_recorded_allow");
     const deadline = now() + DEADLINE_MS;
     const state = await admit(sessionID, deadline);
+    if (state.lane) {
+      if (!step.prepared || step.prepared !== preparedRun || step.prepared.sessionID !== sessionID) {
+        throw failure("system_prompt_not_prepared");
+      }
+      await within(
+        Promise.resolve().then(() => state.lane.checkSystemPrompt(sessionID, event?.payload, ctx)), deadline, now,
+      );
+    }
     const model = ctx.model;
     await hook(sessionID, "pi.before_provider_request", {
       step_id: stepID, provider: text(model?.provider), api: text(model?.api), model: text(model?.id),
     }, deadline);
-    // The send is allowed; what Magic Context learns from the body never changes that.
+    // The awaited checkSystemPrompt above refuses sends; dispatched below only does bookkeeping.
     try {
       state.lane?.dispatched?.(sessionID, event?.payload, ctx);
     } catch {
@@ -357,6 +384,8 @@ export function createBridge({
         sessionID = undefined;
       }
       if (name === "session_start" && typeof sessionID === "string") startAdmission(sessionID);
+      if (name === "session_start") activeSession = sessionID;
+      if (name === "agent_settled") preparedRun = null;
       if (name === "message_end") completeStep(sessionID, event?.message);
       observe(`pi.${name}`, sessionID, { event }, name === "session_shutdown" ? () => release(sessionID) : undefined);
       return undefined;
@@ -367,6 +396,32 @@ export function createBridge({
   // request anyway; only `ctx.abort()` stops it. So each fence turns every failure, including its
   // own unexpected exception, into an abort and never lets an exception escape.
   const handlers = {
+    async before_agent_start(event, ctx) {
+      preparedRun = null;
+      allowedStep = null;
+      try {
+        return await preparePrompt(event, ctx);
+      } catch (cause) {
+        try { ctx.abort(); } finally { refused(MODEL_REFUSED, "pi.before_agent_start", cause); }
+        return undefined;
+      }
+    },
+    async session_switch(_event, ctx) {
+      const incoming = ctx.sessionManager.getSessionId();
+      const outgoing = activeSession;
+      activeSession = incoming;
+      preparedRun = null;
+      allowedStep = null;
+      if (outgoing && outgoing !== incoming) {
+        try {
+          const state = sessions.get(outgoing);
+          await state?.pending;
+          await within(Promise.resolve().then(() => state?.lane?.clearSystemPrompt(outgoing)), now() + DEADLINE_MS, now);
+        } catch {
+          diagnostic("THALAMUS_MC_CLEAR_FAILED", "pi.session_switch", undefined, "clear_failed");
+        }
+      }
+    },
     async context(event, ctx) {
       allowedStep = null;
       try {
@@ -422,6 +477,8 @@ export function createBridge({
     sessionDeleted,
     register(pi) {
       host = pi;
+      pi.on("before_agent_start", handlers.before_agent_start);
+      pi.on("session_switch", handlers.session_switch);
       pi.on("context", handlers.context);
       pi.on("before_provider_request", handlers.before_provider_request);
       pi.on("tool_call", handlers.tool_call);

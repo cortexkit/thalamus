@@ -1,16 +1,16 @@
 # MC Pi relay vectors
 
 `relay-pi-v1.json` is Magic Context's unmodified Pi fixture from commit
-`f76234b8b362d3f1ee10850f754020ab991d62e9`
+`8abe83a20374c61fd5aec4fad552c2e5393985eb`
 (`packages/plugin/src/hooks/magic-context/host-runner/conformance/vectors/relay-pi-v1.json`),
-whose six existing cases are byte-identical to the previous pin;
-a seventh case deletes one Pi conversation's provider state, then checks that a
-subsequent step is refused with `provider_conversation_missing`;
+whose first seven cases are byte-identical to the previous pin. The eighth,
+`system-prompt-first-turn`, prepares twice without a receipt and compares the
+prepared prompt and an unmanaged prompt locally;
 schema `mc-relay-pi/v1`, generator 1. SHA256:
-`2bb78afbf8212af012e16cfd7eb41020457e07ee4630ec00e03a59e861522c8d`, 64,895 bytes. The
+`f1b9ee506574882b0f1171775f3cb62d18c9a435d4750fd663392ab0f500df6d`, 78,733 bytes. The
 Rust test checks both before parsing.
 
-Its seven cases are one ordered session against one MC store, so `pi::mc_tests` replays
+Its eight cases are one ordered session against one MC store, so `pi::mc_tests` replays
 them in file order through one relay session: every action is classified, and all 25
 recorded exchanges go through the module's HTTP relay endpoint and relay session to a
 fake MC that answers from the recorded bytes. Each request must reach MC and each

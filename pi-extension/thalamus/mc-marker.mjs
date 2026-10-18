@@ -1,5 +1,5 @@
 // Pi's native compaction entry for a bridged session is written only through Magic Context's
-// Pi marker owner (MC f76234b8 packages/pi-plugin/src/bridge-marker-pi.ts), which this
+// Pi marker owner (MC 8abe83a2 packages/pi-plugin/src/bridge-marker-pi.ts), which this
 // extension reaches through the adapter's `advanceNativeMarker` (bridge-adapter-pi.ts)
 // and which appends through this extension's journal owner (journal.mjs). Magic Context
 // rechecks every condition below under its writer lease; these checks keep the extension from
@@ -12,9 +12,9 @@ const plain = (value) => value !== null && typeof value === "object" && !Array.i
 /**
  * A request's final system strings and every tool it sends: exact definitions in `tools`
  * and, in `unobserved_tools`, the sorted unique names of sent tools whose definition is not
- * countable, never named in both (MC f76234b8 marker-envelope.ts, MarkerEnvelope).
+ * countable, never named in both (MC 8abe83a2 marker-envelope.ts, MarkerEnvelope).
  *
- * MC f76234b8 accepts provider_response facts with outcome "success" or explicit
+ * MC 8abe83a2 accepts provider_response facts with outcome "success" or explicit
  * successful recordProviderUsage calls as token measurements. With complete material,
  * an earlier measurement bounds the token cost of unobserved tool schemas for the
  * same model, system strings, visible schemas and full tool-name set. Without that

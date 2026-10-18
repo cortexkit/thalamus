@@ -395,6 +395,18 @@ export async function createPiBridgeAdapter(options) {
   let runs = 0;
   let current;
   return {
+    systemPrompt(input) {
+      const systemPrompt = input.renderSystemPrompt ? input.renderSystemPrompt() : input.systemPrompt;
+      this.prepared = systemPrompt;
+      record({ kind: "prepared", systemPrompt });
+      return { systemPrompt, force: !input.systemPromptOptions?.sections, skipped: true };
+    },
+    checkSystemPrompt(input) {
+      const managed = this.prepared === input.systemPrompt;
+      record({ kind: "checked", systemPrompt: input.systemPrompt, managed });
+      return { managed, reason: managed ? undefined : "system_prompt_mismatch" };
+    },
+    clearSystemPrompt() { this.prepared = undefined; },
     async run(input) {
       runs++;
       current = { lineage_id: "live-lineage", request_id: "live-request-" + runs, delivery: "pending", ...(control().applied ? APPLIED : {}) };
@@ -466,8 +478,11 @@ def phase_mc_facts(scratch, url, token):
         responses = [f for f in facts if f["kind"] == "provider_response"]
         print("MC_FACTS", json.dumps({"system_prompt": len(systems), "provider_response": [
             {k: f.get(k) for k in ("requestId", "finishReason", "outcome", "usage", "contextWindow")} for f in responses]}), flush=True)
-        check("MC_SYSTEM_FACT_IS_THE_SENT_SYSTEM", len(systems) == 2 and len(reqs) == 2
-              and all(systems[i]["system"] == sent_system(reqs[i]) for i in range(2)) and all(f["system"] for f in systems))
+        checked = recorded("checked")
+        prepared = recorded("prepared")
+        check("MC_SYSTEM_PREPARED_AND_CHECKED_IS_THE_SENT_SYSTEM", not systems and len(checked) == 2 and len(prepared) == 1
+              and all(c["managed"] and [c["systemPrompt"]] == sent_system(reqs[i]) for i, c in enumerate(checked))
+              and all(c["systemPrompt"] == prepared[0]["systemPrompt"] for c in checked))
         check("MC_RESPONSE_FACT_MATCHES_PROVIDER_USAGE", len(responses) == 2
               and [f["finishReason"] for f in responses] == ["tool_calls", "stop"]
               and all(f["outcome"] == "success" and f["contextWindow"] == 32768 - 1024 for f in responses)

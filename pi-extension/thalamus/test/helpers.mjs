@@ -123,7 +123,7 @@ export function failingReply(mode, response, body, module) {
 // - a command handler's exception becomes an `extension_error` event.
 // `sessionManager`, `model`, `systemPrompt` and `tools` stand in for the richer host state the
 // Magic Context lane reads; the defaults are what the bridge's own fences need.
-export function fakePi({ sessionId = SESSION, leafId = "a1b2c3d4", throwIn = null, sessionManager, model: hostModel, systemPrompt = "SYSTEM", tools = [] } = {}) {
+export function fakePi({ sessionId = SESSION, leafId = "a1b2c3d4", throwIn = null, sessionManager, model: hostModel, systemPrompt = "SYSTEM", tools = [], sendSystem = false } = {}) {
   const handlers = new Map();
   const commands = new Map();
   const sent = [];
@@ -180,12 +180,19 @@ export function fakePi({ sessionId = SESSION, leafId = "a1b2c3d4", throwIn = nul
     setSession(id) { currentSession = id; },
     // Aborts the model step in progress, as Pi does when its run is interrupted.
     abortStep() { currentController?.abort(); },
-    // One model step: `context`, then `before_provider_request`, then the provider request.
+    // A new agent run prepares its prompt before the first model step. Tool-loop steps use
+    // prepare:false. Each step runs `context`, then `before_provider_request`, then the send.
     // `fences` limits which of the two handlers run, to prove each fence on its own; with
     // `dispatch: false` the step stops before the provider request, as if the host lost it.
-    async step(messages = [{ role: "user", content: "PRIVATE_HISTORY", timestamp: 1 }], { fences = ["context", "before_provider_request"], dispatch = true } = {}) {
+    async step(messages = [{ role: "user", content: "PRIVATE_HISTORY", timestamp: 1 }], { fences = ["context", "before_provider_request"], dispatch = true, prepare = true, promptEvent, laterSystem } = {}) {
       const controller = new AbortController();
       currentController = controller;
+      if (prepare) {
+        const event = promptEvent ?? { systemPrompt };
+        const result = await run("before_agent_start", event, ctx("before_agent_start", controller));
+        systemPrompt = result?.systemPrompt ?? event.systemPrompt;
+        if (controller.signal.aborted) return { sent: false, stoppedAt: "before_agent_start" };
+      }
       let current = structuredClone(messages);
       if (fences.includes("context")) {
         const context = ctx("context", controller);
@@ -200,7 +207,7 @@ export function fakePi({ sessionId = SESSION, leafId = "a1b2c3d4", throwIn = nul
         if (controller.signal.aborted) return { sent: false, stoppedAt: "context" };
       }
       if (!dispatch) return { sent: false, stoppedAt: null };
-      let payload = { model: "probe", messages: current };
+      let payload = { model: "probe", messages: sendSystem ? [{ role: "system", content: laterSystem ?? systemPrompt }, ...current] : current };
       if (fences.includes("before_provider_request")) {
         const context = ctx("before_provider_request", controller);
         for (const handler of handlers.get("before_provider_request") ?? []) {

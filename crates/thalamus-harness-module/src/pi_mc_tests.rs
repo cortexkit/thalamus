@@ -2,9 +2,9 @@
 //! for byte through the HTTP relay endpoint the Pi extension calls and the real relay session
 //! behind it, with a fake Magic Context answering from the recorded bytes.
 //!
-//! `relay-pi-v1.json` (Magic Context commit f76234b8) records every
+//! `relay-pi-v1.json` (Magic Context commit 8abe83a2) records every
 //! exchange its Pi bridge adapter made with the real ck-mc oracle: the exact request bytes
-//! ck-mc received and the exact answer bytes it sent. Unlike `relay-v1.json`, its seven cases
+//! ck-mc received and the exact answer bytes it sent. Unlike `relay-v1.json`, its eight cases
 //! are one ordered session in one Magic Context store, so they replay in order through one
 //! relay session. The `expected` blocks describe the adapter's own results; the module is
 //! opaque transport and cannot see them, so they are classified here, not interpreted.
@@ -34,8 +34,8 @@ const FIXTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/testdata/mc-relay-pi-v1/relay-pi-v1.json"
 );
-const SHA256: &str = "2bb78afbf8212af012e16cfd7eb41020457e07ee4630ec00e03a59e861522c8d";
-const SIZE: usize = 64_895;
+const SHA256: &str = "f1b9ee506574882b0f1171775f3cb62d18c9a435d4750fd663392ab0f500df6d";
+const SIZE: usize = 78_733;
 const EXCHANGES: usize = 25;
 
 #[derive(serde::Deserialize)]
@@ -82,6 +82,8 @@ fn action_owner(action: &Value) -> Result<&'static str, &'static str> {
         Some("branch") => Ok("host journal /tree selection"),
         Some("delete") => Ok("adapter permanent conversation deletion"),
         Some("step_deleted") => Ok("oracle confirms deleted conversation cannot step"),
+        Some("system_prompt") => Ok("adapter receipt-free before_agent_start composition"),
+        Some("check_system_prompt") => Ok("adapter local final-provider-byte check"),
         _ => Err("unclassified relay-pi-v1 action"),
     }
 }
@@ -100,6 +102,15 @@ fn expected_keys(id: &str) -> Result<&'static [&'static str], &'static str> {
         ],
         "forked-session" => &["kind", "receipt", "wire_sha256"],
         "session-delete-idempotent-and-terminal-step" => &["answer", "subsequent_step_error"],
+        "system-prompt-first-turn" => &[
+            "digest",
+            "force",
+            "managed",
+            "receipt",
+            "skipped",
+            "systemPrompt",
+            "unmanaged",
+        ],
         _ => return Err("unclassified relay-pi-v1 case"),
     })
 }
@@ -137,7 +148,8 @@ fn vectors() -> Vectors {
             "native-cut-applied-and-recovered",
             "tree-branch-switch",
             "forked-session",
-            "session-delete-idempotent-and-terminal-step"
+            "session-delete-idempotent-and-terminal-step",
+            "system-prompt-first-turn"
         ],
         "the cases are one ordered session; their order is part of the contract"
     );
@@ -493,7 +505,7 @@ async fn relay_pi_v1_replays_every_exchange_byte_for_byte() {
         root: root.path(),
     };
     let (mut exchanges, mut module_errors, mut timeouts) = (0, 0, 0);
-    // One relay session for all seven cases, in file order: they share one Magic Context store.
+    // One relay session for all eight cases, in file order: they share one Magic Context store.
     for case in &vectors.cases {
         for (index, step) in case.steps.iter().enumerate() {
             eprintln!(
@@ -551,10 +563,12 @@ async fn relay_pi_v1_replays_every_exchange_byte_for_byte() {
     assert_eq!((exchanges, module_errors, timeouts), (EXCHANGES, 2, 1));
     // Replay the deleted conversation's original declare/setup once more. The
     // module must not tombstone its relay; MC owns fresh conversation creation.
-    for (i, exchange) in vectors.cases.last().unwrap().steps[1].exchanges[..2]
+    let deleted = vectors
+        .cases
         .iter()
-        .enumerate()
-    {
+        .find(|case| case.id == "session-delete-idempotent-and-terminal-step")
+        .unwrap();
+    for (i, exchange) in deleted.steps[1].exchanges[..2].iter().enumerate() {
         fake.push(scripted(exchange));
         let reply = endpoint
             .send(

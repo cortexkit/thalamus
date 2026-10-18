@@ -4,14 +4,14 @@ import { pathToFileURL } from "node:url";
 import { failure } from "./transport.mjs";
 import { bridgeTransport } from "./mc-relay.mjs";
 import { createJournalOwner } from "./journal.mjs";
-import { providerResponseFact, systemPromptFact } from "./mc-host-facts.mjs";
+import { providerResponseFact } from "./mc-host-facts.mjs";
 import { advanceMarker } from "./mc-marker.mjs";
 import { requestMaterial } from "./mc-material.mjs";
 
 // Outer bound on one Magic Context pass. Magic Context's own budgets are shorter (5 s for an
 // ordinary step, 30 s for bootstrap or rebuild); this only catches a pass that never settles.
 export const STEP_WATCHDOG_MS = 30_000;
-export const ADAPTER_METHODS = Object.freeze(["run", "isFallbackAdmissible", "completeRequest", "receipt", "onSessionDeleted", "dispose"]);
+export const ADAPTER_METHODS = Object.freeze(["systemPrompt", "checkSystemPrompt", "clearSystemPrompt", "run", "isFallbackAdmissible", "completeRequest", "receipt", "onSessionDeleted", "dispose"]);
 // Assistant stop reasons that end a provider response normally. Pi's AI layer turns a failed
 // HTTP exchange or broken stream into `error`, and a cancelled one into `aborted`.
 const CLEAN_STOPS = new Set(["stop", "toolUse", "length"]);
@@ -202,8 +202,9 @@ function interrupted(signal) {
  * caller aborts the step; any other pass failure may still send the raw history, but only when
  * Magic Context admits that fallback.
  *
- * After a pass publishes a request, `dispatched` sees the body Pi sends for it: it reports the
- * body's system strings as a host fact and asks Magic Context to move Pi's native compaction
+ * Before a run, `prepareSystemPrompt` installs MC's receipt-free guidance. Each dispatch must
+ * check the actual provider bytes, never the cached expected prompt. After a pass publishes a
+ * request, `dispatched` asks Magic Context to move Pi's native compaction
  * boundary with the body's system and tool material. `complete` sees the assistant message Pi
  * finishes for it: a cleanly finished response is recorded as delivered, the provider's
  * outcome and meters are reported as a host fact, and a successful response's meters are bound
@@ -241,6 +242,47 @@ export function piMagicContextLane(adapter, journal, { pi, report = () => {}, no
   const can = (method) => typeof adapter[method] === "function";
   return {
     currentSignal: () => signal,
+    prepareSystemPrompt(sessionId, event, ctx) {
+      return serial(async () => {
+        let prepared;
+        try {
+          prepared = await adapter.systemPrompt({
+            sessionId,
+            systemPrompt: event.systemPrompt,
+            systemPromptOptions: event.systemPromptOptions,
+            model: { provider: ctx.model?.provider, id: ctx.model?.id },
+            ...(event.systemPromptOptions?.sections ? { renderSystemPrompt: () => event.systemPrompt } : {}),
+          });
+        } catch {
+          throw failure("system_prompt_prepare_failed");
+        }
+        if (typeof prepared?.systemPrompt !== "string" || typeof prepared.force !== "boolean") {
+          throw failure("magic_context_invalid_system_prompt");
+        }
+        if (prepared.force) return { systemPrompt: prepared.systemPrompt };
+      });
+    },
+    checkSystemPrompt(sessionId, payload, ctx) {
+      const material = requestMaterial(ctx?.model?.api, payload);
+      // Pi's supported provider emits exactly one system/developer string. Do not join parts:
+      // separators would invent bytes the provider never received and could hide a mismatch.
+      if (!material || material.system.length !== 1) throw failure("system_prompt_unavailable");
+      return serial(async () => {
+        let checked;
+        try {
+          checked = await adapter.checkSystemPrompt({ sessionId, systemPrompt: material.system[0] });
+        } catch {
+          throw failure("system_prompt_check_failed");
+        }
+        if (checked?.managed !== true || checked.reason !== undefined) {
+          throw failure(checked?.reason === "system_prompt_mismatch" ? "system_prompt_mismatch" : "system_prompt_not_prepared");
+        }
+      });
+    },
+    clearSystemPrompt(sessionId) {
+      published = null;
+      return serial(() => adapter.clearSystemPrompt(sessionId));
+    },
     // Resolves once every queued adapter call has settled.
     drain: () => tail,
     onSessionDeleted(sessionId) {
@@ -310,8 +352,6 @@ export function piMagicContextLane(adapter, journal, { pi, report = () => {}, no
         // and an entry appended after that would not match the messages that step carries.
         serial(() => advanceMarker(adapter, session, step.receipt, inputs, () => published === step), "magic_context_marker_failed");
       }
-      const fact = material && systemPromptFact(step, material.system, { observedAt: now() });
-      if (fact && can("recordHostFact")) serial(() => adapter.recordHostFact(fact), "magic_context_host_fact_failed");
     },
     // Called with each assistant message Pi finishes. Only a response that ended with a normal
     // stop reason counts as delivered; an errored or aborted one leaves the receipt pending.
@@ -325,8 +365,9 @@ export function piMagicContextLane(adapter, journal, { pi, report = () => {}, no
       }
       const fact = providerResponseFact(step, message, { observedAt: now() });
       if (fact && can("recordHostFact")) serial(() => adapter.recordHostFact(fact), "magic_context_host_fact_failed");
-      // Fallback admission may reuse these meters only for the exact messages and envelope
-      // they measured (MC f76234b8 fallback-admissibility.ts:39-66).
+      // Different messages or system/tool bytes can have a different token cost, so fallback
+      // admission may reuse these meters only for the exact messages and envelope they measured
+      // (MC 8abe83a2 fallback-admissibility.ts:39-66).
       const usage = fact?.outcome === "success" ? fact.usage : undefined;
       if (clean && usage && can("recordProviderUsage")) {
         serial(() => adapter.recordProviderUsage(session, {

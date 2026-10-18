@@ -347,6 +347,7 @@ test("a supplied Magic Context lane publishes its view and its failure aborts", 
   let fail = false;
   const disposed = [];
   const lane = {
+    async prepareSystemPrompt() {}, async checkSystemPrompt() {},
     async transform({ session, messages }) {
       if (fail) throw new Error("PRIVATE_MC_FAILURE");
       return { messages: [{ role: "user", content: `VIEW ${session} ${messages.length}`, timestamp: 2 }] };
