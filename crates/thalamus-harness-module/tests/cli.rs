@@ -84,7 +84,7 @@ fn version_and_migration_chains_are_offline() {
     assert!(output.status.success());
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
-        serde_json::json!({"harness_ledger":5,"harness_ui":1,"harness_user_bridge":1})
+        serde_json::json!({"harness_delete":1,"harness_ledger":5,"harness_ui":1,"harness_user_bridge":1})
     );
 }
 

@@ -218,6 +218,22 @@ impl Bridge {
         dreamer: Option<Arc<crate::mc_dreamer::Journal>>,
     ) -> Result<Self, Error> {
         let mc_relay = crate::mc_relay::Relay::configured(config)?;
+        Self::with_relay(health, mc_relay, ui, historian, dreamer)
+    }
+    #[cfg(test)]
+    pub(crate) fn with_relay_for_tests(
+        health: Arc<Health>,
+        relay: Arc<crate::mc_relay::Relay>,
+    ) -> Result<Self, Error> {
+        Self::with_relay(health, relay, None, None, None)
+    }
+    fn with_relay(
+        health: Arc<Health>,
+        mc_relay: Arc<crate::mc_relay::Relay>,
+        ui: Option<Arc<crate::mc_ui::Workers>>,
+        historian: Option<Arc<crate::mc_historian::Journal>>,
+        dreamer: Option<Arc<crate::mc_dreamer::Journal>>,
+    ) -> Result<Self, Error> {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
         listener.set_nonblocking(true)?;
         let url = format!("http://{}", listener.local_addr()?);

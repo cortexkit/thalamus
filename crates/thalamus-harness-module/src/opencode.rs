@@ -262,6 +262,7 @@ impl runner::Clock for Clock {
     }
 }
 struct Live {
+    runner_closed: bool,
     host: Host,
     launch: Launch,
     runner: Runner,
@@ -288,6 +289,7 @@ impl Drop for Live {
     }
 }
 type Slot = Arc<Mutex<Option<Live>>>;
+mod delete;
 pub struct Manager {
     pub(crate) session_events: Option<Arc<crate::session_events::Publisher>>,
     config: Config,
@@ -410,6 +412,10 @@ impl Manager {
         store: Option<Arc<cortexkit_store::SqliteStore>>,
     ) -> Result<Self, Error> {
         config.check()?;
+        ledger
+            .lock()
+            .map_err(|_| "ledger mutex poisoned")?
+            .enable_session_deletion()?;
         let session_events = if config.session_events {
             Some(crate::session_events::Publisher::open(
                 store.clone().ok_or("session_events_store_unavailable")?,
@@ -609,12 +615,29 @@ impl Manager {
                     ));
                 }
             }
-            return self
+            let session = self
                 .claude
                 .as_ref()
                 .ok_or(Refusal::NoAdapter)?
                 .open(caller, options, self.native_provider.clone())
-                .await;
+                .await?;
+            self.ledger
+                .lock()
+                .map_err(|_| Refusal::TransportUnavailable)?
+                .remember_session(
+                    caller,
+                    &session.id,
+                    &Some(delete::StoredSession {
+                        session: session.clone(),
+                        project_root: options.project_root.unwrap_or(&self.root).to_owned(),
+                        scope: options.scope.cloned(),
+                        lane: "claude_code".into(),
+                        mc_active: false,
+                        path: PathBuf::new(),
+                    }),
+                )
+                .map_err(|_| Refusal::TransportUnavailable)?;
+            return Ok(session);
         }
         if let Some(claude) = &self.claude {
             if claude.owns(caller).await {
@@ -896,32 +919,30 @@ impl Manager {
                 self.bridge.revoke(&launch);
                 return Err(Refusal::NoAdapter);
             }
-            let result = host::start_managed(
-                host::HostConfig {
-                    executable: executable.clone(),
-                    state_dir: self.root.join(&name),
-                    inventory_dir: self.root.join("hosts"),
+            let host_config = host::HostConfig {
+                executable: executable.clone(),
+                state_dir: self.root.join(&name),
+                inventory_dir: self.root.join("hosts"),
+            };
+            let bridge_config = host::BridgeLaunch {
+                plugin: plugin.clone(),
+                url: self.bridge.url.clone(),
+                token: launch.token.clone(),
+                providers: {
+                    let mut providers = providers.clone();
+                    if let Some(model) = &effective_model {
+                        providers["model"] = json!(format!("{}/{}", model.provider, model.id));
+                    }
+                    providers
                 },
-                host::BridgeLaunch {
-                    plugin: plugin.clone(),
-                    url: self.bridge.url.clone(),
-                    token: launch.token.clone(),
-                    providers: {
-                        let mut providers = providers.clone();
-                        if let Some(model) = &effective_model {
-                            providers["model"] = json!(format!("{}/{}", model.provider, model.id));
-                        }
-                        providers
-                    },
-                    magic_context,
-                    native_tools: offered,
-                    mc_ui: self.config.mc_ui.enabled,
-                    mc_dreamer: self.config.mc_dreamer && self.config.magic_context.enabled,
-                    disabled_builtins: Vec::new(),
-                    own_compaction: false,
-                },
-            )
-            .await;
+                magic_context: magic_context.clone(),
+                native_tools: offered,
+                mc_ui: self.config.mc_ui.enabled,
+                mc_dreamer: self.config.mc_dreamer && self.config.magic_context.enabled,
+                disabled_builtins: Vec::new(),
+                own_compaction: false,
+            };
+            let result = host::start_managed(host_config, bridge_config).await;
             let mut host = match result {
                 Ok(host) => host,
                 Err(error) => {
@@ -1016,6 +1037,23 @@ impl Manager {
         self.health.host_for(caller, None);
         match opened {
             Ok(session) => {
+                let stored = delete::StoredSession {
+                    session: session.clone(),
+                    project_root: project_root.unwrap_or(&self.root).to_owned(),
+                    scope: scope.cloned(),
+                    lane: lane.name().into(),
+                    mc_active: magic_context.is_some(),
+                    path: if lane == Lane::Pi {
+                        self.root.join("pi-sessions").join(&name)
+                    } else {
+                        self.root.join(&name)
+                    },
+                };
+                self.ledger
+                    .lock()
+                    .map_err(|_| Refusal::TransportUnavailable)?
+                    .remember_session(caller, &session.id, &Some(stored))
+                    .map_err(|_| Refusal::TransportUnavailable)?;
                 if let Some(root) = project_root.and_then(std::path::Path::to_str) {
                     let record = thalamus_harness::agent_data::SessionRecord {
                         harness: session.host.harness,
@@ -1105,6 +1143,7 @@ impl Manager {
                     }
                 });
                 *live = Some(Live {
+                    runner_closed: false,
                     host,
                     launch,
                     runner,
@@ -1239,16 +1278,26 @@ impl Manager {
         if slot.as_ref().is_none_or(|live| live.session.id != *session) {
             return Err(CloseSessionError::NotAdmitted);
         }
-        let mut live = slot.take().ok_or(CloseSessionError::NotAdmitted)?;
+        self.close_locked(caller, &mut slot).await
+    }
+    async fn close_locked(
+        &self,
+        caller: &str,
+        slot: &mut Option<Live>,
+    ) -> Result<(), CloseSessionError> {
+        let live = slot.as_mut().ok_or(CloseSessionError::NotAdmitted)?;
         self.health.native_tools_closed(caller);
         self.health.session_closed(caller);
         self.bridge.close_launch(&live.launch).await;
-        let closed = live.runner.close_session(&live.session).await;
+        if !live.runner_closed {
+            live.runner.close_session(&live.session).await?;
+            live.runner_closed = true;
+        }
         live.host
             .shutdown()
             .await
             .map_err(|_| CloseSessionError::TransportUnavailable)?;
-        closed?;
+        slot.take();
         Ok(())
     }
     pub async fn admitted_count(&self) -> usize {

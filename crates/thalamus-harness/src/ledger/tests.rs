@@ -1249,3 +1249,141 @@ fn callback_failure_rolls_back_the_receipt_in_the_fenced_store() {
     ));
     assert_eq!(snapshot(&ledger.store), before);
 }
+
+#[test]
+fn delete_namespace_does_not_raise_the_rollback_ledger_chain() {
+    let mut store = scratch_store();
+    store
+        .migrate(delete::NAMESPACE, delete::MIGRATIONS)
+        .unwrap();
+    // Ledger::open applies only the existing ledger chain, as a rollback build would.
+    let ledger = open(&mut store);
+    assert!(ledger
+        .session_receipts(&SessionId("s".into()))
+        .unwrap()
+        .is_empty());
+    assert_eq!(MIGRATION_VERSION, 5);
+}
+
+#[test]
+fn remember_session_is_immutable_and_owner_filtered_including_tombstones() {
+    let mut store = scratch_store();
+    let mut ledger = open(&mut store);
+    ledger.enable_session_deletion().unwrap();
+    ledger.enable_session_deletion().unwrap();
+    let session = SessionId("s".into());
+    ledger
+        .remember_session("owner", &session, &Some("original"))
+        .unwrap();
+    ledger
+        .remember_session("other", &session, &Some("replacement"))
+        .unwrap();
+    assert!(ledger
+        .managed_sessions::<Option<String>>("other")
+        .unwrap()
+        .is_empty());
+    let rows = ledger.managed_sessions::<Option<String>>("owner").unwrap();
+    assert_eq!(rows[0].metadata.as_deref(), Some("original"));
+    assert!(!rows[0].deleting);
+    assert!(ledger.begin_session_deletion("other", &session).is_err());
+    ledger.begin_session_deletion("owner", &session).unwrap();
+    assert!(ledger.finish_deletion_step("owner", &session, 2).is_err());
+    for step in 1..=3 {
+        ledger
+            .finish_deletion_step("owner", &session, step)
+            .unwrap();
+    }
+    let rows = ledger.managed_sessions::<Option<String>>("owner").unwrap();
+    assert_eq!(rows[0].completed, 3);
+    assert_eq!(rows[0].metadata, None);
+    assert!(rows[0].deleting);
+    assert!(ledger
+        .managed_sessions::<Option<String>>("other")
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn forget_session_preserves_outbox_and_refusal_audit() {
+    let mut store = scratch_store();
+    let mut ledger = open(&mut store);
+    ledger.enable_session_deletion().unwrap();
+    let session = SessionId("s".into());
+    ledger
+        .remember_session("owner", &session, &Some("metadata"))
+        .unwrap();
+    ledger.accept(request("retired"), Timestamp(0)).unwrap();
+    ledger
+        .transition(&DeliveryId("retired".into()), not_sent(), Timestamp(1))
+        .unwrap();
+    let callback = ledger.pending_callbacks().unwrap().remove(0);
+    ledger
+        .stop_callback(&callback, "refused", Timestamp(2))
+        .unwrap();
+    ledger
+        .save_adapter_checkpoint("pi", &session, &"checkpoint")
+        .unwrap();
+    ledger.begin_session_deletion("owner", &session).unwrap();
+    for step in 1..=3 {
+        ledger
+            .finish_deletion_step("owner", &session, step)
+            .unwrap();
+    }
+    assert!(ledger.session_receipts(&session).unwrap().is_empty());
+    assert_eq!(
+        ledger.adapter_checkpoint::<String>("pi", &session).unwrap(),
+        None
+    );
+    store
+        .with_conn(|c| {
+            assert_eq!(
+                c.query_row("SELECT count(*) FROM harness_outbox", [], |r| r
+                    .get::<_, u32>(0))?,
+                1
+            );
+            assert_eq!(
+                c.query_row("SELECT count(*) FROM harness_callback_refusal", [], |r| r
+                    .get::<_, u32>(
+                    0
+                ))?,
+                1
+            );
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn deletion_respects_agent_data_fences_and_namespace_ahead() {
+    let mut store = scratch_store();
+    let mut ledger = open(&mut store);
+    ledger.enable_session_deletion().unwrap();
+    let session = SessionId("s".into());
+    ledger
+        .remember_session("owner", &session, &Some("metadata"))
+        .unwrap();
+    store
+        .with_conn(|c| {
+            c.execute(
+                "INSERT INTO harness_agent_fence VALUES ('s','cut','holder')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(ledger.begin_session_deletion("owner", &session).is_err());
+    assert!(ledger.finish_deletion_step("owner", &session, 1).is_err());
+    store
+        .migrate(
+            delete::NAMESPACE,
+            &[
+                delete::MIGRATIONS[0],
+                cortexkit_store::Migration {
+                    version: 2,
+                    statements: "SELECT 1;",
+                },
+            ],
+        )
+        .unwrap();
+    assert!(ledger.enable_session_deletion().is_err());
+}

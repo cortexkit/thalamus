@@ -86,6 +86,9 @@ pub(crate) fn manifest_declaring(
                     name: "harness.close".into(), kind: ManagementOperationKind::Mutate, description: None,
                 },
                 ManagementOperation {
+                    name: "harness.delete".into(), kind: ManagementOperationKind::Mutate, description: None,
+                },
+                ManagementOperation {
                     name: "harness.interrupt".into(), kind: ManagementOperationKind::Mutate, description: None,
                 },
                 ManagementOperation {

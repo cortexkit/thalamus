@@ -10289,3 +10289,84 @@ command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{tes
 test_count_pattern = "# tests {count}\n# suites"
 expect_red = ["MC system_prompt_mismatch is never success"]
 timeout_s = 30
+
+[[control]]
+id = "harness-delete-mc-before-host-history"
+guards = "Host history is never deleted after Magic Context state deletion fails."
+file = "crates/thalamus-harness-module/src/opencode/delete.rs"
+old = "let outcome = if !reply.ok {"
+new = "let outcome = if false { /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/opencode/delete/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["opencode::delete::tests::ordering_stops_host_history_when_mc_fails"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "harness-delete-idempotent-durable-repeat"
+guards = "A completed retirement returns three already_gone steps without replaying external effects."
+file = "crates/thalamus-harness-module/src/opencode/delete.rs"
+old = "} else if row.completed >= step {"
+new = "} else if row.completed == 2 && step <= 2 { /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/opencode/delete/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["opencode::delete::tests::idempotent_repeat_survives_reopening_the_ledger"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "harness-delete-resume-first-incomplete"
+guards = "A partial retirement resumes at the first incomplete step without repeating MC deletion."
+file = "crates/thalamus-harness-module/src/opencode/delete.rs"
+old = "} else if row.completed >= step {"
+new = "} else if row.completed == 3 { /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/opencode/delete/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["opencode::delete::tests::resume_from_first_incomplete_after_history_failure"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "harness-close-preserves-resumable-state"
+guards = "Close must not begin permanent retirement or delete resumable host and Magic Context state."
+file = "crates/thalamus-harness-module/src/opencode.rs"
+old = '''self.bridge.close_launch(&live.launch).await;
+        if !live.runner_closed {'''
+new = '''let relay = self.bridge.mc_relay_session(live.scope.clone(), live.project_root.clone().unwrap_or_else(|| self.root.clone()), live.lane.mc_binding().0.into());
+        let _ = relay.delete_state(&live.session.native_id.0).await; /* NON-VACUITY BREAK */
+        relay.close();
+        self.bridge.close_launch(&live.launch).await;
+        if !live.runner_closed {'''
+test_file = "crates/thalamus-harness-module/src/opencode_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["opencode::tests::close_stays_resumable_without_permanent_deletion"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "harness-delete-never-restarts-host"
+guards = "Deleting a closed session erases its private state without invoking the host executable again."
+file = "crates/thalamus-harness-module/src/opencode/delete.rs"
+old = "let root = self.root.clone();"
+new = '''let _ = tokio::process::Command::new(&self.config.executable).arg("--version").output().await; /* NON-VACUITY BREAK */
+        let root = self.root.clone();'''
+test_file = "crates/thalamus-harness-module/src/opencode_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["opencode::tests::delete_closed_private_history_never_restarts_a_host"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800

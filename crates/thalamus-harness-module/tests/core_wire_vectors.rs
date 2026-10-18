@@ -735,3 +735,64 @@ async fn native_scope_unreachable_reply_vectors_skip_denied_providers() {
         REFUSAL_NATIVE_SCOPE_UNSERVED
     );
 }
+
+const DELETE: &[u8] = br#"{"method":"harness.delete","params":{"session":"session-vector"}}"#;
+const DELETE_OK: &[u8] = br#"{"result":{"ok":true,"session":"session-vector","steps":[{"result":"not_applicable","step":"mc_state"},{"result":"deleted","step":"host_history"},{"result":"deleted","step":"module_record"}]}}"#;
+const DELETE_REPEAT: &[u8] = br#"{"result":{"ok":true,"session":"session-vector","steps":[{"result":"already_gone","step":"mc_state"},{"result":"already_gone","step":"host_history"},{"result":"already_gone","step":"module_record"}]}}"#;
+const DELETE_MC_FAILED: &[u8] = br#"{"result":{"ok":false,"session":"session-vector","steps":[{"code":"mc_delete_failed","result":"failed","step":"mc_state"},{"result":"not_attempted","step":"host_history"},{"result":"not_attempted","step":"module_record"}]}}"#;
+const DELETE_UNKNOWN: &[u8] = br#"{"result":{"error":"not_admitted","ok":false}}"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delete_request_and_step_replies_are_the_module_frame_bytes() {
+    let decoded: Request = serde_json::from_slice(DELETE).unwrap();
+    let Request::Delete { params } = decoded else {
+        panic!("not delete")
+    };
+    assert_eq!(params.session.0, "session-vector");
+    assert_eq!(
+        serde_json::to_vec(&json!({"method":"harness.delete","params":{"session":params.session}}))
+            .unwrap(),
+        DELETE
+    );
+    for mc_active in [false, true] {
+        let root = Scratch(scratch::scratch("delete-wire"));
+        let ledger = ledger("delete-wire");
+        let manager = manager(&root.0, fake_config(&root.0), ledger.clone());
+        let _stopping = Stopping(manager.clone());
+        let mut connection = Connection::start(ledger.clone(), Some(manager));
+        connection.bind().await;
+        assert_eq!(connection.send(DELETE).await, DELETE_UNKNOWN);
+        let path = root.0.join("pi-sessions").join("launch-vector");
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(
+            path.join("journal.jsonl"),
+            "{\"type\":\"session\",\"id\":\"pi-vector\"}\n",
+        )
+        .unwrap();
+        let owner =
+            json!({"scope":{"id":"scope_vectors"},"principal":{"kind":"direct"}}).to_string();
+        ledger.lock().unwrap().remember_session(&owner, &SessionId("session-vector".into()), &json!({
+            "session":{"id":"session-vector","native_id":"pi-vector","host":{"id":"launch-vector","harness":"pi"}},
+            "project_root":root.0,"scope":null,"lane":"pi","mc_active":mc_active,"path":path
+        })).unwrap();
+        let reply = connection.send(DELETE).await;
+        assert_eq!(
+            reply,
+            if mc_active {
+                DELETE_MC_FAILED
+            } else {
+                DELETE_OK
+            }
+        );
+        assert_eq!(
+            connection.send(DELETE).await,
+            if mc_active {
+                DELETE_MC_FAILED
+            } else {
+                DELETE_REPEAT
+            }
+        );
+        assert_eq!(path.join("journal.jsonl").exists(), mc_active);
+        connection.stop().await;
+    }
+}

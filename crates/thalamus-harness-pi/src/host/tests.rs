@@ -1366,3 +1366,34 @@ async fn live_owner(spec: OsString) {
         tokio::time::sleep(Duration::from_secs(3600)).await;
     }
 }
+
+#[test]
+fn permanent_history_delete_is_scoped_and_repeatable() {
+    let root = tempfile::tempdir().unwrap();
+    let own = root.path().join("own.jsonl");
+    let other = root.path().join("other.jsonl");
+    fs::write(
+        &own,
+        "{\"type\":\"session\",\"id\":\"own\"}\n{\"type\":\"message\"}\n",
+    )
+    .unwrap();
+    fs::write(&other, "{\"type\":\"session\",\"id\":\"other\"}\n").unwrap();
+    assert!(delete_session_history(root.path(), "own").unwrap());
+    assert!(!own.exists());
+    assert!(other.exists());
+    assert!(!delete_session_history(root.path(), "own").unwrap());
+    fs::write(root.path().join("broken.jsonl"), "not a header").unwrap();
+    assert!(delete_session_history(root.path(), "own").is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn permanent_history_delete_never_follows_journal_symlinks() {
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let journal = outside.path().join("journal.jsonl");
+    fs::write(&journal, "{\"type\":\"session\",\"id\":\"own\"}\n").unwrap();
+    std::os::unix::fs::symlink(&journal, root.path().join("linked.jsonl")).unwrap();
+    assert!(delete_session_history(root.path(), "own").is_err());
+    assert!(journal.exists());
+}

@@ -95,6 +95,14 @@ class RollbackFloorCheck(unittest.TestCase):
         self.assertEqual(code, 1, out)
         self.assertIn("mid: staged build migrates 4 -> 5", out)
 
+    def test_harness_delete_namespace_is_ignored_by_rollback(self) -> None:
+        store = self.store({"harness_ledger": 5, "harness_delete": 1})
+        staged = self.binary("staged-harness", {"harness_ledger": 5, "harness_delete": 1})
+        rollback = self.binary("rollback-harness", {"harness_ledger": 5})
+        code, out = self.run_probe("--staged", staged, "--rollback", rollback, "--store", store)
+        self.assertEqual(code, 0, out)
+        self.assertIn("harness_delete", out)
+
     def test_old_rollback_falls_back_to_the_store_and_still_refuses(self) -> None:
         store = self.store(self.PRODUCTION)
         staged = self.binary("staged", {"mid": 5, "deferred_commands": 2, "descent_edges": 1})

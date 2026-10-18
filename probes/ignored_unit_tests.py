@@ -56,6 +56,9 @@ CORPUS_REPLAYS = {
 # run by hand on a machine that has the program, and their fake-backed siblings are the
 # CI gate. Kept apart from CORPUS_REPLAYS because what they need is different.
 LOCAL_HOST_BINARY = {
+    # THALAMUS_OPENCODE_BIN (1.18.35): private server close and deletion of its owned
+    # state, no prompts, operator database, provider credentials, or model requests.
+    "thalamus-harness-module opencode::tests::real_private_host_close_delete",
     # THALAMUS_OMP_BIN names private OMP 18.11.1 dist/cli.js; THALAMUS_BUN_BIN names
     # Bun 1.4.2. Empty private HOME/cwd, no tools, loopback fake model; never user quota.
     "thalamus-harness-omp host::tests::real_omp_private_host",

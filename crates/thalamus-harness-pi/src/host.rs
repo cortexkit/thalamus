@@ -1160,6 +1160,38 @@ fn session_headers(session_dir: &Path, session_id: &str) -> Result<Vec<Option<St
     Ok(found)
 }
 
+/// Remove the stopped session's journals from its module-private session directory.
+/// Never follows symlinks or treats an unreadable journal as proof of absence.
+pub fn delete_session_history(session_dir: &Path, session_id: &str) -> Result<bool, HostError> {
+    let metadata = match fs::symlink_metadata(session_dir) {
+        Ok(metadata) => metadata,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Err(HostError::InvalidLaunch("invalid session directory".into()));
+    }
+    let mut deleted = false;
+    for entry in fs::read_dir(session_dir)? {
+        let path = entry?.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("jsonl") {
+            continue;
+        }
+        let metadata = fs::symlink_metadata(&path)?;
+        if !metadata.is_file() || metadata.file_type().is_symlink() {
+            return Err(HostError::InvalidLaunch("invalid session journal".into()));
+        }
+        let header = read_session_header(&path)
+            .ok_or_else(|| HostError::InvalidLaunch("unreadable session journal".into()))?;
+        if header["id"].as_str() == Some(session_id) {
+            fs::remove_file(&path)?;
+            deleted = true;
+        }
+    }
+    fs::File::open(session_dir)?.sync_all()?;
+    Ok(deleted)
+}
+
 fn read_session_header(path: &Path) -> Option<serde_json::Value> {
     let file = fs::File::open(path).ok()?;
     let mut reader = io::BufReader::new(file.take(SESSION_HEADER_SCAN_BYTES));

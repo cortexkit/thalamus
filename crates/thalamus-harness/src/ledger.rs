@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
+pub mod delete;
+
 pub const HARNESS_LEDGER_NAMESPACE: &str = "harness_ledger";
 pub const MIGRATION_VERSION: u32 = 5;
 pub const MIGRATIONS: &[Migration] = &[Migration {

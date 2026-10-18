@@ -1144,3 +1144,48 @@ fn a_newer_user_bridge_schema_is_refused_by_name() {
         "harness_user_bridge_schema_ahead"
     );
 }
+
+#[tokio::test]
+async fn permanent_delete_refuses_operator_history_without_leaking_enrollment() {
+    let root = Scratch(scratch::scratch("user-delete-refused"));
+    let manager = manager(&root.0, user_config(&root.0));
+    assert_eq!(
+        op(
+            &manager,
+            Some(prefrontal()),
+            "harness.user_session.enroll",
+            enroll_params("operator-session", &root.0, "agent")
+        )
+        .await["ok"],
+        true
+    );
+    let params = json!({"session":"operator-session"});
+    assert_eq!(
+        op(
+            &manager,
+            Some(prefrontal()),
+            "harness.delete",
+            params.clone()
+        )
+        .await,
+        json!({"ok":false,"error":"unsupported_user_session"})
+    );
+    assert_eq!(
+        op(&manager, None, "harness.delete", params).await,
+        json!({"ok":false,"error":"not_admitted"})
+    );
+    assert_eq!(
+        op(
+            &manager,
+            Some(prefrontal()),
+            "harness.user_session.list",
+            json!({})
+        )
+        .await["sessions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    manager.shutdown().await;
+}

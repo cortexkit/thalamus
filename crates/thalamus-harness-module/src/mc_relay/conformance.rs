@@ -246,3 +246,104 @@ fn conformance_rejects_unhandled_steps() {
     assert!(action_owner(&serde_json::json!({"kind":"restart","target":"unknown"})).is_err());
     assert!(snapshot_requirements(&serde_json::json!({"new_expectation":true})).is_err());
 }
+
+#[tokio::test]
+async fn rust_delete_sender_replays_both_pinned_adapter_vectors() {
+    struct Script {
+        exchanges: std::sync::Mutex<std::collections::VecDeque<(Vec<u8>, Vec<u8>)>>,
+    }
+    #[async_trait]
+    impl Provider for Script {
+        async fn open(
+            &self,
+            _: &SessionScope,
+            _: &std::path::Path,
+            _: &str,
+            _: &str,
+        ) -> Result<Arc<dyn Route>, Failure> {
+            unreachable!("the conformance route is pre-bound")
+        }
+    }
+    #[async_trait]
+    impl Route for Script {
+        async fn request(&self, bytes: Vec<u8>) -> Result<Reply, Failure> {
+            let (request, reply) = self
+                .exchanges
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected delete");
+            assert_eq!(bytes, request, "Rust must send the adapter's exact bytes");
+            Ok(Reply::Answer(reply))
+        }
+        fn close(&self) {}
+    }
+    for (harness, source) in [
+        (
+            "opencode",
+            include_str!("../../testdata/mc-relay-v1/relay-v1.json"),
+        ),
+        (
+            "pi",
+            include_str!("../../testdata/mc-relay-pi-v1/relay-pi-v1.json"),
+        ),
+    ] {
+        let vectors: Value = serde_json::from_str(source).unwrap();
+        let exchanges: Vec<_> = vectors["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|case| case["steps"].as_array().unwrap())
+            .filter(|step| step["action"]["kind"] == "delete")
+            .flat_map(|step| step["exchanges"].as_array().unwrap())
+            .collect();
+        assert_eq!(exchanges.len(), 2);
+        let script = Arc::new(Script {
+            exchanges: std::sync::Mutex::new(
+                exchanges
+                    .iter()
+                    .map(|e| {
+                        (
+                            e["request_bytes"].as_str().unwrap().as_bytes().to_vec(),
+                            e["answer_bytes"].as_str().unwrap().as_bytes().to_vec(),
+                        )
+                    })
+                    .collect(),
+            ),
+        });
+        let relay = Relay::new(Some(script.clone()), 1);
+        let session = relay.session(Some(scope()), "/relay-test".into(), harness.into());
+        *session.route.lock().await = Some(script.clone());
+        for exchange in exchanges {
+            let request: Value =
+                serde_json::from_str(exchange["request_bytes"].as_str().unwrap()).unwrap();
+            session
+                .delete_state(request["params"]["session"].as_str().unwrap())
+                .await
+                .unwrap();
+        }
+        assert!(script.exchanges.lock().unwrap().is_empty());
+        session.close();
+    }
+}
+
+#[tokio::test]
+async fn deletion_rejects_errors_malformed_answers_and_missing_scope() {
+    for delivery in [
+        Delivery::Answer(b"{}".to_vec()),
+        Delivery::Module(b"secret upstream error".to_vec()),
+        Delivery::Lost,
+    ] {
+        let fake = Fake::new([delivery]);
+        let bound = session(&fake.relay(GLOBAL_LIMIT), true);
+        assert_eq!(bound.delete_state("session").await, Err("mc_delete_failed"));
+        bound.close();
+    }
+    let fake = Fake::new([]);
+    let unscoped = session(&fake.relay(GLOBAL_LIMIT), false);
+    assert_eq!(
+        unscoped.delete_state("session").await,
+        Err("mc_delete_failed")
+    );
+    assert_eq!(fake.opens.load(Ordering::SeqCst), 0);
+}

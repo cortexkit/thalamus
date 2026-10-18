@@ -1,3 +1,4 @@
+use super::delete;
 use super::*;
 #[path = "mc_dreamer/live.rs"]
 mod dreamer_live;
@@ -151,7 +152,11 @@ async fn ui_uses_existing_leased_store_without_creating_another_database() {
         .unwrap();
     assert_eq!(
         namespaces,
-        vec![("harness_ledger".into(), 5), ("harness_ui".into(), 1)],
+        vec![
+            ("harness_delete".into(), 1),
+            ("harness_ledger".into(), 5),
+            ("harness_ui".into(), 1)
+        ],
         "UI migrations were not applied to the existing module store"
     );
     assert_eq!(
@@ -1861,4 +1866,364 @@ async fn native_open_reports_and_freezes_scope_unreachable_providers() {
     .unwrap();
     assert_eq!(reopened, reply);
     assert_eq!(*owner.targets.lock().unwrap(), targets);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn close_stays_resumable_without_permanent_deletion() {
+    use crate::mc_relay::{Failure, Provider, Relay, Reply, Route};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    #[derive(Clone)]
+    struct Mc(Arc<AtomicUsize>);
+    #[async_trait]
+    impl Provider for Mc {
+        async fn open(
+            &self,
+            _: &crate::management::SessionScope,
+            _: &std::path::Path,
+            harness: &str,
+            session: &str,
+        ) -> Result<Arc<dyn Route>, Failure> {
+            assert_eq!((harness, session), ("opencode", "ses_fake"));
+            Ok(Arc::new(self.clone()))
+        }
+    }
+    #[async_trait]
+    impl Route for Mc {
+        async fn request(&self, bytes: Vec<u8>) -> Result<Reply, Failure> {
+            assert_eq!(bytes, br#"{"method":"compaction.delete","params":{"session":"ses_fake","harness":"opencode"}}"#);
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(Reply::Answer(br#"{"answer":"deleted"}"#.to_vec()))
+        }
+        fn close(&self) {}
+    }
+    let root = Scratch(scratch::scratch("close-resumable"));
+    let (_, ledger) = open(&root.0.join("ledger.db"));
+    let mut config = fake_config(&root.0, true);
+    let host_runner = root.0.join("host-runner.js");
+    fs::write(&host_runner, "").unwrap();
+    config.magic_context = MagicContextConfig {
+        enabled: true,
+        host_runner: Some(host_runner),
+        project_root: Some(root.0.clone()),
+        connection_file: Some(root.0.join("subc.json")),
+        storage_dir: Some(root.0.join("mc")),
+        config_path: Some(root.0.join("mc.json")),
+    };
+    config.mc_relay = crate::mc_relay::Config {
+        enabled: true,
+        connection_file: Some(root.0.join("subc.json")),
+    };
+    fs::write(
+        root.0.join("options.json"),
+        r#"{"bridge":true,"mc_ready":true}"#,
+    )
+    .unwrap();
+    let mc_calls = Arc::new(AtomicUsize::new(0));
+    let health = Arc::new(Health::default());
+    let mut manager = Manager::new(
+        config,
+        root.0.clone(),
+        ledger.clone(),
+        Arc::new(Core(Default::default())),
+        health.clone(),
+    )
+    .unwrap();
+    manager.bridge = Bridge::with_relay_for_tests(
+        health,
+        Relay::new(
+            Some(Arc::new(Mc(mc_calls.clone()))),
+            crate::mc_relay::GLOBAL_LIMIT,
+        ),
+    )
+    .unwrap();
+    let manager = Managed::new(manager);
+    let scope =
+        serde_json::from_value(json!({"owner":"reserved:prefrontal-core","ref":"agent","epoch":1}))
+            .unwrap();
+    let options = OpenOptions {
+        project_root: Some(&root.0),
+        scope: Some(&scope),
+        requires_magic_context: true,
+        ..Default::default()
+    };
+    let session = manager.open_session("owner", options).await.unwrap();
+    let path = root.0.join(&session.host.id.0);
+    let history = r#"[{"info":{"id":"retained-user","sessionID":"ses_fake","role":"user"},"parts":[{"id":"text","type":"text","text":"retained history"}]}]"#;
+    fs::write(path.join("history.json"), history).unwrap();
+    manager.close("owner", &session.id).await.unwrap();
+    assert_eq!(
+        mc_calls.load(Ordering::SeqCst),
+        0,
+        "close deleted Magic Context state"
+    );
+    assert_eq!(
+        fs::read_to_string(path.join("history.json")).unwrap(),
+        history
+    );
+    let rows = ledger
+        .lock()
+        .unwrap()
+        .managed_sessions::<Option<delete::StoredSession>>("owner")
+        .unwrap();
+    assert!(!rows[0].deleting);
+    assert!(rows[0].metadata.as_ref().unwrap().mc_active);
+    assert_eq!(rows[0].completed, 0);
+    assert_eq!(
+        manager
+            .open_session(
+                "owner",
+                OpenOptions {
+                    native: Some(&session.native_id),
+                    ..options
+                }
+            )
+            .await
+            .unwrap_err(),
+        Refusal::ResumeUnsupported
+    );
+    assert_eq!(mc_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(manager.delete("owner", &session.id).await["ok"], true);
+    assert_eq!(
+        mc_calls.load(Ordering::SeqCst),
+        1,
+        "permanent delete did not reach the same MC route"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delete_closes_open_session_and_erases_only_its_private_history() {
+    let root = Scratch(scratch::scratch("delete-private"));
+    let (_, ledger) = open(&root.0.join("ledger.db"));
+    let manager = Managed::new(
+        Manager::new(
+            fake_config(&root.0, true),
+            root.0.clone(),
+            ledger.clone(),
+            Arc::new(Core(Default::default())),
+            Arc::new(Health::default()),
+        )
+        .unwrap(),
+    );
+    let session = manager
+        .open_session(
+            "owner",
+            OpenOptions {
+                project_root: Some(&root.0),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        manager.delete("other", &session.id).await,
+        json!({"ok":false,"error":"not_admitted"})
+    );
+    assert_eq!(
+        manager
+            .delete("owner", &SessionId("never-existed".into()))
+            .await,
+        json!({"ok":false,"error":"not_admitted"})
+    );
+    let reply = manager.delete("owner", &session.id).await;
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["steps"][0]["result"], "not_applicable");
+    assert_eq!(reply["steps"][1]["result"], "deleted");
+    assert_eq!(manager.admitted_count().await, 0);
+    assert!(!root.0.join(&session.host.id.0).exists());
+    assert!(root.0.join("ledger.db").exists());
+    assert_eq!(
+        manager.delete("owner", &session.id).await["steps"][2]["result"],
+        "already_gone"
+    );
+    assert_eq!(
+        manager
+            .open_session(
+                "owner",
+                OpenOptions {
+                    native: Some(&session.native_id),
+                    project_root: Some(&root.0),
+                    ..Default::default()
+                }
+            )
+            .await
+            .unwrap_err(),
+        Refusal::ResumeUnsupported
+    );
+    assert!(ledger
+        .lock()
+        .unwrap()
+        .agent_session_records()
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn deletion_refuses_unsupported_harnesses_before_effects() {
+    let root = Scratch(scratch::scratch("delete-unsupported"));
+    let (_, ledger) = open(&root.0.join("ledger.db"));
+    let manager = Managed::new(
+        Manager::new(
+            fake_config(&root.0, false),
+            root.0.clone(),
+            ledger.clone(),
+            Arc::new(Core(Default::default())),
+            Arc::new(Health::default()),
+        )
+        .unwrap(),
+    );
+    for harness in [HarnessIdentity::ClaudeCode, HarnessIdentity::Codex] {
+        let session = SessionHandle {
+            id: SessionId(format!("unsupported-{harness:?}")),
+            native_id: NativeSessionId("external".into()),
+            host: HostHandle {
+                id: HostId("external-host".into()),
+                harness,
+            },
+        };
+        let record = delete::StoredSession {
+            session: session.clone(),
+            project_root: root.0.clone(),
+            scope: None,
+            lane: "unsupported".into(),
+            mc_active: false,
+            path: root.0.clone(),
+        };
+        ledger
+            .lock()
+            .unwrap()
+            .remember_session("owner", &session.id, &Some(record))
+            .unwrap();
+        assert_eq!(
+            manager.delete("owner", &session.id).await,
+            json!({"ok":false,"error":"unsupported_harness"})
+        );
+        assert_eq!(
+            manager.delete("other", &session.id).await,
+            json!({"ok":false,"error":"not_admitted"})
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires THALAMUS_OPENCODE_BIN (OpenCode 1.18.35); private host only, no model calls"]
+async fn real_private_host_close_delete() {
+    let root = Scratch(scratch::scratch("real-delete-private"));
+    let (_, ledger) = open(&root.0.join("ledger.db"));
+    let mut config = fake_config(&root.0, true);
+    config.executable = PathBuf::from(
+        std::env::var_os("THALAMUS_OPENCODE_BIN").expect("THALAMUS_OPENCODE_BIN is required"),
+    );
+    config.plugin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../opencode-plugin/thalamus/index.mjs")
+        .canonicalize()
+        .unwrap();
+    let manager = Managed::new(
+        Manager::new(
+            config,
+            root.0.clone(),
+            ledger,
+            Arc::new(Core(Default::default())),
+            Arc::new(Health::default()),
+        )
+        .unwrap(),
+    );
+    let options = OpenOptions {
+        project_root: Some(&root.0),
+        ..Default::default()
+    };
+    let session = manager.open_session("owner", options).await.unwrap();
+    manager.close("owner", &session.id).await.unwrap();
+    assert!(root.0.join(&session.host.id.0).exists());
+    let reply = manager.delete("owner", &session.id).await;
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["steps"][1]["result"], "deleted");
+    let repeat = manager.delete("owner", &session.id).await;
+    assert_eq!(repeat["ok"], true);
+    assert!(repeat["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|step| step["result"] == "already_gone"));
+    assert!(!root.0.join(&session.host.id.0).exists());
+    assert_eq!(
+        manager
+            .open_session(
+                "owner",
+                OpenOptions {
+                    native: Some(&session.native_id),
+                    ..options
+                }
+            )
+            .await
+            .unwrap_err(),
+        Refusal::ResumeUnsupported
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delete_closed_private_history_never_restarts_a_host() {
+    let root = Scratch(scratch::scratch("delete-without-restart"));
+    let (_, ledger) = open(&root.0.join("ledger.db"));
+    let config = fake_config(&root.0, true);
+    let executable = config.executable.clone();
+    let manager = Managed::new(
+        Manager::new(
+            config,
+            root.0.clone(),
+            ledger,
+            Arc::new(Core(Default::default())),
+            Arc::new(Health::default()),
+        )
+        .unwrap(),
+    );
+    let options = OpenOptions {
+        project_root: Some(&root.0),
+        ..Default::default()
+    };
+    let session = manager.open_session("owner", options).await.unwrap();
+    manager.close("owner", &session.id).await.unwrap();
+    let path = root.0.join(&session.host.id.0);
+    assert!(
+        path.exists(),
+        "close removed private history before permanent deletion"
+    );
+    let outside = root.0.join("operator-sentinel.db");
+    fs::write(&outside, b"unrelated history").unwrap();
+    std::os::unix::fs::symlink(&outside, path.join("outside-link")).unwrap();
+    let restarted = root.0.join("host-restarted");
+    fs::write(
+        &executable,
+        format!(
+            "#!/bin/sh\nprintf restarted > '{}'\nexit 1\n",
+            restarted.display()
+        ),
+    )
+    .unwrap();
+    let reply = manager.delete("owner", &session.id).await;
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert!(
+        !restarted.exists(),
+        "delete restarted or probed a stopped host"
+    );
+    assert!(!path.exists());
+    assert_eq!(fs::read(&outside).unwrap(), b"unrelated history");
+    let repeat = manager.delete("owner", &session.id).await;
+    assert!(repeat["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|s| s["result"] == "already_gone"));
+    assert_eq!(
+        manager
+            .open_session(
+                "owner",
+                OpenOptions {
+                    native: Some(&session.native_id),
+                    ..options
+                }
+            )
+            .await
+            .unwrap_err(),
+        Refusal::ResumeUnsupported
+    );
 }

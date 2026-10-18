@@ -14,6 +14,8 @@ pub enum Request {
     Open { params: OpenParams },
     #[serde(rename = "harness.close")]
     Close { params: SessionParams },
+    #[serde(rename = "harness.delete")]
+    Delete { params: SessionParams },
     #[serde(rename = "harness.interrupt")]
     Interrupt { params: SessionParams },
     #[serde(rename = "harness.deliver")]
@@ -257,7 +259,7 @@ pub struct DeliverRefusal {
 }
 
 pub fn describe() -> serde_json::Value {
-    serde_json::json!({"module_id":MODULE_ID,"contract_version":1,"operations":["harness.describe","harness.open","harness.deliver","harness.close","harness.interrupt"],"adapters":crate::opencode::descriptions(),"admitted_adapters":0,"sessions":[]})
+    serde_json::json!({"module_id":MODULE_ID,"contract_version":1,"operations":["harness.describe","harness.open","harness.deliver","harness.close","harness.delete","harness.interrupt"],"adapters":crate::opencode::descriptions(),"admitted_adapters":0,"sessions":[]})
 }
 
 pub fn dispatch(request: Request, ledger: &SharedLedger) -> Result<serde_json::Value, Error> {
@@ -271,7 +273,7 @@ pub fn dispatch(request: Request, ledger: &SharedLedger) -> Result<serde_json::V
             Err(refusal) => refusal.reply(),
             Ok(_) => serde_json::json!({"ok":false,"error":"no_adapter"}),
         }),
-        Request::Close { .. } | Request::Interrupt { .. } => {
+        Request::Close { .. } | Request::Delete { .. } | Request::Interrupt { .. } => {
             Ok(serde_json::json!({"ok":false,"error":"no_adapter"}))
         }
         Request::Deliver { params } => {
@@ -389,6 +391,18 @@ pub(crate) async fn dispatch_live_scoped(
             Ok(()) => Ok(serde_json::json!({"ok":true})),
             Err(error) => Ok(serde_json::json!({"ok":false,"error":error})),
         },
+        Request::Delete { params } => {
+            // Only the enrollment authority may learn whether an operator session is enrolled.
+            let users = manager.user_session(principal, crate::user_bridge::Op::List);
+            if users["sessions"].as_array().is_some_and(|sessions| {
+                sessions
+                    .iter()
+                    .any(|s| s["session"].as_str() == Some(&params.session.0))
+            }) {
+                return Ok(serde_json::json!({"ok":false,"error":"unsupported_user_session"}));
+            }
+            Ok(manager.delete(caller, &params.session).await)
+        }
         Request::Interrupt { params } => match manager.interrupt(caller, &params.session).await {
             Ok(()) => Ok(serde_json::json!({"ok":true})),
             Err(error) => Ok(serde_json::json!({"ok":false,"error":error})),

@@ -146,6 +146,23 @@ impl Drop for Call<'_> {
     }
 }
 impl Session {
+    /// The adapter's stable permanent-deletion operation uses the same scoped provider route
+    /// as a model step. It removes provider state, not memories or host history.
+    pub(crate) async fn delete_state(&self, native: &str) -> Result<(), &'static str> {
+        let bytes = delete_bytes(native, &self.harness);
+        match self
+            .request(
+                native,
+                &uuid::Uuid::new_v4().to_string(),
+                bytes,
+                Instant::now() + std::time::Duration::from_secs(10),
+            )
+            .await
+        {
+            Ok(Reply::Answer(bytes)) if bytes == br#"{"answer":"deleted"}"# => Ok(()),
+            _ => Err("mc_delete_failed"),
+        }
+    }
     pub fn diagnostics(&self) -> Arc<Diagnostics> {
         self.diagnostics.clone()
     }
@@ -293,6 +310,30 @@ impl Session {
             reply = work => reply,
         }
     }
+}
+
+fn delete_bytes(native: &str, harness: &str) -> Vec<u8> {
+    #[derive(Serialize)]
+    struct Params<'a> {
+        session: &'a str,
+        harness: &'a str,
+    }
+    #[derive(Serialize)]
+    struct Delete<'a> {
+        method: &'static str,
+        params: Params<'a>,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        accept_reply_pages: bool,
+    }
+    serde_json::to_vec(&Delete {
+        method: "compaction.delete",
+        params: Params {
+            session: native,
+            harness,
+        },
+        accept_reply_pages: harness == "pi",
+    })
+    .expect("delete request serializes")
 }
 impl Drop for Session {
     fn drop(&mut self) {
