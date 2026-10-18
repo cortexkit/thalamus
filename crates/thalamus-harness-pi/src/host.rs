@@ -83,6 +83,8 @@ static SPAWN_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Debug)]
 pub struct HostConfig {
+    pub system: Option<String>,
+    pub disabled_builtins: Vec<String>,
     /// The pinned Pi release executable (`…/releases/<version>/node_modules/.bin/pi`). The
     /// operator's `~/.local/bin/pi` launcher re-reads the operator's current version on every
     /// start and exports variables into the operator's install, so it is not the default.
@@ -662,13 +664,26 @@ fn prepare(
     }
     write_private_json(&agent_dir.join("models.json"), &config.models)?;
     write_private_json(&agent_dir.join("settings.json"), &settings_json(&config))?;
-    let arguments = pi_arguments(
+    let mut arguments = pi_arguments(
         &session_dir,
         &session_id,
         &bridge.extension,
         &config.provider,
         &config.model,
     )?;
+    if let Some(system) = &config.system {
+        let path = agent_dir.join("bootstrap-system.md");
+        let mut file = private_file(&path)?;
+        file.write_all(system.as_bytes())?;
+        file.sync_all()?;
+        arguments.extend([
+            "--append-system-prompt".into(),
+            path.to_string_lossy().into_owned(),
+        ]);
+    }
+    if !config.disabled_builtins.is_empty() {
+        arguments.extend(["--exclude-tools".into(), config.disabled_builtins.join(",")]);
+    }
     let env = private_env(&node_dir, &launch_dir)?;
     Ok(Prepared {
         owner,

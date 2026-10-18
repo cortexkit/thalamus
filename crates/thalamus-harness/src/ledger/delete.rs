@@ -18,6 +18,17 @@ pub struct ManagedSession<T> {
 }
 
 impl Ledger {
+    /// Read the immutable owner without decoding a possibly damaged module locator.
+    pub fn managed_session_owner(&self, session: &SessionId) -> Result<Option<String>> {
+        self.read(|c| {
+            Ok(c.query_row(
+                "SELECT owner FROM harness_managed_session WHERE session=?1",
+                [&session.0],
+                |r| r.get(0),
+            )
+            .optional()?)
+        })
+    }
     /// Install retirement tracking in a separate namespace, so older ledger builds still open.
     pub fn enable_session_deletion(&self) -> Result<()> {
         let outcome = self.store.migrate(NAMESPACE, MIGRATIONS)?;

@@ -72,10 +72,25 @@ impl thalamus_harness_pi::runner::Admission for Launch {
 impl Launch {
     pub fn relay_scope(&self, relay: Arc<crate::mc_relay::Session>) {
         let mut state = self.state.lock().expect("bridge state");
+        if let Some(old) = state.mc_relay.take() {
+            old.close();
+        }
         if let Some(ui) = state.ui.take() {
             ui.close();
         }
         state.mc_relay = Some(relay);
+    }
+    pub(crate) async fn native_scope(&self, scope: crate::management::SessionScope) {
+        let lane = self
+            .state
+            .lock()
+            .expect("bridge state")
+            .native_tools
+            .clone();
+        if let Some(lane) = lane {
+            let rebound = lane.rebind(scope).await;
+            self.state.lock().expect("bridge state").native_tools = Some(rebound);
+        }
     }
     pub fn ui_scope(
         &self,

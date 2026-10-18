@@ -26,6 +26,9 @@ use tokio::sync::Mutex;
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    /// Canonical directory boundaries for managed projects; legacy lane roots are fallbacks.
+    #[serde(default)]
+    pub allowed_roots: Vec<PathBuf>,
     /// Publish and retain v1 session events. Disabled unless explicitly enabled.
     #[serde(default)]
     pub session_events: bool,
@@ -178,6 +181,9 @@ impl Config {
         Ok(config)
     }
     fn check(&self) -> Result<(), Error> {
+        if self.allowed_roots.iter().any(|root| !root.is_absolute()) {
+            return Err("allowed_roots must be absolute".into());
+        }
         if self.magic_context.enabled
             && self.opencode2.is_none()
             && !self.executable.as_os_str().is_empty()
@@ -262,6 +268,7 @@ impl runner::Clock for Clock {
     }
 }
 struct Live {
+    bootstrap: crate::management::Bootstrap,
     runner_closed: bool,
     host: Host,
     launch: Launch,
@@ -291,7 +298,9 @@ impl Drop for Live {
 }
 type Slot = Arc<Mutex<Option<Live>>>;
 mod delete;
+mod open;
 pub struct Manager {
+    open_locks: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
     pub(crate) session_events: Option<Arc<crate::session_events::Publisher>>,
     config: Config,
     root: PathBuf,
@@ -308,6 +317,9 @@ pub struct Manager {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Refusal {
+    ProjectRootNotAllowed,
+    BootstrapUnsupported(String),
+    BootstrapInvalid(String),
     SessionMoving { holder: Option<String> },
     NoAdapter,
     ProjectRootNotApplied,
@@ -325,6 +337,8 @@ pub enum Refusal {
 /// callers predating them; the management wire always supplies a checked root.
 #[derive(Clone, Copy, Default)]
 pub struct OpenOptions<'a> {
+    pub session_id: Option<&'a SessionId>,
+    pub bootstrap: Option<&'a crate::management::Bootstrap>,
     pub harness: crate::management::OpenHarness,
     pub native: Option<&'a NativeSessionId>,
     pub requires_magic_context: bool,
@@ -417,6 +431,10 @@ impl Manager {
             .lock()
             .map_err(|_| "ledger mutex poisoned")?
             .enable_session_deletion()?;
+        ledger
+            .lock()
+            .map_err(|_| "ledger mutex poisoned")?
+            .enable_session_open()?;
         let session_events = if config.session_events {
             Some(crate::session_events::Publisher::open(
                 store.clone().ok_or("session_events_store_unavailable")?,
@@ -502,6 +520,7 @@ impl Manager {
             })
             .transpose()?;
         Ok(Self {
+            open_locks: Mutex::new(BTreeMap::new()),
             session_events,
             user,
             claude,
@@ -551,21 +570,15 @@ impl Manager {
         )
         .await
     }
-    /// Project roots this configuration is bound to. Magic Context and native tools each
-    /// take a root from module configuration, so an open naming a different root would get
-    /// a session bound to the wrong project.
+    /// Legacy lane roots remain authorization boundaries when no allowed roots are listed.
     fn configured_roots(&self) -> Vec<(crate::management::RootSource, &std::path::Path)> {
         use crate::management::RootSource;
         let mut roots = Vec::new();
-        if self.config.magic_context.enabled && self.config.opencode2.is_none() {
-            if let Some(root) = &self.config.magic_context.project_root {
-                roots.push((RootSource::MagicContext, root.as_path()));
-            }
+        if let Some(root) = &self.config.magic_context.project_root {
+            roots.push((RootSource::MagicContext, root.as_path()));
         }
-        if self.config.native_tools.enabled {
-            if let Some(root) = &self.config.native_tools.project_root {
-                roots.push((RootSource::NativeTools, root.as_path()));
-            }
+        if let Some(root) = &self.config.native_tools.project_root {
+            roots.push((RootSource::NativeTools, root.as_path()));
         }
         roots
     }
@@ -596,31 +609,35 @@ impl Manager {
         options: OpenOptions<'_>,
         event_stamp: Option<&subc_protocol::scope::ScopeStamp>,
     ) -> Result<SessionHandle, Refusal> {
+        if let Some(bootstrap) = options.bootstrap {
+            self.check_bootstrap(options.harness, bootstrap)?;
+        }
+        if options
+            .project_root
+            .is_some_and(|root| !self.root_allowed(root))
+        {
+            return Err(Refusal::ProjectRootNotAllowed);
+        }
         if options.harness == crate::management::OpenHarness::ClaudeCode {
             let slot = self.slot(caller).await;
             let live = slot.lock().await;
             if live.is_some() {
                 return Err(Refusal::UnsupportedPolicy);
             }
-            if let Some(root) = options.project_root {
-                if self.config.native_tools.enabled
-                    && self
-                        .config
-                        .native_tools
-                        .project_root
-                        .as_deref()
-                        .is_some_and(|r| r != root)
-                {
-                    return Err(Refusal::ProjectRootMismatch(
-                        crate::management::RootSource::NativeTools,
-                    ));
-                }
-            }
             let session = self
                 .claude
                 .as_ref()
                 .ok_or(Refusal::NoAdapter)?
-                .open(caller, options, self.native_provider.clone())
+                .open(
+                    caller,
+                    options,
+                    self.native_provider.as_ref().map(|provider| {
+                        options
+                            .project_root
+                            .and_then(|root| provider.for_root(root))
+                            .unwrap_or_else(|| provider.clone())
+                    }),
+                )
                 .await?;
             self.ledger
                 .lock()
@@ -646,6 +663,8 @@ impl Manager {
             }
         }
         let OpenOptions {
+            session_id,
+            bootstrap,
             harness,
             native,
             requires_magic_context,
@@ -660,19 +679,6 @@ impl Manager {
                 && self.config.executable.as_os_str().is_empty())
         {
             return Err(Refusal::NoAdapter);
-        }
-        if let Some(root) =
-            project_root.filter(|_| harness == crate::management::OpenHarness::Opencode)
-        {
-            // The management decoder already refused relative roots. Owner routes
-            // bound by configuration must name the same project as the host session.
-            if let Some((source, _)) = self
-                .configured_roots()
-                .into_iter()
-                .find(|(_, configured)| *configured != root)
-            {
-                return Err(Refusal::ProjectRootMismatch(source));
-            }
         }
         let pi = harness == crate::management::OpenHarness::Pi;
         let pi_lane = self
@@ -701,7 +707,11 @@ impl Manager {
         } else if pi || self.config.opencode2.is_some() {
             None
         } else {
-            self.config.magic_context.launch().map_err(|_| {
+            let mut config = self.config.magic_context.clone();
+            if let Some(root) = project_root {
+                config.project_root = Some(root.to_owned());
+            }
+            config.launch().map_err(|_| {
                 self.health
                     .magic_context_failure("magic_context_launch_config_invalid");
                 Refusal::UnsupportedPolicy
@@ -718,9 +728,11 @@ impl Manager {
             if existing.session.host.harness != harness.identity() {
                 return Err(Refusal::UnsupportedPolicy);
             }
-            if existing.scope.as_ref() != scope
+            if existing.scope.as_ref().map(|s| (&s.owner, &s.scope_ref))
+                != scope.map(|s| (&s.owner, &s.scope_ref))
                 || existing.model.as_ref() != model
                 || existing.native_policy != native_policy
+                || existing.bootstrap != bootstrap.cloned().unwrap_or_default()
             {
                 return Err(Refusal::UnsupportedPolicy);
             }
@@ -743,6 +755,7 @@ impl Manager {
             if !existing.launch.admitted(&existing.session.native_id) {
                 return Err(Refusal::NotAdmitted);
             }
+            self.refresh_scope(existing, scope).await;
             return Ok(existing.session.clone());
         }
         if native.is_some() {
@@ -756,7 +769,12 @@ impl Manager {
         // Name the state directory with separate randomness, not the bearer token: directory
         // paths appear in host logs and must not reveal the credential.
         let name = format!("launch-{:016x}", rand::random::<u64>());
-        let native_tools = match (&self.native_provider, scope) {
+        let provider = self.native_provider.as_ref().map(|provider| {
+            project_root
+                .and_then(|root| provider.for_root(root))
+                .unwrap_or_else(|| provider.clone())
+        });
+        let native_tools = match (&provider, scope) {
             _ if pi || native_policy.is_empty() => None,
             (Some(provider), Some(scope)) => Some(
                 crate::native_tools::Lane::freeze(
@@ -846,6 +864,7 @@ impl Manager {
                 &self.bridge.url,
                 &launch,
                 magic_context.as_ref(),
+                bootstrap,
             )
             .await
             .map_err(|error| {
@@ -862,6 +881,7 @@ impl Manager {
                 self.clock.clone(),
                 &launch,
                 lane_facts(Lane::Pi),
+                session_id.cloned(),
             );
             let (process_identity, stop_requested) = match &host {
                 Host::Pi(pi_host) => {
@@ -926,6 +946,7 @@ impl Manager {
                 inventory_dir: self.root.join("hosts"),
             };
             let bridge_config = host::BridgeLaunch {
+                system: bootstrap.and_then(|b| b.system.clone()),
                 plugin: plugin.clone(),
                 url: self.bridge.url.clone(),
                 token: launch.token.clone(),
@@ -933,6 +954,44 @@ impl Manager {
                     let mut providers = providers.clone();
                     if let Some(model) = &effective_model {
                         providers["model"] = json!(format!("{}/{}", model.provider, model.id));
+                    }
+                    if let Some(bootstrap) = bootstrap {
+                        if let Some(agent) = &bootstrap.agent {
+                            providers["default_agent"] = json!(agent);
+                        }
+                        for (field, present) in [
+                            ("system", bootstrap.system.is_some()),
+                            ("agent", bootstrap.agent.is_some()),
+                            ("permissions", bootstrap.permissions.is_some()),
+                            ("disabled_builtins", bootstrap.disabled_builtins.is_some()),
+                        ] {
+                            if present {
+                                providers["thalamus_bootstrap_field"] = json!(field);
+                                break;
+                            }
+                        }
+                        if let Some(permissions) = &bootstrap.permissions {
+                            permissions.apply(&mut providers);
+                        }
+                        if let Some(names) = &bootstrap.disabled_builtins {
+                            let mut tools =
+                                providers["tools"].as_object().cloned().unwrap_or_default();
+                            tools.extend(names.iter().map(|name| (name.clone(), json!(false))));
+                            providers["tools"] = json!(tools);
+                            crate::management::Permissions {
+                                deny: names
+                                    .iter()
+                                    .map(|name| {
+                                        json!(if matches!(name.as_str(), "write" | "patch") {
+                                            "edit"
+                                        } else {
+                                            name
+                                        })
+                                    })
+                                    .collect(),
+                            }
+                            .apply(&mut providers);
+                        }
                     }
                     providers
                 },
@@ -952,7 +1011,12 @@ impl Manager {
                         caller,
                         Some(format!("private host startup failed: {error}")),
                     );
-                    return Err(Refusal::HostUnavailable);
+                    return Err(match error {
+                        host::HostError::BootstrapUnsupported(field) => {
+                            Refusal::BootstrapUnsupported(field)
+                        }
+                        _ => Refusal::HostUnavailable,
+                    });
                 }
             };
             let lane = match host.lane() {
@@ -975,6 +1039,7 @@ impl Manager {
             let project_root = project_root.map(|p| p.to_string_lossy().into_owned());
             let runner = if lane == Lane::V1 {
                 let options = RunnerOptions {
+                    session_id: session_id.cloned(),
                     project_root,
                     admission: Arc::new(launch.clone()),
                     // The same selected model configures the host and every V1 prompt.
@@ -1003,6 +1068,7 @@ impl Manager {
                         self.clock.clone(),
                         lane_facts(lane),
                         runner_v2::RunnerOptions {
+                            session_id: session_id.cloned(),
                             admission: Arc::new(launch.clone()),
                             project_root,
                             model: effective_model.as_ref().map(|m| runner_v2::ModelRef {
@@ -1144,6 +1210,7 @@ impl Manager {
                     }
                 });
                 *live = Some(Live {
+                    bootstrap: bootstrap.cloned().unwrap_or_default(),
                     runner_closed: false,
                     host,
                     launch,
@@ -1272,7 +1339,10 @@ impl Manager {
     pub async fn close(&self, caller: &str, session: &SessionId) -> Result<(), CloseSessionError> {
         if let Some(claude) = &self.claude {
             if claude.owns(caller).await {
-                return claude.close(caller, session).await;
+                claude.close(caller, session).await?;
+                self.record_closed(caller, session)
+                    .map_err(|_| CloseSessionError::TransportUnavailable)?;
+                return Ok(());
             }
         }
         let slot = self.slot(caller).await;
@@ -1382,6 +1452,8 @@ impl Manager {
             .shutdown()
             .await
             .map_err(|_| CloseSessionError::TransportUnavailable)?;
+        self.record_closed(caller, &live.session.id)
+            .map_err(|_| CloseSessionError::TransportUnavailable)?;
         slot.take();
         Ok(())
     }
@@ -1447,11 +1519,15 @@ impl Manager {
     pub async fn sessions(&self) -> Vec<crate::management::SessionDescription> {
         let slots: Vec<_> = self.callers.lock().await.values().cloned().collect();
         let mut sessions = Vec::new();
+        let mut busy = false;
         if let Some(claude) = &self.claude {
             sessions.extend(claude.sessions().await);
         }
         for slot in slots {
-            let Ok(live) = slot.try_lock() else { continue };
+            let Ok(live) = slot.try_lock() else {
+                busy = true;
+                continue;
+            };
             let Some(live) = live.as_ref() else { continue };
             if !live.launch.admitted(&live.session.native_id) {
                 continue;
@@ -1467,6 +1543,7 @@ impl Manager {
                 continue;
             }
             sessions.push(crate::management::SessionDescription {
+                ended: None,
                 harness: live.session.host.harness,
                 lane: live.lane.name().into(),
                 model: live.model.clone(),
@@ -1481,6 +1558,9 @@ impl Manager {
                 unreachable: live.native_unreachable.clone(),
                 version: live.lane.version().into(),
             });
+        }
+        if !busy {
+            sessions.extend(self.lost_sessions(&sessions));
         }
         sessions
     }

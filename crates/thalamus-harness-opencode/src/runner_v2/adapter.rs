@@ -22,10 +22,12 @@ impl Runner {
         }
         // The same digest as the 1.x runner: one module session per host and native session,
         // whichever OpenCode generation serves it.
-        let id = SessionId(format!(
-            "opencode:{:x}",
-            Sha256::digest(format!("{}\0{}", host.id.0, native_id.0).as_bytes())
-        ));
+        let id = self.inner.options.session_id.clone().unwrap_or_else(|| {
+            SessionId(format!(
+                "opencode:{:x}",
+                Sha256::digest(format!("{}\0{}", host.id.0, native_id.0).as_bytes())
+            ))
+        });
         let handle = SessionHandle {
             id,
             host: host.clone(),

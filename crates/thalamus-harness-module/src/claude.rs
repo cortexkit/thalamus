@@ -399,6 +399,18 @@ impl Manager {
     pub async fn owns(&self, caller: &str) -> bool {
         self.slot(caller).await.lock().await.is_some()
     }
+    pub(crate) async fn current_session(&self, caller: &str) -> Option<SessionHandle> {
+        self.slot(caller)
+            .await
+            .lock()
+            .await
+            .as_ref()
+            .filter(|live| {
+                live.admission.allowed.load(Ordering::Acquire)
+                    && live.runner.liveness() != runner::Liveness::Gone
+            })
+            .map(|live| live.session.clone())
+    }
     pub async fn open(
         &self,
         caller: &str,
@@ -580,6 +592,7 @@ impl Manager {
         };
         self.attach(
             caller,
+            options.session_id.cloned(),
             options.scope.cloned(),
             options.native_tools.to_vec(),
             native_registrations,
@@ -599,6 +612,7 @@ impl Manager {
     async fn attach(
         &self,
         caller: &str,
+        session_id: Option<SessionId>,
         scope: Option<SessionScope>,
         native_policy: Vec<crate::native_tools::Selection>,
         native_registrations: Vec<crate::native_tools::Registration>,
@@ -613,7 +627,8 @@ impl Manager {
         slot: &mut Option<Live>,
     ) -> Result<SessionHandle, Refusal> {
         let session = SessionHandle {
-            id: SessionId(format!("claude-{}", child.record.session_id)),
+            id: session_id
+                .unwrap_or_else(|| SessionId(format!("claude-{}", child.record.session_id))),
             native_id: NativeSessionId(child.record.session_id.to_string()),
             host: HostHandle {
                 id: HostId(worker.worker_id.clone()),
@@ -804,6 +819,7 @@ impl Manager {
             result.and(unregister)
         });
         let description = crate::management::SessionDescription {
+            ended: None,
             harness: HarnessIdentity::ClaudeCode,
             lane: "stream-json".into(),
             model: Some(model),

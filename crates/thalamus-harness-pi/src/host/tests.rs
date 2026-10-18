@@ -49,6 +49,8 @@ impl Fixture {
             models: serde_json::json!({"providers": {"probe": {
                 "baseUrl": "http://127.0.0.1:9/v1", "api": "openai-completions",
                 "apiKey": "fixture-only", "models": [{"id": "probe-model"}]}}}),
+            system: None,
+            disabled_builtins: Vec::new(),
             magic_context_owns_history: true,
             retry: Some(serde_json::json!({"enabled": false})),
         };
@@ -1223,6 +1225,38 @@ fn operator_pi_fingerprint() -> Vec<(String, Option<(u64, std::time::SystemTime)
 
 const OWNER_ROLE: &str = "THALAMUS_PI_LIVE_OWNER";
 
+#[tokio::test]
+#[ignore = "requires THALAMUS_PI_BIN (1.3.0), node and python3; inspects private Pi runtime state"]
+async fn real_pi_bootstrap_config() {
+    let mock = MockProvider::start();
+    let mut fixture = Fixture::new(serde_json::json!({}));
+    fixture.config = real_pi_config(fixture.config.clone(), mock.1);
+    fixture.config.system = Some("BOOTSTRAP_SYSTEM_SENTINEL".into());
+    fixture.config.disabled_builtins = vec!["bash".into(), "edit".into()];
+    fs::write(&fixture.bridge.extension, r#"export default function(pi) {
+      pi.on('session_start', async (_event, ctx) => {
+        process.stdout.write(JSON.stringify({bootstrap:true,system:ctx.getSystemPrompt(),tools:pi.getActiveTools()})+'\n');
+      });
+    }"#).unwrap();
+    let (mut host, stdio) = fixture
+        .start(SessionStart::Open(new_session_id()))
+        .await
+        .unwrap();
+    let mut lines = BufReader::new(stdio.stdout).lines();
+    let applied = next_matching(&mut lines, |value| value["bootstrap"] == true).await;
+    assert!(applied["system"]
+        .as_str()
+        .unwrap()
+        .contains("BOOTSTRAP_SYSTEM_SENTINEL"));
+    let tools = applied["tools"].as_array().unwrap();
+    assert!(!tools.iter().any(|name| name == "bash" || name == "edit"));
+    assert!(
+        tools.iter().any(|name| name == "read"),
+        "all tools vanished instead of only excluded tools"
+    );
+    host.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires THALAMUS_PI_BIN (Pi 1.3.0), node and python3; local smoke test, not a CI gate"]
 async fn real_pi_private_host() {
@@ -1341,6 +1375,8 @@ async fn live_owner(spec: OsString) {
         provider: String::new(),
         model: String::new(),
         models: serde_json::Value::Null,
+        system: None,
+        disabled_builtins: Vec::new(),
         magic_context_owns_history: true,
         retry: Some(serde_json::json!({"enabled": false})),
     };

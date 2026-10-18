@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 pub mod delete;
+pub mod open;
 
 pub const HARNESS_LEDGER_NAMESPACE: &str = "harness_ledger";
 pub const MIGRATION_VERSION: u32 = 5;

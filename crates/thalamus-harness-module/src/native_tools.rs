@@ -175,6 +175,9 @@ pub struct OpenedRoute {
 }
 #[async_trait]
 pub trait Provider: Send + Sync {
+    fn for_root(&self, _root: &std::path::Path) -> Option<Arc<dyn Provider>> {
+        None
+    }
     async fn modules(&self) -> Result<Vec<String>, Outcome>;
     async fn open(
         &self,
@@ -202,13 +205,22 @@ impl SubcProvider {
         };
         Ok(Some(Arc::new(Self {
             connection_file: absolute(&config.connection_file)?,
-            root: absolute(&config.project_root)?,
+            root: config
+                .project_root
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("/")),
         })))
     }
 }
 mod subc_route;
 #[async_trait]
 impl Provider for SubcProvider {
+    fn for_root(&self, root: &std::path::Path) -> Option<Arc<dyn Provider>> {
+        Some(Arc::new(Self {
+            connection_file: self.connection_file.clone(),
+            root: root.to_owned(),
+        }))
+    }
     async fn modules(&self) -> Result<Vec<String>, Outcome> {
         subc_route::modules(&self.connection_file).await
     }
@@ -295,6 +307,33 @@ struct OwnerLane {
     scope: crate::management::SessionScope,
 }
 impl Lane {
+    /// Keep the frozen catalog, but retire every old-epoch route and notice subscription.
+    pub(crate) async fn rebind(&self, scope: crate::management::SessionScope) -> Arc<Self> {
+        self.close().await;
+        let calls = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        Arc::new(Self {
+            entries: self
+                .entries
+                .iter()
+                .map(|entry| {
+                    Arc::new(OwnerLane {
+                        tools: entry.tools.clone(),
+                        module_id: entry.module_id.clone(),
+                        preset: entry.preset.clone(),
+                        provider: entry.provider.clone(),
+                        ledger: entry.ledger.clone(),
+                        route: Mutex::new(None),
+                        calls: calls.clone(),
+                        closed: closed.clone(),
+                        scope: scope.clone(),
+                    })
+                })
+                .collect(),
+            registrations: self.registrations.clone(),
+            unreachable: self.unreachable.clone(),
+        })
+    }
     pub async fn freeze(
         provider: Arc<dyn Provider>,
         ledger: SharedLedger,

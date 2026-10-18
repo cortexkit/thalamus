@@ -27,6 +27,8 @@ pub(crate) struct Step {
     result: StepResult,
     #[serde(skip_serializing_if = "Option::is_none")]
     code: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retryable: Option<bool>,
 }
 #[derive(Debug, Serialize)]
 pub(crate) struct DeleteReply {
@@ -95,6 +97,11 @@ async fn retire(
             step: name,
             result,
             code,
+            retryable: code.and_then(|code| match code {
+                "module_record_invalid" => Some(false),
+                "module_record_failed" => Some(true),
+                _ => None,
+            }),
         });
     }
     reply
@@ -102,13 +109,32 @@ async fn retire(
 
 impl Manager {
     pub async fn delete(&self, caller: &str, session: &SessionId) -> Value {
-        let slot = self.slot(caller).await;
+        self.delete_as(caller, None, session).await
+    }
+    pub(crate) async fn delete_as(
+        &self,
+        caller: &str,
+        principal: Option<&subc_protocol::Principal>,
+        session: &SessionId,
+    ) -> Value {
+        let owner = self
+            .ledger
+            .lock()
+            .ok()
+            .and_then(|l| l.managed_session_owner(session).ok())
+            .flatten();
+        let Some(owner) = owner.filter(|owner| authorized(owner, caller, principal)) else {
+            return json!({"ok":false,"error":"not_admitted"});
+        };
+        let identity = normalized(&owner);
+        let _guard = self.open_guard(&identity).await;
+        let slot = self.slot(&identity).await;
         let mut live = slot.lock().await;
         let record = self
             .ledger
             .lock()
             .ok()
-            .and_then(|l| l.managed_sessions::<Option<StoredSession>>(caller).ok());
+            .and_then(|l| l.managed_sessions::<Option<StoredSession>>(&owner).ok());
         let Some(records) = record else {
             return json!({"ok":false,"error":"transport_unavailable"});
         };
@@ -133,21 +159,48 @@ impl Manager {
             .lock()
             .map_err(|_| "module_record_failed")
             .and_then(|mut l| {
-                l.begin_session_deletion(caller, session)
+                l.begin_session_deletion(&owner, session)
                     .map_err(|_| "module_record_failed")
             });
         let close = if begin.is_err() {
             begin
         } else if live.as_ref().is_some_and(|l| l.session.id == *session) {
-            self.close_locked(caller, &mut live)
+            self.close_locked(&identity, &mut live)
                 .await
                 .map_err(|_| "close_failed")
         } else {
             Ok(())
         };
-        serde_json::to_value(retire(&self.ledger, caller, row, self, close).await)
+        serde_json::to_value(retire(&self.ledger, &owner, row, self, close).await)
             .expect("delete reply serializes")
     }
+}
+
+fn normalized(owner: &str) -> String {
+    let Ok(value) = serde_json::from_str::<Value>(owner) else {
+        return owner.into();
+    };
+    if value.get("scope").is_none() {
+        return owner.into();
+    }
+    crate::management::caller_identity(&value["scope"], &value["principal"])
+}
+
+fn authorized(owner: &str, caller: &str, principal: Option<&subc_protocol::Principal>) -> bool {
+    if owner == caller || normalized(owner) == caller {
+        return true;
+    }
+    if !caller.starts_with("route:") {
+        return false;
+    }
+    let Ok(owner) = serde_json::from_str::<Value>(owner) else {
+        return false;
+    };
+    owner.get("scope").is_some()
+        && principal.is_some_and(|principal| {
+            matches!(principal, subc_protocol::Principal::Reserved { .. })
+                && serde_json::to_value(principal).ok().as_ref() == owner.get("principal")
+        })
 }
 
 #[async_trait]

@@ -34,6 +34,19 @@ const OPEN_MISSING_ROOT: &[u8] = br#"{"method":"harness.open","params":{"harness
 const OPEN_RELATIVE_ROOT: &[u8] =
     br#"{"method":"harness.open","params":{"harness":"opencode","project_root":"work/project"}}"#;
 
+const OPEN_CORE: &[u8] = br#"{"method":"harness.open","params":{"harness":"opencode","project_root":"/work/project","scope":{"owner":{"kind":"reserved","module_id":"prefrontal-core"},"ref":"worker","epoch":1},"open_id":"e3c5f960-d53d-4eca-8eb4-c1d92ebcc060","system":"Frozen worker instructions.","agent":"plan","permissions":{"deny":["bash",{"read":{"*.secret":"deny"}}]},"disabled_builtins":["edit"]}}"#;
+const REPLY_CORE: &[u8] = br#"{"result":{"applied":{"agent":true,"disabled_builtins":true,"permissions":true,"system":true},"native_tools":[],"ok":true,"session":{"host":{"harness":"opencode","id":"host-vector"},"id":"session-vector","native_id":"ses_vector"},"session_ref":"0123456789abcdef0123456789abcdef"}}"#;
+const REPLY_PRE_ADMISSION_HOST_LOST: &[u8] = br#"{"result":{"ended":"host_lost","error":"host_lost","ok":false,"session":{"id":"session-vector"}}}"#;
+const REFUSAL_OPEN_ID_CONFLICT: &[u8] = br#"{"result":{"error":"open_id_conflict","ok":false}}"#;
+const REFUSAL_OPEN_ID_REQUIRED: &[u8] = br#"{"result":{"error":"open_id_required","ok":false}}"#;
+const REFUSAL_BOOTSTRAP_UNSUPPORTED: &[u8] =
+    br#"{"result":{"error":"bootstrap_unsupported","field":"agent","ok":false}}"#;
+const REFUSAL_BOOTSTRAP_INVALID: &[u8] =
+    br#"{"result":{"error":"bootstrap_invalid","field":"permissions","ok":false}}"#;
+const SESSION_HOST_LOST: &[u8] = br#"{"ended":"host_lost","harness":"opencode","lane":"v1","model":null,"native_id":"ses_vector","native_tools":[],"project_root":"/work/project","session":"session-vector","turn_end_quality":"weak","version":"1.18.35"}"#;
+const OWNER_DELETE: &[u8] = br#"{"method":"harness.delete","params":{"session":"session-vector"}}"#;
+const DELETE_RECORD_INVALID: &[u8] = br#"{"result":{"ok":false,"session":"session-vector","steps":[{"code":"module_record_invalid","result":"failed","retryable":false,"step":"mc_state"},{"result":"not_attempted","step":"host_history"},{"result":"not_attempted","step":"module_record"}]}}"#;
+
 const OPEN_NATIVE_NAMES: &[u8] = br#"{"method":"harness.open","params":{"harness":"opencode","project_root":"/work/project","native_tools":[{"capabilities":["code.read/v1","code.edit/v1"],"preset":"worker","params":{"confine":"root"},"allow":["read","missing"]}]}}"#;
 const OPEN_NATIVE_ALL: &[u8] = br#"{"method":"harness.open","params":{"harness":"opencode","project_root":"/work/project","native_tools":[{"capabilities":["code.read/v1","code.edit/v1"],"allow":"all"}]}}"#;
 const OPEN_NATIVE_DEFAULT_ALLOW: &[u8] = br#"{"method":"harness.open","params":{"harness":"opencode","project_root":"/work/project","native_tools":[{"capabilities":["code.read/v1"]}]}}"#;
@@ -42,13 +55,13 @@ const OPEN_NATIVE_ZERO: &[u8] = br#"{"method":"harness.open","params":{"harness"
 const OPEN_NATIVE_UNKNOWN_PRESET: &[u8] = br#"{"method":"harness.open","params":{"harness":"opencode","project_root":"/work/project","native_tools":[{"capabilities":["code.read/v1"],"preset":"unknown"}]}}"#;
 const OPEN_NATIVE_SPANS: &[u8] = br#"{"method":"harness.open","params":{"harness":"opencode","project_root":"/work/project","native_tools":[{"capabilities":["code.read/v1","repository.read/v1"]}]}}"#;
 const OPEN_NATIVE_COLLISION: &[u8] = br#"{"method":"harness.open","params":{"harness":"opencode","project_root":"/work/project","native_tools":[{"capabilities":["code.read/v1"]},{"capabilities":["repository.read/v1"]}]}}"#;
-const REPLY_NATIVE_ABSENT: &[u8] = br#"{"result":{"native_tools":[],"ok":true,"session":{"host":{"harness":"opencode","id":"host-vector"},"id":"session-vector","native_id":"ses_vector"},"session_ref":"0123456789abcdef0123456789abcdef"}}"#;
-const REPLY_NATIVE_NAMES: &[u8] = br#"{"result":{"native_tools":[{"dropped":["missing"],"module_id":"aft","names":["read"],"preset":"worker"}],"ok":true,"session":{"host":{"harness":"opencode","id":"host-vector"},"id":"session-vector","native_id":"ses_vector"},"session_ref":"0123456789abcdef0123456789abcdef"}}"#;
-const REPLY_NATIVE_ALL: &[u8] = br#"{"result":{"native_tools":[{"dropped":[],"module_id":"aft","names":["read","edit"],"preset":null}],"ok":true,"session":{"host":{"harness":"opencode","id":"host-vector"},"id":"session-vector","native_id":"ses_vector"},"session_ref":"0123456789abcdef0123456789abcdef"}}"#;
-const REPLY_NATIVE_DEFAULT_ALLOW: &[u8] = br#"{"result":{"native_tools":[{"dropped":[],"module_id":"aft","names":["read"],"preset":null}],"ok":true,"session":{"host":{"harness":"opencode","id":"host-vector"},"id":"session-vector","native_id":"ses_vector"},"session_ref":"0123456789abcdef0123456789abcdef"}}"#;
-const REPLY_NATIVE_ZERO: &[u8] = br#"{"result":{"native_tools":[{"dropped":["missing"],"module_id":"aft","names":[],"preset":null}],"ok":true,"session":{"host":{"harness":"opencode","id":"host-vector"},"id":"session-vector","native_id":"ses_vector"},"session_ref":"0123456789abcdef0123456789abcdef"}}"#;
-const REPLY_NATIVE_DISABLED: &[u8] = br#"{"result":{"native_tools":[],"native_tools_disabled":true,"ok":true,"session":{"host":{"harness":"opencode","id":"host-vector"},"id":"session-vector","native_id":"ses_vector"},"session_ref":"0123456789abcdef0123456789abcdef"}}"#;
-const REPLY_NATIVE_UNREACHABLE: &[u8] = br#"{"result":{"native_tools":[{"dropped":[],"module_id":"aft","names":["read"],"preset":null}],"ok":true,"session":{"host":{"harness":"opencode","id":"host-vector"},"id":"session-vector","native_id":"ses_vector"},"session_ref":"0123456789abcdef0123456789abcdef","unreachable":["restricted"]}}"#;
+const REPLY_NATIVE_ABSENT: &[u8] = br#"{"result":{"applied":{"agent":false,"disabled_builtins":false,"permissions":false,"system":false},"native_tools":[],"ok":true,"session":{"host":{"harness":"opencode","id":"host-vector"},"id":"session-vector","native_id":"ses_vector"},"session_ref":"0123456789abcdef0123456789abcdef"}}"#;
+const REPLY_NATIVE_NAMES: &[u8] = br#"{"result":{"applied":{"agent":false,"disabled_builtins":false,"permissions":false,"system":false},"native_tools":[{"dropped":["missing"],"module_id":"aft","names":["read"],"preset":"worker"}],"ok":true,"session":{"host":{"harness":"opencode","id":"host-vector"},"id":"session-vector","native_id":"ses_vector"},"session_ref":"0123456789abcdef0123456789abcdef"}}"#;
+const REPLY_NATIVE_ALL: &[u8] = br#"{"result":{"applied":{"agent":false,"disabled_builtins":false,"permissions":false,"system":false},"native_tools":[{"dropped":[],"module_id":"aft","names":["read","edit"],"preset":null}],"ok":true,"session":{"host":{"harness":"opencode","id":"host-vector"},"id":"session-vector","native_id":"ses_vector"},"session_ref":"0123456789abcdef0123456789abcdef"}}"#;
+const REPLY_NATIVE_DEFAULT_ALLOW: &[u8] = br#"{"result":{"applied":{"agent":false,"disabled_builtins":false,"permissions":false,"system":false},"native_tools":[{"dropped":[],"module_id":"aft","names":["read"],"preset":null}],"ok":true,"session":{"host":{"harness":"opencode","id":"host-vector"},"id":"session-vector","native_id":"ses_vector"},"session_ref":"0123456789abcdef0123456789abcdef"}}"#;
+const REPLY_NATIVE_ZERO: &[u8] = br#"{"result":{"applied":{"agent":false,"disabled_builtins":false,"permissions":false,"system":false},"native_tools":[{"dropped":["missing"],"module_id":"aft","names":[],"preset":null}],"ok":true,"session":{"host":{"harness":"opencode","id":"host-vector"},"id":"session-vector","native_id":"ses_vector"},"session_ref":"0123456789abcdef0123456789abcdef"}}"#;
+const REPLY_NATIVE_DISABLED: &[u8] = br#"{"result":{"applied":{"agent":false,"disabled_builtins":false,"permissions":false,"system":false},"native_tools":[],"native_tools_disabled":true,"ok":true,"session":{"host":{"harness":"opencode","id":"host-vector"},"id":"session-vector","native_id":"ses_vector"},"session_ref":"0123456789abcdef0123456789abcdef"}}"#;
+const REPLY_NATIVE_UNREACHABLE: &[u8] = br#"{"result":{"applied":{"agent":false,"disabled_builtins":false,"permissions":false,"system":false},"native_tools":[{"dropped":[],"module_id":"aft","names":["read"],"preset":null}],"ok":true,"session":{"host":{"harness":"opencode","id":"host-vector"},"id":"session-vector","native_id":"ses_vector"},"session_ref":"0123456789abcdef0123456789abcdef","unreachable":["restricted"]}}"#;
 const REFUSAL_NATIVE_SCOPE_UNSERVED: &[u8] = br#"{"result":{"capability":"code.read/v1","error":"capability_unserved","ok":false,"unreachable":["aft"]}}"#;
 const REFUSAL_NATIVE_UNSERVED: &[u8] =
     br#"{"result":{"capability":"code.read/v1","error":"capability_unserved","ok":false}}"#;
@@ -66,8 +79,8 @@ const REFUSAL_PROJECT_ROOT_MISSING: &[u8] =
 const REFUSAL_PROJECT_ROOT_RELATIVE: &[u8] =
     br#"{"result":{"error":"project_root_relative","ok":false}}"#;
 const REFUSAL_NO_ADAPTER: &[u8] = br#"{"result":{"error":"no_adapter","ok":false}}"#;
-const REFUSAL_PROJECT_ROOT_MISMATCH: &[u8] =
-    br#"{"result":{"differs_from":"magic_context","error":"project_root_mismatch","ok":false}}"#;
+const REFUSAL_PROJECT_ROOT_NOT_ALLOWED: &[u8] =
+    br#"{"result":{"error":"project_root_not_allowed","ok":false}}"#;
 
 /// `delivery.receipt` envelopes, exactly as the receipt outbox sends them to core.
 const RECEIPT_WITHDRAWN_BY_INTERRUPT: &[u8] = br#"{"method":"delivery.receipt","params":{"sequence":1,"recipient":{"recipient":"core","effect_id":"effect-withdrawn"},"receipt":{"request":{"delivery_id":"effect-withdrawn","session":"session-vector","class":"queue","origin":"person","text":"hello","caller":{"caller":"core"},"hold_limit":null},"state":{"state":"not_sent","reason":{"reason":"withdrawn_by_interrupt"}},"accepted_at":10,"hold_deadline":60010,"updated_at":12},"resolution":false}}"#;
@@ -80,6 +93,9 @@ const SESSION_STRONG: &[u8] = br#"{"harness":"opencode","lane":"v2","model":null
 
 fn ledger(label: &str) -> SharedLedger {
     let path = scratch::scratch(label).join("store.db");
+    ledger_at(&path)
+}
+fn ledger_at(path: &Path) -> SharedLedger {
     let ack = ModuleHelloAckBody {
         negotiated_ver: 2,
         subc_ops: vec![],
@@ -167,7 +183,7 @@ impl Connection {
     }
     /// Bind the management route the daemon would bind for an authenticated caller.
     async fn bind(&mut self) {
-        let bind = json!({"op":"route.bind","route_channel":3,"epoch":7,"target":{"kind":"management_surface","module_id":MODULE_ID},"identity":{"project_root":"/work/project","harness":"opencode","session":"management"},"principal":{"kind":"direct"},"scope":{"id":"scope_vectors"}});
+        let bind = json!({"op":"route.bind","route_channel":3,"epoch":7,"target":{"kind":"management_surface","module_id":MODULE_ID},"identity":{"project_root":"/work/project","harness":"opencode","session":"management"},"principal":{"kind":"direct"},"scope":null});
         let reply = self.frame(0, 0, bind.to_string().as_bytes()).await;
         assert_eq!(reply.header.ty, FrameType::Response);
     }
@@ -214,6 +230,7 @@ fn fake_config(root: &Path) -> Config {
     let plugin = root.join("plugin.mjs");
     std::fs::write(&plugin, "export default async function() { return {} }").unwrap();
     Config {
+        allowed_roots: vec![root.to_owned()],
         session_events: false,
         opencode2: None,
         pi: None,
@@ -267,6 +284,254 @@ fn open_params(bytes: &[u8]) -> OpenParams {
 }
 fn reencode_open(params: &OpenParams) -> Vec<u8> {
     management_envelope("harness.open", &serde_json::to_vec(params).unwrap()).unwrap()
+}
+
+// Live hosts need a real directory on every platform; decoding/re-encoding above pins the literal path.
+fn request_at_project(vector: &[u8], root: &Path) -> Vec<u8> {
+    let mut request: Value = serde_json::from_slice(vector).unwrap();
+    request["params"]["project_root"] = json!(root);
+    serde_json::to_vec(&request).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pre_admission_module_crash_replays_failed_host_lost_vector() {
+    use std::os::unix::process::CommandExt;
+    const CHILD: &str = "THALAMUS_OPEN_PRE_ADMISSION_CHILD";
+    const NAME: &str = "pre_admission_module_crash_replays_failed_host_lost_vector";
+    if let Some(path) = std::env::var_os(CHILD) {
+        let root = PathBuf::from(path);
+        let config = fake_config(&root);
+        let script = std::fs::read_to_string(&config.executable).unwrap();
+        let (shebang, rest) = script.split_once('\n').unwrap();
+        let probe = format!(
+            "import pathlib, sqlite3, time\nassert sqlite3.connect({:?}).execute('SELECT count(*) FROM harness_open_request').fetchone()[0] == 1\npathlib.Path({:?}).write_text('reserved; no native session')\ntime.sleep(120)\n",
+            root.join("store.db").to_str().unwrap(),
+            root.join("before-native-admission").to_str().unwrap(),
+        );
+        std::fs::write(&config.executable, format!("{shebang}\n{probe}{rest}")).unwrap();
+        let live = manager(&root, config, ledger_at(&root.join("store.db")));
+        let request = serde_json::from_slice(&request_at_project(OPEN_CORE, &root)).unwrap();
+        let caller = json!({"principal":{"kind":"reserved","module_id":"prefrontal-core"},"scope":{"owner":{"kind":"reserved","module_id":"prefrontal-core"},"ref":"worker"}}).to_string();
+        let _ =
+            thalamus_harness_module::management::dispatch_live(request, Some(&caller), &live).await;
+        panic!("the parent must kill the module process before native admission");
+    }
+
+    // The child owns the real module manager and store. Its host probe observes the
+    // durable reservation before blocking, so termination exercises the startup crash window.
+    let root = Scratch(scratch::scratch("pre-admission-crash"));
+    let log = std::fs::File::create(root.0.join("module.log")).unwrap();
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", NAME, "--nocapture"])
+        .env(CHILD, &root.0)
+        .stdout(log.try_clone().unwrap())
+        .stderr(log)
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    struct ChildGroup(std::process::Child);
+    impl Drop for ChildGroup {
+        fn drop(&mut self) {
+            // The unreaped child still owns this process-group id; include the blocked probe.
+            unsafe {
+                libc::kill(-(self.0.id() as i32), libc::SIGKILL);
+            }
+            let _ = self.0.wait();
+        }
+    }
+    let mut child = ChildGroup(child);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while !root.0.join("before-native-admission").exists() {
+        assert!(
+            child.0.try_wait().unwrap().is_none(),
+            "module child exited: {}",
+            std::fs::read_to_string(root.0.join("module.log")).unwrap()
+        );
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "host probe did not reach the durable reservation"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop(child);
+    let shared = ledger_at(&root.0.join("store.db"));
+    let rows = shared.lock().unwrap().open_records::<Value>(None).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].metadata["description"]["native_id"], "");
+    let reserved = rows[0].session.clone();
+    let live = Stopping(manager(&root.0, fake_config(&root.0), shared.clone()));
+    let mut connection = Connection::start(shared, Some(live.0.clone()));
+    let bind = json!({"op":"route.bind","route_channel":3,"epoch":7,"target":{"kind":"management_surface","module_id":MODULE_ID},"identity":{"project_root":root.0,"harness":"opencode","session":"management"},"principal":{"kind":"reserved","module_id":"prefrontal-core"},"scope":{"owner":{"kind":"reserved","module_id":"prefrontal-core"},"ref":"worker","scope_epoch":1,"kind":"head","owner_authorized":true}});
+    connection.frame(0, 0, bind.to_string().as_bytes()).await;
+    let retry = tokio::time::timeout(
+        Duration::from_secs(10),
+        connection.send(&request_at_project(OPEN_CORE, &root.0)),
+    )
+    .await
+    .unwrap();
+    let mut reply: Value = serde_json::from_slice(&retry).unwrap();
+    assert_eq!(reply["result"]["session"]["id"], reserved.0);
+    reply["result"]["session"]["id"] = json!("session-vector");
+    assert_eq!(
+        serde_json::to_vec(&reply).unwrap(),
+        REPLY_PRE_ADMISSION_HOST_LOST
+    );
+    assert_eq!(
+        connection
+            .send(&request_at_project(OPEN_CORE, &root.0))
+            .await,
+        retry
+    );
+    assert_eq!(live.0.admitted_count().await, 0);
+    connection.stop().await;
+}
+
+#[tokio::test]
+async fn core_open_bootstrap_retry_and_host_lost_vectors() {
+    let root = Scratch(scratch::scratch("core-open-vectors"));
+    assert_eq!(reencode_open(&open_params(OPEN_CORE)), OPEN_CORE);
+    let shared = ledger("core-open-vectors");
+    let config = fake_config(&root.0);
+    let live = Stopping(manager(&root.0, config.clone(), shared.clone()));
+    let mut connection = Connection::start(shared.clone(), Some(live.0.clone()));
+    let principal = json!({"kind":"reserved","module_id":"prefrontal-core"});
+    let scope = subc_protocol::scope::ScopeStamp::new(
+        serde_json::from_value(principal.clone()).unwrap(),
+        "worker",
+        1,
+        subc_protocol::scope::ScopeKind::Head,
+    )
+    .with_owner_authorized(true);
+    let bind = json!({"op":"route.bind","route_channel":3,"epoch":7,"target":{"kind":"management_surface","module_id":MODULE_ID},"identity":{"project_root":"/work/project","harness":"opencode","session":"management"},"principal":principal,"scope":scope});
+    assert_eq!(
+        connection
+            .frame(0, 0, bind.to_string().as_bytes())
+            .await
+            .header
+            .ty,
+        FrameType::Response
+    );
+    let request = request_at_project(OPEN_CORE, &root.0);
+    let mut missing_id: Value = serde_json::from_slice(&request).unwrap();
+    missing_id["params"]
+        .as_object_mut()
+        .unwrap()
+        .remove("open_id");
+    assert_eq!(
+        connection.send(missing_id.to_string().as_bytes()).await,
+        REFUSAL_OPEN_ID_REQUIRED
+    );
+    let reply = connection.send(&request).await;
+    assert_eq!(connection.send(&request).await, reply);
+    let mut normalized: Value = serde_json::from_slice(&reply).unwrap();
+    let expected_ref = thalamus_harness::session_events::SessionBinding::new(
+        HarnessIdentity::Opencode,
+        &root.0.to_string_lossy(),
+        normalized["result"]["session"]["native_id"]
+            .as_str()
+            .unwrap(),
+        None,
+    )
+    .unwrap()
+    .session_ref;
+    assert_eq!(normalized["result"]["session_ref"], expected_ref.as_str());
+    normalized["result"]["session"]["id"] = json!("session-vector");
+    normalized["result"]["session"]["native_id"] = json!("ses_vector");
+    normalized["result"]["session"]["host"]["id"] = json!("host-vector");
+    normalized["result"]["session_ref"] = json!("0123456789abcdef0123456789abcdef");
+    assert_eq!(serde_json::to_vec(&normalized).unwrap(), REPLY_CORE);
+    let mut changed: Value = serde_json::from_slice(&request).unwrap();
+    changed["params"]["system"] = json!("Different instructions.");
+    assert_eq!(
+        connection.send(changed.to_string().as_bytes()).await,
+        REFUSAL_OPEN_ID_CONFLICT
+    );
+    changed["params"]["open_id"] = json!("b64010bf-13fb-4433-a6b1-28a0c8be9d68");
+    changed["params"]["harness"] = json!("pi");
+    assert_eq!(
+        connection.send(changed.to_string().as_bytes()).await,
+        REFUSAL_BOOTSTRAP_UNSUPPORTED
+    );
+    changed["params"]["permissions"] = json!({"deny":[{"bash":"allow"}]});
+    assert_eq!(
+        connection.send(changed.to_string().as_bytes()).await,
+        REFUSAL_BOOTSTRAP_INVALID
+    );
+    let mut rotated_bind = bind.clone();
+    rotated_bind["epoch"] = json!(8);
+    rotated_bind["scope"]["scope_epoch"] = json!(2);
+    connection
+        .frame(0, 0, rotated_bind.to_string().as_bytes())
+        .await;
+    let stale = connection.frame(3, 7, &request).await;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&stale.body).unwrap()["result"]["error"],
+        "scope_owner_mismatch"
+    );
+    let stale_scope = connection.frame(3, 8, &request).await;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&stale_scope.body).unwrap()["result"]["error"],
+        "scope_not_carrier"
+    );
+    let mut rotated_request: Value = serde_json::from_slice(&request).unwrap();
+    rotated_request["params"]["scope"]["epoch"] = json!(2);
+    assert_eq!(
+        connection
+            .frame(3, 8, rotated_request.to_string().as_bytes())
+            .await
+            .body
+            .as_slice(),
+        reply.as_slice()
+    );
+    connection.stop().await;
+    live.0.shutdown().await;
+    let restarted = Stopping(manager(&root.0, config, shared.clone()));
+    let mut connection = Connection::start(shared, Some(restarted.0.clone()));
+    connection.frame(0, 0, bind.to_string().as_bytes()).await;
+    let terminal: Value = serde_json::from_slice(&connection.send(&request).await).unwrap();
+    assert_eq!(terminal["result"]["ended"], "host_lost");
+    assert_eq!(terminal["result"]["session_ref"], expected_ref.as_str());
+    assert_eq!(
+        terminal["result"]["applied"],
+        normalized["result"]["applied"]
+    );
+    assert_eq!(
+        terminal["result"]["session"],
+        serde_json::from_slice::<Value>(&reply).unwrap()["result"]["session"]
+    );
+    let described = connection.send(br#"{"method":"harness.describe"}"#).await;
+    let mut description =
+        serde_json::from_slice::<Value>(&described).unwrap()["result"]["sessions"][0].clone();
+    description["session"] = json!("session-vector");
+    description["native_id"] = json!("ses_vector");
+    assert_eq!(description["project_root"], json!(root.0));
+    description["project_root"] = json!("/work/project");
+    assert_eq!(serde_json::to_vec(&description).unwrap(), SESSION_HOST_LOST);
+    connection.stop().await;
+}
+
+#[tokio::test]
+async fn unscoped_owner_delete_and_terminal_record_invalid_vector() {
+    let root = Scratch(scratch::scratch("owner-delete-vectors"));
+    let shared = ledger("owner-delete-vectors");
+    let live = Stopping(manager(&root.0, fake_config(&root.0), shared.clone()));
+    let principal = json!({"kind":"reserved","module_id":"prefrontal-core"});
+    let owner =
+        json!({"principal":principal,"scope":{"owner":principal,"ref":"worker"}}).to_string();
+    shared
+        .lock()
+        .unwrap()
+        .remember_session(&owner, &SessionId("session-vector".into()), &Value::Null)
+        .unwrap();
+    let mut connection = Connection::start(shared, Some(live.0.clone()));
+    let bind = json!({"op":"route.bind","route_channel":3,"epoch":7,"target":{"kind":"management_surface","module_id":MODULE_ID},"identity":{"project_root":"/work/project","harness":"opencode","session":"management"},"principal":principal});
+    connection.frame(0, 0, bind.to_string().as_bytes()).await;
+    assert!(matches!(
+        serde_json::from_slice::<Request>(OWNER_DELETE).unwrap(),
+        Request::Delete { .. }
+    ));
+    assert_eq!(connection.send(OWNER_DELETE).await, DELETE_RECORD_INVALID);
+    connection.stop().await;
 }
 
 #[test]
@@ -333,10 +598,11 @@ async fn open_refusal_vectors_are_the_module_reply_bytes() {
     }
     bare.stop().await;
 
-    // Magic Context configured on another root: the open's root must match it. The root
+    // Magic Context's legacy root is also an allowed-root boundary. The root
     // check runs before any host launch, so the launch paths need not exist.
     let mut config = fake_config(&root.0);
     config.magic_context.enabled = true;
+    config.allowed_roots.clear();
     config.magic_context.project_root = Some("/configured/project".into());
     // The MC lane only runs through the relay, so the config must enable it. The open is
     // refused before any launch, so the relay never connects to this file.
@@ -351,7 +617,7 @@ async fn open_refusal_vectors_are_the_module_reply_bytes() {
     }
     assert_eq!(
         connection.send(OPEN_OPENCODE).await,
-        REFUSAL_PROJECT_ROOT_MISMATCH
+        REFUSAL_PROJECT_ROOT_NOT_ALLOWED
     );
     assert!(
         !root.0.join("hosts").exists(),
@@ -535,7 +801,12 @@ async fn live_describe_reports_each_session_in_the_pinned_shape() {
     let live = Stopping(manager(&root.0, fake_config(&root.0), ledger.clone()));
     let mut connection = Connection::start(ledger, Some(live.0.clone()));
     connection.bind().await;
-    let mut opened: Value = serde_json::from_slice(&connection.send(OPEN_OPENCODE).await).unwrap();
+    let mut opened: Value = serde_json::from_slice(
+        &connection
+            .send(&request_at_project(OPEN_OPENCODE, &root.0))
+            .await,
+    )
+    .unwrap();
     assert_eq!(opened["result"]["ok"], true, "{opened}");
     let session: SessionHandle =
         serde_json::from_value(opened["result"]["session"].clone()).unwrap();
@@ -543,7 +814,7 @@ async fn live_describe_reports_each_session_in_the_pinned_shape() {
         opened["result"]["session_ref"],
         thalamus_harness::session_events::SessionRef::of(
             thalamus_harness::session_events::Harness::Opencode,
-            "/work/project",
+            &root.0.to_string_lossy(),
             &session.native_id.0
         )
         .as_str()
@@ -555,7 +826,9 @@ async fn live_describe_reports_each_session_in_the_pinned_shape() {
     assert_eq!(serde_json::to_vec(&opened).unwrap(), REPLY_NATIVE_ABSENT);
     // Reopening for the same caller with a different root is refused, pointing at the
     // already-open session as the root it differs from.
-    let other_root = json!({"method":"harness.open","params":{"harness":"opencode","project_root":"/elsewhere","model":{"id":"claude-sonnet-4-5","provider":"anthropic"}}});
+    let other = root.0.join("other");
+    std::fs::create_dir(&other).unwrap();
+    let other_root = json!({"method":"harness.open","params":{"harness":"opencode","project_root":other,"model":{"id":"claude-sonnet-4-5","provider":"anthropic"}}});
     assert_eq!(
         connection.send(other_root.to_string().as_bytes()).await,
         br#"{"result":{"differs_from":"open_session","error":"project_root_mismatch","ok":false}}"#
@@ -568,6 +841,7 @@ async fn live_describe_reports_each_session_in_the_pinned_shape() {
     let mut expected: SessionDescription = serde_json::from_slice(SESSION_WEAK).unwrap();
     expected.session = session.id;
     expected.native_id = session.native_id;
+    expected.project_root = Some(root.0.to_string_lossy().into_owned());
     assert_eq!(
         serde_json::to_vec(&sessions[0]).unwrap(),
         serde_json::to_vec(&expected).unwrap()
@@ -605,7 +879,9 @@ async fn host_ignoring_project_root_returns_the_pinned_named_refusal() {
     let mut connection = Connection::start(shared, Some(live.0.clone()));
     connection.bind().await;
     assert_eq!(
-        connection.send(OPEN_OPENCODE).await,
+        connection
+            .send(&request_at_project(OPEN_OPENCODE, &root.0))
+            .await,
         REFUSAL,
         "host ignored root without its named refusal"
     );
@@ -785,8 +1061,7 @@ async fn delete_request_and_step_replies_are_the_module_frame_bytes() {
             "{\"type\":\"session\",\"id\":\"pi-vector\"}\n",
         )
         .unwrap();
-        let owner =
-            json!({"scope":{"id":"scope_vectors"},"principal":{"kind":"direct"}}).to_string();
+        let owner = "route:3:7".to_owned();
         ledger.lock().unwrap().remember_session(&owner, &SessionId("session-vector".into()), &json!({
             "session":{"id":"session-vector","native_id":"pi-vector","host":{"id":"launch-vector","harness":"pi"}},
             "project_root":root.0,"scope":null,"lane":"pi","mc_active":mc_active,"path":path

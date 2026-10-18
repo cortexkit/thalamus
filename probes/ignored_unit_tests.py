@@ -61,6 +61,9 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module opencode::tests::lanes::real_opencode1_read_and_status",
     "thalamus-harness-module opencode::tests::lanes::real_opencode2_read_and_status",
     "thalamus-harness-module opencode::tests::lanes::real_pi_read_and_status",
+    # Private pinned hosts expose the effective bootstrap config/runtime; no operator state or quota.
+    "thalamus-harness-opencode host::tests::real_opencode_bootstrap_config",
+    "thalamus-harness-pi host::tests::real_pi_bootstrap_config",
     # THALAMUS_OPENCODE_BIN (1.18.35): private server close and deletion of its owned
     # state, no prompts, operator database, provider credentials, or model requests.
     "thalamus-harness-module opencode::tests::real_private_host_close_delete",

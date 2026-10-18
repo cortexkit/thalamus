@@ -215,6 +215,7 @@ async fn real_opencode_dreamer_claim() {
             mc_ui: false,
             mc_dreamer: true,
             disabled_builtins: vec![],
+            system: None,
             own_compaction: false,
         },
     )

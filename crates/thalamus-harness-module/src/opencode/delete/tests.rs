@@ -157,6 +157,7 @@ async fn module_record_failure_retries_only_module_record() {
     let reply = retire(&ledger, "wrong-owner", row, &Fake::default(), Ok(())).await;
     assert!(!reply.ok);
     assert_eq!(reply.steps[2].code, Some("module_record_failed"));
+    assert_eq!(reply.steps[2].retryable, Some(true));
     let fake = Fake::default();
     assert_eq!(run(&ledger, &fake).await["ok"], true);
     assert!(fake.calls.lock().unwrap().is_empty());

@@ -106,7 +106,7 @@ pub(crate) fn manifest_declaring(
                 },
             ],
             // The supervisor supplies THALAMUS_HARNESS_CONFIG with these module-owned launch settings.
-            config_schema: serde_json::json!({"type":"object","properties":{"session_events":{"type":"boolean","default":false},"executable":{"type":"string"},"plugin":{"type":"string"},"providers":{"type":"object"},"opencode_rows":{"type":"object","properties":{"database":{"type":"string"},"server_url":{"type":"string"},"busy_timeout_ms":{"type":"integer","minimum":0}},"required":["database","server_url"],"additionalProperties":false},"native_tools":{"type":"object","properties":{"enabled":{"type":"boolean","default":false},"connection_file":{"type":"string"},"project_root":{"type":"string"}},"additionalProperties":false},"magic_context":{"type":"object","properties":{"enabled":{"type":"boolean","default":false},"host_runner":{"type":"string"},"project_root":{"type":"string"},"connection_file":{"type":"string"},"storage_dir":{"type":"string"},"config_path":{"type":"string"}},"additionalProperties":false}},"required":["executable","plugin"],"additionalProperties":false}),
+            config_schema: serde_json::json!({"type":"object","properties":{"allowed_roots":{"type":"array","items":{"type":"string"},"default":[]},"session_events":{"type":"boolean","default":false},"executable":{"type":"string"},"plugin":{"type":"string"},"providers":{"type":"object"},"opencode_rows":{"type":"object","properties":{"database":{"type":"string"},"server_url":{"type":"string"},"busy_timeout_ms":{"type":"integer","minimum":0}},"required":["database","server_url"],"additionalProperties":false},"native_tools":{"type":"object","properties":{"enabled":{"type":"boolean","default":false},"connection_file":{"type":"string"},"project_root":{"type":"string"}},"additionalProperties":false},"magic_context":{"type":"object","properties":{"enabled":{"type":"boolean","default":false},"host_runner":{"type":"string"},"project_root":{"type":"string"},"connection_file":{"type":"string"},"storage_dir":{"type":"string"},"config_path":{"type":"string"}},"additionalProperties":false}},"required":["executable","plugin"],"additionalProperties":false}),
             observability: vec![],
             identity_scope: vec![IdentityScope::Project, IdentityScope::Session],
             concurrency: Concurrency::ModuleManaged,
@@ -408,6 +408,7 @@ struct Job {
     request: Request,
     caller: Option<String>,
     principal: Option<subc_protocol::Principal>,
+    scope: Option<subc_protocol::scope::ScopeStamp>,
 }
 struct Worker(tokio::task::JoinHandle<()>);
 impl Drop for Worker {
@@ -499,6 +500,12 @@ async fn serve_with_participant<R: AsyncRead + Unpin>(
                     } else { None }
                 } else { None };
                 let result = match job.request {
+                    Request::Open { ref params }
+                        if params.scope.as_ref().zip(job.scope.as_ref()).is_some_and(|(scope, stamp)| {
+                            scope.owner != stamp.owner || scope.scope_ref != stamp.scope_ref || scope.epoch != stamp.scope_epoch
+                        }) => {
+                        Ok(serde_json::json!({"ok":false,"error":"scope_not_carrier"}))
+                    }
                     Request::Open { ref params }
                         if params
                             .scope
@@ -604,7 +611,7 @@ async fn serve_with_participant<R: AsyncRead + Unpin>(
                                 let caller = if body["scope"].is_null() {
                                     format!("route:{channel}:{}", body["epoch"])
                                 } else {
-                                    serde_json::json!({"scope":body["scope"],"principal":body["principal"]}).to_string()
+                                    management::caller_identity(&body["scope"], &body["principal"])
                                 };
                                 if let Some(epoch) =
                                     body["epoch"].as_u64().and_then(|n| u32::try_from(n).ok())
@@ -614,6 +621,9 @@ async fn serve_with_participant<R: AsyncRead + Unpin>(
                                     if let Ok(target) =
                                         serde_json::from_value(body["target"].clone())
                                     {
+                                        routes.retain(|(bound_channel, _), _| {
+                                            *bound_channel != channel
+                                        });
                                         routes.insert(
                                             (channel, epoch),
                                             (
@@ -705,6 +715,7 @@ async fn serve_with_participant<R: AsyncRead + Unpin>(
                             frame,
                             request,
                             caller: binding.as_ref().map(|(caller, _, _, _)| caller.clone()),
+                            scope: binding.as_ref().and_then(|(_, _, _, stamp)| stamp.clone()),
                             principal: binding.and_then(|(_, principal, _, _)| principal),
                         }) {
                             send(

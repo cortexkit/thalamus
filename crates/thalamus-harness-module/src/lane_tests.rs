@@ -285,6 +285,7 @@ async fn exercise(
         quality
     );
     let different = root.join("other");
+    fs::create_dir(&different).unwrap();
     let wrong_root = open_rpc(&manager, "caller", harness, &different).await;
     assert_eq!(wrong_root["error"], "project_root_mismatch");
     for origin in [DeliveryOrigin::Person, DeliveryOrigin::SystemNotice] {
@@ -979,6 +980,7 @@ async fn real_pi_magic_context_lane() {
         &bridge.url,
         &launch,
         Some(&mc),
+        None,
     )
     .await
     .unwrap();
@@ -996,6 +998,7 @@ async fn real_pi_magic_context_lane() {
         Arc::new(Clock),
         &launch,
         lane_facts(Lane::Pi),
+        None,
     );
     let session = runner
         .attach(

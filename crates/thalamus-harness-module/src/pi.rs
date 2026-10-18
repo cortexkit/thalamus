@@ -139,6 +139,7 @@ pub async fn start(
     bridge_url: &str,
     launch: &Launch,
     magic_context: Option<&MagicContextLaunch>,
+    bootstrap: Option<&crate::management::Bootstrap>,
 ) -> Result<(lanes::Host, host::PiStdio, HostHandle, NativeSessionId), Error> {
     if !config.agent_dir_root.is_absolute() {
         return Err("pi_agent_dir_root_relative".into());
@@ -158,6 +159,10 @@ pub async fn start(
             models: config.models.clone(),
             magic_context_owns_history: magic_context.is_some(),
             retry: config.retry.clone(),
+            system: bootstrap.and_then(|b| b.system.clone()),
+            disabled_builtins: bootstrap
+                .and_then(|b| b.disabled_builtins.clone())
+                .unwrap_or_default(),
         },
         host::SessionStart::Open(native.0.clone()),
         host::BridgeLaunch {
@@ -184,6 +189,7 @@ pub fn runner(
     clock: Arc<dyn oc::Clock>,
     launch: &Launch,
     facts: HostFacts,
+    session_id: Option<SessionId>,
 ) -> runner::Runner {
     runner::Runner::new(
         ledger,
@@ -192,6 +198,7 @@ pub fn runner(
         Arc::new(NoLaunch),
         facts,
         runner::RunnerOptions {
+            session_id,
             admission: Arc::new(launch.clone()),
             ..Default::default()
         },

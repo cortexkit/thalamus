@@ -80,6 +80,8 @@ pub struct HostConfig {
 
 #[derive(Clone)]
 pub struct BridgeLaunch {
+    /// Appended instruction text, materialized in the private launch directory.
+    pub system: Option<String>,
     /// On V1 the bridge entry file (`index.mjs`); on V2 the bridge directory, because OpenCode 2
     /// drops a configured plugin that is a plain file.
     pub plugin: PathBuf,
@@ -115,6 +117,7 @@ pub struct MagicContextLaunch {
 
 #[derive(Debug)]
 pub enum HostError {
+    BootstrapUnsupported(String),
     UnsupportedPlatform,
     Io(io::Error),
     StartupTimeout,
@@ -139,6 +142,7 @@ pub enum HostError {
 impl fmt::Display for HostError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::BootstrapUnsupported(field) => write!(f, "bootstrap_unsupported: {field}"),
             Self::UnsupportedPlatform => {
                 write!(f, "OpenCode host lifecycle is unsupported on this platform")
             }
@@ -440,6 +444,15 @@ async fn probe_version(
 
 /// Lane rules for the bridge launch, checked before anything is spawned.
 fn validate_bridge(bridge: &BridgeLaunch, lane: HostLane) -> Result<(), HostError> {
+    if lane == HostLane::V2 {
+        if let Some(field) = bridge
+            .providers
+            .get("thalamus_bootstrap_field")
+            .and_then(serde_json::Value::as_str)
+        {
+            return Err(HostError::BootstrapUnsupported(field.into()));
+        }
+    }
     let metadata = fs::metadata(&bridge.plugin)?;
     match lane {
         HostLane::V1 => {
@@ -772,7 +785,14 @@ fn launch_settings(
             "provider configuration must be an object".into(),
         ));
     }
-    for key in ["provider", "model", "enabled_providers"] {
+    for key in [
+        "provider",
+        "model",
+        "enabled_providers",
+        "default_agent",
+        "permission",
+        "tools",
+    ] {
         if let Some(value) = launch.providers.get(key) {
             settings[key] = value.clone();
         }
@@ -877,7 +897,14 @@ fn prepare_spawn_inner(
         }
         let config_path = state_dir.join("opencode.json");
         let mut file = private_file(&config_path)?;
-        let settings = launch_settings(lane, bridge.as_ref())?;
+        let mut settings = launch_settings(lane, bridge.as_ref())?;
+        if let Some(system) = bridge.as_ref().and_then(|b| b.system.as_ref()) {
+            let path = state_dir.join("bootstrap-system.md");
+            let mut file = private_file(&path)?;
+            file.write_all(system.as_bytes())?;
+            file.sync_all()?;
+            settings["instructions"] = serde_json::json!([path]);
+        }
         serde_json::to_writer(&mut file, &settings)
             .map_err(|e| HostError::Health(e.to_string()))?;
         file.sync_all()?;

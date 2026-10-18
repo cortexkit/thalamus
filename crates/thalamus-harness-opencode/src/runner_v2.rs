@@ -57,6 +57,8 @@ impl Admission for Unadmitted {
 }
 #[derive(Clone)]
 pub struct RunnerOptions {
+    /// A durable module reservation, allocated before starting the host.
+    pub session_id: Option<SessionId>,
     /// Selects the project on session requests and the event stream, independently of
     /// the private directory in which the host process runs.
     pub project_root: Option<String>,
@@ -71,6 +73,7 @@ pub struct RunnerOptions {
 impl Default for RunnerOptions {
     fn default() -> Self {
         Self {
+            session_id: None,
             project_root: None,
             admission: Arc::new(Unadmitted),
             open_timeout: Duration::from_secs(30),

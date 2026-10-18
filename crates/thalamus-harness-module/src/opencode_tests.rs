@@ -1,5 +1,7 @@
 use super::delete;
 use super::*;
+#[path = "core_open_tests.rs"]
+mod core_open;
 #[path = "mc_dreamer/live.rs"]
 mod dreamer_live;
 #[path = "mc_historian/live.rs"]
@@ -96,6 +98,7 @@ fn fake_config(root: &std::path::Path, bridge: bool) -> Config {
     let plugin = root.join("plugin.mjs");
     fs::write(&plugin, "export default async function() { return {} }").unwrap();
     Config {
+        allowed_roots: vec![root.to_owned()],
         session_events: false,
         opencode2: None,
         pi: None,
@@ -155,6 +158,7 @@ async fn ui_uses_existing_leased_store_without_creating_another_database() {
         vec![
             ("harness_delete".into(), 1),
             ("harness_ledger".into(), 5),
+            ("harness_open".into(), 1),
             ("harness_ui".into(), 1)
         ],
         "UI migrations were not applied to the existing module store"
@@ -648,6 +652,7 @@ async fn provider_requests(port: u16) -> u64 {
 }
 fn real_config(executable: PathBuf, plugin: PathBuf, port: u16) -> Config {
     Config {
+        allowed_roots: vec![std::env::temp_dir()],
         session_events: false,
         opencode2: None,
         pi: None,
@@ -967,7 +972,7 @@ async fn management_routes_open_deliver_interrupt_close_and_fence_epochs() {
     )
     .await;
     assert_eq!(unbound["result"]["error"], "not_admitted");
-    let bound = rpc(&mut daemon, &mut replies, 0, 0, 2, json!({"op":"route.bind","route_channel":3,"epoch":7,"target":{"kind":"management_surface","module_id":crate::MODULE_ID},"identity":{"project_root":root.0,"harness":"opencode","session":"management"},"principal":{"kind":"direct"},"scope":{"id":"scope_one"}})).await;
+    let bound = rpc(&mut daemon, &mut replies, 0, 0, 2, json!({"op":"route.bind","route_channel":3,"epoch":7,"target":{"kind":"management_surface","module_id":crate::MODULE_ID},"identity":{"project_root":root.0,"harness":"opencode","session":"management"},"principal":{"kind":"direct"},"scope":null})).await;
     assert_eq!(bound["op"], "route.bind");
     let opened = rpc(
         &mut daemon,

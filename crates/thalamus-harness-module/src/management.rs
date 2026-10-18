@@ -87,10 +87,109 @@ pub struct OpenParams {
     pub scope: Option<SessionScope>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub native_tools: Vec<crate::native_tools::Selection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_id: Option<uuid::Uuid>,
+    #[serde(flatten)]
+    pub bootstrap: Bootstrap,
 }
 
-/// A configured project root that an open's `project_root` must equal, or the root an
-/// already-open session for the same caller was opened with.
+/// Immutable host instructions and native tool policy for a session.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Bootstrap {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permissions: Option<Permissions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disabled_builtins: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Permissions {
+    pub deny: Vec<serde_json::Value>,
+}
+
+impl Permissions {
+    /// Native fragments are restricted to denies so bootstrap cannot widen module policy.
+    pub fn valid(&self) -> bool {
+        self.deny.iter().all(|rule| match rule {
+            serde_json::Value::String(name) => !name.is_empty(),
+            serde_json::Value::Object(tools) => {
+                !tools.is_empty()
+                    && tools.iter().all(|(tool, rule)| {
+                        !tool.is_empty()
+                            && (rule == "deny"
+                                || rule.as_object().is_some_and(|patterns| {
+                                    !patterns.is_empty()
+                                        && patterns.values().all(|action| action == "deny")
+                                }))
+                    })
+            }
+            _ => false,
+        })
+    }
+
+    pub(crate) fn apply(&self, settings: &mut serde_json::Value) {
+        if settings["permission"] == "deny" {
+            return;
+        }
+        let mut tools = settings["permission"]
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+        if let Some(action) = settings["permission"].as_str() {
+            tools.insert("*".into(), serde_json::json!(action));
+        }
+        for rule in &self.deny {
+            let fragment = match rule {
+                serde_json::Value::String(name) => {
+                    serde_json::Map::from_iter([(name.clone(), serde_json::json!("deny"))])
+                }
+                serde_json::Value::Object(tools) => tools.clone(),
+                _ => unreachable!("permissions validated before launch"),
+            };
+            for (tool, rule) in fragment {
+                if tools.get(&tool).is_some_and(|rule| rule == "deny") {
+                    continue;
+                }
+                if let Some(patterns) = rule.as_object() {
+                    let mut merged = tools
+                        .get(&tool)
+                        .and_then(serde_json::Value::as_object)
+                        .cloned()
+                        .unwrap_or_default();
+                    if let Some(action) = tools.get(&tool).and_then(serde_json::Value::as_str) {
+                        merged.insert("*".into(), serde_json::json!(action));
+                    }
+                    merged.extend(patterns.clone());
+                    tools.insert(tool, serde_json::json!(merged));
+                } else {
+                    tools.insert(tool, rule);
+                }
+            }
+        }
+        settings["permission"] = serde_json::json!(tools);
+    }
+}
+
+impl Bootstrap {
+    pub fn applied(&self) -> serde_json::Value {
+        serde_json::json!({"system":self.system.is_some(),"agent":self.agent.is_some(),"permissions":self.permissions.is_some(),"disabled_builtins":self.disabled_builtins.is_some()})
+    }
+}
+
+/// Epochs authorize routes, but do not give a worker a new ownership identity.
+pub(crate) fn caller_identity(scope: &serde_json::Value, principal: &serde_json::Value) -> String {
+    let scope = serde_json::json!({"owner":scope["owner"],"ref":scope["ref"]});
+    serde_json::json!({"principal":principal,"scope":scope}).to_string()
+}
+
+/// Legacy lane labels and the root of an already-open session. Lane labels remain decodable
+/// for persisted replies; new authorization failures use `project_root_not_allowed`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RootSource {
@@ -152,6 +251,8 @@ impl OpenParams {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionDescription {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<String>,
     pub harness: HarnessIdentity,
     pub lane: String,
     pub model: Option<OpenModel>,
@@ -172,7 +273,7 @@ pub fn open_reply(
     unreachable: Vec<String>,
     session_ref: &str,
 ) -> serde_json::Value {
-    let mut reply = serde_json::json!({"ok":true,"session":session,"session_ref":session_ref,"native_tools":native_tools});
+    let mut reply = serde_json::json!({"ok":true,"session":session,"session_ref":session_ref,"native_tools":native_tools,"applied":Bootstrap::default().applied()});
     if disabled {
         reply["native_tools_disabled"] = serde_json::json!(true);
     }
@@ -354,53 +455,7 @@ pub(crate) async fn dispatch_live_scoped(
             description["sessions"] = serde_json::to_value(manager.sessions().await)?;
             Ok(description)
         }
-        Request::Open { params } => {
-            let project_root = match params.check() {
-                Ok(root) => root,
-                Err(refusal) => return Ok(refusal.reply()),
-            };
-            match manager
-                .open_session_with_event_stamp(
-                    caller,
-                    crate::opencode::OpenOptions {
-                        harness: params.harness,
-                        native: params.native_id.as_ref(),
-                        requires_magic_context: params.requires_magic_context,
-                        scope: params.scope.as_ref(),
-                        project_root: Some(&project_root),
-                        model: params.model.as_ref(),
-                        native_tools: &params.native_tools,
-                    },
-                    event_stamp,
-                )
-                .await
-            {
-                Ok(session) => {
-                    let native_tools = manager.native_registrations(caller).await;
-                    let session_ref = thalamus_harness::session_events::SessionBinding::new(
-                        session.host.harness,
-                        &project_root.to_string_lossy(),
-                        &session.native_id.0,
-                        None,
-                    )
-                    .expect("open harness has session event identity")
-                    .session_ref;
-                    let reply = open_reply(
-                        session,
-                        native_tools,
-                        !params.native_tools.is_empty() && !manager.native_tools_enabled(),
-                        manager.native_unreachable(caller).await,
-                        session_ref.as_str(),
-                    );
-                    Ok(reply)
-                }
-                Err(crate::opencode::Refusal::NativeTools(error)) => Ok(error.reply()),
-                Err(crate::opencode::Refusal::ProjectRootMismatch(source)) => {
-                    Ok(OpenRefusal::ProjectRootMismatch(source).reply())
-                }
-                Err(error) => Ok(serde_json::json!({"ok":false,"error":error})),
-            }
-        }
+        Request::Open { params } => manager.open_managed(caller, &params, event_stamp).await,
         Request::Deliver { params } => {
             if let Some(holder) = manager.moving(caller, &params.session).await? {
                 return Ok(
@@ -442,7 +497,7 @@ pub(crate) async fn dispatch_live_scoped(
             }) {
                 return Ok(serde_json::json!({"ok":false,"error":"unsupported_user_session"}));
             }
-            Ok(manager.delete(caller, &params.session).await)
+            Ok(manager.delete_as(caller, principal, &params.session).await)
         }
         Request::Interrupt { params } => match manager.interrupt(caller, &params.session).await {
             Ok(()) => Ok(serde_json::json!({"ok":true})),

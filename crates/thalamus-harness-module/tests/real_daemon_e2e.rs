@@ -59,7 +59,7 @@ mod mc_relay_daemon {
         let plugin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../opencode-plugin/thalamus/index.mjs");
         let config = rig.join("harness.json");
-        std::fs::write(&config, json!({"executable":executable,"plugin":plugin,"mc_relay":{"enabled":true,"connection_file":runtime.join("subc-connection.json")}}).to_string()).unwrap();
+        std::fs::write(&config, json!({"allowed_roots":[rig],"executable":executable,"plugin":plugin,"mc_relay":{"enabled":true,"connection_file":runtime.join("subc-connection.json")}}).to_string()).unwrap();
         std::fs::write(rig.join("config/cortexkit/subc.jsonc"), json!({"version":1,"scope_authority_owners":["prefrontal-core"],"storage":{"backend":"sqlite","data_home":rig.join("data")},"modules":{
             "prefrontal-core":{"program":fixture,"reserved":true,"args":[],"env":{"FIXTURE_EVIDENCE":scopes}},
             "magic-context":{"program":fixture,"reserved":true,"args":[],"env":{"FIXTURE_EVIDENCE":binds}},
@@ -341,7 +341,7 @@ mod user_bridge_daemon {
         let plugin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../opencode-plugin/thalamus/index.mjs");
         let config = rig.join("harness.json");
-        std::fs::write(&config, json!({"executable":executable,"plugin":plugin,
+        std::fs::write(&config, json!({"allowed_roots":[rig],"executable":executable,"plugin":plugin,
             "magic_context":{"enabled":true,"host_runner":host_runner,"project_root":rig,
                 "connection_file":runtime.join("subc-connection.json"),"storage_dir":rig.join("mc/store"),
                 "config_path":rig.join("mc/magic-context.jsonc")},
@@ -686,7 +686,8 @@ async fn real_daemon_handshake_health_describe_and_clean_eof() {
     let harness_config = rig.join("harness.json");
     std::fs::write(
         &harness_config,
-        serde_json::to_vec(&json!({"executable":executable,"plugin":plugin})).unwrap(),
+        serde_json::to_vec(&json!({"allowed_roots":[rig],"executable":executable,"plugin":plugin}))
+            .unwrap(),
     )
     .unwrap();
     // The shell records wait's exit status for the module, independently of the
@@ -869,7 +870,7 @@ async fn real_daemon_native_routes_require_listed_scope_carrier() {
     let plugin =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../opencode-plugin/thalamus/index.mjs");
     let harness_config = rig.join("harness.json");
-    std::fs::write(&harness_config, json!({"executable":executable,"plugin":plugin,"native_tools":{"enabled":true,"connection_file":runtime.join("subc-connection.json"),"project_root":rig}}).to_string()).unwrap();
+    std::fs::write(&harness_config, json!({"allowed_roots":[rig],"executable":executable,"plugin":plugin,"native_tools":{"enabled":true,"connection_file":runtime.join("subc-connection.json"),"project_root":rig}}).to_string()).unwrap();
     let scope_evidence = rig.join("scopes.json");
     let bind_evidence = rig.join("binds.jsonl");
     for name in ["home", "cache", "state"] {

@@ -103,6 +103,14 @@ class RollbackFloorCheck(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertIn("harness_delete", out)
 
+    def test_harness_open_namespace_preserves_deployed_rollback_floor(self) -> None:
+        store = self.store({"harness_ledger": 5, "harness_delete": 1, "harness_open": 1})
+        staged = self.binary("staged-harness", {"harness_ledger": 5, "harness_delete": 1, "harness_open": 1})
+        rollback = self.binary("rollback-harness", {"harness_ledger": 5, "harness_delete": 1})
+        code, out = self.run_probe("--staged", staged, "--rollback", rollback, "--store", store)
+        self.assertEqual(code, 0, out)
+        self.assertIn("harness_open", out)
+
     def test_old_rollback_falls_back_to_the_store_and_still_refuses(self) -> None:
         store = self.store(self.PRODUCTION)
         staged = self.binary("staged", {"mid": 5, "deferred_commands": 2, "descent_edges": 1})

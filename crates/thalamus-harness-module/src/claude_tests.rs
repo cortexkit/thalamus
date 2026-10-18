@@ -38,7 +38,7 @@ impl Fixture {
             include_str!("../tests/fixtures/fake_claude.py"),
             || {},
         );
-        let config: crate::opencode::Config = serde_json::from_value(json!({"claude_code":{"executable":executable,"mod_dir":plugin,"gateway_url":"http://127.0.0.1:12345"}})).unwrap();
+        let config: crate::opencode::Config = serde_json::from_value(json!({"allowed_roots":[root],"claude_code":{"executable":executable,"mod_dir":plugin,"gateway_url":"http://127.0.0.1:12345"}})).unwrap();
         let module = root.join("thalamus-harness");
         create_private_dir_all(&module).unwrap();
         let (_store, ledger) = open(&module.join("ledger.db"));
@@ -498,7 +498,7 @@ async fn real_claude_module_session() {
     .await
     .unwrap();
     assert!(!url.ends_with(":8378"));
-    let config: crate::opencode::Config = serde_json::from_value(json!({"claude_code":{"executable":PathBuf::from(std::env::var_os("THALAMUS_CLAUDE_BIN").expect("set THALAMUS_CLAUDE_BIN")),"mod_dir":repo.join("claude-plugin/thalamus"),"gateway_url":url}})).unwrap();
+    let config: crate::opencode::Config = serde_json::from_value(json!({"allowed_roots":[f.root],"claude_code":{"executable":PathBuf::from(std::env::var_os("THALAMUS_CLAUDE_BIN").expect("set THALAMUS_CLAUDE_BIN")),"mod_dir":repo.join("claude-plugin/thalamus"),"gateway_url":url}})).unwrap();
     let manager = crate::opencode::Manager::new(
         config,
         f.root.join("real/thalamus-harness"),

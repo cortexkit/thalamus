@@ -483,6 +483,36 @@ async fn real_opencode_private_host() {
 }
 
 #[tokio::test]
+#[ignore = "requires THALAMUS_OPENCODE_BIN (1.18.35); reads only a private host's config"]
+async fn real_opencode_bootstrap_config() {
+    let fixture = Fixture::new(serde_json::json!({}));
+    let mut config = fixture.config.clone();
+    config.executable = std::env::var_os("THALAMUS_OPENCODE_BIN")
+        .expect("set THALAMUS_OPENCODE_BIN")
+        .into();
+    let mut bridge = fixture.bridge(HostLane::V1);
+    bridge.system = Some("BOOTSTRAP_SYSTEM_SENTINEL".into());
+    bridge.providers = serde_json::json!({"default_agent":"plan","permission":{"bash":{"git *":"deny"}},"tools":{"edit":false}});
+    let mut host = start_managed(config, bridge).await.unwrap();
+    let applied: serde_json::Value =
+        serde_json::from_slice(&host.endpoint().get("/config").await.unwrap()).unwrap();
+    assert_eq!(applied["default_agent"], "plan");
+    assert_eq!(applied["permission"]["bash"]["git *"], "deny");
+    assert_eq!(applied["tools"]["edit"], false);
+    let instructions = applied["instructions"]
+        .as_array()
+        .expect("host did not load instructions");
+    assert!(
+        instructions
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .any(|path| fs::read_to_string(path)
+                .is_ok_and(|text| text == "BOOTSTRAP_SYSTEM_SENTINEL"))
+    );
+    host.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn readiness_deadline_stops_failed_host() {
     let fixture = Fixture::new(serde_json::json!({"healthy": false}));
     let config = fixture.config.clone();
@@ -733,6 +763,7 @@ async fn magic_context_launch_is_explicit_and_strips_supervised_identity() {
             mc_ui: false,
             mc_dreamer: false,
             disabled_builtins: Vec::new(),
+            system: None,
             own_compaction: false,
         },
     )
@@ -794,6 +825,7 @@ impl Fixture {
             mc_ui: false,
             mc_dreamer: false,
             disabled_builtins: Vec::new(),
+            system: None,
             own_compaction: false,
         }
     }
@@ -1214,6 +1246,7 @@ impl Rig {
             mc_ui: false,
             mc_dreamer: false,
             disabled_builtins: Vec::new(),
+            system: None,
             own_compaction: false,
         }
     }

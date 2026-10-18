@@ -18,10 +18,12 @@ impl Runner {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        let id = SessionId(format!(
-            "opencode:{:x}",
-            Sha256::digest(format!("{}\0{}", host.id.0, native_id.0).as_bytes())
-        ));
+        let id = self.inner.options.session_id.clone().unwrap_or_else(|| {
+            SessionId(format!(
+                "opencode:{:x}",
+                Sha256::digest(format!("{}\0{}", host.id.0, native_id.0).as_bytes())
+            ))
+        });
         let handle = SessionHandle {
             id,
             host: host.clone(),

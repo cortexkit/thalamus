@@ -91,6 +91,7 @@ pub(super) fn plan() -> LaunchPlan {
 }
 fn options(gate: Arc<Gate>) -> RunnerOptions {
     RunnerOptions {
+        session_id: None,
         admission: gate,
         open_timeout: Duration::from_secs(2),
         rpc_timeout: Duration::from_secs(2),

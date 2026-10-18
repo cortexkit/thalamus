@@ -159,6 +159,7 @@ async fn real_opencode_historian_claim() {
             mc_ui: false,
             mc_dreamer: false,
             disabled_builtins: vec![],
+            system: None,
             own_compaction: false,
         },
     )

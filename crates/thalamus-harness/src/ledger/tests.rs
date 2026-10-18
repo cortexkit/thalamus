@@ -1266,6 +1266,38 @@ fn delete_namespace_does_not_raise_the_rollback_ledger_chain() {
 }
 
 #[test]
+fn open_namespace_keeps_deployed_ledger_and_delete_versions_readable() {
+    let mut store = scratch_store();
+    let mut ledger = open(&mut store);
+    ledger.enable_session_deletion().unwrap();
+    ledger.enable_session_open().unwrap();
+    ledger
+        .reserve_open(
+            "owner",
+            "uuid",
+            "digest",
+            &SessionId("reserved".into()),
+            &serde_json::json!({"pending":true}),
+        )
+        .unwrap();
+    assert!(ledger
+        .open_records::<serde_json::Value>(Some("other"))
+        .unwrap()
+        .is_empty());
+    drop(ledger);
+    let ledger = open(&mut store);
+    ledger.enable_session_deletion().unwrap();
+    assert_eq!(MIGRATION_VERSION, 5);
+    assert_eq!(delete::VERSION, 1);
+    let rows = ledger
+        .open_records::<serde_json::Value>(Some("owner"))
+        .unwrap();
+    assert_eq!(rows[0].session, SessionId("reserved".into()));
+    assert_eq!(rows[0].digest, "digest");
+    assert_eq!(rows[0].metadata, serde_json::json!({"pending":true}));
+}
+
+#[test]
 fn remember_session_is_immutable_and_owner_filtered_including_tombstones() {
     let mut store = scratch_store();
     let mut ledger = open(&mut store);

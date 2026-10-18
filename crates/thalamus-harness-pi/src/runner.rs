@@ -121,6 +121,8 @@ pub trait Launcher: Send + Sync {
 
 #[derive(Clone)]
 pub struct RunnerOptions {
+    /// A durable module reservation, allocated before starting the host.
+    pub session_id: Option<SessionId>,
     pub admission: Arc<dyn Admission>,
     /// Bounds the first `get_state` after launch and the wait for bridge admission.
     pub open_timeout: Duration,
@@ -136,6 +138,7 @@ pub struct RunnerOptions {
 impl Default for RunnerOptions {
     fn default() -> Self {
         Self {
+            session_id: None,
             admission: Arc::new(Unadmitted),
             open_timeout: Duration::from_secs(30),
             rpc_timeout: Duration::from_secs(5),
@@ -449,7 +452,12 @@ impl Runner {
         }
         let leaf = leaf.data["leafId"].as_str().map(str::to_owned);
         let handle = SessionHandle {
-            id: session_id(host, &native_id),
+            id: self
+                .inner
+                .options
+                .session_id
+                .clone()
+                .unwrap_or_else(|| session_id(host, &native_id)),
             host: host.clone(),
             native_id,
         };
