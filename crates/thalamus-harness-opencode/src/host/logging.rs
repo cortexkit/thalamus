@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 
 pub(super) const LOG_LIMIT: usize = 1024 * 1024;
+pub(super) const IDLE_FLUSH_INTERVAL: Duration = Duration::from_millis(25);
 
 pub(super) struct StartupLog {
     stop: Arc<AtomicBool>,
@@ -26,7 +27,7 @@ impl StartupLog {
     ) -> io::Result<(Self, Stdio, Stdio)> {
         let file = super::private_file(path)?;
         let (reader, writer) = UnixStream::pair()?;
-        reader.set_read_timeout(Some(Duration::from_millis(25)))?;
+        reader.set_read_timeout(Some(IDLE_FLUSH_INTERVAL))?;
         let stderr = writer.try_clone()?;
         let stdout: OwnedFd = writer.into();
         let stderr: OwnedFd = stderr.into();
@@ -104,6 +105,9 @@ fn drain(
                 if stop.load(Ordering::Acquire) {
                     break;
                 }
+                if written < LOG_LIMIT {
+                    write_capped(&mut file, &mut written, &redactor.flush_idle())?;
+                }
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
@@ -126,12 +130,43 @@ struct Redactor {
 }
 
 impl Redactor {
+    fn flush_idle(&mut self) -> Vec<u8> {
+        let mut offset = 0;
+        let mut output = Vec::with_capacity(self.pending.len());
+        while offset < self.pending.len() {
+            let remaining = &self.pending[offset..];
+            // Only a suffix that could become a credential needs another read.
+            // Include every registered representation, such as encoded Basic auth.
+            if self
+                .secrets
+                .iter()
+                .any(|secret| remaining.len() < secret.len() && secret.starts_with(remaining))
+            {
+                break;
+            }
+            if let Some(secret) = self
+                .secrets
+                .iter()
+                .filter(|secret| !secret.is_empty() && remaining.starts_with(secret))
+                .max_by_key(|secret| secret.len())
+            {
+                output.extend_from_slice(b"[redacted]");
+                offset += secret.len();
+            } else {
+                output.push(self.pending[offset]);
+                offset += 1;
+            }
+        }
+        self.pending.drain(..offset);
+        output
+    }
+
     fn feed(&mut self, bytes: &[u8], finish: bool) -> Vec<u8> {
         self.pending.extend_from_slice(bytes);
         let longest = self.secrets.iter().map(Vec::len).max().unwrap_or(1);
         let mut offset = 0;
         let mut output = Vec::with_capacity(self.pending.len());
-        // Retain a suffix until the next read: a password may straddle arbitrary OS chunks.
+        // Retain a suffix for the next read or safe idle flush: credentials can straddle OS chunks.
         while offset < self.pending.len() && (finish || self.pending.len() - offset >= longest) {
             if let Some(secret) = self
                 .secrets
@@ -147,5 +182,131 @@ impl Redactor {
         }
         self.pending.drain(..offset);
         output
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::process::{Child, Command};
+
+    fn credentials() -> Vec<Vec<u8>> {
+        vec![
+            b"password".to_vec(),
+            // base64("opencode:password"), registered alongside the raw password.
+            b"b3BlbmNvZGU6cGFzc3dvcmQ=".to_vec(),
+            b"bridge-token".to_vec(),
+        ]
+    }
+
+    #[test]
+    fn split_credentials_stay_redacted_across_idle_gaps() {
+        let secrets = credentials();
+        for secret in &secrets {
+            for split in 1..secret.len() {
+                let mut redactor = Redactor {
+                    secrets: secrets.clone(),
+                    pending: Vec::new(),
+                };
+                let mut first = b"before ".to_vec();
+                first.extend_from_slice(&secret[..split]);
+                let mut output = redactor.feed(&first, false);
+                output.extend(redactor.flush_idle());
+                assert_eq!(output, b"before ", "idle flush exposed a credential prefix");
+                let mut second = secret[split..].to_vec();
+                second.push(b'\n');
+                output.extend(redactor.feed(&second, false));
+                output.extend(redactor.flush_idle());
+                assert_eq!(output, b"before [redacted]\n");
+                assert!(redactor.pending.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn idle_secret_prefix_stays_held_until_more_data() {
+        let mut redactor = Redactor {
+            secrets: credentials(),
+            pending: Vec::new(),
+        };
+        let mut output = redactor.feed(b"before pass", false);
+        output.extend(redactor.flush_idle());
+        assert_eq!(output, b"before ");
+        assert_eq!(redactor.pending, b"pass");
+        assert!(redactor.flush_idle().is_empty());
+        output.extend(redactor.feed(b"word\n", false));
+        output.extend(redactor.flush_idle());
+        assert_eq!(output, b"before [redacted]\n");
+    }
+
+    struct Collector {
+        child: Child,
+        log: Option<StartupLog>,
+        root: PathBuf,
+        path: PathBuf,
+    }
+
+    impl Collector {
+        fn new() -> Self {
+            let root = thalamus_core::test_scratch_dir("opencode-idle-log");
+            std::fs::create_dir_all(&root).unwrap();
+            let path = root.join("server.log");
+            let (log, stdout, stderr) =
+                StartupLog::open(&path, "password", Some("bridge-token")).unwrap();
+            // Exercise the actual stdio handoff and reader configuration. The
+            // producer flushes one stderr line, then stays alive without output.
+            let child = Command::new("python3")
+                .args([
+                    "-u",
+                    "-c",
+                    "import sys; sys.stderr.write('last log tail\\n'); sys.stderr.flush(); sys.stdin.read(1)",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(stdout)
+                .stderr(stderr)
+                .spawn()
+                .unwrap();
+            Self {
+                child,
+                log: Some(log),
+                root,
+                path,
+            }
+        }
+
+        fn wait_for(&self, expected: &[u8]) {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                let actual = std::fs::read(&self.path).unwrap();
+                if actual == expected {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "idle log tail remained buffered: {actual:?}"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    impl Drop for Collector {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            drop(self.log.take());
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn idle_tail_is_written_without_more_input() {
+        let mut collector = Collector::new();
+        collector.wait_for(b"last log tail\n");
+        assert!(
+            collector.child.try_wait().unwrap().is_none(),
+            "the line was observed only after producer exit"
+        );
     }
 }

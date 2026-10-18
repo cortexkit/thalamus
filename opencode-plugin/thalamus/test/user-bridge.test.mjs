@@ -10,6 +10,7 @@ import {
 } from "../user-bridge.mjs";
 import thalamusUser from "../user.mjs";
 import { httpServer, json } from "./helpers.mjs";
+import { createBridgeAdapter as liveProbeAdapter } from "../../../probes/opencode/user_bridge_host_runner.mjs";
 
 const SECRET = "ab".repeat(24);
 const PROJECT = "/scratch/user-project";
@@ -245,6 +246,36 @@ test("bridged admission runs the Magic Context lane with the session token", asy
   assert(module.requests.every((r) => USER_MODE_REQUESTS.includes(r.path)), "a request outside the user-mode set");
   await bridge.idle();
 });
+
+for (const order of ["stock", "system-first"]) {
+  test(`the user live probe adapter supplies a receipt and managed system for ${order}`, async (t) => {
+    const module = await fakeModule(t);
+    const session = sessionId("live-adapter");
+    const files = await dataDir(t, { url: module.url, sessions: { [session]: {} } });
+    const relay = [];
+    const { hooks, bridge } = plugin({ dir: files.dir, loadMagicContext: () => liveProbeAdapter({ transport: {
+      async request(method, bytes) {
+        relay.push({ method, body: JSON.parse(bytes.toString()) });
+        return Buffer.from(JSON.stringify({ view: "pass-through" }));
+      },
+    } }) });
+    const model = { providerID: "probe", id: "probe", limit: { context: 32768, output: 1024 } };
+    const message = { id: "msg_user", sessionID: session, role: "user", agent: "build", time: { created: 1 } };
+    const output = { messages: [{ info: message, parts: [{ type: "text", text: "probe message" }] }] };
+    const expected = structuredClone(output);
+    const system = { system: ["host system"] };
+    await hooks["chat.message"]({ sessionID: session }, { message, parts: output.messages[0].parts });
+    if (order === "stock") await hooks["experimental.chat.messages.transform"]({}, output);
+    await hooks["experimental.chat.system.transform"]({ sessionID: session, model }, system);
+    if (order === "system-first") await hooks["experimental.chat.messages.transform"]({}, output);
+    const providerSystem = [...system.system];
+    await hooks["chat.params"]({ sessionID: session, model, agent: "build", message }, {});
+    assert.deepEqual(providerSystem, ["Magic Context probe guidance", "host system"]);
+    assert.deepEqual(output, expected, "the probe's pass-through history changed");
+    assert.deepEqual(relay, [{ method: "run", body: { session, count: 1 } }]);
+    await bridge.idle();
+  });
+}
 
 test("the relay carries the session token in the launch credential's Authorization slot", async (t) => {
   const relayed = [];

@@ -4,6 +4,8 @@ import { createBridge } from "../bridge.mjs";
 import { advanceMarker, MAGIC_CONTEXT_REV, MC_CONSUMES_UNOBSERVED_TOOLS } from "../mc-marker.mjs";
 import { createHostFacts } from "../mc-host-facts.mjs";
 import { createMaterialTracker, requestMaterial } from "../mc-material.mjs";
+import { STOCK_TITLE_PROMPT } from "../mc-title.mjs";
+import { createHash } from "node:crypto";
 import { magicContextLane, loadPinnedAdapter, STEP_WATCHDOG_MS } from "../magic-context.mjs";
 import { mkdtemp, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -21,14 +23,17 @@ const binding = {
 };
 function adapter(overrides = {}) {
   return {
-    run: async ({ messages }) => ({ messages: structuredClone(messages), kind: "ordinary" }),
     isFallbackAdmissible: () => ({ admissible: false, reason: "fit_unproven" }),
     recordProviderUsage: () => {},
     onSessionDeleted: async () => {},
-    recordHostFact: async () => ({ accepted: true }),
+    recordHostFact: async (fact) => ({ accepted: true, ...(fact.kind === "system_prompt" ? { system: fact.system } : {}) }),
     receipt: () => undefined,
     advanceNativeMarker: async () => ({ kind: "deferred", reason: "no-pending-target" }),
     ...overrides,
+    async run(input) {
+      const result = await (overrides.run ?? (async ({ messages }) => ({ messages: structuredClone(messages), kind: "ordinary" })))(input);
+      return { ...result, receipt: result.receipt ?? appliedReceipt() };
+    },
   };
 }
 async function service(t) {
@@ -36,16 +41,27 @@ async function service(t) {
   t.after(() => module.close());
   return module;
 }
-const transform = (bridge, output = history()) => bridge.hooks["experimental.chat.messages.transform"]({}, output);
+const transform = async (bridge, output = history()) => {
+  const sessionID = output.messages[0]?.info?.sessionID;
+  await bridge.hooks["experimental.chat.system.transform"]({ sessionID, model: factModel }, { system: ["fixture system"] });
+  return bridge.hooks["experimental.chat.messages.transform"]({}, output);
+};
 
 test("Magic Context off never loads the adapter and preserves today's history", async (t) => {
   const module = await fakeModule();
   t.after(() => module.close());
   const b = createBridge({ env: envFor(module.url), loadMagicContext: () => { throw Error("must not load"); } });
-  const output = history();
-  const expected = structuredClone(output);
-  await transform(b, output);
-  assert.deepEqual(output, expected);
+  for (const order of ["stock", "system-first"]) {
+    const output = history();
+    const expected = structuredClone(output);
+    const system = { system: ["off system"] };
+    if (order === "stock") await b.hooks["experimental.chat.messages.transform"]({}, output);
+    await b.hooks["experimental.chat.system.transform"]({ sessionID: "ses_test", model: factModel }, system);
+    if (order === "system-first") await b.hooks["experimental.chat.messages.transform"]({}, output);
+    await b.hooks["chat.params"]({ sessionID: "ses_test", agent: "build", model: factModel }, {});
+    assert.deepEqual(output, expected);
+    assert.deepEqual(system.system, ["off system"]);
+  }
   assert(!module.requests.some((r) => r.path.includes("magic-context")));
 });
 
@@ -579,20 +595,180 @@ test("system_prompt host fact uses full effective segments and sends MC normaliz
 const systemInput = { sessionID: "ses_test", model: factModel };
 const managedGuidance = ["MC managed guidance", "sticky date"];
 async function systemBridge(t, recordHostFact, options = {}) {
+  const { run, ...bridgeOptions } = options;
   const module = await service(t);
   const reports = [];
   const bridge = createBridge({ env: envFor(module.url), report: (entry) => reports.push(entry),
     loadMagicContext: async () => adapter({
-      run: async ({ messages }) => ({ messages, kind: "ordinary", receipt: appliedReceipt() }),
+      run: run ?? (async ({ messages }) => ({ messages, kind: "ordinary", receipt: appliedReceipt() })),
       recordHostFact,
-    }), ...options });
+    }), ...bridgeOptions });
   bridge.hooks.event({ event: { type: "session.updated", properties: { info: { id: "ses_test", title: "Named conversation" } } } });
-  await transform(bridge);
+  bridge.hooks["chat.message"]({ sessionID: "ses_test" }, {});
+  // Await readiness without transforming an earlier request's messages or system.
+  await bridge.hooks["tool.execute.before"]({ sessionID: "ses_test", tool: "read", callID: "fixture-admit" }, { args: {} });
+  await bridge.idle();
   return { bridge, reports, module };
 }
-async function sendSystem(bridge, output, sent) {
+async function sendSystem(bridge, output, sent, { messages = true, order = "system-first" } = {}) {
+  if (messages && order === "stock") await bridge.hooks["experimental.chat.messages.transform"]({}, stepHistory());
   await bridge.hooks["experimental.chat.system.transform"](systemInput, output);
-  sent.push([...output.system]);
+  if (messages && order === "system-first") await bridge.hooks["experimental.chat.messages.transform"]({}, stepHistory());
+  // LLMRequestPrep.prepare copies the strings BEFORE it invokes chat.params.
+  const prepared = [...output.system];
+  await bridge.hooks["chat.params"]({ ...systemInput, agent: "build", message: stepUser }, {});
+  sent.push(prepared);
+}
+
+test("fresh MC conversation manages turn one before provider system snapshot", async (t) => {
+  const { bridge } = await systemBridge(t, async () => ({ accepted: true, system: managedGuidance }));
+  const sent = [];
+  await sendSystem(bridge, { system: ["raw first system"] }, sent);
+  assert.deepEqual(sent, [managedGuidance], "turn one reached the provider with a raw system");
+});
+
+test("deferred system guidance preserves MC's exact message view and refusal preserves the raw window", async (t) => {
+  const view = Object.freeze([
+    { info: { role: "user" }, parts: [{ type: "text", text: "MC frozen head", synthetic: true }] },
+    ...stepHistory().messages,
+  ]);
+  const expected = structuredClone(view);
+  let refuse = false;
+  const { bridge } = await systemBridge(t, async () => ({ accepted: true, system: managedGuidance }), {
+    run: async () => {
+      if (refuse) throw { source: "relay", code: "aborted" };
+      return { messages: view, kind: "ordinary", receipt: appliedReceipt() };
+    },
+  });
+  const output = stepHistory();
+  const array = output.messages;
+  await bridge.hooks["experimental.chat.system.transform"](systemInput, { system: ["raw system"] });
+  await bridge.hooks["experimental.chat.messages.transform"]({}, output);
+  assert.strictEqual(output.messages, array);
+  assert.deepEqual(output.messages, expected);
+  assert.deepEqual(view, expected, "system guidance mutated the MC-returned view");
+
+  refuse = true;
+  const failed = stepHistory();
+  const failedArray = failed.messages;
+  const raw = structuredClone(failed);
+  await bridge.hooks["experimental.chat.system.transform"](systemInput, { system: ["next raw system"] });
+  await assert.rejects(bridge.hooks["experimental.chat.messages.transform"]({}, failed), { code: "THALAMUS_MODEL_SEND_REFUSED" });
+  assert.strictEqual(failed.messages, failedArray);
+  assert.deepEqual(failed, raw, "failure bookkeeping changed the host message window");
+});
+
+test("stock title base matches the pinned prompt bytes", () => {
+  assert.equal(createHash("sha256").update(STOCK_TITLE_PROMPT + "\n").digest("hex"), "e7a6848eba328f28c7e870874cf0591e4edbaf90d7602ad8fdfe90601c6e656f");
+});
+
+for (const titleFirst of [false, true]) {
+  test(`stock turn one is managed with title ${titleFirst ? "before" : "after"} the messages hook`, async (t) => {
+    const facts = [];
+    const { bridge } = await systemBridge(t, async (fact) => {
+      facts.push(fact);
+      return { accepted: true, system: managedGuidance };
+    });
+    bridge.hooks.event({ event: { type: "session.updated", properties: { info: { id: "ses_test", title: "New session - 2026-01-01T00:00:00.000Z" } } } });
+    const title = { system: [STOCK_TITLE_PROMPT + "\nuser system suffix"] };
+    const raw = [...title.system];
+    if (!titleFirst) await bridge.hooks["experimental.chat.messages.transform"]({}, stepHistory());
+    await bridge.hooks["experimental.chat.system.transform"](systemInput, title);
+    const titleSnapshot = [...title.system];
+    await bridge.hooks["chat.params"]({ ...systemInput, agent: "title", message: stepUser }, {});
+    assert.deepEqual(titleSnapshot, raw, "stock title was changed or refused");
+    if (titleFirst) await bridge.hooks["experimental.chat.messages.transform"]({}, stepHistory());
+    const step = { system: ["raw stock conversation"] };
+    await bridge.hooks["experimental.chat.system.transform"](systemInput, step);
+    const stepSnapshot = [...step.system];
+    await bridge.hooks["chat.params"]({ ...systemInput, agent: "build", message: stepUser }, {});
+    assert.deepEqual(stepSnapshot, managedGuidance, "stock conversation reached provider raw");
+    assert.deepEqual(facts.filter((fact) => fact.kind === "system_prompt").map((fact) => fact.system), [["raw stock conversation"]]);
+  });
+}
+
+test("a customised stock title with a current publication is managed without refusal", async (t) => {
+  const { bridge } = await systemBridge(t, async () => ({ accepted: true, system: managedGuidance }));
+  await bridge.hooks["experimental.chat.messages.transform"]({}, stepHistory());
+  const title = { system: ["A customised title-agent prompt"] };
+  await bridge.hooks["experimental.chat.system.transform"](systemInput, title);
+  const snapshot = [...title.system];
+  await bridge.hooks["chat.params"]({ ...systemInput, agent: "title", message: stepUser }, {});
+  assert.deepEqual(snapshot, managedGuidance);
+});
+
+test("an ambiguous pre-publication system is managed for a conversation or refused, never sent raw", async (t) => {
+  for (const messages of [true, false]) {
+    const { bridge } = await systemBridge(t, async () => ({ accepted: true, system: managedGuidance }));
+    const sent = [];
+    const sending = sendSystem(bridge, { system: ["A customised agent prompt"] }, sent, { messages });
+    if (messages) {
+      await sending;
+      assert.deepEqual(sent, [managedGuidance]);
+    } else {
+      await assert.rejects(sending, { code: "THALAMUS_MODEL_SEND_REFUSED" });
+      assert.deepEqual(sent, []);
+    }
+  }
+});
+
+test("a pre-publication custom title may stay raw but cannot authorize a raw conversation", async (t) => {
+  const { bridge } = await systemBridge(t, async () => ({ accepted: true, system: managedGuidance }));
+  const title = { system: ["A customised early title prompt"] };
+  await bridge.hooks["experimental.chat.system.transform"](systemInput, title);
+  const titleSnapshot = [...title.system];
+  await bridge.hooks["chat.params"]({ ...systemInput, agent: "title", message: stepUser }, {});
+  assert.deepEqual(titleSnapshot, ["A customised early title prompt"]);
+  const sent = [];
+  await assert.rejects(sendSystem(bridge, { system: ["raw stock step"] }, sent, { order: "stock" }), { code: "THALAMUS_MODEL_SEND_REFUSED" });
+  assert.deepEqual(sent, [], "custom title array authorized a different request");
+});
+
+test("MC params barrier refuses a raw request without this request's managed system", async (t) => {
+  const { bridge } = await systemBridge(t, async () => ({ accepted: true, system: managedGuidance }));
+  const sent = [];
+  await sendSystem(bridge, { system: ["previous managed input"] }, sent);
+  const raw = { system: ["new raw input"] };
+  await assert.rejects(sendSystem(bridge, raw, sent, { messages: false }), { code: "THALAMUS_MODEL_SEND_REFUSED", reason: "system_missing" });
+  assert.deepEqual(sent, [managedGuidance], "previous claim authorized a raw request");
+  assert.deepEqual(raw.system, ["new raw input"]);
+  await assert.rejects(sendSystem(bridge, { system: [STOCK_TITLE_PROMPT] }, sent, { messages: false }), { code: "THALAMUS_MODEL_SEND_REFUSED" });
+});
+
+test("MC params barrier binds management to the model user agent and exact system strings", async (t) => {
+  const { bridge } = await systemBridge(t, async () => ({ accepted: true, system: managedGuidance }));
+  const previous = { system: ["previous managed input"] };
+  await sendSystem(bridge, previous, []);
+  for (const mismatch of [{ model: { ...factModel } }, { agent: "other" }, { message: { ...stepUser, id: "another-user" } }]) {
+    await assert.rejects(bridge.hooks["chat.params"]({ ...systemInput, agent: "build", message: stepUser, ...mismatch }, {}), { code: "THALAMUS_MODEL_SEND_REFUSED" });
+  }
+  previous.system.push("unmanaged addition after MC");
+  await assert.rejects(bridge.hooks["chat.params"]({ ...systemInput, agent: "build", message: stepUser }, {}), { code: "THALAMUS_MODEL_SEND_REFUSED" });
+});
+
+test("stock-title content cannot reuse a completed conversation's managed authorization", async (t) => {
+  const { bridge } = await systemBridge(t, async () => ({ accepted: true, system: managedGuidance }));
+  const sent = [];
+  await sendSystem(bridge, { system: ["managed earlier request"] }, sent);
+  await assert.rejects(sendSystem(bridge, { system: [STOCK_TITLE_PROMPT] }, sent, { messages: false }), { code: "THALAMUS_MODEL_SEND_REFUSED" });
+  assert.deepEqual(sent, [managedGuidance], "a title exemption reused the previous conversation's authorization");
+});
+
+for (const code of ["refused", "aborted"]) for (const order of ["stock", "system-first"]) {
+  test(`a fresh system after a ${code} messages pass is managed or refused, never raw (${order})`, async (t) => {
+    let fail = true;
+    const { bridge } = await systemBridge(t, async () => ({ accepted: true, system: managedGuidance }), {
+      run: async ({ messages }) => {
+        if (fail) throw { source: "relay", code };
+        return { messages, kind: "ordinary", receipt: appliedReceipt() };
+      },
+    });
+    const sent = [];
+    await assert.rejects(sendSystem(bridge, { system: ["failed turn"] }, sent, { order }), { code: "THALAMUS_MODEL_SEND_REFUSED" });
+    fail = false;
+    await sendSystem(bridge, { system: ["recovery turn"] }, sent, { order });
+    assert.deepEqual(sent, [managedGuidance], "recovery reached provider without MC guidance");
+  });
 }
 
 for (const [name, answer, reason] of [
@@ -620,7 +796,6 @@ for (const [name, answer, reason] of [
     assert(reports.some((entry) => entry.code === "THALAMUS_MODEL_SEND_REFUSED" && entry.reason === reason));
     assert(!JSON.stringify(reports).includes("PRIVATE"), "refusal logged private content");
     failing = false;
-    await transform(bridge);
     await sendSystem(bridge, output, sent);
     assert.equal(output.system, array);
     assert.deepEqual(sent, [managedGuidance]);
@@ -646,6 +821,8 @@ test("main system fact awaits managed guidance before provider send", async (t) 
   await started;
   await new Promise(setImmediate);
   assert.deepEqual(sent, [], "provider send escaped before managed guidance");
+  // The forked title can reach params while the conversation awaits guidance.
+  await bridge.hooks["chat.params"]({ ...systemInput, agent: "title" }, {});
   release({ accepted: true, system: managedGuidance });
   await sending;
   assert.equal(output.system, array, "OpenCode's array was replaced instead of spliced");
@@ -676,7 +853,6 @@ test("main system fact deadline refuses and ignores late guidance without poison
   await assert.rejects(sendSystem(bridge, output, sent), { code: "THALAMUS_MODEL_SEND_REFUSED", reason: "deadline" });
   assert.deepEqual(sent, []);
   first = false;
-  await transform(bridge);
   const recovered = { system: ["next raw system"] };
   await sendSystem(bridge, recovered, sent);
   release({ accepted: true, system: ["late guidance"] });
@@ -699,18 +875,18 @@ test("main system fact refuses rejected admission and recovers next turn", async
   const { bridge, reports } = await systemBridge(t, async () => ({ accepted: true, system: managedGuidance }), { user: control.user });
   let reject;
   const pending = new Promise((_, fail) => { reject = fail; });
+  void pending.catch(() => {});
   control.restart(() => pending);
   bridge.hooks["chat.message"]({ sessionID: "ses_test" }, {});
   const output = { system: ["raw system"] };
   const sent = [];
   const sending = sendSystem(bridge, output, sent);
   reject(Error("PRIVATE_ADMISSION_ERROR"));
-  await assert.rejects(sending, { code: "THALAMUS_MODEL_SEND_REFUSED", reason: "admission_failed", detail: "admission_failed" });
+  await assert.rejects(sending, { code: "THALAMUS_MODEL_SEND_REFUSED", retryable: true });
   assert.deepEqual(sent, []);
   assert.deepEqual(output.system, ["raw system"]);
   assert(!JSON.stringify(reports).includes("PRIVATE"));
   control.restart(async () => ({ instance: "restarted", settings: { origin: module.url, token: "test", version: "1.18.35" }, binding }));
-  await transform(bridge);
   await sendSystem(bridge, output, sent);
   assert.deepEqual(sent, [managedGuidance]);
 });
@@ -739,11 +915,14 @@ test("main system fact refuses a lane retired while guidance is in flight", asyn
 test("main system fact refuses a lane removed before the fact starts", async (t) => {
   const module = await service(t);
   const control = readmissionUser(module);
-  const { bridge } = await systemBridge(t, () => assert.fail("missing lane reached MC"), { user: control.user });
+  const { bridge } = await systemBridge(t, () => assert.fail("missing lane reached MC"), { user: control.user,
+    run: async ({ messages }) => {
+      bridge.hooks.event({ event: { type: "session.deleted", properties: { info: { id: "ses_test" } } } });
+      return { messages, kind: "ordinary", receipt: appliedReceipt() };
+    } });
   const output = { system: ["raw system"] };
   const sent = [];
   const sending = sendSystem(bridge, output, sent);
-  bridge.hooks.event({ event: { type: "session.deleted", properties: { info: { id: "ses_test" } } } });
   await assert.rejects(sending, { code: "THALAMUS_MODEL_SEND_REFUSED", reason: "admission_failed" });
   assert.deepEqual(sent, []);
   assert.deepEqual(output.system, ["raw system"]);
@@ -751,14 +930,14 @@ test("main system fact refuses a lane removed before the fact starts", async (t)
 
 test("non-main title and side system hooks do not wait or change raw segments", async (t) => {
   const { bridge } = await systemBridge(t, () => assert.fail("side request recorded a system fact"));
-  // A default-title session with one user still permits a separate title request.
-  bridge.hooks.event({ event: { type: "session.updated", properties: { info: { id: "ses_test", title: "New session - 2026-01-01T00:00:00.000Z" } } } });
-  await transform(bridge, { messages: [{ info: { id: "msg_user", sessionID: "ses_test", role: "user" }, parts: [{ type: "text", text: "hello" }] }] });
-  const output = { system: ["title raw system"] };
-  const array = output.system;
-  assert.equal(bridge.hooks["experimental.chat.system.transform"](systemInput, output), undefined);
-  assert.equal(output.system, array);
-  assert.deepEqual(array, ["title raw system"]);
+  for (const agent of ["title", "compaction"]) {
+    const output = { system: [`${agent} raw system`] };
+    const array = output.system;
+    assert.equal(bridge.hooks["experimental.chat.system.transform"](systemInput, output), undefined);
+    await bridge.hooks["chat.params"]({ ...systemInput, agent }, {});
+    assert.equal(output.system, array);
+    assert.deepEqual(array, [`${agent} raw system`]);
+  }
   await bridge.idle();
 });
 
@@ -841,11 +1020,10 @@ test("OpenCode hooks forward scoped host facts only on the enabled MC lane", asy
   }) });
   bridge.hooks["chat.message"]({ sessionID: "ses_test", model: { providerID: "probe", modelID: "probe" } }, {});
   bridge.hooks.event({ event: responseEvent({ ...responseInfo(), time: { created: 100 } }) });
-  await transform(bridge);
-  // OpenCode's order for one request: system hook, then chat.params (session/llm/request.ts:68-132).
   const system = { system: ["host system", "all other segments"] };
   await bridge.hooks["experimental.chat.system.transform"]({ sessionID: "ses_test", model: factModel }, system);
-  await bridge.hooks["chat.params"]({ sessionID: "ses_test", model: factModel });
+  await bridge.hooks["experimental.chat.messages.transform"]({}, stepHistory());
+  await bridge.hooks["chat.params"]({ sessionID: "ses_test", model: factModel, agent: "build", message: stepUser });
   bridge.hooks.event({ event: responseEvent(responseInfo()) });
   await bridge.hooks["tool.execute.before"](todoInput, { args: { todos } });
   await bridge.hooks["tool.execute.after"](todoInput, { output: "tool completed" });
@@ -874,9 +1052,9 @@ test("usage and todo hooks stay fire-and-forget while their facts are pending", 
   }, { openCodeClient: todoClient() });
   t.after(() => release({ accepted: true }));
   bridge.hooks.event({ event: responseEvent({ ...responseInfo(), time: { created: 100 } }) });
-  await transform(bridge);
   await bridge.hooks["experimental.chat.system.transform"](systemInput, { system: ["raw system"] });
-  await bridge.hooks["chat.params"](systemInput);
+  await bridge.hooks["experimental.chat.messages.transform"]({}, stepHistory());
+  await bridge.hooks["chat.params"]({ ...systemInput, agent: "build", message: stepUser });
   assert.equal(bridge.hooks.event({ event: responseEvent(responseInfo()) }), undefined);
   await started;
   await bridge.hooks["tool.execute.before"](todoInput, { args: { todos } });
@@ -887,8 +1065,7 @@ test("usage and todo hooks stay fire-and-forget while their facts are pending", 
   assert.deepEqual(received, ["system_prompt", "provider_response", "todowrite"]);
 });
 
-// One OpenCode 1.18.35 model step in hook order: prompt, the registry's
-// tool.definition pass, MC's messages pass, the system hook, then chat.params.
+// Reproduce the live conversation order: system, messages, then chat.params.
 const nativeCatalog = [
   { name: "read", description: "AFT read description", input_schema: { type: "object", properties: { filePath: { type: "string" } }, required: ["filePath"] } },
   { name: "bash", description: "AFT bash description", input_schema: { type: "object", properties: { command: { type: "string", description: "command bytes" } } } },
@@ -904,7 +1081,7 @@ const hostClient = ({ mcp = {}, agentPermission = [{ permission: "*", pattern: "
 });
 const noMcp = hostClient();
 
-async function materialBridge(t, { native = true, unobserved = MC_CONSUMES_UNOBSERVED_TOOLS, client = noMcp } = {}) {
+async function materialBridge(t, { native = true, unobserved = MC_CONSUMES_UNOBSERVED_TOOLS, client = noMcp, guidance } = {}) {
   const module = await fakeModule((request) => request.url.endsWith("/catalog")
     ? { catalog: { owner: "aft", tools: nativeCatalog, fallback_ms: 120_000, relay_margin_ms: 10 } }
     : request.url === "/bridge/v2/admit" ? { decision: "prepare", magic_context: binding } : {});
@@ -919,14 +1096,14 @@ async function materialBridge(t, { native = true, unobserved = MC_CONSUMES_UNOBS
     loadMagicContext: async () => adapter({
       run: async ({ messages }) => ({ messages: structuredClone(messages), kind: "ordinary", receipt }),
       receipt: () => receipt,
-      recordHostFact: async (fact) => { facts.push(fact); return { accepted: true, ...(fact.kind === "system_prompt" ? { system: [...fact.system] } : {}) }; },
+      recordHostFact: async (fact) => { facts.push(fact); return { accepted: true, ...(fact.kind === "system_prompt" ? { system: guidance ?? [...fact.system] } : {}) }; },
       advanceNativeMarker: async (...args) => { markers.push(args); return { kind: "applied" }; },
     }) });
   await bridge.initializeNativeTools();
   return { bridge, markers, facts, reports };
 }
 
-async function modelStep(bridge, { builtin = ["glob"], user = { tools: { glob: false } }, afterOurs = () => {}, afterSystem = () => {}, attempts = 1, model = requestModel } = {}) {
+async function modelStep(bridge, { builtin = ["glob"], user = { tools: { glob: false } }, afterOurs = () => {}, afterSystem = () => {}, attempts = 1, model = requestModel, order = "system-first" } = {}) {
   bridge.hooks["chat.message"]({ sessionID: "ses_test", agent: "build" }, {});
   bridge.hooks.event({ event: responseEvent({ ...responseInfo(), time: { created: 100 } }) });
   // OpenCode's registry passes every tool, in its own order, through the hook.
@@ -935,13 +1112,14 @@ async function modelStep(bridge, { builtin = ["glob"], user = { tools: { glob: f
     bridge.hooks["tool.definition"]({ toolID: name }, output);
     afterOurs(name, output);
   }
-  await bridge.hooks["experimental.chat.messages.transform"]({}, stepHistory());
-  // A provider retry reruns the request hooks without a new messages pass.
+  const output = { system: ["host system", "instructions"] };
+  if (order === "stock") await bridge.hooks["experimental.chat.messages.transform"]({}, stepHistory());
+  await bridge.hooks["experimental.chat.system.transform"]({ sessionID: "ses_test", model }, output);
+  // Later system plugins and OpenCode's fold run before the messages hook.
+  afterSystem(output.system);
+  if (order === "system-first") await bridge.hooks["experimental.chat.messages.transform"]({}, stepHistory());
+  // The shipped processor retries LLM preparation, not the transform hooks.
   for (let attempt = 0; attempt < attempts; attempt++) {
-    const output = { system: ["host system", "instructions"] };
-    await bridge.hooks["experimental.chat.system.transform"]({ sessionID: "ses_test", model }, output);
-    // A plugin after this one, or OpenCode's own fold, may still change the array in place.
-    afterSystem(output.system);
     await bridge.hooks["chat.params"]({ sessionID: "ses_test", agent: "build", model, provider: {}, message: { ...stepUser, ...user } }, {});
   }
   bridge.hooks.event({ event: responseEvent(responseInfo()) });
@@ -951,7 +1129,7 @@ async function modelStep(bridge, { builtin = ["glob"], user = { tools: { glob: f
 const nativeMaterial = (tool) => ({ name: tool.name, description: tool.description, inputSchema: tool.input_schema });
 
 test("marker material carries the final system strings and every carried tool in request order", async (t) => {
-  const { bridge, markers } = await materialBridge(t);
+  const { bridge, markers, facts } = await materialBridge(t, { guidance: managedGuidance });
   await modelStep(bridge, { afterSystem: (system) => system.push("appended by a later plugin") });
   assert.equal(markers.length, 1, "complete material did not reach MC");
   const [session, receipt, inputs] = markers[0];
@@ -960,9 +1138,18 @@ test("marker material carries the final system strings and every carried tool in
   // OpenCode sorts the request's tools by name (session/llm/request.ts:184);
   // the disabled built-in is not carried and so is not listed.
   assert.deepEqual(inputs, { messages: stepHistory().messages, model: "probe/probe", contextWindow: 32000, material: {
-    system: ["host system", "instructions", "appended by a later plugin"],
+    system: managedGuidance,
     tools: [nativeMaterial(nativeCatalog[1]), nativeMaterial(nativeCatalog[0])], unobserved_tools: [],
   } });
+  assert.deepEqual(facts.find((fact) => fact.kind === "system_prompt").system, ["host system", "instructions", "appended by a later plugin"]);
+});
+
+test("stock marker and usage material carry the managed system from the direct system seam", async (t) => {
+  const { bridge, markers, facts } = await materialBridge(t, { guidance: managedGuidance });
+  await modelStep(bridge, { order: "stock" });
+  assert.equal(markers.length, 1);
+  assert.deepEqual(markers[0][2].material.system, managedGuidance);
+  assert.strictEqual(facts.find((fact) => fact.kind === "provider_response").material, markers[0][2].material);
 });
 
 test("while MC ignores unobserved_tools, one unobservable tool schema omits the request material", async (t) => {
@@ -1053,26 +1240,28 @@ async function trackedMaterial(change = {}) {
   if (change.prompt !== false) tracker.message("ses_test");
   for (const definition of change.definitions ?? [ownedTool("read")]) tracker.definition(definition.input, definition.output, definition.owned);
   change.beforeStep?.(tracker);
-  tracker.claim("ses_test", tracker.rotate("ses_test"), stepHistory().messages);
+  for (let i = 0; i < (change.systems ?? 1); i++) tracker.system("ses_test", { system: ["host system"] }, change.model ?? requestModel);
+  const taken = tracker.rotate("ses_test");
   change.beforeSystem?.(tracker);
-  for (let i = 0; i < (change.systems ?? 1); i++) tracker.system("ses_test", { system: ["host system"] });
+  tracker.claim("ses_test", taken, stepHistory().messages);
+  const request = tracker.deferred("ses_test", taken);
+  if (request) tracker.managed("ses_test", request);
   const step = tracker.request({ sessionID: "ses_test", agent: "build", model: change.model ?? requestModel, message: { ...stepUser, ...change.user } });
   return step && requestMaterial(step, change.client ?? noMcp, { unobservedTools: change.unobserved ?? false });
 }
 
 test("material is omitted when the request may carry anything the hooks cannot see", async () => {
   assert.deepEqual(await trackedMaterial(), { system: ["host system"], tools: [{ name: "read", description: "read description", inputSchema: { type: "object", properties: {} } }], unobserved_tools: [] });
-  // The forked title request reuses the session ID; run before the step's own
-  // system hook, it does not take that request's material.
-  const title = (tracker) => { tracker.system("ses_test", { system: ["title prompt"] }); tracker.request({ sessionID: "ses_test", agent: "title", message: stepUser }); };
+  // Private title requests call chat.params but skip both transform hooks,
+  // including while the conversation's messages pass awaits MC.
+  const title = (tracker) => { tracker.request({ sessionID: "ses_test", agent: "title", message: stepUser }); };
   assert.deepEqual((await trackedMaterial({ beforeSystem: title })).system, ["host system"]);
   for (const [name, change] of Object.entries({
     "another session's pass took this step's definitions": { beforeStep: (tracker) => tracker.rotate("ses_other") },
     "the tool ID appears twice": { definitions: [ownedTool("read"), ownedTool("read")] },
     "no prompt opened this step's window": { prompt: false },
     "tool definitions are not observed": { observe: false },
-    "two requests of the session overlap": { systems: 2 },
-    "the title request overlaps the step": { beforeSystem: (tracker) => tracker.system("ses_test", { system: ["title prompt"] }) },
+    "another system hook supersedes the in-flight pass": { beforeSystem: (tracker) => tracker.system("ses_test", { system: ["other prompt"] }, requestModel) },
     "the system hook did not run for this request": { systems: 0 },
     "chat.params is for another user message": { user: { id: "msg_other" } },
     // With unobserved tools not counted (the default gate), a tool that could only be named in
@@ -1096,14 +1285,13 @@ test("a title request between two main steps leaves the main model and usage fac
   const titleModel = { providerID: "probe", id: "probe-small", limit: { input: 8000, context: 8192, output: 192 }, api: { npm: "@ai-sdk/anthropic", id: "probe-small" } };
   const step = async (reply, text) => {
     bridge.hooks.event({ event: responseEvent({ ...responseInfo(), id: reply, time: { created: 100 } }) });
-    await bridge.hooks["experimental.chat.messages.transform"]({}, stepHistory());
     await bridge.hooks["experimental.chat.system.transform"]({ sessionID: "ses_test", model: requestModel }, { system: [text] });
+    await bridge.hooks["experimental.chat.messages.transform"]({}, stepHistory());
     await bridge.hooks["chat.params"]({ sessionID: "ses_test", agent: "build", model: requestModel, provider: {}, message: stepUser }, {});
   };
   bridge.hooks["chat.message"]({ sessionID: "ses_test", agent: "build" }, {});
   await step("msg_reply_1", "first step system");
   // The title request is forked at step 1 and may reach its hooks after step 1 was sent.
-  await bridge.hooks["experimental.chat.system.transform"]({ sessionID: "ses_test", model: titleModel }, { system: ["title prompt"] });
   await bridge.hooks["chat.params"]({ sessionID: "ses_test", agent: "title", model: titleModel, provider: {}, message: stepUser }, {});
   bridge.hooks.event({ event: responseEvent({ ...responseInfo(), id: "msg_reply_1" }) });
   await bridge.idle();
@@ -1114,17 +1302,15 @@ test("a title request between two main steps leaves the main model and usage fac
   assert.equal(responses.length, 2, "the title request's model dropped a main reply's usage fact");
   assert(facts.every((fact) => fact.model.modelID === "probe"), "a host fact carried the title request's model");
   assert(responses.every((fact) => fact.contextWindow === 32000));
-  // Step 1's system hook could have been the title request's, so it sent no fact;
-  // once the title request reached chat.params, step 2's hook is provably the step's.
-  assert.deepEqual(facts.filter((fact) => fact.kind === "system_prompt").map((fact) => fact.system), [["second step system"]]);
+  assert.deepEqual(facts.filter((fact) => fact.kind === "system_prompt").map((fact) => fact.system), [["first step system"], ["second step system"]]);
 });
 
 test("system facts flow on every step once no title request is possible", async (t) => {
   const { bridge, facts } = await materialBridge(t);
   bridge.hooks.event({ event: { type: "session.updated", properties: { info: { id: "ses_test", title: "Named by the user" } } } });
   bridge.hooks["chat.message"]({ sessionID: "ses_test", agent: "build" }, {});
-  await bridge.hooks["experimental.chat.messages.transform"]({}, stepHistory());
   await bridge.hooks["experimental.chat.system.transform"]({ sessionID: "ses_test", model: requestModel }, { system: ["step system"] });
+  await bridge.hooks["experimental.chat.messages.transform"]({}, stepHistory());
   await bridge.hooks["chat.params"]({ sessionID: "ses_test", agent: "build", model: requestModel, provider: {}, message: stepUser }, {});
   await bridge.idle();
   assert.deepEqual(facts.filter((fact) => fact.kind === "system_prompt").map((fact) => fact.system), [["step system"]]);

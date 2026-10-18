@@ -26,6 +26,7 @@ spec.loader.exec_module(probe)
 ProcessGroupManager = probe.ProcessGroupManager
 # probe.py put process_guard on sys.path when it loaded; these helpers live there.
 from process_guard import command_points_into_runtime, process_identity  # noqa: E402
+from refusal_evidence import REFUSAL_LOG_WAIT_SECONDS, model_refusal_evidence  # noqa: E402
 # The plugin names its MC adapter revision once, in mc-marker.mjs; the staged
 # binary's --version must carry the same revision.
 MC_REV = re.search(r'^export const MAGIC_CONTEXT_REV = "([0-9a-f]{40})";$', (ROOT / "opencode-plugin/thalamus/mc-marker.mjs").read_text(), re.M).group(1)
@@ -91,6 +92,8 @@ class RouteOpenError(RuntimeError):
 
 
 class Flow:
+    evidence: Path
+
     def __init__(self, root, guard):
         root = root.resolve(strict=True)
         self.guard = guard
@@ -203,18 +206,35 @@ class Flow:
     def prepare_plugin(self):
         plugin = self.root / "plugin"
         (plugin / "index.mjs").write_text(f'''import realPlugin from {json.dumps((ROOT / "opencode-plugin/thalamus/index.mjs").as_uri())};
-import {{writeFileSync}} from "node:fs";
+import {{appendFileSync, writeFileSync}} from "node:fs";
+const viewLog = (entry) => appendFileSync({json.dumps(str(self.root / "views.jsonl"))}, JSON.stringify(entry)+"\\n", {{mode:0o600}});
 export default async function(input) {{
   const port = process.argv[process.argv.indexOf("--port") + 1];
   writeFileSync({json.dumps(str(self.root / "host.json"))}, JSON.stringify({{base: String(input.serverUrl ?? `http://127.0.0.1:${{port}}`), password: process.env.OPENCODE_SERVER_PASSWORD}}), {{mode:0o600}});
-  return realPlugin(input);
+  const hooks = await realPlugin(input);
+  const transform = hooks["experimental.chat.messages.transform"];
+  hooks["experimental.chat.messages.transform"] = async (input, output) => {{
+    const original = output.messages;
+    const session = original?.[0]?.info?.sessionID;
+    try {{
+      const result = await transform(input, output);
+      viewLog({{stage:"bridge.messages.output", session, retained_array:output.messages === original, messages:output.messages}});
+      return result;
+    }} catch (error) {{
+      viewLog({{stage:"bridge.messages.refused", session, retained_array:output.messages === original, messages:output.messages, code:error?.code}});
+      throw error;
+    }}
+  }};
+  return hooks;
 }}
 ''')
         (plugin / "host-runner.mjs").write_text(f'''import {{createBridgeAdapter as realAdapter}} from {json.dumps(self.host_runner.as_uri())};
 import {{appendFileSync, readFileSync}} from "node:fs";
 import {{createHash}} from "node:crypto";
 const log = (entry) => appendFileSync({json.dumps(str(self.root / "relay.jsonl"))}, JSON.stringify(entry)+"\\n", {{mode:0o600}});
-// Evidence keeps a digest of the system strings and the tool names, not their text.
+const viewLog = (entry) => appendFileSync({json.dumps(str(self.root / "views.jsonl"))}, JSON.stringify(entry)+"\\n", {{mode:0o600}});
+// Relay material summaries keep system digests and tool names. Full test views
+// and provider bodies are retained separately for prefix-failure diagnosis.
 const summary = (material) => material ? {{system_sha256: createHash("sha256").update(JSON.stringify(material.system)).digest("hex"), tools: material.tools.map((tool) => tool.name), unobserved_tools: material.unobserved_tools}} : null;
 const originalFetch = globalThis.fetch;
 globalThis.fetch = (url, opts) => {{
@@ -240,9 +260,16 @@ export async function createBridgeAdapter(options) {{
   }}}}}});
   return {{...adapter,
     async run(input) {{
-      const view = await adapter.run(input);
-      log({{published:view.receipt, raw_ids:input.messages.map(m => m.info.id)}});
-      return view;
+      viewLog({{stage:"mc.input", session:input.sessionId, messages:input.messages}});
+      try {{
+        const view = await adapter.run(input);
+        viewLog({{stage:"mc.output", session:input.sessionId, receipt:view.receipt, messages:view.messages, input_after:input.messages}});
+        log({{published:view.receipt, raw_ids:input.messages.map(m => m.info.id)}});
+        return view;
+      }} catch (error) {{
+        viewLog({{stage:"mc.refused", session:input.sessionId, messages:input.messages, code:error?.code}});
+        throw error;
+      }}
     }},
     async recordHostFact(fact) {{
       const result = await adapter.recordHostFact(fact);
@@ -278,11 +305,31 @@ export async function createBridgeAdapter(options) {{
 
     def prompt(self, text, tools=None):
         before = len(probe.Mock.requests)
+        self.provider_start = before
+        view_start = len(self.view_events())
         body = {"model": {"providerID": "probe", "modelID": "probe"}, "parts": [{"type": "text", "text": text}]}
         if tools is not None:
             body["tools"] = tools
-        status, result = probe.request(self.base, "POST", "/session/" + self.session["native_id"] + "/message", body, password=self.password, timeout=45)
+        status, result = None, None
+        try:
+            status, result = probe.request(self.base, "POST", "/session/" + self.session["native_id"] + "/message", body, password=self.password, timeout=45)
+        finally:
+            # Retain both sides before prove() can fail an assertion: MC's native
+            # view, the completed bridge hook output, and the provider wire body.
+            entry = {"prompt": text, "status": status, "response": result,
+                     "views": self.view_events()[view_start:], "provider_requests": probe.Mock.requests[before:]}
+            with (self.root / "requests.jsonl").open("a") as log:
+                log.write(json.dumps(entry) + "\n")
         return status, result, probe.Mock.requests[before:]
+
+    def view_events(self):
+        path = self.root / "views.jsonl"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def refusal(self, reply, sent, timeout=REFUSAL_LOG_WAIT_SECONDS):
+        return model_refusal_evidence(reply, lambda: sent or probe.Mock.requests[self.provider_start:],
+                                      self.evidence / "opencode.log",
+                                      refresh=lambda: self.collect_evidence(self.evidence), timeout=timeout)
 
     def frozen(self):
         with sqlite3.connect(self.store / "context.db") as db:
@@ -291,6 +338,9 @@ export async function createBridgeAdapter(options) {{
     def prove(self):
         _, result, first = self.prompt("MC_RELAY_BOOTSTRAP")
         assert len(first) == 1, "bootstrap refusal (no alternate route attempted): " + str(result)[:1000] + " relay=" + str(self.events()[-5:])
+        system = [message["content"] for message in first[0]["body"]["messages"] if message.get("role") == "system"]
+        digest = hashlib.sha256("\n".join(system).encode()).hexdigest()
+        assert system and any(event.get("managed_system_sha256") == digest for event in self.events()), "turn 1 sent a system without MC-managed guidance"
         _, result, second = self.prompt("MC_RELAY_ORDINARY")
         assert len(second) == 1, result
         assert all(self.marker in json.dumps(request["body"]) for request in [first[0], second[0]]), "MC memory missing at fake provider"
@@ -339,7 +389,7 @@ export async function createBridgeAdapter(options) {{
                 (self.root / "mode").write_text(mode)
                 _, result, sent = self.prompt("MC_RELAY_" + mode.upper())
                 assert not sent, "failed relay call reached provider"
-                assert "THALAMUS_MODEL_SEND_REFUSED" in json.dumps(result), result
+                assert self.refusal(result, sent), result
                 events = self.events()[before:]
                 assert any(event.get("error", {}).get("source") == "relay" and event["error"]["code"] == code for event in events), events
                 if mode == "abort":
@@ -360,7 +410,7 @@ export async function createBridgeAdapter(options) {{
                 assert any(event.get("managed_system_sha256") == digest for event in self.events()[recovery_start:]), "recovery sent a system without MC-managed guidance: " + mode
                 assert recovered[0]["body"]["messages"][:len(prefix)] == prefix, "late/cancelled reply changed frozen provider prefix"
             else:
-                assert "THALAMUS_MODEL_SEND_REFUSED" in json.dumps(result), result
+                assert self.refusal(result, recovered), result
             print("MC recovery " + mode + ": " + ("managed" if recovered else "refused") + "; unmanaged sends=0", flush=True)
             assert all(self.frozen().get(key) == value for key, value in frozen.items()), "late/cancelled reply changed durable outcomes"
             print("MC relay " + mode + ": named " + code + "; failed provider sends=0; late results not applied", flush=True)
@@ -369,7 +419,7 @@ export async function createBridgeAdapter(options) {{
         self.guard.signal_external(self.mc_pid, signal.SIGKILL)
         before = len(self.events())
         _, result, sent = self.prompt("MC_RELAY_STOPPED")
-        assert not sent and "THALAMUS_MODEL_SEND_REFUSED" in json.dumps(result), result
+        assert self.refusal(result, sent), result
         assert any(event.get("error", {}).get("code") == "relay_unavailable" for event in self.events()[before:]), self.events()[before:]
         print("MC stopped: relay_unavailable; provider sends=0; no direct fallback", flush=True)
 
@@ -412,6 +462,7 @@ export async function createBridgeAdapter(options) {{
     def collect_evidence(self, destination):
         destination.mkdir(parents=True, exist_ok=True)
         destination.chmod(0o700)
+        runtime_root = self.root.resolve()
         secrets_to_redact = set()
 
         def credentials(value, private=False):
@@ -440,6 +491,7 @@ export async function createBridgeAdapter(options) {{
             "daemon": ("data/cortexkit/run/logs/subc.*.log", "runtime/logs/subc.*.log"),
             "module": ("data/cortexkit/run/logs/thalamus-harness.stderr.log*", "runtime/logs/thalamus-harness.stderr.log*"),
             "mc": ("data/cortexkit/magic-context/logs/magic-context.*.log*", "data/cortexkit/run/logs/magic-context.stderr.log*", "runtime/logs/magic-context.stderr.log*", "tmp/opencode/magic-context/*.log*"),
+            "opencode": ("**/server.log", "**/data/opencode/log/*", "**/state/opencode/log/*"),
         }
         manifest = {"logs": [], "missing": [], "unreadable": [], "absent_patterns": []}
         for component, globs in patterns.items():
@@ -447,7 +499,7 @@ export async function createBridgeAdapter(options) {{
             paths = sorted({path for pattern in globs for path in self.root.glob(pattern)})
             manifest["absent_patterns"].extend(pattern for pattern in globs if not any(self.root.glob(pattern)))
             for path in paths:
-                if not path.is_file() or not path.resolve().is_relative_to(self.root):
+                if not path.is_file() or not path.resolve().is_relative_to(runtime_root):
                     continue
                 relative = path.relative_to(self.root)
                 try:
@@ -474,11 +526,16 @@ export async function createBridgeAdapter(options) {{
                     event = json.loads(line)
                 except ValueError:
                     continue
-                safe = {key: event[key] for key in ("request", "answer", "mode", "cancel", "host_fact", "accepted", "usage", "published", "raw_ids", "completion", "native_marker", "material") if key in event}
+                safe = {key: event[key] for key in ("request", "answer", "mode", "cancel", "host_fact", "accepted", "usage", "published", "raw_ids", "completion", "native_marker", "material", "managed_system_sha256") if key in event}
                 if isinstance(event.get("error"), dict):
                     safe["error"] = {key: event["error"][key] for key in ("source", "code") if key in event["error"]}
                 entries.append(redact(json.dumps(safe)))
             (destination / "relay.jsonl").write_text("\n".join(entries) + "\n")
+        for name in ("views.jsonl", "requests.jsonl"):
+            path = self.root / name
+            if path.exists():
+                (destination / name).write_text(redact(path.read_text()))
+        (destination / "provider.json").write_text(redact(json.dumps(probe.Mock.requests, indent=2)))
         (destination / "log-manifest.json").write_text(json.dumps(manifest, indent=2))
         return manifest
 
@@ -499,8 +556,8 @@ def main():
             os.chmod(temporary, 0o700)
             try:
                 flow.__init__(Path(temporary), manager)
+                flow.evidence = evidence
                 flow.prove()
-                (evidence / "provider.json").write_text(json.dumps(probe.Mock.requests, indent=2))
             except Exception:
                 print("Failure evidence will be retained in " + str(evidence), file=sys.stderr)
                 raise

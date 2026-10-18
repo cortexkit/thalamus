@@ -119,7 +119,7 @@ export function createBridge({ env = process.env, openCodeClient, directory, dre
   }
 
   async function managedSystem(sessionID, input, output) {
-    const hook = "experimental.chat.system.transform";
+    const hook = output?.ready ? "experimental.chat.system.transform" : "experimental.chat.messages.transform";
     const deadline = now() + DEADLINE_MS;
     try {
       const state = sessions.get(sessionID);
@@ -130,13 +130,13 @@ export function createBridge({ env = process.env, openCodeClient, directory, dre
       }
       const lane = state?.lane;
       if (!lane || sessions.get(sessionID) !== state) throw failure("admission_failed");
+      if (!Array.isArray(output?.system)) throw failure("system_missing");
       // Keep late results and a retired lane from rewriting OpenCode's array.
       const managed = { system: [...output.system] };
       await lane.facts.system(input, managed, { deadline, now });
       if (sessions.get(sessionID) !== state || state.lane !== lane) throw failure("admission_failed");
       output.system.splice(0, output.system.length, ...managed.system);
-      // A refused hook never reaches chat.params, so only retain successful requests.
-      material.system(sessionID, output);
+      if (!material.managed(sessionID, output)) throw failure("system_missing");
     } catch (cause) {
       const reason = ["accepted_false", "system_missing", "admission_failed", "deadline"].includes(cause?.code) ? cause.code : "threw";
       diagnostic("THALAMUS_MODEL_SEND_REFUSED", hook, undefined, reason);
@@ -192,6 +192,7 @@ export function createBridge({ env = process.env, openCodeClient, directory, dre
           }, now() + DEADLINE_MS, now);
         }
         if (reply.decision === "prepare") {
+          state.managed = true;
           const binding = reply.magic_context;
           if (binding?.enabled !== true || binding.session !== sessionID || binding.harness !== "opencode") throw failure("invalid_reply");
           let lane;
@@ -261,6 +262,7 @@ export function createBridge({ env = process.env, openCodeClient, directory, dre
       if (transform) await transform(sessionID, sessions.get(sessionID));
     } catch (cause) {
       // Without a validated history result from Magic Context, a failed dispatch check must refuse.
+      if (cause?.code === marker) throw cause;
       throw refusal(hook, marker, cause);
     }
   }
@@ -337,9 +339,7 @@ export function createBridge({ env = process.env, openCodeClient, directory, dre
       if (historian.children.has(sessionID) || event?.properties?.info?.title?.startsWith("thalamus-historian:")) return;
       if (dreamer.owns(sessionID, event)) return;
       if (event?.type === "session.created") startAdmission(sessionID);
-      // Title state decides whether OpenCode may still send a title request.
       if (event?.type === "session.created" || event?.type === "session.updated") material.info(event.properties?.info);
-      if (event?.type === "session.idle") material.idle(sessionID);
       const state = sessions.get(sessionID);
       if (state?.lane || state?.pending) {
         try {
@@ -354,21 +354,27 @@ export function createBridge({ env = process.env, openCodeClient, directory, dre
     },
     "chat.message"(input, output) {
       if (historian.children.has(input?.sessionID) || dreamer.owns(input?.sessionID)) return;
-      material.message(input?.sessionID);
+      material.message(input?.sessionID, output);
       startAdmission(input?.sessionID);
       observe("chat.message", input?.sessionID, { input, output });
     },
-    "chat.params"(input) {
-      // OpenCode fires this after the request's system hook and after folding
-      // that hook's array in place (session/llm/request.ts:68-132). Both the
-      // system strings and the tool definitions are final here, so this is the
-      // first point where the request's complete material can be read.
+    async "chat.params"(input) {
+      if (historian.children.has(input?.sessionID) || dreamer.owns(input?.sessionID)) return;
+      // Preparation has already copied the system strings into provider messages
+      // (or OAuth instructions). This is a refusal barrier, not a rewrite seam.
       const step = material.request(input);
       // A title or compaction request is not the conversation's model request:
       // its small model and its reply must not reach MC as the session's. It
       // creates no assistant message (session/prompt.ts:224-243), so no
       // provider_response fact can come from it either.
       if (sideRequest(input)) return;
+      const state = sessions.get(input?.sessionID);
+      if ((mcOwnsHistory || state?.managed) && !step?.managed) {
+        // Unlike observational hostFact tasks, this rejection must reach
+        // OpenCode: the provider must never see an unmanaged conversation.
+        diagnostic("THALAMUS_MODEL_SEND_REFUSED", "chat.params", undefined, "system_missing");
+        throw refusal("chat.params", "THALAMUS_MODEL_SEND_REFUSED", failure("system_missing"), "system_missing");
+      }
       return hostFact(input?.sessionID, async (facts, lane) => {
         facts.model(input);
         if (!step) return;
@@ -390,12 +396,19 @@ export function createBridge({ env = process.env, openCodeClient, directory, dre
     },
     "experimental.chat.system.transform"(input, output) {
       if (historian.children.has(input?.sessionID) || dreamer.owns(input?.sessionID)) return;
-      const main = material.mainSystem(input?.sessionID);
-      // This hook cannot tell a title request from the step's request, so the
-      // system_prompt fact, and the model it carries, is sent only when the
-      // tracker has ruled the title request out.
-      if (!main) { material.system(input?.sessionID, output); return; }
-      return managedSystem(input?.sessionID, input, output);
+      // The agent name is absent here. Keep this request's exact system array.
+      // For a Magic Context-owned conversation, ask Magic Context for system
+      // guidance and replace these strings in place once its adapter has
+      // returned this step's message view. If the view has not returned yet,
+      // defer replacement to the following messages hook.
+      const request = material.system(input?.sessionID, output, input?.model);
+      const state = sessions.get(input?.sessionID);
+      if (request?.manage && request.ready && (mcOwnsHistory || state?.managed)) {
+        return managedSystem(input.sessionID, input, request).catch((error) => {
+          material.rejectedSystem(input.sessionID, request);
+          throw error;
+        });
+      }
     },
     "experimental.chat.messages.transform"(_input, output) {
       // Take this step's tool definitions before any await, for every session.
@@ -415,10 +428,22 @@ export function createBridge({ env = process.env, openCodeClient, directory, dre
       }, async (sessionID, state) => {
         if (!state.lane) return;
         const window = [...output.messages];
-        material.claim(sessionID, undefined, window);
         try {
           const result = await state.lane.transform({ session: sessionID, messages: output.messages, kind: state.firstStep ? "bootstrap" : "ordinary" });
-          material.claim(sessionID, definitions, window);
+          if (sessions.get(sessionID) !== state || !state.lane) {
+            throw refusal("experimental.chat.messages.transform", "THALAMUS_MODEL_SEND_REFUSED", failure("admission_failed"), "admission_failed");
+          }
+          if (!material.claim(sessionID, definitions, window)) throw failure("system_missing");
+          // The operator's build retains the system-prompt strings for the
+          // provider in one array (vo), also referenced by request.system.
+          // The function that joins the tail strings (Ur) updates that array
+          // in place. The model processor (ge.process) reads the same array
+          // only after this hook returns. Magic Context's adapter has returned
+          // this step's message view and receipt, so ask Magic Context for the
+          // system-prompt instructions that accompany that view and replace
+          // request.system's strings in place with the accepted answer.
+          const request = material.deferred(sessionID, definitions);
+          if (request) await managedSystem(sessionID, { sessionID, model: request.model }, request);
           // OpenCode serializes the existing output.messages array, so replace its contents in place.
           output.messages.splice(0, output.messages.length, ...result.view);
           state.firstStep = false;
@@ -431,6 +456,9 @@ export function createBridge({ env = process.env, openCodeClient, directory, dre
           observe("event", sessionID, { magic_context: { last_failure: lastFailure, kind } });
           throw error;
         }
+      }).catch((error) => {
+        material.failed(output?.messages?.[0]?.info?.sessionID, definitions);
+        throw error;
       });
     },
     async "experimental.session.compacting"(input) {
@@ -511,7 +539,7 @@ export function createBridge({ env = process.env, openCodeClient, directory, dre
     // (memory only), so the batch is never credited to a bridged session.
     // Hidden historian child sessions created by this plugin keep the hooks'
     // existing handling (tools and compaction refused).
-    rotateDefinitions: (sessionID) => material.rotate(sessionID),
+    rotateDefinitions: () => material.rotate(),
     ownsChild: (sessionID) => historian.children.has(sessionID),
   };
 }

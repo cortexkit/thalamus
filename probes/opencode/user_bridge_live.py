@@ -17,6 +17,9 @@ Two sessions are opened and one is enrolled. The probe asserts that:
     refused while the other session still runs.
 
 Everything stays under a temporary HOME and loopback; port 9999 is refused.
+Refusals need zero provider requests and either the named reply or its exact
+UnknownError reference in a retained server error record. --evidence selects
+the retained log directory; otherwise a private internal-docs directory is used.
 
     python3 probes/opencode/user_bridge_live.py
 
@@ -28,7 +31,6 @@ import argparse
 import json
 import os
 from pathlib import Path
-import re
 import secrets
 import shlex
 import shutil
@@ -45,6 +47,7 @@ ROOT = HERE.parents[1]
 sys.path.insert(0, str(HERE))
 from probe import Mock, free_port, request  # noqa: E402
 from process_guard import ProcessGroupManager, ensure_private_port  # noqa: E402
+from refusal_evidence import REFUSAL_LOG_WAIT_SECONDS, model_refusal_evidence  # noqa: E402
 
 OPENCODE_VERSION = "1.18.35"
 USER_ENTRY = ROOT / "opencode-plugin" / "thalamus" / "user.mjs"
@@ -131,6 +134,7 @@ class Probe:
         self.args = args
         self.guard = ProcessGroupManager("opencode-user-bridge-live")
         self.root = self.guard.new_runtime_dir(prefix="thalamus-user-bridge-")
+        self.evidence = Path(args.evidence) if args.evidence else ROOT / ".cortexkit/internal-docs/research/user-bridge-live" / self.root.name
         self.process = None
         self.module = None
         self.provider = None
@@ -247,7 +251,25 @@ class Probe:
         status, result = self.call("POST", "/session/%s/message" % session, {
             "model": {"providerID": "probe", "modelID": "probe"}, "parts": [{"type": "text", "text": text}]})
         _, messages = self.call("GET", "/session/%s/message" % session)
-        return status, json.dumps([result, messages])
+        return status, result, json.dumps([result, messages])
+
+    def refusal(self, reply, provider_start, timeout=REFUSAL_LOG_WAIT_SECONDS):
+        return model_refusal_evidence(reply, lambda: Mock.requests[provider_start:], self.evidence / "host.log",
+                                      refresh=self.retain_evidence, timeout=timeout)
+
+    def retain_evidence(self):
+        self.evidence.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.evidence.chmod(0o700)
+        log = getattr(self, "log", None)
+        if log is not None:
+            log.flush()
+        for name in ("host.log", "stub.jsonl"):
+            source = self.root / name
+            target = self.evidence / name
+            if source.exists():
+                target.write_text(source.read_text(errors="replace").replace(self.password or "\0", "[redacted]"))
+            else:
+                target.unlink(missing_ok=True)
 
     def enroll(self, session):
         if self.args.enroll_cmd:
@@ -313,9 +335,9 @@ class Probe:
         other = self.open_session("Other user-bridge session")
         self.enroll(enrolled)
 
-        status, text = self.prompt(enrolled, "ENROLLED_PROMPT_ONE")
+        status, _reply, text = self.prompt(enrolled, "ENROLLED_PROMPT_ONE")
         self.check(status == 200 and "PROBE_DONE" in text, "enrolled session completed its step")
-        status, text = self.prompt(other, "OTHER_PROMPT_ONE")
+        status, _reply, text = self.prompt(other, "OTHER_PROMPT_ONE")
         self.check(status == 200 and "PROBE_DONE" in text, "other session completed its step")
 
         self.check(len(self.provider_requests("ENROLLED_PROMPT_ONE")) == 1, "provider got one request for the enrolled session")
@@ -355,14 +377,15 @@ class Probe:
             else:
                 subprocess.run(self.args.stop_module_cmd, shell=True, check=True)
             before = len(Mock.requests)
-            status, text = self.prompt(enrolled, "ENROLLED_PROMPT_TWO")
-            self.check("THALAMUS_MODEL_SEND_REFUSED" in text and "PROBE_DONE" not in text.split("ENROLLED_PROMPT_TWO", 1)[-1],
+            status, reply, text = self.prompt(enrolled, "ENROLLED_PROMPT_TWO")
+            evidence = self.refusal(reply, before)
+            self.check(evidence,
                        "with the module gone, the enrolled session's step was refused")
-            print("refusal seen:", sorted(set(re.findall(r"THALAMUS_MODEL_SEND_REFUSED(?::\s*[a-z_]+)?", text))), flush=True)
+            print("refusal seen:", json.dumps(evidence), flush=True)
             self.check(len(Mock.requests) == before, "the refused step sent nothing to the provider")
             self.check(not any(e["acted"] for e in self.stub_entries(enrolled, after_enrolment=True)),
                        "the stub still stood down for the refused session")
-            status, text = self.prompt(other, "OTHER_PROMPT_TWO")
+            status, _reply, text = self.prompt(other, "OTHER_PROMPT_TWO")
             self.check(status == 200 and "PROBE_DONE" in text.split("OTHER_PROMPT_TWO", 1)[-1], "the other session still ran")
             self.check(len(self.provider_requests("OTHER_PROMPT_TWO")) == 1, "provider got the other session's second request")
         print("user-bridge live probe passed", flush=True)
@@ -376,14 +399,8 @@ class Probe:
                 if server is not None:
                     server.shutdown()
                     server.server_close()
-            if self.args.evidence:
-                target = Path(self.args.evidence)
-                target.mkdir(parents=True, exist_ok=True)
-                for name in ("host.log", "stub.jsonl"):
-                    if (self.root / name).exists():
-                        text = (self.root / name).read_text().replace(self.password or "\0", "[redacted]")
-                        (target / name).write_text(text)
-                print("evidence copied to", target, flush=True)
+            self.retain_evidence()
+            print("evidence copied to", self.evidence, flush=True)
             self.guard.cleanup()
             shutil.rmtree(self.root, ignore_errors=True)
 
@@ -393,7 +410,7 @@ def main():
     parser.add_argument("--module-data-dir", help="a running real module's data dir (its user-bridge/endpoint.json is used)")
     parser.add_argument("--enroll-cmd", help="shell command enrolling a session with the real module; {session} and {project} are substituted")
     parser.add_argument("--stop-module-cmd", help="shell command stopping the real module, for the refusal check")
-    parser.add_argument("--evidence", help="copy the host log and the stub log into this directory after the run")
+    parser.add_argument("--evidence", help="retain host/stub logs here (default: a private run directory under .cortexkit/internal-docs/research/user-bridge-live)")
     args = parser.parse_args()
     if bool(args.module_data_dir) != bool(args.enroll_cmd):
         parser.error("--module-data-dir and --enroll-cmd go together")

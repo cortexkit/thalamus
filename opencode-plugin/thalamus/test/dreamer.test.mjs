@@ -223,11 +223,19 @@ test("dreamer bridge advertises capability, registers only its MC tool and runs 
   const bridge = createBridge({ env: envFor(module.url), openCodeClient: f.client, directory: "/wrong-initial-directory", dreamer: true, loadMagicContext: async () => ({ run() {}, isFallbackAdmissible() {}, recordProviderUsage() {} }), report() {} });
   const prompt = f.client.session.promptAsync;
   f.client.session.promptAsync = async (input) => {
-    const system = ["dreamer system"];
-    const output = { system };
-    assert.equal(bridge.hooks["experimental.chat.system.transform"]({ sessionID: input.path.id }, output), undefined, "dreamer system hook waited");
-    assert.equal(output.system, system);
-    assert.deepEqual(system, ["dreamer system"]);
+    for (const order of ["stock", "system-first"]) {
+      const system = ["dreamer system"];
+      const output = { system };
+      const messages = { messages: [{ info: { sessionID: input.path.id, id: "child-user", role: "user" }, parts: [{ type: "text", text: "child prompt" }] }] };
+      const before = structuredClone(messages);
+      if (order === "stock") await bridge.hooks["experimental.chat.messages.transform"]({}, messages);
+      assert.equal(bridge.hooks["experimental.chat.system.transform"]({ sessionID: input.path.id }, output), undefined, "dreamer system hook waited");
+      if (order === "system-first") await bridge.hooks["experimental.chat.messages.transform"]({}, messages);
+      await bridge.hooks["chat.params"]({ sessionID: input.path.id, agent: "thalamus-dreamer" }, {});
+      assert.deepEqual(messages, before);
+      assert.equal(output.system, system);
+      assert.deepEqual(system, ["dreamer system"]);
+    }
     return prompt(input);
   };
   t.after(async () => {

@@ -6,48 +6,47 @@
 // returns undefined and the marker waits. A tool whose name is known but whose
 // sent definition is not observable is listed by name in `unobserved_tools`.
 //
-// Hook order for one model step, OpenCode v1.18.35 (paths below
-// packages/opencode/src):
-//  1. session/prompt.ts:1226 SessionTools.resolve -> tool/registry.ts:310-339
-//     fires `tool.definition` once per registry tool. Its input names the tool,
-//     not the session (packages/plugin/src/index.ts:334).
-//  2. session/prompt.ts:1255 `experimental.chat.messages.transform`, MC's pass.
-//  3. session/prompt.ts:1272 -> session/llm/request.ts:68-78 fires
-//     `experimental.chat.system.transform`, then folds that array in place.
-//     request.ts:114 then fires `chat.params` with the same session and model.
-// The system strings therefore exist only after MC's pass. The request's
-// material is complete when `chat.params` runs, so the marker advances there.
+// The examined private OpenCode 1.18.35 bundle runs SessionPrompt.run in this order:
+// tool definitions -> system.transform -> in-place system fold ->
+// messages.transform -> serialize messages -> LLMRequestPrep.prepare -> params.
+// The messages hook can therefore manage the retained system array after MC
+// publishes history but BEFORE prepare snapshots its strings. Params is too
+// late to rewrite those snapshots; it only verifies management and advances
+// the marker. That bundle's ensureTitle bypasses both transform hooks entirely.
+//
+// The pinned source with the same version differs: prompt.ts:1255 transforms
+// messages before request.ts:68 transforms system; request.ts:99-112 snapshots
+// strings before params:114. Manage stock arrays at the system hook, and early
+// private arrays at the messages hook, always after MC publishes this pass.
+// A pass holds exact array identities, not a previous request's authorization;
+// multiple candidate arrays refuse the conversation rather than guessing.
+// See docs/harness-bridge-protocol.md for both paths and the bundle fingerprint.
 //
 // plugin/index.ts:284-297 runs each hook for every plugin in turn and awaits
 // it. Reading at `chat.params` therefore sees what every plugin left, not just
 // what this plugin's own handler saw.
 
+import { stockTitleSystem } from "./mc-title.mjs";
+
 const MAX_DEFINITIONS = 4096;
 const MAX_SESSIONS = 1024;
 // Side requests that reuse the conversation's session ID but are not a model
 // step of the conversation. OpenCode marks them only by agent name: title
-// generation uses the hidden `title` agent (session/prompt.ts:216, request at
-// 224-235, forked at 1133-1139 while step 1 resolves its tools) and
-// compaction uses `compaction` (session/compaction.ts:399,425). The `small`
-// flag they set (prompt.ts:230) never reaches a hook: `chat.params` gets only
-// the agent's name (session/llm/request.ts:114-122), and the system hook gets
-// only the session and model (request.ts:69-73). Other side requests use a
-// fresh session ID (server/routes/instance/httpapi/handlers/project-copy.ts:33)
-// or none (agent/agent.ts:381).
+// generation uses the hidden `title` agent and compaction uses `compaction`.
+// Params exposes the agent name; the system hook exposes only session/model.
+// The private title request fires params without either transform hook; stock
+// title calls the system hook. Neither may consume the conversation's pass.
 const SIDE_AGENTS = new Set(["title", "compaction"]);
+
+const DEFAULT_TITLE = /^(New session - |Child session - )\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+const realUser = (message) => message?.info?.role === "user" && Array.isArray(message.parts) &&
+  !message.parts.every((part) => "synthetic" in part && part.synthetic);
 
 /** True for a `chat.params` call that belongs to a title or compaction request. */
 export function sideRequest(input) {
   return SIDE_AGENTS.has(input?.agent);
 }
 
-// A title request runs only for a top-level session that still has OpenCode's
-// default title and exactly one real user message (session/prompt.ts:198-206;
-// session/session.ts:48-55). Reminders add only synthetic parts to existing user
-// messages (session/reminders.ts:28-88), so counting the step's window matches.
-const DEFAULT_TITLE = /^(New session - |Child session - )\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
-const realUser = (message) => message?.info?.role === "user" && Array.isArray(message.parts) &&
-  !message.parts.every((part) => "synthetic" in part && part.synthetic);
 // The one registered tool OpenCode never sends to the provider (see requestMaterial).
 const UNSENT_TOOL = "invalid";
 // registry.ts:325-331 appends text to these tools' descriptions after the hook.
@@ -81,8 +80,7 @@ export function createMaterialTracker() {
     if (typeof id !== "string" || !id) return;
     let state = sessions.get(id);
     if (!state && sessions.size < MAX_SESSIONS) {
-      state = { windowStart: 0, claim: undefined, systems: [], outstanding: 0, confused: false,
-        info: undefined, stepOpen: false, mayTitle: true, titleSeen: false };
+      state = { windowStart: 0, pass: undefined, pending: new Set(), pendingAmbiguous: false, info: undefined, users: undefined, titleSeen: false };
       sessions.set(id, state);
     }
     return state;
@@ -100,19 +98,18 @@ export function createMaterialTracker() {
       batch.push({ id: input?.toolID, output, owned });
     },
     /** A user prompt starts a session loop; its tool pass follows (session/prompt.ts:999-1006, 1081). */
-    message(sessionID) {
+    message(sessionID, output) {
       const state = session(sessionID);
       if (!state) return;
       state.windowStart = ++sequence;
-      // Each loop forks its own title request at step 1 (session/prompt.ts:1133-1139).
+      state.pass = undefined;
+      state.pending.clear();
+      state.pendingAmbiguous = false;
       state.titleSeen = false;
+      if (realUser({ info: output?.message, parts: output?.parts })) {
+        state.users?.add(output.message.id);
+      }
     },
-    /** A finished loop's title request no longer stands for the next loop's. */
-    idle(sessionID) {
-      const state = sessions.get(sessionID);
-      if (state) state.titleSeen = false;
-    },
-    /** Session title and parent, from `session.created`/`session.updated` events. */
     info(info) {
       const state = session(info?.id);
       if (state) state.info = { title: info.title, parentID: info.parentID };
@@ -124,8 +121,13 @@ export function createMaterialTracker() {
      * before a prompt queued during the pass can move it.
      */
     rotate(sessionID) {
+      // Invalidate the previous pass before admission or MC can fail. A refused
+      // messages hook never reaches chat.params to consume its claim.
+      const state = session(sessionID);
+      const pass = { published: false, consumed: false, systems: new Set(state?.pending), ambiguous: state?.pendingAmbiguous, claim: undefined };
+      if (state) { state.pass = pass; state.pending.clear(); state.pendingAmbiguous = false; }
       const windowStart = typeof sessionID === "string" ? sessions.get(sessionID)?.windowStart ?? 0 : 0;
-      const taken = { definitions: batch, overflow, start: batchStart, observing, windowStart };
+      const taken = { definitions: batch, overflow, start: batchStart, observing, windowStart, pass };
       batch = [];
       overflow = false;
       batchStart = ++sequence;
@@ -142,15 +144,11 @@ export function createMaterialTracker() {
     claim(sessionID, taken, messages) {
       const state = session(sessionID);
       if (!state) return;
-      if (!taken || !Array.isArray(messages)) { state.claim = undefined; state.stepOpen = false; return; }
+      if (!taken || !Array.isArray(messages) || state.pass !== taken.pass) return;
       const ids = taken.definitions.map((definition) => definition.id);
       const user = latestUser(messages);
-      // Unknown session info leaves a title possible: absence proves nothing.
-      const titled = state.info && (state.info.parentID ||
-        (typeof state.info.title === "string" && !DEFAULT_TITLE.test(state.info.title)));
-      state.mayTitle = !titled && messages.filter(realUser).length === 1;
-      state.stepOpen = true;
-      state.claim = {
+      state.users = new Set(messages.filter(realUser).map((message) => message.info.id));
+      const claim = {
         attributed: taken.observing && !taken.overflow && taken.windowStart > taken.start &&
           ids.every((id) => typeof id === "string" && id) && new Set(ids).size === ids.length,
         definitions: taken.definitions,
@@ -160,59 +158,103 @@ export function createMaterialTracker() {
         agent: user?.agent,
         userID: user?.id,
       };
+      taken.pass.claim = claim;
+      taken.pass.published = true;
+      return true;
     },
-    /**
-     * Whether a system hook call is provably the conversation's model request,
-     * so its `system_prompt` fact may be sent. The step's request always fires
-     * the hook after the step's messages pass (session/prompt.ts:1255, 1272).
-     * A title request fires the same hook with nothing marking it, so while a
-     * title request may still be on its way to `chat.params`, the answer is no:
-     * sending no system fact is safer than sending the title prompt as the
-     * conversation's.
-     */
-    mainSystem(sessionID) {
+    /** Return the pass's sole request if its retained system still needs management. */
+    deferred(sessionID, taken) {
       const state = sessions.get(sessionID);
-      return Boolean(state?.stepOpen && !(state.mayTitle && !state.titleSeen));
+      if (state?.pass !== taken.pass || taken.pass.ambiguous || taken.pass.systems.size !== 1) return;
+      const [request] = taken.pass.systems;
+      return request.manage && !request.managed ? request : undefined;
+    },
+    managed(sessionID, request) {
+      const pass = sessions.get(sessionID)?.pass;
+      if (!pass?.published || !pass.systems.has(request)) return false;
+      request.managed = [...request.system];
+      request.agent = pass.claim?.agent;
+      request.userID = pass.claim?.userID;
+      return true;
+    },
+    failed(sessionID, taken) {
+      const state = sessions.get(sessionID);
+      if (state?.pass === taken.pass) state.pass = undefined;
+    },
+    rejectedSystem(sessionID, request) {
+      const state = sessions.get(sessionID);
+      if (state?.pass?.systems.has(request)) state.pass = undefined;
+      state?.pending.delete(request);
     },
     /**
-     * Holds the array OpenCode passed to `experimental.chat.system.transform`.
-     * request.ts:58-78 keeps using that same array, including its in-place fold
-     * after the hook, so it is read when `chat.params` runs.
+     * Retains the system-array object OpenCode supplied to the system hook.
+     * The operator's OpenCode prompt runner (SessionPrompt.run) folds that
+     * array in place before the messages hook. Release v1.18.35 request
+     * preparation (LLMRequestPrep) invokes the system hook after messages.
+     * Magic Context's guidance must replace the array's strings before request
+     * preparation copies them into the provider request; params is too late.
+     * A previous request's successful replacement cannot authorize a new array,
+     * and title text alone never permits a conversation provider send.
      */
-    system(sessionID, output) {
+    system(sessionID, output, model) {
       const state = session(sessionID);
       if (!state) return;
-      state.outstanding++;
-      state.systems.push(output?.system);
+      if (state.pass?.consumed) state.pass = undefined;
+      const titled = state.info && (state.info.parentID ||
+        (typeof state.info.title === "string" && !DEFAULT_TITLE.test(state.info.title)));
+      const mayTitle = !titled && !state.titleSeen && (!state.users || state.users.size === 1);
+      const readable = Array.isArray(output?.system) && output.system.some((text) => typeof text === "string" && text.length > 0);
+      // Known stock title text is exempt. Other readable text is selected for
+      // management, including custom titles when a publication seam is available.
+      // Only opaque possibly-title input stays undecided.
+      const request = { system: output?.system, model, managed: undefined, manage: !stockTitleSystem(output?.system) && (!mayTitle || readable) };
+      if (!request.manage) return request;
+      const pass = state.pass;
+      if (pass && !pass.consumed) {
+        if (pass.systems.size < 2) pass.systems.add(request);
+        else pass.ambiguous = true;
+        request.ready = pass.published;
+      } else {
+        // A new system hook cannot reuse the completed request's authorization.
+        state.pass = undefined;
+        if (state.pending.size < 2) state.pending.add(request);
+        else state.pendingAmbiguous = true;
+      }
+      return request;
     },
     /**
-     * Pairs `chat.params` with its request's system array, then hands back the
-     * step's claim. Each request fires the system hook and then `chat.params`
-     * (request.ts:68-132). When requests of one session overlap, such as the
-     * forked title request, the pairing becomes ambiguous and stays refused
-     * until every open request has reached `chat.params`.
+     * Array identity means the original system-array object from OpenCode's
+     * hook, not another array containing equal strings. If this step has more
+     * than one recorded array, report no validated system rather than pick one.
+     * A claim records the host's original messages, collected tool definitions,
+     * user ID and agent. It lets the bridge describe this request's input to
+     * Magic Context when checking whether OpenCode's native compaction marker
+     * may advance. Title and compaction params calls leave both records alone.
+     * A retry without new transform hooks may reuse the rewritten array, but
+     * not the earlier attempt's claim for another marker check: no new messages
+     * or tool-definition pass has identified the retry's input.
      */
     request(input) {
       const state = session(input?.sessionID);
       if (!state) return;
-      const open = state.outstanding;
-      const array = open === 1 && state.systems.length === 1 && !state.confused ? state.systems[0] : undefined;
-      state.outstanding = Math.max(0, open - 1);
-      state.systems = [];
-      state.confused = state.outstanding > 0;
       if (sideRequest(input)) {
         if (input.agent === "title") state.titleSeen = true;
         return;
       }
-      const claim = state.claim;
-      state.claim = undefined;
+      const pass = state.pass;
+      const request = pass?.systems.size === 1 && !pass.ambiguous ? [...pass.systems][0] : undefined;
+      const managed = request?.model === input.model && typeof request?.agent === "string" && request.agent === input.agent &&
+        typeof request.userID === "string" && request.userID === input.message?.id && Array.isArray(request.system) &&
+        Array.isArray(request.managed) && request.system.length === request.managed.length &&
+        request.system.every((text, index) => text === request.managed[index]);
+      const claim = pass && !pass.consumed ? pass.claim : undefined;
+      if (pass) pass.consumed = true;
       // This session's next tool pass starts after this request is sent.
       state.windowStart = ++sequence;
       // A request without a fresh claim, such as a provider retry that reruns
       // the request hooks (session/processor.ts:674), still reaches the caller
       // so the earlier attempt's material is not reused for its usage fact.
-      if (!claim) return { claim: undefined };
-      return { claim, system: Array.isArray(array) ? [...array] : undefined, input };
+      return { claim, system: managed ? [...request.system] : undefined, managed, input };
     },
     forget(sessionID) { sessions.delete(sessionID); },
   };
@@ -361,5 +403,5 @@ export async function requestMaterial({ claim, system, input }, client, { unobse
   // sorted by code unit so the set does not depend on the process locale; the
   // tool IDs are already unique (a repeated ID leaves the claim unattributed).
   tools.sort((a, b) => a.name.localeCompare(b.name));
-  return { system, tools, unobserved_tools: [...new Set(unobserved)].sort() };
+  return { system: [...system], tools, unobserved_tools: [...new Set(unobserved)].sort() };
 }

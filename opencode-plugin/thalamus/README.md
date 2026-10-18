@@ -273,6 +273,33 @@ carry OpenCode's built-in tools send their material with those tools named in
 `unobserved_tools`. The live probe below
 checks host facts and the material, not a crossing-fold cut.
 
+**Every MC conversation system is managed or refused.** Stock 1.18.35 calls the
+messages hook before the system hook; the operator's examined private build
+(also labelled 1.18.35) calls system before messages. The bridge handles both
+without learning an order from previous requests. It manages the exact retained
+system array after MC publishes the current history: directly in stock's system
+hook, or in the private build's following messages hook. Both hosts copy system
+strings before `chat.params`, so params is an independent refusal barrier, not a
+place to rewrite them. Missing, changed or ambiguously paired system material
+refuses the conversation rather than falling back to raw strings.
+
+The pinned stock title-agent base prompt is recognized by its complete content,
+including when a user-system suffix follows it. Stock titles stay raw and their
+params calls never consume the conversation's state. When a customised title
+reaches the system hook after Magic Context's adapter returns the message view
+for the current conversation step, not a previous request, the bridge asks
+Magic Context for system guidance and replaces the title request's system
+strings in place.
+**One permitted unmanaged side-request case remains:** a customised title can
+reach its system hook before the adapter returns that step's view, then bypass
+the messages hook. Its system may remain unchanged because this is a title
+side request, not a request carrying the conversation history.
+If that same ambiguous system is actually a conversation, the deferred messages
+hook manages it or the params barrier refuses it. If two system arrays could
+belong to the same conversation request, the bridge refuses rather than guessing
+which array the provider will use. Native
+compaction is still refused before its model request while MC owns history.
+
 ### Local real-module proof
 
 The registered ignored test is
@@ -355,6 +382,51 @@ before opening it. `THALAMUS_MC_RELAY_EVIDENCE` optionally overrides the evidenc
 directory (default `.cortexkit/internal-docs/research/mc-relay-live`, uncommitted).
 It saves only test provider/relay records, never launch credentials.
 
+To exercise both host builds on a Mac, keep the other staged environment inputs
+from the recipe above and run these commands from this checkout. First, the
+operator's private executable (the test stages a development-named copy):
+
+```sh
+THALAMUS_OPENCODE_BIN="$HOME/.opencode/bin/opencode" \
+THALAMUS_MC_RELAY_EVIDENCE="$PWD/.cortexkit/internal-docs/research/mc-opencode" \
+RUSTC_WRAPPER= CARGO_BUILD_RUSTC_WRAPPER= \
+cargo test --locked -p thalamus-harness-module --lib \
+  opencode::tests::real_opencode_magic_context_lane -- --ignored --exact --nocapture
+```
+
+Install the stock release into a private scratch folder, not the operator's
+installation. The official release archive contains the standalone `opencode`
+binary; no installer, global package manager or OpenCode configuration is used:
+
+```sh
+STOCK_OC1="$(mktemp -d "${TMPDIR:-/tmp}/opencode-stock-1.18.35.XXXXXX")"
+case "$(uname -m)" in
+  arm64) OC_ARCH=arm64 ;;
+  x86_64) OC_ARCH=x64 ;;
+  *) printf 'Unsupported Mac architecture\n' >&2; exit 1 ;;
+esac
+curl --fail --location --proto '=https' --tlsv1.2 \
+  "https://github.com/anomalyco/opencode/releases/download/v1.18.35/opencode-darwin-${OC_ARCH}.zip" \
+  --output "$STOCK_OC1/opencode.zip"
+ditto -x -k "$STOCK_OC1/opencode.zip" "$STOCK_OC1"
+chmod u+x "$STOCK_OC1/opencode"
+shasum -a 256 "$STOCK_OC1/opencode"
+
+THALAMUS_OPENCODE_BIN="$STOCK_OC1/opencode" \
+THALAMUS_MC_RELAY_EVIDENCE="$PWD/.cortexkit/internal-docs/research/mc-opencode-stock" \
+RUSTC_WRAPPER= CARGO_BUILD_RUSTC_WRAPPER= \
+cargo test --locked -p thalamus-harness-module --lib \
+  opencode::tests::real_opencode_magic_context_lane -- --ignored --exact --nocapture
+```
+
+The preflight checks the executable's version. Record the stock checksum
+alongside its evidence; a version label alone cannot distinguish a private
+branch build. Each live run requires the complete system text in the first
+provider request to match Magic Context's accepted system guidance exactly.
+Both texts are formed by joining their system segments with single newlines.
+After both a relay timeout and an abort, recovery must either
+send that accepted guidance or send nothing with a named model-send refusal.
+
 Expected final output:
 
 ```text
@@ -394,7 +466,59 @@ built binary to a `ckdev-`-named file under `/tmp` before launch, because test
 runs never execute `ck-` names or binaries straight from the build directory. The
 proof also signals processes and runs `lsof`. It is not
 part of the Linux gate. Its scratch-setup controls can run without those services:
-`python3 -m unittest probes/opencode/test_mc_relay_live.py`.
+```sh
+python3 -m unittest -v probes.opencode.test_mc_relay_live \
+  probes.opencode.test_user_bridge_live probes.opencode.test_refusal_evidence
+```
+
+Failure evidence is retained too. `provider.json` contains the fake provider's
+requests even when `prove()` raises. `requests.jsonl` groups each prompt's MC
+input/returned view, receipt lineage, completed bridge messages-hook output and
+provider body side by side. `views.jsonl` also retains the ungrouped stages,
+including refused hooks and whether the original messages array was retained.
+These diagnostics do not relax the frozen-prefix or managed-system assertions.
+Known launch credentials are redacted before these files are retained.
+
+`opencode.log` and `logs/` include the private OpenCode host's `server.log` and
+any OpenCode-owned data/state logs. Stock 1.18.35 can turn an exception thrown
+before its processor starts into `UnknownError` with an `err_...` reference;
+its error middleware logs that same reference with the actual error and cause.
+Both live probes accept a refusal only with zero provider requests for that
+prompt, plus either the named refusal in its current reply or an `UnknownError`
+whose exact `ref` identifies a retained server record containing
+`THALAMUS_MODEL_SEND_REFUSED` in its error/cause fields. A marker in another
+record or in old conversation history does not count. Logs are refreshed into
+the retained evidence directory before this check; the helper never guesses
+from HTTP status or reads an unretained live log. The user-bridge probe retains
+logs under a private run directory in
+`.cortexkit/internal-docs/research/user-bridge-live/` when `--evidence` is omitted.
+Recovery must still preserve the earlier provider-message prefix, and first-turn
+and recovery systems must still match MC's accepted managed-system digest.
+The HTTP helper preserves non-2xx error bodies as text, even when they contain
+JSON. Refusal validation decodes that text before looking up an `UnknownError`
+reference; it does not change the shared HTTP helper's return contract.
+
+Evidence containment resolves both the runtime root and each log path, so macOS
+`/var/...` and `/private/var/...` spellings do not discard valid logs. Links that
+escape the resolved runtime remain excluded. The harness collector now releases
+safe held log bytes on its 25 ms idle read timeout, while retaining any suffix
+that could still complete a raw or encoded credential across the next read.
+Shutdown redaction is unchanged.
+
+Both probes use `REFUSAL_LOG_WAIT_SECONDS = 1.0 + 0.025 + 5.0`: OpenCode's file
+logger uses Effect's nominal 1000 ms batch window, the collector's idle flush is
+25 ms, and five seconds cover scheduling/I/O. Both probes pass this deadline to
+`model_refusal_evidence` in `probes/opencode/refusal_evidence.py`; the comment on
+that module's `REFUSAL_LOG_WAIT_SECONDS` constant cites the two timing sources.
+This is a bounded polling deadline, not a log-delivery guarantee;
+fake-clock tests exercise delayed records beyond the former two-second window.
+The collector test uses `StartupLog::open` and a child writing one flushed stderr
+line through the actual stdio descriptors, then remaining alive and idle. It
+requires the line in the file before producer exit, not after shutdown flushing.
+The collector is compiled into `ck-thalamus-harness`: after changing it, rebuild
+the module binaries and refresh `THALAMUS_HARNESS_BIN` with the staging recipe
+above before a live rerun. Running the library test alone does not replace an
+older executable named by that environment variable.
 
 ### Relay failure diagnostics and retained logs
 

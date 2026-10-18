@@ -8352,7 +8352,7 @@ id = "opencode1-mc-title-request-no-host-facts"
 guards = "OpenCode 1's forked title request never sends Magic Context a model fact, so the conversation's model and its reply usage facts survive."
 file = "opencode-plugin/thalamus/bridge.mjs"
 old = '''      if (sideRequest(input)) return;'''
-new = '''      if (false) return; // NON-VACUITY BREAK: treat the title request as the conversation's'''
+new = '''      if (sideRequest(input)) return hostFact(input.sessionID, (facts) => facts.model(input)); // NON-VACUITY BREAK: attribute the title model to the conversation'''
 test_file = "opencode-plugin/thalamus/test/magic-context.test.mjs"
 runner = "command"
 command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/magic-context.test.mjs"]
@@ -9547,7 +9547,7 @@ timeout_s = 30
 
 [[control]]
 id = "opencode1-mc-system-fact-awaited"
-guards = "The main system hook waits for MC-managed guidance before the provider can send the request."
+guards = "The messages hook waits for MC-managed system guidance before OpenCode snapshots the provider request."
 file = "opencode-plugin/thalamus/bridge.mjs"
 old = '''      await lane.facts.system(input, managed, { deadline, now });'''
 new = '''      void lane.facts.system(input, managed, { deadline, now }); // NON-VACUITY BREAK: send before guidance arrives'''
@@ -9557,6 +9557,275 @@ command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{tes
 test_count_pattern = "# tests {count}\n# suites"
 expect_red = ["main system fact awaits managed guidance before provider send"]
 expect_message = "provider send escaped before managed guidance"
+timeout_s = 30
+
+[[control]]
+id = "opencode1-mc-raw-system-barrier"
+guards = "An MC-owned non-side request without its own managed system is refused at params, never sent raw using a previous claim."
+file = "opencode-plugin/thalamus/bridge.mjs"
+old = '''      if ((mcOwnsHistory || state?.managed) && !step?.managed) {'''
+new = '''      if (false) { // NON-VACUITY BREAK: fall back to the raw conversation system'''
+test_file = "opencode-plugin/thalamus/test/magic-context.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/magic-context.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["MC params barrier refuses a raw request without this request's managed system"]
+expect_message = "Missing expected rejection"
+timeout_s = 30
+
+[[control]]
+id = "opencode1-mc-system-previous-claim"
+guards = "Fresh system capture cannot depend on the previous messages claim: the first live-order turn must be managed before provider snapshots."
+file = "opencode-plugin/thalamus/mc-material.mjs"
+old = '''      if (state.pass?.consumed) state.pass = undefined;'''
+new = '''      if (!state.pass?.claim) return; // NON-VACUITY BREAK: gate capture on the previous messages claim
+      if (state.pass?.consumed) state.pass = undefined;'''
+test_file = "opencode-plugin/thalamus/test/magic-context.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/magic-context.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["fresh MC conversation manages turn one before provider system snapshot"]
+expect_message = "THALAMUS_MODEL_SEND_REFUSED"
+timeout_s = 30
+
+[[control]]
+id = "opencode1-live-first-system-assertion"
+guards = "The live probe rejects a first provider request whose system does not match MC's accepted managed guidance."
+file = "probes/opencode/magic-context-live.py"
+old = '''        assert system and any(event.get("managed_system_sha256") == digest for event in self.events()), "turn 1 sent a system without MC-managed guidance"'''
+new = '''        assert True  # NON-VACUITY BREAK: accept a raw first provider system'''
+test_file = "probes/opencode/test_mc_relay_live.py"
+runner = "command"
+command = ["python3", "-m", "unittest", "-v", "{test}"]
+test_count_pattern = "Ran {count} test"
+expect_red = ["probes.opencode.test_mc_relay_live.FirstTurnSystemFence.test_raw_or_missing_first_turn_system_stops_the_probe"]
+expect_message = "stop after first turn"
+timeout_s = 30
+
+[[control]]
+id = "opencode1-mc-stock-system-seam"
+guards = "A stock messages-first request is managed in the system hook before preparation snapshots its strings."
+file = "opencode-plugin/thalamus/bridge.mjs"
+old = '''      if (request?.manage && request.ready && (mcOwnsHistory || state?.managed)) {'''
+new = '''      if (false) { // NON-VACUITY BREAK: leave the stock request unmanaged'''
+test_file = "opencode-plugin/thalamus/test/magic-context.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/magic-context.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["stock turn one is managed with title after the messages hook"]
+expect_message = "THALAMUS_MODEL_SEND_REFUSED"
+timeout_s = 30
+
+[[control]]
+id = "opencode1-mc-deferred-system-seam"
+guards = "A system-first request is managed in the messages hook before the retained array reaches provider preparation."
+file = "opencode-plugin/thalamus/bridge.mjs"
+old = '''          if (request) await managedSystem(sessionID, { sessionID, model: request.model }, request);'''
+new = '''          if (false) await managedSystem(sessionID, { sessionID, model: request.model }, request); // NON-VACUITY BREAK: leave the early array unmanaged'''
+test_file = "opencode-plugin/thalamus/test/magic-context.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/magic-context.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["fresh MC conversation manages turn one before provider system snapshot"]
+expect_message = "THALAMUS_MODEL_SEND_REFUSED"
+timeout_s = 30
+
+[[control]]
+id = "opencode1-mc-title-exemption-no-stale-authorization"
+guards = "A new exempt title-looking system cannot reuse a completed conversation's managed-array authorization."
+file = "opencode-plugin/thalamus/mc-material.mjs"
+old = '''      if (state.pass?.consumed) state.pass = undefined;'''
+new = '''      // NON-VACUITY BREAK: keep completed authorization for an exempt new array'''
+test_file = "opencode-plugin/thalamus/test/magic-context.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/magic-context.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["stock-title content cannot reuse a completed conversation's managed authorization"]
+expect_message = "Missing expected rejection"
+timeout_s = 30
+
+[[control]]
+id = "opencode1-mc-stock-title-content-exempt"
+guards = "The exact stock title base stays raw and does not compete with the conversation's array."
+file = "opencode-plugin/thalamus/mc-material.mjs"
+old = '''manage: !stockTitleSystem(output?.system) && (!mayTitle || readable)'''
+new = '''manage: (!mayTitle || readable) /* NON-VACUITY BREAK: manage stock title text as conversation material */'''
+test_file = "opencode-plugin/thalamus/test/magic-context.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/magic-context.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["stock turn one is managed with title after the messages hook"]
+expect_message = "stock title was changed or refused"
+timeout_s = 30
+
+[[control]]
+id = "opencode1-user-live-published-receipt"
+guards = "The user-bridge live adapter publishes a pending lineage so the managed system gate can record its system fact."
+file = "probes/opencode/user_bridge_host_runner.mjs"
+old = '''      return { messages, kind: "ordinary", receipt: published };'''
+new = '''      return { messages, kind: "ordinary" }; // NON-VACUITY BREAK: omit the live fixture's receipt'''
+test_file = "opencode-plugin/thalamus/test/user-bridge.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/user-bridge.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["the user live probe adapter supplies a receipt and managed system for stock"]
+expect_message = "THALAMUS_MODEL_SEND_REFUSED"
+timeout_s = 30
+
+[[control]]
+id = "opencode1-user-live-managed-system"
+guards = "The user-bridge live adapter answers system_prompt with accepted managed system strings, not acceptance alone."
+file = "probes/opencode/user_bridge_host_runner.mjs"
+old = '''      return { accepted: true, ...(fact.kind === "system_prompt" ? { system: ["Magic Context probe guidance", ...fact.system] } : {}) };'''
+new = '''      return { accepted: true }; // NON-VACUITY BREAK: omit the live fixture's managed system'''
+test_file = "opencode-plugin/thalamus/test/user-bridge.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/user-bridge.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["the user live probe adapter supplies a receipt and managed system for system-first"]
+expect_message = "THALAMUS_MODEL_SEND_REFUSED"
+timeout_s = 30
+
+[[control]]
+id = "opencode1-mc-live-retains-server-logs"
+guards = "A failed MC live proof retains OpenCode's private server log, including the reference and server-side cause."
+file = "probes/opencode/magic-context-live.py"
+old = '''            "opencode": ("**/server.log", "**/data/opencode/log/*", "**/state/opencode/log/*"),'''
+new = '''            # NON-VACUITY BREAK: discard OpenCode's own error logs'''
+test_file = "probes/opencode/test_mc_relay_live.py"
+runner = "command"
+command = ["python3", "-m", "unittest", "-v", "{test}"]
+test_count_pattern = "Ran {count} test"
+expect_red = ["probes.opencode.test_mc_relay_live.RelayProbePreparation.test_retains_private_opencode_error_log_and_failed_provider_requests"]
+expect_message = "opencode.log"
+timeout_s = 30
+
+[[control]]
+id = "opencode1-mc-live-retains-failed-provider-bodies"
+guards = "Provider bodies survive failed MC live proofs, so a frozen-prefix mismatch is diagnosable rather than losing the comparison."
+file = "probes/opencode/magic-context-live.py"
+old = '''        (destination / "provider.json").write_text(redact(json.dumps(probe.Mock.requests, indent=2)))'''
+new = '''        # NON-VACUITY BREAK: discard provider bodies on proof failure'''
+test_file = "probes/opencode/test_mc_relay_live.py"
+runner = "command"
+command = ["python3", "-m", "unittest", "-v", "{test}"]
+test_count_pattern = "Ran {count} test"
+expect_red = ["probes.opencode.test_mc_relay_live.RelayProbePreparation.test_retains_private_opencode_error_log_and_failed_provider_requests"]
+expect_message = "provider.json"
+timeout_s = 30
+
+[[control]]
+id = "opencode1-mc-live-correlates-views-and-provider"
+guards = "Each diagnostic request groups the MC returned view and bridge output with that request's provider body."
+file = "probes/opencode/magic-context-live.py"
+old = '''                     "views": self.view_events()[view_start:], "provider_requests": probe.Mock.requests[before:]}'''
+new = '''                     "views": [], "provider_requests": probe.Mock.requests[before:]}  # NON-VACUITY BREAK: lose MC-view provenance'''
+test_file = "probes/opencode/test_mc_relay_live.py"
+runner = "command"
+command = ["python3", "-m", "unittest", "-v", "{test}"]
+test_count_pattern = "Ran {count} test"
+expect_red = ["probes.opencode.test_mc_relay_live.RelayProbePreparation.test_prompt_retains_mc_view_and_provider_body_for_each_request"]
+expect_message = "mc.output"
+timeout_s = 30
+
+[[control]]
+id = "opencode-probe-refusal-needs-zero-provider-sends"
+guards = "Neither a reply marker nor a correlated server record can count as a refusal after a provider request was sent."
+file = "probes/opencode/refusal_evidence.py"
+old = '''    requests = provider_requests if callable(provider_requests) else lambda: provider_requests'''
+new = '''    requests = lambda: []  # NON-VACUITY BREAK: ignore provider sends'''
+test_file = "probes/opencode/test_refusal_evidence.py"
+runner = "command"
+command = ["python3", "-m", "unittest", "-v", "{test}"]
+test_count_pattern = "Ran {count} test"
+expect_red = ["probes.opencode.test_refusal_evidence.RefusalEvidence.test_provider_requests_disqualify_both_reply_forms"]
+expect_message = "is not None"
+timeout_s = 30
+
+[[control]]
+id = "opencode-probe-refusal-needs-exact-server-ref"
+guards = "An UnknownError must match the reference of the same retained record that carries the refusal, not an unrelated record."
+file = "probes/opencode/refusal_evidence.py"
+old = '''                if record.get("ref") != ref:'''
+new = '''                if False:  # NON-VACUITY BREAK: accept another record's reference'''
+test_file = "probes/opencode/test_refusal_evidence.py"
+runner = "command"
+command = ["python3", "-m", "unittest", "-v", "{test}"]
+test_count_pattern = "Ran {count} test"
+expect_red = ["probes.opencode.test_refusal_evidence.RefusalEvidence.test_ref_cannot_match_a_different_log_record"]
+expect_message = "is not None"
+timeout_s = 30
+
+[[control]]
+id = "opencode-probe-refusal-needs-named-server-error"
+guards = "An UnknownError reference with a different server-side error is not evidence of a model-send refusal."
+file = "probes/opencode/refusal_evidence.py"
+old = '''                if any(_NAMED_ERROR.search(str(record.get(key, ""))) for key in ("error", "cause")):'''
+new = '''                if True:  # NON-VACUITY BREAK: accept an unrelated error at this reference'''
+test_file = "probes/opencode/test_refusal_evidence.py"
+runner = "command"
+command = ["python3", "-m", "unittest", "-v", "{test}"]
+test_count_pattern = "Ran {count} test"
+expect_red = ["probes.opencode.test_refusal_evidence.RefusalEvidence.test_unknown_ref_with_a_different_error_is_rejected"]
+expect_message = "is not None"
+timeout_s = 30
+
+[[control]]
+id = "opencode-host-log-idle-flush-required"
+guards = "Safe trailing host log bytes become visible during idle without a later record or shutdown."
+file = "crates/thalamus-harness-opencode/src/host/logging.rs"
+old = '''                    write_capped(&mut file, &mut written, &redactor.flush_idle())?;'''
+new = '''                    // NON-VACUITY BREAK: retain the safe idle tail until later output or shutdown'''
+test_file = "crates/thalamus-harness-opencode/src/host/logging.rs"
+runner = "cargo"
+package = "thalamus-harness-opencode"
+target = "--lib"
+select = "expected"
+expect_red = ["host::logging::tests::idle_tail_is_written_without_more_input"]
+expect_message = "idle log tail remained buffered"
+timeout_s = 30
+build_timeout_s = 1800
+
+[[control]]
+id = "opencode-probe-log-root-spelling-resolved"
+guards = "A symlink spelling of the private runtime retains its own logs while rejecting links that escape it."
+file = "probes/opencode/magic-context-live.py"
+old = '''                if not path.is_file() or not path.resolve().is_relative_to(runtime_root):'''
+new = '''                if not path.is_file() or not path.resolve().is_relative_to(self.root):  # NON-VACUITY BREAK: compare resolved files against an alias root'''
+test_file = "probes/opencode/test_mc_relay_live.py"
+runner = "command"
+command = ["python3", "-m", "unittest", "-v", "{test}"]
+test_count_pattern = "Ran {count} test"
+expect_red = ["probes.opencode.test_mc_relay_live.RelayProbePreparation.test_retains_logs_through_a_symlink_root_without_following_escapes"]
+expect_message = "INSIDE_SERVER_ERROR"
+timeout_s = 30
+
+[[control]]
+id = "opencode-probe-log-budget-covers-delayed-flush"
+guards = "Live refusal verification waits through the documented log batching and idle-drain budget instead of expiring at two seconds."
+file = "probes/opencode/refusal_evidence.py"
+old = '''REFUSAL_LOG_WAIT_SECONDS = 1.0 + 0.025 + 5.0'''
+new = '''REFUSAL_LOG_WAIT_SECONDS = 2.0  # NON-VACUITY BREAK: expire before delayed log evidence arrives'''
+test_file = "probes/opencode/test_mc_relay_live.py"
+runner = "command"
+command = ["python3", "-m", "unittest", "-v", "{test}"]
+test_count_pattern = "Ran {count} test"
+expect_red = ["probes.opencode.test_mc_relay_live.RefusalEvidenceForMC.test_stock_reply_waits_for_delayed_log_flush"]
+expect_message = "unexpectedly None"
+timeout_s = 30
+
+[[control]]
+id = "opencode-probe-http-error-json-decoded"
+guards = "Stock HTTPError JSON text is decoded before UnknownError reference lookup, rather than returning before any retained-log check."
+file = "probes/opencode/refusal_evidence.py"
+old = '''            reply = json.loads(reply)'''
+new = '''            pass  # NON-VACUITY BREAK: leave HTTPError JSON as an unrecognized string'''
+test_file = "probes/opencode/test_refusal_evidence.py"
+runner = "command"
+command = ["python3", "-m", "unittest", "-v", "{test}"]
+test_count_pattern = "Ran {count} test"
+expect_red = ["probes.opencode.test_refusal_evidence.RefusalEvidence.test_http_error_json_body_uses_the_retained_record"]
+expect_message = "None"
 timeout_s = 30
 
 [[control]]
