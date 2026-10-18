@@ -285,6 +285,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "cortexkit-chatgpt-policy"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "44f0162f7e902430e6c60bb9f8003916d177efdf69243f189513fd2e05858aef"
+dependencies = [
+ "base64",
+ "httpdate",
+ "serde_json",
+]
+
+[[package]]
 name = "cortexkit-claustrum-client"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1925,6 +1936,7 @@ dependencies = [
  "broca-provider",
  "bytes",
  "cortexkit-anthropic-policy",
+ "cortexkit-chatgpt-policy",
  "cortexkit-claustrum-client",
  "cortexkit-log",
  "cortexkit-role-compaction-provider",

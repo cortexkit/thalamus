@@ -35,6 +35,7 @@ impl Clock for WallClock {
 /// Constructed only from the supervising process's identity, never a request or
 /// registration payload. An absent nonce refuses access instead of opening a
 /// route as an ordinary, unauthenticated module consumer.
+#[derive(Clone)]
 pub struct AttestedIdentity {
     pub module_id: String,
     pub(crate) nonce: String,
@@ -74,6 +75,7 @@ pub struct ClientConfig {
 pub struct CredentialClients {
     pub vault: Arc<vault::VaultClient>,
     pub routing: Arc<routing::RoutingClient>,
+    pub codex: Arc<policy::CodexClient>,
     renewal: tokio::task::JoinHandle<()>,
 }
 
@@ -90,12 +92,23 @@ impl CredentialClients {
                 config.project_root.clone(),
                 identity.module_id.clone(),
             );
-        let vault = Arc::new(vault::VaultClient::new(
-            Arc::new(resolver),
-            clock.clone(),
-            config.allow_anthropic_platform,
-            config.header_timeout_ms,
-        ));
+        let listing = routing::LiveRoutingTransport::connect_for(
+            &config.connection_file,
+            config.project_root.clone(),
+            identity.clone(),
+            "claustrum",
+            "codex",
+        )
+        .await?;
+        let vault = Arc::new(
+            vault::VaultClient::new(
+                Arc::new(resolver),
+                clock.clone(),
+                config.allow_anthropic_platform,
+                config.header_timeout_ms,
+            )
+            .with_codex_listing(Arc::new(listing)),
+        );
         let transport = routing::LiveRoutingTransport::connect(
             &config.connection_file,
             config.project_root,
@@ -105,13 +118,20 @@ impl CredentialClients {
         let routing = Arc::new(routing::RoutingClient::new(
             Arc::new(transport),
             vault.clone(),
-            clock,
+            clock.clone(),
             config.binding_file,
         )?);
         let renewal = vault.start_renewal();
+        let codex = Arc::new(policy::CodexClient::new(
+            vault.clone(),
+            routing.clone(),
+            clock,
+            config.header_timeout_ms,
+        ));
         Ok(Self {
             vault,
             routing,
+            codex,
             renewal,
         })
     }

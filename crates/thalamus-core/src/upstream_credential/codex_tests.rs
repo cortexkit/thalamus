@@ -1145,3 +1145,22 @@ async fn codex_takeover_racing_a_renewal_has_exactly_one_winner() {
         "renewal {renewed:?}, takeover {bound:?}"
     );
 }
+
+#[test]
+fn codex_republished_source_replaces_the_previous_handle() {
+    struct Source;
+    #[async_trait]
+    impl CodexCredentialSource for Source {
+        async fn access(&self, _: &CodexRequest) -> Result<CodexAccess, CredentialError> {
+            Err(CredentialError::Unavailable)
+        }
+    }
+    let rig = Rig::new();
+    let first: Arc<dyn CodexCredentialSource> = Arc::new(Source);
+    let second: Arc<dyn CodexCredentialSource> = Arc::new(Source);
+    rig.registry.install_codex_source(first.clone());
+    assert!(Arc::ptr_eq(&rig.registry.codex_source().unwrap(), &first));
+    rig.registry.install_codex_source(second.clone());
+    assert!(Arc::ptr_eq(&rig.registry.codex_source().unwrap(), &second));
+    assert!(!Arc::ptr_eq(&rig.registry.codex_source().unwrap(), &first));
+}

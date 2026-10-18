@@ -9026,7 +9026,7 @@ select = "expected"
 id = "codex-lane-body-forwarded-byte-identical"
 guards = "The Codex lane forwards the exact body bytes Codex sent; the gate parses a copy and never re-serializes what goes upstream."
 file = "crates/thalamus-core/src/proxy/codex.rs"
-old = ".body(Full::new(body))"
+old = ".body(Full::new(body.clone()))"
 new = ".body(Full::new(Bytes::from(serde_json::to_vec(&serde_json::from_slice::<Value>(&body).unwrap_or_default()).unwrap_or_default()))) /* NON-VACUITY BREAK */"
 test_file = "crates/thalamus-core/src/proxy/codex_route_tests.rs"
 runner = "cargo"
@@ -9525,3 +9525,59 @@ package = "thalamus-harness-module"
 target = "--lib"
 expect_red = ["session_events::tests::outage_drops_oldest_and_never_blocks_adapter_observation"]
 select = "expected"
+
+[[control]]
+id = "codex-sk-key-401-never-reported"
+guards = "A backend sk-key 401 is transient and must never be reported as credential death to Claustrum"
+file = "crates/thalamus-module/src/upstream_credential/policy.rs"
+old = 'return Err(CredentialError::UpstreamTransient)'
+new = 'self.client.vault.codex_auth_failure(&self.binding.credential_id, self.lease.record_version).await?; return Err(CredentialError::UpstreamTransient); // NON-VACUITY BREAK'
+test_file = "crates/thalamus-module/tests/support/codex_credentials.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--test credential_wire_vectors"
+select = "expected"
+expect_red = ["codex_tests::sk_key_401_never_reports_to_vault"]
+expect_message = "assertion `left == right` failed"
+
+[[control]]
+id = "codex-ciphertext-replay-gate-closed"
+guards = "Reasoning ciphertext closes cross-account switching until release gate G2 is proven"
+file = "crates/thalamus-core/src/upstream_credential.rs"
+old = 'pub const G2_CROSS_ACCOUNT_REPLAY_ENABLED: bool = false;'
+new = 'pub const G2_CROSS_ACCOUNT_REPLAY_ENABLED: bool = true; // NON-VACUITY BREAK'
+test_file = "crates/thalamus-module/tests/support/codex_credentials.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--test credential_wire_vectors"
+select = "expected"
+expect_red = ["codex_tests::ciphertext_body_never_switches"]
+expect_message = "assertion failed"
+
+[[control]]
+id = "codex-warm-turn-no-vault-read"
+guards = "An ordinary warm Codex turn uses the process lease without a vault read"
+file = "crates/thalamus-module/src/upstream_credential/vault.rs"
+old = "let ttl = CredentialLease::min_ttl_ms(self.header_timeout_ms);\n        if !force {"
+new = "let ttl = CredentialLease::min_ttl_ms(self.header_timeout_ms);\n        if false && !force { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-module/tests/support/codex_credentials.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--test credential_wire_vectors"
+select = "expected"
+expect_red = ["codex_tests::warm_turn_makes_zero_vault_calls"]
+expect_message = "assertion `left == right` failed"
+
+[[control]]
+id = "codex-refreshable-auth-envelope-never-forwarded"
+guards = "A refreshable auth.json envelope is never used as a ChatGPT access token"
+file = "crates/thalamus-module/src/upstream_credential/vault.rs"
+old = "if token.split('.').count() != 3\n            || token.split('.').any(str::is_empty)\n            || !token\n                .bytes()\n                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))"
+new = "if false && (token.split('.').count() != 3\n            || token.split('.').any(str::is_empty)\n            || !token\n                .bytes()\n                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))) // NON-VACUITY BREAK"
+test_file = "crates/thalamus-module/tests/support/codex_credentials.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--test credential_wire_vectors"
+select = "expected"
+expect_red = ["codex_tests::refreshable_payload_never_becomes_an_access_header"]
+expect_message = "assertion failed"

@@ -687,6 +687,86 @@ pub struct CodexAccess {
     pub account_id: String,
 }
 
+impl CodexAccess {
+    pub fn copy_for_dispatch(&self) -> Self {
+        Self {
+            access_token: SecretBytes::new(self.access_token.bytes().to_vec()),
+            account_id: self.account_id.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodexCandidate {
+    pub credential_id: String,
+    pub account_id: String,
+    pub plan_tier: Option<String>,
+}
+
+#[derive(Debug)]
+pub struct CodexLease {
+    pub access: CodexAccess,
+    pub credential_id: String,
+    pub record_version: u64,
+    pub expires_at_ms: u64,
+    pub authorized_at_ms: u64,
+}
+
+impl CodexLease {
+    pub fn usable_at(&self, now: u64, header_timeout_ms: u64) -> bool {
+        now >= self.authorized_at_ms
+            && now - self.authorized_at_ms < AUTHORIZATION_TTL_MS
+            && self.expires_at_ms
+                > now.saturating_add(300_000.max(header_timeout_ms.saturating_add(60_000)))
+    }
+}
+
+/// Release gate G2 forbids replaying one account's reasoning ciphertext on another.
+/// Open it only after an operator-approved live test proves the backend accepts
+/// both that ciphertext and the original account's echoed turn-state header.
+pub const G2_CROSS_ACCOUNT_REPLAY_ENABLED: bool = false;
+
+pub fn validate_codex_cross_account_replay(body: &[u8]) -> Result<(), CredentialError> {
+    fn ciphertext(value: &serde_json::Value) -> bool {
+        match value {
+            serde_json::Value::Object(fields) => {
+                fields.contains_key("encrypted_content") || fields.values().any(ciphertext)
+            }
+            serde_json::Value::Array(items) => items.iter().any(ciphertext),
+            _ => false,
+        }
+    }
+    let value = serde_json::from_slice(body).map_err(|_| CredentialError::UnsafeReplay)?;
+    if !G2_CROSS_ACCOUNT_REPLAY_ENABLED && ciphertext(&value) {
+        return Err(CredentialError::UnsafeReplay);
+    }
+    Ok(())
+}
+
+/// One admitted provider attempt and its bounded retries. Only rejected, fully read
+/// error bodies reach policy; successful SSE is observed incrementally, never held.
+#[async_trait]
+pub trait CodexDispatch: Send + Sync {
+    fn access(&self) -> Result<CodexAccess, CredentialError>;
+    async fn response(
+        &mut self,
+        _status: u16,
+        _headers: &HeaderMap,
+        _error_body: Option<&[u8]>,
+    ) -> Result<bool, CredentialError> {
+        Ok(false)
+    }
+    fn stream_chunk(&mut self, _bytes: &[u8]) {}
+}
+
+struct StaticCodexDispatch(CodexAccess);
+#[async_trait]
+impl CodexDispatch for StaticCodexDispatch {
+    fn access(&self) -> Result<CodexAccess, CredentialError> {
+        Ok(self.0.copy_for_dispatch())
+    }
+}
+
 impl fmt::Debug for CodexAccess {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CodexAccess").finish_non_exhaustive()
@@ -700,6 +780,24 @@ impl fmt::Debug for CodexAccess {
 #[async_trait]
 pub trait CodexCredentialSource: Send + Sync {
     async fn access(&self, request: &CodexRequest) -> Result<CodexAccess, CredentialError>;
+    async fn begin(
+        &self,
+        request: &CodexRequest,
+        _body: &[u8],
+    ) -> Result<Box<dyn CodexDispatch>, CredentialError> {
+        Ok(Box::new(StaticCodexDispatch(self.access(request).await?)))
+    }
+    async fn warm_registration(&self, _key: &str, _model: &str) -> Result<(), CredentialError> {
+        Ok(())
+    }
+    async fn bind_registration(
+        &self,
+        _key: &str,
+        _thread_key: &str,
+        _model: &str,
+    ) -> Result<(), CredentialError> {
+        Ok(())
+    }
 }
 
 pub enum RequestPlan {

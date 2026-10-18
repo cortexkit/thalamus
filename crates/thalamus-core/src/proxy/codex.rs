@@ -234,73 +234,107 @@ pub(super) async fn forward(
     if let Err(error) = gate(&parts.headers, &body, request.thread_id(), request.model()) {
         return Ok(credential_refused(error));
     }
-    let access = match credentials.access(&request).await {
-        Ok(access) => access,
+    let mut dispatch = match credentials.begin(&request, &body).await {
+        Ok(dispatch) => dispatch,
         Err(error) => return Ok(credential_refused(error)),
     };
-    if let Err(error) = request.ensure_live() {
-        return Ok(credential_refused(error));
-    }
-    let headers = match outbound_headers(&parts.headers, &access) {
-        Ok(headers) => headers,
-        Err(error) => return Ok(credential_refused(error)),
-    };
-    drop(access);
-
-    let mut builder = Request::builder()
-        .method(hyper::Method::POST)
-        .uri(route.upstream.responses_uri());
-    for (name, value) in headers.iter() {
-        builder = builder.header(name, value);
-    }
-    builder = builder.header(
-        HOST,
-        HeaderValue::from_str(route.upstream.origin.host_header())
-            .map_err(|e| ForwardError::Upstream(format!("build host header: {e}")))?,
-    );
-    // The exact bytes read from Codex; nothing above rewrote them.
-    let outbound = builder
-        .body(Full::new(body))
-        .map_err(|e| ForwardError::Upstream(format!("build upstream request: {e}")))?;
-    drop(headers);
-
-    let timeout = upstream_response_header_timeout();
-    let host = &route.upstream.origin.host;
-    let upstream_resp = match tokio::time::timeout(timeout, route.client.request(outbound)).await {
-        Ok(Ok(resp)) => resp,
-        Ok(Err(e)) => {
-            return Err(ForwardError::Upstream(format!(
-                "upstream request to {host}: {e}"
-            )))
+    let deadline = tokio::time::Instant::now() + upstream_response_header_timeout();
+    loop {
+        if let Err(error) = request.ensure_live() {
+            return Ok(credential_refused(error));
         }
-        Err(_) => {
-            return Err(ForwardError::Upstream(format!(
-                "upstream response headers timed out after {}s waiting on {host}",
-                timeout.as_secs()
-            )))
+        let access = match dispatch.access() {
+            Ok(access) => access,
+            Err(error) => return Ok(credential_refused(error)),
+        };
+        let headers = match outbound_headers(&parts.headers, &access) {
+            Ok(headers) => headers,
+            Err(error) => return Ok(credential_refused(error)),
+        };
+        drop(access);
+        let mut builder = Request::builder()
+            .method(hyper::Method::POST)
+            .uri(route.upstream.responses_uri());
+        for (name, value) in headers.iter() {
+            builder = builder.header(name, value);
         }
-    };
-    if let Ok(mut sink) = state.failure.lock() {
-        sink.ok();
-    }
-
-    // Response headers go back unchanged except hop-by-hop framing: Codex reads the
-    // backend's rate-limit and turn-state headers itself.
-    let (resp_parts, resp_body) = upstream_resp.into_parts();
-    let mut response = Response::builder().status(resp_parts.status);
-    let nominated = connection_nominated_headers(&resp_parts.headers);
-    for (name, value) in resp_parts.headers.iter() {
-        if should_strip_response_header(name.as_str(), &nominated) {
-            continue;
+        builder = builder.header(
+            HOST,
+            HeaderValue::from_str(route.upstream.origin.host_header())
+                .map_err(|e| ForwardError::Upstream(format!("build host header: {e}")))?,
+        );
+        // Each attempt uses the captured upload bytes, not the JSON parsed by the gate.
+        let outbound = builder
+            .body(Full::new(body.clone()))
+            .map_err(|e| ForwardError::Upstream(format!("build upstream request: {e}")))?;
+        drop(headers);
+        let upstream_resp = tokio::time::timeout_at(deadline, route.client.request(outbound))
+            .await
+            .map_err(|_| {
+                ForwardError::Upstream(
+                    "upstream response headers timed out waiting on ChatGPT".into(),
+                )
+            })?
+            .map_err(|e| ForwardError::Upstream(format!("Codex upstream request: {e}")))?;
+        let (resp_parts, mut resp_body) = upstream_resp.into_parts();
+        let mut prefix = std::collections::VecDeque::new();
+        let mut error_body = Vec::new();
+        let mut complete = false;
+        // Only a small rejected answer is read for policy. A large or slow error is
+        // relayed without retry; successful SSE never waits for a body read here.
+        if !resp_parts.status.is_success() {
+            while error_body.len() <= 65_536 {
+                match tokio::time::timeout_at(deadline, resp_body.frame()).await {
+                    Ok(Some(Ok(frame))) => {
+                        if let Some(bytes) = frame.data_ref() {
+                            error_body.extend_from_slice(bytes);
+                        }
+                        prefix.push_back(frame);
+                    }
+                    Ok(None) => {
+                        complete = true;
+                        break;
+                    }
+                    Ok(Some(Err(error))) => {
+                        return Err(ForwardError::Upstream(format!(
+                            "Codex error response: {error}"
+                        )))
+                    }
+                    Err(_) => break,
+                }
+            }
         }
-        response = response.header(name, value);
+        let retry = dispatch
+            .response(
+                resp_parts.status.as_u16(),
+                &resp_parts.headers,
+                complete.then_some(error_body.as_slice()),
+            )
+            .await;
+        match retry {
+            Ok(true) if tokio::time::Instant::now() < deadline => continue,
+            Err(error) => return Ok(credential_refused(error)),
+            _ => {}
+        }
+        if let Ok(mut sink) = state.failure.lock() {
+            sink.ok();
+        }
+        let mut response = Response::builder().status(resp_parts.status);
+        let nominated = connection_nominated_headers(&resp_parts.headers);
+        for (name, value) in resp_parts.headers.iter() {
+            if !should_strip_response_header(name.as_str(), &nominated) {
+                response = response.header(name, value);
+            }
+        }
+        return response
+            .body(ProxyBody::Codex(Box::new(CodexBody {
+                inner: resp_body,
+                prefix,
+                dispatch,
+                _request: request,
+            })))
+            .map_err(|e| ForwardError::Upstream(format!("build client response: {e}")));
     }
-    response
-        .body(ProxyBody::Codex(Box::new(CodexBody {
-            inner: resp_body,
-            _request: request,
-        })))
-        .map_err(|e| ForwardError::Upstream(format!("build client response: {e}")))
 }
 
 /// The header plan for an admitted request. Codex's credential headers (the
@@ -482,6 +516,8 @@ fn gate(
 /// so the thread's session lock is held until the body is finished or dropped.
 pub struct CodexBody {
     inner: Incoming,
+    prefix: std::collections::VecDeque<Frame<Bytes>>,
+    dispatch: Box<dyn crate::upstream_credential::CodexDispatch>,
     _request: CodexRequest,
 }
 
@@ -493,16 +529,38 @@ impl Body for CodexBody {
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        Pin::new(&mut self.get_mut().inner)
-            .poll_frame(cx)
-            .map_err(|error| error.to_string())
+        let this = self.get_mut();
+        let frame = if let Some(frame) = this.prefix.pop_front() {
+            Poll::Ready(Some(Ok(frame)))
+        } else {
+            Pin::new(&mut this.inner)
+                .poll_frame(cx)
+                .map_err(|error| error.to_string())
+        };
+        if let Poll::Ready(Some(Ok(frame))) = &frame {
+            if let Some(data) = frame.data_ref() {
+                this.dispatch.stream_chunk(data);
+            }
+        }
+        frame
     }
 
     fn is_end_stream(&self) -> bool {
-        self.inner.is_end_stream()
+        self.prefix.is_empty() && self.inner.is_end_stream()
     }
 
     fn size_hint(&self) -> hyper::body::SizeHint {
-        self.inner.size_hint()
+        let mut hint = self.inner.size_hint();
+        let prefix: u64 = self
+            .prefix
+            .iter()
+            .filter_map(|f| f.data_ref())
+            .map(|b| b.len() as u64)
+            .sum();
+        hint.set_lower(hint.lower().saturating_add(prefix));
+        if let Some(upper) = hint.upper() {
+            hint.set_upper(upper.saturating_add(prefix));
+        }
+        hint
     }
 }

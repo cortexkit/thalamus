@@ -166,3 +166,343 @@ impl LimitClassifier for AnthropicPolicy {
     }
 }
 use thalamus_core::upstream_credential::Clock;
+
+use cortexkit_chatgpt_policy::Classification as ChatGptClassification;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
+use thalamus_core::upstream_credential::{
+    CodexAccess, CodexCredentialSource, CodexDispatch, CodexLease, CodexRequest,
+};
+
+#[derive(Default)]
+struct CodexCounters {
+    rereads: AtomicU64,
+    replay_refusals: AtomicU64,
+    dropped: AtomicU64,
+}
+#[derive(Clone)]
+pub struct CodexClient {
+    vault: Arc<super::vault::VaultClient>,
+    routing: Arc<super::routing::RoutingClient>,
+    clock: Arc<dyn Clock>,
+    header_timeout_ms: u64,
+    counters: Arc<CodexCounters>,
+}
+impl CodexClient {
+    pub fn new(
+        vault: Arc<super::vault::VaultClient>,
+        routing: Arc<super::routing::RoutingClient>,
+        clock: Arc<dyn Clock>,
+        header_timeout_ms: u64,
+    ) -> Self {
+        Self {
+            vault,
+            routing,
+            clock,
+            header_timeout_ms,
+            counters: Arc::default(),
+        }
+    }
+    pub async fn status(&self) -> serde_json::Value {
+        let (rows, _) = self.vault.codex_roster(false).await.unwrap_or_default();
+        let walls = self.routing.codex_walls().await;
+        serde_json::json!({"roster_size":rows.len(), "accounts":rows.iter().map(|row| serde_json::json!({"account_id":row.account_id,"plan_tier":row.plan_tier,"walled":walls.contains_key(&row.account_id),"resets_at_ms":walls.get(&row.account_id)})).collect::<Vec<_>>(), "health_gaps":self.vault.codex_health_gaps().await,
+            "auth_rereads":self.counters.rereads.load(Ordering::Relaxed), "replay_refusals":self.counters.replay_refusals.load(Ordering::Relaxed), "dropped_observations":self.counters.dropped.load(Ordering::Relaxed)+self.routing.dropped_reports()})
+    }
+    pub async fn begin_conversation(
+        &self,
+        key: &str,
+        model: &str,
+        body: &[u8],
+    ) -> Result<Box<dyn CodexDispatch>, CredentialError> {
+        let replay_safe = self.routing.codex_replay_safe(key, body).await?;
+        let binding = self
+            .routing
+            .codex_admit(key, model, body.len() as u64, replay_safe)
+            .await?;
+        let lease = self.vault.codex_read(&binding.credential_id, false).await?;
+        if lease.access.account_id != binding.account_id {
+            return Err(CredentialError::AccountMismatch);
+        }
+        let (rows, _) = self.vault.codex_roster(false).await?;
+        Ok(Box::new(ChatGptDispatch {
+            client: self.clone(),
+            binding,
+            lease,
+            model: model.to_owned(),
+            input_bytes: body.len() as u64,
+            replay_safe,
+            auth_retry_used: false,
+            attempts_left: rows.len().saturating_sub(1),
+            deadline: tokio::time::Instant::now() + Duration::from_millis(self.header_timeout_ms),
+            classification: ChatGptClassification::Other,
+            stream: None,
+        }))
+    }
+}
+#[async_trait::async_trait]
+impl CodexCredentialSource for CodexClient {
+    async fn warm_registration(&self, key: &str, model: &str) -> Result<(), CredentialError> {
+        let binding = self.routing.codex_admit(key, model, 1, false).await?;
+        self.vault.codex_read(&binding.credential_id, false).await?;
+        self.routing
+            .codex_finish(&binding, ChatGptClassification::Other);
+        Ok(())
+    }
+    async fn bind_registration(
+        &self,
+        key: &str,
+        thread_key: &str,
+        model: &str,
+    ) -> Result<(), CredentialError> {
+        let binding = self.routing.codex_bind_warm(key, thread_key, model).await?;
+        self.vault.codex_read(&binding.credential_id, false).await?;
+        self.routing
+            .codex_finish(&binding, ChatGptClassification::Other);
+        Ok(())
+    }
+    async fn access(&self, request: &CodexRequest) -> Result<CodexAccess, CredentialError> {
+        request.ensure_live()?;
+        let dispatch = self
+            .begin_conversation(&request.conversation_key(), request.model(), b"{}")
+            .await?;
+        dispatch.access()
+    }
+    async fn begin(
+        &self,
+        request: &CodexRequest,
+        body: &[u8],
+    ) -> Result<Box<dyn CodexDispatch>, CredentialError> {
+        request.ensure_live()?;
+        self.begin_conversation(&request.conversation_key(), request.model(), body)
+            .await
+    }
+}
+struct ChatGptDispatch {
+    client: CodexClient,
+    binding: super::wire::CodexBinding,
+    lease: CodexLease,
+    model: String,
+    input_bytes: u64,
+    replay_safe: bool,
+    auth_retry_used: bool,
+    attempts_left: usize,
+    deadline: tokio::time::Instant,
+    classification: ChatGptClassification,
+    stream: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
+}
+pub fn chatgpt_quota_headers(headers: &HeaderMap) -> std::collections::BTreeMap<String, String> {
+    use cortexkit_chatgpt_policy::QuotaHeader as Q;
+    cortexkit_chatgpt_policy::quota_headers(
+        headers
+            .iter()
+            .filter_map(|(k, v)| v.to_str().ok().map(|v| (k.as_str(), v))),
+    )
+    .into_iter()
+    .filter(|(k, v)| match k {
+        Q::CreditsHasCredits | Q::CreditsUnlimited => matches!(v.as_str(), "true" | "false"),
+        Q::PrimaryResetAt
+        | Q::SecondaryResetAt
+        | Q::PrimaryWindowMinutes
+        | Q::SecondaryWindowMinutes => v.parse::<u64>().is_ok(),
+        Q::PrimaryUsedPercent | Q::SecondaryUsedPercent | Q::CreditsBalance => {
+            v.parse::<f64>().is_ok_and(|n| n.is_finite() && n >= 0.0)
+        }
+        Q::ActiveLimit => matches!(v.as_str(), "codex" | "primary" | "secondary"),
+        Q::RateLimitReachedType => matches!(
+            v.as_str(),
+            "primary" | "secondary" | "primary_and_secondary"
+        ),
+    })
+    .map(|(k, v)| (k.name().to_owned(), v))
+    .collect()
+}
+#[async_trait::async_trait]
+impl CodexDispatch for ChatGptDispatch {
+    fn access(&self) -> Result<CodexAccess, CredentialError> {
+        if !self
+            .lease
+            .usable_at(self.client.clock.now_ms(), self.client.header_timeout_ms)
+        {
+            return Err(CredentialError::Unavailable);
+        }
+        Ok(self.lease.access.copy_for_dispatch())
+    }
+    async fn response(
+        &mut self,
+        status: u16,
+        headers: &HeaderMap,
+        error_body: Option<&[u8]>,
+    ) -> Result<bool, CredentialError> {
+        let now = UNIX_EPOCH + Duration::from_millis(self.client.clock.now_ms());
+        let classification = error_body
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .map(|body| {
+                cortexkit_chatgpt_policy::classify_response(
+                    status,
+                    headers
+                        .iter()
+                        .filter_map(|(k, v)| v.to_str().ok().map(|v| (k.as_str(), v))),
+                    body,
+                    now,
+                )
+            })
+            .unwrap_or(ChatGptClassification::Other);
+        self.classification = classification;
+        let quota = chatgpt_quota_headers(headers);
+        self.client
+            .routing
+            .codex_observe(&self.binding, quota, classification)
+            .await?;
+        match classification {
+            ChatGptClassification::UpstreamKeyRejection => {
+                return Err(CredentialError::UpstreamTransient)
+            }
+            ChatGptClassification::AuthFailure if status == 401 => {
+                if self.auth_retry_used {
+                    self.client
+                        .vault
+                        .codex_reject(&self.binding.credential_id, self.lease.record_version)
+                        .await;
+                    return Err(CredentialError::Unavailable);
+                }
+                self.auth_retry_used = true;
+                self.client.counters.rereads.fetch_add(1, Ordering::Relaxed);
+                self.client
+                    .vault
+                    .codex_auth_failure(&self.binding.credential_id, self.lease.record_version)
+                    .await?;
+                let fresh = self
+                    .client
+                    .vault
+                    .codex_read(&self.binding.credential_id, true)
+                    .await?;
+                if fresh.record_version <= self.lease.record_version
+                    || fresh.access.account_id != self.binding.account_id
+                {
+                    return Err(CredentialError::Unavailable);
+                }
+                self.lease = fresh;
+                if tokio::time::Instant::now() >= self.deadline {
+                    return Err(CredentialError::Unavailable);
+                }
+                return Ok(true);
+            }
+            ChatGptClassification::AccountLimitExhausted { .. }
+            | ChatGptClassification::UsageNotIncluded => {
+                if !self.replay_safe {
+                    self.client
+                        .counters
+                        .replay_refusals
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Ok(false);
+                }
+                if self.attempts_left == 0 || tokio::time::Instant::now() >= self.deadline {
+                    return Ok(false);
+                }
+                self.attempts_left -= 1;
+                let next = match self
+                    .client
+                    .routing
+                    .codex_admit(
+                        &self.binding.conversation_key,
+                        &self.model,
+                        self.input_bytes,
+                        true,
+                    )
+                    .await
+                {
+                    Ok(next) => next,
+                    Err(_) => return Ok(false),
+                };
+                self.client
+                    .routing
+                    .codex_finish(&self.binding, classification);
+                self.binding = next;
+                self.lease = match self
+                    .client
+                    .vault
+                    .codex_read(&self.binding.credential_id, false)
+                    .await
+                {
+                    Ok(lease) => lease,
+                    Err(_) => return Ok(false),
+                };
+                if self.lease.access.account_id != self.binding.account_id {
+                    return Err(CredentialError::AccountMismatch);
+                }
+                return Ok(true);
+            }
+            _ => {}
+        }
+        if (200..300).contains(&status) {
+            self.stream = Some(stream_observer(self.client.clone(), self.binding.clone()));
+        }
+        if status == 401 {
+            return Err(CredentialError::Unavailable);
+        }
+        Ok(false)
+    }
+    fn stream_chunk(&mut self, bytes: &[u8]) {
+        if let Some(sender) = &self.stream {
+            if sender.try_send(bytes.to_vec()).is_err() {
+                self.client.counters.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+impl Drop for ChatGptDispatch {
+    fn drop(&mut self) {
+        if self.stream.take().is_none() {
+            self.client
+                .routing
+                .codex_finish(&self.binding, self.classification);
+        }
+    }
+}
+fn stream_observer(
+    client: CodexClient,
+    binding: super::wire::CodexBinding,
+) -> tokio::sync::mpsc::Sender<Vec<u8>> {
+    let (sender, mut receiver) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+    tokio::spawn(async move {
+        let mut line = Vec::new();
+        let mut oversized = false;
+        let mut terminal = ChatGptClassification::Other;
+        while let Some(bytes) = receiver.recv().await {
+            for byte in bytes {
+                if byte == b'\n' {
+                    if !oversized {
+                        if let Some(data) = line.strip_prefix(b"data:") {
+                            if let Ok(event) = serde_json::from_slice::<serde_json::Value>(data) {
+                                let classification =
+                                    cortexkit_chatgpt_policy::classify_stream_failure(&event);
+                                if matches!(
+                                    classification,
+                                    ChatGptClassification::AccountLimitExhausted { .. }
+                                        | ChatGptClassification::UsageNotIncluded
+                                ) {
+                                    terminal = classification;
+                                    let _ = client
+                                        .routing
+                                        .codex_observe(&binding, Default::default(), classification)
+                                        .await;
+                                }
+                            }
+                        }
+                    }
+                    line.clear();
+                    oversized = false;
+                } else if line.len() < 65_536 {
+                    line.push(byte);
+                } else {
+                    oversized = true;
+                }
+            }
+        }
+        client.routing.codex_finish(&binding, terminal);
+    });
+    sender
+}

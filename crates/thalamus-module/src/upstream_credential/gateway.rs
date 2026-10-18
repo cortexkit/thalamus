@@ -14,11 +14,12 @@ use std::{sync::Arc, time::Duration};
 use subc_protocol::Principal;
 use thalamus_core::upstream_credential::*;
 
-pub const OPS: [&str; 4] = [
+pub const OPS: [&str; 5] = [
     "instance.register",
     "instance.renew",
     "instance.admission",
     "instance.unregister",
+    "instance.bind_thread",
 ];
 const OWNER: &str = "reserved:thalamus-harness";
 
@@ -54,6 +55,40 @@ struct Admission {
     status: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CodexRegister {
+    instance_token: String,
+    credential_source: String,
+    provider: String,
+    harness: String,
+    model: String,
+    lifetime_ms: u64,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CodexIdentity {
+    instance_token: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CodexBind {
+    instance_token: String,
+    thread_id: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CodexRenew {
+    instance_token: String,
+    lifetime_ms: u64,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CodexAdmission {
+    instance_token: String,
+    status: String,
+}
+
 pub fn authorized(principal: Option<&Principal>) -> bool {
     matches!(principal, Some(Principal::Reserved { module_id }) if module_id == "thalamus-harness")
 }
@@ -70,6 +105,73 @@ pub async fn manage(
     let gateway = gateway.ok_or("upstream_credentials_disabled")?;
     let invalid = |_| "invalid_registration";
     let unavailable = |_| "upstream_credential_unavailable";
+    if params.get("native_session_id").is_none() {
+        return match method {
+            "instance.register" => {
+                let p: CodexRegister = serde_json::from_value(params).map_err(invalid)?;
+                if p.credential_source != "claustrum"
+                    || p.provider != "openai"
+                    || p.harness != "codex"
+                {
+                    return Err("invalid_registration");
+                }
+                let receipt = gateway
+                    .registry
+                    .register_codex(CodexRegistration {
+                        owner: OWNER.into(),
+                        instance_token: SecretBytes::new(p.instance_token.into_bytes()),
+                        model: p.model,
+                        lifetime_ms: p.lifetime_ms,
+                        pool: CodexAccountPool::default(),
+                    })
+                    .await
+                    .map_err(unavailable)?;
+                Ok(json!({"expires_at_ms":receipt.expires_at_ms}))
+            }
+            "instance.bind_thread" => {
+                let p: CodexBind = serde_json::from_value(params).map_err(invalid)?;
+                gateway
+                    .registry
+                    .bind_thread(OWNER, p.instance_token.as_bytes(), &p.thread_id)
+                    .await
+                    .map_err(unavailable)?;
+                Ok(json!({"status":"bound"}))
+            }
+            "instance.admission" => {
+                let p: CodexAdmission = serde_json::from_value(params).map_err(invalid)?;
+                let status = match p.status.as_str() {
+                    "admitted" => AdmissionStatus::Admitted,
+                    "refused" => AdmissionStatus::Refused,
+                    _ => return Err("invalid_registration"),
+                };
+                gateway
+                    .registry
+                    .report_codex_admission(OWNER, p.instance_token.as_bytes(), status)
+                    .await
+                    .map_err(unavailable)?;
+                Ok(json!({"status":p.status}))
+            }
+            "instance.renew" => {
+                let p: CodexRenew = serde_json::from_value(params).map_err(invalid)?;
+                let expiry = gateway
+                    .registry
+                    .renew_codex(OWNER, p.instance_token.as_bytes(), p.lifetime_ms)
+                    .await
+                    .map_err(unavailable)?;
+                Ok(json!({"expires_at_ms":expiry}))
+            }
+            "instance.unregister" => {
+                let p: CodexIdentity = serde_json::from_value(params).map_err(invalid)?;
+                gateway
+                    .registry
+                    .unregister(OWNER, p.instance_token.as_bytes())
+                    .await
+                    .map_err(unavailable)?;
+                Ok(json!({"status":"unregistered"}))
+            }
+            _ => Err("unknown_method"),
+        };
+    }
     match method {
         "instance.register" => {
             let p: Register = serde_json::from_value(params).map_err(invalid)?;
@@ -160,6 +262,7 @@ pub async fn connect(config: ClientConfig) -> Result<Arc<GatewayCredentials>, Cr
         shape: Arc::new(shape::VerifiedNativeShape),
         header_timeout_ms: timeout,
     }));
+    registry.install_codex_source(clients.codex.clone());
     Ok(Arc::new(GatewayCredentials {
         registry,
         dispatch: Arc::new(Dispatches {

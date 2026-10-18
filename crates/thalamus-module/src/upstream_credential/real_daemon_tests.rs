@@ -107,8 +107,14 @@ fn manifest(role: &str) -> ModuleManifest {
             "credential.report_auth_failure",
             "test.stats",
             "test.advance",
+            "test.codex",
         ],
-        "prefrontal-routing" => &["route.account_for", "route.account_observe", "test.stats"],
+        "prefrontal-routing" => &[
+            "route.account_for",
+            "route.account_observe",
+            "test.stats",
+            "test.codex",
+        ],
         _ => &["test.status"],
     };
     ModuleManifest::builder(role, "0.0.0")
@@ -338,6 +344,124 @@ async fn live_scenarios(connection: &Path, rig: &Path) {
         .contains(SECRET));
     routing.flush_reports().await;
     assert!(routing.dropped_reports() == 0);
+    codex_live_scenarios(connection, rig).await;
+}
+
+async fn codex_live_scenarios(connection: &Path, rig: &Path) {
+    for module in ["claustrum", "prefrontal-routing"] {
+        live_call(
+            connection,
+            rig,
+            module,
+            json!({"method":"test.codex","params":{}}),
+        )
+        .await;
+    }
+    let clock = Arc::new(TestClock::default());
+    clock.0.store(700000, Ordering::SeqCst);
+    let identity = upstream_credential::AttestedIdentity::from_environment().unwrap();
+    let listing = upstream_credential::routing::LiveRoutingTransport::connect_for(
+        connection,
+        rig.to_owned(),
+        identity.clone(),
+        "claustrum",
+        "codex",
+    )
+    .await
+    .unwrap();
+    let resolver = Arc::new(ClaustrumCredentialResolver::with_live_consumer_identity(
+        connection.to_owned(),
+        rig.to_owned(),
+        "thalamus".into(),
+    ));
+    let vault = Arc::new(
+        VaultClient::new(resolver, clock.clone(), false, 120000)
+            .with_codex_listing(Arc::new(listing)),
+    );
+    let transport = upstream_credential::routing::LiveRoutingTransport::connect_for(
+        connection,
+        rig.to_owned(),
+        identity,
+        "prefrontal-routing",
+        "codex",
+    )
+    .await
+    .unwrap();
+    let routing = Arc::new(
+        RoutingClient::new(
+            Arc::new(transport),
+            vault.clone(),
+            clock.clone(),
+            rig.join("codex-bindings.json"),
+        )
+        .unwrap(),
+    );
+    let client = upstream_credential::policy::CodexClient::new(
+        vault.clone(),
+        routing.clone(),
+        clock,
+        120000,
+    );
+    let (rows, _) = vault.codex_roster(false).await.unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].plan_tier.as_deref(), Some("pro"));
+    client
+        .warm_registration("thalamus:codex:registration:digest", "gpt-5.4")
+        .await
+        .unwrap();
+    client
+        .bind_registration(
+            "thalamus:codex:registration:digest",
+            "thalamus:codex:thread",
+            "gpt-5.4",
+        )
+        .await
+        .unwrap();
+    let before = live_call(
+        connection,
+        rig,
+        "claustrum",
+        json!({"method":"test.stats","params":{}}),
+    )
+    .await;
+    let mut dispatch = client
+        .begin_conversation("thalamus:codex:thread", "gpt-5.4", br#"{"input":[]}"#)
+        .await
+        .unwrap();
+    assert_eq!(dispatch.access().unwrap().account_id, "a");
+    let after = live_call(
+        connection,
+        rig,
+        "claustrum",
+        json!({"method":"test.stats","params":{}}),
+    )
+    .await;
+    assert_eq!(before, after, "warm turn must make zero vault calls");
+    assert_eq!(
+        dispatch
+            .response(
+                401,
+                &HeaderMap::new(),
+                Some(br#"{"error":{"message":"Incorrect API key provided: sk-backend"}}"#)
+            )
+            .await,
+        Err(CredentialError::UpstreamTransient)
+    );
+    let after_sk = live_call(
+        connection,
+        rig,
+        "claustrum",
+        json!({"method":"test.stats","params":{}}),
+    )
+    .await;
+    assert_eq!(after, after_sk);
+    drop(dispatch);
+    routing.flush_reports().await;
+    assert_eq!(routing.dropped_reports(), 0);
+    assert!(!client.status().await.to_string().contains(SECRET));
+    assert!(!std::fs::read_to_string(rig.join("codex-bindings.json"))
+        .unwrap()
+        .contains(SECRET));
 }
 async fn live_call(connection: &Path, rig: &Path, module: &str, body: Value) -> Value {
     let identity = upstream_credential::AttestedIdentity::from_environment().unwrap();

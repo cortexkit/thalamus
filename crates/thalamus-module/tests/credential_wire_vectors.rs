@@ -27,6 +27,8 @@ use upstream_credential::{
 };
 
 const SECRET: &str = "synthetic-g1b-secret-never-record-this";
+#[path = "support/codex_credentials.rs"]
+mod codex_tests;
 const BODY: &[u8] = br#"{"model":"claude-fixture","system":[{"type":"text","text":"synthetic Claude Code identity"}],"messages":[{"role":"user","content":"hi"}]}"#;
 #[derive(Default)]
 struct TestClock(AtomicU64);
@@ -51,6 +53,9 @@ struct FakeVault {
     lists: AtomicU64,
     version: AtomicU64,
     mismatch: std::sync::atomic::AtomicBool,
+    codex: std::sync::atomic::AtomicBool,
+    refresh_payload: std::sync::atomic::AtomicBool,
+    bump_on_report: std::sync::atomic::AtomicBool,
 }
 impl FakeVault {
     fn reply(&self, req: Value) -> Value {
@@ -58,6 +63,9 @@ impl FakeVault {
         match req["method"].as_str().unwrap() {
             "credential.list_scoped" => {
                 self.lists.fetch_add(1, Ordering::SeqCst);
+                if self.codex.load(Ordering::SeqCst) {
+                    return codex_tests::listing();
+                }
                 let mut third_party = row("cursor", "foreign", false);
                 third_party["refresh_adapter"] = json!("cursor");
                 let mut missing = row("missing", "", false);
@@ -75,15 +83,28 @@ impl FakeVault {
                         "oauth-a" | "oauth-a-alias" => "a",
                         "oauth-b" => "b",
                         "paid" => "p",
+                        "chatgpt-a" | "chatgpt-a-alias" => "a",
+                        "chatgpt-b" => "b",
                         _ => panic!("unexpected credential"),
                     }
                 };
-                json!({"result":{"payload":SECRET.as_bytes(),"record_version":self.version.load(Ordering::SeqCst)+1,"expires_at_ms":self.clock.now_ms()+ttl+1,"account_id":account}})
+                let payload = if self.refresh_payload.load(Ordering::SeqCst) {
+                    format!(r#"{{"access_token":"unused","refresh_token":"{SECRET}"}}"#)
+                        .into_bytes()
+                } else if self.codex.load(Ordering::SeqCst) {
+                    codex_tests::token(account, self.version.load(Ordering::SeqCst)).into_bytes()
+                } else {
+                    SECRET.as_bytes().to_vec()
+                };
+                json!({"result":{"payload":payload,"record_version":self.version.load(Ordering::SeqCst)+1,"expires_at_ms":self.clock.now_ms()+ttl+1,"account_id":account}})
             }
             "credential.report_auth_failure" => {
                 assert!(matches!(p["provider_status"].as_u64(), Some(401 | 403)));
                 assert!(p.get("payload").is_none());
                 self.reports.fetch_add(1, Ordering::SeqCst);
+                if self.bump_on_report.load(Ordering::SeqCst) {
+                    self.version.fetch_add(1, Ordering::SeqCst);
+                }
                 json!({"result":{"accepted":true}})
             }
             "test.stats" => {
@@ -93,6 +114,10 @@ impl FakeVault {
                 self.clock
                     .0
                     .store(p["now_ms"].as_u64().unwrap(), Ordering::SeqCst);
+                json!({"result":{"accepted":true}})
+            }
+            "test.codex" => {
+                self.codex.store(true, Ordering::SeqCst);
                 json!({"result":{"accepted":true}})
             }
             _ => panic!("unexpected vault method"),
@@ -149,16 +174,22 @@ impl FakeRouting {
         if request["method"] == "test.stats" {
             return json!({"result":{"calls":state.requests.len()}});
         }
+        if request["method"] == "test.codex" {
+            *state = FakeRoutingState::default();
+            return json!({"result":{"accepted":true}});
+        }
+        let codex = p["caller"]["harness"] == "codex";
         assert_eq!(
             p["caller"],
-            json!({"runner":"thalamus","harness":"claude-code"})
+            json!({"runner":"thalamus","harness":if codex { "codex" } else { "claude-code" }})
         );
         assert!(p.get("work_class").is_none());
         state.requests.push(request.clone());
         match request["method"].as_str().unwrap() {
             "route.account_for" => {
                 let key = p["conversation_key"].as_str().unwrap();
-                assert!(!key.starts_with("thalamus:"));
+                assert_eq!(key.starts_with("thalamus:codex:"), codex);
+                assert_eq!(p["provider"], if codex { "openai" } else { "anthropic" });
                 let old = state.pins.get(key).cloned();
                 if matches!(p["mode"].as_str(), Some("renew" | "reassign")) {
                     assert_eq!(p["expected_pin"], json!(old.as_ref().unwrap().0));

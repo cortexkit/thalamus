@@ -60,6 +60,10 @@ pub struct VaultClient {
     header_timeout_ms: u64,
     roster: Mutex<Option<Roster>>,
     leases: Mutex<HashMap<String, LeaseSlot>>,
+    codex_listing: Option<Arc<dyn super::routing::RoutingTransport>>,
+    codex_roster: Mutex<Option<CodexRoster>>,
+    codex_leases: Mutex<HashMap<String, CodexLeaseSlot>>,
+    codex_rejected: Mutex<HashMap<String, u64>>,
 }
 impl VaultClient {
     pub fn new(
@@ -75,6 +79,10 @@ impl VaultClient {
             header_timeout_ms,
             roster: Mutex::new(None),
             leases: Mutex::new(HashMap::new()),
+            codex_listing: None,
+            codex_roster: Mutex::new(None),
+            codex_leases: Mutex::new(HashMap::new()),
+            codex_rejected: Mutex::new(HashMap::new()),
         }
     }
     async fn slot(&self, id: &str) -> LeaseSlot {
@@ -237,6 +245,13 @@ impl VaultClient {
                         )
                         .await;
                 }
+                if client.codex_roster.lock().await.is_some() {
+                    let _ = client.codex_roster(true).await;
+                }
+                let ids: Vec<_> = client.codex_leases.lock().await.keys().cloned().collect();
+                for id in ids {
+                    let _ = client.codex_read(&id, true).await;
+                }
             }
         })
     }
@@ -337,5 +352,248 @@ impl CredentialProvider for VaultClient {
         } else {
             Err(CredentialError::Unavailable)
         }
+    }
+}
+
+use thalamus_core::upstream_credential::{CodexAccess, CodexCandidate, CodexLease};
+struct CodexRoster {
+    checked_at_ms: u64,
+    rows: Vec<CodexCandidate>,
+    view: String,
+    gaps: usize,
+}
+struct CodexCached {
+    credential: ResolvedCredential,
+    account_id: String,
+    authorized_at_ms: u64,
+    credential_id: String,
+}
+impl CodexCached {
+    fn lease(&self) -> Result<CodexLease, CredentialError> {
+        Ok(CodexLease {
+            access: CodexAccess {
+                access_token: SecretBytes::new(self.credential.expose().to_vec()),
+                account_id: self.account_id.clone(),
+            },
+            credential_id: self.credential_id.clone(),
+            record_version: self
+                .credential
+                .record_version
+                .parse()
+                .map_err(|_| CredentialError::CorruptRecord)?,
+            expires_at_ms: self
+                .credential
+                .expires_at_ms
+                .and_then(|t| u64::try_from(t).ok())
+                .ok_or(CredentialError::FreshnessUnsatisfied)?,
+            authorized_at_ms: self.authorized_at_ms,
+        })
+    }
+}
+type CodexLeaseSlot = Arc<Mutex<Option<CodexCached>>>;
+impl VaultClient {
+    pub fn with_codex_listing(
+        mut self,
+        transport: Arc<dyn super::routing::RoutingTransport>,
+    ) -> Self {
+        self.codex_listing = Some(transport);
+        self
+    }
+    async fn codex_slot(&self, id: &str) -> CodexLeaseSlot {
+        self.codex_leases
+            .lock()
+            .await
+            .entry(id.to_owned())
+            .or_insert_with(|| Arc::new(Mutex::new(None)))
+            .clone()
+    }
+    /// The direct metadata call is needed because cortexkit-claustrum-client 0.2.0
+    /// ListedCredential drops plan_tier (lib.rs:190–207). Move this call to the
+    /// scoped client once a release preserves that list-only field.
+    async fn list_codex_scoped(&self) -> Result<serde_json::Value, CredentialError> {
+        let transport = self
+            .codex_listing
+            .as_ref()
+            .ok_or(CredentialError::Unavailable)?;
+        tokio::time::timeout(
+            Duration::from_millis(VAULT_BUDGET_MS),
+            transport.call(br#"{"method":"credential.list_scoped","params":{}}"#.to_vec()),
+        )
+        .await
+        .map_err(|_| CredentialError::Connectivity)?
+    }
+    pub async fn codex_roster(
+        &self,
+        force: bool,
+    ) -> Result<(Vec<CodexCandidate>, String), CredentialError> {
+        let mut cache = self.codex_roster.lock().await;
+        let now = self.clock.now_ms();
+        if !force {
+            if let Some(roster) = cache
+                .as_ref()
+                .filter(|r| now >= r.checked_at_ms && now - r.checked_at_ms < 60_000)
+            {
+                return Ok((roster.rows.clone(), roster.view.clone()));
+            }
+        }
+        let listing = self.list_codex_scoped().await?;
+        let result = listing
+            .get("result")
+            .ok_or(CredentialError::CorruptRecord)?;
+        let rows = result
+            .get("credentials")
+            .and_then(serde_json::Value::as_array)
+            .ok_or(CredentialError::CorruptRecord)?;
+        let view = result
+            .get("view")
+            .and_then(serde_json::Value::as_str)
+            .ok_or(CredentialError::CorruptRecord)?
+            .to_owned();
+        let mut candidates = Vec::new();
+        let mut gaps = 0;
+        for row in rows {
+            let contains = |name: &str, value: &str| {
+                row.get(name)
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|items| items.iter().any(|item| item.as_str() == Some(value)))
+            };
+            if !contains("categories", "openai-native")
+                || !contains("provider_ids", "openai")
+                || row["auth_method"] != "chatgpt"
+                || row["state"] != "active"
+                || !contains("operations", "read")
+            {
+                continue;
+            }
+            let nonblank = |name| {
+                row.get(name)
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+            };
+            let (Some(id), Some(account)) = (nonblank("id"), nonblank("account_id")) else {
+                gaps += 1;
+                continue;
+            };
+            candidates.push(CodexCandidate {
+                credential_id: id.to_owned(),
+                account_id: account.to_owned(),
+                plan_tier: nonblank("plan_tier").map(str::to_owned),
+            });
+        }
+        candidates.sort_by(|a, b| a.credential_id.cmp(&b.credential_id));
+        let mut accounts = std::collections::HashSet::new();
+        candidates.retain(|row| accounts.insert(row.account_id.clone()));
+        self.codex_leases
+            .lock()
+            .await
+            .retain(|id, _| candidates.iter().any(|c| &c.credential_id == id));
+        *cache = Some(CodexRoster {
+            checked_at_ms: self.clock.now_ms(),
+            rows: candidates.clone(),
+            view: view.clone(),
+            gaps,
+        });
+        Ok((candidates, view))
+    }
+    pub async fn codex_health_gaps(&self) -> usize {
+        self.codex_roster
+            .lock()
+            .await
+            .as_ref()
+            .map_or(0, |r| r.gaps)
+    }
+    pub async fn codex_read(&self, id: &str, force: bool) -> Result<CodexLease, CredentialError> {
+        let (rows, _) = self.codex_roster(false).await?;
+        let row = rows
+            .iter()
+            .find(|r| r.credential_id == id)
+            .ok_or(CredentialError::NotFound)?;
+        let slot = self.codex_slot(id).await;
+        let mut cache = slot.lock().await;
+        let now = self.clock.now_ms();
+        let ttl = CredentialLease::min_ttl_ms(self.header_timeout_ms);
+        if !force {
+            if let Some(cached) = cache.as_ref() {
+                let lease = cached.lease()?;
+                if cached.account_id == row.account_id
+                    && lease.usable_at(now, self.header_timeout_ms)
+                {
+                    return Ok(lease);
+                }
+            }
+        }
+        let resolved = tokio::time::timeout(
+            Duration::from_millis(VAULT_BUDGET_MS),
+            self.resolver.get_scoped_with_min_ttl(id, ttl),
+        )
+        .await;
+        let credential = match resolved {
+            Ok(Ok(credential)) => credential,
+            Ok(Err(error)) => {
+                *cache = None;
+                return Err(safe_error(error));
+            }
+            Err(_) => return Err(CredentialError::Connectivity),
+        };
+        *cache = None;
+        let token =
+            std::str::from_utf8(credential.expose()).map_err(|_| CredentialError::InvalidHeader)?;
+        // Accept only a compact access JWT, never a refreshable auth.json envelope.
+        if token.split('.').count() != 3
+            || token.split('.').any(str::is_empty)
+            || !token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return Err(CredentialError::InvalidHeader);
+        }
+        let account = cortexkit_chatgpt_policy::account_id(credential.account_id.as_deref(), token)
+            .map_err(|_| CredentialError::AccountMismatch)?;
+        if account != row.account_id
+            || cortexkit_chatgpt_policy::account_id(None, token).is_ok_and(|claim| claim != account)
+        {
+            return Err(CredentialError::AccountMismatch);
+        }
+        let cached = CodexCached {
+            credential,
+            account_id: account,
+            authorized_at_ms: self.clock.now_ms(),
+            credential_id: id.to_owned(),
+        };
+        let lease = cached.lease()?;
+        if self
+            .codex_rejected
+            .lock()
+            .await
+            .get(id)
+            .is_some_and(|version| lease.record_version <= *version)
+        {
+            return Err(CredentialError::Unavailable);
+        }
+        if !lease.usable_at(self.clock.now_ms(), self.header_timeout_ms)
+            || lease.expires_at_ms < self.clock.now_ms().saturating_add(ttl)
+        {
+            return Err(CredentialError::FreshnessUnsatisfied);
+        }
+        *cache = Some(cached);
+        Ok(lease)
+    }
+    pub async fn codex_auth_failure(&self, id: &str, version: u64) -> Result<(), CredentialError> {
+        self.codex_reject(id, version).await;
+        let _accepted = tokio::time::timeout(
+            Duration::from_millis(VAULT_BUDGET_MS),
+            self.resolver.report_auth_failure(id, version, 401),
+        )
+        .await
+        .map_err(|_| CredentialError::Connectivity)?
+        .map_err(safe_error)?;
+        Ok(())
+    }
+    pub async fn codex_reject(&self, id: &str, version: u64) {
+        let mut rejected = self.codex_rejected.lock().await;
+        let seen = rejected.entry(id.to_owned()).or_insert(version);
+        *seen = (*seen).max(version);
+        drop(rejected);
+        *self.codex_slot(id).await.lock().await = None;
     }
 }

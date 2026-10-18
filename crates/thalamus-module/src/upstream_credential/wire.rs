@@ -126,3 +126,82 @@ pub fn binding(session: &str, row: &AccountCandidate, generation: u64) -> Accoun
         generation,
     }
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodexBinding {
+    pub conversation_key: String,
+    pub account_id: String,
+    pub credential_id: String,
+    pub generation: u64,
+    pub admission_id: String,
+}
+pub struct CodexAdmission<'a> {
+    pub conversation_key: &'a str,
+    pub model: &'a str,
+    pub admission_id: &'a str,
+    pub mode: &'a str,
+    pub expected_pin: Option<&'a Pin>,
+    pub initial_input_bytes: u64,
+    pub view: &'a str,
+    pub candidates: &'a [thalamus_core::upstream_credential::CodexCandidate],
+}
+pub fn codex_account_for(request: CodexAdmission<'_>) -> Vec<u8> {
+    let accounts: Vec<_> = request
+        .candidates
+        .iter()
+        .map(|row| json!({"account_id":row.account_id,"credential_id":row.credential_id}))
+        .collect();
+    let mut params = json!({
+        "provider":"openai", "model":request.model, "affinity_model":request.model,
+        "conversation_key":request.conversation_key,"caller":{"runner":"thalamus","harness":"codex"},
+        "admission_id":request.admission_id,"mode":request.mode,
+        "initial_input_bytes":request.initial_input_bytes,"initial_input_estimated":true,
+        "candidates":{"view_digest":request.view,"accounts":accounts}
+    });
+    if let Some(pin) = request.expected_pin {
+        params["expected_pin"] = json!(pin);
+    }
+    serde_json::to_vec(&json!({"method":"route.account_for","params":params}))
+        .expect("management envelope serializes")
+}
+pub fn codex_account_observe(
+    binding: &CodexBinding,
+    event_id: &str,
+    now: u64,
+    kind: &str,
+    quota: &BTreeMap<String, String>,
+    classification: cortexkit_chatgpt_policy::Classification,
+) -> Vec<u8> {
+    use cortexkit_chatgpt_policy::Classification as C;
+    let mut params = json!({"event_id":event_id,"caller":{"runner":"thalamus","harness":"codex"},"kind":kind,
+        "admission_id":binding.admission_id,"served_account_id":binding.account_id,"credential_id":binding.credential_id,"observed_at_ms":now});
+    if kind == "admission_started" || kind == "run_finished" {
+        params["run_id"] = json!(binding.admission_id);
+    }
+    if kind != "admission_started" {
+        params["upstream_origin"] = json!("upstream");
+    }
+    if !quota.is_empty() {
+        params["headers"] = json!(quota);
+    }
+    if let C::AccountLimitExhausted {
+        resets_at_ms: Some(reset),
+        resets_at_source,
+    } = classification
+    {
+        params["resets_at_ms"] = json!(reset);
+        if let Some(source) = resets_at_source {
+            params["resets_at_source"] = json!(source.as_str());
+        }
+    }
+    if kind == "run_finished" {
+        params["terminal_reason"] = json!(match classification {
+            C::AccountLimitExhausted { .. } | C::UsageNotIncluded => "account_limit_exhausted",
+            C::AuthFailure => "authentication_failure",
+            C::Other => "success",
+            _ => "failed",
+        });
+    }
+    serde_json::to_vec(&json!({"method":"route.account_observe","params":params}))
+        .expect("management envelope serializes")
+}

@@ -898,3 +898,210 @@ fn codex_upstream_base_urls_parse_strictly() {
         assert!(CodexUpstream::from_base_url(bad).is_err(), "{bad}");
     }
 }
+
+struct RetryProbe;
+struct RetryDispatch {
+    retried: bool,
+}
+#[async_trait::async_trait]
+impl CodexCredentialSource for RetryProbe {
+    async fn access(&self, _: &CodexRequest) -> Result<CodexAccess, CredentialError> {
+        unreachable!()
+    }
+    async fn begin(
+        &self,
+        _: &CodexRequest,
+        _: &[u8],
+    ) -> Result<Box<dyn CodexDispatch>, CredentialError> {
+        Ok(Box::new(RetryDispatch { retried: false }))
+    }
+}
+#[async_trait::async_trait]
+impl CodexDispatch for RetryDispatch {
+    fn access(&self) -> Result<CodexAccess, CredentialError> {
+        Ok(CodexAccess {
+            access_token: SecretBytes::new(if self.retried {
+                b"fresh-access".to_vec()
+            } else {
+                b"dead-access".to_vec()
+            }),
+            account_id: ACCOUNT.into(),
+        })
+    }
+    async fn response(
+        &mut self,
+        status: u16,
+        _: &HeaderMap,
+        body: Option<&[u8]>,
+    ) -> Result<bool, CredentialError> {
+        if status == 401 && !self.retried {
+            assert_eq!(body, Some(b"{\"error\":\"expired\"}".as_slice()));
+            self.retried = true;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+#[tokio::test]
+async fn codex_policy_retry_resends_identical_bytes_and_never_captures() {
+    let mut rig = Rig::with_chatgpt(Setup::Ready, |req| async move {
+        let expired = req.headers()["authorization"] == "Bearer dead-access";
+        Ok(Response::builder()
+            .status(if expired { 401 } else { 200 })
+            .body(Full::new(Bytes::from_static(if expired {
+                b"{\"error\":\"expired\"}"
+            } else {
+                UPSTREAM_SSE
+            })))
+            .unwrap())
+    })
+    .await;
+    let upstream = rig
+        .state
+        .codex
+        .read()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .upstream()
+        .clone();
+    *rig.state.codex.write().unwrap() = Some(Arc::new(CodexRoute::new(
+        upstream,
+        Some(Arc::new(RetryProbe)),
+    )));
+    let capture_dir = temp_capture_dir("codex-policy-retry");
+    rig.state.capture = CaptureSink::to_dir(&capture_dir);
+    let port = rig.spawn().await;
+    let wire = Wire::turn();
+    let response = wire.send(port).await;
+    assert_eq!(status_of(&response), 200);
+    assert_eq!(payload_of(&response), UPSTREAM_SSE);
+    assert_eq!(rig.counts(), (0, 2));
+    let requests = rig.chatgpt.lock().unwrap();
+    assert_eq!(requests[0].body(), requests[1].body());
+    assert_eq!(requests[0].body().as_ref(), wire.body.as_slice());
+    assert_eq!(
+        std::fs::read_dir(capture_dir)
+            .map(|entries| entries.count())
+            .unwrap_or(0),
+        0
+    );
+}
+
+#[derive(Clone, Default)]
+struct PrivacyLogs(Arc<Mutex<Vec<String>>>);
+struct PrivacyFields<'a>(&'a mut Vec<String>);
+impl tracing::field::Visit for PrivacyFields<'_> {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0.push(format!("{field}={value:?}"));
+    }
+}
+impl tracing::Subscriber for PrivacyLogs {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool { true }
+    fn new_span(&self, attributes: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        attributes.record(&mut PrivacyFields(&mut self.0.lock().unwrap()));
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, values: &tracing::span::Record<'_>) {
+        values.record(&mut PrivacyFields(&mut self.0.lock().unwrap()));
+    }
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        event.record(&mut PrivacyFields(&mut self.0.lock().unwrap()));
+    }
+}
+#[tokio::test]
+async fn codex_secret_echo_never_enters_capture_decisions_or_logs() {
+    let root = temp_capture_dir("codex-secret-scan");
+    let logs = PrivacyLogs::default();
+    let _subscriber = tracing::subscriber::set_default(logs.clone());
+    tracing::info!("Codex privacy log positive control");
+    let mut rig = Rig::with_chatgpt(Setup::Ready, |req| async move {
+        let echoed = req.headers()["authorization"].clone();
+        Ok(Response::builder()
+            .header("x-upstream-echo", echoed.clone())
+            .body(Full::new(Bytes::copy_from_slice(echoed.as_bytes())))
+            .unwrap())
+    })
+    .await;
+    rig.state.capture = CaptureSink::to_dir(root.join("captures"));
+    let decisions =
+        crate::decision_log::DecisionLog::to_dir(root.join("decisions"), "codex-privacy");
+    rig.state.decision_log = decisions.clone();
+    decisions.record(crate::decision_log::DecisionRow {
+        ts_ms: 0,
+        exchange_id: 0,
+        session_id: "control".into(),
+        resolved_key: "control".into(),
+        agent_class: "parent",
+        nmsgs: 1,
+        role_system_count: 0,
+        fill_total: None,
+        fill_limit: None,
+        fill_pct: None,
+        outcome: "not_compactable",
+        reason: None,
+        wall_ms: 0,
+        step_timing: None,
+        consecutive_degrades: 0,
+        dropped_rows: 0,
+    });
+    let port = rig.spawn().await;
+    let response = Wire::turn().send(port).await;
+    assert_eq!(status_of(&response), 200);
+    assert!(
+        response
+            .windows(ACCESS_TOKEN.len())
+            .any(|v| v == ACCESS_TOKEN.as_bytes()),
+        "secret echo must really traverse the gateway"
+    );
+    assert_eq!(std::fs::read_dir(root.join("captures")).unwrap().count(), 0);
+    let mut ordinary = Wire::turn();
+    ordinary.path = "/v1/messages".into();
+    ordinary
+        .headers
+        .retain(|(name, _)| matches!(name.as_str(), "content-type" | "authorization"));
+    ordinary.body =
+        br#"{"messages":[{"role":"user","content":"ordinary capture control"}]}"#.to_vec();
+    assert_eq!(status_of(&ordinary.send(port).await), 200);
+    assert!(
+        std::fs::read_dir(root.join("captures")).unwrap().count() > 0,
+        "ordinary exchange proves capture is active"
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !decisions
+            .path()
+            .is_some_and(|path| std::fs::metadata(path).is_ok_and(|m| m.len() > 0))
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let log_rows = logs.0.lock().unwrap();
+    assert!(!log_rows.is_empty(), "log scan must have a live subscriber");
+    std::fs::write(
+        root.join("logs.json"),
+        serde_json::to_vec(&*log_rows).unwrap(),
+    )
+    .unwrap();
+    fn scan(path: &std::path::Path) {
+        for entry in std::fs::read_dir(path).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                scan(&path);
+            } else {
+                assert!(
+                    !std::fs::read(path)
+                        .unwrap()
+                        .windows(ACCESS_TOKEN.len())
+                        .any(|v| v == ACCESS_TOKEN.as_bytes()),
+                    "credential leaked into evidence sinks"
+                );
+            }
+        }
+    }
+    scan(&root);
+}

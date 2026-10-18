@@ -35,6 +35,7 @@ tracing = { workspace = true }
 broca-ck = { workspace = true }
 broca-provider = { workspace = true }
 cortexkit-anthropic-policy = { workspace = true }
+cortexkit-chatgpt-policy = "=0.1.0"
 cortexkit-claustrum-client = { workspace = true }
 hyper = { workspace = true }
 serde = { workspace = true }
@@ -44,6 +45,7 @@ tokio = { workspace = true }
 async-trait = { workspace = true }
 
 [dev-dependencies]
+cortexkit-chatgpt-policy = { version = "=0.1.0", features = ["test-vectors"] }
 thalamus-harness-module = { path = "../thalamus-harness-module" }
 rustls = { workspace = true }
 libc = "0.2"

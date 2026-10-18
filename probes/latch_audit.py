@@ -86,6 +86,8 @@ LIVE_STATES = {
     "snapshot: reused for less than 60 seconds and replaced on successful listing; "
     "background renewal forces a refresh every 55 seconds; failed refreshes return an "
     "error and are retried, not latched",
+    ("crates/thalamus-module/src/upstream_credential/vault.rs", "codex_roster"): "roster refreshes at 55 s within a 60 s life; failed refreshes are retried",
+    ("crates/thalamus-core/src/upstream_credential/registry.rs", "codex_source"): "source handle is replaced on publish, not a cached health verdict",
     ("crates/thalamus-harness-module/src/claude.rs", "allowed"): "per-child launch state: "
     "revoked on init refusal, confirmed exit or close; every launch gets a fresh state",
     ("crates/thalamus-harness-module/src/claude.rs", "initialized"): "per-child init state: "

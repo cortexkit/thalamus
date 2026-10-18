@@ -2,7 +2,7 @@ use std::{
     collections::HashMap,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc,
+        Arc, RwLock,
     },
     time::Duration,
 };
@@ -19,6 +19,11 @@ use crate::identity::{
 };
 
 type TokenDigest = [u8; 32];
+
+fn codex_registration_key(token: &TokenDigest) -> String {
+    let digest: String = token.iter().map(|b| format!("{b:02x}")).collect();
+    format!("thalamus:codex:registration:{digest}")
+}
 
 pub(super) struct SessionState {
     pub binding: AccountBinding,
@@ -269,6 +274,7 @@ pub struct MemoryInstanceRegistry {
     registrations: Mutex<()>,
     indexes: Mutex<Indexes>,
     cooldowns: Mutex<HashMap<String, Option<u64>>>,
+    codex_source: RwLock<Option<Arc<dyn CodexCredentialSource>>>,
 }
 
 impl MemoryInstanceRegistry {
@@ -278,7 +284,18 @@ impl MemoryInstanceRegistry {
             registrations: Mutex::new(()),
             indexes: Mutex::new(Indexes::default()),
             cooldowns: Mutex::new(HashMap::new()),
+            codex_source: RwLock::new(None),
         }
+    }
+
+    pub fn install_codex_source(&self, source: Arc<dyn CodexCredentialSource>) {
+        *self.codex_source.write().expect("Codex source lock") = Some(source);
+    }
+    pub fn codex_source(&self) -> Option<Arc<dyn CodexCredentialSource>> {
+        self.codex_source
+            .read()
+            .ok()
+            .and_then(|source| source.clone())
     }
 
     async fn owned_entry(
@@ -410,9 +427,8 @@ impl MemoryInstanceRegistry {
 
     /// Register a Codex launch before spawn. The registration has no thread yet and
     /// holds model traffic until `bind_thread` and an admitted report. It makes no
-    /// vault or routing call: choosing the launch's ChatGPT account and fetching its
-    /// access token are not implemented in core yet, and will be added to this
-    /// registration once ChatGPT vault and routing clients exist. Registering the
+    /// vault or routing call unless an opt-in module source is installed. That source
+    /// warms a binding under the registration digest before the thread exists. Registering the
     /// same token again by its owner only extends the deadline.
     pub async fn register_codex(
         &self,
@@ -460,6 +476,11 @@ impl MemoryInstanceRegistry {
                 .store(expires_at_ms, Ordering::Release);
             existing.replaced(existing.thread.clone(), retire_at_ms)
         } else {
+            if let Some(source) = self.codex_source() {
+                source
+                    .warm_registration(&codex_registration_key(&token), &registration.model)
+                    .await?;
+            }
             Arc::new(CodexEntry {
                 thread: None,
                 token,
@@ -531,6 +552,15 @@ impl MemoryInstanceRegistry {
             }
         }
         let bound = entry.replaced(Some(thread_id.to_owned()), entry.retire_at_ms);
+        if let Some(source) = self.codex_source() {
+            source
+                .bind_registration(
+                    &codex_registration_key(&token),
+                    &Lane::Codex.conversation_key(thread_id),
+                    &entry.model,
+                )
+                .await?;
+        }
         indexes.codex_tokens.insert(token, bound.clone());
         indexes.codex_threads.insert(thread_id.to_owned(), bound);
         Ok(())

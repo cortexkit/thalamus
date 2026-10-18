@@ -32,12 +32,30 @@ pub struct LiveRoutingTransport {
     consumer: SubcConsumer,
     options: CallOptions,
     project_root: PathBuf,
+    target: &'static str,
+    harness: &'static str,
 }
 impl LiveRoutingTransport {
     pub async fn connect(
         connection_file: &Path,
         project_root: PathBuf,
         identity: AttestedIdentity,
+    ) -> Result<Self, CredentialError> {
+        Self::connect_for(
+            connection_file,
+            project_root,
+            identity,
+            "prefrontal-routing",
+            "claude-code",
+        )
+        .await
+    }
+    pub async fn connect_for(
+        connection_file: &Path,
+        project_root: PathBuf,
+        identity: AttestedIdentity,
+        target: &'static str,
+        harness: &'static str,
     ) -> Result<Self, CredentialError> {
         let consumer = SubcConsumer::connect(connection_file, ConsumerOptions::default())
             .await
@@ -53,6 +71,8 @@ impl LiveRoutingTransport {
             consumer,
             options,
             project_root,
+            target,
+            harness,
         })
     }
 }
@@ -63,11 +83,11 @@ impl RoutingTransport for LiveRoutingTransport {
             .consumer
             .call(
                 RouteTarget::ManagementSurface {
-                    module_id: "prefrontal-routing".into(),
+                    module_id: self.target.into(),
                 },
                 BindIdentity::new(
                     self.project_root.clone(),
-                    "claude-code",
+                    self.harness,
                     "credential-routing",
                 ),
                 body,
@@ -106,8 +126,12 @@ struct StoredBinding {
 struct State {
     bindings: BTreeMap<String, StoredBinding>,
     fences: BTreeMap<String, Option<u64>>,
+    #[serde(default)]
+    ciphertext_sessions: std::collections::BTreeSet<String>,
     #[serde(skip)]
     admissions: HashMap<String, (AccountBinding, u64)>,
+    #[serde(skip)]
+    codex_admissions: HashMap<String, (wire::CodexBinding, u64)>,
 }
 /// Persist only typed session bindings and account cooldowns, never vault JSON.
 /// Atomic replacement prevents a crash from leaving a half-written pin journal.
@@ -487,5 +511,269 @@ impl AccountRouter for RoutingClient {
             .get(session)
             .map(|b| b.generation)
             .ok_or(CredentialError::RoutingDenied)
+    }
+}
+
+impl RoutingClient {
+    pub async fn codex_replay_safe(&self, key: &str, body: &[u8]) -> Result<bool, CredentialError> {
+        let mut state = self.state.lock().await;
+        if thalamus_core::upstream_credential::validate_codex_cross_account_replay(body).is_err()
+            && state.ciphertext_sessions.insert(key.to_owned())
+        {
+            persist(&self.path, &state)?;
+        }
+        Ok(!state.ciphertext_sessions.contains(key))
+    }
+    pub async fn codex_admit(
+        &self,
+        key: &str,
+        model: &str,
+        input_bytes: u64,
+        allow_move: bool,
+    ) -> Result<wire::CodexBinding, CredentialError> {
+        self.codex_admit_with_warm(key, model, input_bytes, allow_move, None)
+            .await
+    }
+    async fn codex_admit_with_warm(
+        &self,
+        key: &str,
+        model: &str,
+        input_bytes: u64,
+        allow_move: bool,
+        warm: Option<&StoredBinding>,
+    ) -> Result<wire::CodexBinding, CredentialError> {
+        let (rows, view) = self.vault.codex_roster(false).await?;
+        let now = self.clock.now_ms();
+        let mut state = self.state.lock().await;
+        state
+            .fences
+            .retain(|_, reset| reset.is_none_or(|r| now < r));
+        state.codex_admissions.retain(|_, (_, until)| now < *until);
+        state
+            .bindings
+            .retain(|_, b| now >= b.last_used_ms && now - b.last_used_ms < IDLE_AFFINITY_MS);
+        let old = state.bindings.get(key).cloned();
+        let mut candidates: Vec<_> = rows
+            .into_iter()
+            .filter(|row| {
+                !state
+                    .fences
+                    .contains_key(&format!("openai:{}", row.account_id))
+            })
+            .collect();
+        if old.is_none() {
+            if let Some(warm) = warm {
+                candidates.retain(|row| {
+                    row.account_id == warm.account_id && row.credential_id == warm.credential_id
+                });
+            }
+        }
+        let mut mode = "admit";
+        if let Some(old) = &old {
+            if state
+                .fences
+                .contains_key(&format!("openai:{}", old.account_id))
+            {
+                if !allow_move {
+                    return Err(CredentialError::ChatGptAccountsExhausted);
+                }
+                mode = "reassign";
+            } else {
+                candidates.retain(|c| {
+                    c.account_id == old.account_id && c.credential_id == old.credential_id
+                });
+                if candidates.is_empty() {
+                    return Err(CredentialError::AccountMismatch);
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return Err(CredentialError::ChatGptAccountsExhausted);
+        }
+        let admission_id = unique_id(now);
+        let body = wire::codex_account_for(wire::CodexAdmission {
+            conversation_key: key,
+            model,
+            admission_id: &admission_id,
+            mode,
+            expected_pin: old.as_ref().map(|b| &b.pin),
+            initial_input_bytes: input_bytes,
+            view: &view,
+            candidates: &candidates,
+        });
+        let reply = tokio::time::timeout(Duration::from_secs(5), self.transport.call(body))
+            .await
+            .map_err(|_| CredentialError::RoutingDenied)??;
+        let result = reply.get("result").ok_or(CredentialError::RoutingDenied)?;
+        let row = candidates
+            .iter()
+            .find(|c| {
+                result
+                    .pointer("/account/account_id")
+                    .and_then(Value::as_str)
+                    == Some(&c.account_id)
+                    && result
+                        .pointer("/account/credential_id")
+                        .and_then(Value::as_str)
+                        == Some(&c.credential_id)
+            })
+            .ok_or(CredentialError::RoutingDenied)?;
+        let pin = Pin {
+            id: result
+                .pointer("/pin/id")
+                .and_then(Value::as_str)
+                .ok_or(CredentialError::RoutingDenied)?
+                .to_owned(),
+            generation: result
+                .pointer("/pin/generation")
+                .and_then(Value::as_u64)
+                .ok_or(CredentialError::RoutingDenied)?,
+        };
+        if pin.id.is_empty()
+            || result.pointer("/admission/state").and_then(Value::as_str) != Some("reserved")
+        {
+            return Err(CredentialError::RoutingDenied);
+        }
+        let moved = old.as_ref().is_some_and(|b| b.account_id != row.account_id);
+        if moved
+            && (mode != "reassign"
+                || old
+                    .as_ref()
+                    .is_some_and(|b| b.pin.id == pin.id && pin.generation <= b.pin.generation))
+        {
+            return Err(CredentialError::StaleGeneration);
+        }
+        let generation = old.as_ref().map_or(Ok(0), |b| {
+            b.generation
+                .checked_add(u64::from(moved))
+                .ok_or(CredentialError::StaleGeneration)
+        })?;
+        let binding = wire::CodexBinding {
+            conversation_key: key.to_owned(),
+            account_id: row.account_id.clone(),
+            credential_id: row.credential_id.clone(),
+            generation,
+            admission_id: admission_id.clone(),
+        };
+        state.bindings.insert(
+            key.to_owned(),
+            StoredBinding {
+                session: key.to_owned(),
+                account_id: row.account_id.clone(),
+                credential_id: row.credential_id.clone(),
+                platform: false,
+                generation,
+                pin,
+                last_used_ms: now,
+            },
+        );
+        if let Err(error) = persist(&self.path, &state) {
+            state.bindings.remove(key);
+            return Err(error);
+        }
+        state.codex_admissions.insert(
+            admission_id,
+            (binding.clone(), now.saturating_add(DISPATCH_LEASE_MS)),
+        );
+        drop(state);
+        self.enqueue(wire::codex_account_observe(
+            &binding,
+            &unique_id(now),
+            now,
+            "admission_started",
+            &BTreeMap::new(),
+            cortexkit_chatgpt_policy::Classification::Other,
+        ));
+        Ok(binding)
+    }
+    pub async fn codex_observe(
+        &self,
+        binding: &wire::CodexBinding,
+        quota: BTreeMap<String, String>,
+        classification: cortexkit_chatgpt_policy::Classification,
+    ) -> Result<(), CredentialError> {
+        use cortexkit_chatgpt_policy::Classification as C;
+        let now = self.clock.now_ms();
+        let mut state = self.state.lock().await;
+        let Some((admitted, until)) = state.codex_admissions.get(&binding.admission_id) else {
+            return Err(CredentialError::RoutingDenied);
+        };
+        if admitted != binding || now >= *until {
+            return Err(CredentialError::StaleGeneration);
+        }
+        let reset = match classification {
+            C::AccountLimitExhausted { resets_at_ms, .. } => Some(resets_at_ms),
+            C::UsageNotIncluded => Some(None),
+            _ => None,
+        };
+        if let Some(reset) = reset {
+            let key = format!("openai:{}", binding.account_id);
+            let merged = match (state.fences.get(&key), reset) {
+                (Some(None), _) | (_, None) => None,
+                (Some(Some(old)), Some(new)) => Some((*old).max(new)),
+                (_, reset) => reset,
+            };
+            state.fences.insert(key, merged);
+            persist(&self.path, &state)?;
+        }
+        drop(state);
+        let kind = if reset.is_some() {
+            "account_limit_exhausted"
+        } else {
+            "attempt"
+        };
+        self.enqueue(wire::codex_account_observe(
+            binding,
+            &unique_id(now),
+            now,
+            kind,
+            &quota,
+            classification,
+        ));
+        Ok(())
+    }
+    pub fn codex_finish(
+        &self,
+        binding: &wire::CodexBinding,
+        classification: cortexkit_chatgpt_policy::Classification,
+    ) {
+        let now = self.clock.now_ms();
+        self.enqueue(wire::codex_account_observe(
+            binding,
+            &unique_id(now),
+            now,
+            "run_finished",
+            &BTreeMap::new(),
+            classification,
+        ));
+    }
+    pub async fn codex_bind_warm(
+        &self,
+        registration: &str,
+        thread: &str,
+        model: &str,
+    ) -> Result<wire::CodexBinding, CredentialError> {
+        let warm = self.state.lock().await.bindings.get(registration).cloned();
+        let binding = self
+            .codex_admit_with_warm(thread, model, 1, false, warm.as_ref())
+            .await?;
+        let mut state = self.state.lock().await;
+        state.bindings.remove(registration);
+        persist(&self.path, &state)?;
+        Ok(binding)
+    }
+    pub async fn codex_walls(&self) -> BTreeMap<String, Option<u64>> {
+        let now = self.clock.now_ms();
+        self.state
+            .lock()
+            .await
+            .fences
+            .iter()
+            .filter_map(|(id, reset)| {
+                id.strip_prefix("openai:")
+                    .filter(|_| reset.is_none_or(|r| now < r))
+                    .map(|id| (id.to_owned(), *reset))
+            })
+            .collect()
     }
 }
