@@ -1,7 +1,7 @@
 # Harness session-events private-bus smoke
 
 `session_events::live::tests::private_daemon_publication_smoke` is an opt-in Mac
-test, not a CI job. It uses published `cortexkit-bus-testkit = 0.1.0` to supervise
+test, not a CI job. It uses published `cortexkit-bus-testkit = 0.1.1` to supervise
 ck-bus, a test build of thalamus-harness, and a private scope owner on a private
 NATS server. Every executable is staged by the kit as a `ckdev-*` copy. No
 installed ck-* executable, operator daemon, vault, harness host or provider quota
