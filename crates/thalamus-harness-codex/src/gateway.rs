@@ -233,6 +233,15 @@ impl Connection for GatewayConnection {
     fn alive(&self) -> bool {
         self.inner.alive()
     }
+    // Both must reach the wrapped host connection. The trait defaults (`None` and
+    // `Unknown`) would silently drop the identity-checked liveness and the typed exit
+    // reason for every Codex session that runs through the gateway.
+    fn process_alive(&self) -> Option<bool> {
+        self.inner.process_alive()
+    }
+    fn exit_reason(&mut self) -> thalamus_harness::contract::ExitReason {
+        self.inner.exit_reason()
+    }
     fn stop(&mut self) {
         self.inner.stop();
         self.launch.close();

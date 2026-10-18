@@ -285,6 +285,30 @@ fn launch_registers_before_spawn_and_binds_the_started_thread() {
 
 #[cfg(unix)]
 #[test]
+fn gateway_connection_reports_host_liveness_and_exit_reason() {
+    // The wrapper must pass both through to the host connection; the trait defaults
+    // would report no liveness and an unknown exit for every gateway-launched Codex.
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let registry = RecordingRegistry::new(temp.path().join("events.log"));
+    let launcher = scripted_launcher(temp.path(), registry);
+    let mut conn = launcher
+        .launch(&codex_host(), &LaunchMode::Start)
+        .expect("scripted launch");
+    assert_eq!(
+        conn.process_alive(),
+        Some(true),
+        "the identity-checked host process is visible through the gateway wrapper"
+    );
+    conn.stop();
+    assert_eq!(
+        conn.exit_reason(),
+        thalamus_harness::contract::ExitReason::Stopped,
+        "our own stop reaches the wrapper as stopped"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn refused_registration_spawns_nothing() {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let registry = RecordingRegistry::new(temp.path().join("events.log"));
