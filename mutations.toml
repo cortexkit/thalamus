@@ -8085,6 +8085,24 @@ expect_red = ["opencode_rows::tests::changed_parts_are_not_keyed_only_by_id"]
 expect_message = "assertion `left == right` failed"
 
 [[control]]
+id = "cc-step-lineage-not-head-module-error-is-exact"
+guards = "Only the exact lineage_not_head module error is non-retryable; its near-miss remains retryable."
+file = "crates/thalamus-module/src/step_contract/errors.rs"
+old = '''
+                "invalid_params"
+                    | "lineage_not_head"
+'''
+new = '''
+                "invalid_params"
+'''
+test_file = "crates/thalamus-module/src/step_contract/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["step_contract::tests::lineage_not_head_module_error_is_exact_and_non_retryable"]
+
+[[control]]
 id = "opencode-rows-deletions-have-tombstones"
 guards = "A deleted row emits a tombstone so a receiver fold cannot retain it"
 file = "crates/thalamus-harness-module/src/opencode_rows.rs"

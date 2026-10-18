@@ -3081,6 +3081,26 @@ async fn an_unknown_mc_error_is_refused_with_zero_upstream_bytes() {
     );
 }
 
+#[tokio::test]
+async fn lineage_not_head_module_error_records_a_named_raw_only_refusal() {
+    let rig = rig().await;
+    rig.mc.push(StepScript::ModuleError("lineage_not_head"));
+    let response = rig.turn(r#"[{"role":"user","content":"hello"}]"#).await;
+
+    assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+    assert!(response.contains("raw_only_fence"), "{response}");
+    assert!(
+        rig.provider.bodies.lock().unwrap().is_empty(),
+        "a named step refusal must send zero bytes upstream"
+    );
+    let rows = rig.decision_rows(1).await;
+    assert_eq!(rows[0]["outcome"], "raw_only_fence");
+    assert_eq!(
+        rows[0]["reason"],
+        "compaction.step: lineage_not_head: a failure this gateway has never seen"
+    );
+}
+
 /// A request that is an exact prefix of admitted history (a re-sent, truncated array)
 /// is served from the same lineage, cut at its own length. An edited last message that
 /// the conversation then continues from cannot overwrite admitted bytes, so it moves the

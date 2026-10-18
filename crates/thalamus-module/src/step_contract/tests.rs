@@ -1474,6 +1474,32 @@ async fn unknown_error_is_retryable_but_never_forwarded() {
         }
     ));
 }
+
+#[tokio::test]
+async fn lineage_not_head_module_error_is_exact_and_non_retryable() {
+    let fake = Arc::new(FakeMc::new());
+    let mut client = ready(fake.clone()).await;
+    let s = status();
+
+    for (code, expected_retryable) in [
+        ("lineage_not_head", false),
+        ("lineage_not_head_x", true),
+        ("invalid_params", false),
+    ] {
+        fake.replies
+            .lock()
+            .unwrap()
+            .push_back(("compaction.step", Err((code, "module refusal".into()))));
+        let result = client
+            .step(&s, &fence(&s), &sources(&s), Duration::from_secs(2))
+            .await;
+        assert!(
+            matches!(result, Err(Failure::Refused {code: actual, message, retryable}) if actual == code && message == "module refusal" && retryable == expected_retryable),
+            "unexpected classification for {code}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn each_role_and_view_read_refusal_is_preserved() {
     let fake = Arc::new(FakeMc::new());

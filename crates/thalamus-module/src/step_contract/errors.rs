@@ -70,9 +70,15 @@ pub fn peer_failure(code: &str, provider_code: Option<&str>, message: &str) -> F
             code: code.into(),
             message: message.into(),
             // Retryability allows another managed attempt, never successful raw forwarding.
+            // `lineage_not_head` is MC's named form of the lineage refusal it used to send as
+            // `invalid_params`, so it keeps that code's outcome; only the reason gets clearer.
             retryable: !matches!(
                 code,
-                "invalid_params" | "not_subscribed" | "misconfigured" | "window_too_small"
+                "invalid_params"
+                    | "lineage_not_head"
+                    | "not_subscribed"
+                    | "misconfigured"
+                    | "window_too_small"
             ),
         },
     }
@@ -89,6 +95,7 @@ pub(super) fn module_result(code: &str, message: &str) -> Result<Vec<u8>, Failur
         | "store_lease_wait"
         | "store_open_failed"
         | "invalid_params"
+        | "lineage_not_head"
         | "not_subscribed"
         | "misconfigured"
         | "window_too_small"
