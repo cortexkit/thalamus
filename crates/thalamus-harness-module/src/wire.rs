@@ -249,6 +249,23 @@ pub(crate) fn parse_runtime_config(bytes: &[u8]) -> Result<RuntimeConfig, Error>
 }
 
 pub async fn run(connection_file_path: PathBuf) -> Result<(), Error> {
+    run_inner(connection_file_path, |_| {}).await
+}
+
+/// Run the normal module with an adapter-observation seam for private-bus tests.
+/// The callback receives the configured publisher, never a substitute transport.
+#[cfg(feature = "test-support")]
+pub async fn run_with_session_events(
+    connection_file_path: PathBuf,
+    observe: impl FnOnce(Arc<crate::session_events::Publisher>),
+) -> Result<(), Error> {
+    run_inner(connection_file_path, observe).await
+}
+
+async fn run_inner(
+    connection_file_path: PathBuf,
+    observe: impl FnOnce(Arc<crate::session_events::Publisher>),
+) -> Result<(), Error> {
     // Both module HELLO and SDK consumer authentication use subc_os::launch_nonce().
     // It caches the daemon's secret because the inherited pipe is readable only once.
     let nonce = subc_os::launch_nonce()?;
@@ -306,6 +323,7 @@ pub async fn run(connection_file_path: PathBuf) -> Result<(), Error> {
                 .and_then(|manager| manager.session_events.as_ref())
             {
                 events.start(connection_file_path, root);
+                observe(events.clone());
             }
             let drainer = spawn_drainer(ledger.clone(), store, client, health.clone());
             (Some(ledger), Some(drainer), manager, door, participant)

@@ -5,6 +5,9 @@ edition = "2021"
 publish = false
 description = "Independent supervised harness control and durable callback process"
 
+[features]
+test-support = []
+
 [[bin]]
 name = "ck-thalamus-harness"
 path = "src/main.rs"

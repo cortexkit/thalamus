@@ -90,9 +90,11 @@ LOCAL_HOST_BINARY = {
     # THALAMUS_CLAUDE_BIN: module management through Claude Code 2.1.291 with a
     # private HOME/config and the loopback fake provider; no production gateway or quota.
     "thalamus-harness-module claude::tests::real_claude_module_session",
-    # Explicit private ckbus daemon and connection file; the operator supplies only that
-    # daemon's live thalamus-harness launch nonce. Never uses a default connection file.
-    "thalamus-harness-module session_events::live::tests::private_daemon_publication_smoke",
+    # CK_SUBC_BIN and CK_BUS_BIN select test builds; CK_NATS_SERVER_BIN (or PATH)
+    # selects nats-server. CK_BUS_TESTKIT_REQUIRE=1 refuses missing prerequisites.
+    # The kit starts isolated processes/state, never installed ck-* defaults or operator data.
+    # Separate workspace because testkit 0.1.0 links newer SUBC wire crates.
+    "harness-session-events-bus-smoke::bus session_events::live::tests::private_daemon_publication_smoke",
     # THALAMUS_OPENCODE_BIN: the installed opencode, started on a private port and state dir.
     "thalamus-harness-opencode host::tests::real_opencode_private_host",
     # THALAMUS_OPENCODE_BIN (must be OpenCode 1.18.35): the bridge token stays out of the
@@ -158,14 +160,19 @@ REGISTERED = CORPUS_REPLAYS | LOCAL_HOST_BINARY | LOCAL_BENCHMARKS
 
 def listed(run_ignored: str) -> set[str]:
     """Names of lib/bins tests under one ignored-selection mode."""
+    return listed_in(run_ignored, ["--workspace", "--lib", "--bins"]) | listed_in(
+        run_ignored,
+        ["--manifest-path", "probes/harness-session-events-bus/Cargo.toml", "--test", "bus"],
+    )
+
+
+def listed_in(run_ignored: str, selection: list[str]) -> set[str]:
     result = subprocess.run(
         [
             "cargo",
             "nextest",
             "list",
-            "--workspace",
-            "--lib",
-            "--bins",
+            *selection,
             "--color",
             "never",
             f"--run-ignored={run_ignored}",

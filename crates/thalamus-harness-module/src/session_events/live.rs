@@ -336,28 +336,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires an explicitly private ckbus daemon, THALAMUS_CKBUS_CONNECTION_FILE and its live thalamus-harness SUBC_LAUNCH_NONCE"]
-    async fn private_daemon_publication_smoke() {
-        assert_eq!(
-            std::env::var("THALAMUS_ALLOW_PRIVATE_BUS_TEST").as_deref(),
-            Ok("yes")
-        );
-        let connection = PathBuf::from(
-            std::env::var_os("THALAMUS_CKBUS_CONNECTION_FILE")
-                .expect("private connection file required"),
-        );
-        let root = tempfile::tempdir().unwrap();
-        let bus = LiveBus::new(connection, root.path().into());
-        let notice = crate::session_events::tests::notice();
-        bus.publish(&notice)
-            .await
-            .expect("private ckbus publication failed");
-        bus.publish(&notice)
-            .await
-            .expect("private ckbus republish failed");
-    }
-
-    #[tokio::test]
     async fn failed_credential_initialization_is_retried_and_recovers() {
         let fake = Fake::default();
         fake.0.fail_initialize.store(true, Ordering::Relaxed);

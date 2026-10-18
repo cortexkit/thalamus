@@ -1,0 +1,26 @@
+use thalamus_harness::{
+    contract::{AdapterEvent, AdapterEventKind, FactSource, HarnessIdentity, Quality, SessionId},
+    session_events::{Observation, Scope, SessionBinding},
+};
+
+pub fn sample() -> (SessionBinding, AdapterEvent, Observation) {
+    (
+        SessionBinding::new(
+            HarnessIdentity::Pi,
+            "/private-session-events-project",
+            "pi-session",
+            Some(Scope::new("reserved:prefrontal-core", "carrier", 1).unwrap()),
+        ),
+        AdapterEvent {
+            session: SessionId("module-session".into()),
+            sequence: 1,
+            quality: Quality::Strong,
+            source: FactSource::Protocol,
+            kind: AdapterEventKind::Idle,
+        },
+        Observation {
+            at_ms: 42,
+            ..Observation::default()
+        },
+    )
+}
