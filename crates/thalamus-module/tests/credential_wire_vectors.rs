@@ -56,12 +56,18 @@ struct FakeVault {
     codex: std::sync::atomic::AtomicBool,
     refresh_payload: std::sync::atomic::AtomicBool,
     bump_on_report: std::sync::atomic::AtomicBool,
+    unavailable: std::sync::atomic::AtomicBool,
+    short_ttl: std::sync::atomic::AtomicBool,
+    missing_account: std::sync::atomic::AtomicBool,
 }
 impl FakeVault {
     fn reply(&self, req: Value) -> Value {
         let p = &req["params"];
         match req["method"].as_str().unwrap() {
             "credential.list_scoped" => {
+                if self.unavailable.load(Ordering::SeqCst) {
+                    return json!({"error":{"code":"unavailable","message":SECRET}});
+                }
                 self.lists.fetch_add(1, Ordering::SeqCst);
                 if self.codex.load(Ordering::SeqCst) {
                     return codex_tests::listing();
@@ -73,6 +79,9 @@ impl FakeVault {
                 json!({"result":{"credentials":[row("oauth-a","a",false),row("oauth-a-alias","a",false),row("oauth-b","b",false),row("paid","p",true),third_party,missing],"view":"view-1","grant_tuples":[]}})
             }
             "credential.get_scoped" => {
+                if self.unavailable.load(Ordering::SeqCst) {
+                    return json!({"error":{"code":"unavailable","message":SECRET}});
+                }
                 let id = p["credential_id"].as_str().unwrap();
                 let ttl = p["min_ttl_ms"].as_u64().unwrap();
                 self.gets.lock().unwrap().push((id.to_owned(), ttl));
@@ -85,6 +94,7 @@ impl FakeVault {
                         "paid" => "p",
                         "chatgpt-a" | "chatgpt-a-alias" => "a",
                         "chatgpt-b" => "b",
+                        "chatgpt-c" => "c",
                         _ => panic!("unexpected credential"),
                     }
                 };
@@ -96,7 +106,16 @@ impl FakeVault {
                 } else {
                     SECRET.as_bytes().to_vec()
                 };
-                json!({"result":{"payload":payload,"record_version":self.version.load(Ordering::SeqCst)+1,"expires_at_ms":self.clock.now_ms()+ttl+1,"account_id":account}})
+                let expires = self.clock.now_ms()
+                    + if self.short_ttl.load(Ordering::SeqCst) {
+                        1
+                    } else {
+                        ttl + 1
+                    };
+                if self.missing_account.load(Ordering::SeqCst) {
+                    return json!({"result":{"payload":SECRET.as_bytes(),"record_version":1,"expires_at_ms":expires}});
+                }
+                json!({"result":{"payload":payload,"record_version":self.version.load(Ordering::SeqCst)+1,"expires_at_ms":expires,"account_id":account}})
             }
             "credential.report_auth_failure" => {
                 assert!(matches!(p["provider_status"].as_u64(), Some(401 | 403)));
@@ -118,6 +137,22 @@ impl FakeVault {
             }
             "test.codex" => {
                 self.codex.store(true, Ordering::SeqCst);
+                for (name, flag) in [
+                    ("unavailable", &self.unavailable),
+                    ("short_ttl", &self.short_ttl),
+                    ("missing_account", &self.missing_account),
+                    ("mismatch", &self.mismatch),
+                    ("bump_on_report", &self.bump_on_report),
+                ] {
+                    if let Some(value) = p[name].as_bool() {
+                        flag.store(value, Ordering::SeqCst);
+                    }
+                }
+                // Stands in for the vault refreshing a credential the gateway rejected:
+                // a newer record version is the only thing that makes it usable again.
+                if p["bump"].as_bool() == Some(true) {
+                    self.version.fetch_add(1, Ordering::SeqCst);
+                }
                 json!({"result":{"accepted":true}})
             }
             _ => panic!("unexpected vault method"),

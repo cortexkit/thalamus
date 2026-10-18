@@ -9077,6 +9077,75 @@ build_timeout_s = 1800
 filter = "codex"
 
 [[control]]
+id = "codex-test-upstream-loopback-only"
+guards = "A ChatGPT test override cannot redirect account tokens to a non-loopback origin"
+file = "crates/thalamus-module/src/upstream_credential/codex_config.rs"
+old = '.filter(|v| v.ip().to_string() == "127.0.0.1" || v.ip().to_string() == "::1")'
+new = '.filter(|_| true) // NON-VACUITY BREAK: accept non-loopback token destinations'
+test_file = "crates/thalamus-module/src/upstream_credential/codex_config.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["upstream_credential::gateway::config::tests::codex_configuration_is_explicit_and_upstream_is_fixed_or_loopback"]
+
+# Local-only: probes/codex/run_conformance.sh prepares the pinned real Codex
+# driver and private daemon inputs, and replays these with trap-protected restore.
+[[control]]
+id = "codex-conformance-dummy-stripping"
+platforms = ["macos"]
+guards = "Real Codex through the shipping gateway never sends its dummy bearer to ChatGPT"
+file = "crates/thalamus-core/src/upstream_credential/headers.rs"
+old = '!matches!(name.as_str(), "authorization" | "x-api-key")'
+new = '!matches!(name.as_str(), "x-api-key") /* NON-VACUITY BREAK: leave the Codex dummy bearer */'
+test_file = "crates/thalamus-module/tests/support/codex_conformance.rs"
+runner = "nextest"
+package = "thalamus-module"
+target = "--test credential_wire_vectors"
+features = ["codex-conformance"]
+ignored = "only"
+select = "expected"
+expect_red = ["real_daemon_tests::codex_conformance::real_codex_gateway_conformance"]
+timeout_s = 900
+build_timeout_s = 1800
+
+[[control]]
+id = "codex-conformance-account-header"
+platforms = ["macos"]
+guards = "The shipping gateway attaches the vault account header to every real Codex request"
+file = "crates/thalamus-core/src/proxy/codex.rs"
+old = 'headers.append(CHATGPT_ACCOUNT_ID_HEADER, value);'
+new = 'let _ = value; // NON-VACUITY BREAK: omit the account header'
+test_file = "crates/thalamus-module/tests/support/codex_conformance.rs"
+runner = "nextest"
+package = "thalamus-module"
+target = "--test credential_wire_vectors"
+features = ["codex-conformance"]
+ignored = "only"
+select = "expected"
+expect_red = ["real_daemon_tests::codex_conformance::real_codex_gateway_conformance"]
+timeout_s = 900
+build_timeout_s = 1800
+
+[[control]]
+id = "codex-conformance-lane-isolation"
+platforms = ["macos"]
+guards = "A real Codex launch token cannot pass through the shipping gateway's Claude lane even without its dummy bearer"
+file = "crates/thalamus-core/src/upstream_credential/registry.rs"
+old = 'if self.holds_codex_identity(headers) {'
+new = 'if false && self.holds_codex_identity(headers) { // NON-VACUITY BREAK: drop lane isolation'
+test_file = "crates/thalamus-module/tests/support/codex_conformance.rs"
+runner = "nextest"
+package = "thalamus-module"
+target = "--test credential_wire_vectors"
+features = ["codex-conformance"]
+ignored = "only"
+select = "expected"
+expect_red = ["real_daemon_tests::codex_conformance::real_codex_gateway_conformance"]
+timeout_s = 900
+build_timeout_s = 1800
+
+[[control]]
 id = "codex-live-thread-holder-is-never-taken-over"
 guards = "Only a thread whose registration has ended may be bound by a new registration; a live holder keeps its thread."
 file = "crates/thalamus-core/src/upstream_credential/registry.rs"

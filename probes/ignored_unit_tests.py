@@ -82,6 +82,15 @@ LOCAL_HOST_BINARY = {
     # fake gateway to a loopback fake backend; registration before spawn, the Codex CLI
     # identity pair and x-ck-instance on every request. No operator auth or quota.
     "thalamus-harness-codex gateway::tests::live::real_codex_through_a_fake_gateway",
+    # Run via probes/codex/run_conformance.sh: the module integration test starts
+    # a private daemon, the shipping gateway and fake vault, router and ChatGPT.
+    # THALAMUS_CODEX_BIN names Codex 0.144.0; THALAMUS_CODEX_DRIVER_BIN names this
+    # built test executable; THALAMUS_SUBCONSCIOUS_ROOT is the pinned daemon source.
+    # The driver receives THALAMUS_CODEX_OBSERVER_PORT (wire recorder),
+    # THALAMUS_CODEX_BRIDGE_PORT (attested management), THALAMUS_CODEX_GATEWAY_PORT
+    # (actual proxy), and THALAMUS_CODEX_EVIDENCE (private evidence directory).
+    # python3 must be on PATH. Upstreams are loopback fakes; no account is used.
+    "thalamus-harness-codex runner::conformance::real_codex_gateway_conformance_driver",
     # Claude Code at /opt/homebrew/bin/claude (2.1.291) and Node: record dummy-key
     # requests with new empty HOME/config directories and a private Thalamus plugin
     # copy against fake_provider.mjs. THALAMUS_NODE_BIN optionally names Node.

@@ -18,6 +18,14 @@ use subc_protocol::{
     Principal,
 };
 
+#[path = "../../tests/support/codex_conformance.rs"]
+mod codex_conformance;
+
+#[test]
+fn codex_startup_rejects_unsafe_configuration_before_opening_a_listener() {
+    let executable = ckdev_binary(env!("CARGO_BIN_EXE_ck-thalamus"));
+    codex_conformance::assert_unsafe_startup_refused(executable);
+}
 #[path = "../../tests/common/mod.rs"]
 mod common;
 #[path = "../../tests/support/pinned_daemon.rs"]
@@ -34,7 +42,7 @@ struct FixtureService {
 #[async_trait]
 impl ModuleHandler for FixtureService {
     async fn on_bind(&self, req: &RouteBindRequest) -> BindDecision {
-        if matches!(req.principal.as_ref(),Some(Principal::Reserved {module_id}) if module_id == "thalamus")
+        if matches!(req.principal.as_ref(),Some(Principal::Reserved {module_id}) if module_id == "thalamus" || (module_id == "thalamus-harness" && std::env::var_os("CREDENTIAL_CODEX_CONFORMANCE").is_some()))
         {
             self.principal_routes
                 .lock()
@@ -45,6 +53,12 @@ impl ModuleHandler for FixtureService {
     }
     async fn on_hello_ack(&self, _: &subc_protocol::ModuleHelloAckBody) {
         if self.role == "thalamus-harness" {
+            if std::env::var_os("CREDENTIAL_CODEX_CONFORMANCE").is_some() {
+                let connection = self.connection.clone();
+                let rig = self.result.parent().unwrap().to_owned();
+                tokio::spawn(codex_conformance::bridge(connection, rig));
+                return;
+            }
             let connection = self.connection.clone();
             let result = self.result.clone();
             let scenario = tokio::spawn(async move {
@@ -147,12 +161,17 @@ async fn credential_fixture_module() {
     };
     let rig = PathBuf::from(std::env::var_os("CREDENTIAL_FIXTURE_RIG").unwrap());
     let connection = rig.join("runtime/subc-connection.json");
+    let vault = FakeVault::default();
+    if std::env::var_os("CREDENTIAL_CODEX_CONFORMANCE").is_some() {
+        vault.codex.store(true, Ordering::SeqCst);
+        vault.bump_on_report.store(true, Ordering::SeqCst);
+    }
     serve_with(
         &connection,
         manifest(&role),
         FixtureService {
             role,
-            vault: FakeVault::default(),
+            vault,
             routing: FakeRouting::default(),
             result: rig.join("complete"),
             connection: connection.clone(),
@@ -464,7 +483,20 @@ async fn codex_live_scenarios(connection: &Path, rig: &Path) {
         .contains(SECRET));
 }
 async fn live_call(connection: &Path, rig: &Path, module: &str, body: Value) -> Value {
-    let identity = upstream_credential::AttestedIdentity::from_environment().unwrap();
+    // Calls the fake modules' test-only `test.*` methods as whichever reserved module
+    // this fixture runs as. `AttestedIdentity` accepts only the gateway (`thalamus`),
+    // but the Codex conformance fixture runs as `thalamus-harness`, so read the
+    // daemon-stamped id and the cached launch nonce directly.
+    let module_id = std::env::var("SUBC_MODULE_ID").unwrap();
+    assert!(matches!(
+        module_id.as_str(),
+        "thalamus" | "thalamus-harness"
+    ));
+    let nonce = subc_os::launch_nonce()
+        .unwrap()
+        .expect("supervised fixture has a launch nonce")
+        .value()
+        .to_owned();
     let consumer = subc_client_rs::SubcConsumer::connect(
         connection,
         subc_client_rs::ConsumerOptions::default(),
@@ -473,8 +505,8 @@ async fn live_call(connection: &Path, rig: &Path, module: &str, body: Value) -> 
     .unwrap();
     let options = subc_client_rs::CallOptions {
         consumer_identity: Some(subc_client_rs::ConsumerIdentity {
-            module_id: identity.module_id,
-            launch_nonce: identity.nonce,
+            module_id,
+            launch_nonce: nonce,
         }),
         ..Default::default()
     };
@@ -520,6 +552,13 @@ impl Drop for Daemon {
 }
 
 fn start_credential_daemon(gateway: bool) -> (Daemon, PathBuf) {
+    start_credential_daemon_with_codex(gateway, None)
+}
+
+fn start_credential_daemon_with_codex(
+    gateway: bool,
+    codex_upstream: Option<u16>,
+) -> (Daemon, PathBuf) {
     let root = pinned_daemon::subconscious_root();
     let actual = std::process::Command::new("git")
         .args(["-C", root.to_str().unwrap(), "rev-parse", "HEAD"])
@@ -586,6 +625,15 @@ fn start_credential_daemon(gateway: bool) -> (Daemon, PathBuf) {
         modules.insert("thalamus-harness".into(), json!({"program":wrapper,"reserved":true,"args":[],"env":{"CREDENTIAL_FIXTURE_ROLE":"thalamus-harness","CREDENTIAL_FIXTURE_RIG":rig}}));
         let executable = ckdev_binary(env!("CARGO_BIN_EXE_ck-thalamus"));
         modules.insert("thalamus".into(),json!({"program":executable,"reserved":true,"args":[],"env":{"AIPROXY_UPSTREAM_CREDENTIALS":"1","AIPROXY_UPSTREAM_HTTP":"127.0.0.1:9","AIPROXY_TRANSFORM_TARGET":"","AIPROXY_LISTEN":"127.0.0.1:0","AIPROXY_STATE_DIR":rig.join("gateway/aiproxy-state"),"AIPROXY_CAPTURE_DIR":rig.join("gateway/captures")}}));
+    }
+    if let Some(port) = codex_upstream {
+        for role in ["claustrum", "prefrontal-routing", "thalamus-harness"] {
+            modules.get_mut(role).unwrap()["env"]["CREDENTIAL_CODEX_CONFORMANCE"] = json!("1");
+        }
+        let env = &mut modules.get_mut("thalamus").unwrap()["env"];
+        env["AIPROXY_CODEX"] = json!("1");
+        env["AIPROXY_CHATGPT_UPSTREAM_HTTP"] = json!(format!("http://127.0.0.1:{port}"));
+        env["AIPROXY_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS"] = json!("2");
     }
     std::fs::write(
         rig.join("config/cortexkit/subc.jsonc"),

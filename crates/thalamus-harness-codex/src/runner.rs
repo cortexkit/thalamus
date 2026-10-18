@@ -37,6 +37,8 @@ use thalamus_harness::{
 use tokio::sync::broadcast;
 
 mod adapter;
+#[cfg(test)]
+mod conformance;
 mod delivery;
 #[cfg(test)]
 mod fake;

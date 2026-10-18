@@ -21,6 +21,8 @@ pub const OPS: [&str; 5] = [
     "instance.unregister",
     "instance.bind_thread",
 ];
+#[path = "codex_config.rs"]
+pub mod config;
 const OWNER: &str = "reserved:thalamus-harness";
 
 #[derive(Deserialize)]
@@ -252,7 +254,9 @@ pub async fn manage(
     }
 }
 
-pub async fn connect(config: ClientConfig) -> Result<Arc<GatewayCredentials>, CredentialError> {
+pub async fn connect(
+    config: ClientConfig,
+) -> Result<(Arc<GatewayCredentials>, Arc<policy::CodexClient>), CredentialError> {
     let timeout = config.header_timeout_ms;
     let clients = CredentialClients::connect(config).await?;
     let registry = Arc::new(MemoryInstanceRegistry::new(RegistryServices {
@@ -263,13 +267,17 @@ pub async fn connect(config: ClientConfig) -> Result<Arc<GatewayCredentials>, Cr
         header_timeout_ms: timeout,
     }));
     registry.install_codex_source(clients.codex.clone());
-    Ok(Arc::new(GatewayCredentials {
-        registry,
-        dispatch: Arc::new(Dispatches {
-            routing: clients.routing.clone(),
-            _clients: Some(clients),
+    let codex = clients.codex.clone();
+    Ok((
+        Arc::new(GatewayCredentials {
+            registry,
+            dispatch: Arc::new(Dispatches {
+                routing: clients.routing.clone(),
+                _clients: Some(clients),
+            }),
         }),
-    }))
+        codex,
+    ))
 }
 
 pub struct Dispatches {

@@ -6,6 +6,7 @@ pub(super) fn token(account: &str, version: u64) -> String {
     let payload = match account {
         "a" => "eyJjaGF0Z3B0X2FjY291bnRfaWQiOiJhIn0",
         "b" => "eyJjaGF0Z3B0X2FjY291bnRfaWQiOiJiIn0",
+        "c" => "eyJjaGF0Z3B0X2FjY291bnRfaWQiOiJjIn0",
         _ => "eyJjaGF0Z3B0X2FjY291bnRfaWQiOiJyZXBsYWNlbWVudCJ9",
     };
     format!("e30.{payload}.{SECRET}-v{version}")
@@ -22,7 +23,16 @@ pub(super) fn listing() -> Value {
     inactive["state"] = json!("revoked");
     let mut no_read = row("no-read", "no-read");
     no_read["operations"] = json!(["list"]);
-    json!({"result":{"credentials":[row("chatgpt-a","a"),row("chatgpt-a-alias","a"),row("chatgpt-b","b"),row("missing",""),wrong_provider,wrong_auth,wrong_category,inactive,no_read],"view":"codex-view","grant_tuples":[]}})
+    let mut listing = json!({"result":{"credentials":[row("chatgpt-a","a"),row("chatgpt-a-alias","a"),row("chatgpt-b","b"),row("missing",""),wrong_provider,wrong_auth,wrong_category,inactive,no_read],"view":"codex-view","grant_tuples":[]}});
+    if std::env::var_os("CREDENTIAL_CODEX_CONFORMANCE").is_some() {
+        // A permanent plan refusal walls one account; two healthy alternatives
+        // are still needed to exercise the later first-request limit switch.
+        listing["result"]["credentials"]
+            .as_array_mut()
+            .unwrap()
+            .push(row("chatgpt-c", "c"));
+    }
+    listing
 }
 struct Listing(Arc<FakeVault>);
 #[async_trait]

@@ -377,6 +377,7 @@ fn default_state_dir(module_id: &str) -> PathBuf {
 }
 
 struct ModuleConfig {
+    codex: upstream_credential::gateway::config::CodexConfig,
     upstream_credentials: bool,
     connection_file_path: PathBuf,
     module_id: String,
@@ -438,6 +439,18 @@ impl ModuleConfig {
             .filter(|&v| v > 0)
             .unwrap_or(thalamus_core::proxy::DEFAULT_CONTEXT_LIMIT_TOKENS);
         Ok(Self {
+            codex: {
+                let codex = upstream_credential::gateway::config::CodexConfig::from_env()
+                    .map_err(|reason| ModuleError::Message(reason.into()))?;
+                if codex.enabled
+                    && std::env::var("AIPROXY_UPSTREAM_CREDENTIALS").as_deref() != Ok("1")
+                {
+                    return Err(ModuleError::Message(
+                        "codex_requires_upstream_credentials".into(),
+                    ));
+                }
+                codex
+            },
             upstream_credentials: std::env::var("AIPROXY_UPSTREAM_CREDENTIALS")
                 .is_ok_and(|value| value == "1"),
             connection_file_path,
@@ -569,6 +582,7 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
     let upstream_client = build_upstream_client(&upstream);
     let upstream_unavailable_reason = upstream_client.unavailable_reason();
     let credential_slot = Arc::new(std::sync::RwLock::new(None));
+    let codex_slot = thalamus_core::proxy::empty_codex_route_slot();
     let plugin_auth =
         thalamus_core::plugin_auth::PluginAuth::create(&config.state_dir).map_err(|e| {
             record_and_wrap(&failure, format!("publish private plugin credential: {e}"))
@@ -602,7 +616,7 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
         reduce_sink: Arc::clone(&reduce_sink_slot),
         reduce_stats: Arc::clone(&reduce_stats),
         ingress_allocator: Arc::clone(&ingress_allocator),
-        codex: thalamus_core::proxy::empty_codex_route_slot(),
+        codex: codex_slot.clone(),
     };
     let proxy_task = tokio::spawn(async move {
         if let Err(e) = run_listener(listener, proxy_state).await {
@@ -632,6 +646,9 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
     });
 
     let status = Arc::new(StatusView {
+        codex_enabled: config.codex.enabled,
+        codex_route: codex_slot,
+        codex_client: Default::default(),
         credentials: credential_slot,
         upstream_unavailable_reason,
         listen: config.listen.clone(),
@@ -840,6 +857,9 @@ impl ManagementCallers {
 }
 
 struct StatusView {
+    codex_enabled: bool,
+    codex_route: thalamus_core::proxy::codex::CodexRouteSlot,
+    codex_client: std::sync::RwLock<Option<Arc<upstream_credential::policy::CodexClient>>>,
     credentials:
         Arc<std::sync::RwLock<Option<Arc<thalamus_core::upstream_credential::GatewayCredentials>>>>,
     /// Missing usable CA certificates in the platform's native store block upstream
@@ -1199,6 +1219,7 @@ impl StatusView {
         let management = self.management_callers();
         json!({
             "upstream_credentials": if self.credentials.read().is_ok_and(|slot| slot.is_some()) { "verified_native_shape" } else { "disabled_or_unavailable" },
+            "codex": {"enabled": self.codex_enabled},
             "management_requests": management.requests,
             "management_callers": management.callers,
             "listen": self.listen,
@@ -1401,7 +1422,17 @@ where
             header_timeout_ms: timeout,
         };
         match upstream_credential::gateway::connect(client_config).await {
-            Ok(gateway) => *status.credentials.write().unwrap() = Some(gateway),
+            Ok((gateway, codex)) => {
+                if config.codex.enabled {
+                    *status.codex_route.write().unwrap() =
+                        Some(Arc::new(thalamus_core::proxy::codex::CodexRoute::new(
+                            config.codex.upstream.clone(),
+                            Some(codex.clone()),
+                        )));
+                    *status.codex_client.write().unwrap() = Some(codex);
+                }
+                *status.credentials.write().unwrap() = Some(gateway);
+            }
             Err(_) => {
                 tracing::warn!("upstream credential clients unavailable; module launches refused")
             }
@@ -2593,7 +2624,19 @@ async fn handle_status_request_with_principal(
                 }
             }
         }
-        PROXY_STATUS_OP => status.snapshot(),
+        PROXY_STATUS_OP => {
+            let mut snapshot = status.snapshot();
+            let client = status
+                .codex_client
+                .read()
+                .ok()
+                .and_then(|slot| slot.clone());
+            snapshot["codex"]["status"] = match client {
+                Some(client) => client.status().await,
+                None => serde_json::Value::Null,
+            };
+            snapshot
+        }
         SESSION_RESOLVE_OP => match resolve_session(status, &request.params) {
             Ok(v) => v,
             Err(msg) => {
@@ -3014,6 +3057,9 @@ mod tests {
     pub(super) fn status_with_storage(storage: Option<StoreBootReport>) -> StatusView {
         let dir = thalamus_core::test_scratch_dir("health");
         StatusView {
+            codex_enabled: false,
+            codex_route: thalamus_core::proxy::empty_codex_route_slot(),
+            codex_client: Default::default(),
             credentials: Arc::new(std::sync::RwLock::new(None)),
             upstream_unavailable_reason: None,
             listen: "127.0.0.1:0".into(),
@@ -3092,6 +3138,53 @@ mod tests {
         .unwrap();
         assert!(handle_frame(frame, &writer, status).await.unwrap());
         replies.recv().await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn codex_proxy_status_includes_only_sanitized_client_metadata() {
+        const SENTINEL: &str = "synthetic-g1b-secret-never-record-this";
+        struct Listing;
+        #[async_trait::async_trait]
+        impl upstream_credential::routing::RoutingTransport for Listing {
+            async fn call(
+                &self,
+                _: Vec<u8>,
+            ) -> Result<serde_json::Value, thalamus_core::upstream_credential::CredentialError>
+            {
+                Ok(
+                    json!({"result":{"credentials":[{"id":"chatgpt-a","account_id":"a","categories":["openai-native"],"provider_ids":["openai"],"auth_method":"chatgpt","plan_tier":"pro","state":"active","record_version":1,"operations":["read"],"secret_extra":SENTINEL,"refresh_token":SENTINEL}],"view":"test"}}),
+                )
+            }
+        }
+        let root = thalamus_core::test_scratch_dir("codex-status-sanitized");
+        let clock = Arc::new(upstream_credential::WallClock);
+        let vault = Arc::new(upstream_credential::vault::VaultClient::new(
+            Arc::new(cortexkit_claustrum_client::ClaustrumCredentialResolver::with_live_consumer_identity(root.join("unused-connection"), root.clone(), "thalamus".into())),
+            clock.clone(), false, 120000,
+        ).with_codex_listing(Arc::new(Listing)));
+        let routing = Arc::new(
+            upstream_credential::routing::RoutingClient::new(
+                Arc::new(Listing),
+                vault.clone(),
+                clock.clone(),
+                root.join("bindings.json"),
+            )
+            .unwrap(),
+        );
+        let mut view = status_with_storage(None);
+        view.codex_enabled = true;
+        *view.codex_client.write().unwrap() = Some(Arc::new(
+            upstream_credential::policy::CodexClient::new(vault, routing, clock, 120000),
+        ));
+        let reply = management_frame(&Arc::new(view), 3, json!({"method":"proxy.status"})).await;
+        let snapshot: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(snapshot["result"]["codex"]["enabled"], true);
+        assert_eq!(snapshot["result"]["codex"]["status"]["roster_size"], 1);
+        assert_eq!(
+            snapshot["result"]["codex"]["status"]["accounts"][0]["plan_tier"],
+            "pro"
+        );
+        assert!(!String::from_utf8_lossy(&reply.body).contains(SENTINEL));
     }
 
     #[cfg(not(feature = "replay-harness"))]
@@ -3258,6 +3351,7 @@ mod tests {
     fn test_config(label: &str) -> ModuleConfig {
         let state_dir = thalamus_core::test_scratch_dir(&format!("config-{label}"));
         ModuleConfig {
+            codex: Default::default(),
             upstream_credentials: false,
             connection_file_path: PathBuf::from("/tmp/subc.json"),
             module_id: "thalamus".into(),

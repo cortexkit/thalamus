@@ -17,6 +17,9 @@ replay-harness = []
 # Separate Tokio runtimes cannot contain a blocking-task stack overflow, which
 # aborts the process. Keep that experiment opt-in rather than a regression gate.
 split-spike = []
+# Local-only: builds the real-Codex gateway conformance test, which needs Codex 0.144.0
+# on this Mac. probes/codex/run_conformance.sh enables it; normal gates never build it.
+codex-conformance = []
 
 [dependencies]
 thalamus-core = { path = "../thalamus-core" }

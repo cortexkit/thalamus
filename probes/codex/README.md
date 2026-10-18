@@ -96,3 +96,80 @@ python3 probes/codex/chatgpt_gateway.py analyze probes/codex/scratch/gw-in-git \
 Scenarios: `sealed` (exact harness launch: turn, tool follow-up, manual compact, next turn), `client-codex-cli` (only `clientInfo.name=codex_cli_rs`), `env-originator` (only `CODEX_INTERNAL_ORIGINATOR_OVERRIDE`), `instance-header` (provider `env_http_headers` carrying a launch token), `auto-compact-local` (pre-turn, mid-turn and manual compaction with the custom provider name), `remote-v2` (the same with provider name `OpenAI`) and `refusals` (usage-limit 429, gateway 503, 401 and throttle answers). Expect 33 HTTP requests and 7 managed hosts.
 
 Codex puts the git checkout around its working directory (remote URL, commit, dirty flag) into request metadata when a background lookup finishes in time, so the private-root location is an input: the two runs above measure inside and outside a checkout. `analyze` scrubs ports, private and checkout paths, the operator's user, home and host names, the OS version, the timezone, git remote/commit and UUIDs, then evaluates 25 named checks and exits nonzero if any measured fact no longer holds. Its JSON keeps every scrubbed request, including the raw body. The fake provider's `status` plan, added for the refusal scenario, is opt-in; `probe.py` scenarios do not use it.
+# Shipping gateway conformance (local macOS only)
+
+This is a separate test from the direct fake-provider probe. It runs Codex through
+the harness's sealed `HostLauncher` and `Runner`, a wire observer, the **shipping**
+`ck-thalamus` executable, and a fake ChatGPT Responses endpoint. A private daemon
+supervises the gateway and fake Claustrum/routing modules. The gateway and daemon
+are published with `ckdev_binary` before launch, never executed under a `ck-` name
+or from a build directory. There is no real account, real vault or provider quota.
+
+From the repository root, on a Mac with the pinned daemon source available:
+
+```sh
+export THALAMUS_SUBCONSCIOUS_ROOT=/absolute/path/to/private/subconscious-checkout
+# The subconscious checkout must have no local changes, with HEAD at the daemon
+# revision recorded in this Thalamus repository's Cargo.toml metadata table.
+bash probes/codex/run_conformance.sh
+# Baseline green, then each of the three catalogue breaks, then restored green:
+bash probes/codex/run_conformance.sh mutate
+```
+
+The script resolves Codex at `$(command -v codex)`, verifies **exactly**
+`codex-cli 0.144.0` and refuses other versions before starting the rig. It builds
+the harness test driver and passes its artifact path as
+`THALAMUS_CODEX_DRIVER_BIN`; the integration test stages that executable too.
+`python3` must be on PATH; the mutation command requires Python 3.11+ for the
+standard-library TOML reader. The exact ignored integration test is:
+
+```sh
+THALAMUS_CODEX_BIN="$(command -v codex)" \
+THALAMUS_CODEX_DRIVER_BIN=/absolute/path/to/built/thalamus_harness_codex-libtest \
+cargo test --locked -p thalamus-module --test credential_wire_vectors \
+  real_daemon_tests::codex_conformance::real_codex_gateway_conformance \
+  -- --ignored --exact --nocapture
+```
+
+The integration test supplies the driver's private observer, management-bridge and
+gateway ports and its evidence directory. It checks ordinary turns, a real builtin
+tool-call follow-up, manual **local** compaction and its replacement history,
+registration/admission and request-gate refusals, credential failures, a relayed
+`usage_not_included` plan error after ciphertext, a single
+fresh-token retry, and limit switching before versus after reasoning ciphertext.
+Vault outage/freshness/account faults are injected at a forced 401 reread, after
+the warm lease was evicted. No production account refresh is attempted.
+
+The observer records incoming Codex bytes before fault injection; the fake backend
+compares every forwarded body to the actual gateway input as bytes, not parsed
+JSON. It compares the exact ordered passthrough header name/value list, including
+duplicate values, except the specified transport removals and credential
+replacements. It separately verifies exactly one valid account bearer and account
+header; changed passthrough ordering is a failure, not normalized away.
+Backend authorization is validated **in memory**, then redacted before writing
+`upstream.jsonl`. SSE responses come from the fake backend, not the observer.
+
+Gateway captures, decisions, daemon/module logs, Codex private roots, observed
+requests and `proxy.status` are scanned for the planted secret. The test requires
+an active daemon log, checks every owned Codex identity is gone after stop,
+checks the operator's Codex config/auth file digests are unchanged, and refuses
+port 9999. No connection to that port is made. The test prints private evidence
+paths; the script retains build/test and mutation logs under
+`.cortexkit/internal-docs/investigations/codex-gateway-conformance/` (not `target/`).
+
+The three `codex-conformance-*` catalogue rows are Mac-only. The mutation script
+requires a clean worktree and a green baseline, stages the live source before
+mutating, records a non-empty diff, installs EXIT/INT/TERM restoration traps,
+requires exactly the named test to fail, restores and touches the original, and
+records an empty diff. A compile error does not count as a red test.
+
+Production activation remains explicit: `AIPROXY_CODEX=1` requires
+`AIPROXY_UPSTREAM_CREDENTIALS=1`. The default is off. The production upstream is
+fixed to ChatGPT. `AIPROXY_CHATGPT_UPSTREAM_HTTP` is an offline-test override and
+accepts only `http://127.0.0.1:<port>` or `http://[::1]:<port>` (not port 9999).
+Unknown enablement values and unsafe overrides are named startup errors, even
+when the lane is disabled. `proxy.status.codex` reports enablement and sanitized
+client status, never credentials. This offline test does not prove that live
+ChatGPT accepts the exact Codex identity/body or that one subscription account
+can consume another account's reasoning ciphertext. Those need separate
+owner-authorized live checks; cross-account ciphertext replay remains refused.
