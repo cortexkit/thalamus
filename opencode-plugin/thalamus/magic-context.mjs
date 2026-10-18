@@ -28,10 +28,9 @@ export async function loadPinnedAdapter(binding, { openCodeClient, settings } = 
     transport: bridgeTransport(settings, binding),
     configPath: binding.config_path,
   });
-  // Reject older adapters that cannot record host observations or validate native
-  // cuts. MC b058b08e host-runner/bridge-adapter.ts:146-204,298-325 provides these
-  // APIs; host-runner/bridge-types.ts:27-37 keeps the constructor options unchanged.
-  for (const method of ["run", "isFallbackAdmissible", "recordProviderUsage", "recordHostFact", "receipt", "advanceNativeMarker", "onOutcome", "dispose"]) {
+  // MC's public bridge adapter at f76234b8 must support observations, native
+  // markers and session deletion before disposal. Reject any missing method.
+  for (const method of ["run", "isFallbackAdmissible", "recordProviderUsage", "recordHostFact", "receipt", "advanceNativeMarker", "onOutcome", "onSessionDeleted", "dispose"]) {
     if (typeof adapter?.[method] !== "function") {
       await adapter?.dispose?.();
       throw failure("magic_context_invalid_adapter");
@@ -111,6 +110,10 @@ export function magicContextLane(adapter, { now = () => performance.now(), openC
     // Evidence includes the exact sent messages, model and system/tool envelope.
     // A session's latest message.updated token counts alone cannot identify that request.
     recordProviderUsage: (sessionId, evidence) => adapter.recordProviderUsage(sessionId, evidence),
+    async onSessionDeleted(sessionId) {
+      await facts.drain();
+      await adapter.onSessionDeleted(sessionId);
+    },
     dispose: async () => { await facts.drain(); await adapter.dispose?.(); },
   };
 }

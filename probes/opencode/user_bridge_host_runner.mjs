@@ -17,6 +17,7 @@ export async function createBridgeAdapter(options) {
     receipt() { return undefined; },
     async advanceNativeMarker() { return { kind: "deferred", reason: "probe" }; },
     onOutcome() {},
+    async onSessionDeleted() {},
     async dispose() {},
   };
 }

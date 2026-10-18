@@ -1,13 +1,13 @@
 // Magic Context (MC) proves its replacement covers source history and fits the next
 // request, then writes OpenCode's compaction boundary; this plugin never writes its database.
-// Public contract at MC b058b08e: host-runner/bridge-types.ts:124-131 (marker inputs),
-// marker-envelope.ts:59-72 (material) and host-runner/bridge-adapter.ts:312-325, where
+// Public contract at MC f76234b8: host-runner/bridge-types.ts (marker inputs),
+// marker-envelope.ts (material) and host-runner/bridge-adapter.ts, where
 // MC counts the material itself and defers when it is absent or unusable.
-export const MAGIC_CONTEXT_REV = "b058b08e38099ff80c4076309d3ee5c50407be37";
-// Whether the pinned MC counts `material.unobserved_tools`. At b058b08e,
+export const MAGIC_CONTEXT_REV = "f76234b8b362d3f1ee10850f754020ab991d62e9";
+// Whether the pinned MC counts `material.unobserved_tools`. At f76234b8,
 // boundMarkerEnvelope (marker-envelope.ts:181-213) still prices only `system`
 // and visible `tools`, but the marker no longer relies on it alone for unobserved
-// tools: advanceNativeMarker (host-runner/bridge-adapter.ts:315-325) defers unless
+// tools: advanceNativeMarker (host-runner/bridge-adapter.ts) defers unless
 // qualifyingMarkerEnvelopeUpper (marker-envelope.ts:316-339) finds an upper bound
 // from the provider usage of an earlier successful request that had the same model,
 // the same sorted names of every sent tool (visible and unobserved,

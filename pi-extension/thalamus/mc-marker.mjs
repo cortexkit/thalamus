@@ -1,6 +1,6 @@
 // Pi's native compaction entry for a bridged session is written only through Magic Context's
-// Pi marker owner (MC b058b08e packages/pi-plugin/src/bridge-marker-pi.ts:30-150), which this
-// extension reaches through the adapter's `advanceNativeMarker` (bridge-adapter-pi.ts:274-284)
+// Pi marker owner (MC f76234b8 packages/pi-plugin/src/bridge-marker-pi.ts), which this
+// extension reaches through the adapter's `advanceNativeMarker` (bridge-adapter-pi.ts)
 // and which appends through this extension's journal owner (journal.mjs). Magic Context
 // rechecks every condition below under its writer lease; these checks keep the extension from
 // asking at all when the request's evidence is incomplete.
@@ -12,13 +12,13 @@ const plain = (value) => value !== null && typeof value === "object" && !Array.i
 /**
  * A request's final system strings and every tool it sends: exact definitions in `tools`
  * and, in `unobserved_tools`, the sorted unique names of sent tools whose definition is not
- * countable, never named in both (MC b058b08e marker-envelope.ts:53-73).
+ * countable, never named in both (MC f76234b8 marker-envelope.ts, MarkerEnvelope).
  *
- * At b058b08e Magic Context's Pi adapter has no reading that bounds an unobserved tool: it
- * does not use the material of a `provider_response` fact (bridge-adapter-pi.ts:254-273) and
- * its `recordProviderUsage` derives no envelope reading (bridge-adapter-pi.ts:310-333), so
- * fallback admission refuses such material (fallback-admissibility.ts:226-244) and the marker
- * waits. The names are still sent exactly, so a later adapter can count them.
+ * MC f76234b8 accepts provider_response facts with outcome "success" or explicit
+ * successful recordProviderUsage calls as token measurements. With complete material,
+ * an earlier measurement bounds the token cost of unobserved tool schemas for the
+ * same model, system strings, visible schemas and full tool-name set. Without that
+ * match MC leaves the native marker unchanged and refuses fallback admission.
  */
 export function completeMaterial(material) {
   if (!plain(material) || !Array.isArray(material.system) || !material.system.every((text) => typeof text === "string") ||

@@ -9668,3 +9668,59 @@ target = "--test credential_wire_vectors"
 select = "expected"
 expect_red = ["codex_tests::refreshable_payload_never_becomes_an_access_header"]
 expect_message = "assertion failed"
+
+[[control]]
+id = "opencode-mc-delete-call-required"
+guards = "Permanent deletion of a bridged OpenCode parent reaches its own MC adapter exactly once; hidden children have no MC binding."
+file = "opencode-plugin/thalamus/bridge.mjs"
+old = '        await lane.onSessionDeleted(sessionID);'
+new = '        // NON-VACUITY BREAK: omit MC conversation deletion'
+test_file = "opencode-plugin/thalamus/test/magic-context.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/magic-context.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["deleting a bridged OpenCode parent calls MC once and skips unbridged hidden children"]
+timeout_s = 30
+
+[[control]]
+id = "opencode-mc-delete-unbridged-refused"
+guards = "Deleting a non-bridged OpenCode session cannot borrow a different session's MC binding."
+file = "opencode-plugin/thalamus/bridge.mjs"
+old = '''  function sessionDeleted(sessionID) {
+    const state = sessions.get(sessionID);'''
+new = '''  function sessionDeleted(sessionID) {
+    const state = sessions.get(sessionID) ?? [...sessions.values()].find((entry) => entry.lane); // NON-VACUITY BREAK: borrow foreign binding'''
+test_file = "opencode-plugin/thalamus/test/magic-context.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/magic-context.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["deleting a non-bridged OpenCode session never calls MC for another binding"]
+timeout_s = 30
+
+[[control]]
+id = "pi-mc-delete-call-required"
+guards = "An explicit permanent Pi session deletion reaches its bound MC adapter once, rather than merely disposing it."
+file = "pi-extension/thalamus/bridge.mjs"
+old = '        await lane.onSessionDeleted(sessionID);'
+new = '        // NON-VACUITY BREAK: omit MC conversation deletion'
+test_file = "pi-extension/thalamus/test/magic-context.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "pi-extension/thalamus/test/magic-context.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["explicit Pi deletion calls MC exactly once for the bridged session"]
+timeout_s = 30
+
+[[control]]
+id = "pi-mc-delete-unbridged-refused"
+guards = "An explicit deletion for a non-bridged Pi session cannot use a different session's MC binding."
+file = "pi-extension/thalamus/bridge.mjs"
+old = '''  function sessionDeleted(sessionID) {
+    const state = sessions.get(sessionID);'''
+new = '''  function sessionDeleted(sessionID) {
+    const state = sessions.get(sessionID) ?? [...sessions.values()].find((entry) => entry.lane); // NON-VACUITY BREAK: borrow foreign binding'''
+test_file = "pi-extension/thalamus/test/magic-context.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "pi-extension/thalamus/test/magic-context.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["explicit Pi deletion never calls MC for a non-bridged session"]
+timeout_s = 30

@@ -1036,7 +1036,7 @@ fn magic_context_configuration_defaults_off_and_requires_explicit_paths() {
 }
 
 #[test]
-#[ignore = "local-only: real OpenCode, MC b058b08e plus staged checksum/daemon, harness/scope fixtures and v102 scratch store"]
+#[ignore = "local-only: real OpenCode, MC f76234b8 plus staged checksum/daemon, harness/scope fixtures and v102 scratch store"]
 fn real_opencode_magic_context_lane() {
     for variable in [
         "THALAMUS_OPENCODE_BIN",

@@ -238,7 +238,7 @@ remaining expectations concern the record MC's adapter keeps of each step, and t
 record is kept by MC's public adapter, which this plugin loads rather than
 reimplements. The MC tests below, under
 `packages/plugin/src/hooks/magic-context/host-runner/` at MC commit
-`b058b08e38099ff80c4076309d3ee5c50407be37`,
+`f76234b8b362d3f1ee10850f754020ab991d62e9`,
 cover those expectations:
 
 | Obligation | MC source test |
@@ -285,47 +285,49 @@ has authorized, listing the harness module as allowed to carry calls to MC. MC
 refuses the relay without it.
 Only the model is fake. No paid provider or operator state is used.
 
-MC supplies both inputs for its b058b08e pin, already staged and signed by its
-own staging helper: the test build `ckdev-mc.b058b08e` (`ck-mc 0.49.10 (b058b08e…)`)
-and its `context.db` fixture `ckdev-mc.b058b08e.context-v102.db`, which MC's own
-migrations at that revision brought to context migration 102. MC's bridge opens
-only a store at exactly that migration and this plugin never lets it migrate, so
-an older fixture cannot be used. `MC_SUPPLIED` is the directory MC staged them in
-and `MC_STAGE` a private staging directory. These are Mac commands, not part of
-the Linux gate:
+Build Magic Context (MC) 0.49.11 at `f76234b8b362d3f1ee10850f754020ab991d62e9`
+in a private clone of the read-only `CortexKit-scratch/pins/magic-context-f76234b8`
+checkout named in the commands below. The Mac needs `ckdev-mc` from that build, not an earlier staged binary.
+The fixture must be at **context migration 102** (MC's
+`packages/plugin/src/features/magic-context/storage-db.ts`,
+`LATEST_SUPPORTED_VERSION`). The MC-supplied v102 fixture with digest
+`fedd8cbe8ed1efc6eab01bfe18bd2b2eca7a7ea0558cddb6a37a3643f951b804` remains
+usable. MC's pinned `docs/integrations/host-runner.md` describes copying a fixture
+into scratch, but its example still names the older schema-100 fixture; that
+example is not compatible with this bridge's exact-version check. Never use a
+live store or let this plugin migrate one.
+
+These are **Mac commands**, not part of the Linux gate:
 
 ```sh
-MC_SUPPLIED=/Users/sampleuser/Work/Projects/CortexKit-scratch/mc-b058b08e
 MC_STAGE="$(mktemp -d)" && chmod 700 "$MC_STAGE"
-cp "$MC_SUPPLIED/ckdev-mc.b058b08e" "$MC_STAGE/ckdev-mc"
-cp "$MC_SUPPLIED/ckdev-mc.b058b08e.context-v102.db" "$MC_STAGE/context-v102.db"
-"$MC_STAGE/ckdev-mc" --version
-(cd "$MC_STAGE" && shasum -a 256 ckdev-mc context-v102.db > SHA256SUMS && cat SHA256SUMS)
-# The plugin loads MC's public host-runner export from a built checkout at the
-# same commit. The pinned checkout is read-only, so build a private clone of it.
 MC_ROOT="$MC_STAGE/magic-context"
-git clone --quiet /Users/sampleuser/Work/Projects/CortexKit-scratch/pins/magic-context-b058b08e "$MC_ROOT"
-git -C "$MC_ROOT" checkout --quiet --detach b058b08e38099ff80c4076309d3ee5c50407be37
-test "$(git -C "$MC_ROOT" rev-parse HEAD)" = b058b08e38099ff80c4076309d3ee5c50407be37
+git clone --quiet /Users/sampleuser/Work/Projects/CortexKit-scratch/pins/magic-context-f76234b8 "$MC_ROOT"
+git -C "$MC_ROOT" checkout --quiet --detach f76234b8b362d3f1ee10850f754020ab991d62e9
+test "$(git -C "$MC_ROOT" rev-parse HEAD)" = f76234b8b362d3f1ee10850f754020ab991d62e9
+# Capture Cargo's executable path, independent of its configured target directory.
+MC_BUILT="$(cd "$MC_ROOT" && RUSTC_WRAPPER= CARGO_BUILD_RUSTC_WRAPPER= cargo build --release --locked -p mc-module --bin ck-mc --message-format=json | python3 -c 'import sys,json; print(next(m["executable"] for m in map(json.loads,sys.stdin) if m.get("reason")=="compiler-artifact" and m.get("executable") and m["target"]["name"]=="ck-mc"))')"
 (cd "$MC_ROOT" && bun install --frozen-lockfile && bun run --cwd packages/plugin build)
-# The probe seeds a memory with MC's own project-identity and hash helpers, loaded
-# from dist/fixture-helpers next to host-runner.js. MC's normal build does not
-# produce them, so build them separately.
+# MC's staging helper copies and signs the executable under a development name.
+MC_DEV="$(cd "$MC_ROOT" && bun packages/e2e-tests/scripts/stage-executable.ts "$MC_BUILT" ckdev-mc.f76234b8 ck-mc)"
+cp "$MC_DEV" "$MC_STAGE/ckdev-mc"
+cp <MC-supplied-context-v102.db> "$MC_STAGE/context-v102.db"
+"$MC_STAGE/ckdev-mc" --version  # must report 0.49.11 and f76234b8
+(cd "$MC_STAGE" && shasum -a 256 ckdev-mc context-v102.db > SHA256SUMS && cat SHA256SUMS)
+# The probe seeds memory with MC's own identity and hash helpers. The normal
+# plugin build does not produce these fixture-only exports.
 (cd "$MC_ROOT/packages/plugin" &&
   bun build src/features/magic-context/memory/project-identity.ts --outfile dist/fixture-helpers/project-identity.js --target node &&
   bun build src/features/magic-context/memory/normalize-hash.ts --outfile dist/fixture-helpers/normalize-hash.js --target node)
 ```
 
-`--version` must name `b058b08e`. The test never computes its own expected
-checksums. The binary's digest recorded when MC staged it is supplied as
-`THALAMUS_MC_SHA256`:
-`a1402cee0fed2be755a14bf279b93046d5c0c3b9c6b279d167a9caee5d164489`. The probe
-pins the fixture digest
-`fedd8cbe8ed1efc6eab01bfe18bd2b2eca7a7ea0558cddb6a37a3643f951b804`, which
-`THALAMUS_MC_CONTEXT_FIXTURE_SHA256` overrides only for a different MC-staged
-fixture. The probe copies the fixture into private scratch and checks there that
-its context migration is exactly 102 before MC starts. The staged copy is never
-opened: MC migrates any store it opens. No MC test build is bundled here.
+Record the copied `$MC_STAGE/ckdev-mc` binary's SHA-256 from the `shasum` staging
+command above and supply it as
+`THALAMUS_MC_SHA256`; no binary digest from an earlier pin is valid. The probe
+never computes its own expected checksums. The fixture digest above is the
+default; `THALAMUS_MC_CONTEXT_FIXTURE_SHA256` overrides it only for another
+MC-supplied v102 fixture with an independently recorded digest. The probe copies
+the fixture to private scratch and verifies migration 102 before MC starts.
 
 Build the daemon from the pin into **this worktree's** build directory, and build
 the module and scope-owner fixture. Capture Cargo's actual paths rather than
@@ -335,7 +337,7 @@ assuming its configured target directory:
 export THALAMUS_SUBCONSCIOUS_ROOT=<subconscious checkout at the pinned test-daemon commit>
 export THALAMUS_MC_HOST_RUNNER="$MC_ROOT/packages/plugin/dist/host-runner.js"
 export THALAMUS_MC_BIN="$MC_STAGE/ckdev-mc"
-export THALAMUS_MC_SHA256=a1402cee0fed2be755a14bf279b93046d5c0c3b9c6b279d167a9caee5d164489
+export THALAMUS_MC_SHA256=<independently-recorded-f76234b8-staging-digest>
 export THALAMUS_MC_CONTEXT_FIXTURE="$MC_STAGE/context-v102.db"
 # The probe requires both digests in SHA256SUMS beside the fixture; write it
 # again here so it matches the staged files the test is about to check.
@@ -373,7 +375,7 @@ facts must name every tool the provider received, split between `tools` and
 `unobserved_tools`, with none missing and none extra. OpenCode's registered
 `invalid` tool is never sent, so it is never named. No compaction is applied in this flow, so
 it is not a crossing-fold proof and never exercises MC's usage-derived bound for
-unobserved tools. This run has not yet been recorded at the b058b08e pin.
+unobserved tools. This live flow has not yet been rerun against MC revision f76234b8.
 
 Deadline and abort controls suspend the real MC process mid-call; the module's
 real cancellation/deadline path is exercised. After resuming MC, the next model
@@ -558,3 +560,37 @@ The headless test submits all seven commands, checks zero provider calls, then
 checks the next genuine provider request excludes command/result bytes. Retained
 fake-only evidence is under `.cortexkit/internal-docs/research/mc-ui-live/`, outside
 regenerable build output. No paid provider or operator config is used.
+
+### Mac live rerun checklist after repinning
+
+After the staging/build and environment exports above, rerun all of these from
+this Thalamus worktree. They require real host executables and Mac process
+supervision, so run them on the Mac rather than in the editing sandbox:
+
+```sh
+# Real OpenCode 1 + real module + real MC, including deadline/abort recovery:
+cargo test --locked -p thalamus-harness-module --lib opencode::tests::real_opencode_magic_context_lane -- --ignored --exact --nocapture
+# User-started OpenCode bridge (fake MC/module by default):
+PATH="$(dirname "$THALAMUS_OPENCODE_BIN"):$PATH" python3 probes/opencode/user_bridge_live.py
+# Real Pi 1.3.0 host and recorded adapter/fake MC (not a real-MC Pi proof):
+THALAMUS_PI_BIN=<Pi-1.3.0-release-executable> python3 pi-extension/thalamus/test/live.py
+THALAMUS_PI_BIN=<Pi-1.3.0-release-executable> cargo test --locked -p thalamus-harness-module --lib opencode::tests::lanes::real_pi_magic_context_lane -- --ignored --exact --nocapture
+# Real OpenCode hidden children, fake MC and fake model:
+cargo test --locked -p thalamus-harness-module --lib opencode::tests::historian_live::real_opencode_historian_claim -- --ignored --exact --nocapture
+cargo test --locked -p thalamus-harness-module --lib opencode::tests::dreamer_live::real_opencode_dreamer_claim -- --ignored --exact --nocapture
+```
+
+A recovery provider send must carry MC-managed system guidance, or the turn must
+be refused. The live probe keeps that assertion for both deadline and abort;
+MC's retryable refusal after a failed relay call is never permission to send unmanaged history.
+
+### Conversation deletion
+
+For a bridged session, `session.deleted` calls the pinned adapter's
+`onSessionDeleted(sessionID)` once through its existing module relay binding,
+then disposes it. The event is fire-and-forget: an MC failure logs only
+`THALAMUS_MC_DELETE_FAILED` / `delete_failed`, never blocks OpenCode's delete and
+never opens a new admission for a repeated delete. Non-bridged sessions are not
+sent to MC. Historian and dreamer children bypass MC transformation and have no
+MC binding or step-provider state, so deleting the parent does not invent delete
+calls for them. Any independently bridged child must use its own binding.

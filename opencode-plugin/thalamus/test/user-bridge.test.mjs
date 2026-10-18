@@ -259,7 +259,7 @@ test("the relay carries the session token in the launch credential's Authorizati
   const files = await dataDir(t, { url: module.url, sessions: { [session]: {} } });
   const runner = join(files.root, "host-runner.mjs");
   await writeFile(runner, `export async function createBridgeAdapter(options) {
-    const base = { isFallbackAdmissible() { return {admissible:false}; }, recordProviderUsage() {}, recordHostFact() {}, receipt() {}, advanceNativeMarker() {}, onOutcome() {}, dispose() {} };
+    const base = { isFallbackAdmissible() { return {admissible:false}; }, recordProviderUsage() {}, recordHostFact() {}, receipt() {}, advanceNativeMarker() {}, onOutcome() {}, onSessionDeleted() {}, dispose() {} };
     return { ...base, async run({ messages }) {
       await options.transport.request("run", Buffer.from("{}"), { deadlineMs: Date.now() + 2000 });
       return { messages, kind: "ordinary" };

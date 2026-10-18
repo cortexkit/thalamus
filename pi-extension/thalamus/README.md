@@ -194,3 +194,28 @@ Stage **both** `pi-extension/thalamus/` and its sibling `pi-extension/mc-ui/`.
 The packaged `mc-ui/grammar.mjs` is byte-identical to the shared OpenCode grammar;
 a test enforces this and loads the extension from a temporary standalone layout
 without OpenCode files. Staging only `thalamus/` no longer suffices.
+
+## Permanent session deletion
+
+The MC adapter pin is `f76234b8b362d3f1ee10850f754020ab991d62e9` (0.49.11).
+Its `onSessionDeleted(sessionID)` removes only the bound conversation's
+step-provider state through the module relay. It is best-effort and non-blocking;
+a failure logs `THALAMUS_MC_DELETE_FAILED` with fixed reason `delete_failed`.
+Non-bridged sessions never call it.
+
+Pi 1.3.0 has no native session-deleted extension event. It offers `session_start`,
+`session_before_switch`/`session_switch`, `session_before_fork`/`session_fork`,
+`session_before_tree`/`session_tree` and `session_shutdown`. Shutdown (including
+reload) and session switching leave resumable sessions, so shutdown only disposes
+the adapter and releases its journal owner, never deletes MC conversation state.
+The explicit `bridge.sessionDeleted(sessionID)` seam is available for a permanent
+deletion signal: deletion reaches MC only when the harness module calls that
+seam. Module session-close wiring is not implemented. Historian/dreamer hidden
+host lanes are OpenCode-only; Pi has no such child sessions.
+
+The Pi `provider_response` fact and successful `recordProviderUsage` call now
+carry the final system strings, visible tool schemas and unobserved tool names
+captured at provider dispatch. MC can use an earlier successful provider token
+measurement with the same model, system strings, visible schemas and all tool
+names to bound the unobserved schemas' token cost. Failed, aborted, missing or
+mismatched measurements cannot authorize moving Pi's native compaction boundary.

@@ -9,7 +9,7 @@ const FIXTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/testdata/mc-relay-v1/relay-v1.json"
 );
-const SHA256: &str = "e01149344fbe2df85d0a78bf4d5b63edfb7c6ef5c4628926a48d68e25094aaad";
+const SHA256: &str = "e0e9c8b3ee8d25d58fb6d5a986275141f6ae007f13de0692d15d5e8d656e9e8c";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -58,6 +58,8 @@ fn action_owner(action: &Value) -> Result<&'static str, &'static str> {
         // The host reports how the carrying provider response ended. Only the
         // adapter's receipt store reads that report, and the step makes no module call.
         Some("delivery") => Ok("plugin carrying-request completion receipt"),
+        Some("delete") => Ok("adapter permanent conversation deletion"),
+        Some("step_deleted") => Ok("oracle confirms deleted conversation cannot step"),
         _ => Err("unhandled conformance action"),
     }
 }
@@ -89,6 +91,9 @@ async fn replay(case: &Case) -> (usize, usize) {
         .iter()
         .flat_map(|step| &step.exchanges)
         .map(|exchange| match exchange.delivery.as_str() {
+            "answer" if is_module_error(exchange) => {
+                Delivery::Module(exchange.answer_bytes.as_bytes().to_vec())
+            }
             "answer" => Delivery::Answer(exchange.answer_bytes.as_bytes().to_vec()),
             "transport" => Delivery::Lost,
             "timeout" => Delivery::Late(exchange.answer_bytes.as_bytes().to_vec()),
@@ -112,7 +117,11 @@ async fn replay(case: &Case) -> (usize, usize) {
         for exchange in &step.exchanges {
             assert!(matches!(
                 exchange.method.as_str(),
-                "transform.declare" | "compaction.setup" | "transform.hook" | "compaction.step"
+                "transform.declare"
+                    | "compaction.setup"
+                    | "transform.hook"
+                    | "compaction.step"
+                    | "compaction.delete"
             ));
             let id = exchanges.to_string();
             let deadline = Instant::now()
@@ -132,7 +141,11 @@ async fn replay(case: &Case) -> (usize, usize) {
             match exchange.delivery.as_str() {
                 "answer" => assert_eq!(
                     actual,
-                    Ok(Reply::Answer(exchange.answer_bytes.as_bytes().to_vec())),
+                    Ok(if is_module_error(exchange) {
+                        Reply::Module(exchange.answer_bytes.as_bytes().to_vec())
+                    } else {
+                        Reply::Answer(exchange.answer_bytes.as_bytes().to_vec())
+                    }),
                     "{} step {index}",
                     case.id
                 ),
@@ -159,7 +172,39 @@ async fn replay(case: &Case) -> (usize, usize) {
         "all exchanges consumed"
     );
     assert!(fake.opens.load(Ordering::SeqCst) > 0);
+    if case.id == "session-delete-idempotent-and-terminal-step" {
+        // Reuse the recorded declaration/setup bytes after the terminal step.
+        // This checks relay reuse, not MC's store transaction (recorded upstream).
+        let fresh = &case.steps[0].exchanges[..2];
+        for (i, exchange) in fresh.iter().enumerate() {
+            fake.script
+                .lock()
+                .unwrap()
+                .push_back(Delivery::Answer(exchange.answer_bytes.as_bytes().to_vec()));
+            let reply = session
+                .request(
+                    "session",
+                    &format!("fresh-{i}"),
+                    exchange.request_bytes.as_bytes().to_vec(),
+                    Instant::now() + Duration::from_secs(3),
+                )
+                .await;
+            assert_eq!(
+                reply,
+                Ok(Reply::Answer(exchange.answer_bytes.as_bytes().to_vec()))
+            );
+            assert_eq!(
+                fake.seen.lock().unwrap()[exchanges + i],
+                exchange.request_bytes.as_bytes()
+            );
+        }
+    }
     (case.steps.len(), exchanges)
+}
+
+fn is_module_error(exchange: &Exchange) -> bool {
+    serde_json::from_str::<Value>(&exchange.answer_bytes)
+        .is_ok_and(|answer| answer.get("oracle_error").is_some())
 }
 
 #[tokio::test]
@@ -184,7 +229,7 @@ async fn mc_vectors_replay_all_steps_and_exact_transport_bytes() {
         "unknown schemas are not replayable"
     );
     assert_eq!(vectors.generator["version"], 1);
-    assert_eq!(vectors.cases.len(), 10);
+    assert_eq!(vectors.cases.len(), 11);
     let mut steps = 0;
     let mut exchanges = 0;
     for case in &vectors.cases {
@@ -192,7 +237,7 @@ async fn mc_vectors_replay_all_steps_and_exact_transport_bytes() {
         steps += s;
         exchanges += e;
     }
-    assert_eq!((steps, exchanges), (64, 72));
+    assert_eq!((steps, exchanges), (69, 82));
 }
 
 #[test]

@@ -851,6 +851,7 @@ export async function createPiBridgeAdapter(options) {
     },
     completeRequest(id, requestId, response) { appendFileSync(file("completions.log"), JSON.stringify({ id, requestId, response }) + "\n"); },
     receipt() { return null; },
+    async onSessionDeleted() {},
     async dispose() {},
   };
 }

@@ -4,7 +4,7 @@
 // provider adapter built: pi-ai dist/api/openai-completions.js:186-191). That body is the one
 // the provider receives unless a later extension replaces it; in a bridged session this
 // extension is the only one registered. Magic Context uses this material to prove that a
-// history cut fits the next request (MC b058b08e marker-envelope.ts:53-73, MarkerEnvelope).
+// history cut fits the next request (MC f76234b8 marker-envelope.ts:53-73, MarkerEnvelope).
 
 const plain = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 const SYSTEM_ROLES = new Set(["system", "developer"]);

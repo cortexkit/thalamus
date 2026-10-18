@@ -2,9 +2,9 @@
 //! for byte through the HTTP relay endpoint the Pi extension calls and the real relay session
 //! behind it, with a fake Magic Context answering from the recorded bytes.
 //!
-//! `relay-pi-v1.json` (Magic Context commit b058b08e, unchanged since 47d03523) records every
+//! `relay-pi-v1.json` (Magic Context commit f76234b8) records every
 //! exchange its Pi bridge adapter made with the real ck-mc oracle: the exact request bytes
-//! ck-mc received and the exact answer bytes it sent. Unlike `relay-v1.json`, its six cases
+//! ck-mc received and the exact answer bytes it sent. Unlike `relay-v1.json`, its seven cases
 //! are one ordered session in one Magic Context store, so they replay in order through one
 //! relay session. The `expected` blocks describe the adapter's own results; the module is
 //! opaque transport and cannot see them, so they are classified here, not interpreted.
@@ -34,9 +34,9 @@ const FIXTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/testdata/mc-relay-pi-v1/relay-pi-v1.json"
 );
-const SHA256: &str = "2516c1de5137a011cd1fbc71ab1995e7f09575dc47e9e4f9f762cf21000baca1";
-const SIZE: usize = 52_628;
-const EXCHANGES: usize = 17;
+const SHA256: &str = "2bb78afbf8212af012e16cfd7eb41020457e07ee4630ec00e03a59e861522c8d";
+const SIZE: usize = 64_895;
+const EXCHANGES: usize = 25;
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -67,8 +67,8 @@ struct Exchange {
     delivery: String,
 }
 
-/// Who owns each recorded action. Only a `run` step (one model pass of Magic Context's Pi
-/// adapter) talks to Magic Context, so only it may carry exchanges; every other action is the
+/// Who owns each recorded action. A `run`, `delete` or `step_deleted` step talks to
+/// Magic Context; every other action is the
 /// adapter's local work or a control sent to the ck-mc test oracle that recorded the file.
 /// An unknown action is refused rather than treated as an empty exchange list.
 fn action_owner(action: &Value) -> Result<&'static str, &'static str> {
@@ -80,6 +80,8 @@ fn action_owner(action: &Value) -> Result<&'static str, &'static str> {
         Some("native_marker") => Ok("adapter native cut through its journal owner"),
         Some("fallback_check") => Ok("adapter fallback admission from its saved record"),
         Some("branch") => Ok("host journal /tree selection"),
+        Some("delete") => Ok("adapter permanent conversation deletion"),
+        Some("step_deleted") => Ok("oracle confirms deleted conversation cannot step"),
         _ => Err("unclassified relay-pi-v1 action"),
     }
 }
@@ -97,6 +99,7 @@ fn expected_keys(id: &str) -> Result<&'static [&'static str], &'static str> {
             "wire_sha256",
         ],
         "forked-session" => &["kind", "receipt", "wire_sha256"],
+        "session-delete-idempotent-and-terminal-step" => &["answer", "subsequent_step_error"],
         _ => return Err("unclassified relay-pi-v1 case"),
     })
 }
@@ -133,7 +136,8 @@ fn vectors() -> Vectors {
             "receipt-publish-and-complete",
             "native-cut-applied-and-recovered",
             "tree-branch-switch",
-            "forked-session"
+            "forked-session",
+            "session-delete-idempotent-and-terminal-step"
         ],
         "the cases are one ordered session; their order is part of the contract"
     );
@@ -155,8 +159,12 @@ fn vectors() -> Vectors {
         for step in &case.steps {
             action_owner(&step.action).expect("every action has an explicit owner");
             assert!(
-                step.exchanges.is_empty() || step.action["kind"] == "run",
-                "{}: a non-pass action carried Magic Context exchanges",
+                step.exchanges.is_empty()
+                    || matches!(
+                        step.action["kind"].as_str(),
+                        Some("run" | "delete" | "step_deleted")
+                    ),
+                "{}: a local action carried Magic Context exchanges",
                 case.id
             );
             for exchange in &step.exchanges {
@@ -167,6 +175,7 @@ fn vectors() -> Vectors {
                         | "state_sync"
                         | "transform.hook"
                         | "compaction.step"
+                        | "compaction.delete"
                 ));
                 assert!(matches!(exchange.delivery.as_str(), "answer" | "timeout"));
             }
@@ -484,7 +493,7 @@ async fn relay_pi_v1_replays_every_exchange_byte_for_byte() {
         root: root.path(),
     };
     let (mut exchanges, mut module_errors, mut timeouts) = (0, 0, 0);
-    // One relay session for all six cases, in file order: they share one Magic Context store.
+    // One relay session for all seven cases, in file order: they share one Magic Context store.
     for case in &vectors.cases {
         for (index, step) in case.steps.iter().enumerate() {
             eprintln!(
@@ -539,7 +548,30 @@ async fn relay_pi_v1_replays_every_exchange_byte_for_byte() {
             }
         }
     }
-    assert_eq!((exchanges, module_errors, timeouts), (EXCHANGES, 1, 1));
+    assert_eq!((exchanges, module_errors, timeouts), (EXCHANGES, 2, 1));
+    // Replay the deleted conversation's original declare/setup once more. The
+    // module must not tombstone its relay; MC owns fresh conversation creation.
+    for (i, exchange) in vectors.cases.last().unwrap().steps[1].exchanges[..2]
+        .iter()
+        .enumerate()
+    {
+        fake.push(scripted(exchange));
+        let reply = endpoint
+            .send(
+                SESSION,
+                &format!("00000000-0000-4000-8001-{i:012}"),
+                Duration::from_secs(3),
+                exchange.request_bytes.as_bytes(),
+            )
+            .await;
+        assert_eq!(reply.status, StatusCode::OK);
+        assert_eq!(reply.headers["x-thalamus-mc-source"], "answer");
+        assert_eq!(reply.body, exchange.answer_bytes.as_bytes());
+        assert_eq!(
+            fake.seen.lock().unwrap()[exchanges + i],
+            exchange.request_bytes.as_bytes()
+        );
+    }
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(
         fake.late_ready.load(Ordering::SeqCst),

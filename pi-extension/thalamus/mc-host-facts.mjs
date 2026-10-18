@@ -1,5 +1,5 @@
-// Host observations Magic Context's Pi adapter accepts through `recordHostFact` (MC b058b08e
-// packages/pi-plugin/src/bridge-adapter-pi.ts:254-273, fact shapes in
+// Host observations Magic Context's Pi adapter accepts through `recordHostFact` (MC f76234b8
+// packages/pi-plugin/src/bridge-adapter-pi.ts, fact shapes in
 // packages/plugin/src/hooks/magic-context/host-runner/bridge-types.ts:46-98). Every value is
 // read from a Pi 1.3.0 extension event; the citations below name where.
 //
@@ -60,6 +60,7 @@ export function providerResponseFact(step, message, { observedAt }) {
     ...(typeof message.errorMessage === "string" && message.errorMessage ? { error: { message: message.errorMessage } } : {}),
     ...(usage ? { usage } : {}),
     contextWindow: step.host.contextWindow,
+    ...(step.material ? { material: step.material } : {}),
   };
 }
 

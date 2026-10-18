@@ -11,7 +11,7 @@ import { requestMaterial } from "./mc-material.mjs";
 // Outer bound on one Magic Context pass. Magic Context's own budgets are shorter (5 s for an
 // ordinary step, 30 s for bootstrap or rebuild); this only catches a pass that never settles.
 export const STEP_WATCHDOG_MS = 30_000;
-export const ADAPTER_METHODS = Object.freeze(["run", "isFallbackAdmissible", "completeRequest", "receipt", "dispose"]);
+export const ADAPTER_METHODS = Object.freeze(["run", "isFallbackAdmissible", "completeRequest", "receipt", "onSessionDeleted", "dispose"]);
 // Assistant stop reasons that end a provider response normally. Pi's AI layer turns a failed
 // HTTP exchange or broken stream into `error`, and a cancelled one into `aborted`.
 const CLEAN_STOPS = new Set(["stop", "toolUse", "length"]);
@@ -243,6 +243,10 @@ export function piMagicContextLane(adapter, journal, { pi, report = () => {}, no
     currentSignal: () => signal,
     // Resolves once every queued adapter call has settled.
     drain: () => tail,
+    onSessionDeleted(sessionId) {
+      published = null;
+      return serial(() => adapter.onSessionDeleted(sessionId));
+    },
     async transform({ session, messages, ctx }) {
       if (busy) throw failure("magic_context_step_in_flight");
       busy = true;
@@ -298,6 +302,7 @@ export function piMagicContextLane(adapter, journal, { pi, report = () => {}, no
       if (!step || step.dispatched || step.session !== session) return;
       step.dispatched = true;
       const material = requestMaterial(ctx?.model?.api ?? step.host.model.api, payload);
+      step.material = material;
       if (can("advanceNativeMarker")) {
         const inputs = { ...step.inputs, ...(material ? { material } : {}) };
         // The marker may append only while this request is still the one in flight: once Pi
@@ -321,12 +326,13 @@ export function piMagicContextLane(adapter, journal, { pi, report = () => {}, no
       const fact = providerResponseFact(step, message, { observedAt: now() });
       if (fact && can("recordHostFact")) serial(() => adapter.recordHostFact(fact), "magic_context_host_fact_failed");
       // Fallback admission may reuse these meters only for the exact messages and envelope
-      // they measured (MC b058b08e fallback-admissibility.ts:39-66).
+      // they measured (MC f76234b8 fallback-admissibility.ts:39-66).
       const usage = fact?.outcome === "success" ? fact.usage : undefined;
       if (clean && usage && can("recordProviderUsage")) {
         serial(() => adapter.recordProviderUsage(session, {
           messages: step.served, inputTokens: usage.input + usage.cacheRead + usage.cacheWrite,
           model: step.inputs.model, envelope: step.inputs.envelope,
+          ...(step.material ? { material: step.material, outcome: "success" } : {}),
         }), "magic_context_usage_failed");
       }
     },

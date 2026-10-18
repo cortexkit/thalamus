@@ -415,6 +415,7 @@ export async function createPiBridgeAdapter(options) {
       record({ kind: "cut", compactionId, firstKeptEntryId: kept.id });
       return { kind: "applied", compactionId };
     },
+    async onSessionDeleted() {},
     async dispose() {},
   };
 }

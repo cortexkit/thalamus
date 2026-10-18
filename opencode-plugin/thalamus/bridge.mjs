@@ -79,6 +79,32 @@ export function createBridge({ env = process.env, openCodeClient, directory, dre
     report({ code, hook, sequence: seq, reason, loss: { overflow, failed } });
   }
 
+  function sessionDeleted(sessionID) {
+    const state = sessions.get(sessionID);
+    if (!state || state.deleting) return;
+    state.deleting = true;
+    sessions.delete(sessionID);
+    material.forget(sessionID);
+    void state.historian?.stop();
+    void state.dreamer?.stop();
+    const task = (async () => {
+      try { await state.pending; } catch { /* Failed admission has no MC binding. */ }
+      const lane = state.lane;
+      if (!lane) return;
+      try {
+        await lane.onSessionDeleted(sessionID);
+      } catch {
+        diagnostic("THALAMUS_MC_DELETE_FAILED", "session.deleted", undefined, "delete_failed");
+      } finally {
+        try { await lane.dispose(); } catch {
+          diagnostic("THALAMUS_MC_DISPOSE_FAILED", "session.deleted", undefined, "dispose_failed");
+        }
+      }
+    })();
+    factTasks.add(task);
+    void task.finally(() => factTasks.delete(task));
+  }
+
   function refusal(hook, marker, cause, reason = cause?.code === "deadline" ? "deadline" : "refused") {
     const error = failure(marker);
     error.retryable = true;
@@ -246,7 +272,8 @@ export function createBridge({ env = process.env, openCodeClient, directory, dre
         const item = queue.shift();
         const deadline = now() + DEADLINE_MS;
         try {
-          await admit(item.request.session_id, deadline);
+          // A repeated deletion must not recreate an admission and a fresh MC lane.
+          if (item.request.payload?.event?.type !== "session.deleted") await admit(item.request.session_id, deadline);
           const reply = await exchange(settings, "/bridge/v2/observe", {
             ...item.request, loss: { overflow, failed },
           }, deadline, now);
@@ -305,6 +332,8 @@ export function createBridge({ env = process.env, openCodeClient, directory, dre
     event(input) {
       const event = input?.event;
       const sessionID = eventSession(event);
+      // Historian and dreamer children are never MC-bridged, so there is nothing
+      // to delete. A child with its own MC binding must use that binding instead.
       if (historian.children.has(sessionID) || event?.properties?.info?.title?.startsWith("thalamus-historian:")) return;
       if (dreamer.owns(sessionID, event)) return;
       if (event?.type === "session.created") startAdmission(sessionID);
@@ -320,15 +349,7 @@ export function createBridge({ env = process.env, openCodeClient, directory, dre
           // Non-data events cannot supply facts; the ordinary observer reports loss.
         }
       }
-      const after = event?.type === "session.deleted" ? () => {
-        sessions.delete(sessionID);
-        material.forget(sessionID);
-        void state?.historian?.stop();
-        void state?.dreamer?.stop();
-        void Promise.resolve().then(() => state?.lane?.dispose()).catch(() => {
-          diagnostic("THALAMUS_MC_DISPOSE_FAILED", "session.deleted", undefined, "dispose_failed");
-        });
-      } : undefined;
+      const after = event?.type === "session.deleted" ? () => sessionDeleted(sessionID) : undefined;
       observe("event", sessionID, { event }, after);
     },
     "chat.message"(input, output) {

@@ -166,6 +166,7 @@ export async function createPiBridgeAdapter(options) {
     },
     completeRequest(id, requestId, response) { stub.completions.push({ id, requestId, response }); },
     receipt() { return null; },
+    async onSessionDeleted(id) { stub.deletions.push(id); await stub.deleteGate?.(); if (stub.deleteError) throw stub.deleteError; },
     async dispose() { stub.disposed++; },
   };
 }
@@ -176,7 +177,7 @@ async function stubRunner(t) {
   t.after(() => rm(root, { recursive: true, force: true }));
   const file = join(root, "host-runner.mjs");
   await writeFile(file, STUB);
-  globalThis.piMcStub = { runs: [], fallbacks: [], completions: [], results: 0, created: 0, disposed: 0, deadline: 2_000, fallback: { admissible: false, reason: "covered_range_changed" } };
+  globalThis.piMcStub = { runs: [], fallbacks: [], completions: [], deletions: [], results: 0, created: 0, disposed: 0, deadline: 2_000, fallback: { admissible: false, reason: "covered_range_changed" } };
   return { file, stub: globalThis.piMcStub };
 }
 
@@ -508,7 +509,7 @@ test("the lane refuses a second pass while one is in flight", async () => {
   let open;
   const adapter = {
     run: () => new Promise((resolve) => { open = resolve; }), isFallbackAdmissible: () => ({ admissible: false }),
-    completeRequest() {}, receipt() {}, async dispose() {},
+    completeRequest() {}, receipt() {}, onSessionDeleted() {}, async dispose() {},
   };
   const owner = createJournalOwner("busy-session");
   const sm = fakeJournal("busy-session");
@@ -575,6 +576,7 @@ function factsAdapter({ options, receipt = {}, cut } = {}) {
         { source: "magic-context", lastCompactedOrdinal: 1 }, true);
       return { kind: "applied", compactionId };
     },
+    async onSessionDeleted() {},
     async dispose() {},
   };
 }
@@ -643,16 +645,17 @@ test("each host fact is built from the recorded Pi events", async (t) => {
   const message = step.message_end.message;
   const scope = { sessionId: SESSION, lineageId: LINEAGE, model: { providerID: "probe", modelID: "probe" }, observedAt };
   const system = step.before_provider_request.payload.messages[0].content;
+  const material = requestMaterial("openai-completions", step.before_provider_request.payload);
   assert.deepEqual(adapter.record.facts, [
     { kind: "system_prompt", ...scope, system: [system] },
     {
       kind: "provider_response", ...scope, requestId: "request-1", completedAt: message.timestamp + message.durationMs,
-      finishReason: "tool_calls", outcome: "success", usage: { input: 11, cacheRead: 0, cacheWrite: 0, output: 2 }, contextWindow: 32_768 - 1_024,
+      finishReason: "tool_calls", outcome: "success", usage: { input: 11, cacheRead: 0, cacheWrite: 0, output: 2 }, contextWindow: 32_768 - 1_024, material,
     },
   ]);
   assert.deepEqual(adapter.record.completions, [{ id: SESSION, requestId: "request-1", response: { status: 200, cleanEnd: true } }]);
   assert.deepEqual(adapter.record.usage.map(({ envelope, ...rest }) => rest), [{
-    id: SESSION, messages: adapter.record.runs[0].messages, inputTokens: 11, model: "probe/probe",
+    id: SESSION, messages: adapter.record.runs[0].messages, inputTokens: 11, model: "probe/probe", material, outcome: "success",
   }]);
   assert.match(adapter.record.usage[0].envelope, /^[0-9a-f]{64}$/);
   // No fact names a todo: Pi 1.3.0 has no todo surface.
@@ -784,6 +787,7 @@ test("the bridge hands the allowed request body to the lane and serves the turn 
   const lane = {
     async transform({ messages }) { return { messages }; },
     dispatched(session, payload) { seen.push({ session, payload: structuredClone(payload) }); throw new Error("observation failed"); },
+    async onSessionDeleted() {},
     async dispose() {},
   };
   const reports = [];
@@ -796,4 +800,54 @@ test("the bridge hands the allowed request body to the lane and serves the turn 
   assert.ok(reports.some((entry) => entry.code === "THALAMUS_MC_DISPATCH_FAILED"));
   await pi.emit("session_shutdown", { reason: "quit" });
   await bridge.idle();
+});
+
+test("explicit Pi deletion calls MC exactly once for the bridged session", async (t) => {
+  const f = await lane(t, (_call, response) => answer(response, Buffer.from("MC memory")));
+  await f.step();
+  assert.equal(f.bridge.sessionDeleted(SESSION), undefined);
+  f.bridge.sessionDeleted(SESSION);
+  await f.bridge.idle();
+  assert.deepEqual(f.stub.deletions, [SESSION], "permanent deletion must reach the bound MC adapter once");
+  assert.equal(f.stub.disposed, 1);
+  assert.equal(f.bridge.stats().sessions, 0);
+});
+
+test("explicit Pi deletion never calls MC for a non-bridged session", async (t) => {
+  const f = await lane(t, (_call, response) => answer(response, Buffer.from("MC memory")));
+  await f.step();
+  f.bridge.sessionDeleted("not-bridged");
+  await f.bridge.idle();
+  assert.deepEqual(f.stub.deletions, [], "a non-bridged session must not delete through another session's lane");
+  assert.equal(f.bridge.stats().sessions, 1);
+});
+
+test("Pi deletion is non-blocking and logs only the fixed failure reason", async (t) => {
+  const f = await lane(t, (_call, response) => answer(response, Buffer.from("MC memory")));
+  await f.step();
+  let finish;
+  const held = new Promise((resolve) => { finish = resolve; });
+  t.after(() => finish());
+  f.stub.deleteGate = () => held;
+  f.stub.deleteError = new Error("secret upstream detail");
+  assert.equal(f.bridge.sessionDeleted(SESSION), undefined);
+  await waitFor(() => f.stub.deletions.length === 1, "the delete call");
+  assert.equal(f.stub.disposed, 0);
+  finish();
+  await f.bridge.idle();
+  assert.equal(f.stub.disposed, 1);
+  assert.equal(f.bridge.stats().sessions, 0);
+  assert.equal(f.reports.filter((r) => r.code === "THALAMUS_MC_DELETE_FAILED").length, 1);
+  assert.equal(f.reports.find((r) => r.code === "THALAMUS_MC_DELETE_FAILED").reason, "delete_failed");
+  assert.ok(!JSON.stringify(f.reports).includes("secret upstream detail"));
+});
+
+test("Pi shutdown preserves the resumable MC conversation and only disposes", async (t) => {
+  const f = await lane(t, (_call, response) => answer(response, Buffer.from("MC memory")));
+  await f.step();
+  assert.equal(f.pi.handlers.has("session_deleted"), false);
+  await f.pi.emit("session_shutdown", { reason: "quit" });
+  await f.bridge.idle();
+  await waitFor(() => f.stub.disposed === 1, "shutdown disposal");
+  assert.deepEqual(f.stub.deletions, [], "shutdown is not permanent session deletion");
 });

@@ -65,6 +65,32 @@ export function createBridge({
   // The model step whose `context` pass the module allowed. The next `before_provider_request`
   // consumes it, so one allow can never authorize a second request.
   let allowedStep = null;
+  const deletionTasks = new Set();
+
+  // Pi has no native deletion event. Only an explicit, permanent deletion signal
+  // may use this seam; shutdown and switching sessions must preserve resumable state.
+  function sessionDeleted(sessionID) {
+    const state = sessions.get(sessionID);
+    if (!state || state.deleting) return;
+    state.deleting = true;
+    sessions.delete(sessionID);
+    const task = (async () => {
+      try { await state.pending; } catch { /* Failed admission has no MC binding. */ }
+      const lane = state.lane;
+      if (!lane) return;
+      try {
+        await lane.onSessionDeleted(sessionID);
+      } catch {
+        diagnostic("THALAMUS_MC_DELETE_FAILED", "pi.session_deleted", undefined, "delete_failed");
+      } finally {
+        try { await lane.dispose?.(); } catch {
+          diagnostic("THALAMUS_MC_DISPOSE_FAILED", "pi.session_deleted", undefined, "dispose_failed");
+        }
+      }
+    })();
+    deletionTasks.add(task);
+    void task.finally(() => deletionTasks.delete(task));
+  }
 
   function envelope(sessionID) {
     return { protocol_version: PROTOCOL_VERSION, request_id: randomUUID(), session_id: identity(sessionID) };
@@ -393,6 +419,7 @@ export function createBridge({
 
   return {
     handlers,
+    sessionDeleted,
     register(pi) {
       host = pi;
       pi.on("context", handlers.context);
@@ -405,7 +432,10 @@ export function createBridge({
         handler: handlers.notice,
       });
     },
-    idle: () => active ? new Promise((resolve) => waiters.push(resolve)) : Promise.resolve(),
+    async idle() {
+      if (active) await new Promise((resolve) => waiters.push(resolve));
+      await Promise.all([...deletionTasks]);
+    },
     stats: () => ({ queued: queue.length, active, overflow, failed, sessions: sessions.size, native_ready: nativeReady }),
   };
 }

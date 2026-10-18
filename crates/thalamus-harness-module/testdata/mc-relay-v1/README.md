@@ -1,18 +1,24 @@
 # MC relay vectors: module transport slice
 
 `relay-v1.json` is the unmodified public MC fixture from commit
-`b058b08e38099ff80c4076309d3ee5c50407be37`
+`f76234b8b362d3f1ee10850f754020ab991d62e9`
 (`packages/plugin/src/hooks/magic-context/host-runner/conformance/vectors/relay-v1.json`),
 schema `mc-relay/v1`, generator 1, source baseline
 `282d9c08bce490346583a3b8c145c402499f980f`.
-SHA256: `e01149344fbe2df85d0a78bf4d5b63edfb7c6ef5c4628926a48d68e25094aaad`,
-430,326 bytes. The Rust replay checks the digest before parsing. It runs all 10
-cases, classifies all 64 actions explicitly and replays all 72 recorded exchanges
+SHA256: `e0e9c8b3ee8d25d58fb6d5a986275141f6ae007f13de0692d15d5e8d656e9e8c`,
+470,565 bytes. The Rust replay checks the digest before parsing. It runs all 11
+cases, classifies all 69 actions explicitly and replays all 82 recorded exchanges
 through the real module session and raw SubC actor, with a scripted TCP MC peer.
 Unknown actions, delivery modes, methods, schema versions or snapshot fields fail
 the runner.
 
-Compared with the previous pin (SHA256 `99ffa0fa…a78ee`, 8 cases, 52 actions, 59
+At this pin, `session-delete-idempotent-and-terminal-step` adds five steps and ten
+exchanges ahead of the ten byte-identical existing cases. Both deletes answer
+`deleted`; the following step answers `provider_conversation_missing` as an MC
+Error frame. The runner also repeats declare/setup through the same real relay
+afterwards to verify the module has not tombstoned its transport.
+
+Earlier, compared with SHA256 `99ffa0fa…a78ee` (8 cases, 52 actions, 59
 exchanges), MC commit `987b8faa` ("persist delivered bridge receipts before
 native markers") changed the fixture in three ways. The header and schema are
 unchanged:

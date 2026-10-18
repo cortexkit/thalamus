@@ -29,8 +29,8 @@ from process_guard import command_points_into_runtime, process_identity  # noqa:
 # The plugin names its MC adapter revision once, in mc-marker.mjs; the staged
 # binary's --version must carry the same revision.
 MC_REV = re.search(r'^export const MAGIC_CONTEXT_REV = "([0-9a-f]{40})";$', (ROOT / "opencode-plugin/thalamus/mc-marker.mjs").read_text(), re.M).group(1)
-# MC at the pinned revision supplies this context.db fixture, already migrated
-# by its own migrations to the context fence below. A different staged fixture
+# The MC-supplied context-v102 fixture is reusable at f76234b8, whose bridge
+# still requires migration 102. A different staged fixture
 # must name its recorded digest in THALAMUS_MC_CONTEXT_FIXTURE_SHA256; the probe
 # never computes the expected value itself.
 FIXTURE_SHA = os.environ.get("THALAMUS_MC_CONTEXT_FIXTURE_SHA256", "fedd8cbe8ed1efc6eab01bfe18bd2b2eca7a7ea0558cddb6a37a3643f951b804")
@@ -347,6 +347,8 @@ export async function createBridgeAdapter(options) {{
                 (self.root / "mode").write_text("normal")
             recovery_start = len(self.events())
             _, result, recovered = self.prompt("MC_RELAY_RECOVER_" + mode.upper())
+            # MC's retryable refusal and the plugin's system-prompt fence must
+            # never recover a timed-out turn by sending unmanaged raw history.
             if recovered:
                 assert len(recovered) == 1, result
                 # OpenCode may join the tail segments with one newline; joining all segments the same way preserves their bytes.
@@ -356,6 +358,7 @@ export async function createBridgeAdapter(options) {{
                 assert recovered[0]["body"]["messages"][:len(prefix)] == prefix, "late/cancelled reply changed frozen provider prefix"
             else:
                 assert "THALAMUS_MODEL_SEND_REFUSED" in json.dumps(result), result
+            print("MC recovery " + mode + ": " + ("managed" if recovered else "refused") + "; unmanaged sends=0", flush=True)
             assert all(self.frozen().get(key) == value for key, value in frozen.items()), "late/cancelled reply changed durable outcomes"
             print("MC relay " + mode + ": named " + code + "; failed provider sends=0; late results not applied", flush=True)
         self.prove_material()

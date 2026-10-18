@@ -24,6 +24,7 @@ function adapter(overrides = {}) {
     run: async ({ messages }) => ({ messages: structuredClone(messages), kind: "ordinary" }),
     isFallbackAdmissible: () => ({ admissible: false, reason: "fit_unproven" }),
     recordProviderUsage: () => {},
+    onSessionDeleted: async () => {},
     recordHostFact: async () => ({ accepted: true }),
     receipt: () => undefined,
     advanceNativeMarker: async () => ({ kind: "deferred", reason: "no-pending-target" }),
@@ -213,7 +214,7 @@ test("public constructor gets explicit roots and client but never migration perm
   t.after(() => rm(root, { recursive: true, force: true }));
   const file = join(root, "host-runner.mjs");
   await writeFile(file, `export async function createBridgeAdapter(options) {
-    return { options, run() {}, isFallbackAdmissible() {}, recordProviderUsage() {}, recordHostFact() {}, receipt() {}, advanceNativeMarker() {}, onOutcome() {}, dispose() {} };
+    return { options, run() {}, isFallbackAdmissible() {}, recordProviderUsage() {}, recordHostFact() {}, receipt() {}, advanceNativeMarker() {}, onOutcome() {}, onSessionDeleted() {}, dispose() {} };
   }`);
   const client = { fixture: "OpenCode SDK client" };
   const loaded = await loadPinnedAdapter({ ...binding, host_runner: file }, { openCodeClient: client, settings: { origin: "http://127.0.0.1:1", token: "test" } });
@@ -435,7 +436,7 @@ test("MC bridge always injects relay and never opens a direct connection on refu
   await writeFile(file, `export async function createBridgeAdapter(options) {
     if (!options.transport) throw Error("direct ck-mc connection attempted");
     return { run: () => options.transport.request("status", Buffer.from("{}"), {deadlineMs: Date.now()+2000}),
-      isFallbackAdmissible() { return {admissible:false}; }, recordProviderUsage() {}, recordHostFact() {}, receipt() {}, advanceNativeMarker() {}, onOutcome() {}, dispose() {} };
+      isFallbackAdmissible() { return {admissible:false}; }, recordProviderUsage() {}, recordHostFact() {}, receipt() {}, advanceNativeMarker() {}, onOutcome() {}, onSessionDeleted() {}, dispose() {} };
   }`);
   const service = await relayService(t, (_call, response) => {
     response.writeHead(200, { "content-type": "application/json" });
@@ -450,7 +451,7 @@ const appliedReceipt = () => ({ request_id: "request-current", delivery: "pendin
 const markerInputs = () => ({ messages: history().messages, model: "probe/probe", contextWindow: 32000, material: { system: ["actual system"], tools: [], unobserved_tools: [] } });
 
 test("native marker requires a durable applied covering receipt", async () => {
-  assert.equal(MAGIC_CONTEXT_REV, "b058b08e38099ff80c4076309d3ee5c50407be37");
+  assert.equal(MAGIC_CONTEXT_REV, "f76234b8b362d3f1ee10850f754020ab991d62e9");
   // MC at this revision bounds unobserved tools from attributed provider usage.
   assert.equal(MC_CONSUMES_UNOBSERVED_TOOLS, true);
   let calls = 0;
@@ -1127,4 +1128,62 @@ test("system facts flow on every step once no title request is possible", async 
   await bridge.hooks["chat.params"]({ sessionID: "ses_test", agent: "build", model: requestModel, provider: {}, message: stepUser }, {});
   await bridge.idle();
   assert.deepEqual(facts.filter((fact) => fact.kind === "system_prompt").map((fact) => fact.system), [["step system"]]);
+});
+
+const deletedEvent = (id, extra = {}) => ({ event: { type: "session.deleted", properties: { info: { id, ...extra } } } });
+
+test("deleting a bridged OpenCode parent calls MC once and skips unbridged hidden children", async (t) => {
+  const module = await service(t);
+  const deleted = [];
+  let disposed = 0;
+  const bridge = createBridge({ env: envFor(module.url), report: () => {}, loadMagicContext: async () => adapter({
+    onSessionDeleted: async (id) => { deleted.push(id); }, dispose: async () => { disposed++; },
+  }) });
+  await transform(bridge);
+  bridge.hooks.event(deletedEvent("historian-child", { parentID: "ses_test", title: "thalamus-historian:run:1" }));
+  bridge.hooks.event(deletedEvent("dreamer-child", { parentID: "ses_test", title: "thalamus-dreamer:entry" }));
+  bridge.hooks.event(deletedEvent("ses_test"));
+  bridge.hooks.event(deletedEvent("ses_test"));
+  await bridge.idle();
+  assert.deepEqual(deleted, ["ses_test"], "the parent must be deleted once through its own MC binding");
+  assert.equal(disposed, 1);
+  assert.equal(bridge.stats().sessions, 0);
+});
+
+test("deleting a non-bridged OpenCode session never calls MC for another binding", async (t) => {
+  const module = await service(t);
+  const deleted = [];
+  const bridge = createBridge({ env: envFor(module.url), report: () => {}, loadMagicContext: async () => adapter({
+    onSessionDeleted: async (id) => { deleted.push(id); },
+  }) });
+  await transform(bridge);
+  bridge.hooks.event(deletedEvent("ses_not_bridged"));
+  await bridge.idle();
+  assert.deepEqual(deleted, [], "a non-bridged session must not delete through another session's lane");
+  assert.equal(bridge.stats().sessions, 1);
+});
+
+test("OpenCode deletion is fire-and-forget and reports a fixed reason on MC failure", async (t) => {
+  const module = await service(t);
+  const reports = [];
+  let enter, finish;
+  const entered = new Promise((resolve) => { enter = resolve; });
+  const held = new Promise((resolve) => { finish = resolve; });
+  t.after(() => finish());
+  let disposed = false;
+  const bridge = createBridge({ env: envFor(module.url), report: (entry) => reports.push(entry), loadMagicContext: async () => adapter({
+    async onSessionDeleted() { enter(); await held; throw new Error("secret upstream detail"); },
+    async dispose() { disposed = true; },
+  }) });
+  await transform(bridge);
+  assert.equal(bridge.hooks.event(deletedEvent("ses_test")), undefined);
+  await entered;
+  assert.equal(disposed, false);
+  finish();
+  await bridge.idle();
+  assert.equal(disposed, true);
+  assert.equal(bridge.stats().sessions, 0);
+  assert.equal(reports.filter((r) => r.code === "THALAMUS_MC_DELETE_FAILED").length, 1);
+  assert.equal(reports.find((r) => r.code === "THALAMUS_MC_DELETE_FAILED").reason, "delete_failed");
+  assert.ok(!JSON.stringify(reports).includes("secret upstream detail"));
 });
