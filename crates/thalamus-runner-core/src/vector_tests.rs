@@ -38,8 +38,10 @@ struct Vector {
 }
 
 impl Vector {
-    /// The edits in either form, refused when the vector carries both, neither, or an
-    /// unordered list, as the vector file's README requires of every reader.
+    /// The vector's tag edits. A vector names them either as an `edits` list or as one
+    /// `part_index` plus `number` pair, never both and never neither, and a list must
+    /// be in ascending part order. Any other shape fails the test, because the shared
+    /// vector file requires every reader to reject it.
     fn edits(&self) -> Vec<(usize, Tag)> {
         let edits: Vec<(usize, u64)> = match (&self.edits, self.part_index, self.number) {
             (Some(edits), None, None) => edits.iter().map(|e| (e.part_index, e.number)).collect(),
