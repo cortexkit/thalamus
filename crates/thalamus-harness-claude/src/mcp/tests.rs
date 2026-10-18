@@ -387,3 +387,6 @@ async fn invalid_catalogs_are_rejected_before_listening() {
 
 #[path = "live.rs"]
 mod live;
+
+#[path = "wire.rs"]
+mod wire;

@@ -561,3 +561,6 @@ impl crate::runner::ToolFronts for LiveFront {
 
 #[path = "live_tests.rs"]
 mod live_tests;
+
+#[path = "wire.rs"]
+mod wire;
