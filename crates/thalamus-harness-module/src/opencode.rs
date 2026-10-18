@@ -26,6 +26,9 @@ use tokio::sync::Mutex;
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    /// Publish and retain v1 session events. Disabled unless explicitly enabled.
+    #[serde(default)]
+    pub session_events: bool,
     #[serde(default)]
     pub executable: PathBuf,
     #[serde(default)]
@@ -264,6 +267,7 @@ struct Live {
     runner: Runner,
     session: SessionHandle,
     monitor: tokio::task::JoinHandle<()>,
+    event_monitor: Option<tokio::task::JoinHandle<()>>,
     scope: Option<crate::management::SessionScope>,
     /// The accepted root selects the host project and must be repeated on a live reopen.
     project_root: Option<PathBuf>,
@@ -275,10 +279,14 @@ impl Drop for Live {
     fn drop(&mut self) {
         self.launch.revoke();
         self.monitor.abort();
+        if let Some(monitor) = &self.event_monitor {
+            monitor.abort();
+        }
     }
 }
 type Slot = Arc<Mutex<Option<Live>>>;
 pub struct Manager {
+    pub(crate) session_events: Option<Arc<crate::session_events::Publisher>>,
     config: Config,
     root: PathBuf,
     bridge: Bridge,
@@ -364,6 +372,14 @@ impl Manager {
         store: Option<Arc<cortexkit_store::SqliteStore>>,
     ) -> Result<Self, Error> {
         config.check()?;
+        let session_events = if config.session_events {
+            Some(crate::session_events::Publisher::open(
+                store.clone().ok_or("session_events_store_unavailable")?,
+                &health,
+            )?)
+        } else {
+            None
+        };
         if config.mc_ui.enabled && store.is_none() {
             return Err("mc_ui_store_unavailable".into());
         }
@@ -441,6 +457,7 @@ impl Manager {
             })
             .transpose()?;
         Ok(Self {
+            session_events,
             user,
             claude,
             config,
@@ -512,7 +529,16 @@ impl Manager {
         caller: &str,
         options: OpenOptions<'_>,
     ) -> Result<SessionHandle, Refusal> {
-        let result = self.open_session_inner(caller, options).await;
+        self.open_session_with_event_stamp(caller, options, None)
+            .await
+    }
+    pub(crate) async fn open_session_with_event_stamp(
+        &self,
+        caller: &str,
+        options: OpenOptions<'_>,
+        event_stamp: Option<&subc_protocol::scope::ScopeStamp>,
+    ) -> Result<SessionHandle, Refusal> {
+        let result = self.open_session_inner(caller, options, event_stamp).await;
         if let Err(refusal) = &result {
             crate::logging::refusal("harness_launch", &json!({"error":refusal}));
         }
@@ -523,6 +549,7 @@ impl Manager {
         &self,
         caller: &str,
         options: OpenOptions<'_>,
+        event_stamp: Option<&subc_protocol::scope::ScopeStamp>,
     ) -> Result<SessionHandle, Refusal> {
         if options.harness == crate::management::OpenHarness::ClaudeCode {
             let slot = self.slot(caller).await;
@@ -973,6 +1000,20 @@ impl Manager {
                     .attach(runner.clone(), session.clone())
                     .map_err(|_| Refusal::NotAdmitted)?;
                 self.health.bridge_for(caller, None);
+                let event_monitor = if let Some(publisher) = &self.session_events {
+                    crate::session_events::subscribe(
+                        publisher.clone(),
+                        &runner,
+                        &session,
+                        lane,
+                        project_root.unwrap_or(&self.root),
+                        scope,
+                        event_stamp,
+                    )
+                    .await
+                } else {
+                    None
+                };
                 let endpoint = host.monitor();
                 let log = host.log_path();
                 let credential = launch.clone();
@@ -1020,6 +1061,7 @@ impl Manager {
                     runner,
                     session: session.clone(),
                     monitor,
+                    event_monitor,
                     scope: scope.cloned(),
                     project_root: project_root.map(std::path::Path::to_path_buf),
                     model: model.cloned(),

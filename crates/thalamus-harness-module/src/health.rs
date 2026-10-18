@@ -31,6 +31,7 @@ struct Readiness {
     native_sessions: std::collections::BTreeMap<String, Value>,
     sessions: std::collections::BTreeMap<String, Value>,
     mc_relays: std::collections::BTreeMap<String, Weak<crate::mc_relay::Diagnostics>>,
+    session_events: Option<Weak<crate::session_events::Publisher>>,
 }
 
 pub struct Health {
@@ -65,12 +66,19 @@ impl Default for Health {
                 native_sessions: Default::default(),
                 sessions: Default::default(),
                 mc_relays: Default::default(),
+                session_events: None,
             }),
         }
     }
 }
 
 impl Health {
+    pub fn session_events(&self, publisher: &std::sync::Arc<crate::session_events::Publisher>) {
+        self.readiness
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .session_events = Some(std::sync::Arc::downgrade(publisher));
+    }
     pub fn session_for(&self, caller: &str, facts: Value) {
         let mut r = self.readiness.write().unwrap_or_else(|p| p.into_inner());
         if !r.sessions.contains_key(caller) {
@@ -283,6 +291,9 @@ impl Health {
         },"sessions":r.sessions,"observations":self.observed.load(Ordering::Relaxed)});
         if r.native_tools_configured {
             metrics["components"]["native_tools"] = json!({"configured":true,"offered":r.native_sessions.values().any(|s| s["offered"] == true),"sessions":r.native_sessions});
+        }
+        if let Some(publisher) = r.session_events.as_ref().and_then(Weak::upgrade) {
+            metrics["components"]["session_events"] = publisher.snapshot();
         }
         let relays: std::collections::BTreeMap<_, _> = r
             .mc_relays

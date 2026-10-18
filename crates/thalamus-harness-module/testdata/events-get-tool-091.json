@@ -1,0 +1,1 @@
+{"capabilities":[],"emits_events":false,"input_schema":{"additionalProperties":false,"properties":{"event_key":{"type":"string"},"event_name":{"type":"string"},"version":{"type":"integer"}},"required":["event_key","event_name"],"type":"object"},"name":"events_get","schema_digest":"534e7bc2d6dce1b005c4a831cf1211d1ad58693648241874fc882775a7282649","semantics":1}

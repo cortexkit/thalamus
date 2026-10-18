@@ -1,0 +1,382 @@
+//! Best-effort session notices and scope-gated retrieval of their canonical bodies.
+mod live;
+pub(crate) mod scope_query;
+mod store;
+
+use crate::{health::Health, Error};
+use async_trait::async_trait;
+use cortexkit_bus_naming::AccountNames;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+pub(crate) use store::session_agent;
+pub use store::Bodies;
+use thalamus_harness::{
+    contract::AdapterEvent,
+    session_events::{self as contract, Observation, SessionBinding, SessionEvent},
+};
+
+pub(crate) async fn subscribe(
+    publisher: Arc<Publisher>,
+    runner: &crate::lanes::Runner,
+    session: &thalamus_harness::contract::SessionHandle,
+    lane: crate::lanes::Lane,
+    root: &std::path::Path,
+    scope: Option<&crate::management::SessionScope>,
+    stamp: Option<&subc_protocol::scope::ScopeStamp>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    use futures_util::StreamExt;
+    use thalamus_harness::contract::Adapter;
+    let mut events = match (lane, runner) {
+        (crate::lanes::Lane::V1, crate::lanes::Runner::V1(runner)) => {
+            runner.events(session).await.ok()?
+        }
+        (crate::lanes::Lane::Pi, crate::lanes::Runner::Pi(runner)) => {
+            runner.events(session).await.ok()?
+        }
+        _ => return None,
+    };
+    let contract_scope = scope
+        .map(|scope| {
+            let subc_protocol::Principal::Reserved { module_id } = &scope.owner else {
+                return Err("scope_owner");
+            };
+            contract::Scope::new(
+                &format!("reserved:{module_id}"),
+                &scope.scope_ref,
+                scope.epoch,
+            )
+            .map_err(|_| "scope_shape")
+        })
+        .transpose();
+    let contract_scope = match contract_scope {
+        Ok(scope) => scope,
+        Err(reason) => {
+            tracing::warn!(target: "session_events", reason, "session event unavailable");
+            return None;
+        }
+    };
+    let binding = SessionBinding::new(
+        session.host.harness,
+        &root.to_string_lossy(),
+        &session.native_id.0,
+        contract_scope,
+    );
+    let agent = session_agent(scope, stamp);
+    let scope = scope.cloned();
+    Some(tokio::spawn(async move {
+        while let Some(event) = events.next().await {
+            match event {
+                Ok(event) => publisher.observe(
+                    &binding,
+                    scope.clone(),
+                    agent.clone(),
+                    &event,
+                    &Observation {
+                        at_ms: crate::now().0,
+                        ..Observation::default()
+                    },
+                ),
+                Err(_) => {
+                    tracing::warn!(target: "session_events", reason = "adapter_stream_failed", "session event unavailable")
+                }
+            }
+        }
+    }))
+}
+
+pub const EVENT_NAMES: [&str; 4] = ["turn_started", "turn_ended", "idle", "host_exited"];
+pub const DIGEST_HEADER: &str = "Ck-Content-Digest";
+#[derive(Clone, Copy)]
+pub struct Viewer<'a> {
+    pub principal: Option<&'a subc_protocol::Principal>,
+    pub stamp: Option<&'a subc_protocol::scope::ScopeStamp>,
+}
+const BUFFER_CAPACITY: usize = 256;
+const BUS_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Notice {
+    pub event_key: String,
+    pub event_name: String,
+    pub body: String,
+    pub digest: String,
+    pub session_ref: String,
+    pub agent: Option<String>,
+    pub scope: Option<crate::management::SessionScope>,
+}
+impl Notice {
+    pub fn new(
+        event: &SessionEvent,
+        agent: Option<String>,
+        scope: Option<crate::management::SessionScope>,
+    ) -> Self {
+        let body = String::from_utf8(event.to_bytes()).expect("canonical JSON is UTF-8");
+        let value: Value = serde_json::from_str(&body).expect("canonical JSON");
+        let session_ref = value["session_ref"]
+            .as_str()
+            .expect("session ref")
+            .to_owned();
+        let seq = value["seq"].as_u64().expect("event sequence");
+        let event_name = event.kind().as_str().to_owned();
+        // All three components are closed tokens; delimiters make the key unambiguous.
+        let event_key = format!("{session_ref}:{event_name}:{seq}");
+        let digest = digest(body.as_bytes());
+        Self {
+            event_key,
+            event_name,
+            body,
+            digest,
+            session_ref,
+            agent,
+            scope,
+        }
+    }
+    pub fn subject(&self, account: &str) -> Result<String, Error> {
+        Ok(AccountNames::derive(account)?.event_subject(crate::MODULE_ID, &self.event_name, 1)?)
+    }
+    pub fn headers(&self) -> BTreeMap<String, String> {
+        let mut headers = BTreeMap::from([
+            ("Nats-Msg-Id".into(), self.event_key.clone()),
+            (DIGEST_HEADER.into(), self.digest.clone()),
+            ("session_ref".into(), self.session_ref.clone()),
+        ]);
+        if let Some(agent) = &self.agent {
+            headers.insert("agent".into(), agent.clone());
+        }
+        headers
+    }
+}
+fn digest(body: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(body))
+}
+pub(crate) fn catalog_digest(tools: &[Value]) -> String {
+    digest(&serde_json::to_vec(tools).expect("catalog JSON"))
+}
+
+#[async_trait]
+pub trait Bus: Send + Sync {
+    async fn maintain(&self) -> Result<(), &'static str> {
+        Ok(())
+    }
+    async fn publish(&self, notice: &Notice) -> Result<(), &'static str>;
+}
+
+#[derive(Default)]
+struct Buffer {
+    notices: VecDeque<Notice>,
+    dropped: u64,
+    published: u64,
+    reason: Option<&'static str>,
+}
+
+pub struct Publisher {
+    bodies: Arc<Bodies>,
+    buffer: Mutex<Buffer>,
+    notify: tokio::sync::Notify,
+    capacity: usize,
+}
+impl Publisher {
+    #[cfg(test)]
+    pub(crate) async fn pending_for_test(&self, count: usize) -> Vec<Notice> {
+        loop {
+            let notified = self.notify.notified();
+            let notices = self
+                .buffer
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .notices
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>();
+            if notices.len() >= count {
+                return notices;
+            }
+            notified.await;
+        }
+    }
+    pub fn open(
+        store: Arc<cortexkit_store::SqliteStore>,
+        health: &Health,
+    ) -> Result<Arc<Self>, Error> {
+        let publisher = Arc::new(Self {
+            bodies: Bodies::open(store)?,
+            buffer: Mutex::new(Buffer::default()),
+            notify: tokio::sync::Notify::new(),
+            capacity: BUFFER_CAPACITY,
+        });
+        health.session_events(&publisher);
+        Ok(publisher)
+    }
+    pub fn start(self: &Arc<Self>, connection_file: std::path::PathBuf, root: std::path::PathBuf) {
+        let bus = Arc::new(live::LiveBus::new(connection_file, root));
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                let Some(publisher) = weak.upgrade() else {
+                    break;
+                };
+                let connection = tokio::time::timeout(BUS_TIMEOUT, bus.maintain())
+                    .await
+                    .unwrap_or(Err("connect_timeout"));
+                if let Err(reason) = connection {
+                    publisher
+                        .buffer
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .reason = Some(reason);
+                    tracing::warn!(target: "session_events", reason, "session event unavailable");
+                } else {
+                    let mut buffer = publisher.buffer.lock().unwrap_or_else(|p| p.into_inner());
+                    if buffer.notices.is_empty() {
+                        buffer.reason = None;
+                    }
+                }
+                publisher.flush_one(bus.as_ref()).await;
+                tokio::select! {
+                    _ = publisher.notify.notified() => {},
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {},
+                }
+            }
+        });
+    }
+    /// Mapping and a bounded memory push only: neither SQLite nor the bus runs on a turn.
+    pub fn observe(
+        &self,
+        binding: &SessionBinding,
+        scope: Option<crate::management::SessionScope>,
+        agent: Option<String>,
+        event: &AdapterEvent,
+        observed: &Observation,
+    ) {
+        if let Some(event) = contract::from_adapter_event(binding, event, observed) {
+            self.enqueue(Notice::new(&event, agent, scope));
+        }
+    }
+    fn enqueue(&self, notice: Notice) {
+        let mut buffer = self.buffer.lock().unwrap_or_else(|p| p.into_inner());
+        if buffer.notices.len() == self.capacity {
+            buffer.notices.pop_front();
+            buffer.dropped += 1;
+            tracing::warn!(target: "session_events", reason = "buffer_drop_oldest", "session event unavailable");
+        }
+        buffer.notices.push_back(notice);
+        drop(buffer);
+        self.notify.notify_one();
+    }
+    async fn flush_one(&self, bus: &dyn Bus) {
+        let bodies = self.bodies.clone();
+        if !tokio::task::spawn_blocking(move || bodies.prune(crate::now().0))
+            .await
+            .is_ok_and(|result| result.is_ok())
+        {
+            tracing::warn!(target: "session_events", reason = "body_prune_failed", "session event unavailable");
+        }
+        let Some(notice) = self
+            .buffer
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .notices
+            .front()
+            .cloned()
+        else {
+            return;
+        };
+        let result = async {
+            let bodies = self.bodies.clone();
+            let pending = notice.clone();
+            let notice = tokio::task::spawn_blocking(move || bodies.save(&pending, crate::now().0))
+                .await
+                .map_err(|_| "body_store_failed")?
+                .map_err(|_| "body_store_failed")?;
+            match tokio::time::timeout(BUS_TIMEOUT, bus.publish(&notice)).await {
+                Ok(result) => result?,
+                Err(_) => return Err("publish_timeout"),
+            }
+            let bodies = self.bodies.clone();
+            tokio::task::spawn_blocking(move || {
+                bodies.published(&notice.event_key, crate::now().0)
+            })
+            .await
+            .map_err(|_| "body_store_failed")?
+            .map_err(|_| "body_store_failed")?;
+            Ok(())
+        }
+        .await;
+        let mut buffer = self.buffer.lock().unwrap_or_else(|p| p.into_inner());
+        match result {
+            Ok(()) => {
+                if buffer
+                    .notices
+                    .front()
+                    .is_some_and(|front| front.event_key == notice.event_key)
+                {
+                    buffer.notices.pop_front();
+                }
+                buffer.published += 1;
+                buffer.reason = None;
+                if !buffer.notices.is_empty() {
+                    self.notify.notify_one();
+                }
+            }
+            Err(reason) => {
+                buffer.reason = Some(reason);
+                // A body, transport error or credential can contain private session data.
+                tracing::warn!(target: "session_events", reason, "session event unavailable");
+            }
+        }
+    }
+    pub fn snapshot(&self) -> Value {
+        let buffer = self.buffer.lock().unwrap_or_else(|p| p.into_inner());
+        json!({"configured":true,"queued":buffer.notices.len(),"dropped_oldest":buffer.dropped,"published":buffer.published,"reason":buffer.reason})
+    }
+    pub fn get(&self, request: &Get, caller: Viewer<'_>) -> Result<Value, Refusal> {
+        self.bodies.get(request, caller, crate::now().0)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Get {
+    pub event_key: String,
+    pub event_name: String,
+    pub version: Option<i64>,
+}
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct Refusal {
+    pub code: &'static str,
+    pub message: String,
+}
+pub(crate) fn not_visible() -> Refusal {
+    Refusal {
+        code: "event_not_visible",
+        message: "event not visible".into(),
+    }
+}
+
+/// Serialize the tool, then add its no-event promise without upgrading the SUBC wire types.
+pub fn catalog_tool() -> Value {
+    use cortexkit_role_tool_provider::catalog::{schema_digest, CatalogTool};
+    let schema = json!({"type":"object","properties":{"event_key":{"type":"string"},"event_name":{"type":"string"},"version":{"type":"integer"}},"required":["event_key","event_name"],"additionalProperties":false});
+    let tool = CatalogTool::new(
+        "events_get",
+        schema_digest(&schema).expect("flat event query schema"),
+        1,
+        schema,
+    );
+    let mut value = serde_json::to_value(tool).expect("catalog tool");
+    // events_get only reads retained bodies and never emits events. Our dependency,
+    // cortexkit-role-tool-provider 0.7.2, has no CatalogTool.emits_events field.
+    // Add it to the JSON without upgrading that dependency's SUBC wire types;
+    // version 0.9.1 src/catalog.rs:345-360 defines it on the tool, not its schema.
+    value["emits_events"] = json!(false);
+    value
+}
+
+#[cfg(test)]
+mod tests;

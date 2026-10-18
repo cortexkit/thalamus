@@ -75,6 +75,89 @@ fn fake_pi(root: &std::path::Path) -> Config {
     config
 }
 
+#[tokio::test]
+async fn session_event_subscription_reaches_opencode1_and_pi_but_not_opencode2() {
+    for harness in [OpenHarness::Opencode, OpenHarness::Pi] {
+        let root = Scratch(scratch::scratch("session-event-subscription"));
+        let (store, ledger) = open(&root.0.join("ledger.db"));
+        let mut config = if harness == OpenHarness::Pi {
+            fake_pi(&root.0)
+        } else {
+            fake_config(&root.0, true)
+        };
+        config.session_events = true;
+        let manager = Managed::new(
+            Manager::new_with_store(
+                config,
+                root.0.clone(),
+                ledger,
+                Arc::new(Core(std::sync::Mutex::new(vec![]))),
+                Arc::new(Health::default()),
+                Some(store),
+            )
+            .unwrap(),
+        );
+        let reply = open_rpc(&manager, "caller", harness, &root.0).await;
+        assert_eq!(reply["ok"], true, "{reply}");
+        let session: SessionHandle = serde_json::from_value(reply["session"].clone()).unwrap();
+        manager
+            .deliver(
+                "caller",
+                request(
+                    &session,
+                    "EVENTS",
+                    DeliveryClass::Steer,
+                    DeliveryOrigin::Person,
+                ),
+            )
+            .await
+            .unwrap();
+        let publisher = manager.session_events.as_ref().unwrap();
+        let notices = tokio::time::timeout(Duration::from_secs(5), publisher.pending_for_test(1))
+            .await
+            .expect("adapter subscription produced no event");
+        assert!(notices.iter().all(|notice| notice.agent.is_none()));
+        assert!(
+            notices.iter().all(|notice| {
+                let body: Value = serde_json::from_str(&notice.body).unwrap();
+                body["harness"] == serde_json::to_value(harness.identity()).unwrap()
+                    && crate::session_events::EVENT_NAMES.contains(&notice.event_name.as_str())
+            }),
+            "{notices:?}"
+        );
+        let slot = manager.slot("caller").await;
+        assert!(slot.lock().await.as_ref().unwrap().event_monitor.is_some());
+        manager.shutdown().await;
+    }
+    let root = Scratch(scratch::scratch("session-events-v2-excluded"));
+    let (store, ledger) = open(&root.0.join("ledger.db"));
+    let mut config = fake_v2(&root.0);
+    config.session_events = true;
+    let manager = Managed::new(
+        Manager::new_with_store(
+            config,
+            root.0.clone(),
+            ledger,
+            Arc::new(Core(std::sync::Mutex::new(vec![]))),
+            Arc::new(Health::default()),
+            Some(store),
+        )
+        .unwrap(),
+    );
+    let reply = open_rpc(&manager, "caller", OpenHarness::Opencode, &root.0).await;
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert!(manager
+        .slot("caller")
+        .await
+        .lock()
+        .await
+        .as_ref()
+        .unwrap()
+        .event_monitor
+        .is_none());
+    manager.shutdown().await;
+}
+
 #[test]
 fn provider_configuration_is_an_object_before_model_override() {
     let root = Scratch(scratch::scratch("invalid-provider-config"));

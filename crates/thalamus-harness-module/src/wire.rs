@@ -61,15 +61,19 @@ pub(crate) fn manifest_declaring(
         .trust_tier(Some(TrustTier::FirstParty))
         .capabilities(Some(CapabilityDeclarations {
             provides: if declare_agent_data {
-                vec![cortexkit_role_agent_data::PROVIDES.into()]
+                vec![cortexkit_role_agent_data::PROVIDES.into(), cortexkit_role_tool_provider::PROVIDES.into(), subc_protocol::scope::FLOW_SCOPES_CAPABILITY.into()]
             } else {
-                vec![]
+                vec![cortexkit_role_tool_provider::PROVIDES.into(), subc_protocol::scope::FLOW_SCOPES_CAPABILITY.into()]
             },
             requires: vec![],
             must_never_reach: vec![],
         }))
-        .provides(agent_data_roles(declare_agent_data).into_iter().chain([ProviderRole::ManagementSurface {
+        .provides(agent_data_roles(declare_agent_data).into_iter().chain([ProviderRole::ToolProvider {
+            tools: vec![], identity_scope: vec![IdentityScope::Project, IdentityScope::Session],
+            concurrency: Concurrency::ModuleManaged, emits_push: false, sub_supervises: false,
+        }, ProviderRole::ManagementSurface {
             operations: vec![
+                ManagementOperation { name: "events_get".into(), kind: ManagementOperationKind::Query, description: None },
                 ManagementOperation {
                     name: "harness.describe".into(),
                     kind: ManagementOperationKind::Query,
@@ -100,7 +104,7 @@ pub(crate) fn manifest_declaring(
                 },
             ],
             // The supervisor supplies THALAMUS_HARNESS_CONFIG with these module-owned launch settings.
-            config_schema: serde_json::json!({"type":"object","properties":{"executable":{"type":"string"},"plugin":{"type":"string"},"providers":{"type":"object"},"opencode_rows":{"type":"object","properties":{"database":{"type":"string"},"server_url":{"type":"string"},"busy_timeout_ms":{"type":"integer","minimum":0}},"required":["database","server_url"],"additionalProperties":false},"native_tools":{"type":"object","properties":{"enabled":{"type":"boolean","default":false},"connection_file":{"type":"string"},"project_root":{"type":"string"}},"additionalProperties":false},"magic_context":{"type":"object","properties":{"enabled":{"type":"boolean","default":false},"host_runner":{"type":"string"},"project_root":{"type":"string"},"connection_file":{"type":"string"},"storage_dir":{"type":"string"},"config_path":{"type":"string"}},"additionalProperties":false}},"required":["executable","plugin"],"additionalProperties":false}),
+            config_schema: serde_json::json!({"type":"object","properties":{"session_events":{"type":"boolean","default":false},"executable":{"type":"string"},"plugin":{"type":"string"},"providers":{"type":"object"},"opencode_rows":{"type":"object","properties":{"database":{"type":"string"},"server_url":{"type":"string"},"busy_timeout_ms":{"type":"integer","minimum":0}},"required":["database","server_url"],"additionalProperties":false},"native_tools":{"type":"object","properties":{"enabled":{"type":"boolean","default":false},"connection_file":{"type":"string"},"project_root":{"type":"string"}},"additionalProperties":false},"magic_context":{"type":"object","properties":{"enabled":{"type":"boolean","default":false},"host_runner":{"type":"string"},"project_root":{"type":"string"},"connection_file":{"type":"string"},"storage_dir":{"type":"string"},"config_path":{"type":"string"}},"additionalProperties":false}},"required":["executable","plugin"],"additionalProperties":false}),
             observability: vec![],
             identity_scope: vec![IdentityScope::Project, IdentityScope::Session],
             concurrency: Concurrency::ModuleManaged,
@@ -117,6 +121,7 @@ pub(crate) fn manifest_declaring(
                 optional: vec![],
             },
         }))
+        .events(Some(crate::session_events::EVENT_NAMES.iter().map(|name| EventDeclaration::new(*name, 1).with_headers(vec!["session_ref".into()])).collect()))
         .provenance(Some(cli::provenance(nonce)))
         .build()
 }
@@ -281,18 +286,27 @@ pub async fn run(connection_file_path: PathBuf) -> Result<(), Error> {
                     nonce.as_ref(),
                 )),
             );
-            let client = Arc::new(SubcCoreClient::new(connection_file_path, root.clone()));
+            let client = Arc::new(SubcCoreClient::new(
+                connection_file_path.clone(),
+                root.clone(),
+            ));
             let (config, rows) = runtime_config()?;
             let participant =
                 crate::agent_data::Participant::open(store.clone(), rows)?.map(Arc::new);
             let manager = configure_opencode(
                 config,
-                root,
+                root.clone(),
                 ledger.clone(),
                 store.clone(),
                 client.clone(),
                 health.clone(),
             );
+            if let Some(events) = manager
+                .as_ref()
+                .and_then(|manager| manager.session_events.as_ref())
+            {
+                events.start(connection_file_path, root);
+            }
             let drainer = spawn_drainer(ledger.clone(), store, client, health.clone());
             (Some(ledger), Some(drainer), manager, door, participant)
         }
@@ -428,12 +442,16 @@ async fn serve_with_participant<R: AsyncRead + Unpin>(
     door: Arc<dyn thalamus_harness::agent_data::Door + Send + Sync>,
     participant: Option<Arc<crate::agent_data::Participant>>,
 ) -> Result<(), Error> {
+    let events = manager.as_ref().and_then(|m| m.session_events.clone());
+    let queries = Arc::new(crate::session_events::scope_query::Queries::default());
+    let worker_queries = queries.clone();
     let mut routes = std::collections::BTreeMap::<
         (u16, u32),
         (
             String,
             Option<subc_protocol::Principal>,
             subc_protocol::RouteTarget,
+            Option<subc_protocol::scope::ScopeStamp>,
         ),
     >::new();
     let (work_tx, mut work_rx) = mpsc::channel::<Job>(QUEUE_CAPACITY);
@@ -451,7 +469,15 @@ async fn serve_with_participant<R: AsyncRead + Unpin>(
             let manager = manager.clone();
             let worker_health = worker_health.clone();
             let egress = egress.clone();
+            let queries = worker_queries.clone();
             jobs.spawn(async move {
+                let event_stamp = if manager.as_ref().is_some_and(|m| m.session_events.is_some()) {
+                    if let Request::Open { params } = &job.request {
+                        if params.scope.as_ref().is_some_and(|scope| Some(&scope.owner) == job.principal.as_ref()) {
+                            queries.resolve(params.scope.as_ref().expect("scope checked"), &egress).await
+                        } else { None }
+                    } else { None }
+                } else { None };
                 let result = match job.request {
                     Request::Open { ref params }
                         if params
@@ -489,11 +515,12 @@ async fn serve_with_participant<R: AsyncRead + Unpin>(
                     }
                     request => match manager {
                         Some(manager) => {
-                            management::dispatch_live_as(
+                            management::dispatch_live_scoped(
                                 request,
                                 job.caller.as_deref(),
                                 job.principal.as_ref(),
                                 &manager,
+                                event_stamp.as_ref(),
                             )
                             .await
                         }
@@ -526,6 +553,9 @@ async fn serve_with_participant<R: AsyncRead + Unpin>(
             Some(frame) => frame,
             None => return Ok(()),
         };
+        if queries.receive(&frame) {
+            continue;
+        }
         match frame.header.ty {
             FrameType::Goodbye if frame.header.channel == 0 => return Ok(()),
             FrameType::Ping if frame.header.channel == 0 => {
@@ -564,8 +594,15 @@ async fn serve_with_participant<R: AsyncRead + Unpin>(
                                     if let Ok(target) =
                                         serde_json::from_value(body["target"].clone())
                                     {
-                                        routes
-                                            .insert((channel, epoch), (caller, principal, target));
+                                        routes.insert(
+                                            (channel, epoch),
+                                            (
+                                                caller,
+                                                principal,
+                                                target,
+                                                serde_json::from_value(body["scope"].clone()).ok(),
+                                            ),
+                                        );
                                     }
                                 }
                             }
@@ -580,8 +617,8 @@ async fn serve_with_participant<R: AsyncRead + Unpin>(
                 let binding = routes
                     .get(&(frame.header.channel, frame.header.epoch))
                     .cloned();
-                if binding.as_ref().is_some_and(|(_, _, target)| matches!(target, subc_protocol::RouteTarget::InternalService { module_id, service_id } if module_id == MODULE_ID && service_id == cortexkit_role_agent_data::SERVICE_ID)) {
-                    let principal = binding.and_then(|(_, p, _)| p);
+                if binding.as_ref().is_some_and(|(_, _, target, _)| matches!(target, subc_protocol::RouteTarget::InternalService { module_id, service_id } if module_id == MODULE_ID && service_id == cortexkit_role_agent_data::SERVICE_ID)) {
+                    let principal = binding.and_then(|(_, p, _, _)| p);
                     if !crate::agent_data::admitted(principal.as_ref()) {
                         send(tx, error(&frame, "caller_forbidden", "only entorhinal may move agent data")?).await?;
                         continue;
@@ -607,6 +644,36 @@ async fn serve_with_participant<R: AsyncRead + Unpin>(
                     });
                     continue;
                 }
+                if event_operation(&frame).is_some() {
+                    while agent_jobs.try_join_next().is_some() {}
+                    if agent_jobs.len() >= QUEUE_CAPACITY {
+                        send(tx, error(&frame, "busy", "bounded query queue full")?).await?;
+                        continue;
+                    }
+                    let events = events.clone();
+                    let stamp = binding.as_ref().and_then(|(_, _, _, stamp)| stamp.clone());
+                    let principal = binding
+                        .as_ref()
+                        .and_then(|(_, principal, _, _)| principal.clone());
+                    let egress = tx.clone();
+                    agent_jobs.spawn(async move {
+                        let response = tokio::task::spawn_blocking(move || {
+                            event_request(
+                                &frame,
+                                events.as_deref(),
+                                crate::session_events::Viewer {
+                                    principal: principal.as_ref(),
+                                    stamp: stamp.as_ref(),
+                                },
+                            )
+                        })
+                        .await;
+                        if let Ok(Ok(response)) = response {
+                            let _ = send(&egress, response).await;
+                        }
+                    });
+                    continue;
+                }
                 let parsed = if frame.body.len() <= MAX_REQUEST_BYTES {
                     serde_json::from_slice::<Request>(&frame.body).map_err(|e| e.to_string())
                 } else {
@@ -617,8 +684,8 @@ async fn serve_with_participant<R: AsyncRead + Unpin>(
                         if let Err(job) = work_tx.try_send(Job {
                             frame,
                             request,
-                            caller: binding.as_ref().map(|(caller, _, _)| caller.clone()),
-                            principal: binding.and_then(|(_, principal, _)| principal),
+                            caller: binding.as_ref().map(|(caller, _, _, _)| caller.clone()),
+                            principal: binding.and_then(|(_, principal, _, _)| principal),
                         }) {
                             send(
                                 tx,
@@ -636,6 +703,58 @@ async fn serve_with_participant<R: AsyncRead + Unpin>(
             }
             _ => {}
         }
+    }
+}
+
+fn event_operation(frame: &Frame) -> Option<String> {
+    if frame.body.len() > MAX_REQUEST_BYTES {
+        return None;
+    }
+    let body: serde_json::Value = serde_json::from_slice(&frame.body).ok()?;
+    let op = body.get("method").or_else(|| body.get("name"))?.as_str()?;
+    matches!(op, "events_get" | "tool.catalog" | "role.describe").then(|| op.into())
+}
+
+pub(crate) fn event_request(
+    frame: &Frame,
+    publisher: Option<&crate::session_events::Publisher>,
+    viewer: crate::session_events::Viewer<'_>,
+) -> Result<Frame, Error> {
+    use serde_json::json;
+    let body: serde_json::Value = serde_json::from_slice(&frame.body)?;
+    let op = event_operation(frame).ok_or("invalid event operation")?;
+    let result = match op.as_str() {
+        "role.describe" => Ok(
+            json!({"majors":[{"version":"tool-provider/v1","ops":["role.describe","tool.catalog"],"stability":"alpha"}],"implementation_version":env!("CARGO_PKG_VERSION"),"capabilities":[]}),
+        ),
+        "tool.catalog" => {
+            let tools = if publisher.is_some() {
+                vec![crate::session_events::catalog_tool()]
+            } else {
+                vec![]
+            };
+            let digest = crate::session_events::catalog_digest(&tools);
+            Ok(json!({"generation":digest,"catalog_digest":digest,"tools":tools}))
+        }
+        "events_get" => {
+            let args = body
+                .get("params")
+                .or_else(|| body.get("arguments"))
+                .cloned()
+                .unwrap_or(json!({}));
+            match serde_json::from_value::<crate::session_events::Get>(args) {
+                Ok(request) => match publisher {
+                    Some(publisher) => publisher.get(&request, viewer),
+                    None => Err(crate::session_events::not_visible()),
+                },
+                Err(_) => return error(frame, "invalid_request", "invalid events_get arguments"),
+            }
+        }
+        _ => unreachable!("event operation checked"),
+    };
+    match result {
+        Ok(result) => reply(frame, FrameType::Response, json!({"result":result})),
+        Err(refusal) => error(frame, refusal.code, &refusal.message),
     }
 }
 

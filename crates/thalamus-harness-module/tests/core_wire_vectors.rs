@@ -187,6 +187,7 @@ fn fake_config(root: &Path) -> Config {
     let plugin = root.join("plugin.mjs");
     std::fs::write(&plugin, "export default async function() { return {} }").unwrap();
     Config {
+        session_events: false,
         opencode2: None,
         pi: None,
         claude_code: None,

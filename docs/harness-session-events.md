@@ -11,6 +11,15 @@ events live in `crates/thalamus-harness/src/session_events.rs`. Example payloads
 inputs that produce them and payloads a decoder must refuse, are in
 `crates/thalamus-harness/tests/vectors/session-events-v1.json`.
 
+Publication and body retrieval are disabled by default. Set `"session_events": true` in
+`THALAMUS_HARNESS_CONFIG` to enable both. The module subscribes to the admitted OpenCode 1
+and Pi runners' typed adapter streams, including their typed host-exit reasons, and passes
+each event through `from_adapter_event`. OpenCode 2, Codex and Claude Code are not publication
+sources in this implementation. OpenCode 1 labels its turn ends `weak`: an idle signal alone
+does not prove whether a turn completed, stopped or failed. This subscription does not read
+the transcript to establish that outcome, so these weak ends publish no `turn_ended`;
+neither a guessed completion nor an outcome inferred from idle is substituted.
+
 ## Subjects
 
 ```
@@ -222,3 +231,101 @@ sending a new optional field only after consumers run a decoder that knows it. A
 (a new event, a new enum value, a renamed, removed or retyped field, a changed meaning) is a
 new version with its own subjects ending in `.v2`, published alongside `.v1` while consumers
 move.
+
+## Module publication and retrieval
+
+The live publisher takes `cortexkit-bus-naming =0.2.0` and `cortexkit-bus-nats =0.3.0` from
+crates.io. Subjects come from `AccountNames::event_subject`, using the module's fixed id
+`thalamus-harness`. The manifest declares all four v1 events even when publication is off.
+The account is taken only from `ckbus.credential`, never from config, an environment variable
+or a session. When opening the route to ckbus's management surface, the supervised module
+presents its module id and launch nonce so the daemon can attest who is requesting credentials.
+The ckbus management operation `ckbus.nonce_sign` signs every connect/reconnect nonce using
+ckbus's in-memory key; no seed enters the harness module process.
+The worker checks expiry even while idle, renews with `ckbus.credential_renew` five minutes
+before `exp`, and reconnects using the renewed JWT. A failed renewal refetches the credential.
+Only JetStream publish acknowledgements mark a body published.
+
+The body is exactly `SessionEvent::to_bytes()`, with no envelope or extra fields. Headers:
+
+- `Nats-Msg-Id`: `session_ref + ":" + event_name + ":" + decimal(seq)`, with no leading
+  zeroes. These three closed-token components identify a publication deterministically.
+  Retries preserve the original bytes and headers, including when the same key is submitted
+  again with a later observation time.
+- `Ck-Content-Digest`: bare lowercase SHA-256 hex of the body bytes. The header spelling and
+  digest representation follow [Basal's public templates contract, line 220](https://github.com/cortexkit/basal/blob/master/docs/templates.md#L220).
+- `session_ref`: the correlation-only session hash.
+- `agent`: only when resolved from the session's own authoritative scope stamp, never from
+  the requesting caller or an event body. The module obtains that stamp with `scope.describe`
+  on its registered module connection and checks owner/ref/epoch before using its agent.
+  Failed resolution omits the agent and grants no same-agent visibility.
+
+Adapter observation only maps and pushes to memory; it never awaits SQLite, credential RPCs,
+NATS or a publish acknowledgement. A separate worker persists and publishes. Its memory queue
+holds at most 256 notices and drops the oldest on overflow, incrementing `dropped_oldest`.
+This queue is not a durable outbox: a process restart loses pending delivery, and overflow can
+lose delivery even though a body was already retained. The `session_events` health component
+reports queue length, drop/publish counters and the last reason code; failure logs contain only
+reason codes, never bodies, credentials, paths or upstream error strings. Bus failures do not
+refuse a turn.
+
+### `events_get`
+
+The same handler serves the `events_get` query management operation (`method`/`params`) and
+the tool-provider call (`name`/`arguments`). Its catalog descriptor carries top-level
+`emits_events: false`, matching tool-provider 0.9.1's optional field. The binary retains
+`cortexkit-role-tool-provider` 0.7.2 and a single SUBC protocol version;
+`session_events::catalog_tool` adds the boolean after serializing its descriptor to JSON.
+There is no catalog `kind` field in the role contract: query is the management operation's
+kind. CatalogTool 0.7.2 has no field to hide a tool from agent-facing tool lists. When disabled,
+the catalog is empty and retrieval always refuses.
+
+Request: `{"event_key":"<key>","event_name":"idle","version":1}`. `version` may be
+omitted. An unserved integer version receives `event_not_visible`.
+Reply: `{"body":"<exact canonical JSON bytes>","digest":"<bare lowercase sha256>","event_key":"<key>","event_name":"idle","published_at":null}`.
+`published_at` is Unix milliseconds when the local acknowledgement was recorded, or null
+while that acknowledgement is pending. The returned digest is identical to the published
+header. The retained original body is never re-serialized on retrieval.
+
+Visibility is **per agent, not per scope ref**. All identity comes from the daemon's route
+stamp and principal, never request arguments. Direct, unverified and unstamped callers are
+refused. The stamp must be owned by `reserved:prefrontal-core` with `owner_authorized: true`.
+A non-flow caller may read when its agent equals the stored session agent or its selector
+exactly matches the stored session scope. A flow additionally requires a nonempty `flow_id`
+and a present matching agent; its own scope ref may differ from the session's. Global-audience
+flows, sessions without an agent, non-core-owned stamps and other agents receive no flow
+visibility. Authority is checked before checking the supplied event name.
+
+Unknown keys and invisible callers receive exactly the same refusal:
+`{"code":"event_not_visible","message":"event not visible"}`.
+Only a visible caller naming a known key with the wrong event name receives
+`event_name_mismatch`, message `event_name mismatch: expected <stored>, got <given>`.
+
+Canonical bodies and their visibility metadata live in the existing leased SQLite database,
+under migration namespace `harness_events`, version 1. Retention is bounded by seven days from
+local retention and by 10,000 bodies; oldest retained rows are pruned first, including
+unpublished rows. Maintenance runs on the publisher worker and on retrieval. The namespace
+is independent of `harness_ledger`: an older build ignores it rather than interpreting its
+version as a raised ledger floor. The compatibility test opens the unchanged ledger code
+after applying the event migration.
+
+### Optional private-daemon smoke test (Mac)
+
+The pinned daemon source contains ck-bus, but the repository's normal daemon fixture does
+not configure that service. The real-bus smoke test is ignored by default and was not run
+for this change. With an explicitly private daemon configured with ckbus, its NATS event
+stream, and a live supervised `thalamus-harness` generation, run from this worktree:
+
+```sh
+THALAMUS_ALLOW_PRIVATE_BUS_TEST=yes \
+THALAMUS_CKBUS_CONNECTION_FILE="$PRIVATE_SUBC_CONNECTION_FILE" \
+SUBC_LAUNCH_NONCE="$PRIVATE_HARNESS_LAUNCH_NONCE" \
+cargo test --locked -p thalamus-harness-module --lib \
+  session_events::live::tests::private_daemon_publication_smoke \
+  -- --ignored --exact --test-threads=1
+```
+
+Both variables must refer to that private daemon, not the operator's running system. The
+nonce attests the private module's live generation; it is not a NATS seed. The test uses the
+real credential, remote nonce signing, naming and JetStream publish-ack path twice with the
+same canonical body/key. Fake-bus tests, not this smoke test, assert header and body vectors.

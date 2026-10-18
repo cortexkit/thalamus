@@ -298,6 +298,15 @@ pub async fn dispatch_live_as(
     principal: Option<&subc_protocol::Principal>,
     manager: &crate::opencode::Manager,
 ) -> Result<serde_json::Value, Error> {
+    dispatch_live_scoped(request, caller, principal, manager, None).await
+}
+pub(crate) async fn dispatch_live_scoped(
+    request: Request,
+    caller: Option<&str>,
+    principal: Option<&subc_protocol::Principal>,
+    manager: &crate::opencode::Manager,
+    event_stamp: Option<&subc_protocol::scope::ScopeStamp>,
+) -> Result<serde_json::Value, Error> {
     let Some(caller) = caller else {
         return Ok(serde_json::json!({"ok":false,"error":"not_admitted"}));
     };
@@ -313,7 +322,7 @@ pub async fn dispatch_live_as(
                 Err(refusal) => return Ok(refusal.reply()),
             };
             match manager
-                .open_session(
+                .open_session_with_event_stamp(
                     caller,
                     crate::opencode::OpenOptions {
                         harness: params.harness,
@@ -323,6 +332,7 @@ pub async fn dispatch_live_as(
                         project_root: Some(&project_root),
                         model: params.model.as_ref(),
                     },
+                    event_stamp,
                 )
                 .await
             {

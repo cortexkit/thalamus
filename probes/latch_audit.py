@@ -70,6 +70,12 @@ LIVE_STATES = {
     "state: set true on connect and false on disconnect, never held after it changes",
     ("crates/thalamus-harness-module/src/native_tools.rs", "route"): "cached route handle: "
     "reopened after disconnect and cleared on close, never a verdict that the owner is healthy",
+    ("crates/thalamus-harness-module/src/session_events/live.rs", "credentials"): "cached "
+    "credential RPC handle, not an availability verdict: failed initialization leaves it "
+    "empty and the next attempt retries",
+    ("crates/thalamus-harness-module/src/session_events/live.rs", "connected"): "renewable "
+    "NATS connection handle, not an availability verdict: renews before exp, clears on "
+    "every publish failure and reconnects on the next publish",
     ("crates/thalamus-harness-module/src/agent_data/opencode.rs", "activating"): "in-flight "
     "activation marker: set when an activation starts and cleared by a drop guard when it "
     "ends on any path, so status never reads a stale verdict",

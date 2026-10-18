@@ -95,6 +95,7 @@ fn fake_config(root: &std::path::Path, bridge: bool) -> Config {
     let plugin = root.join("plugin.mjs");
     fs::write(&plugin, "export default async function() { return {} }").unwrap();
     Config {
+        session_events: false,
         opencode2: None,
         pi: None,
         claude_code: None,
@@ -642,6 +643,7 @@ async fn provider_requests(port: u16) -> u64 {
 }
 fn real_config(executable: PathBuf, plugin: PathBuf, port: u16) -> Config {
     Config {
+        session_events: false,
         opencode2: None,
         pi: None,
         claude_code: None,

@@ -9393,3 +9393,57 @@ test_count_pattern = "# tests {count}\n# suites"
 expect_red = ["main system fact awaits managed guidance before provider send"]
 expect_message = "provider send escaped before managed guidance"
 timeout_s = 30
+
+[[control]]
+id = "harness-module-session-event-body-never-logged"
+guards = "A publication failure reports a reason code, never a canonical event body or session identity"
+file = "crates/thalamus-harness-module/src/session_events.rs"
+old = '''// A body, transport error or credential can contain private session data.
+                tracing::warn!(target: "session_events", reason, "session event unavailable");'''
+new = '''// A body, transport error or credential can contain private session data.
+                tracing::warn!(target: "session_events", reason, body = %notice.body, "session event unavailable"); // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-module/src/session_events/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["session_events::tests::publication_failure_logs_reason_codes_never_a_body"]
+select = "expected"
+
+[[control]]
+id = "harness-module-session-event-visibility-before-name"
+guards = "An invisible caller with the wrong event name receives the same bytes as an unknown key, not event_name_mismatch"
+file = "crates/thalamus-harness-module/src/session_events/store.rs"
+old = '''if !visible_to(&notice, caller) {'''
+new = '''if !visible_to(&notice, caller) && request.event_name == notice.event_name { // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-module/src/session_events/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["session_events::tests::invisible_name_mismatch_is_byte_identical_to_unknown"]
+select = "expected"
+
+[[control]]
+id = "harness-module-session-event-retrieval-digest-equals-header"
+guards = "events_get returns the same digest as the published Ck-Content-Digest header"
+file = "crates/thalamus-harness-module/src/session_events/store.rs"
+old = '''"digest":notice.digest'''
+new = '''"digest":"0000000000000000000000000000000000000000000000000000000000000000" /* NON-VACUITY BREAK */'''
+test_file = "crates/thalamus-harness-module/src/session_events/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["session_events::tests::republish_preserves_key_body_and_digest_header"]
+select = "expected"
+
+[[control]]
+id = "harness-module-session-event-outage-never-blocks-turn"
+guards = "A full publication queue drops its oldest event rather than waiting on the bus from adapter observation"
+file = "crates/thalamus-harness-module/src/session_events.rs"
+old = '''if buffer.notices.len() == self.capacity {'''
+new = '''if buffer.notices.len() == self.capacity { std::thread::sleep(Duration::from_millis(250)); // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-module/src/session_events/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["session_events::tests::outage_drops_oldest_and_never_blocks_adapter_observation"]
+select = "expected"
