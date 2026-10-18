@@ -1069,6 +1069,11 @@ fn real_opencode_magic_context_lane() {
     );
     let mut command = Command::new("python3");
     command.arg(probe);
+    // The ckdev copy below is re-signed, so the probe checks the staged digest on this original.
+    command.env(
+        "THALAMUS_MC_BIN_ORIGINAL",
+        std::env::var_os("THALAMUS_MC_BIN").unwrap(),
+    );
     for variable in [
         "THALAMUS_MC_BIN",
         "THALAMUS_SUBC_BIN",

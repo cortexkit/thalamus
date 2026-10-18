@@ -48,7 +48,10 @@ def required(name):
 
 
 def check_inputs():
-    binary = required("THALAMUS_MC_BIN")
+    # The Rust test launches a ckdev copy of ck-mc, and cortexkit-test-support strips
+    # and re-signs that copy, so its bytes differ from the staged build. The staged
+    # digest is therefore checked against the original file the test copied.
+    binary = required("THALAMUS_MC_BIN_ORIGINAL" if "THALAMUS_MC_BIN_ORIGINAL" in os.environ else "THALAMUS_MC_BIN")
     fixture = required("THALAMUS_MC_CONTEXT_FIXTURE")
     # Use the expected digest recorded by the separate binary staging run.
     # Computing the expected value here would make any supplied binary pass.

@@ -178,7 +178,7 @@ async fn real_opencode_dreamer_claim() {
     let host_runner = root.0.join("host-runner.mjs");
     // A stand-in for Magic Context's bridge adapter. The plugin refuses an adapter that lacks
     // any method the pinned host-runner provides, so the stub carries all of them.
-    fs::write(&host_runner, "export const createBridgeAdapter = async () => ({run:async x=>({messages:x.messages,kind:'ordinary'}),isFallbackAdmissible:()=>({admissible:false}),recordProviderUsage(){},recordHostFact:async()=>{},receipt:async()=>{},advanceNativeMarker:async()=>({advanced:false}),onOutcome(){},dispose(){}});").unwrap();
+    fs::write(&host_runner, "export const createBridgeAdapter = async () => ({run:async x=>({messages:x.messages,kind:'ordinary'}),isFallbackAdmissible:()=>({admissible:false}),recordProviderUsage(){},recordHostFact:async()=>{},receipt:async()=>{},advanceNativeMarker:async()=>({advanced:false}),onOutcome(){},onSessionDeleted(){},dispose(){}});").unwrap();
     let mc = host::MagicContextLaunch {
         host_runner,
         project_root: root_path.clone(),
