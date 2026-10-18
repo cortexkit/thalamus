@@ -42,6 +42,8 @@ fn row(id: &str, account: &str, platform: bool) -> Value {
     let mut row = json!({"id":id,"account_id":account,"categories":[if platform { "anthropic-platform" } else { "anthropic-native" }],"type":if platform { "apikey" } else { "oauth" },"serves":["anthropic"],"provider_ids":["anthropic"],"auth_method":if platform { "apikey" } else { "oauth" },"state":"active","record_version":1,"operations":["read"]});
     if !platform {
         row["refresh_adapter"] = json!("anthropic");
+        row["plan_tier"] = json!("max_20x");
+        row["plan_tier_source"] = json!("operator");
     }
     row
 }
@@ -51,6 +53,7 @@ struct FakeVault {
     gets: Mutex<Vec<(String, u64)>>,
     reports: AtomicU64,
     lists: AtomicU64,
+    listing_override: Mutex<Option<Value>>,
     version: AtomicU64,
     mismatch: std::sync::atomic::AtomicBool,
     codex: std::sync::atomic::AtomicBool,
@@ -69,6 +72,9 @@ impl FakeVault {
                     return json!({"error":{"code":"unavailable","message":SECRET}});
                 }
                 self.lists.fetch_add(1, Ordering::SeqCst);
+                if let Some(listing) = self.listing_override.lock().unwrap().as_ref() {
+                    return listing.clone();
+                }
                 if self.codex.load(Ordering::SeqCst) {
                     return codex_tests::listing();
                 }

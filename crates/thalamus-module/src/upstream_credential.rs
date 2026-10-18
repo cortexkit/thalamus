@@ -92,23 +92,12 @@ impl CredentialClients {
                 config.project_root.clone(),
                 identity.module_id.clone(),
             );
-        let listing = routing::LiveRoutingTransport::connect_for(
-            &config.connection_file,
-            config.project_root.clone(),
-            identity.clone(),
-            "claustrum",
-            "codex",
-        )
-        .await?;
-        let vault = Arc::new(
-            vault::VaultClient::new(
-                Arc::new(resolver),
-                clock.clone(),
-                config.allow_anthropic_platform,
-                config.header_timeout_ms,
-            )
-            .with_codex_listing(Arc::new(listing)),
-        );
+        let vault = Arc::new(vault::VaultClient::new(
+            Arc::new(resolver),
+            clock.clone(),
+            config.allow_anthropic_platform,
+            config.header_timeout_ms,
+        ));
         let transport = routing::LiveRoutingTransport::connect(
             &config.connection_file,
             config.project_root,

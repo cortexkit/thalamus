@@ -12,7 +12,7 @@ pub(super) fn token(account: &str, version: u64) -> String {
     format!("e30.{payload}.{SECRET}-v{version}")
 }
 pub(super) fn listing() -> Value {
-    let row = |id: &str, account: &str| json!({"id":id,"account_id":account,"categories":["openai-native"],"provider_ids":["openai"],"auth_method":"chatgpt","plan_tier":"pro","state":"active","record_version":1,"operations":["read"],"secret_extra":SECRET,"refresh_token":SECRET});
+    let row = |id: &str, account: &str| json!({"id":id,"account_id":account,"categories":["openai-native"],"type":"oauth","serves":["openai"],"provider_ids":["openai"],"auth_method":"chatgpt","plan_tier":"pro","plan_tier_source":"detected","state":"active","record_version":1,"operations":["read"],"secret_extra":SECRET,"refresh_token":SECRET});
     let mut wrong_provider = row("foreign", "foreign");
     wrong_provider["provider_ids"] = json!(["anthropic"]);
     let mut wrong_auth = row("key", "paid");
@@ -34,13 +34,6 @@ pub(super) fn listing() -> Value {
     }
     listing
 }
-struct Listing(Arc<FakeVault>);
-#[async_trait]
-impl RoutingTransport for Listing {
-    async fn call(&self, bytes: Vec<u8>) -> Result<Value, CredentialError> {
-        Ok(self.0.reply(serde_json::from_slice(&bytes).unwrap()))
-    }
-}
 struct CodexRig {
     fake: Arc<FakeVault>,
     router: Arc<FakeRouting>,
@@ -53,15 +46,12 @@ impl CodexRig {
     fn new() -> Self {
         let fake = Arc::new(FakeVault::default());
         fake.codex.store(true, Ordering::SeqCst);
-        let vault = Arc::new(
-            VaultClient::new(
-                Arc::new(ClaustrumCredentialResolver::with_target(fake.clone(), 0)),
-                fake.clock.clone(),
-                false,
-                120000,
-            )
-            .with_codex_listing(Arc::new(Listing(fake.clone()))),
-        );
+        let vault = Arc::new(VaultClient::new(
+            Arc::new(ClaustrumCredentialResolver::with_target(fake.clone(), 0)),
+            fake.clock.clone(),
+            false,
+            120000,
+        ));
         let router = Arc::new(FakeRouting::default());
         let path = thalamus_core::test_scratch_dir("codex-credentials").join(format!(
             "{}-{}.json",
@@ -122,6 +112,49 @@ async fn roster_filters_deduplicates_and_keeps_only_metadata() {
     assert!(!format!("{rows:?}").contains(SECRET));
     assert!(!rig.client.status().await.to_string().contains(SECRET));
 }
+
+#[tokio::test]
+async fn missing_and_blank_plan_tiers_remain_unknown() {
+    for tier in [None, Some(""), Some("  ")] {
+        let rig = CodexRig::new();
+        let mut listing = listing();
+        for row in listing["result"]["credentials"].as_array_mut().unwrap() {
+            let row = row.as_object_mut().unwrap();
+            row.remove("plan_tier_source");
+            match tier {
+                None => {
+                    row.remove("plan_tier");
+                }
+                Some(tier) => {
+                    row.insert("plan_tier".into(), json!(tier));
+                }
+            }
+        }
+        *rig.fake.listing_override.lock().unwrap() = Some(listing);
+        let (rows, _) = rig.vault.codex_roster(false).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row.plan_tier.is_none()));
+        assert!(rig.fake.gets.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn typed_listing_decode_gaps_do_not_hide_healthy_codex_rows() {
+    let rig = CodexRig::new();
+    let mut listing = listing();
+    let rows = listing["result"]["credentials"].as_array_mut().unwrap();
+    let mut malformed = rows[0].clone();
+    malformed["id"] = json!("malformed-tier");
+    malformed["plan_tier"] = json!(42);
+    rows.push(malformed);
+    listing["result"]["grant_tuples"] = json!([{"operation":"read"}]);
+    *rig.fake.listing_override.lock().unwrap() = Some(listing);
+    let (rows, view) = rig.vault.codex_roster(false).await.unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(view, "codex-view");
+    assert_eq!(rig.vault.codex_health_gaps().await, 3);
+}
+
 #[tokio::test]
 async fn warm_turn_makes_zero_vault_calls() {
     let rig = CodexRig::new();

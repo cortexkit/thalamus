@@ -3144,6 +3144,31 @@ mod tests {
     async fn codex_proxy_status_includes_only_sanitized_client_metadata() {
         const SENTINEL: &str = "synthetic-g1b-secret-never-record-this";
         struct Listing;
+        impl cortexkit_claustrum_client::CredentialGetTarget for Listing {
+            fn credential_get<'a>(
+                &'a self,
+                _: &'a str,
+                _: Option<u64>,
+                _: bool,
+            ) -> cortexkit_claustrum_client::CredentialResolverFuture<
+                'a,
+                Result<serde_json::Value, cortexkit_claustrum_client::CredentialResolverError>,
+            > {
+                Box::pin(async { panic!("status must not read secrets") })
+            }
+            fn credential_list_scoped(
+                &self,
+            ) -> cortexkit_claustrum_client::CredentialResolverFuture<
+                '_,
+                Result<serde_json::Value, cortexkit_claustrum_client::CredentialResolverError>,
+            > {
+                Box::pin(async {
+                    Ok(
+                        json!({"result":{"credentials":[{"id":"chatgpt-a","account_id":"a","categories":["openai-native"],"type":"oauth","serves":["openai"],"provider_ids":["openai"],"auth_method":"chatgpt","plan_tier":"pro","plan_tier_source":"detected","state":"active","record_version":1,"operations":["read"],"secret_extra":SENTINEL,"refresh_token":SENTINEL}],"view":"test"}}),
+                    )
+                })
+            }
+        }
         #[async_trait::async_trait]
         impl upstream_credential::routing::RoutingTransport for Listing {
             async fn call(
@@ -3151,17 +3176,22 @@ mod tests {
                 _: Vec<u8>,
             ) -> Result<serde_json::Value, thalamus_core::upstream_credential::CredentialError>
             {
-                Ok(
-                    json!({"result":{"credentials":[{"id":"chatgpt-a","account_id":"a","categories":["openai-native"],"provider_ids":["openai"],"auth_method":"chatgpt","plan_tier":"pro","state":"active","record_version":1,"operations":["read"],"secret_extra":SENTINEL,"refresh_token":SENTINEL}],"view":"test"}}),
-                )
+                panic!("status must not call routing")
             }
         }
         let root = thalamus_core::test_scratch_dir("codex-status-sanitized");
         let clock = Arc::new(upstream_credential::WallClock);
         let vault = Arc::new(upstream_credential::vault::VaultClient::new(
-            Arc::new(cortexkit_claustrum_client::ClaustrumCredentialResolver::with_live_consumer_identity(root.join("unused-connection"), root.clone(), "thalamus".into())),
-            clock.clone(), false, 120000,
-        ).with_codex_listing(Arc::new(Listing)));
+            Arc::new(
+                cortexkit_claustrum_client::ClaustrumCredentialResolver::with_target(
+                    Arc::new(Listing),
+                    0,
+                ),
+            ),
+            clock.clone(),
+            false,
+            120000,
+        ));
         let routing = Arc::new(
             upstream_credential::routing::RoutingClient::new(
                 Arc::new(Listing),

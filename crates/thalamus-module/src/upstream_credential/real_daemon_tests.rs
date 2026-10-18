@@ -379,24 +379,12 @@ async fn codex_live_scenarios(connection: &Path, rig: &Path) {
     let clock = Arc::new(TestClock::default());
     clock.0.store(700000, Ordering::SeqCst);
     let identity = upstream_credential::AttestedIdentity::from_environment().unwrap();
-    let listing = upstream_credential::routing::LiveRoutingTransport::connect_for(
-        connection,
-        rig.to_owned(),
-        identity.clone(),
-        "claustrum",
-        "codex",
-    )
-    .await
-    .unwrap();
     let resolver = Arc::new(ClaustrumCredentialResolver::with_live_consumer_identity(
         connection.to_owned(),
         rig.to_owned(),
         "thalamus".into(),
     ));
-    let vault = Arc::new(
-        VaultClient::new(resolver, clock.clone(), false, 120000)
-            .with_codex_listing(Arc::new(listing)),
-    );
+    let vault = Arc::new(VaultClient::new(resolver, clock.clone(), false, 120000));
     let transport = upstream_credential::routing::LiveRoutingTransport::connect_for(
         connection,
         rig.to_owned(),

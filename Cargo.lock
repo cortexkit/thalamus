@@ -297,9 +297,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-claustrum-client"
-version = "0.2.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9af3cac7efedb93152beabeee2b21468dd9d7244bd4d1994b490b49767e6788e"
+checksum = "6ea0a9569f0ce183d1740a0367f840e96bc68e15c81f444d5e71f3c32111f41d"
 dependencies = [
  "base64",
  "serde_json",

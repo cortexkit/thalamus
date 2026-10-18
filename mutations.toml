@@ -9642,6 +9642,41 @@ expect_red = ["codex_tests::ciphertext_body_never_switches"]
 expect_message = "assertion failed"
 
 [[control]]
+id = "codex-roster-typed-plan-tier-preserved"
+guards = "Codex roster candidates retain the plan tier from the typed scoped listing."
+file = "crates/thalamus-module/src/upstream_credential/vault.rs"
+old = 'plan_tier: row.plan_tier.filter(|s| !s.trim().is_empty()),'
+new = 'plan_tier: None, // NON-VACUITY BREAK'
+test_file = "crates/thalamus-module/tests/support/codex_credentials.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--test credential_wire_vectors"
+select = "expected"
+expect_red = ["codex_tests::roster_filters_deduplicates_and_keeps_only_metadata"]
+expect_message = "assertion `left == right` failed"
+
+[[control]]
+id = "codex-cached-credential-debug-redacts-token"
+guards = "Debug output for stored Codex credentials never exposes access tokens."
+file = "crates/thalamus-module/src/upstream_credential/vault.rs"
+old = "#[derive(Debug)]\nstruct CodexCached {"
+new = '''impl std::fmt::Debug for CodexCached {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&String::from_utf8_lossy(self.credential.expose())) // NON-VACUITY BREAK
+    }
+}
+struct CodexCached {'''
+test_file = "crates/thalamus-module/src/upstream_credential/vault_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--test credential_wire_vectors"
+expect_red = ["upstream_credential::vault::tests::typed_codex_roster_and_cached_credentials_debug_never_show_tokens"]
+expect_message = "access token leaked in Debug"
+
+[control.select]
+filter = "codex"
+
+[[control]]
 id = "codex-warm-turn-no-vault-read"
 guards = "An ordinary warm Codex turn uses the process lease without a vault read"
 file = "crates/thalamus-module/src/upstream_credential/vault.rs"

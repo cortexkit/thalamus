@@ -60,7 +60,6 @@ pub struct VaultClient {
     header_timeout_ms: u64,
     roster: Mutex<Option<Roster>>,
     leases: Mutex<HashMap<String, LeaseSlot>>,
-    codex_listing: Option<Arc<dyn super::routing::RoutingTransport>>,
     codex_roster: Mutex<Option<CodexRoster>>,
     codex_leases: Mutex<HashMap<String, CodexLeaseSlot>>,
     codex_rejected: Mutex<HashMap<String, u64>>,
@@ -79,7 +78,6 @@ impl VaultClient {
             header_timeout_ms,
             roster: Mutex::new(None),
             leases: Mutex::new(HashMap::new()),
-            codex_listing: None,
             codex_roster: Mutex::new(None),
             codex_leases: Mutex::new(HashMap::new()),
             codex_rejected: Mutex::new(HashMap::new()),
@@ -356,12 +354,14 @@ impl CredentialProvider for VaultClient {
 }
 
 use thalamus_core::upstream_credential::{CodexAccess, CodexCandidate, CodexLease};
+#[derive(Debug)]
 struct CodexRoster {
     checked_at_ms: u64,
     rows: Vec<CodexCandidate>,
     view: String,
     gaps: usize,
 }
+#[derive(Debug)]
 struct CodexCached {
     credential: ResolvedCredential,
     account_id: String,
@@ -391,14 +391,12 @@ impl CodexCached {
     }
 }
 type CodexLeaseSlot = Arc<Mutex<Option<CodexCached>>>;
+
+#[cfg(test)]
+#[path = "vault_tests.rs"]
+mod tests;
+
 impl VaultClient {
-    pub fn with_codex_listing(
-        mut self,
-        transport: Arc<dyn super::routing::RoutingTransport>,
-    ) -> Self {
-        self.codex_listing = Some(transport);
-        self
-    }
     async fn codex_slot(&self, id: &str) -> CodexLeaseSlot {
         self.codex_leases
             .lock()
@@ -406,21 +404,6 @@ impl VaultClient {
             .entry(id.to_owned())
             .or_insert_with(|| Arc::new(Mutex::new(None)))
             .clone()
-    }
-    /// The direct metadata call is needed because cortexkit-claustrum-client 0.2.0
-    /// ListedCredential drops plan_tier (lib.rs:190–207). Move this call to the
-    /// scoped client once a release preserves that list-only field.
-    async fn list_codex_scoped(&self) -> Result<serde_json::Value, CredentialError> {
-        let transport = self
-            .codex_listing
-            .as_ref()
-            .ok_or(CredentialError::Unavailable)?;
-        tokio::time::timeout(
-            Duration::from_millis(VAULT_BUDGET_MS),
-            transport.call(br#"{"method":"credential.list_scoped","params":{}}"#.to_vec()),
-        )
-        .await
-        .map_err(|_| CredentialError::Connectivity)?
     }
     pub async fn codex_roster(
         &self,
@@ -436,48 +419,37 @@ impl VaultClient {
                 return Ok((roster.rows.clone(), roster.view.clone()));
             }
         }
-        let listing = self.list_codex_scoped().await?;
-        let result = listing
-            .get("result")
-            .ok_or(CredentialError::CorruptRecord)?;
-        let rows = result
-            .get("credentials")
-            .and_then(serde_json::Value::as_array)
-            .ok_or(CredentialError::CorruptRecord)?;
-        let view = result
-            .get("view")
-            .and_then(serde_json::Value::as_str)
-            .ok_or(CredentialError::CorruptRecord)?
-            .to_owned();
+        let listing = tokio::time::timeout(
+            Duration::from_millis(VAULT_BUDGET_MS),
+            self.resolver.list_scoped(),
+        )
+        .await
+        .map_err(|_| CredentialError::Connectivity)?
+        .map_err(safe_error)?;
+        let view = listing.view;
         let mut candidates = Vec::new();
-        let mut gaps = 0;
-        for row in rows {
-            let contains = |name: &str, value: &str| {
-                row.get(name)
-                    .and_then(serde_json::Value::as_array)
-                    .is_some_and(|items| items.iter().any(|item| item.as_str() == Some(value)))
-            };
-            if !contains("categories", "openai-native")
-                || !contains("provider_ids", "openai")
-                || row["auth_method"] != "chatgpt"
-                || row["state"] != "active"
-                || !contains("operations", "read")
+        let mut gaps = listing.undecodable_credentials.len() + listing.undecodable_grants.len();
+        for row in listing.credentials {
+            if !row.categories.iter().any(|v| v == "openai-native")
+                || !row.provider_ids.iter().any(|v| v == "openai")
+                || row.auth_method.as_deref() != Some("chatgpt")
+                || row.state != "active"
+                || !row.operations.iter().any(|v| v == "read")
             {
                 continue;
             }
-            let nonblank = |name| {
-                row.get(name)
-                    .and_then(serde_json::Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-            };
-            let (Some(id), Some(account)) = (nonblank("id"), nonblank("account_id")) else {
+            let Some(account) = row.account_id.filter(|s| !s.trim().is_empty()) else {
                 gaps += 1;
                 continue;
             };
+            if row.id.trim().is_empty() {
+                gaps += 1;
+                continue;
+            }
             candidates.push(CodexCandidate {
-                credential_id: id.to_owned(),
-                account_id: account.to_owned(),
-                plan_tier: nonblank("plan_tier").map(str::to_owned),
+                credential_id: row.id,
+                account_id: account,
+                plan_tier: row.plan_tier.filter(|s| !s.trim().is_empty()),
             });
         }
         candidates.sort_by(|a, b| a.credential_id.cmp(&b.credential_id));
