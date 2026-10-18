@@ -911,7 +911,7 @@ async fn real_daemon_native_routes_require_listed_scope_carrier() {
         .unwrap();
     let mut corr = 10;
     let deadline = Instant::now() + Duration::from_secs(60);
-    timeout(Duration::from_secs(60), async {
+    let catalog = timeout(Duration::from_secs(60), async {
         loop {
             let catalog = rpc(&mut stream, 0, 0, corr, json!({"op":"catalog.list"})).await;
             corr += 1;
@@ -922,13 +922,29 @@ async fn real_daemon_native_routes_require_listed_scope_carrier() {
                     .iter()
                     .any(|module| module["module_id"] == *id)
             }) {
-                break;
+                break catalog;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
     .await
     .expect("private modules did not register");
+    let mut tool_providers: Vec<_> = catalog["modules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|module| {
+            module["roles"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|role| role["role"] == "tool_provider")
+        })
+        .map(|module| module["module_id"].as_str().unwrap())
+        .collect();
+    tool_providers.sort_unstable();
+    assert_eq!(tool_providers, ["aft", MODULE_ID]);
+    println!("native discovery daemon catalog tool providers: {tool_providers:?}");
     let scope_owner: Value =
         serde_json::from_slice(&std::fs::read(&scope_evidence).unwrap()).unwrap();
     let direct = route_open(&mut stream, &mut corr, json!({"op":"route.open","target":RouteTarget::ManagementSurface { module_id: MODULE_ID.into() },"identity":BindIdentity::new(rig.clone(), "harness-e2e", "direct-test")}), deadline)
@@ -948,14 +964,15 @@ async fn real_daemon_native_routes_require_listed_scope_carrier() {
     corr += 1;
     let channel = route["route_channel"].as_u64().unwrap() as u16;
     let epoch = route["route_epoch"].as_u64().unwrap() as u32;
-    let denied = rpc(&mut stream, channel, epoch, corr, json!({"method":"harness.open","params":{"harness":"opencode","project_root":rig,"scope":{"owner":"reserved:prefrontal-core","ref":"not-carrier","epoch":1}}})).await;
+    let denied = rpc(&mut stream, channel, epoch, corr, json!({"method":"harness.open","params":{"harness":"opencode","project_root":rig,"native_tools":[{"capabilities":["code.read/v1"],"allow":["read"]}],"scope":{"owner":"reserved:prefrontal-core","ref":"not-carrier","epoch":1}}})).await;
     corr += 1;
     assert_eq!(
-        denied["result"]["error"], "scope_not_carrier",
+        denied["result"]["error"], "capability_unserved",
         "unlisted module admitted scoped provider route: {denied}"
     );
+    assert_eq!(denied["result"]["unreachable"], json!(["aft"]));
     assert!(!bind_evidence.exists(), "scope refusal reached the owner");
-    let allowed = rpc(&mut stream, channel, epoch, corr, json!({"method":"harness.open","params":{"harness":"opencode","project_root":rig,"scope":{"owner":"reserved:prefrontal-core","ref":"carrier","epoch":1}}})).await;
+    let allowed = rpc(&mut stream, channel, epoch, corr, json!({"method":"harness.open","params":{"harness":"opencode","project_root":rig,"native_tools":[{"capabilities":["code.read/v1"],"allow":["read"]}],"scope":{"owner":"reserved:prefrontal-core","ref":"carrier","epoch":1}}})).await;
     corr += 1;
     assert_eq!(
         allowed["result"]["ok"], true,
@@ -969,7 +986,7 @@ async fn real_daemon_native_routes_require_listed_scope_carrier() {
             .collect();
         assert_eq!(
             binds.len(),
-            1,
+            2,
             "execution route opened before first tool call"
         );
         assert_eq!(
@@ -1044,13 +1061,13 @@ async fn real_daemon_native_routes_require_listed_scope_carrier() {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        assert_eq!(binds.len(), 2);
-        assert_eq!(binds[1]["identity"]["session"], native_id);
+        assert_eq!(binds.len(), 3);
+        assert_eq!(binds[2]["identity"]["session"], native_id);
         assert_eq!(
-            binds[1]["principal"],
+            binds[2]["principal"],
             json!({"kind":"reserved","module_id":"thalamus-harness"})
         );
-        assert_eq!(binds[1]["scope"], binds[0]["scope"]);
+        assert_eq!(binds[2]["scope"], binds[0]["scope"]);
     }
     let closed = rpc(
         &mut stream,
@@ -1061,7 +1078,7 @@ async fn real_daemon_native_routes_require_listed_scope_carrier() {
     )
     .await;
     assert_eq!(closed["result"]["ok"], true);
-    println!("private pinned daemon: real_aft={}; scope_not_carrier refused before bind; listed reserved harness carrier admitted catalog and read execution", real_aft.is_some());
+    println!("private pinned daemon: real_aft={}; scope-denied AFT discovery reported unserved before bind; listed reserved harness carrier admitted catalog and read execution", real_aft.is_some());
 }
 
 #[cfg(test)]

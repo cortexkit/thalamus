@@ -4,7 +4,7 @@ use crate::{management::SharedLedger, Error};
 use async_trait::async_trait;
 use cortexkit_role_tool_provider::{
     call::SchemaPin,
-    catalog::{check_reply, reply_deadline_ms, CatalogAnswer, CatalogTool},
+    catalog::{check_reply, reply_deadline_ms, CatalogAnswer, CatalogRequest, CatalogTool},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -13,10 +13,6 @@ use subc_client_rs::ConsumerIdentity;
 use thalamus_harness::{contract::*, ledger::*};
 use tokio::sync::{mpsc, oneshot, Mutex};
 
-pub const OWNER: &str = "aft";
-// Scoped AFT calls must name the same preset used to obtain their catalog.
-// Core's future open policy can select a worker/reader preset instead.
-pub const CATALOG_PRESET: &str = "head";
 // The provider protocol recommends no wait budget for ordinary tools. Use this
 // fallback only when the owner omitted reply metadata, never instead of a declaration.
 pub const UNDECLARED_REPLY_MS: u64 = 120_000;
@@ -65,11 +61,103 @@ pub enum Outcome {
     SessionScopeMissing,
 }
 impl Outcome {
-    fn unavailable() -> Self {
+    fn unavailable_for(module_id: &str) -> Self {
         Self::ProviderUnavailable {
-            provider: OWNER.into(),
-            message: format!("provider_unavailable: {OWNER}"),
+            provider: module_id.into(),
+            message: format!("provider_unavailable: {module_id}"),
         }
+    }
+    fn unavailable() -> Self {
+        Self::unavailable_for("daemon")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Selection {
+    pub capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params: Option<serde_json::Map<String, Value>>,
+    #[serde(default)]
+    pub allow: Allow,
+}
+impl Default for Allow {
+    fn default() -> Self {
+        Self::All(All::All)
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum Allow {
+    Names(Vec<String>),
+    All(All),
+}
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub enum All {
+    #[serde(rename = "all")]
+    All,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Registration {
+    pub module_id: String,
+    pub preset: Option<String>,
+    pub names: Vec<String>,
+    pub dropped: Vec<String>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "error", rename_all = "snake_case")]
+pub enum OpenSessionError {
+    CapabilityUnserved {
+        capability: String,
+    },
+    CapabilityAmbiguous {
+        capability: String,
+        module_ids: Vec<String>,
+    },
+    EntrySpansProviders {
+        module_ids: Vec<String>,
+    },
+    NativeCapabilitiesEmpty,
+    NativePresetInvalid {
+        module_id: String,
+        preset: String,
+    },
+    NativeToolNameCollision {
+        name: String,
+    },
+    NativeCatalogUnavailable {
+        module_id: String,
+    },
+    ScopeNotCarrier,
+}
+impl OpenSessionError {
+    pub fn reply(&self) -> Value {
+        let mut reply = serde_json::to_value(self).expect("native refusal is JSON");
+        reply["ok"] = json!(false);
+        if matches!(self, Self::NativeCatalogUnavailable { .. }) {
+            reply["retryable"] = json!(true);
+        }
+        reply
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct OpenFailure {
+    #[serde(flatten)]
+    pub refusal: OpenSessionError,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreachable: Vec<String>,
+}
+impl OpenFailure {
+    pub fn reply(&self) -> Value {
+        let mut reply = self.refusal.reply();
+        if !self.unreachable.is_empty() {
+            reply["unreachable"] = json!(self.unreachable);
+        }
+        reply
     }
 }
 
@@ -87,8 +175,10 @@ pub struct OpenedRoute {
 }
 #[async_trait]
 pub trait Provider: Send + Sync {
+    async fn modules(&self) -> Result<Vec<String>, Outcome>;
     async fn open(
         &self,
+        module_id: &str,
         session: Option<&str>,
         scope: Option<&crate::management::SessionScope>,
     ) -> Result<OpenedRoute, Outcome>;
@@ -119,8 +209,12 @@ impl SubcProvider {
 mod subc_route;
 #[async_trait]
 impl Provider for SubcProvider {
+    async fn modules(&self) -> Result<Vec<String>, Outcome> {
+        subc_route::modules(&self.connection_file).await
+    }
     async fn open(
         &self,
+        module_id: &str,
         session: Option<&str>,
         scope: Option<&crate::management::SessionScope>,
     ) -> Result<OpenedRoute, Outcome> {
@@ -130,28 +224,74 @@ impl Provider for SubcProvider {
         subc_route::open(
             &self.connection_file,
             &self.root,
+            module_id,
             session,
             scope,
-            module_identity().map_err(|_| Outcome::unavailable())?,
+            module_identity().map_err(|_| Outcome::unavailable_for(module_id))?,
         )
         .await
     }
 }
 
-/// Core will supply the providers and tool names allowed for each agent here.
-/// Until that session-open policy exists, enabling native tools selects every
-/// tool in AFT's catalog, once, before the session definitions are frozen.
-fn select_at_open(catalog: CatalogAnswer) -> Vec<CatalogTool> {
-    catalog.tools
-}
-
 pub struct Lane {
+    entries: Vec<Arc<OwnerLane>>,
+    registrations: Vec<Registration>,
+    unreachable: Vec<String>,
+}
+async fn fetch_catalog(
+    provider: &Arc<dyn Provider>,
+    module_id: &str,
+    scope: &crate::management::SessionScope,
+    request: CatalogRequest,
+) -> Result<CatalogAnswer, OpenSessionError> {
+    let unavailable = || OpenSessionError::NativeCatalogUnavailable {
+        module_id: module_id.into(),
+    };
+    // Discovery routes never execute a tool and are closed before a host launches.
+    let opened =
+        provider
+            .open(module_id, None, Some(scope))
+            .await
+            .map_err(|outcome| match outcome {
+                Outcome::ProviderError { code, .. } if code == "scope_not_carrier" => {
+                    OpenSessionError::ScopeNotCarrier
+                }
+                _ => unavailable(),
+            })?;
+    let answer = opened
+        .route
+        .request(
+            json!({"name":"tool.catalog","arguments":request}),
+            Duration::from_millis(DISCOVERY_MS),
+        )
+        .await;
+    opened.route.close().await;
+    let answer = answer.map_err(|outcome| match outcome {
+        Outcome::ProviderError { code, detail, .. }
+            if code == "invalid_request"
+                && detail["field"] == "preset"
+                && request.preset.is_some() =>
+        {
+            OpenSessionError::NativePresetInvalid {
+                module_id: module_id.into(),
+                preset: request.preset.clone().unwrap(),
+            }
+        }
+        _ => unavailable(),
+    })?;
+    // Tool providers may use the standard result envelope on a routed reply.
+    let answer = answer.get("result").cloned().unwrap_or(answer);
+    serde_json::from_value(answer).map_err(|_| unavailable())
+}
+struct OwnerLane {
     tools: Vec<CatalogTool>,
+    module_id: String,
+    preset: Option<String>,
     provider: Arc<dyn Provider>,
     ledger: SharedLedger,
     route: Mutex<Option<Arc<dyn Route>>>,
-    calls: Mutex<std::collections::HashMap<String, oneshot::Sender<()>>>,
-    closed: std::sync::atomic::AtomicBool,
+    calls: Arc<Mutex<std::collections::HashMap<String, oneshot::Sender<()>>>>,
+    closed: Arc<std::sync::atomic::AtomicBool>,
     scope: crate::management::SessionScope,
 }
 impl Lane {
@@ -159,25 +299,228 @@ impl Lane {
         provider: Arc<dyn Provider>,
         ledger: SharedLedger,
         scope: crate::management::SessionScope,
-    ) -> Result<Arc<Self>, Outcome> {
-        // List tools and immediately close this pre-launch route without executing
-        // any session tool. Calls later bind a new route to the host's native ID.
-        let opened = provider.open(None, Some(&scope)).await?;
-        let answer = opened
-            .route
-            .request(
-                json!({"name":"tool.catalog","arguments":{"preset":CATALOG_PRESET}}),
-                Duration::from_millis(DISCOVERY_MS),
-            )
-            .await;
-        opened.route.close().await;
-        let catalog: CatalogAnswer =
-            serde_json::from_value(answer?).map_err(|_| Outcome::unavailable())?;
-        let tools = select_at_open(catalog);
+        selections: &[Selection],
+    ) -> Result<Arc<Self>, OpenFailure> {
+        let mut unreachable = Vec::new();
+        Self::freeze_inner(provider, ledger, scope, selections, &mut unreachable)
+            .await
+            .map_err(|refusal| OpenFailure {
+                refusal,
+                unreachable,
+            })
+    }
+    async fn freeze_inner(
+        provider: Arc<dyn Provider>,
+        ledger: SharedLedger,
+        scope: crate::management::SessionScope,
+        selections: &[Selection],
+        unreachable: &mut Vec<String>,
+    ) -> Result<Arc<Self>, OpenSessionError> {
+        let mut entries = Vec::new();
+        let mut registrations = Vec::new();
         let mut names = HashSet::new();
-        if tools.is_empty() {
-            return Err(Outcome::unavailable());
+        let calls = Arc::new(Mutex::new(Default::default()));
+        let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // An absent policy must not trigger even catalog discovery.
+        let mut providers = Vec::new();
+        if !selections.is_empty() {
+            let mut modules = provider.modules().await.map_err(|_| {
+                OpenSessionError::NativeCatalogUnavailable {
+                    module_id: "daemon".into(),
+                }
+            })?;
+            modules.sort();
+            modules.dedup();
+            for module_id in modules {
+                if module_id == crate::MODULE_ID {
+                    continue;
+                }
+                let catalog =
+                    match fetch_catalog(&provider, &module_id, &scope, CatalogRequest::default())
+                        .await
+                    {
+                        Ok(catalog) => catalog,
+                        Err(OpenSessionError::ScopeNotCarrier) => {
+                            // A route denied to this session cannot supply its tools or
+                            // compete with a reachable provider for a capability tag.
+                            unreachable.push(module_id);
+                            continue;
+                        }
+                        Err(error) => return Err(error),
+                    };
+                let tags: HashSet<_> = catalog
+                    .tools
+                    .iter()
+                    .flat_map(|t| t.capabilities.iter().cloned())
+                    .collect();
+                providers.push((module_id, tags));
+            }
         }
+        for selection in selections {
+            if selection.capabilities.is_empty() {
+                return Err(OpenSessionError::NativeCapabilitiesEmpty);
+            }
+            let mut owners = std::collections::BTreeSet::new();
+            for capability in &selection.capabilities {
+                let matches: Vec<_> = providers
+                    .iter()
+                    .filter(|(_, tags)| tags.contains(capability))
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                match matches.as_slice() {
+                    [] => {
+                        return Err(OpenSessionError::CapabilityUnserved {
+                            capability: capability.clone(),
+                        })
+                    }
+                    [owner] => {
+                        owners.insert(owner.clone());
+                    }
+                    _ => {
+                        return Err(OpenSessionError::CapabilityAmbiguous {
+                            capability: capability.clone(),
+                            module_ids: matches,
+                        })
+                    }
+                }
+            }
+            if owners.len() != 1 {
+                return Err(OpenSessionError::EntrySpansProviders {
+                    module_ids: owners.into_iter().collect(),
+                });
+            }
+            let module_id = owners
+                .into_iter()
+                .next()
+                .expect("nonempty capabilities resolved");
+            let entry = OwnerLane::freeze(
+                provider.clone(),
+                ledger.clone(),
+                scope.clone(),
+                module_id.clone(),
+                selection,
+                calls.clone(),
+                closed.clone(),
+            )
+            .await?;
+            let selected: Vec<_> = entry.tools.iter().map(|t| t.name.clone()).collect();
+            for name in &selected {
+                if !names.insert(name.clone()) {
+                    return Err(OpenSessionError::NativeToolNameCollision { name: name.clone() });
+                }
+            }
+            let dropped = match &selection.allow {
+                Allow::Names(allow) => allow
+                    .iter()
+                    .filter(|name| !selected.contains(name))
+                    .cloned()
+                    .collect(),
+                Allow::All(_) => vec![],
+            };
+            registrations.push(Registration {
+                module_id,
+                preset: selection.preset.clone(),
+                names: selected,
+                dropped,
+            });
+            entries.push(entry);
+        }
+        Ok(Arc::new(Self {
+            entries,
+            registrations,
+            unreachable: unreachable.clone(),
+        }))
+    }
+    pub fn registrations(&self) -> &[Registration] {
+        &self.registrations
+    }
+    pub fn unreachable(&self) -> &[String] {
+        &self.unreachable
+    }
+    pub fn is_empty(&self) -> bool {
+        self.entries.iter().all(|e| e.tools.is_empty())
+    }
+    pub fn catalog(&self) -> Value {
+        let tools: Vec<_> = self
+            .entries
+            .iter()
+            .flat_map(|entry| {
+                entry.tools.iter().map(|tool| {
+                    let mut tool = serde_json::to_value(tool).expect("catalog tool is JSON");
+                    tool["module_id"] = json!(entry.module_id);
+                    tool
+                })
+            })
+            .collect();
+        json!({"tools":tools,"fallback_ms":UNDECLARED_REPLY_MS,"relay_margin_ms":RELAY_MARGIN_MS})
+    }
+    pub fn deadline(&self, tool: &CatalogTool, args: &Value) -> u64 {
+        OwnerLane::deadline(tool, args)
+    }
+    pub async fn execute(
+        &self,
+        runner: impl Into<Runner>,
+        session: SessionHandle,
+        name: &str,
+        call_id: &str,
+        args: Value,
+    ) -> Outcome {
+        match self
+            .entries
+            .iter()
+            .find(|e| e.tools.iter().any(|t| t.name == name))
+        {
+            Some(entry) => entry.execute(runner, session, name, call_id, args).await,
+            None => Outcome::ProviderError {
+                code: "tool_not_selected".into(),
+                message: "tool not selected at open".into(),
+                detail: Value::Null,
+            },
+        }
+    }
+    pub async fn cancel(&self, call_id: &str) {
+        for entry in &self.entries {
+            entry.cancel(call_id).await;
+        }
+    }
+    pub async fn close(&self) {
+        for entry in &self.entries {
+            entry.close().await;
+        }
+    }
+}
+impl OwnerLane {
+    async fn freeze(
+        provider: Arc<dyn Provider>,
+        ledger: SharedLedger,
+        scope: crate::management::SessionScope,
+        module_id: String,
+        selection: &Selection,
+        calls: Arc<Mutex<std::collections::HashMap<String, oneshot::Sender<()>>>>,
+        closed: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<Arc<Self>, OpenSessionError> {
+        let unavailable = || OpenSessionError::NativeCatalogUnavailable {
+            module_id: module_id.clone(),
+        };
+        let mut request = CatalogRequest::new(selection.params.clone().unwrap_or_default());
+        if let Some(preset) = &selection.preset {
+            request = request.with_preset(preset);
+        }
+        let catalog = fetch_catalog(&provider, &module_id, &scope, request).await?;
+        let tools: Vec<_> = catalog
+            .tools
+            .into_iter()
+            .filter(|tool| {
+                tool.capabilities
+                    .iter()
+                    .any(|tag| selection.capabilities.contains(tag))
+                    && match &selection.allow {
+                        Allow::Names(names) => names.contains(&tool.name),
+                        Allow::All(_) => true,
+                    }
+            })
+            .collect();
+        let mut names = HashSet::new();
         for tool in &tools {
             if !names.insert(&tool.name)
                 || tool.name.is_empty()
@@ -189,23 +532,22 @@ impl Lane {
                     .encode()
                     .is_err()
             {
-                return Err(Outcome::unavailable());
+                return Err(unavailable());
             }
         }
         Ok(Arc::new(Self {
             tools,
+            module_id,
+            preset: selection.preset.clone(),
             provider,
             ledger,
             route: Mutex::new(None),
-            calls: Mutex::new(Default::default()),
-            closed: false.into(),
+            calls,
+            closed,
             scope,
         }))
     }
-    pub fn catalog(&self) -> Value {
-        json!({"owner":OWNER,"tools":self.tools,"fallback_ms":UNDECLARED_REPLY_MS,"relay_margin_ms":RELAY_MARGIN_MS})
-    }
-    pub fn deadline(&self, tool: &CatalogTool, args: &Value) -> u64 {
+    fn deadline(tool: &CatalogTool, args: &Value) -> u64 {
         // reply_deadline_ms takes the greater of its result and the fallback.
         // Pass zero for declared tools so a short deadline is not extended.
         reply_deadline_ms(
@@ -234,14 +576,19 @@ impl Lane {
         }
         let opened = self
             .provider
-            .open(Some(&session.native_id.0), Some(&self.scope))
+            .open(
+                &self.module_id,
+                Some(&session.native_id.0),
+                Some(&self.scope),
+            )
             .await?;
         let route = opened.route.clone();
         let mut pushes = opened.pushes;
         let scope = self.scope.ledger_id();
+        let module_id = self.module_id.clone();
         tokio::spawn(async move {
             while let Some(push) = pushes.recv().await {
-                if let Some(request) = notice_request(&session, &scope, &push) {
+                if let Some(request) = notice_request(&module_id, &session, &scope, &push) {
                     // Ledger::accept checks the persisted provider/session/scope
                     // tuple, refusing a notice unless this session called the owner.
                     let _ = runner.submit(&session, request).await;
@@ -288,7 +635,7 @@ impl Lane {
         let recorded = self.ledger.lock().map_err(|_| ()).and_then(|mut ledger| {
             ledger
                 .record_provider_call(
-                    &ProviderId(OWNER.into()),
+                    &ProviderId(self.module_id.clone()),
                     &session.id,
                     &self.scope.ledger_id(),
                 )
@@ -300,8 +647,11 @@ impl Lane {
             let pin = SchemaPin::new(name, &tool.schema_digest, tool.semantics)
                 .encode()
                 .expect("validated frozen pin");
-            let budget = Duration::from_millis(self.deadline(tool, &args));
-            let body = json!({"name":name,"arguments":args,"tool_call_id":call_id,"call_key":call_id,"schema_pin":pin,"preset":CATALOG_PRESET});
+            let budget = Duration::from_millis(Self::deadline(tool, &args));
+            let mut body = json!({"name":name,"arguments":args,"tool_call_id":call_id,"call_key":call_id,"schema_pin":pin});
+            if let Some(preset) = &self.preset {
+                body["preset"] = json!(preset);
+            }
             tokio::select! {
                 _ = cancelled => Outcome::Cancelled,
                 result = tokio::time::timeout(budget, route.request(body, budget)) => match result {
@@ -332,6 +682,7 @@ impl Lane {
 }
 
 pub fn notice_request(
+    module_id: &str,
     session: &SessionHandle,
     scope: &ScopeId,
     push: &Value,
@@ -351,13 +702,13 @@ pub fn notice_request(
         _ => format!("{kind}:{task}"),
     };
     Some(DeliveryRequest {
-        delivery_id: DeliveryId(format!("aft:{}:{key}", session.id.0)),
+        delivery_id: DeliveryId(format!("{module_id}:{}:{key}", session.id.0)),
         session: session.id.clone(),
         class: DeliveryClass::Steer,
         origin: DeliveryOrigin::SystemNotice,
-        text: format!("<system_notice provider=\"aft\">{push}</system_notice>"),
+        text: format!("<system_notice provider=\"{module_id}\">{push}</system_notice>"),
         caller: DeliveryCaller::Provider {
-            provider: ProviderId(OWNER.into()),
+            provider: ProviderId(module_id.into()),
             delivery_id: key,
             scope: scope.clone(),
         },

@@ -363,7 +363,7 @@ async fn mcp_front_forwards_native_tool_id_and_worker_scope() {
     let provider = crate::native_tools::tests::FakeAft::new(30_000);
     f.manager.use_native_provider_for_tests(provider.clone());
     let scope = crate::native_tools::tests::scope();
-    let opened = f.rpc(json!({"method":"harness.open","params":{"harness":"claude-code","project_root":f.project,"scope":scope}})).await;
+    let opened = f.rpc(json!({"method":"harness.open","params":{"harness":"claude-code","project_root":f.project,"scope":scope,"native_tools":crate::native_tools::tests::selections()}})).await;
     assert_eq!(opened["ok"], true, "{opened}");
     let s: SessionHandle = serde_json::from_value(opened["session"].clone()).unwrap();
     assert_eq!(
@@ -416,8 +416,12 @@ async fn mcp_carrier_uses_the_frozen_lane_reply_budget() {
     }
     #[async_trait]
     impl Provider for Catalog {
+        async fn modules(&self) -> Result<Vec<String>, Outcome> {
+            Ok(vec!["aft".into()])
+        }
         async fn open(
             &self,
+            _: &str,
             _: Option<&str>,
             _: Option<&SessionScope>,
         ) -> Result<OpenedRoute, Outcome> {
@@ -432,6 +436,7 @@ async fn mcp_carrier_uses_the_frozen_lane_reply_budget() {
         Arc::new(Catalog),
         f.ledger.clone(),
         crate::native_tools::tests::scope(),
+        &crate::native_tools::tests::selections(),
     )
     .await
     .unwrap();

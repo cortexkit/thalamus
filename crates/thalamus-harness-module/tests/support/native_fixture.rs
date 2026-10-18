@@ -39,8 +39,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         tokio::net::TcpStream::connect((endpoint.host.as_str(), endpoint.port)).await?;
     authenticate_client(&mut stream, &config, std::time::Duration::from_secs(2)).await?;
     let flags = Flags::new(false, Priority::Interactive, false);
-    let manifest = json!({"module_id":id,"module_version":"0.1.0","protocol_ver":2,
+    let mut manifest = json!({"module_id":id,"module_version":"0.1.0","protocol_ver":2,
         "provides":[{"role":"tool_provider","tools":[{"name":"read","execution_mode":"pure","schema":{"type":"object"}}],"identity_scope":[],"concurrency":"module_managed","emits_push":false,"sub_supervises":false}]});
+    if id == "prefrontal-core" {
+        manifest["provides"] = json!([]);
+    }
     let hello = json!({"manifest":manifest,"protocol_ver":2,"launch_nonce":nonce.value()});
     write_frame(
         &mut stream,
@@ -145,7 +148,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             writeln!(file, "{body}")?;
             json!({"op":"route.bind"})
         } else if body["name"] == "tool.catalog" {
-            json!({"generation":"fixture","catalog_digest":"fixture","tools":[{"name":"read","description":"Private fake AFT read","input_schema":{"type":"object","properties":{"filePath":{"type":"string"}}},"schema_digest":"a".repeat(64),"semantics":1}]})
+            json!({"generation":"fixture","catalog_digest":"fixture","tools":[{"name":"read","description":"Private fake AFT read","input_schema":{"type":"object","properties":{"filePath":{"type":"string"}}},"schema_digest":"a".repeat(64),"semantics":1,"capabilities":["code.read/v1"]}]})
         } else if body["name"] == "read" {
             json!({"content":[{"type":"text","text":"SCOPED_OWNER_EXECUTED"}],"isError":false})
         } else if body["op"] == "health.check" {

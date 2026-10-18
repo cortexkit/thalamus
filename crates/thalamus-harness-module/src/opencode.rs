@@ -274,6 +274,9 @@ struct Live {
     model: Option<crate::management::OpenModel>,
     turn_end_quality: Quality,
     lane: Lane,
+    native_policy: Vec<crate::native_tools::Selection>,
+    native_registrations: Vec<crate::native_tools::Registration>,
+    native_unreachable: Vec<String>,
 }
 impl Drop for Live {
     fn drop(&mut self) {
@@ -311,7 +314,7 @@ pub enum Refusal {
     HostUnavailable,
     SessionGone,
     TransportUnavailable,
-    ProviderCatalogUnavailable,
+    NativeTools(crate::native_tools::OpenFailure),
     ScopeNotCarrier,
     ProjectRootMismatch(crate::management::RootSource),
 }
@@ -325,6 +328,7 @@ pub struct OpenOptions<'a> {
     pub scope: Option<&'a crate::management::SessionScope>,
     pub project_root: Option<&'a std::path::Path>,
     pub model: Option<&'a crate::management::OpenModel>,
+    pub native_tools: &'a [crate::native_tools::Selection],
 }
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -333,6 +337,40 @@ impl std::fmt::Display for Refusal {
 }
 impl std::error::Error for Refusal {}
 impl Manager {
+    pub fn native_tools_enabled(&self) -> bool {
+        self.config.native_tools.enabled
+    }
+    pub(crate) async fn native_registrations(
+        &self,
+        caller: &str,
+    ) -> Vec<crate::native_tools::Registration> {
+        if let Some(claude) = &self.claude {
+            if claude.owns(caller).await {
+                return claude.native_registrations(caller).await;
+            }
+        }
+        self.slot(caller)
+            .await
+            .lock()
+            .await
+            .as_ref()
+            .map(|live| live.native_registrations.clone())
+            .unwrap_or_default()
+    }
+    pub(crate) async fn native_unreachable(&self, caller: &str) -> Vec<String> {
+        if let Some(claude) = &self.claude {
+            if claude.owns(caller).await {
+                return claude.native_unreachable(caller).await;
+            }
+        }
+        self.slot(caller)
+            .await
+            .lock()
+            .await
+            .as_ref()
+            .map(|live| live.native_unreachable.clone())
+            .unwrap_or_default()
+    }
     #[cfg(test)]
     pub(crate) fn use_native_provider_for_tests(
         &mut self,
@@ -590,6 +628,7 @@ impl Manager {
             scope,
             project_root,
             model,
+            native_tools: native_policy,
         } = options;
         if (harness == crate::management::OpenHarness::Pi && self.config.pi.is_none())
             || (harness == crate::management::OpenHarness::Opencode
@@ -655,7 +694,10 @@ impl Manager {
             if existing.session.host.harness != harness.identity() {
                 return Err(Refusal::UnsupportedPolicy);
             }
-            if existing.scope.as_ref() != scope || existing.model.as_ref() != model {
+            if existing.scope.as_ref() != scope
+                || existing.model.as_ref() != model
+                || existing.native_policy != native_policy
+            {
                 return Err(Refusal::UnsupportedPolicy);
             }
             if existing.project_root.as_deref() != project_root {
@@ -691,25 +733,28 @@ impl Manager {
         // paths appear in host logs and must not reveal the credential.
         let name = format!("launch-{:016x}", rand::random::<u64>());
         let native_tools = match (&self.native_provider, scope) {
-            _ if pi => None,
+            _ if pi || native_policy.is_empty() => None,
             (Some(provider), Some(scope)) => Some(
                 crate::native_tools::Lane::freeze(
                     provider.clone(),
                     self.ledger.clone(),
                     scope.clone(),
+                    native_policy,
                 )
                 .await
-                .map_err(|outcome| match outcome {
-                    crate::native_tools::Outcome::ProviderError { code, .. }
-                        if code == "scope_not_carrier" =>
-                    {
-                        Refusal::ScopeNotCarrier
-                    }
-                    _ => Refusal::ProviderCatalogUnavailable,
-                })?,
+                .map_err(Refusal::NativeTools)?,
             ),
             _ => None,
         };
+        let native_registrations = native_tools
+            .as_ref()
+            .map(|l| l.registrations().to_vec())
+            .unwrap_or_default();
+        let native_unreachable = native_tools
+            .as_ref()
+            .map(|lane| lane.unreachable().to_vec())
+            .unwrap_or_default();
+        let native_tools = native_tools.filter(|lane| !lane.is_empty());
         let offered = native_tools.is_some();
         if self.config.native_tools.enabled {
             self.health.native_tools_for(
@@ -717,6 +762,10 @@ impl Manager {
                 offered,
                 (!offered).then_some(if pi {
                     crate::pi::NATIVE_TOOLS_UNAVAILABLE
+                } else if native_policy.is_empty() {
+                    "no native tools selected"
+                } else if scope.is_some() {
+                    "selection contains no native tools"
                 } else {
                     "no session scope: provider tools not offered"
                 }),
@@ -1067,6 +1116,9 @@ impl Manager {
                     model: model.cloned(),
                     turn_end_quality,
                     lane,
+                    native_policy: native_policy.to_vec(),
+                    native_registrations,
+                    native_unreachable,
                 });
                 self.health.session_for(caller, json!({"harness":harness,"lane":lane.name(),"version":lane.version(),"turn_end_quality":turn_end_quality,"magic_context":lane == Lane::V1 && self.config.magic_context.enabled,"magic_context_reason":if lane == Lane::V1 { None } else { Some("magic_context_adapter_unavailable") },"native_tools":offered,"native_tools_reason":if pi { Some(crate::pi::NATIVE_TOOLS_UNAVAILABLE) } else { None }}));
                 Ok(session)
@@ -1285,12 +1337,14 @@ impl Manager {
                 lane: live.lane.name().into(),
                 model: live.model.clone(),
                 native_id: live.session.native_id.clone(),
+                native_tools: live.native_registrations.clone(),
                 project_root: live
                     .project_root
                     .as_ref()
                     .map(|root| root.to_string_lossy().into_owned()),
                 session: live.session.id.clone(),
                 turn_end_quality: live.turn_end_quality,
+                unreachable: live.native_unreachable.clone(),
                 version: live.lane.version().into(),
             });
         }

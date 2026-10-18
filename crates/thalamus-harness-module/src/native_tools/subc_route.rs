@@ -11,6 +11,70 @@ use subc_protocol::{BindIdentity, ErrorBody, Flags, Frame, FrameType, Priority, 
 use subc_transport::{auth::authenticate_client, connection_file, read_frame, write_frame};
 use tokio::{net::TcpStream, time::timeout};
 
+pub(super) async fn modules(connection: &Path) -> Result<Vec<String>, Outcome> {
+    timeout(Duration::from_millis(DISCOVERY_MS), async {
+        let config = connection_file::read(connection).map_err(|_| Outcome::unavailable())?;
+        let endpoint = config.endpoints.first().ok_or_else(Outcome::unavailable)?;
+        let mut stream = TcpStream::connect((endpoint.host.as_str(), endpoint.port))
+            .await
+            .map_err(|_| Outcome::unavailable())?;
+        authenticate_client(&mut stream, &config, Duration::from_secs(2))
+            .await
+            .map_err(|_| Outcome::unavailable())?;
+        let request = frame(
+            FrameType::Request,
+            0,
+            0,
+            1,
+            br#"{"op":"catalog.list"}"#.to_vec(),
+        )?;
+        write_frame(&mut stream, &request)
+            .await
+            .map_err(|_| Outcome::unavailable())?;
+        loop {
+            let incoming = read_frame(&mut stream)
+                .await
+                .map_err(|_| Outcome::unavailable())?
+                .ok_or_else(Outcome::unavailable)?;
+            if incoming.header.ty == FrameType::Ping {
+                let pong = frame(
+                    FrameType::Pong,
+                    incoming.header.channel,
+                    incoming.header.epoch,
+                    incoming.header.corr,
+                    vec![],
+                )?;
+                write_frame(&mut stream, &pong)
+                    .await
+                    .map_err(|_| Outcome::unavailable())?;
+            } else if incoming.header.channel == 0 && incoming.header.corr == 1 {
+                return provider_modules(&terminal(incoming)?);
+            }
+        }
+    })
+    .await
+    .map_err(|_| Outcome::unavailable())?
+}
+
+pub(super) fn provider_modules(catalog: &Value) -> Result<Vec<String>, Outcome> {
+    let rows = catalog["modules"]
+        .as_array()
+        .ok_or_else(Outcome::unavailable)?;
+    let mut modules = Vec::new();
+    for row in rows {
+        let roles = row["roles"].as_array().ok_or_else(Outcome::unavailable)?;
+        if roles.iter().any(|role| role["role"] == "tool_provider") {
+            modules.push(
+                row["module_id"]
+                    .as_str()
+                    .ok_or_else(Outcome::unavailable)?
+                    .to_owned(),
+            );
+        }
+    }
+    Ok(modules)
+}
+
 enum Command {
     Request {
         corr: u64,
@@ -21,6 +85,7 @@ enum Command {
     Close(oneshot::Sender<()>),
 }
 struct Transport {
+    module_id: String,
     commands: mpsc::UnboundedSender<Command>,
     corr: AtomicU64,
     closing: Arc<std::sync::atomic::AtomicBool>,
@@ -44,7 +109,7 @@ impl Route for Transport {
     }
     async fn request(&self, body: Value, budget: Duration) -> Result<Value, Outcome> {
         if self.is_closed() {
-            return Err(Outcome::unavailable());
+            return Err(Outcome::unavailable_for(&self.module_id));
         }
         let corr = self.corr.fetch_add(1, Ordering::Relaxed);
         if corr == u64::MAX {
@@ -69,7 +134,10 @@ impl Route for Transport {
             }),
             Err(_) => Err(Outcome::DeadlineExceeded),
         };
-        result
+        result.map_err(|outcome| match outcome {
+            Outcome::ProviderUnavailable { .. } => Outcome::unavailable_for(&self.module_id),
+            other => other,
+        })
     }
     async fn close(&self) {
         let (tx, rx) = oneshot::channel();
@@ -126,13 +194,14 @@ fn terminal(frame: Frame) -> Result<Value, Outcome> {
 
 pub(super) fn open_body(
     root: &Path,
+    module_id: &str,
     session: Option<&str>,
     scope: Option<&crate::management::SessionScope>,
     identity: ConsumerIdentity,
 ) -> Result<Value, Outcome> {
     let scope = scope.ok_or(Outcome::SessionScopeMissing)?;
     Ok(
-        json!({"op":"route.open","target":RouteTarget::ToolProvider { module_id: OWNER.into() },
+        json!({"op":"route.open","target":RouteTarget::ToolProvider { module_id: module_id.into() },
         "identity":BindIdentity::new(root.to_path_buf(), "opencode", session.unwrap_or("catalog-preflight")), "consumer_identity":identity,
         "scope":scope.selector(), "role_versions":{"tool-provider":"v1"}}),
     )
@@ -140,11 +209,12 @@ pub(super) fn open_body(
 pub(super) async fn open(
     connection: &Path,
     root: &Path,
+    module_id: &str,
     session: Option<&str>,
     scope: Option<&crate::management::SessionScope>,
     identity: ConsumerIdentity,
 ) -> Result<OpenedRoute, Outcome> {
-    let body = open_body(root, session, scope, identity)?;
+    let body = open_body(root, module_id, session, scope, identity)?;
     let result = timeout(Duration::from_millis(DISCOVERY_MS), async {
         let config = connection_file::read(connection).map_err(|_| Outcome::unavailable())?;
         let endpoint = config.endpoints.first().ok_or_else(Outcome::unavailable)?;
@@ -157,11 +227,12 @@ pub(super) async fn open(
         bind_stream(stream, body).await
     })
     .await
-    .map_err(|_| Outcome::unavailable())?;
+    .map_err(|_| Outcome::unavailable_for(module_id))?;
     result.map_err(|outcome| match outcome {
         Outcome::ProviderError { ref code, .. } if !code.starts_with("scope_") => {
-            Outcome::unavailable()
+            Outcome::unavailable_for(module_id)
         }
+        Outcome::ProviderUnavailable { .. } => Outcome::unavailable_for(module_id),
         other => other,
     })
 }
@@ -170,6 +241,10 @@ pub(super) async fn bind_stream(
     mut stream: TcpStream,
     body: Value,
 ) -> Result<OpenedRoute, Outcome> {
+    let module_id = body["target"]["module_id"]
+        .as_str()
+        .unwrap_or("daemon")
+        .to_owned();
     let request = frame(FrameType::Request, 0, 0, 1, body.to_string().into_bytes())?;
     write_frame(&mut stream, &request)
         .await
@@ -214,18 +289,19 @@ pub(super) async fn bind_stream(
         .as_u64()
         .and_then(|v| u32::try_from(v).ok())
         .ok_or_else(Outcome::unavailable)?;
-    Ok(start_buffered(stream, channel, epoch, buffered))
+    Ok(start_buffered(stream, channel, epoch, buffered, module_id))
 }
 
 #[cfg(test)]
 pub(super) fn start(stream: TcpStream, channel: u16, epoch: u32) -> OpenedRoute {
-    start_buffered(stream, channel, epoch, vec![])
+    start_buffered(stream, channel, epoch, vec![], "aft".into())
 }
 fn start_buffered(
     stream: TcpStream,
     channel: u16,
     epoch: u32,
     buffered: Vec<Frame>,
+    module_id: String,
 ) -> OpenedRoute {
     let (mut reader, mut writer) = stream.into_split();
     let (commands, mut rx) = mpsc::unbounded_channel();
@@ -245,6 +321,7 @@ fn start_buffered(
     });
     let closing = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let actor_closing = closing.clone();
+    let owner = module_id.clone();
     tokio::spawn(async move {
         let mut pending: HashMap<u64, oneshot::Sender<Result<Value, Outcome>>> = HashMap::new();
         let mut closed = None;
@@ -277,7 +354,7 @@ fn start_buffered(
                     Some(incoming) if incoming.header.channel == 0 && incoming.header.ty == FrameType::Push => {
                         if let Ok(body) = serde_json::from_slice::<Value>(&incoming.body) {
                             let affected = body["channels"].as_array().map_or_else(
-                                || body["module_id"] == OWNER,
+                                || body["module_id"] == owner,
                                 |channels| channels.iter().any(|c| c.as_u64() == Some(u64::from(channel))),
                             );
                             if affected && matches!(body["op"].as_str(), Some("route.closing" | "route.closed")) {
@@ -342,6 +419,7 @@ fn start_buffered(
     });
     OpenedRoute {
         route: Arc::new(Transport {
+            module_id,
             commands,
             corr: AtomicU64::new(2),
             closing,

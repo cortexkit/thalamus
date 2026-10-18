@@ -3,17 +3,17 @@ import assert from "node:assert/strict";
 import { createBridge } from "../bridge.mjs";
 import { fakeModule, envFor, history } from "./helpers.mjs";
 
-const tools = [{ name: "bash", description: "Owner's exact bash description", input_schema: {
+const tools = [{ module_id: "aft", name: "bash", description: "Owner's exact bash description", input_schema: {
   type: "object", properties: { command: { type: "string", description: "command bytes" }, wait: { type: "boolean" } },
   required: ["command"], additionalProperties: false,
-}, reply: { max_ms: 180_000 } }, { name: "read", description: "Owner's exact read description", input_schema: {
+}, reply: { max_ms: 180_000 } }, { module_id: "aft", name: "read", description: "Owner's exact read description", input_schema: {
   type: "object", properties: { filePath: { type: "string" }, range: { anyOf: [{ type: "integer" }, { type: "string" }] } },
   required: ["filePath"], additionalProperties: false,
 } }];
 
-async function fixture(t, decide = () => ({})) {
+async function fixture(t, decide = () => ({}), catalogTools = tools) {
   const module = await fakeModule(async (request, response, body) => {
-    if (request.url.endsWith("/catalog")) return { catalog: { owner: "aft", tools, fallback_ms: 120_000, relay_margin_ms: 10 } };
+    if (request.url.endsWith("/catalog")) return { catalog: { tools: catalogTools, fallback_ms: 120_000, relay_margin_ms: 10 } };
     if (request.url.endsWith("/execute")) return decide(body);
     return {};
   });
@@ -72,6 +72,30 @@ test("native flag off does not discover tools or alter capabilities", async (t) 
   await bridge.hooks["experimental.chat.messages.transform"]({}, history());
   assert.equal(module.requests[0].body.capabilities.native_tools, false);
   assert.equal(module.requests.some((r) => r.path.includes("native-tools")), false);
+});
+
+test("two providers keep exact definitions and name the selected owner on outage", async (t) => {
+  const mixed = [tools[0], { ...tools[1], module_id: "repository" }];
+  const { bridge, module } = await fixture(t, () => ({ result: { outcome: "provider_unavailable" } }), mixed);
+  for (const tool of mixed) {
+    const output = {};
+    bridge.hooks["tool.definition"]({ toolID: tool.name }, output);
+    assert.deepEqual(output, { description: tool.description, jsonSchema: tool.input_schema });
+    assert.equal(await bridge.hooks.tool[tool.name].execute({}, { sessionID: "ses_host", callID: `call_${tool.name}` }), `provider_unavailable: ${tool.module_id}`);
+  }
+  assert.deepEqual(module.requests.filter((r) => r.path.endsWith("/execute")).map((r) => r.body.tool), ["bash", "read"]);
+});
+
+test("a native catalog without module identity fails closed", async (t) => {
+  const { module } = await fixture(t);
+  const invalid = await fakeModule(() => ({ catalog: { tools: [{ ...tools[0], module_id: undefined }], fallback_ms: 120_000, relay_margin_ms: 10 } }));
+  t.after(() => invalid.close());
+  const reports = [];
+  const bridge = createBridge({ env: { ...envFor(invalid.url), THALAMUS_NATIVE_TOOLS: "true" }, report(entry) { reports.push(entry); } });
+  await bridge.initializeNativeTools();
+  assert.equal(reports.some((r) => r.code === "THALAMUS_NATIVE_TOOLS_FAILED"), true);
+  assert.equal(bridge.hooks.tool, undefined);
+  assert.equal(module.requests.filter((r) => r.path.endsWith("/execute")).length, 0);
 });
 
 test("native first-party images and sidecars reach OpenCode result slots", async (t) => {

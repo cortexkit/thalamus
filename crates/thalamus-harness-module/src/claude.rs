@@ -271,6 +271,7 @@ fn tool_error(code: &str) -> mcp::ToolError {
 }
 
 struct Live {
+    native_policy: Vec<crate::native_tools::Selection>,
     runner: runner::Session,
     session: SessionHandle,
     description: crate::management::SessionDescription,
@@ -424,6 +425,7 @@ impl Manager {
         if let Some(live) = slot.as_ref() {
             if live.scope.as_ref() != options.scope
                 || live.description.model.as_ref() != Some(&model)
+                || live.native_policy != options.native_tools
             {
                 return Err(Refusal::UnsupportedPolicy);
             }
@@ -448,13 +450,28 @@ impl Manager {
             return Err(Refusal::ResumeUnsupported);
         }
         let lane = match (provider, options.scope) {
+            _ if options.native_tools.is_empty() => None,
             (Some(provider), Some(scope)) => Some(
-                crate::native_tools::Lane::freeze(provider, self.ledger.clone(), scope.clone())
-                    .await
-                    .map_err(|_| Refusal::ProviderCatalogUnavailable)?,
+                crate::native_tools::Lane::freeze(
+                    provider,
+                    self.ledger.clone(),
+                    scope.clone(),
+                    options.native_tools,
+                )
+                .await
+                .map_err(Refusal::NativeTools)?,
             ),
             _ => None,
         };
+        let native_registrations = lane
+            .as_ref()
+            .map(|l| l.registrations().to_vec())
+            .unwrap_or_default();
+        let native_unreachable = lane
+            .as_ref()
+            .map(|lane| lane.unreachable().to_vec())
+            .unwrap_or_default();
+        let lane = lane.filter(|lane| !lane.is_empty());
         let tools = lane
             .as_ref()
             .map(|l| {
@@ -564,6 +581,9 @@ impl Manager {
         self.attach(
             caller,
             options.scope.cloned(),
+            options.native_tools.to_vec(),
+            native_registrations,
+            native_unreachable,
             project.into(),
             model,
             worker,
@@ -580,6 +600,9 @@ impl Manager {
         &self,
         caller: &str,
         scope: Option<SessionScope>,
+        native_policy: Vec<crate::native_tools::Selection>,
+        native_registrations: Vec<crate::native_tools::Registration>,
+        native_unreachable: Vec<String>,
         project: PathBuf,
         model: crate::management::OpenModel,
         worker: super::claude_workers::Root,
@@ -785,9 +808,11 @@ impl Manager {
             lane: "stream-json".into(),
             model: Some(model),
             native_id: session.native_id.clone(),
+            native_tools: native_registrations,
             project_root: project.to_str().map(str::to_owned),
             session: session.id.clone(),
             turn_end_quality: Quality::Weak,
+            unreachable: native_unreachable,
             version: host::ACCEPTED[0].into(),
         };
         self.health.host_for(caller, None);
@@ -799,6 +824,7 @@ impl Manager {
             runner,
             session: session.clone(),
             description,
+            native_policy,
             scope,
             admission,
             stop,
@@ -889,6 +915,27 @@ impl Manager {
                 })
             })
             .collect()
+    }
+    pub(crate) async fn native_registrations(
+        &self,
+        caller: &str,
+    ) -> Vec<crate::native_tools::Registration> {
+        self.slot(caller)
+            .await
+            .lock()
+            .await
+            .as_ref()
+            .map(|live| live.description.native_tools.clone())
+            .unwrap_or_default()
+    }
+    pub(crate) async fn native_unreachable(&self, caller: &str) -> Vec<String> {
+        self.slot(caller)
+            .await
+            .lock()
+            .await
+            .as_ref()
+            .map(|live| live.description.unreachable.clone())
+            .unwrap_or_default()
     }
     pub async fn shutdown(&self) {
         let callers: Vec<_> = self.callers.lock().await.keys().cloned().collect();

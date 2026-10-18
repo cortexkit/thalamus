@@ -20,6 +20,8 @@ use thalamus_harness_module::{
     opencode::{Config, Manager},
     wire, MODULE_ID,
 };
+#[path = "support/native_catalog.rs"]
+mod native_catalog;
 #[path = "support/scratch.rs"]
 mod scratch;
 
@@ -31,6 +33,31 @@ const OPEN_PI: &[u8] =
 const OPEN_MISSING_ROOT: &[u8] = br#"{"method":"harness.open","params":{"harness":"opencode"}}"#;
 const OPEN_RELATIVE_ROOT: &[u8] =
     br#"{"method":"harness.open","params":{"harness":"opencode","project_root":"work/project"}}"#;
+
+const OPEN_NATIVE_NAMES: &[u8] = br#"{"method":"harness.open","params":{"harness":"opencode","project_root":"/work/project","native_tools":[{"capabilities":["code.read/v1","code.edit/v1"],"preset":"worker","params":{"confine":"root"},"allow":["read","missing"]}]}}"#;
+const OPEN_NATIVE_ALL: &[u8] = br#"{"method":"harness.open","params":{"harness":"opencode","project_root":"/work/project","native_tools":[{"capabilities":["code.read/v1","code.edit/v1"],"allow":"all"}]}}"#;
+const OPEN_NATIVE_DEFAULT_ALLOW: &[u8] = br#"{"method":"harness.open","params":{"harness":"opencode","project_root":"/work/project","native_tools":[{"capabilities":["code.read/v1"]}]}}"#;
+const OPEN_NATIVE_EMPTY: &[u8] = br#"{"method":"harness.open","params":{"harness":"opencode","project_root":"/work/project","native_tools":[]}}"#;
+const OPEN_NATIVE_ZERO: &[u8] = br#"{"method":"harness.open","params":{"harness":"opencode","project_root":"/work/project","native_tools":[{"capabilities":["code.read/v1"],"allow":["missing"]}]}}"#;
+const OPEN_NATIVE_UNKNOWN_PRESET: &[u8] = br#"{"method":"harness.open","params":{"harness":"opencode","project_root":"/work/project","native_tools":[{"capabilities":["code.read/v1"],"preset":"unknown"}]}}"#;
+const OPEN_NATIVE_SPANS: &[u8] = br#"{"method":"harness.open","params":{"harness":"opencode","project_root":"/work/project","native_tools":[{"capabilities":["code.read/v1","repository.read/v1"]}]}}"#;
+const OPEN_NATIVE_COLLISION: &[u8] = br#"{"method":"harness.open","params":{"harness":"opencode","project_root":"/work/project","native_tools":[{"capabilities":["code.read/v1"]},{"capabilities":["repository.read/v1"]}]}}"#;
+const REPLY_NATIVE_ABSENT: &[u8] = br#"{"result":{"native_tools":[],"ok":true,"session":{"host":{"harness":"opencode","id":"host-vector"},"id":"session-vector","native_id":"ses_vector"}}}"#;
+const REPLY_NATIVE_NAMES: &[u8] = br#"{"result":{"native_tools":[{"dropped":["missing"],"module_id":"aft","names":["read"],"preset":"worker"}],"ok":true,"session":{"host":{"harness":"opencode","id":"host-vector"},"id":"session-vector","native_id":"ses_vector"}}}"#;
+const REPLY_NATIVE_ALL: &[u8] = br#"{"result":{"native_tools":[{"dropped":[],"module_id":"aft","names":["read","edit"],"preset":null}],"ok":true,"session":{"host":{"harness":"opencode","id":"host-vector"},"id":"session-vector","native_id":"ses_vector"}}}"#;
+const REPLY_NATIVE_DEFAULT_ALLOW: &[u8] = br#"{"result":{"native_tools":[{"dropped":[],"module_id":"aft","names":["read"],"preset":null}],"ok":true,"session":{"host":{"harness":"opencode","id":"host-vector"},"id":"session-vector","native_id":"ses_vector"}}}"#;
+const REPLY_NATIVE_ZERO: &[u8] = br#"{"result":{"native_tools":[{"dropped":["missing"],"module_id":"aft","names":[],"preset":null}],"ok":true,"session":{"host":{"harness":"opencode","id":"host-vector"},"id":"session-vector","native_id":"ses_vector"}}}"#;
+const REPLY_NATIVE_DISABLED: &[u8] = br#"{"result":{"native_tools":[],"native_tools_disabled":true,"ok":true,"session":{"host":{"harness":"opencode","id":"host-vector"},"id":"session-vector","native_id":"ses_vector"}}}"#;
+const REPLY_NATIVE_UNREACHABLE: &[u8] = br#"{"result":{"native_tools":[{"dropped":[],"module_id":"aft","names":["read"],"preset":null}],"ok":true,"session":{"host":{"harness":"opencode","id":"host-vector"},"id":"session-vector","native_id":"ses_vector"},"unreachable":["restricted"]}}"#;
+const REFUSAL_NATIVE_SCOPE_UNSERVED: &[u8] = br#"{"result":{"capability":"code.read/v1","error":"capability_unserved","ok":false,"unreachable":["aft"]}}"#;
+const REFUSAL_NATIVE_UNSERVED: &[u8] =
+    br#"{"result":{"capability":"code.read/v1","error":"capability_unserved","ok":false}}"#;
+const REFUSAL_NATIVE_AMBIGUOUS: &[u8] = br#"{"result":{"capability":"code.read/v1","error":"capability_ambiguous","module_ids":["aft","repository"],"ok":false}}"#;
+const REFUSAL_NATIVE_SPANS: &[u8] =
+    br#"{"result":{"error":"entry_spans_providers","module_ids":["aft","repository"],"ok":false}}"#;
+const REFUSAL_NATIVE_PRESET: &[u8] = br#"{"result":{"error":"native_preset_invalid","module_id":"aft","ok":false,"preset":"unknown"}}"#;
+const REFUSAL_NATIVE_COLLISION: &[u8] =
+    br#"{"result":{"error":"native_tool_name_collision","name":"read","ok":false}}"#;
 
 /// Management reply bodies. The module wraps every operation result in `result`, and the
 /// object keys are sorted.
@@ -48,8 +75,8 @@ const RECEIPT_HOST_EXITED_BEFORE_LANDING: &[u8] = br#"{"method":"delivery.receip
 const RECEIPT_NOTICE_LANDED_NATIVE: &[u8] = br#"{"method":"delivery.receipt","params":{"sequence":1,"recipient":{"recipient":"core","effect_id":"effect-notice"},"receipt":{"request":{"delivery_id":"effect-notice","session":"session-vector","class":"steer","origin":"system_notice","text":"notice text","caller":{"caller":"core"},"hold_limit":null},"state":{"state":"landed","via":"native","evidence":{"evidence":"host_history","message_id":"msg_host_entry"}},"accepted_at":10,"hold_deadline":60010,"updated_at":12},"resolution":false}}"#;
 
 /// One entry of `harness.describe`'s `sessions` array.
-const SESSION_WEAK: &[u8] = br#"{"harness":"opencode","lane":"v1","model":{"id":"claude-sonnet-4-5","provider":"anthropic"},"native_id":"ses_vector","project_root":"/work/project","session":"session-vector","turn_end_quality":"weak","version":"1.18.35"}"#;
-const SESSION_STRONG: &[u8] = br#"{"harness":"opencode","lane":"v2","model":null,"native_id":"ses_vector","project_root":"/work/project","session":"session-vector","turn_end_quality":"strong","version":"2.0.26"}"#;
+const SESSION_WEAK: &[u8] = br#"{"harness":"opencode","lane":"v1","model":{"id":"claude-sonnet-4-5","provider":"anthropic"},"native_id":"ses_vector","native_tools":[],"project_root":"/work/project","session":"session-vector","turn_end_quality":"weak","version":"1.18.35"}"#;
+const SESSION_STRONG: &[u8] = br#"{"harness":"opencode","lane":"v2","model":null,"native_id":"ses_vector","native_tools":[],"project_root":"/work/project","session":"session-vector","turn_end_quality":"strong","version":"2.0.26"}"#;
 
 fn ledger(label: &str) -> SharedLedger {
     let path = scratch::scratch(label).join("store.db");
@@ -508,10 +535,14 @@ async fn live_describe_reports_each_session_in_the_pinned_shape() {
     let live = Stopping(manager(&root.0, fake_config(&root.0), ledger.clone()));
     let mut connection = Connection::start(ledger, Some(live.0.clone()));
     connection.bind().await;
-    let opened: Value = serde_json::from_slice(&connection.send(OPEN_OPENCODE).await).unwrap();
+    let mut opened: Value = serde_json::from_slice(&connection.send(OPEN_OPENCODE).await).unwrap();
     assert_eq!(opened["result"]["ok"], true, "{opened}");
     let session: SessionHandle =
         serde_json::from_value(opened["result"]["session"].clone()).unwrap();
+    opened["result"]["session"]["id"] = json!("session-vector");
+    opened["result"]["session"]["native_id"] = json!("ses_vector");
+    opened["result"]["session"]["host"]["id"] = json!("host-vector");
+    assert_eq!(serde_json::to_vec(&opened).unwrap(), REPLY_NATIVE_ABSENT);
     // Reopening for the same caller with a different root is refused, pointing at the
     // already-open session as the root it differs from.
     let other_root = json!({"method":"harness.open","params":{"harness":"opencode","project_root":"/elsewhere","model":{"id":"claude-sonnet-4-5","provider":"anthropic"}}});
@@ -569,4 +600,138 @@ async fn host_ignoring_project_root_returns_the_pinned_named_refusal() {
         "host ignored root without its named refusal"
     );
     connection.stop().await;
+}
+
+async fn native_vector_reply(request: &[u8], providers: native_catalog::Providers) -> Vec<u8> {
+    use thalamus_harness_module::native_tools::Lane;
+    let params = open_params(request);
+    let scope = serde_json::from_value(
+        json!({"owner":"reserved:prefrontal-core","ref":"vector","epoch":1}),
+    )
+    .unwrap();
+    let result = match Lane::freeze(
+        Arc::new(providers),
+        ledger("native-vectors"),
+        scope,
+        &params.native_tools,
+    )
+    .await
+    {
+        Ok(lane) => thalamus_harness_module::management::open_reply(
+            vector_session(),
+            lane.registrations().to_vec(),
+            false,
+            lane.unreachable().to_vec(),
+        ),
+        Err(error) => error.reply(),
+    };
+    serde_json::to_vec(&json!({"result":result})).unwrap()
+}
+fn vector_session() -> SessionHandle {
+    SessionHandle {
+        id: SessionId("session-vector".into()),
+        native_id: NativeSessionId("ses_vector".into()),
+        host: HostHandle {
+            id: HostId("host-vector".into()),
+            harness: HarnessIdentity::Opencode,
+        },
+    }
+}
+
+#[tokio::test]
+async fn native_selection_vectors_are_frozen_catalog_and_open_reply_bytes() {
+    for (request, reply) in [
+        (OPEN_OPENCODE, REPLY_NATIVE_ABSENT),
+        (OPEN_NATIVE_EMPTY, REPLY_NATIVE_ABSENT),
+        (OPEN_NATIVE_NAMES, REPLY_NATIVE_NAMES),
+        (OPEN_NATIVE_ALL, REPLY_NATIVE_ALL),
+        (OPEN_NATIVE_DEFAULT_ALLOW, REPLY_NATIVE_DEFAULT_ALLOW),
+        (OPEN_NATIVE_ZERO, REPLY_NATIVE_ZERO),
+        (OPEN_NATIVE_UNKNOWN_PRESET, REFUSAL_NATIVE_PRESET),
+    ] {
+        assert_eq!(
+            native_vector_reply(request, native_catalog::Providers::default()).await,
+            reply,
+            "{}",
+            String::from_utf8_lossy(request)
+        );
+    }
+    let disabled =
+        thalamus_harness_module::management::open_reply(vector_session(), vec![], true, vec![]);
+    assert_eq!(
+        serde_json::to_vec(&json!({"result":disabled})).unwrap(),
+        REPLY_NATIVE_DISABLED
+    );
+    for request in [OPEN_NATIVE_NAMES, OPEN_NATIVE_ALL, OPEN_NATIVE_ZERO] {
+        assert_eq!(reencode_open(&open_params(request)), request);
+    }
+    for entry in [
+        json!({"capabilities":["code.read/v1"],"allow":"some"}),
+        json!({"capability":"code.read/v1","allow":"all"}),
+        json!({"capabilities":["code.read/v1"],"params":[],"allow":"all"}),
+        json!({"capabilities":["code.read/v1"],"unknown":true}),
+    ] {
+        let mut request: Value = serde_json::from_slice(OPEN_NATIVE_ALL).unwrap();
+        request["params"]["native_tools"] = json!([entry]);
+        assert!(serde_json::from_value::<Request>(request).is_err());
+    }
+}
+
+#[tokio::test]
+async fn native_resolution_refusal_vectors_name_unserved_ambiguous_spanning_and_colliding_providers(
+) {
+    let mut none = native_catalog::Providers::default();
+    none.catalogs.clear();
+    assert_eq!(
+        native_vector_reply(OPEN_NATIVE_DEFAULT_ALLOW, none).await,
+        REFUSAL_NATIVE_UNSERVED
+    );
+    let mut ambiguous = native_catalog::Providers::default();
+    ambiguous
+        .catalogs
+        .insert("repository".into(), native_catalog::catalog());
+    assert_eq!(
+        native_vector_reply(OPEN_NATIVE_DEFAULT_ALLOW, ambiguous).await,
+        REFUSAL_NATIVE_AMBIGUOUS
+    );
+    for (request, reply) in [
+        (OPEN_NATIVE_SPANS, REFUSAL_NATIVE_SPANS),
+        (OPEN_NATIVE_COLLISION, REFUSAL_NATIVE_COLLISION),
+    ] {
+        let mut providers = native_catalog::Providers::default();
+        let mut catalog = native_catalog::catalog();
+        catalog["tools"] = json!([catalog["tools"][0].clone()]);
+        catalog["tools"][0]["capabilities"] = json!(["repository.read/v1"]);
+        providers.catalogs.insert("repository".into(), catalog);
+        assert_eq!(native_vector_reply(request, providers).await, reply);
+    }
+}
+
+#[tokio::test]
+async fn native_scope_unreachable_reply_vectors_skip_denied_providers() {
+    use thalamus_harness_module::native_tools::Outcome;
+    let denied = || Outcome::ProviderError {
+        code: "scope_not_carrier".into(),
+        message: "target is outside the carrier grant".into(),
+        detail: Value::Null,
+    };
+    let mut providers = native_catalog::Providers::default();
+    providers
+        .catalogs
+        .insert("restricted".into(), native_catalog::catalog());
+    providers.open_errors.insert("restricted".into(), denied());
+    providers
+        .catalogs
+        .insert(MODULE_ID.into(), native_catalog::catalog());
+    providers.open_errors.insert(MODULE_ID.into(), denied());
+    assert_eq!(
+        native_vector_reply(OPEN_NATIVE_DEFAULT_ALLOW, providers).await,
+        REPLY_NATIVE_UNREACHABLE
+    );
+    let mut providers = native_catalog::Providers::default();
+    providers.open_errors.insert("aft".into(), denied());
+    assert_eq!(
+        native_vector_reply(OPEN_NATIVE_DEFAULT_ALLOW, providers).await,
+        REFUSAL_NATIVE_SCOPE_UNSERVED
+    );
 }

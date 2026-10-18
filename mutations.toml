@@ -2000,8 +2000,8 @@ expect_message = "production imported a private MC dependency"
 id = "opencode-native-owner-outage-keeps-tools"
 guards = "An owner outage never removes definitions from the session's frozen native catalog"
 file = "crates/thalamus-harness-module/src/native_tools.rs"
-old = '''json!({"owner":OWNER,"tools":self.tools,"fallback_ms":UNDECLARED_REPLY_MS,"relay_margin_ms":RELAY_MARGIN_MS})'''
-new = '''json!({"owner":OWNER,"tools":[],"fallback_ms":UNDECLARED_REPLY_MS,"relay_margin_ms":RELAY_MARGIN_MS}) // NON-VACUITY BREAK'''
+old = '''json!({"tools":tools,"fallback_ms":UNDECLARED_REPLY_MS,"relay_margin_ms":RELAY_MARGIN_MS})'''
+new = '''json!({"tools":[],"fallback_ms":UNDECLARED_REPLY_MS,"relay_margin_ms":RELAY_MARGIN_MS}) // NON-VACUITY BREAK'''
 test_file = "crates/thalamus-harness-module/src/opencode_tests.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
@@ -2043,7 +2043,7 @@ expect_message = "missing typed drain outcome"
 id = "opencode-native-deadline-is-owner-declared"
 guards = "A fixed module deadline cannot replace AFT's declared per-call reply budget"
 file = "crates/thalamus-harness-module/src/native_tools.rs"
-old = '''let budget = Duration::from_millis(self.deadline(tool, &args));'''
+old = '''let budget = Duration::from_millis(Self::deadline(tool, &args));'''
 new = '''let budget = Duration::from_millis(120_000); // NON-VACUITY BREAK'''
 test_file = "crates/thalamus-harness-module/src/opencode_tests.rs"
 runner = "cargo"
@@ -10118,3 +10118,134 @@ timeout_s = 120
 build_timeout_s = 600
 [control.select]
 filter = "session_events::tests"
+
+[[control]]
+id = "harness-native-policy-fail-closed"
+guards = "An absent or empty native tool policy never falls back to a provider-wide default"
+file = "crates/thalamus-harness-module/src/management.rs"
+old = '''native_tools: &params.native_tools,'''
+new = '''native_tools: &serde_json::from_value::<Vec<crate::native_tools::Selection>>(serde_json::json!([{"capabilities":["code.read/v1"]}])).unwrap(), // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-module/src/opencode_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["opencode::tests::native_policy_absent_or_empty_is_fail_closed_before_discovery"]
+expect_message = "absent policy registered tools"
+
+[[control]]
+id = "harness-native-allow-filter"
+guards = "Capability selection cannot register a catalog tool absent from the allow list"
+file = "crates/thalamus-harness-module/src/native_tools.rs"
+old = '''Allow::Names(names) => names.contains(&tool.name),'''
+new = '''Allow::Names(_) => true, // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-module/src/native_tools/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["native_tools::tests::native_allow_filter_drops_unknown_and_out_of_capability_names"]
+expect_message = "allow/capability filter widened registration"
+
+[[control]]
+id = "harness-native-catalog-preset-and-params"
+guards = "Catalog discovery preserves each entry's requested preset and provider params"
+file = "crates/thalamus-harness-module/src/native_tools.rs"
+old = '''request = request.with_preset(preset);'''
+new = '''request = request.with_preset("head"); // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-module/src/native_tools/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["native_tools::tests::native_catalog_preserves_params_and_preset_and_omits_default_preset"]
+expect_message = "catalog preset or params changed"
+
+[[control]]
+id = "harness-native-call-preset"
+guards = "Every later call preserves the frozen entry's preset and does not invent a default"
+file = "crates/thalamus-harness-module/src/native_tools.rs"
+old = '''body["preset"] = json!(preset);'''
+new = '''body["preset"] = json!("head"); // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-module/src/opencode_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["opencode::tests::native_call_stamps_worker_preset_or_omits_it_when_absent"]
+expect_message = "execution preset changed"
+
+[[control]]
+id = "harness-native-unserved-capability"
+guards = "An unresolved capability refuses the open rather than picking a provider by name"
+file = "crates/thalamus-harness-module/src/native_tools.rs"
+old = '''return Err(OpenSessionError::CapabilityUnserved {
+                            capability: capability.clone(),
+                        })'''
+new = '''owners.insert("aft".into()); // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-module/src/native_tools/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["native_tools::tests::native_unserved_capability_refuses_without_fetching_selected_catalog"]
+expect_message = "unserved capability accepted"
+
+[[control]]
+id = "harness-native-open-echo"
+guards = "Core learns exactly the names registered natively, not an empty relay skip list"
+file = "crates/thalamus-harness-module/src/management.rs"
+old = '''let native_tools = manager.native_registrations(caller).await;'''
+new = '''let native_tools = Vec::new(); // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-module/src/opencode_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["opencode::tests::native_open_echoes_only_registered_names_and_freezes_policy"]
+expect_message = "open did not echo registered names"
+
+[[control]]
+id = "harness-native-name-collision"
+guards = "Two resolved providers cannot register the same native tool name"
+file = "crates/thalamus-harness-module/src/native_tools.rs"
+old = '''if !names.insert(name.clone()) {'''
+new = '''if false && !names.insert(name.clone()) { // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-module/src/native_tools/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["native_tools::tests::native_ambiguity_spanning_entries_and_collisions_refuse"]
+expect_message = "called `Option::unwrap()` on a `None` value"
+
+[[control]]
+id = "harness-native-discovery-scope-denial-is-unreachable"
+guards = "A provider outside this session's carrier grant cannot make discovery fatal or compete with reachable providers"
+file = "crates/thalamus-harness-module/src/native_tools.rs"
+old = '''unreachable.push(module_id);
+                            continue;'''
+new = '''return Err(OpenSessionError::ScopeNotCarrier); // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-module/src/native_tools/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["native_tools::tests::native_discovery_skips_scope_denied_provider_without_ambiguity"]
+expect_message = "scope-denied discovery became fatal"
+
+[[control]]
+id = "harness-native-discovery-excludes-self"
+guards = "Native tool discovery never opens a route to the harness module's own tool-provider surface"
+file = "crates/thalamus-harness-module/src/native_tools.rs"
+old = '''if module_id == crate::MODULE_ID {
+                    continue;
+                }'''
+new = '''// NON-VACUITY BREAK: attempt the harness's own tool-provider surface'''
+test_file = "crates/thalamus-harness-module/src/native_tools/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["native_tools::tests::native_discovery_never_opens_its_own_tool_provider"]
+expect_message = "self was attempted as a discovery target"

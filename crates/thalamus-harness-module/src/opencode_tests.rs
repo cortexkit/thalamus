@@ -1121,11 +1121,13 @@ async fn native_fixture(
     instance.native_provider = Some(owner.clone());
     let manager = Managed::new(instance);
     let session = manager
-        .open_with_scope(
+        .open_session(
             "caller",
-            None,
-            false,
-            Some(&crate::native_tools::tests::scope()),
+            OpenOptions {
+                scope: Some(&crate::native_tools::tests::scope()),
+                native_tools: &crate::native_tools::tests::selections(),
+                ..Default::default()
+            },
         )
         .await
         .unwrap();
@@ -1200,6 +1202,7 @@ async fn native_call_reaches_owner_with_host_call_id() {
         *owner.opens.lock().unwrap(),
         vec![
             (None, crate::native_tools::tests::scope()),
+            (None, crate::native_tools::tests::scope()),
             (
                 Some(session.native_id.0.clone()),
                 crate::native_tools::tests::scope()
@@ -1228,8 +1231,12 @@ async fn native_owner_outage_never_changes_frozen_catalog() {
             ["catalog"]
             .clone();
         assert_eq!(
-            after["tools"],
-            crate::native_tools::tests::catalog(1000)["tools"],
+            after["tools"], before["tools"],
+            "owner outage removed tools"
+        );
+        assert_eq!(
+            after["tools"].as_array().unwrap().len(),
+            6,
             "owner outage removed tools"
         );
         assert_eq!(
@@ -1336,7 +1343,16 @@ async fn native_missing_scope_offers_no_provider_tools_or_bare_fallback() {
     instance.health.native_tools_configured(true);
     instance.native_provider = Some(owner.clone());
     let manager = Managed::new(instance);
-    let session = manager.open("caller", None, false).await.unwrap();
+    let session = manager
+        .open_session(
+            "caller",
+            OpenOptions {
+                native_tools: &crate::native_tools::tests::selections(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
     assert!(
         owner.opens.lock().unwrap().is_empty(),
         "missing scope opened a bare provider route"
@@ -1386,13 +1402,13 @@ async fn native_catalog_outage_refuses_open_retryably_before_host_launch() {
     instance.config.native_tools.enabled = true;
     instance.native_provider = Some(owner.clone());
     let manager = Managed::new(instance);
-    let request = serde_json::from_value(json!({"method":"harness.open","params":{"harness":"opencode","project_root":root.0,"scope":{"owner":"reserved:prefrontal-core","ref":"agent-scope","epoch":9}}})).unwrap();
+    let request = serde_json::from_value(json!({"method":"harness.open","params":{"harness":"opencode","project_root":root.0,"native_tools":crate::native_tools::tests::selections(),"scope":{"owner":"reserved:prefrontal-core","ref":"agent-scope","epoch":9}}})).unwrap();
     let reply = crate::management::dispatch_live(request, Some("caller"), &manager)
         .await
         .unwrap();
     assert_eq!(
         reply,
-        json!({"ok":false,"error":"provider_catalog_unavailable: aft","retryable":true})
+        json!({"ok":false,"error":"native_catalog_unavailable","module_id":"aft","retryable":true})
     );
     assert!(
         !root.0.join("hosts").exists(),
@@ -1435,11 +1451,13 @@ async fn real_opencode_native_tools_off_and_on_provider_envelope() {
                 enabled.then(|| owner.clone() as Arc<dyn crate::native_tools::Provider>);
             let manager = Managed::new(instance);
             let session = manager
-                .open_with_scope(
+                .open_session(
                     "caller",
-                    None,
-                    false,
-                    Some(&crate::native_tools::tests::scope()),
+                    OpenOptions {
+                        scope: Some(&crate::native_tools::tests::scope()),
+                        native_tools: &crate::native_tools::tests::selections(),
+                        ..Default::default()
+                    },
                 )
                 .await
                 .unwrap();
@@ -1540,4 +1558,307 @@ async fn real_opencode_native_tools_off_and_on_provider_envelope() {
             manager.shutdown().await;
         }
     }
+}
+
+async fn native_policy_fixture(
+    policy: Option<Value>,
+    enabled: bool,
+) -> (
+    Scratch,
+    Managed,
+    Arc<crate::native_tools::tests::FakeAft>,
+    Value,
+) {
+    let root = Scratch(scratch::scratch("native-policy"));
+    let (_, ledger) = open(&root.0.join("ledger.db"));
+    let mut instance = Manager::new(
+        fake_config(&root.0, true),
+        root.0.clone(),
+        ledger,
+        Arc::new(Core(std::sync::Mutex::new(vec![]))),
+        Arc::new(Health::default()),
+    )
+    .unwrap();
+    let owner = crate::native_tools::tests::FakeAft::new(1000);
+    instance.config.native_tools.enabled = enabled;
+    instance.native_provider =
+        enabled.then(|| owner.clone() as Arc<dyn crate::native_tools::Provider>);
+    let manager = Managed::new(instance);
+    let mut params = json!({"harness":"opencode","project_root":root.0,"scope":crate::native_tools::tests::scope()});
+    if let Some(policy) = policy {
+        params["native_tools"] = policy;
+    }
+    let request = serde_json::from_value(json!({"method":"harness.open","params":params})).unwrap();
+    let reply = crate::management::dispatch_live(request, Some("caller"), &manager)
+        .await
+        .unwrap();
+    (root, manager, owner, reply)
+}
+
+#[tokio::test]
+async fn native_policy_absent_or_empty_is_fail_closed_before_discovery() {
+    for policy in [None, Some(json!([]))] {
+        let (_root, manager, owner, reply) = native_policy_fixture(policy, true).await;
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(
+            reply["native_tools"],
+            json!([]),
+            "absent policy registered tools"
+        );
+        assert!(
+            owner.opens.lock().unwrap().is_empty(),
+            "absent policy opened provider route"
+        );
+        let slot = manager.slot("caller").await;
+        let live = slot.lock().await;
+        let live = live.as_ref().unwrap();
+        let env: Value = serde_json::from_slice(
+            &fs::read(live.host.record().unwrap().state_dir.join("captured.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(env["THALAMUS_NATIVE_TOOLS"], Value::Null);
+    }
+}
+
+#[tokio::test]
+async fn native_open_echoes_only_registered_names_and_freezes_policy() {
+    let policy = json!([{ "capabilities":["code.read/v1","code.edit/v1"],"preset":"reader","allow":["read","missing"] }]);
+    let (root, manager, owner, reply) = native_policy_fixture(Some(policy.clone()), true).await;
+    assert_eq!(reply["ok"], true, "{reply}");
+    let expected =
+        json!([{"module_id":"aft","preset":"reader","names":["read"],"dropped":["missing"]}]);
+    assert_eq!(
+        reply["native_tools"], expected,
+        "open did not echo registered names"
+    );
+    let catalog = native_http(&manager, "/bridge/v2/native-tools/catalog", json!({})).await;
+    assert_eq!(
+        catalog["catalog"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["read"]
+    );
+    let rejected = native_http(
+        &manager,
+        "/bridge/v2/native-tools/execute",
+        json!({"tool":"edit","call_id":"not_allowed","args":{}}),
+    )
+    .await;
+    assert_eq!(rejected["result"]["code"], "tool_not_selected");
+    let executed = native_http(
+        &manager,
+        "/bridge/v2/native-tools/execute",
+        json!({"tool":"read","call_id":"reader_call","args":{}}),
+    )
+    .await;
+    assert_eq!(executed["result"]["outcome"], "completed");
+    assert_eq!(
+        owner.requests.lock().unwrap().last().unwrap().1["preset"],
+        "reader"
+    );
+    assert_eq!(
+        manager.sessions().await[0].native_tools,
+        serde_json::from_value::<Vec<crate::native_tools::Registration>>(expected).unwrap()
+    );
+    let changed = serde_json::from_value(json!({"method":"harness.open","params":{"harness":"opencode","project_root":root.0,"scope":crate::native_tools::tests::scope(),"native_tools":[{"capabilities":["code.edit/v1"]}]}})).unwrap();
+    assert_eq!(
+        crate::management::dispatch_live(changed, Some("caller"), &manager)
+            .await
+            .unwrap()["error"],
+        "unsupported_policy"
+    );
+}
+
+#[tokio::test]
+async fn native_disabled_and_empty_selection_never_register_plugin_tools() {
+    let policy = json!([{ "capabilities":["code.read/v1"],"allow":["missing"] }]);
+    for enabled in [false, true] {
+        let (_root, manager, owner, reply) =
+            native_policy_fixture(Some(policy.clone()), enabled).await;
+        assert_eq!(reply["ok"], true, "{reply}");
+        if !enabled {
+            assert_eq!(reply["native_tools_disabled"], true);
+            assert_eq!(reply["native_tools"], json!([]));
+            assert!(owner.opens.lock().unwrap().is_empty());
+        } else {
+            assert_eq!(
+                reply["native_tools"],
+                json!([{"module_id":"aft","preset":null,"names":[],"dropped":["missing"]}])
+            );
+        }
+        let slot = manager.slot("caller").await;
+        let live = slot.lock().await;
+        let live = live.as_ref().unwrap();
+        let env: Value = serde_json::from_slice(
+            &fs::read(live.host.record().unwrap().state_dir.join("captured.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(env["THALAMUS_NATIVE_TOOLS"], Value::Null);
+    }
+}
+
+#[tokio::test]
+async fn native_call_stamps_worker_preset_or_omits_it_when_absent() {
+    for preset in [None, Some("worker")] {
+        let mut entry = json!({"capabilities":["code.read/v1"]});
+        if let Some(preset) = preset {
+            entry["preset"] = json!(preset);
+        }
+        let (_root, manager, owner, reply) =
+            native_policy_fixture(Some(json!([entry])), true).await;
+        assert_eq!(reply["ok"], true, "{reply}");
+        let reply = native_http(
+            &manager,
+            "/bridge/v2/native-tools/execute",
+            json!({"tool":"read","call_id":"preset_call","args":{}}),
+        )
+        .await;
+        assert_eq!(reply["result"]["outcome"], "completed");
+        let requests = owner.requests.lock().unwrap();
+        let body = &requests.last().unwrap().1;
+        assert_eq!(
+            body.get("preset"),
+            preset.map(|p| json!(p)).as_ref(),
+            "execution preset changed"
+        );
+    }
+}
+
+#[tokio::test]
+async fn native_two_providers_execute_on_the_resolved_module_routes() {
+    let root = Scratch(scratch::scratch("native-two-providers"));
+    let (_, ledger) = open(&root.0.join("ledger.db"));
+    let mut instance = Manager::new(
+        fake_config(&root.0, true),
+        root.0.clone(),
+        ledger,
+        Arc::new(Core(std::sync::Mutex::new(vec![]))),
+        Arc::new(Health::default()),
+    )
+    .unwrap();
+    let owner = crate::native_tools::tests::FakeAft::new(1000);
+    owner.modules.lock().unwrap().push("repository".into());
+    let mut catalog = crate::native_tools::tests::catalog(1000);
+    catalog["tools"] = json!([catalog["tools"][0].clone()]);
+    catalog["tools"][0]["name"] = json!("inspect_repo");
+    catalog["tools"][0]["capabilities"] = json!(["repository.inspect/v1"]);
+    owner
+        .catalogs
+        .lock()
+        .unwrap()
+        .insert("repository".into(), catalog);
+    instance.config.native_tools.enabled = true;
+    instance.native_provider = Some(owner.clone());
+    let manager = Managed::new(instance);
+    let request = serde_json::from_value(json!({"method":"harness.open","params":{"harness":"opencode","project_root":root.0,"scope":crate::native_tools::tests::scope(),"native_tools":[{"capabilities":["code.read/v1"]},{"capabilities":["repository.inspect/v1"],"preset":"worker"}]}})).unwrap();
+    let reply = crate::management::dispatch_live(request, Some("caller"), &manager)
+        .await
+        .unwrap();
+    assert_eq!(
+        reply["native_tools"],
+        json!([{"module_id":"aft","preset":null,"names":["read"],"dropped":[]},{"module_id":"repository","preset":"worker","names":["inspect_repo"],"dropped":[]}])
+    );
+    for (name, target) in [("read", "aft"), ("inspect_repo", "repository")] {
+        let reply = native_http(
+            &manager,
+            "/bridge/v2/native-tools/execute",
+            json!({"tool":name,"call_id":format!("call_{name}"),"args":{}}),
+        )
+        .await;
+        assert_eq!(reply["result"]["outcome"], "completed", "{reply}");
+        assert_eq!(owner.targets.lock().unwrap().last().unwrap(), target);
+    }
+    owner.mode.store(2, std::sync::atomic::Ordering::SeqCst);
+    let first = native_http(
+        &manager,
+        "/bridge/v2/native-tools/execute",
+        json!({"tool":"read","call_id":"shared_call","args":{}}),
+    );
+    let second = async {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if owner
+                    .requests
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(_, body)| body["tool_call_id"] == "shared_call")
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let reply = native_http(
+            &manager,
+            "/bridge/v2/native-tools/execute",
+            json!({"tool":"inspect_repo","call_id":"shared_call","args":{}}),
+        )
+        .await;
+        native_http(
+            &manager,
+            "/bridge/v2/native-tools/cancel",
+            json!({"call_id":"shared_call"}),
+        )
+        .await;
+        reply
+    };
+    let (first, second) = tokio::join!(first, second);
+    assert_eq!(second["result"]["code"], "duplicate_call_id");
+    assert_eq!(first["result"]["outcome"], "cancelled");
+}
+
+#[tokio::test]
+async fn native_open_reports_and_freezes_scope_unreachable_providers() {
+    let root = Scratch(scratch::scratch("native-unreachable"));
+    let (_, ledger) = open(&root.0.join("ledger.db"));
+    let mut instance = Manager::new(
+        fake_config(&root.0, true),
+        root.0.clone(),
+        ledger,
+        Arc::new(Core(std::sync::Mutex::new(vec![]))),
+        Arc::new(Health::default()),
+    )
+    .unwrap();
+    let owner = crate::native_tools::tests::FakeAft::new(1000);
+    owner
+        .modules
+        .lock()
+        .unwrap()
+        .extend([crate::MODULE_ID.into(), "restricted".into()]);
+    owner.open_errors.lock().unwrap().insert(
+        "restricted".into(),
+        [Some(crate::native_tools::tests::scope_denied())].into(),
+    );
+    instance.config.native_tools.enabled = true;
+    instance.native_provider = Some(owner.clone());
+    let manager = Managed::new(instance);
+    let request = json!({"method":"harness.open","params":{"harness":"opencode","project_root":root.0,"scope":crate::native_tools::tests::scope(),"native_tools":[{"capabilities":["code.read/v1"]}]}});
+    let reply = crate::management::dispatch_live(
+        serde_json::from_value(request.clone()).unwrap(),
+        Some("caller"),
+        &manager,
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["unreachable"], json!(["restricted"]));
+    assert_eq!(reply["native_tools"][0]["names"], json!(["read"]));
+    assert_eq!(manager.sessions().await[0].unreachable, ["restricted"]);
+    let targets = owner.targets.lock().unwrap().clone();
+    owner.open_errors.lock().unwrap().clear();
+    let reopened = crate::management::dispatch_live(
+        serde_json::from_value(request).unwrap(),
+        Some("caller"),
+        &manager,
+    )
+    .await
+    .unwrap();
+    assert_eq!(reopened, reply);
+    assert_eq!(*owner.targets.lock().unwrap(), targets);
 }

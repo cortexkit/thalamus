@@ -4,11 +4,18 @@ use subc_protocol::{Flags, Frame, FrameType, Priority};
 use subc_transport::{read_frame, write_frame};
 use tokio::net::{TcpListener, TcpStream};
 
+type OpenErrors = std::collections::HashMap<String, std::collections::VecDeque<Option<Outcome>>>;
+
 pub(crate) struct FakeAft {
     pub mode: Arc<AtomicU8>,
     pub requests: Arc<std::sync::Mutex<Vec<(String, Value)>>>,
     pub budget_ms: u64,
     pub opens: std::sync::Mutex<Vec<(Option<String>, crate::management::SessionScope)>>,
+    pub modules: std::sync::Mutex<Vec<String>>,
+    pub catalogs: std::sync::Mutex<std::collections::HashMap<String, Value>>,
+    pub targets: std::sync::Mutex<Vec<String>>,
+    pub open_errors: std::sync::Mutex<OpenErrors>,
+    pub catalog_errors: std::sync::Mutex<std::collections::HashMap<String, Value>>,
 }
 impl FakeAft {
     pub fn new(budget_ms: u64) -> Arc<Self> {
@@ -17,13 +24,19 @@ impl FakeAft {
             requests: Arc::new(std::sync::Mutex::new(vec![])),
             budget_ms,
             opens: std::sync::Mutex::new(vec![]),
+            modules: std::sync::Mutex::new(vec!["aft".into()]),
+            catalogs: std::sync::Mutex::new(std::collections::HashMap::new()),
+            targets: std::sync::Mutex::new(vec![]),
+            open_errors: std::sync::Mutex::new(Default::default()),
+            catalog_errors: std::sync::Mutex::new(Default::default()),
         })
     }
 }
 pub(crate) fn catalog(budget_ms: u64) -> Value {
     let tools: Vec<_> = ["read", "edit", "write", "bash", "apply_patch", "outline"].into_iter().map(|name| {
         let props = if name == "bash" { json!({"command":{"type":"string"},"description":{"type":"string"}}) } else { json!({"filePath":{"type":"string"}}) };
-        json!({"name":name,"description":format!("AFT OWNER {name}"),"semantics":1,"schema_digest":"a".repeat(64),"capabilities":[],
+        let tag = match name { "read" => "code.read/v1", "edit" | "write" | "apply_patch" => "code.edit/v1", "bash" => "shell.exec/v1", _ => "code.outline/v1" };
+        json!({"name":name,"description":format!("AFT OWNER {name}"),"semantics":1,"schema_digest":"a".repeat(64),"capabilities":[tag],
             "input_schema":{"type":"object","properties":props,"additionalProperties":false},
             "reply":{"max_ms":budget_ms}})
     }).collect();
@@ -31,18 +44,32 @@ pub(crate) fn catalog(budget_ms: u64) -> Value {
 }
 #[async_trait]
 impl Provider for FakeAft {
+    async fn modules(&self) -> Result<Vec<String>, Outcome> {
+        Ok(self.modules.lock().unwrap().clone())
+    }
     async fn open(
         &self,
+        module_id: &str,
         session: Option<&str>,
         scope: Option<&crate::management::SessionScope>,
     ) -> Result<OpenedRoute, Outcome> {
         let scope = scope.ok_or(Outcome::SessionScopeMissing)?;
+        self.targets.lock().unwrap().push(module_id.into());
         self.opens
             .lock()
             .unwrap()
             .push((session.map(str::to_owned), scope.clone()));
+        if let Some(Some(error)) = self
+            .open_errors
+            .lock()
+            .unwrap()
+            .get_mut(module_id)
+            .and_then(|errors| errors.pop_front())
+        {
+            return Err(error);
+        }
         if self.mode.load(Ordering::SeqCst) == 1 {
-            return Err(Outcome::unavailable());
+            return Err(Outcome::unavailable_for(module_id));
         }
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let stream = TcpStream::connect(listener.local_addr().unwrap())
@@ -53,6 +80,14 @@ impl Provider for FakeAft {
         let mode = self.mode.clone();
         let session = session.unwrap_or("").to_owned();
         let budget = self.budget_ms;
+        let catalog = self
+            .catalogs
+            .lock()
+            .unwrap()
+            .get(module_id)
+            .cloned()
+            .unwrap_or_else(|| catalog(budget));
+        let catalog_error = self.catalog_errors.lock().unwrap().get(module_id).cloned();
         tokio::spawn(async move {
             while let Ok(Some(request)) = read_frame(&mut owner).await {
                 if request.header.ty == FrameType::Goodbye {
@@ -68,8 +103,23 @@ impl Provider for FakeAft {
                     .push((session.clone(), body.clone()));
                 let state = mode.load(Ordering::SeqCst);
                 let (ty, answer) = if body["name"] == "tool.catalog" {
-                    (FrameType::Response, catalog(budget))
-                } else if body["preset"] != "head" {
+                    if let Some(error) = &catalog_error {
+                        (FrameType::Error, error.clone())
+                    } else if body["arguments"]["preset"]
+                        .as_str()
+                        .is_some_and(|p| !["head", "worker", "reader"].contains(&p))
+                    {
+                        (
+                            FrameType::Error,
+                            json!({"code":"invalid_request","message":"unknown preset","detail":{"field":"preset"}}),
+                        )
+                    } else {
+                        (FrameType::Response, catalog.clone())
+                    }
+                } else if body["preset"]
+                    .as_str()
+                    .is_some_and(|p| !["head", "worker", "reader"].contains(&p))
+                {
                     (
                         FrameType::Error,
                         json!({"code":"invalid_request","message":"scoped AFT call must name catalog preset"}),
@@ -136,6 +186,10 @@ pub(crate) fn scope() -> crate::management::SessionScope {
     .unwrap()
 }
 
+pub(crate) fn selections() -> Vec<Selection> {
+    vec![serde_json::from_value(json!({"capabilities":["code.read/v1","code.edit/v1","shell.exec/v1","code.outline/v1"],"preset":"head","allow":"all"})).unwrap()]
+}
+
 #[test]
 fn missing_scope_never_falls_back_to_bare_carrier() {
     let identity = ConsumerIdentity {
@@ -144,6 +198,7 @@ fn missing_scope_never_falls_back_to_bare_carrier() {
     };
     let result = subc_route::open_body(
         std::path::Path::new("/project"),
+        "aft",
         Some("ses_host"),
         None,
         identity,
@@ -163,6 +218,7 @@ fn scoped_route_open_preserves_core_selector_and_host_identity() {
     };
     let body = subc_route::open_body(
         std::path::Path::new("/project"),
+        "different-provider",
         Some("ses_host"),
         Some(&scope()),
         identity,
@@ -173,6 +229,7 @@ fn scoped_route_open_preserves_core_selector_and_host_identity() {
         json!({"owner":{"kind":"reserved","module_id":"prefrontal-core"},"ref":"agent-scope","scope_epoch":9})
     );
     assert_eq!(body["identity"]["harness"], "opencode");
+    assert_eq!(body["target"]["module_id"], "different-provider");
     assert_eq!(body["identity"]["session"], "ses_host");
     assert_eq!(body["consumer_identity"]["module_id"], crate::MODULE_ID);
 }
@@ -334,4 +391,363 @@ async fn daemon_route_close_settles_held_call_without_waiting_for_deadline() {
         })
     );
     assert!(opened.route.is_closed());
+}
+
+fn freeze_ledger() -> (tempfile::TempDir, SharedLedger) {
+    let root = tempfile::tempdir().unwrap();
+    let (_, ledger) = crate::tests::open(&root.path().join("ledger.db"));
+    (root, ledger)
+}
+
+#[test]
+fn daemon_catalog_selects_only_declared_tool_provider_roles() {
+    let modules = subc_route::provider_modules(&json!({"modules":[
+        {"module_id":"aft","roles":[{"role":"tool_provider"}]},
+        {"module_id":"not-a-tool","roles":[{"role":"management_surface"}]},
+        {"module_id":"repository","roles":[{"role":"tool_provider"}]}
+    ]}))
+    .unwrap();
+    assert_eq!(modules, ["aft", "repository"]);
+    assert!(subc_route::provider_modules(&json!({"modules":[{"module_id":"broken"}]})).is_err());
+}
+
+#[tokio::test]
+async fn native_allow_filter_drops_unknown_and_out_of_capability_names() {
+    let (_root, ledger) = freeze_ledger();
+    let provider = FakeAft::new(1000);
+    let policy = serde_json::from_value(
+        json!({"capabilities":["code.read/v1","code.edit/v1"],"allow":["read","bash","missing"]}),
+    )
+    .unwrap();
+    let lane = Lane::freeze(provider, ledger, scope(), &[policy])
+        .await
+        .unwrap();
+    assert_eq!(
+        lane.catalog()["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["read"],
+        "allow/capability filter widened registration"
+    );
+    assert_eq!(lane.catalog()["tools"][0]["module_id"], "aft");
+    assert_eq!(
+        serde_json::to_value(lane.registrations()).unwrap(),
+        json!([{"module_id":"aft","preset":null,"names":["read"],"dropped":["bash","missing"]}])
+    );
+}
+
+#[tokio::test]
+async fn native_catalog_preserves_params_and_preset_and_omits_default_preset() {
+    let (_root, ledger) = freeze_ledger();
+    let provider = FakeAft::new(1000);
+    let policies: Vec<Selection> = serde_json::from_value(json!([
+        {"capabilities":["code.read/v1"],"preset":"worker","params":{"confine":"root","remote_exec":false},"allow":"all"},
+        {"capabilities":["code.edit/v1"]}
+    ])).unwrap();
+    Lane::freeze(provider.clone(), ledger, scope(), &policies)
+        .await
+        .unwrap();
+    let requests = provider.requests.lock().unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .map(|(_, r)| r["arguments"].clone())
+            .collect::<Vec<_>>(),
+        vec![
+            json!({"params":{}}),
+            json!({"preset":"worker","params":{"confine":"root","remote_exec":false}}),
+            json!({"params":{}})
+        ],
+        "catalog preset or params changed"
+    );
+}
+
+#[tokio::test]
+async fn native_unserved_capability_refuses_without_fetching_selected_catalog() {
+    let (_root, ledger) = freeze_ledger();
+    let provider = FakeAft::new(1000);
+    let policy = serde_json::from_value(json!({"capabilities":["unknown/v1"]})).unwrap();
+    let error = Lane::freeze(provider.clone(), ledger, scope(), &[policy])
+        .await
+        .err()
+        .expect("unserved capability accepted");
+    assert_eq!(
+        error.refusal,
+        OpenSessionError::CapabilityUnserved {
+            capability: "unknown/v1".into()
+        }
+    );
+    assert_eq!(provider.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn native_all_excludes_untagged_tools_and_zero_tools_is_not_an_error() {
+    let (_root, ledger) = freeze_ledger();
+    let provider = FakeAft::new(1000);
+    let mut catalog = catalog(1000);
+    catalog["tools"][0]["capabilities"] = json!([]);
+    provider
+        .catalogs
+        .lock()
+        .unwrap()
+        .insert("aft".into(), catalog);
+    let policy = serde_json::from_value(
+        json!({"capabilities":["code.edit/v1","shell.exec/v1","code.outline/v1"]}),
+    )
+    .unwrap();
+    let lane = Lane::freeze(provider.clone(), ledger.clone(), scope(), &[policy])
+        .await
+        .unwrap();
+    assert_eq!(lane.catalog()["tools"].as_array().unwrap().len(), 5);
+    let policy =
+        serde_json::from_value(json!({"capabilities":["code.edit/v1"],"allow":["missing"]}))
+            .unwrap();
+    let lane = Lane::freeze(provider, ledger, scope(), &[policy])
+        .await
+        .unwrap();
+    assert!(lane.is_empty());
+    assert_eq!(lane.registrations()[0].dropped, ["missing"]);
+}
+
+#[tokio::test]
+async fn native_discovery_accepts_result_envelopes_from_other_tool_providers() {
+    let (_root, ledger) = freeze_ledger();
+    let provider = FakeAft::new(1000);
+    provider
+        .modules
+        .lock()
+        .unwrap()
+        .push("events-provider".into());
+    provider.catalogs.lock().unwrap().insert(
+        "events-provider".into(),
+        json!({"result":{"generation":"empty","catalog_digest":"empty","tools":[]}}),
+    );
+    let policy = serde_json::from_value(json!({"capabilities":["code.read/v1"]})).unwrap();
+    let lane = Lane::freeze(provider.clone(), ledger, scope(), &[policy])
+        .await
+        .unwrap();
+    assert_eq!(lane.registrations()[0].names, ["read"]);
+    assert_eq!(provider.requests.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn native_ambiguity_spanning_entries_and_collisions_refuse() {
+    let (_root, ledger) = freeze_ledger();
+    let provider = FakeAft::new(1000);
+    provider.modules.lock().unwrap().push("repository".into());
+    let read = serde_json::from_value(json!({"capabilities":["code.read/v1"]})).unwrap();
+    let error = Lane::freeze(provider.clone(), ledger.clone(), scope(), &[read])
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(
+        error.refusal,
+        OpenSessionError::CapabilityAmbiguous {
+            capability: "code.read/v1".into(),
+            module_ids: vec!["aft".into(), "repository".into()]
+        }
+    );
+    let mut second = catalog(1000);
+    second["tools"] = json!([second["tools"][0].clone()]);
+    second["tools"][0]["capabilities"] = json!(["repository.read/v1"]);
+    provider
+        .catalogs
+        .lock()
+        .unwrap()
+        .insert("repository".into(), second);
+    let spans =
+        serde_json::from_value(json!({"capabilities":["code.read/v1","repository.read/v1"]}))
+            .unwrap();
+    assert_eq!(
+        Lane::freeze(provider.clone(), ledger.clone(), scope(), &[spans])
+            .await
+            .err()
+            .unwrap()
+            .refusal,
+        OpenSessionError::EntrySpansProviders {
+            module_ids: vec!["aft".into(), "repository".into()]
+        }
+    );
+    let entries: Vec<Selection> = serde_json::from_value(
+        json!([{ "capabilities":["code.read/v1"] },{ "capabilities":["repository.read/v1"] }]),
+    )
+    .unwrap();
+    assert_eq!(
+        Lane::freeze(provider, ledger, scope(), &entries)
+            .await
+            .err()
+            .unwrap()
+            .refusal,
+        OpenSessionError::NativeToolNameCollision {
+            name: "read".into()
+        }
+    );
+}
+
+pub(crate) fn scope_denied() -> Outcome {
+    Outcome::ProviderError {
+        code: "scope_not_carrier".into(),
+        message: "carrier cannot route to this target".into(),
+        detail: Value::Null,
+    }
+}
+
+#[tokio::test]
+async fn native_discovery_skips_scope_denied_provider_without_ambiguity() {
+    let (_root, ledger) = freeze_ledger();
+    let provider = FakeAft::new(1000);
+    for module_id in ["restricted-z", "restricted-a", "restricted-z"] {
+        provider.modules.lock().unwrap().push(module_id.into());
+        provider
+            .open_errors
+            .lock()
+            .unwrap()
+            .insert(module_id.into(), [Some(scope_denied())].into());
+    }
+    let policy = serde_json::from_value(json!({"capabilities":["code.read/v1"]})).unwrap();
+    let lane = Lane::freeze(provider.clone(), ledger, scope(), &[policy])
+        .await
+        .expect("scope-denied discovery became fatal");
+    assert_eq!(lane.unreachable(), ["restricted-a", "restricted-z"]);
+    assert_eq!(lane.registrations()[0].module_id, "aft");
+    assert_eq!(lane.registrations()[0].names, ["read"]);
+    assert_eq!(provider.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn native_discovery_never_opens_its_own_tool_provider() {
+    let (_root, ledger) = freeze_ledger();
+    let provider = FakeAft::new(1000);
+    provider
+        .modules
+        .lock()
+        .unwrap()
+        .push(crate::MODULE_ID.into());
+    provider
+        .open_errors
+        .lock()
+        .unwrap()
+        .insert(crate::MODULE_ID.into(), [Some(scope_denied())].into());
+    let policy = serde_json::from_value(json!({"capabilities":["code.read/v1"]})).unwrap();
+    let lane = Lane::freeze(provider.clone(), ledger, scope(), &[policy])
+        .await
+        .unwrap();
+    assert!(
+        lane.unreachable().is_empty(),
+        "self was attempted as a discovery target"
+    );
+    assert_eq!(*provider.targets.lock().unwrap(), ["aft", "aft"]);
+}
+
+#[tokio::test]
+async fn native_discovery_with_only_scope_denied_provider_is_unserved() {
+    let (_root, ledger) = freeze_ledger();
+    let provider = FakeAft::new(1000);
+    provider
+        .open_errors
+        .lock()
+        .unwrap()
+        .insert("aft".into(), [Some(scope_denied())].into());
+    let policy = serde_json::from_value(json!({"capabilities":["code.read/v1"]})).unwrap();
+    let error = Lane::freeze(provider.clone(), ledger, scope(), &[policy])
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(
+        error.reply(),
+        json!({"ok":false,"error":"capability_unserved","capability":"code.read/v1","unreachable":["aft"]})
+    );
+    assert!(provider.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn native_discovery_other_route_and_catalog_failures_remain_fatal() {
+    for outcome in [
+        Outcome::unavailable_for("restricted"),
+        Outcome::ProviderError {
+            code: "scope_owner_mismatch".into(),
+            message: "wrong scope owner".into(),
+            detail: Value::Null,
+        },
+    ] {
+        let (_root, ledger) = freeze_ledger();
+        let provider = FakeAft::new(1000);
+        provider.modules.lock().unwrap().push("restricted".into());
+        provider
+            .open_errors
+            .lock()
+            .unwrap()
+            .insert("restricted".into(), [Some(outcome)].into());
+        let policy = serde_json::from_value(json!({"capabilities":["code.read/v1"]})).unwrap();
+        let error = Lane::freeze(provider, ledger, scope(), &[policy])
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.refusal,
+            OpenSessionError::NativeCatalogUnavailable {
+                module_id: "restricted".into()
+            }
+        );
+        assert!(error.unreachable.is_empty());
+    }
+    for code in ["scope_not_carrier", "invalid_request"] {
+        let (_root, ledger) = freeze_ledger();
+        let provider = FakeAft::new(1000);
+        provider.catalog_errors.lock().unwrap().insert(
+            "aft".into(),
+            json!({"code":code,"message":"catalog failed"}),
+        );
+        let policy = serde_json::from_value(json!({"capabilities":["code.read/v1"]})).unwrap();
+        let error = Lane::freeze(provider, ledger, scope(), &[policy])
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.refusal,
+            OpenSessionError::NativeCatalogUnavailable {
+                module_id: "aft".into()
+            }
+        );
+        assert!(error.unreachable.is_empty());
+    }
+    let (_root, ledger) = freeze_ledger();
+    let provider = FakeAft::new(1000);
+    provider
+        .catalogs
+        .lock()
+        .unwrap()
+        .insert("aft".into(), json!({"tools":"malformed"}));
+    let policy = serde_json::from_value(json!({"capabilities":["code.read/v1"]})).unwrap();
+    assert_eq!(
+        Lane::freeze(provider, ledger, scope(), &[policy])
+            .await
+            .err()
+            .unwrap()
+            .refusal,
+        OpenSessionError::NativeCatalogUnavailable {
+            module_id: "aft".into()
+        }
+    );
+}
+
+#[tokio::test]
+async fn native_selected_catalog_scope_denial_remains_fatal() {
+    let (_root, ledger) = freeze_ledger();
+    let provider = FakeAft::new(1000);
+    provider
+        .open_errors
+        .lock()
+        .unwrap()
+        .insert("aft".into(), [None, Some(scope_denied())].into());
+    let policy = serde_json::from_value(json!({"capabilities":["code.read/v1"]})).unwrap();
+    let error = Lane::freeze(provider, ledger, scope(), &[policy])
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.refusal, OpenSessionError::ScopeNotCarrier);
+    assert!(error.unreachable.is_empty());
 }

@@ -79,6 +79,8 @@ pub struct OpenParams {
     pub requires_magic_context: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<SessionScope>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub native_tools: Vec<crate::native_tools::Selection>,
 }
 
 /// A configured project root that an open's `project_root` must equal, or the root an
@@ -148,10 +150,29 @@ pub struct SessionDescription {
     pub lane: String,
     pub model: Option<OpenModel>,
     pub native_id: NativeSessionId,
+    pub native_tools: Vec<crate::native_tools::Registration>,
     pub project_root: Option<String>,
     pub session: SessionId,
     pub turn_end_quality: Quality,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreachable: Vec<String>,
     pub version: String,
+}
+
+pub fn open_reply(
+    session: SessionHandle,
+    native_tools: Vec<crate::native_tools::Registration>,
+    disabled: bool,
+    unreachable: Vec<String>,
+) -> serde_json::Value {
+    let mut reply = serde_json::json!({"ok":true,"session":session,"native_tools":native_tools});
+    if disabled {
+        reply["native_tools_disabled"] = serde_json::json!(true);
+    }
+    if !unreachable.is_empty() {
+        reply["unreachable"] = serde_json::json!(unreachable);
+    }
+    reply
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -331,15 +352,22 @@ pub(crate) async fn dispatch_live_scoped(
                         scope: params.scope.as_ref(),
                         project_root: Some(&project_root),
                         model: params.model.as_ref(),
+                        native_tools: &params.native_tools,
                     },
                     event_stamp,
                 )
                 .await
             {
-                Ok(session) => Ok(serde_json::json!({"ok":true,"session":session})),
-                Err(crate::opencode::Refusal::ProviderCatalogUnavailable) => Ok(
-                    serde_json::json!({"ok":false,"error":"provider_catalog_unavailable: aft","retryable":true}),
-                ),
+                Ok(session) => {
+                    let native_tools = manager.native_registrations(caller).await;
+                    Ok(open_reply(
+                        session,
+                        native_tools,
+                        !params.native_tools.is_empty() && !manager.native_tools_enabled(),
+                        manager.native_unreachable(caller).await,
+                    ))
+                }
+                Err(crate::opencode::Refusal::NativeTools(error)) => Ok(error.reply()),
                 Err(crate::opencode::Refusal::ProjectRootMismatch(source)) => {
                     Ok(OpenRefusal::ProjectRootMismatch(source).reply())
                 }

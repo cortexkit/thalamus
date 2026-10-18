@@ -1067,8 +1067,8 @@ test("usage and todo hooks stay fire-and-forget while their facts are pending", 
 
 // Reproduce the live conversation order: system, messages, then chat.params.
 const nativeCatalog = [
-  { name: "read", description: "AFT read description", input_schema: { type: "object", properties: { filePath: { type: "string" } }, required: ["filePath"] } },
-  { name: "bash", description: "AFT bash description", input_schema: { type: "object", properties: { command: { type: "string", description: "command bytes" } } } },
+  { module_id: "aft", name: "read", description: "AFT read description", input_schema: { type: "object", properties: { filePath: { type: "string" } }, required: ["filePath"] } },
+  { module_id: "aft", name: "bash", description: "AFT bash description", input_schema: { type: "object", properties: { command: { type: "string", description: "command bytes" } } } },
 ];
 const requestModel = { ...factModel, api: { npm: "@ai-sdk/anthropic", id: "probe" } };
 const stepUser = { id: "msg_test", sessionID: "ses_test", role: "user", agent: "build", time: { created: 1 } };

@@ -24,7 +24,7 @@ export async function nativeTools({ settings, env, admit, now = () => performanc
   const envelope = () => ({ protocol_version: PROTOCOL_VERSION, request_id: randomUUID() });
   const reply = await exchange(settings, "/bridge/v2/native-tools/catalog", envelope(), now() + DISCOVERY_MS, now);
   const catalog = reply.catalog;
-  if (catalog?.owner !== "aft" || !Array.isArray(catalog.tools) || !catalog.tools.length ||
+  if (!Array.isArray(catalog?.tools) || !catalog.tools.length ||
       !Number.isSafeInteger(catalog.fallback_ms) || catalog.fallback_ms <= 0 ||
       !Number.isSafeInteger(catalog.relay_margin_ms) || catalog.relay_margin_ms < 0) throw failure("invalid_catalog");
   // Snapshot once: a provider deployment or outage must not change this host's
@@ -34,6 +34,7 @@ export async function nativeTools({ settings, env, admit, now = () => performanc
   const byName = new Map();
   for (const tool of tools) {
     const name = identifier(tool.name);
+    const moduleID = identifier(tool.module_id);
     if (byName.has(name) || typeof tool.description !== "string" || tool.input_schema?.type !== "object" ||
         !tool.input_schema.properties || typeof tool.input_schema.properties !== "object" ||
         (tool.reply && (!Number.isSafeInteger(tool.reply.max_ms) || tool.reply.max_ms < 1))) throw failure("invalid_catalog");
@@ -60,7 +61,7 @@ export async function nativeTools({ settings, env, admit, now = () => performanc
             ...envelope(), session_id: sessionID, tool: name, call_id: callID, args,
           }, now() + budget + catalog.relay_margin_ms, now);
           const outcome = response.result;
-          if (outcome?.outcome === "provider_unavailable") return `provider_unavailable: ${catalog.owner}`;
+           if (outcome?.outcome === "provider_unavailable") return `provider_unavailable: ${moduleID}`;
           if (outcome?.outcome !== "completed") {
             if (!["provider_error", "deadline_exceeded", "cancelled", "outcome_unknown", "session_scope_missing"].includes(outcome?.outcome)) throw failure("invalid_reply");
             return JSON.stringify(outcome);

@@ -5,17 +5,17 @@ import { toolResultV2 } from "../native-tools-v2.mjs";
 import { fakeModule } from "./helpers.mjs";
 import { contextEvent, envV2, fakeHostV2 } from "./helpers-v2.mjs";
 
-const tools = [{ name: "bash", description: "Owner's exact bash description", input_schema: {
+const tools = [{ module_id: "aft", name: "bash", description: "Owner's exact bash description", input_schema: {
   type: "object", properties: { command: { type: "string", description: "command bytes" }, wait: { type: "boolean" } },
   required: ["command"], additionalProperties: false,
-}, reply: { max_ms: 180_000 } }, { name: "read", description: "Owner's exact read description", input_schema: {
+}, reply: { max_ms: 180_000 } }, { module_id: "aft", name: "read", description: "Owner's exact read description", input_schema: {
   type: "object", properties: { filePath: { type: "string" }, range: { anyOf: [{ type: "integer" }, { type: "string" }] } },
   required: ["filePath"], additionalProperties: false,
 } }];
 
-async function fixture(t, decide = () => ({ result: { outcome: "completed", result: "OWNER" } })) {
+async function fixture(t, decide = () => ({ result: { outcome: "completed", result: "OWNER" } }), catalogTools = tools) {
   const module = await fakeModule(async (request, response, body) => {
-    if (request.url.endsWith("/catalog")) return { catalog: { owner: "aft", tools, fallback_ms: 120_000, relay_margin_ms: 10 } };
+    if (request.url.endsWith("/catalog")) return { catalog: { tools: catalogTools, fallback_ms: 120_000, relay_margin_ms: 10 } };
     if (request.url.endsWith("/execute") || request.url.endsWith("/cancel")) return decide(body, request.url);
     return {};
   });
@@ -81,6 +81,17 @@ test("native results map into OpenCode 2 content, with images as file parts", as
 test("an owner outage is a tool result, not a missing tool", async (t) => {
   const { host } = await fixture(t, () => ({ result: { outcome: "provider_unavailable", provider: "aft" } }));
   assert.deepEqual(await host.editor().get("read").execute({ filePath: "absent" }, context("call_down")), { content: "provider_unavailable: aft" });
+});
+
+test("two native providers register unchanged schemas and owner-specific outages", async (t) => {
+  const mixed = [tools[0], { ...tools[1], module_id: "repository" }];
+  const { host } = await fixture(t, () => ({ result: { outcome: "provider_unavailable" } }), mixed);
+  for (const owner of mixed) {
+    const tool = host.editor().get(owner.name);
+    assert.equal(tool.description, owner.description);
+    assert.deepEqual(tool.input, owner.input_schema);
+    assert.deepEqual(await tool.execute({}, context(`call_${owner.name}`)), { content: `provider_unavailable: ${owner.module_id}` });
+  }
 });
 
 test("aborting the host's signal cancels the module call", async (t) => {

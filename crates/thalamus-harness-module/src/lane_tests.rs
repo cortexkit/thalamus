@@ -456,6 +456,7 @@ async fn opencode2_native_tools_use_the_frozen_owner_catalog() {
         .open_session(
             "caller",
             OpenOptions {
+                native_tools: &crate::native_tools::tests::selections(),
                 scope: Some(&scope),
                 project_root: Some(&root.0),
                 ..Default::default()
