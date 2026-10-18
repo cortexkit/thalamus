@@ -2,7 +2,7 @@
 //! for byte through the HTTP relay endpoint the Pi extension calls and the real relay session
 //! behind it, with a fake Magic Context answering from the recorded bytes.
 //!
-//! `relay-pi-v1.json` (Magic Context commit 8abe83a2) records every
+//! `relay-pi-v1.json` (Magic Context commit 41a427a7d87aa2a846863ac9bb8a802dd2e787e9) records every
 //! exchange its Pi bridge adapter made with the real ck-mc oracle: the exact request bytes
 //! ck-mc received and the exact answer bytes it sent. Unlike `relay-v1.json`, its eight cases
 //! are one ordered session in one Magic Context store, so they replay in order through one
@@ -34,8 +34,8 @@ const FIXTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/testdata/mc-relay-pi-v1/relay-pi-v1.json"
 );
-const SHA256: &str = "f1b9ee506574882b0f1171775f3cb62d18c9a435d4750fd663392ab0f500df6d";
-const SIZE: usize = 78_733;
+const SHA256: &str = "5b7c90f938807234713dccfbe1e54347cc186a599cbdae2e7676e27938f0f6cd";
+const SIZE: usize = 79_122;
 const EXCHANGES: usize = 25;
 
 #[derive(serde::Deserialize)]

@@ -1,5 +1,5 @@
 // Pi's native compaction entry for a bridged session is written only through Magic Context's
-// Pi marker owner (MC 8abe83a2 packages/pi-plugin/src/bridge-marker-pi.ts), which this
+// Pi marker owner (MC 41a427a7d87aa2a846863ac9bb8a802dd2e787e9 packages/pi-plugin/src/bridge-marker-pi.ts), which this
 // extension reaches through the adapter's `advanceNativeMarker` (bridge-adapter-pi.ts)
 // and which appends through this extension's journal owner (journal.mjs). Magic Context
 // rechecks every condition below under its writer lease; these checks keep the extension from
@@ -10,15 +10,17 @@ const nonnegative = (value) => Number.isSafeInteger(value) && value >= 0;
 const plain = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 
 /**
- * A request's final system strings and every tool it sends: exact definitions in `tools`
- * and, in `unobserved_tools`, the sorted unique names of sent tools whose definition is not
- * countable, never named in both (MC 8abe83a2 marker-envelope.ts, MarkerEnvelope).
+ * Complete provider material for one model request: exact ordered system text; `tools` contains
+ * sent tool names with descriptions and input JSON schemas MC can count; and `unobserved_tools`
+ * contains the sorted unique names of sent tools with shapes or schemas MC cannot count. Each
+ * sent tool name appears in one list only.
  *
- * MC 8abe83a2 accepts provider_response facts with outcome "success" or explicit
- * successful recordProviderUsage calls as token measurements. With complete material,
- * an earlier measurement bounds the token cost of unobserved tool schemas for the
- * same model, system strings, visible schemas and full tool-name set. Without that
- * match MC leaves the native marker unchanged and refuses fallback admission.
+ * Magic Context's Pi adapter at commit `41a427a7d87aa2a846863ac9bb8a802dd2e787e9` accepts
+ * successful provider-response facts and successful usage readings as token measurements. With
+ * complete material, an earlier measurement for the same model, system text, visible definitions
+ * and full sent-tool name set can bound unknown tool-schema cost. That bound can move Pi's native
+ * compaction boundary; without a matching measurement MC leaves Pi's history unchanged and does
+ * not allow raw host history as a fallback.
  */
 export function completeMaterial(material) {
   if (!plain(material) || !Array.isArray(material.system) || !material.system.every((text) => typeof text === "string") ||

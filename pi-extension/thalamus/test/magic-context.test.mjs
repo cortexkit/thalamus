@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -141,6 +142,8 @@ const waitFor = async (predicate, what) => {
 // Its pass sends one relay call carrying the bound entry IDs and puts the answer bytes, as MC's
 // memory, at the head of the view. `globalThis.piMcStub` holds the test's controls and records.
 const STUB = `
+import { createHash } from "node:crypto";
+const digest = (text) => createHash("sha256").update(text).digest("hex");
 export async function createPiBridgeAdapter(options) {
   const stub = globalThis.piMcStub;
   stub.options = options;
@@ -155,14 +158,28 @@ export async function createPiBridgeAdapter(options) {
       const systemPrompt = input.renderSystemPrompt ? input.renderSystemPrompt() :
         input.systemPrompt.includes("## Magic Context") ? input.systemPrompt : input.systemPrompt + "\\n\\n## Magic Context\\nManaged guidance.";
       stub.prepared = systemPrompt;
+      stub.hostPrompt = input.systemPrompt;
       return { systemPrompt, force: !input.systemPromptOptions?.sections, skipped: false };
     },
     async checkSystemPrompt(input) {
       stub.checks.push(input);
       await stub.checkGate?.();
       if (stub.checkError) throw stub.checkError;
-      return stub.checkResult ?? { managed: input.systemPrompt === stub.prepared,
-        reason: input.systemPrompt === stub.prepared ? undefined : "system_prompt_mismatch" };
+      const blocks = input.systemBlocks;
+      const exact = blocks.filter((text) => text === stub.prepared).length;
+      const alongside = blocks.filter((text) => text !== stub.prepared);
+      const marker = (text) => text.includes("## Magic Context") || text.includes("<magic_context>");
+      const reason = stub.prepared === undefined ? "system_prompt_not_prepared" :
+        exact > 1 || (exact === 1 && alongside.some((text) => text.includes(stub.prepared) || marker(text))) ? "system_prompt_duplicated" :
+          exact === 1 && alongside.some((text) => stub.hostPrompt && text.includes(stub.hostPrompt)) ? "system_prompt_unmanaged_alongside" :
+            exact === 1 ? undefined : blocks.some((text) => text.includes(stub.prepared) || marker(text) || (stub.hostPrompt && text.includes(stub.hostPrompt))) ? "system_prompt_modified" : "system_prompt_missing";
+      const result = {
+        managed: reason === undefined,
+        reason,
+        expectedDigest: stub.prepared === undefined ? undefined : digest(stub.prepared),
+        blockDigests: blocks.map(digest),
+      };
+      return stub.checkResult ?? result;
     },
     clearSystemPrompt(id) { stub.clears.push(id); stub.prepared = undefined; },
     async run(input) {
@@ -223,6 +240,16 @@ async function lane(t, mc, { journal = fakeJournal() } = {}) {
 }
 
 const refusalReasons = (reports) => reports.filter((r) => r.code === "THALAMUS_MODEL_SEND_REFUSED").map((r) => r.reason);
+const digestSystemText = (text) => createHash("sha256").update(text).digest("hex");
+
+function checkOnlyLane(checkSystemPrompt) {
+  return piMagicContextLane({
+    systemPrompt: async () => ({}), checkSystemPrompt, clearSystemPrompt() {},
+    run: async () => ({}), isFallbackAdmissible: () => ({ admissible: false }),
+    completeRequest: async () => {}, receipt: () => undefined,
+    onSessionDeleted: async () => {}, dispose: async () => {},
+  }, { release() {} }, { pi: {} });
+}
 
 test("first-turn guidance uses the live Pi sections getter without force-returning", async (t) => {
   const { stub, step } = await lane(t, (_call, response) => answer(response, Buffer.from("MEMORY")));
@@ -236,7 +263,7 @@ test("first-turn guidance uses the live Pi sections getter without force-returni
   assert.equal(stub.prepares[0].systemPromptOptions, options, "the live options must not be serialized");
   assert.equal(result.payload.messages[0].content, event.systemPrompt);
   assert.match(result.payload.messages[0].content, /<magic_context>\n## Magic Context/);
-  assert.equal(stub.checks[0].systemPrompt, result.payload.messages[0].content);
+  assert.deepEqual(stub.checks[0].systemBlocks, [result.payload.messages[0].content]);
   assert.equal(stub.completions.length, 0, "first-turn preparation needs no delivery receipt");
 });
 
@@ -267,16 +294,43 @@ test("the final provider system bytes are checked after a later byte change", as
   const { pi, stub, reports, step } = await lane(t, (_call, response) => answer(response, Buffer.from("MEMORY")));
   const changed = "SYSTEM\n\n## Magic Context\nManaged guidance. ";
   assert.equal((await step({ laterSystem: changed })).sent, false);
-  assert.deepEqual(stub.checks, [{ sessionId: SESSION, systemPrompt: changed }]);
+  assert.deepEqual(stub.checks, [{ sessionId: SESSION, systemBlocks: [changed] }]);
   assert.equal(pi.providerRequests.length, 0);
-  assert.deepEqual(refusalReasons(reports), ["system_prompt_mismatch"]);
+  assert.deepEqual(refusalReasons(reports), ["system_prompt_modified"]);
 });
 
-test("MC system_prompt_mismatch is never success", async (t) => {
+test("MC system_prompt_modified is always refused", async (t) => {
   const { stub, reports, step } = await lane(t, (_call, response) => answer(response, Buffer.from("MEMORY")));
-  stub.checkResult = { managed: false, reason: "system_prompt_mismatch" };
+  stub.checkResult = { managed: false, reason: "system_prompt_modified" };
   assert.equal((await step()).sent, false);
-  assert.deepEqual(refusalReasons(reports), ["system_prompt_mismatch"]);
+  assert.deepEqual(refusalReasons(reports), ["system_prompt_modified"]);
+});
+
+for (const reason of [
+  "system_prompt_missing",
+  "system_prompt_modified",
+  "system_prompt_duplicated",
+  "system_prompt_unmanaged_alongside",
+]) {
+  test(`MC ${reason} refuses the provider send with a fixed diagnostic`, async (t) => {
+    const { pi, stub, reports, step } = await lane(t, (_call, response) => answer(response, Buffer.from("MEMORY")));
+    stub.checkResult = { managed: false, reason };
+    assert.equal((await step()).sent, false);
+    assert.equal(pi.providerRequests.length, 0);
+    assert.deepEqual(pi.aborts, ["before_provider_request"]);
+    assert.deepEqual(refusalReasons(reports), [reason]);
+    assert.ok(!JSON.stringify(reports).includes(stub.prepared), "diagnostics must not log prompt text");
+  });
+}
+
+test("MC managed:false without a reason is never success", async (t) => {
+  const { pi, stub, reports, step } = await lane(t, (_call, response) => answer(response, Buffer.from("MEMORY")));
+  stub.checkResult = { managed: false };
+  assert.equal((await step()).sent, false);
+  assert.equal(pi.providerRequests.length, 0);
+  assert.deepEqual(pi.aborts, ["before_provider_request"]);
+  assert.deepEqual(refusalReasons(reports), ["system_prompt_not_prepared"]);
+  assert.ok(!JSON.stringify(reports).includes(stub.prepared), "diagnostics must not log prompt text");
 });
 
 test("MC refusing or failing the system check aborts with fixed reasons", async (t) => {
@@ -770,7 +824,7 @@ test("Pi 1.3.0 provider payloads preserve their exact system strings", () => {
       // (openai-responses.js:239-263; openai-responses-shared.js:123-145).
       api: "openai-responses",
       single: { model: "m", input: [{ role: "developer", content: "managed" }], stream: true },
-      multiple: { model: "m", input: [{ role: "developer", content: "first" }, { role: "developer", content: "second" }], stream: true },
+      multiple: { model: "m", input: [{ role: "developer", content: "first" }, { role: "system", content: "second" }], stream: true },
       missing: { model: "m", input: [{ role: "user", content: [{ type: "input_text", text: "hello" }] }], stream: true },
       expectedMultiple: ["first", "second"],
       expectedMissing: [],
@@ -811,12 +865,12 @@ test("Pi 1.3.0 provider payloads preserve their exact system strings", () => {
       expectedMissing: [],
     },
     {
-      // bedrock-converse-stream.js:144-150, 706-716. The optional cache point is not prompt text.
+      // bedrock-converse-stream.js:144-150, 706-716. Text order stays intact; cache points are not prompt text.
       api: "bedrock-converse-stream",
       single: { modelId: "m", system: [{ text: "managed" }], messages: [] },
-      multiple: { modelId: "m", system: [{ text: "managed" }, { cachePoint: { type: "default" } }], messages: [] },
+      multiple: { modelId: "m", system: [{ text: "first" }, { cachePoint: { type: "default" } }, { text: "second" }], messages: [] },
       missing: { modelId: "m", system: undefined, messages: [] },
-      expectedMultiple: ["managed"],
+      expectedMultiple: ["first", "second"],
       expectedMissing: [],
     },
     {
@@ -884,6 +938,16 @@ test("Google system instruction comes from Pi's nested config field", () => {
   assert.equal(requestMaterial("google-generative-ai", { model: "m", contents: [], config: { systemInstruction: { parts: [{ text: "one" }, { text: "two" }] } } }), undefined, "a non-Pi multi-part shape must not be flattened");
 });
 
+test("OpenAI Responses instructions precede system input items when present", () => {
+  const payload = {
+    instructions: "Provider instructions.",
+    input: [{ role: "developer", content: "Developer item." }, { role: "system", content: "System item." }],
+  };
+  assert.deepEqual(requestMaterial("openai-responses", payload)?.system, [
+    "Provider instructions.", "Developer item.", "System item.",
+  ]);
+});
+
 test("Anthropic text blocks remain separate in the provider payload", () => {
   const payload = {
     model: "m",
@@ -894,25 +958,90 @@ test("Anthropic text blocks remain separate in the provider payload", () => {
   assert.deepEqual(requestMaterial("anthropic-messages", payload)?.system, ["first exact block", "second exact block"], "Anthropic text blocks were joined or reordered");
 });
 
-test("the final prompt check refuses separate provider system blocks without joining them", async () => {
+const preparedProviderPrompt = "Magic Context's exact prepared prompt.";
+const orderedProviderCases = [
+  {
+    name: "Anthropic",
+    api: "anthropic-messages",
+    payload: {
+      system: [
+        { type: "text", text: "You are Claude Code, Anthropic's official CLI for Claude." },
+        { type: "text", text: preparedProviderPrompt },
+      ],
+      messages: [{ role: "system", content: [{ type: "text", text: "Later system update." }, { type: "tool_addition", tool: {} }] }],
+    },
+    expected: ["You are Claude Code, Anthropic's official CLI for Claude.", preparedProviderPrompt, "Later system update."],
+  },
+  {
+    name: "OpenAI Responses",
+    api: "openai-responses",
+    payload: {
+      input: [
+        { role: "developer", content: preparedProviderPrompt },
+        { role: "system", content: "Later system item." },
+      ],
+    },
+    expected: [preparedProviderPrompt, "Later system item."],
+  },
+  {
+    name: "Codex Responses",
+    api: "openai-codex-responses",
+    payload: {
+      instructions: preparedProviderPrompt,
+      input: [{ role: "developer", content: "Provider-owned developer item." }],
+    },
+    expected: [preparedProviderPrompt, "Provider-owned developer item."],
+  },
+  {
+    name: "Bedrock",
+    api: "bedrock-converse-stream",
+    payload: {
+      system: [
+        { text: "Provider-owned preface." },
+        { text: preparedProviderPrompt },
+        { cachePoint: { type: "default" } },
+        { text: "Provider-owned tail." },
+      ],
+      messages: [],
+    },
+    expected: ["Provider-owned preface.", preparedProviderPrompt, "Provider-owned tail."],
+  },
+];
+
+for (const provider of orderedProviderCases) {
+  test(`MC receives the exact ordered ${provider.name} system blocks`, async () => {
+    let checked;
+    const lane = checkOnlyLane(async (input) => {
+      checked = input;
+      const matches = input.systemBlocks.filter((text) => text === preparedProviderPrompt).length;
+      return {
+        managed: matches === 1,
+        reason: matches === 1 ? undefined : "system_prompt_missing",
+        expectedDigest: digestSystemText(preparedProviderPrompt),
+        blockDigests: input.systemBlocks.map(digestSystemText),
+      };
+    });
+    try {
+      await lane.checkSystemPrompt(SESSION, provider.payload, { model: { api: provider.api } });
+      assert.deepEqual(checked, { sessionId: SESSION, systemBlocks: provider.expected });
+    } finally {
+      await lane.dispose();
+    }
+  });
+}
+
+test("an empty provider system block list remains unavailable", async () => {
   const checks = [];
-  const adapter = {
-    systemPrompt: async () => ({}),
-    checkSystemPrompt: async (input) => { checks.push(input); return { managed: true }; },
-    clearSystemPrompt() {},
-    run: async () => ({}),
-    isFallbackAdmissible: async () => false,
-    completeRequest: async () => {},
-    receipt: () => undefined,
-    onSessionDeleted: async () => {},
-    dispose: async () => {},
-  };
-  const multiBlockSession = `${SESSION}-multi-block`;
-  const lane = piMagicContextLane(adapter, {}, { pi: {} });
-  const payload = { model: "m", system: [{ type: "text", text: "first" }, { type: "text", text: "second" }], messages: [] };
-  assert.throws(() => lane.checkSystemPrompt(multiBlockSession, payload, { model: { api: "anthropic-messages" } }),
-    (error) => error.code === "system_prompt_unavailable");
-  assert.deepEqual(checks, [], "Magic Context must receive one unmodified string or no check at all");
+  const lane = checkOnlyLane(async (input) => { checks.push(input); return { managed: true }; });
+  try {
+    assert.throws(
+      () => lane.checkSystemPrompt(SESSION, { messages: [{ role: "user", content: "hello" }] }, { model: { api: "openai-completions" } }),
+      (error) => error.code === "system_prompt_unavailable",
+    );
+    assert.deepEqual(checks, [], "an empty block list must not reach Magic Context");
+  } finally {
+    await lane.dispose();
+  }
 });
 
 test("unobserved_tools names exactly the sent tools whose definition cannot be counted", () => {

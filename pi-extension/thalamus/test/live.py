@@ -386,9 +386,11 @@ def phase_compaction_owned(scratch, url, token):
 # stores, and nothing of Magic Context's own logic.
 MC_STUB = r'''
 import { appendFileSync, readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 const file = (name) => new URL(name, import.meta.url);
 const record = (entry) => appendFileSync(file("records.jsonl"), JSON.stringify(entry) + "\n");
 const control = () => JSON.parse(readFileSync(file("control.json"), "utf8"));
+const digest = (text) => createHash("sha256").update(text).digest("hex");
 const APPLIED = { last_applied: { compaction_id: "live-view", version: 1, range: { from: 0, to: 1 } }, coverage: { ordinal: 1, end_mid: "live-covered" } };
 export async function createPiBridgeAdapter(options) {
   if (!options.transport) throw new Error("direct ck-mc connection attempted");
@@ -398,13 +400,21 @@ export async function createPiBridgeAdapter(options) {
     systemPrompt(input) {
       const systemPrompt = input.renderSystemPrompt ? input.renderSystemPrompt() : input.systemPrompt;
       this.prepared = systemPrompt;
+      this.hostPrompt = input.systemPrompt;
       record({ kind: "prepared", systemPrompt });
       return { systemPrompt, force: !input.systemPromptOptions?.sections, skipped: true };
     },
     checkSystemPrompt(input) {
-      const managed = this.prepared === input.systemPrompt;
-      record({ kind: "checked", systemPrompt: input.systemPrompt, managed });
-      return { managed, reason: managed ? undefined : "system_prompt_mismatch" };
+      const exact = input.systemBlocks.filter((text) => text === this.prepared).length;
+      const managed = this.prepared !== undefined && exact === 1;
+      const reason = managed ? undefined : this.prepared === undefined ? "system_prompt_not_prepared" :
+        exact > 1 ? "system_prompt_duplicated" : "system_prompt_modified";
+      record({ kind: "checked", systemBlocks: input.systemBlocks, managed });
+      return {
+        managed, reason,
+        expectedDigest: this.prepared === undefined ? undefined : digest(this.prepared),
+        blockDigests: input.systemBlocks.map(digest),
+      };
     },
     clearSystemPrompt() { this.prepared = undefined; },
     async run(input) {
@@ -481,8 +491,8 @@ def phase_mc_facts(scratch, url, token):
         checked = recorded("checked")
         prepared = recorded("prepared")
         check("MC_SYSTEM_PREPARED_AND_CHECKED_IS_THE_SENT_SYSTEM", not systems and len(checked) == 2 and len(prepared) == 1
-              and all(c["managed"] and [c["systemPrompt"]] == sent_system(reqs[i]) for i, c in enumerate(checked))
-              and all(c["systemPrompt"] == prepared[0]["systemPrompt"] for c in checked))
+              and all(c["managed"] and c["systemBlocks"] == sent_system(reqs[i]) for i, c in enumerate(checked))
+              and all(c["systemBlocks"].count(prepared[0]["systemPrompt"]) == 1 for c in checked))
         check("MC_RESPONSE_FACT_MATCHES_PROVIDER_USAGE", len(responses) == 2
               and [f["finishReason"] for f in responses] == ["tool_calls", "stop"]
               and all(f["outcome"] == "success" and f["contextWindow"] == 32768 - 1024 for f in responses)

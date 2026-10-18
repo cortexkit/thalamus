@@ -50,7 +50,7 @@ exceptions included, into an abort. The extension registers:
 | `test/fixtures/sabotage.mjs` | Test-only extension the live test loads first to make the bridge's own code throw. |
 | `test/fixtures/pi-1.3.0-request.json` | Two model steps recorded from real Pi 1.3.0 and the mock provider: `context`, the `before_provider_request` body (identical to what the provider received) and `message_end`. |
 
-System-prompt extraction follows each provider's Pi 1.3.0 payload shape; the source map and field paths are listed in `docs/harness-bridge-protocol.md`. Magic Context accepts only one exact system string, so separate text blocks remain separate and a multi-block request is refused rather than joined. Only `openai-completions` exposes complete tool definitions for the native compaction marker; other APIs return system text without tool data, so their requests cannot advance Pi's native compaction marker.
+System-prompt extraction follows each provider's Pi 1.3.0 payload shape; the source map and field paths are listed in `docs/harness-bridge-protocol.md`. The lane passes the complete ordered system-block list to Magic Context without joining or normalizing it; a request is accepted only when exactly one block matches the prepared prompt and no other block contains the prepared prompt, original host prompt or MC head marker. Only `openai-completions` exposes complete tool definitions for the native compaction marker; other APIs return system text without tool data, so their requests cannot advance Pi's native compaction marker.
 
 ## Verification
 
@@ -74,7 +74,7 @@ non-relay MC failure may send a fallback MC admits. The protocol, refusal codes 
 real-Pi command are in `docs/harness-bridge-protocol.md` ("Pi Magic Context").
 
 With the lane on, the extension installs MC's system prompt before the agent starts, checks the
-actual provider body's system bytes before every send, and refuses on a mismatch, missing or
+actual provider body's ordered system blocks before every send, and refuses on a mismatch, missing or
 failed preparation/check, or the bridge's one-second deadline. Preparation must run after other
 prompt-mutating extensions; the dispatch check must run after payload-mutating extensions.
 The module's controlled launch uses `--no-extensions` and loads this bridge alone, so neither a
@@ -216,7 +216,7 @@ without OpenCode files. Staging only `thalamus/` no longer suffices.
 
 ## Permanent session deletion
 
-The MC adapter pin is `8abe83a20374c61fd5aec4fad552c2e5393985eb`.
+The MC adapter pin is `41a427a7d87aa2a846863ac9bb8a802dd2e787e9`.
 Its `onSessionDeleted(sessionID)` removes only the bound conversation's
 step-provider state through the module relay. It is best-effort and non-blocking;
 a failure logs `THALAMUS_MC_DELETE_FAILED` with fixed reason `delete_failed`.

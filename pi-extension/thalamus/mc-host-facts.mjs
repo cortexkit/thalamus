@@ -1,4 +1,4 @@
-// Provider completion outcomes and meters accepted through `recordHostFact` (MC 8abe83a2
+// Provider completion outcomes and meters accepted through `recordHostFact` (MC 41a427a7d87aa2a846863ac9bb8a802dd2e787e9
 // packages/pi-plugin/src/bridge-adapter-pi.ts, fact shapes in
 // packages/plugin/src/hooks/magic-context/host-runner/bridge-types.ts:46-98). Every value is
 // read from a Pi 1.3.0 extension event; the citations below name where.

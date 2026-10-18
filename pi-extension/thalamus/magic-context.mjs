@@ -15,6 +15,13 @@ export const ADAPTER_METHODS = Object.freeze(["systemPrompt", "checkSystemPrompt
 // Assistant stop reasons that end a provider response normally. Pi's AI layer turns a failed
 // HTTP exchange or broken stream into `error`, and a cancelled one into `aborted`.
 const CLEAN_STOPS = new Set(["stop", "toolUse", "length"]);
+// Only fixed MC refusal reasons are copied into the host diagnostic; response text is never logged.
+const SYSTEM_PROMPT_REFUSALS = new Set([
+  "system_prompt_missing",
+  "system_prompt_modified",
+  "system_prompt_duplicated",
+  "system_prompt_unmanaged_alongside",
+]);
 
 export function mcFailureCode(error, otherwise = "magic_context_step_failed") {
   return typeof error?.code === "string" && /^[A-Za-z0-9_-]{1,96}$/.test(error.code) ? error.code : otherwise;
@@ -264,18 +271,20 @@ export function piMagicContextLane(adapter, journal, { pi, report = () => {}, no
     },
     checkSystemPrompt(sessionId, payload, ctx) {
       const material = requestMaterial(ctx?.model?.api, payload);
-      // Magic Context accepts one system string here. Keep provider blocks separate: joining
-      // them would invent bytes the provider never received and could hide a mismatch.
-      if (!material || material.system.length !== 1) throw failure("system_prompt_unavailable");
+      // Preserve the provider's ordered text blocks: joining would invent bytes the provider never sent.
+      if (!material || !Array.isArray(material.system) || material.system.length === 0) {
+        throw failure("system_prompt_unavailable");
+      }
       return serial(async () => {
         let checked;
         try {
-          checked = await adapter.checkSystemPrompt({ sessionId, systemPrompt: material.system[0] });
+          checked = await adapter.checkSystemPrompt({ sessionId, systemBlocks: material.system });
         } catch {
           throw failure("system_prompt_check_failed");
         }
         if (checked?.managed !== true || checked.reason !== undefined) {
-          throw failure(checked?.reason === "system_prompt_mismatch" ? "system_prompt_mismatch" : "system_prompt_not_prepared");
+          const code = SYSTEM_PROMPT_REFUSALS.has(checked?.reason) ? checked.reason : "system_prompt_not_prepared";
+          throw failure(code);
         }
       });
     },
@@ -367,7 +376,7 @@ export function piMagicContextLane(adapter, journal, { pi, report = () => {}, no
       if (fact && can("recordHostFact")) serial(() => adapter.recordHostFact(fact), "magic_context_host_fact_failed");
       // Different messages or system/tool bytes can have a different token cost, so fallback
       // admission may reuse these meters only for the exact messages and envelope they measured
-      // (MC 8abe83a2 fallback-admissibility.ts:39-66).
+      // (MC 41a427a7d87aa2a846863ac9bb8a802dd2e787e9 fallback-admissibility.ts:39-66).
       const usage = fact?.outcome === "success" ? fact.usage : undefined;
       if (clean && usage && can("recordProviderUsage")) {
         serial(() => adapter.recordProviderUsage(session, {

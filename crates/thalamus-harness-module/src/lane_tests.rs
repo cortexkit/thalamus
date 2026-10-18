@@ -872,19 +872,35 @@ async fn opencode2_and_pi_coexist_with_separate_roots_and_credentials() {
 /// records fallback questions and completions in files the test reads.
 const PI_MC_STUB: &str = r#"
 import { appendFileSync, readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 const file = (name) => new URL(name, import.meta.url);
+const digest = (text) => createHash("sha256").update(text).digest("hex");
 export async function createPiBridgeAdapter(options) {
   if (!options.transport) throw new Error("direct ck-mc connection attempted");
   return {
     systemPrompt(input) {
       const systemPrompt = input.renderSystemPrompt ? input.renderSystemPrompt() : input.systemPrompt;
       (this.prepared ??= new Map()).set(input.sessionId, systemPrompt);
+      (this.hostPrompts ??= new Map()).set(input.sessionId, input.systemPrompt);
       return { systemPrompt, force: !input.systemPromptOptions?.sections, skipped: true };
     },
     checkSystemPrompt(input) {
       const prepared = this.prepared?.get(input.sessionId);
-      const managed = prepared !== undefined && prepared === input.systemPrompt;
-      return { managed, reason: managed ? undefined : prepared === undefined ? "system_prompt_not_prepared" : "system_prompt_mismatch" };
+      const hostPrompt = this.hostPrompts?.get(input.sessionId);
+      const blocks = input.systemBlocks;
+      const exact = blocks.filter((text) => text === prepared).length;
+      const alongside = blocks.filter((text) => text !== prepared);
+      const marker = (text) => text.includes('## Magic Context') || text.includes('<magic_context>');
+      const reason = prepared === undefined ? "system_prompt_not_prepared" :
+        exact > 1 || (exact === 1 && alongside.some((text) => text.includes(prepared) || marker(text))) ? "system_prompt_duplicated" :
+          exact === 1 && alongside.some((text) => hostPrompt && text.includes(hostPrompt)) ? "system_prompt_unmanaged_alongside" :
+            exact === 1 ? undefined : blocks.some((text) => text.includes(prepared) || marker(text) || (hostPrompt && text.includes(hostPrompt))) ? "system_prompt_modified" : "system_prompt_missing";
+      return {
+        managed: reason === undefined,
+        reason,
+        expectedDigest: prepared === undefined ? undefined : digest(prepared),
+        blockDigests: blocks.map(digest),
+      };
     },
     clearSystemPrompt(sessionId) { this.prepared?.delete(sessionId); },
     async run(input) {

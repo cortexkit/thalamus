@@ -28,10 +28,36 @@ class ManagedSystemTests(unittest.TestCase):
             self.assertEqual(check_managed_system(body, digest)["status"], "managed")
             self.assertEqual(check_managed_system(body, "0" * 64)["status"], "unmanaged")
 
+    def test_multi_block_system_requires_exactly_one_prepared_block(self):
+        prepared = "Magic Context's exact prepared prompt."
+        digest = hashlib.sha256(prepared.encode("utf-8")).hexdigest()
+        body = {"messages": [
+            {"role": "system", "content": "You are Claude Code."},
+            {"role": "developer", "content": prepared},
+            {"role": "system", "content": [{"type": "text", "text": "Later provider update."}]},
+        ]}
+        result = check_managed_system(body, digest)
+        self.assertEqual(result["status"], "managed")
+        self.assertEqual(result["expected_digest"], digest)
+        self.assertEqual(result["actual_digests"], [
+            hashlib.sha256(text.encode("utf-8")).hexdigest()
+            for text in ("You are Claude Code.", prepared, "Later provider update.")
+        ])
+
+        body["messages"].append({"role": "system", "content": prepared})
+        self.assertEqual(check_managed_system(body, digest)["reason"], "ambiguous_provider_system")
+        body["messages"].pop(1)
+        body["messages"].pop()
+        self.assertEqual(check_managed_system(body, digest)["reason"], "prepared_prompt_missing")
+
     def test_refused_requires_zero_requests_and_this_steps_named_diagnostic(self):
-        evidence = {"code": "THALAMUS_MODEL_SEND_REFUSED", "reason": "system_prompt_mismatch", "hook": "pi.before_provider_request"}
-        self.assertEqual(check_managed_system(None, None, evidence), {"status": "refused", "evidence": evidence})
+        for reason in (
+                "system_prompt_missing", "system_prompt_modified", "system_prompt_duplicated",
+                "system_prompt_unmanaged_alongside"):
+            evidence = {"code": "THALAMUS_MODEL_SEND_REFUSED", "reason": reason, "hook": "pi.before_provider_request"}
+            self.assertEqual(check_managed_system(None, None, evidence), {"status": "refused", "evidence": evidence})
         self.assertEqual(check_managed_system(None, None)["status"], "unmanaged")
+        evidence = {"code": "THALAMUS_MODEL_SEND_REFUSED", "reason": "system_prompt_modified", "hook": "pi.before_provider_request"}
         self.assertEqual(check_managed_system(None, None, {**evidence, "reason": "PRIVATE error"})["status"], "unmanaged")
         body = {"messages": [{"role": "developer", "content": "sent anyway"}]}
         self.assertEqual(check_managed_system(body, "0" * 64, evidence)["status"], "unmanaged")

@@ -3,7 +3,8 @@
 `managed_system.py` is independent of the probe's process and harness helpers. It accepts the
 **mock provider's recorded request body**, MC's prepared-prompt SHA-256 for that step, and an
 optional parsed refusal diagnostic. It returns `status: managed|refused|unmanaged`, with the
-actual/expected digests or refusal evidence. It never treats missing traffic alone as refusal,
+actual block digest(s), expected digest or refusal evidence. For multiple provider text blocks,
+exactly one block must match the prepared digest. It never treats missing traffic alone as refusal,
 and a diagnostic cannot excuse a request that was actually submitted.
 
 In `magic-context-live.py`, import `check_managed_system` from `managed_system`. In the per-turn
@@ -12,7 +13,7 @@ assertion, immediately after waiting for settlement and collecting the mock prov
 1. Pair **each model step**, including both requests in a tool turn, with its preparation
    digest. Record the digest returned by the real adapter's `systemPrompt` call at
    `before_agent_start`; do not derive the expected digest from the provider request or from
-   `checkSystemPrompt.actualDigest`. Tool-loop steps reuse that run's preparation digest.
+   `checkSystemPrompt.expectedDigest`/`blockDigests`. Tool-loop steps reuse that run's preparation digest.
    An instrumentation wrapper may record the result but must pass the original live Pi event,
    options and renderer through unchanged and must not reimplement composition.
 2. For each managed step, call
@@ -25,7 +26,7 @@ assertion, immediately after waiting for settlement and collecting the mock prov
    count before that turn. After settlement require zero **new** provider requests, parse this
    turn's `THALAMUS_MODEL_SEND_REFUSED` diagnostic, then call
    `check_managed_system(None, prepared_digest, refusal=diagnostic)`. Require `status ==
-   "refused"` and `evidence.reason == "system_prompt_mismatch"`. No request plus no diagnostic
+   "refused"` and `evidence.reason == "system_prompt_modified"`. No request plus no diagnostic
    is `unmanaged`, not success. Restore the mutation before the next managed turn.
 4. Preserve the existing relay, receipt, marker and provider-meter assertions. The helper adds
    an independent wire comparison; it does not replace any harness success criteria.
@@ -51,7 +52,7 @@ Once `probes/pi/magic-context-live.py` and its Rust entry point described below 
 run this on the Mac, not the Linux runner. All ten
 variables must point at isolated staged fixtures/binaries; `THALAMUS_MC_PI_HOST_RUNNER` is
 `<MC checkout>/packages/pi-plugin/dist/host-runner.js` built at
-`8abe83a20374c61fd5aec4fad552c2e5393985eb`, and `THALAMUS_MC_BIN` is its staged `ckdev-mc`.
+`41a427a7d87aa2a846863ac9bb8a802dd2e787e9`, and `THALAMUS_MC_BIN` is its staged `ckdev-mc`.
 `THALAMUS_MC_SHA256` is the independently recorded executable checksum, not a digest computed
 from the executable being verified. Store the evidence outside `target/` or other build caches.
 

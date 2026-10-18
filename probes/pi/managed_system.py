@@ -5,7 +5,9 @@ import re
 
 
 REFUSAL_REASONS = frozenset({
-    "system_prompt_not_prepared", "system_prompt_mismatch", "system_prompt_unavailable",
+    "system_prompt_not_prepared", "system_prompt_unavailable",
+    "system_prompt_missing", "system_prompt_modified", "system_prompt_duplicated",
+    "system_prompt_unmanaged_alongside",
     "system_prompt_prepare_failed", "system_prompt_check_failed",
     "magic_context_invalid_system_prompt", "deadline",
 })
@@ -44,11 +46,23 @@ def check_managed_system(provider_body, prepared_digest, refusal=None):
                 texts.append(part["text"])
         elif content is not None:
             return {"status": "unmanaged", "reason": "unreadable_provider_system"}
-    if len(texts) != 1:
+    if not texts:
         return {"status": "unmanaged", "reason": "ambiguous_provider_system"}
-    actual = hashlib.sha256(texts[0].encode("utf-8")).hexdigest()
-    return {
-        "status": "managed" if actual == prepared_digest else "unmanaged",
+    actual_digests = [hashlib.sha256(text.encode("utf-8")).hexdigest() for text in texts]
+    matches = actual_digests.count(prepared_digest)
+    if len(actual_digests) == 1:
+        return {
+            "status": "managed" if matches == 1 else "unmanaged",
+            "expected_digest": prepared_digest,
+            "actual_digest": actual_digests[0],
+        }
+    result = {
+        "status": "managed" if matches == 1 else "unmanaged",
         "expected_digest": prepared_digest,
-        "actual_digest": actual,
+        "actual_digests": actual_digests,
     }
+    if matches > 1:
+        result["reason"] = "ambiguous_provider_system"
+    elif matches == 0:
+        result["reason"] = "prepared_prompt_missing"
+    return result

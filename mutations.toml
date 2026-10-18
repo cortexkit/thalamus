@@ -10313,16 +10313,42 @@ expect_message = "Anthropic text blocks were joined or reordered"
 timeout_s = 30
 
 [[control]]
-id = "pi-mc-system-mismatch-refused"
-guards = "Magic Context's system_prompt_mismatch is a refusal, never a successful check."
+id = "pi-mc-system-blocks-not-joined-at-check"
+guards = "Provider system blocks reach Magic Context as separate strings, never as a synthesized joined prompt."
 file = "pi-extension/thalamus/magic-context.mjs"
-old = '''        if (checked?.managed !== true || checked.reason !== undefined) {'''
-new = '''        if (checked?.reason !== "system_prompt_mismatch" && (checked?.managed !== true || checked.reason !== undefined)) { // NON-VACUITY BREAK'''
+old = '''          checked = await adapter.checkSystemPrompt({ sessionId, systemBlocks: material.system });'''
+new = '''          checked = await adapter.checkSystemPrompt({ sessionId, systemBlocks: [material.system.join("\\n\\n")] }); // NON-VACUITY BREAK: joining invents provider bytes'''
 test_file = "pi-extension/thalamus/test/magic-context.test.mjs"
 runner = "command"
 command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "pi-extension/thalamus/test/magic-context.test.mjs"]
 test_count_pattern = "# tests {count}\n# suites"
-expect_red = ["MC system_prompt_mismatch is never success"]
+expect_red = ["MC receives the exact ordered Anthropic system blocks"]
+timeout_s = 30
+
+[[control]]
+id = "pi-mc-system-block-order-preserved-at-check"
+guards = "Provider system blocks reach Magic Context in their original provider order."
+file = "pi-extension/thalamus/magic-context.mjs"
+old = '''          checked = await adapter.checkSystemPrompt({ sessionId, systemBlocks: material.system });'''
+new = '''          checked = await adapter.checkSystemPrompt({ sessionId, systemBlocks: [...material.system].reverse() }); // NON-VACUITY BREAK: reordering changes provider order'''
+test_file = "pi-extension/thalamus/test/magic-context.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "pi-extension/thalamus/test/magic-context.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["MC receives the exact ordered Anthropic system blocks"]
+timeout_s = 30
+
+[[control]]
+id = "pi-mc-managed-false-without-reason-refused"
+guards = "An MC result with managed:false is refused even when it omits a reason."
+file = "pi-extension/thalamus/magic-context.mjs"
+old = '''        if (checked?.managed !== true || checked.reason !== undefined) {'''
+new = '''        if (checked?.managed === true && checked.reason === undefined) { // NON-VACUITY BREAK: false results must refuse'''
+test_file = "pi-extension/thalamus/test/magic-context.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "pi-extension/thalamus/test/magic-context.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["MC managed:false without a reason is never success"]
 timeout_s = 30
 
 [[control]]
