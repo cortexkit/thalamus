@@ -10692,3 +10692,55 @@ target = "--lib"
 select = "expected"
 expect_red = ["opencode::tests::pi_native_tools_refuse_before_empty_adapter_catalog"]
 expect_message = "Pi accepted native selection and replied with an empty catalog"
+
+[[control]]
+id = "runner-tags-high-water-persisted"
+guards = "A session's highest tag number is stored with every assignment, so a reopened ledger never hands a number out again."
+file = "crates/thalamus-runner-core/src/ledger.rs"
+old = '"UPDATE runner_tag_session SET high_water = ?2 WHERE session_id = ?1",'
+new = '"UPDATE runner_tag_session SET high_water = high_water WHERE session_id = ?1 AND ?2 IS NOT NULL", // NON-VACUITY BREAK: the highest number is not persisted'
+test_file = "crates/thalamus-runner-core/src/ledger/tests.rs"
+runner = "cargo"
+package = "thalamus-runner-core"
+target = "--lib"
+select = "expected"
+expect_red = ["ledger::tests::numbers_stay_monotonic_across_reopen"]
+
+[[control]]
+id = "runner-tags-fork-continues-parent-numbering"
+guards = "A forked session continues from its parent's highest tag number instead of restarting at 1."
+file = "crates/thalamus-runner-core/src/ledger.rs"
+old = "params![child, parent_high, through + 1, parent, through_mid],"
+new = "params![child, 0_i64, through + 1, parent, through_mid], // NON-VACUITY BREAK: the fork restarts at 1"
+test_file = "crates/thalamus-runner-core/src/ledger/tests.rs"
+runner = "cargo"
+package = "thalamus-runner-core"
+target = "--lib"
+select = "expected"
+expect_red = ["ledger::tests::fork_continues_from_parent_high_water"]
+
+[[control]]
+id = "runner-tags-changed-digest-refused"
+guards = "An assigned part offered with a changed digest is refused rather than silently accepted under its old tag."
+file = "crates/thalamus-runner-core/src/ledger.rs"
+old = "if recorded.digest != part.digest {"
+new = "if false { // NON-VACUITY BREAK: a changed digest is accepted"
+test_file = "crates/thalamus-runner-core/src/ledger/tests.rs"
+runner = "cargo"
+package = "thalamus-runner-core"
+target = "--lib"
+select = "expected"
+expect_red = ["ledger::tests::changed_digest_is_refused_not_retagged"]
+
+[[control]]
+id = "runner-tags-model-tags-stripped"
+guards = "A tag the model wrote itself is removed before its text reaches a view."
+file = "crates/thalamus-runner-core/src/tag.rs"
+old = "if digits > 0 && after[digits..].starts_with(MARK) {"
+new = "if false { // NON-VACUITY BREAK: model-written tags pass through"
+test_file = "crates/thalamus-runner-core/src/tag.rs"
+runner = "cargo"
+package = "thalamus-runner-core"
+target = "--lib"
+select = "expected"
+expect_red = ["tag::tests::model_written_tags_are_stripped"]

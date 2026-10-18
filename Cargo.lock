@@ -1969,6 +1969,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "thalamus-runner-core"
+version = "0.1.0"
+dependencies = [
+ "cortexkit-store",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
 name = "thalamus-test-procinfo"
 version = "0.1.0"
 dependencies = [

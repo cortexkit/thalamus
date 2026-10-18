@@ -101,6 +101,13 @@ jobs:
         if: ${{ !cancelled() }}
         run: cargo test --workspace --lib --bins --locked
 
+      # The runner tag core is shared by every runner, so its whole test surface runs
+      # here by name, doc tests included, rather than only the library slice the
+      # workspace step above covers.
+      - name: Runner core tests
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p thalamus-runner-core
+
       - name: Set up Node for bridge unit tests
         if: ${{ !cancelled() }}
         uses: actions/setup-node@v4

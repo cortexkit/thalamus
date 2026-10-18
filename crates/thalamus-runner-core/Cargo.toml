@@ -1,0 +1,21 @@
+[package]
+name = "thalamus-runner-core"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Runner-owned part tags shared by every thalamus LLM runner: a durable per-session tag ledger, exact-byte resolve, and the canonical tag rendering. No subc or Magic Context dependency."
+
+[dependencies]
+# The ledger lives in the runner's leased SQLite store under its own migration
+# namespace. rusqlite is the same bundled version cortexkit-store uses, so its
+# Connection and Transaction types are the ones the store's closures hand out.
+cortexkit-store = { workspace = true }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+sha2 = { workspace = true }
+
+[dev-dependencies]
+# raw_value lets the shared admission-tag vector test find each target string's
+# exact byte offsets in the source message, as the gateway's splice does.
+serde_json = { workspace = true, features = ["raw_value"] }
+tempfile = { workspace = true }
