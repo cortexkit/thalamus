@@ -13,6 +13,7 @@ pub(crate) struct FakeAft {
     pub opens: std::sync::Mutex<Vec<(Option<String>, crate::management::SessionScope)>>,
     pub modules: std::sync::Mutex<Vec<String>>,
     pub catalogs: std::sync::Mutex<std::collections::HashMap<String, Value>>,
+    pub preset_catalogs: std::sync::Mutex<std::collections::HashMap<(String, String), Value>>,
     pub targets: std::sync::Mutex<Vec<String>>,
     pub open_errors: std::sync::Mutex<OpenErrors>,
     pub catalog_errors: std::sync::Mutex<std::collections::HashMap<String, Value>>,
@@ -26,6 +27,7 @@ impl FakeAft {
             opens: std::sync::Mutex::new(vec![]),
             modules: std::sync::Mutex::new(vec!["aft".into()]),
             catalogs: std::sync::Mutex::new(std::collections::HashMap::new()),
+            preset_catalogs: std::sync::Mutex::new(std::collections::HashMap::new()),
             targets: std::sync::Mutex::new(vec![]),
             open_errors: std::sync::Mutex::new(Default::default()),
             catalog_errors: std::sync::Mutex::new(Default::default()),
@@ -80,14 +82,10 @@ impl Provider for FakeAft {
         let mode = self.mode.clone();
         let session = session.unwrap_or("").to_owned();
         let budget = self.budget_ms;
-        let catalog = self
-            .catalogs
-            .lock()
-            .unwrap()
-            .get(module_id)
-            .cloned()
-            .unwrap_or_else(|| catalog(budget));
-        let catalog_error = self.catalog_errors.lock().unwrap().get(module_id).cloned();
+        let catalogs = self.catalogs.lock().unwrap().clone();
+        let preset_catalogs = self.preset_catalogs.lock().unwrap().clone();
+        let module_id = module_id.to_owned();
+        let catalog_error = self.catalog_errors.lock().unwrap().get(&module_id).cloned();
         tokio::spawn(async move {
             while let Ok(Some(request)) = read_frame(&mut owner).await {
                 if request.header.ty == FrameType::Goodbye {
@@ -114,7 +112,15 @@ impl Provider for FakeAft {
                             json!({"code":"invalid_request","message":"unknown preset","detail":{"field":"preset"}}),
                         )
                     } else {
-                        (FrameType::Response, catalog.clone())
+                        let preset = body["arguments"]["preset"].as_str();
+                        let catalog = preset
+                            .and_then(|preset| {
+                                preset_catalogs.get(&(module_id.clone(), preset.to_owned()))
+                            })
+                            .or_else(|| catalogs.get(&module_id))
+                            .cloned()
+                            .unwrap_or_else(|| catalog(budget));
+                        (FrameType::Response, catalog)
                     }
                 } else if body["preset"]
                     .as_str()
@@ -231,6 +237,10 @@ fn scoped_route_open_preserves_core_selector_and_host_identity() {
     assert_eq!(body["identity"]["harness"], "opencode");
     assert_eq!(body["target"]["module_id"], "different-provider");
     assert_eq!(body["identity"]["session"], "ses_host");
+    assert!(!body["identity"]
+        .as_object()
+        .unwrap()
+        .contains_key("attributes"));
     assert_eq!(body["consumer_identity"]["module_id"], crate::MODULE_ID);
 }
 
@@ -457,11 +467,52 @@ async fn native_catalog_preserves_params_and_preset_and_omits_default_preset() {
             .map(|(_, r)| r["arguments"].clone())
             .collect::<Vec<_>>(),
         vec![
-            json!({"params":{}}),
             json!({"preset":"worker","params":{"confine":"root","remote_exec":false}}),
             json!({"params":{}})
         ],
         "catalog preset or params changed"
+    );
+}
+
+#[tokio::test]
+async fn native_discovery_resolves_tags_from_each_entry_preset_and_caches_equal_requests() {
+    let (_root, ledger) = freeze_ledger();
+    let provider = FakeAft::new(1000);
+    let mut default = catalog(1000);
+    default["tools"] = json!([]);
+    provider
+        .catalogs
+        .lock()
+        .unwrap()
+        .insert("aft".into(), default);
+    let mut worker = catalog(1000);
+    worker["tools"] = json!([worker["tools"][0].clone()]);
+    worker["tools"][0]["name"] = json!("ask");
+    worker["tools"][0]["capabilities"] = json!(["helper.ask/v1"]);
+    provider
+        .preset_catalogs
+        .lock()
+        .unwrap()
+        .insert(("aft".into(), "worker".into()), worker);
+    let policies: Vec<Selection> = serde_json::from_value(json!([
+        {"capabilities":["helper.ask/v1"],"preset":"worker","params":{"scope":"project"},"allow":["ask"]},
+        {"capabilities":["helper.ask/v1"],"preset":"worker","params":{"scope":"project"},"allow":["missing"]}
+    ])).unwrap();
+    let lane = Lane::freeze(provider.clone(), ledger, scope(), &policies)
+        .await
+        .expect("worker-only capability was not discovered");
+    assert_eq!(lane.registrations()[0].names, ["ask"]);
+    assert!(lane.registrations()[1].names.is_empty());
+    assert_eq!(lane.registrations()[1].dropped, ["missing"]);
+    let requests = provider.requests.lock().unwrap();
+    assert_eq!(
+        requests.len(),
+        1,
+        "equal catalog selections were fetched twice"
+    );
+    assert_eq!(
+        requests[0].1["arguments"],
+        json!({"preset":"worker","params":{"scope":"project"}})
     );
 }
 
@@ -530,7 +581,7 @@ async fn native_discovery_accepts_result_envelopes_from_other_tool_providers() {
         .await
         .unwrap();
     assert_eq!(lane.registrations()[0].names, ["read"]);
-    assert_eq!(provider.requests.lock().unwrap().len(), 3);
+    assert_eq!(provider.requests.lock().unwrap().len(), 2);
 }
 
 #[tokio::test]
@@ -614,7 +665,7 @@ async fn native_discovery_skips_scope_denied_provider_without_ambiguity() {
     assert_eq!(lane.unreachable(), ["restricted-a", "restricted-z"]);
     assert_eq!(lane.registrations()[0].module_id, "aft");
     assert_eq!(lane.registrations()[0].names, ["read"]);
-    assert_eq!(provider.requests.lock().unwrap().len(), 2);
+    assert_eq!(provider.requests.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -639,7 +690,7 @@ async fn native_discovery_never_opens_its_own_tool_provider() {
         lane.unreachable().is_empty(),
         "self was attempted as a discovery target"
     );
-    assert_eq!(*provider.targets.lock().unwrap(), ["aft", "aft"]);
+    assert_eq!(*provider.targets.lock().unwrap(), ["aft"]);
 }
 
 #[tokio::test]
@@ -735,7 +786,7 @@ async fn native_discovery_other_route_and_catalog_failures_remain_fatal() {
 }
 
 #[tokio::test]
-async fn native_selected_catalog_scope_denial_remains_fatal() {
+async fn native_selected_catalog_reuses_successful_discovery_catalog() {
     let (_root, ledger) = freeze_ledger();
     let provider = FakeAft::new(1000);
     provider
@@ -744,10 +795,11 @@ async fn native_selected_catalog_scope_denial_remains_fatal() {
         .unwrap()
         .insert("aft".into(), [None, Some(scope_denied())].into());
     let policy = serde_json::from_value(json!({"capabilities":["code.read/v1"]})).unwrap();
-    let error = Lane::freeze(provider, ledger, scope(), &[policy])
+    // Discovery and selection use the same request, so selection must consume the cached
+    // catalog rather than opening a second route that could disagree about reachability.
+    let lane = Lane::freeze(provider.clone(), ledger, scope(), &[policy])
         .await
-        .err()
-        .unwrap();
-    assert_eq!(error.refusal, OpenSessionError::ScopeNotCarrier);
-    assert!(error.unreachable.is_empty());
+        .expect("the selected catalog was fetched twice");
+    assert_eq!(lane.registrations()[0].names, ["read"]);
+    assert_eq!(provider.opens.lock().unwrap().len(), 1);
 }

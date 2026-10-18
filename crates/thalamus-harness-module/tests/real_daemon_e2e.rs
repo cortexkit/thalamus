@@ -985,10 +985,11 @@ async fn real_daemon_native_routes_require_listed_scope_carrier() {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
+        // Discovery and selection reuse the same provider/preset/params catalog.
         assert_eq!(
             binds.len(),
-            2,
-            "execution route opened before first tool call"
+            1,
+            "discovery and selection opened more than one catalog route"
         );
         assert_eq!(
             binds[0]["principal"],
@@ -1062,13 +1063,13 @@ async fn real_daemon_native_routes_require_listed_scope_carrier() {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        assert_eq!(binds.len(), 3);
-        assert_eq!(binds[2]["identity"]["session"], native_id);
+        assert_eq!(binds.len(), 2);
+        assert_eq!(binds[1]["identity"]["session"], native_id);
         assert_eq!(
-            binds[2]["principal"],
+            binds[1]["principal"],
             json!({"kind":"reserved","module_id":"thalamus-harness"})
         );
-        assert_eq!(binds[2]["scope"], binds[0]["scope"]);
+        assert_eq!(binds[1]["scope"], binds[0]["scope"]);
     }
     let closed = rpc(
         &mut stream,

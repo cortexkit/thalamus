@@ -1212,7 +1212,6 @@ async fn native_call_reaches_owner_with_host_call_id() {
         *owner.opens.lock().unwrap(),
         vec![
             (None, crate::native_tools::tests::scope()),
-            (None, crate::native_tools::tests::scope()),
             (
                 Some(session.native_id.0.clone()),
                 crate::native_tools::tests::scope()
@@ -1708,6 +1707,59 @@ async fn native_disabled_and_empty_selection_never_register_plugin_tools() {
         .unwrap();
         assert_eq!(env["THALAMUS_NATIVE_TOOLS"], Value::Null);
     }
+}
+
+#[tokio::test]
+async fn pi_native_tools_refuse_before_empty_adapter_catalog() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = Scratch(scratch::scratch("pi-native-tools-refusal"));
+    let (store, ledger) = open(&root.0.join("ledger.db"));
+    let executable = root.0.join("pi");
+    fs::write(&executable, include_str!("../tests/fixtures/fake_pi.py")).unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut config = fake_config(&root.0, true);
+    config.pi = Some(crate::pi::Config {
+        executable,
+        node: PathBuf::from("/usr/bin"),
+        extension: PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../pi-extension/thalamus/index.mjs"),
+        agent_dir_root: root.0.join("pi-agent-root"),
+        provider: "probe".into(),
+        model: "probe".into(),
+        models: json!({"providers":{}}),
+        retry: Some(json!({"enabled":false})),
+        mc_lane: Default::default(),
+    });
+    let manager = Manager::new(
+        config,
+        root.0.clone(),
+        ledger,
+        Arc::new(Core(std::sync::Mutex::new(vec![]))),
+        Arc::new(Health::default()),
+    )
+    .unwrap();
+    let request = serde_json::from_value(json!({
+        "method":"harness.open",
+        "params":{
+            "harness":"pi",
+            "project_root":root.0,
+            "native_tools":[{"capabilities":["code.read/v1"],"preset":"worker"}]
+        }
+    }))
+    .unwrap();
+    let reply = crate::management::dispatch_live(request, Some("caller"), &manager)
+        .await
+        .unwrap();
+    assert_eq!(
+        reply["error"], "native_tools_unsupported_harness",
+        "Pi accepted native selection and replied with an empty catalog: {reply}"
+    );
+    assert!(
+        !root.0.join("pi-hosts").exists(),
+        "a refused native-tools selection launched a Pi host"
+    );
+    drop(store);
 }
 
 #[tokio::test]

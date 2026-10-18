@@ -8,7 +8,13 @@ use cortexkit_role_tool_provider::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{collections::HashSet, path::PathBuf, sync::Arc, time::Duration};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
 use subc_client_rs::ConsumerIdentity;
 use thalamus_harness::{contract::*, ledger::*};
 use tokio::sync::{mpsc, oneshot, Mutex};
@@ -213,6 +219,17 @@ impl SubcProvider {
     }
 }
 mod subc_route;
+/// Build the route-open request sent to a tool provider.
+#[doc(hidden)]
+pub fn route_open_body(
+    root: &std::path::Path,
+    module_id: &str,
+    native_session_id: Option<&str>,
+    scope: Option<&crate::management::SessionScope>,
+    identity: ConsumerIdentity,
+) -> Result<Value, Outcome> {
+    subc_route::open_body(root, module_id, native_session_id, scope, identity)
+}
 #[async_trait]
 impl Provider for SubcProvider {
     fn for_root(&self, root: &std::path::Path) -> Option<Arc<dyn Provider>> {
@@ -249,6 +266,28 @@ pub struct Lane {
     entries: Vec<Arc<OwnerLane>>,
     registrations: Vec<Registration>,
     unreachable: Vec<String>,
+}
+#[derive(Debug, Hash, PartialEq, Eq)]
+struct CatalogCacheKey {
+    module_id: String,
+    preset: Option<String>,
+    params_digest: String,
+}
+fn catalog_request(selection: &Selection) -> CatalogRequest {
+    let mut request = CatalogRequest::new(selection.params.clone().unwrap_or_default());
+    if let Some(preset) = &selection.preset {
+        request = request.with_preset(preset);
+    }
+    request
+}
+fn catalog_cache_key(module_id: &str, request: &CatalogRequest) -> CatalogCacheKey {
+    let request_value = serde_json::to_value(request).expect("catalog request is JSON");
+    let params = serde_json::to_vec(&request_value["params"]).expect("catalog params are JSON");
+    CatalogCacheKey {
+        module_id: module_id.into(),
+        preset: request.preset.clone(),
+        params_digest: format!("{:x}", Sha256::digest(params)),
+    }
 }
 async fn fetch_catalog(
     provider: &Arc<dyn Provider>,
@@ -294,6 +333,31 @@ async fn fetch_catalog(
     // Tool providers may use the standard result envelope on a routed reply.
     let answer = answer.get("result").cloned().unwrap_or(answer);
     serde_json::from_value(answer).map_err(|_| unavailable())
+}
+async fn cached_catalog(
+    provider: &Arc<dyn Provider>,
+    module_id: &str,
+    scope: &crate::management::SessionScope,
+    request: CatalogRequest,
+    cache: &mut HashMap<CatalogCacheKey, Result<Arc<CatalogAnswer>, OpenSessionError>>,
+) -> Result<Arc<CatalogAnswer>, OpenSessionError> {
+    let key = catalog_cache_key(module_id, &request);
+    if let Some(answer) = cache.get(&key) {
+        return answer.clone();
+    }
+    let answer = fetch_catalog(provider, module_id, scope, request)
+        .await
+        .map(Arc::new);
+    cache.insert(key, answer.clone());
+    answer
+}
+#[derive(Clone)]
+struct OwnerContext {
+    provider: Arc<dyn Provider>,
+    ledger: SharedLedger,
+    scope: crate::management::SessionScope,
+    calls: Arc<Mutex<std::collections::HashMap<String, oneshot::Sender<()>>>>,
+    closed: Arc<std::sync::atomic::AtomicBool>,
 }
 struct OwnerLane {
     tools: Vec<CatalogTool>,
@@ -358,44 +422,62 @@ impl Lane {
         let mut entries = Vec::new();
         let mut registrations = Vec::new();
         let mut names = HashSet::new();
+        let mut unreachable_providers = BTreeSet::new();
+        let mut catalog_cache = HashMap::new();
         let calls = Arc::new(Mutex::new(Default::default()));
         let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let owner_context = OwnerContext {
+            provider: provider.clone(),
+            ledger: ledger.clone(),
+            scope: scope.clone(),
+            calls: calls.clone(),
+            closed: closed.clone(),
+        };
         // An absent policy must not trigger even catalog discovery.
-        let mut providers = Vec::new();
-        if !selections.is_empty() {
-            let mut modules = provider.modules().await.map_err(|_| {
-                OpenSessionError::NativeCatalogUnavailable {
+        let mut modules = if selections.is_empty() {
+            Vec::new()
+        } else {
+            provider
+                .modules()
+                .await
+                .map_err(|_| OpenSessionError::NativeCatalogUnavailable {
                     module_id: "daemon".into(),
-                }
-            })?;
-            modules.sort();
-            modules.dedup();
-            for module_id in modules {
+                })?
+        };
+        modules.sort();
+        modules.dedup();
+        for selection in selections {
+            let mut providers = Vec::new();
+            for module_id in &modules {
                 if module_id == crate::MODULE_ID {
                     continue;
                 }
-                let catalog =
-                    match fetch_catalog(&provider, &module_id, &scope, CatalogRequest::default())
-                        .await
-                    {
-                        Ok(catalog) => catalog,
-                        Err(OpenSessionError::ScopeNotCarrier) => {
-                            // A route denied to this session cannot supply its tools or
-                            // compete with a reachable provider for a capability tag.
-                            unreachable.push(module_id);
-                            continue;
-                        }
-                        Err(error) => return Err(error),
-                    };
+                let catalog = match cached_catalog(
+                    &provider,
+                    module_id,
+                    &scope,
+                    catalog_request(selection),
+                    &mut catalog_cache,
+                )
+                .await
+                {
+                    Ok(catalog) => catalog,
+                    Err(OpenSessionError::ScopeNotCarrier) => {
+                        // A route denied to this session cannot supply its tools or
+                        // compete with a reachable provider for a capability tag.
+                        unreachable_providers.insert(module_id.clone());
+                        *unreachable = unreachable_providers.iter().cloned().collect();
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
                 let tags: HashSet<_> = catalog
                     .tools
                     .iter()
                     .flat_map(|t| t.capabilities.iter().cloned())
                     .collect();
-                providers.push((module_id, tags));
+                providers.push((module_id.clone(), tags));
             }
-        }
-        for selection in selections {
             if selection.capabilities.is_empty() {
                 return Err(OpenSessionError::NativeCapabilitiesEmpty);
             }
@@ -432,16 +514,17 @@ impl Lane {
                 .into_iter()
                 .next()
                 .expect("nonempty capabilities resolved");
-            let entry = OwnerLane::freeze(
-                provider.clone(),
-                ledger.clone(),
-                scope.clone(),
-                module_id.clone(),
-                selection,
-                calls.clone(),
-                closed.clone(),
+            let catalog = cached_catalog(
+                &provider,
+                &module_id,
+                &scope,
+                catalog_request(selection),
+                &mut catalog_cache,
             )
             .await?;
+            let entry =
+                OwnerLane::freeze(owner_context.clone(), module_id.clone(), selection, catalog)
+                    .await?;
             let selected: Vec<_> = entry.tools.iter().map(|t| t.name.clone()).collect();
             for name in &selected {
                 if !names.insert(name.clone()) {
@@ -530,25 +613,17 @@ impl Lane {
 }
 impl OwnerLane {
     async fn freeze(
-        provider: Arc<dyn Provider>,
-        ledger: SharedLedger,
-        scope: crate::management::SessionScope,
+        context: OwnerContext,
         module_id: String,
         selection: &Selection,
-        calls: Arc<Mutex<std::collections::HashMap<String, oneshot::Sender<()>>>>,
-        closed: Arc<std::sync::atomic::AtomicBool>,
+        catalog: Arc<CatalogAnswer>,
     ) -> Result<Arc<Self>, OpenSessionError> {
         let unavailable = || OpenSessionError::NativeCatalogUnavailable {
             module_id: module_id.clone(),
         };
-        let mut request = CatalogRequest::new(selection.params.clone().unwrap_or_default());
-        if let Some(preset) = &selection.preset {
-            request = request.with_preset(preset);
-        }
-        let catalog = fetch_catalog(&provider, &module_id, &scope, request).await?;
         let tools: Vec<_> = catalog
             .tools
-            .into_iter()
+            .iter()
             .filter(|tool| {
                 tool.capabilities
                     .iter()
@@ -558,6 +633,7 @@ impl OwnerLane {
                         Allow::All(_) => true,
                     }
             })
+            .cloned()
             .collect();
         let mut names = HashSet::new();
         for tool in &tools {
@@ -578,12 +654,12 @@ impl OwnerLane {
             tools,
             module_id,
             preset: selection.preset.clone(),
-            provider,
-            ledger,
+            provider: context.provider,
+            ledger: context.ledger,
             route: Mutex::new(None),
-            calls,
-            closed,
-            scope,
+            calls: context.calls,
+            closed: context.closed,
+            scope: context.scope,
         }))
     }
     fn deadline(tool: &CatalogTool, args: &Value) -> u64 {

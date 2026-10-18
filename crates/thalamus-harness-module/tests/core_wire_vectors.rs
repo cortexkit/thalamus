@@ -30,6 +30,8 @@ const OPEN_OPENCODE: &[u8] = br#"{"method":"harness.open","params":{"harness":"o
 /// `harness.open` for Pi, without a model.
 const OPEN_PI: &[u8] =
     br#"{"method":"harness.open","params":{"harness":"pi","project_root":"/work/project"}}"#;
+const OPEN_PI_NATIVE_EMPTY: &[u8] = br#"{"method":"harness.open","params":{"harness":"pi","project_root":"/work/project","native_tools":[]}}"#;
+const OPEN_PI_NATIVE_TOOLS: &[u8] = br#"{"method":"harness.open","params":{"harness":"pi","project_root":"/work/project","native_tools":[{"capabilities":["code.read/v1"],"preset":"worker"}]}}"#;
 const OPEN_MISSING_ROOT: &[u8] = br#"{"method":"harness.open","params":{"harness":"opencode"}}"#;
 const OPEN_RELATIVE_ROOT: &[u8] =
     br#"{"method":"harness.open","params":{"harness":"opencode","project_root":"work/project"}}"#;
@@ -53,6 +55,7 @@ const OPEN_NATIVE_DEFAULT_ALLOW: &[u8] = br#"{"method":"harness.open","params":{
 const OPEN_NATIVE_EMPTY: &[u8] = br#"{"method":"harness.open","params":{"harness":"opencode","project_root":"/work/project","native_tools":[]}}"#;
 const OPEN_NATIVE_ZERO: &[u8] = br#"{"method":"harness.open","params":{"harness":"opencode","project_root":"/work/project","native_tools":[{"capabilities":["code.read/v1"],"allow":["missing"]}]}}"#;
 const OPEN_NATIVE_UNKNOWN_PRESET: &[u8] = br#"{"method":"harness.open","params":{"harness":"opencode","project_root":"/work/project","native_tools":[{"capabilities":["code.read/v1"],"preset":"unknown"}]}}"#;
+const OPEN_NATIVE_PRESET_SCOPED: &[u8] = br#"{"method":"harness.open","params":{"harness":"opencode","project_root":"/work/project","native_tools":[{"capabilities":["helper.ask/v1"],"preset":"worker","params":{"scope":"project"}}]}}"#;
 const OPEN_NATIVE_SPANS: &[u8] = br#"{"method":"harness.open","params":{"harness":"opencode","project_root":"/work/project","native_tools":[{"capabilities":["code.read/v1","repository.read/v1"]}]}}"#;
 const OPEN_NATIVE_COLLISION: &[u8] = br#"{"method":"harness.open","params":{"harness":"opencode","project_root":"/work/project","native_tools":[{"capabilities":["code.read/v1"]},{"capabilities":["repository.read/v1"]}]}}"#;
 const REPLY_NATIVE_ABSENT: &[u8] = br#"{"result":{"applied":{"agent":false,"disabled_builtins":false,"permissions":false,"system":false},"native_tools":[],"ok":true,"session":{"host":{"harness":"opencode","id":"host-vector"},"id":"session-vector","native_id":"ses_vector"},"session_ref":"0123456789abcdef0123456789abcdef"}}"#;
@@ -60,6 +63,7 @@ const REPLY_NATIVE_NAMES: &[u8] = br#"{"result":{"applied":{"agent":false,"disab
 const REPLY_NATIVE_ALL: &[u8] = br#"{"result":{"applied":{"agent":false,"disabled_builtins":false,"permissions":false,"system":false},"native_tools":[{"dropped":[],"module_id":"aft","names":["read","edit"],"preset":null}],"ok":true,"session":{"host":{"harness":"opencode","id":"host-vector"},"id":"session-vector","native_id":"ses_vector"},"session_ref":"0123456789abcdef0123456789abcdef"}}"#;
 const REPLY_NATIVE_DEFAULT_ALLOW: &[u8] = br#"{"result":{"applied":{"agent":false,"disabled_builtins":false,"permissions":false,"system":false},"native_tools":[{"dropped":[],"module_id":"aft","names":["read"],"preset":null}],"ok":true,"session":{"host":{"harness":"opencode","id":"host-vector"},"id":"session-vector","native_id":"ses_vector"},"session_ref":"0123456789abcdef0123456789abcdef"}}"#;
 const REPLY_NATIVE_ZERO: &[u8] = br#"{"result":{"applied":{"agent":false,"disabled_builtins":false,"permissions":false,"system":false},"native_tools":[{"dropped":["missing"],"module_id":"aft","names":[],"preset":null}],"ok":true,"session":{"host":{"harness":"opencode","id":"host-vector"},"id":"session-vector","native_id":"ses_vector"},"session_ref":"0123456789abcdef0123456789abcdef"}}"#;
+const REPLY_NATIVE_PRESET_SCOPED: &[u8] = br#"{"result":{"applied":{"agent":false,"disabled_builtins":false,"permissions":false,"system":false},"native_tools":[{"dropped":[],"module_id":"aft","names":["ask"],"preset":"worker"}],"ok":true,"session":{"host":{"harness":"opencode","id":"host-vector"},"id":"session-vector","native_id":"ses_vector"},"session_ref":"0123456789abcdef0123456789abcdef"}}"#;
 const REPLY_NATIVE_DISABLED: &[u8] = br#"{"result":{"applied":{"agent":false,"disabled_builtins":false,"permissions":false,"system":false},"native_tools":[],"native_tools_disabled":true,"ok":true,"session":{"host":{"harness":"opencode","id":"host-vector"},"id":"session-vector","native_id":"ses_vector"},"session_ref":"0123456789abcdef0123456789abcdef"}}"#;
 const REPLY_NATIVE_UNREACHABLE: &[u8] = br#"{"result":{"applied":{"agent":false,"disabled_builtins":false,"permissions":false,"system":false},"native_tools":[{"dropped":[],"module_id":"aft","names":["read"],"preset":null}],"ok":true,"session":{"host":{"harness":"opencode","id":"host-vector"},"id":"session-vector","native_id":"ses_vector"},"session_ref":"0123456789abcdef0123456789abcdef","unreachable":["restricted"]}}"#;
 const REFUSAL_NATIVE_SCOPE_UNSERVED: &[u8] = br#"{"result":{"capability":"code.read/v1","error":"capability_unserved","ok":false,"unreachable":["aft"]}}"#;
@@ -78,6 +82,9 @@ const REFUSAL_PROJECT_ROOT_MISSING: &[u8] =
     br#"{"result":{"error":"project_root_missing","ok":false}}"#;
 const REFUSAL_PROJECT_ROOT_RELATIVE: &[u8] =
     br#"{"result":{"error":"project_root_relative","ok":false}}"#;
+const REFUSAL_PI_NATIVE_TOOLS: &[u8] =
+    br#"{"result":{"error":"native_tools_unsupported_harness","ok":false}}"#;
+const EXECUTION_ROUTE_STAMP: &[u8] = br#"{"consumer_identity":{"launch_nonce":"test-nonce","module_id":"thalamus-harness"},"identity":{"harness":"opencode","project_root":"/work/project","session":"ses_vector"},"op":"route.open","role_versions":{"tool-provider":"v1"},"scope":{"owner":{"kind":"reserved","module_id":"prefrontal-core"},"ref":"vector","scope_epoch":1},"target":{"kind":"tool_provider","module_id":"aft"}}"#;
 const REFUSAL_NO_ADAPTER: &[u8] = br#"{"result":{"error":"no_adapter","ok":false}}"#;
 const REFUSAL_PROJECT_ROOT_NOT_ALLOWED: &[u8] =
     br#"{"result":{"error":"project_root_not_allowed","ok":false}}"#;
@@ -555,6 +562,16 @@ fn open_vectors_decode_to_the_agreed_fields_and_reencode_exactly() {
     assert_eq!(pi.check(), Ok(PathBuf::from("/work/project")));
     assert_eq!(reencode_open(&pi), OPEN_PI);
 
+    let pi_empty = open_params(OPEN_PI_NATIVE_EMPTY);
+    assert_eq!(pi_empty.harness, OpenHarness::Pi);
+    assert_eq!(pi_empty.native_tools.len(), 0);
+    assert_eq!(pi_empty.check(), Ok(PathBuf::from("/work/project")));
+    let pi_tools = open_params(OPEN_PI_NATIVE_TOOLS);
+    assert_eq!(
+        pi_tools.check(),
+        Err(thalamus_harness_module::management::OpenRefusal::NativeToolsUnsupportedHarness)
+    );
+
     let claude_bytes = br#"{"method":"harness.open","params":{"harness":"claude-code","project_root":"/work/project"}}"#;
     let claude = open_params(claude_bytes);
     assert_eq!(claude.harness, OpenHarness::ClaudeCode);
@@ -582,10 +599,12 @@ fn open_vectors_decode_to_the_agreed_fields_and_reencode_exactly() {
 #[tokio::test]
 async fn open_refusal_vectors_are_the_module_reply_bytes() {
     let root = Scratch(scratch::scratch("vectors-refusals"));
-    let cases: [(&[u8], &[u8]); 3] = [
+    let cases: [(&[u8], &[u8]); 5] = [
         (OPEN_MISSING_ROOT, REFUSAL_PROJECT_ROOT_MISSING),
         (OPEN_RELATIVE_ROOT, REFUSAL_PROJECT_ROOT_RELATIVE),
         (OPEN_PI, REFUSAL_NO_ADAPTER),
+        (OPEN_PI_NATIVE_EMPTY, REFUSAL_NO_ADAPTER),
+        (OPEN_PI_NATIVE_TOOLS, REFUSAL_PI_NATIVE_TOOLS),
     ];
     let mut bare = Connection::start(ledger("vectors-bare"), None);
     for (request, reply) in cases {
@@ -925,6 +944,29 @@ fn vector_session() -> SessionHandle {
     }
 }
 
+#[test]
+fn native_execution_route_stamp_vectors_use_native_id_and_scope() {
+    let identity = subc_client_rs::ConsumerIdentity {
+        module_id: MODULE_ID.into(),
+        launch_nonce: "test-nonce".into(),
+    };
+    let scope = serde_json::from_value(json!({
+        "owner":"reserved:prefrontal-core",
+        "ref":"vector",
+        "epoch":1
+    }))
+    .unwrap();
+    let body = thalamus_harness_module::native_tools::route_open_body(
+        Path::new("/work/project"),
+        "aft",
+        Some("ses_vector"),
+        Some(&scope),
+        identity,
+    )
+    .unwrap();
+    assert_eq!(serde_json::to_vec(&body).unwrap(), EXECUTION_ROUTE_STAMP);
+}
+
 #[tokio::test]
 async fn native_selection_vectors_are_frozen_catalog_and_open_reply_bytes() {
     for (request, reply) in [
@@ -967,6 +1009,32 @@ async fn native_selection_vectors_are_frozen_catalog_and_open_reply_bytes() {
         request["params"]["native_tools"] = json!([entry]);
         assert!(serde_json::from_value::<Request>(request).is_err());
     }
+}
+
+#[tokio::test]
+async fn preset_scoped_native_entry_resolves_and_reuses_its_catalog_vector() {
+    let mut providers = native_catalog::Providers::default();
+    let mut default = native_catalog::catalog();
+    default["tools"] = json!([]);
+    providers.catalogs.insert("aft".into(), default);
+    let mut worker = native_catalog::catalog();
+    worker["tools"] = json!([worker["tools"][0].clone()]);
+    worker["tools"][0]["name"] = json!("ask");
+    worker["tools"][0]["capabilities"] = json!(["helper.ask/v1"]);
+    providers
+        .preset_catalogs
+        .insert(("aft".into(), "worker".into()), worker);
+    let requests = providers.requests.clone();
+    assert_eq!(
+        native_vector_reply(OPEN_NATIVE_PRESET_SCOPED, providers).await,
+        REPLY_NATIVE_PRESET_SCOPED
+    );
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].1["arguments"],
+        json!({"preset":"worker","params":{"scope":"project"}})
+    );
 }
 
 #[tokio::test]

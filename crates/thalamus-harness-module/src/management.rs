@@ -204,6 +204,7 @@ pub enum OpenRefusal {
     ProjectRootMissing,
     ProjectRootRelative,
     ModelInvalid,
+    NativeToolsUnsupportedHarness,
     ProjectRootMismatch(RootSource),
 }
 impl OpenRefusal {
@@ -212,6 +213,7 @@ impl OpenRefusal {
             Self::ProjectRootMissing => "project_root_missing",
             Self::ProjectRootRelative => "project_root_relative",
             Self::ModelInvalid => "model_invalid",
+            Self::NativeToolsUnsupportedHarness => "native_tools_unsupported_harness",
             Self::ProjectRootMismatch(source) => {
                 return serde_json::json!({"ok":false,"error":"project_root_mismatch","differs_from":source})
             }
@@ -239,6 +241,9 @@ impl OpenParams {
             .is_some_and(|model| model.provider.is_empty() || model.id.is_empty())
         {
             return Err(OpenRefusal::ModelInvalid);
+        }
+        if self.harness == OpenHarness::Pi && !self.native_tools.is_empty() {
+            return Err(OpenRefusal::NativeToolsUnsupportedHarness);
         }
         Ok(root.into())
     }

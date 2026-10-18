@@ -14,6 +14,7 @@ pub struct Providers {
     pub catalogs: BTreeMap<String, Value>,
     pub requests: Arc<Mutex<Vec<(String, Value)>>>,
     pub open_errors: BTreeMap<String, Outcome>,
+    pub preset_catalogs: BTreeMap<(String, String), Value>,
 }
 impl Default for Providers {
     fn default() -> Self {
@@ -21,6 +22,7 @@ impl Default for Providers {
             catalogs: BTreeMap::from([("aft".into(), catalog())]),
             requests: Default::default(),
             open_errors: Default::default(),
+            preset_catalogs: Default::default(),
         }
     }
 }
@@ -33,6 +35,7 @@ pub fn catalog() -> Value {
 struct CatalogRoute {
     module_id: String,
     catalog: Value,
+    preset_catalogs: BTreeMap<(String, String), Value>,
     requests: Arc<Mutex<Vec<(String, Value)>>>,
 }
 #[async_trait]
@@ -53,7 +56,17 @@ impl Route for CatalogRoute {
                 detail: json!({"field":"preset"}),
             });
         }
-        Ok(self.catalog.clone())
+        Ok(self
+            .preset_catalogs
+            .get(&(
+                self.module_id.clone(),
+                body["arguments"]["preset"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+            ))
+            .unwrap_or(&self.catalog)
+            .clone())
     }
     async fn close(&self) {}
 }
@@ -77,6 +90,7 @@ impl Provider for Providers {
             route: Arc::new(CatalogRoute {
                 module_id: module_id.into(),
                 catalog: self.catalogs[module_id].clone(),
+                preset_catalogs: self.preset_catalogs.clone(),
                 requests: self.requests.clone(),
             }),
             pushes: tokio::sync::mpsc::channel(1).1,

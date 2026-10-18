@@ -10223,9 +10223,8 @@ expect_message = "called `Option::unwrap()` on a `None` value"
 id = "harness-native-discovery-scope-denial-is-unreachable"
 guards = "A provider outside this session's carrier grant cannot make discovery fatal or compete with reachable providers"
 file = "crates/thalamus-harness-module/src/native_tools.rs"
-old = '''unreachable.push(module_id);
-                            continue;'''
-new = '''return Err(OpenSessionError::ScopeNotCarrier); // NON-VACUITY BREAK'''
+old = "unreachable_providers.insert(module_id.clone());"
+new = "return Err(OpenSessionError::ScopeNotCarrier); // NON-VACUITY BREAK"
 test_file = "crates/thalamus-harness-module/src/native_tools/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
@@ -10658,3 +10657,38 @@ package = "thalamus-harness-module"
 target = "--test core_wire_vectors"
 expect_red = ["pre_admission_module_crash_replays_failed_host_lost_vector"]
 select = "expected"
+
+[[control]]
+id = "harness-native-discovery-uses-entry-preset"
+guards = "A capability published only in an entry's preset is discoverable for that entry"
+file = "crates/thalamus-harness-module/src/native_tools.rs"
+old = '''module_id,
+                    &scope,
+                    catalog_request(selection),
+                    &mut catalog_cache,'''
+new = '''module_id,
+                    &scope,
+                    CatalogRequest::default(), // NON-VACUITY BREAK
+                    &mut catalog_cache,'''
+test_file = "crates/thalamus-harness-module/src/native_tools/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["native_tools::tests::native_discovery_resolves_tags_from_each_entry_preset_and_caches_equal_requests"]
+expect_message = "worker-only capability was not discovered"
+
+
+[[control]]
+id = "harness-pi-rejects-native-tools"
+guards = "A nonempty native-tools selection is refused for Pi instead of succeeding with an empty catalog"
+file = "crates/thalamus-harness-module/src/management.rs"
+old = "if self.harness == OpenHarness::Pi && !self.native_tools.is_empty() {"
+new = "if false { // NON-VACUITY BREAK: allow Pi native tools"
+test_file = "crates/thalamus-harness-module/src/opencode_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["opencode::tests::pi_native_tools_refuse_before_empty_adapter_catalog"]
+expect_message = "Pi accepted native selection and replied with an empty catalog"
