@@ -1,7 +1,7 @@
 //! Magic Context's dream-claim v1 boundary, frozen by its upstream protocol
 //! document and vectors (MC commit b90bb49004f8ecd0ffd88e7e84899d8c766fdbec),
 //! and the claimant side of its dream-ownership v1 route (MC commit
-//! 3886459fe67584a71201468c0b2a6f91dd346f6f).
+//! 3d4c3dbdd1429282bd9c2b4047684d618c148e21).
 //! Every request this claimant sends and every response it reads is shaped
 //! here and nowhere else. ERROR frames stay distinct from `{ok:false,refusal}`
 //! bodies. The attempt token is an opaque secret and is never logged.
@@ -61,7 +61,7 @@ impl Capabilities {
     }
 }
 
-/// MC's dream-ownership v1 route (MC commit 3886459fe67584a71201468c0b2a6f91dd346f6f).
+/// MC's dream-ownership v1 route (MC commit 3d4c3dbdd1429282bd9c2b4047684d618c148e21).
 /// MC queues dream children for a module claimant only while that claimant has
 /// a fresh declaration on its attested route, so it is not a `dream.child.*` call.
 pub const OWNERSHIP_METHOD: &str = "dream.ownership";

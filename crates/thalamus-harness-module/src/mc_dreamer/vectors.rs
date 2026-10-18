@@ -217,7 +217,7 @@ fn decoder_refuses_unknown_descriptor_fields() {
 }
 
 /// Magic Context's dream-ownership v1 vector, unmodified from MC commit
-/// 3886459fe67584a71201468c0b2a6f91dd346f6f
+/// 3d4c3dbdd1429282bd9c2b4047684d618c148e21
 /// (`packages/plugin/src/hooks/magic-context/host-runner/conformance/vectors/`).
 /// MC replays it through the rules that decide which dream tasks it publishes
 /// to a claimant; here its claimants are rebuilt
