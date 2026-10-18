@@ -33,6 +33,7 @@ id!(
 pub enum HarnessIdentity {
     Opencode,
     Pi,
+    Omp,
     ClaudeCode,
     Codex,
 }
@@ -482,7 +483,7 @@ mod tests {
     use super::*;
     #[test]
     fn harness_names_are_closed_and_keep_provider_namespaces() {
-        for name in ["opencode", "pi", "claude-code", "codex"] {
+        for name in ["opencode", "pi", "omp", "claude-code", "codex"] {
             let identity: HarnessIdentity = serde_json::from_str(&format!("\"{name}\"")).unwrap();
             assert_eq!(
                 serde_json::to_string(&identity).unwrap(),
@@ -490,6 +491,14 @@ mod tests {
             );
         }
         assert!(serde_json::from_str::<HarnessIdentity>("\"mcp:opencode\"").is_err());
+        for name in ["oh-my-pi", "mcp:omp"] {
+            assert!(serde_json::from_str::<HarnessIdentity>(&format!("\"{name}\"")).is_err());
+        }
+        assert_eq!(
+            crate::session_events::Harness::from(HarnessIdentity::Omp).as_str(),
+            "omp"
+        );
+        assert_eq!(crate::agent_data::ref_kind(HarnessIdentity::Omp), None);
     }
     #[test]
     fn host_exit_reason_is_closed_and_uses_only_observed_status() {

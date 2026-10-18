@@ -118,6 +118,7 @@ pub fn stream(acct: &str) -> Result<String, InvalidValue> {
 pub enum Harness {
     Opencode,
     Pi,
+    Omp,
     ClaudeCode,
     Codex,
 }
@@ -127,6 +128,7 @@ impl Harness {
         match self {
             Self::Opencode => "opencode",
             Self::Pi => "pi",
+            Self::Omp => "omp",
             Self::ClaudeCode => "claude-code",
             Self::Codex => "codex",
         }
@@ -137,6 +139,7 @@ impl From<HarnessIdentity> for Harness {
         match value {
             HarnessIdentity::Opencode => Self::Opencode,
             HarnessIdentity::Pi => Self::Pi,
+            HarnessIdentity::Omp => Self::Omp,
             HarnessIdentity::ClaudeCode => Self::ClaudeCode,
             HarnessIdentity::Codex => Self::Codex,
         }

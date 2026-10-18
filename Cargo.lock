@@ -1880,6 +1880,8 @@ dependencies = [
 name = "thalamus-harness-omp"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "cortexkit-store",
  "libc",
  "rand 0.8.7",
  "serde",
@@ -1887,6 +1889,7 @@ dependencies = [
  "tempfile",
  "thalamus-harness",
  "tokio",
+ "tokio-stream",
 ]
 
 [[package]]

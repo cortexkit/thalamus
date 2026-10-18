@@ -9724,3 +9724,76 @@ command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{tes
 test_count_pattern = "# tests {count}\n# suites"
 expect_red = ["explicit Pi deletion never calls MC for a non-bridged session"]
 timeout_s = 30
+
+[[control]]
+id = "omp-result-is-not-session-quiescence"
+guards = "A prompt result with sessionSettled:false never releases module-held queued deliveries."
+file = "crates/thalamus-harness-omp/src/runner/turns.rs"
+old = "if result.session_settled && !state.checkpoint.turn_open {"
+new = '''if !result.session_settled { state.checkpoint.busy = false; self.drain(state).await?; } /* NON-VACUITY BREAK */
+                if result.session_settled && !state.checkpoint.turn_open {'''
+test_file = "crates/thalamus-harness-omp/src/runner/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-omp"
+target = "--lib"
+expect_red = ["runner::tests::prompt_result_false_never_releases_module_queue"]
+only = true
+timeout_s = 120
+build_timeout_s = 600
+[control.select]
+filter = "runner::tests"
+
+[[control]]
+id = "omp-agent-end-is-not-turn-end"
+guards = "Only session_settled plus a quiescent state snapshot ends an actual agent turn."
+file = "crates/thalamus-harness-omp/src/runner/turns.rs"
+old = "// In particular agent_end/turn_end are not whole-session quiescence (§4.3)."
+new = '''Frame::Other(value) if value["type"] == "agent_end" => { /* NON-VACUITY BREAK */
+                state.checkpoint.turn_open = false;
+                self.emit(state, AdapterEventKind::TurnEnded { turn_id: Self::turn_id(state), outcome: TurnOutcome::Succeeded })
+            }
+            // In particular agent_end/turn_end are not whole-session quiescence (§4.3).'''
+test_file = "crates/thalamus-harness-omp/src/runner/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-omp"
+target = "--lib"
+expect_red = ["runner::tests::agent_end_cannot_end_turn_and_settlement_needs_state_confirmation"]
+only = true
+timeout_s = 120
+build_timeout_s = 600
+[control.select]
+filter = "runner::tests"
+
+[[control]]
+id = "omp-ambiguous-history-is-not-landing"
+guards = "Multiple exact native entries cannot identify one person delivery."
+file = "crates/thalamus-harness-omp/src/runner/delivery.rs"
+old = "&& candidates.len() == 1"
+new = "&& !candidates.is_empty() /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-omp/src/runner/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-omp"
+target = "--lib"
+expect_red = ["runner::tests::ambiguous_persisted_matches_never_count_as_landed"]
+only = true
+timeout_s = 120
+build_timeout_s = 600
+[control.select]
+filter = "runner::tests"
+
+[[control]]
+id = "omp-projection-id-is-not-durable-cursor"
+guards = "The measured msg-1 streaming projection id cannot replace the native session-entry cursor."
+file = "crates/thalamus-harness-omp/src/runner/history.rs"
+old = "state.checkpoint.cursor = Some(id.into());"
+new = '''state.checkpoint.cursor = Some("msg-1".into()); /* NON-VACUITY BREAK */'''
+test_file = "crates/thalamus-harness-omp/src/runner/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-omp"
+target = "--lib"
+expect_red = ["runner::tests::native_mapping_and_projection_ids_never_become_cursors"]
+only = true
+timeout_s = 120
+build_timeout_s = 600
+[control.select]
+filter = "runner::tests"

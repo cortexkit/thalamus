@@ -5,6 +5,8 @@ use serde_json::{json, Value};
 use std::io;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 
+pub mod client;
+
 pub const MAX_FRAME_BYTES: usize = 1_048_576;
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -76,7 +78,7 @@ impl State {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct QueuedMessage {
     pub text: String,
@@ -87,7 +89,7 @@ pub struct QueuedMessage {
 /// Fields follow the pinned @oh-my-pi/pi-ai 18.11.1 ImageContent declaration.
 /// This schema is source-derived: the recorded live probe returned text-only queue
 /// records and does not demonstrate how real image-bearing restores behave.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Image {
     #[serde(rename = "type")]
@@ -96,13 +98,13 @@ pub struct Image {
     pub mime_type: String,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub enum ImageKind {
     #[serde(rename = "image")]
     Image,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct RestoredQueue {
     pub steering: Vec<QueuedMessage>,
@@ -125,7 +127,7 @@ pub enum Reply {
     Refused(String),
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum PromptStatus {
     Completed,
