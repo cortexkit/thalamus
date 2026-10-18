@@ -943,7 +943,7 @@ async fn real_daemon_native_routes_require_listed_scope_carrier() {
         .map(|module| module["module_id"].as_str().unwrap())
         .collect();
     tool_providers.sort_unstable();
-    assert_eq!(tool_providers, ["aft", MODULE_ID]);
+    assert_eq!(tool_providers, ["aft"]);
     println!("native discovery daemon catalog tool providers: {tool_providers:?}");
     let scope_owner: Value =
         serde_json::from_slice(&std::fs::read(&scope_evidence).unwrap()).unwrap();

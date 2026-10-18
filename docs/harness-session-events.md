@@ -271,17 +271,13 @@ refuse a turn.
 
 ### `events_get`
 
-The same handler serves the `events_get` query management operation (`method`/`params`) and
-the tool-provider call (`name`/`arguments`). Its catalog descriptor carries top-level
-`emits_events: false`, matching tool-provider 0.9.1's optional field. The binary retains
-`cortexkit-role-tool-provider` 0.7.2 and a single SUBC protocol version;
-`session_events::catalog_tool` adds the boolean after serializing its descriptor to JSON.
-There is no catalog `kind` field in the role contract: query is the management operation's
-kind. CatalogTool 0.7.2 has no field to hide a tool from agent-facing tool lists. When disabled,
-the catalog is empty and retrieval always refuses.
+`events_get` is served only as a query management operation and accepts the
+`method`/`params` form. It is not exposed as a tool-provider operation: Basal refuses a flow
+operation whose name appears on both the management and tool surfaces as ambiguous. When
+session events are disabled, retrieval always refuses.
 
-Request: `{"event_key":"<key>","event_name":"idle","version":1}`. `version` may be
-omitted. An unserved integer version receives `event_not_visible`.
+Request: `{"method":"events_get","params":{"event_key":"<key>","event_name":"idle","version":1}}`.
+`version` may be omitted. An unserved integer version receives `event_not_visible`.
 Reply: `{"body":"<exact canonical JSON bytes>","digest":"<bare lowercase sha256>","event_key":"<key>","event_name":"idle","published_at":null}`.
 `published_at` is Unix milliseconds when the local acknowledgement was recorded, or null
 while that acknowledgement is pending. The returned digest is identical to the published

@@ -155,10 +155,6 @@ impl Notice {
 fn digest(body: &[u8]) -> String {
     format!("{:x}", Sha256::digest(body))
 }
-pub(crate) fn catalog_digest(tools: &[Value]) -> String {
-    digest(&serde_json::to_vec(tools).expect("catalog JSON"))
-}
-
 #[async_trait]
 pub trait Bus: Send + Sync {
     async fn maintain(&self) -> Result<(), &'static str> {
@@ -361,25 +357,6 @@ pub(crate) fn not_visible() -> Refusal {
         code: "event_not_visible",
         message: "event not visible".into(),
     }
-}
-
-/// Serialize the tool, then add its no-event promise without upgrading the SUBC wire types.
-pub fn catalog_tool() -> Value {
-    use cortexkit_role_tool_provider::catalog::{schema_digest, CatalogTool};
-    let schema = json!({"type":"object","properties":{"event_key":{"type":"string"},"event_name":{"type":"string"},"version":{"type":"integer"}},"required":["event_key","event_name"],"additionalProperties":false});
-    let tool = CatalogTool::new(
-        "events_get",
-        schema_digest(&schema).expect("flat event query schema"),
-        1,
-        schema,
-    );
-    let mut value = serde_json::to_value(tool).expect("catalog tool");
-    // events_get only reads retained bodies and never emits events. Our dependency,
-    // cortexkit-role-tool-provider 0.7.2, has no CatalogTool.emits_events field.
-    // Add it to the JSON without upgrading that dependency's SUBC wire types;
-    // version 0.9.1 src/catalog.rs:345-360 defines it on the tool, not its schema.
-    value["emits_events"] = json!(false);
-    value
 }
 
 #[cfg(test)]

@@ -391,7 +391,7 @@ fn session_agent_comes_only_from_matching_authorized_session_scope() {
 }
 
 #[test]
-fn retrieval_routes_share_handler_and_catalog_metadata_matches_role_091() {
+fn events_get_is_management_only_and_tool_calls_are_refused() {
     let (_root, _store, publisher) = fixture();
     let n = notice();
     publisher.bodies.save(&n, crate::now().0).unwrap();
@@ -409,42 +409,33 @@ fn retrieval_routes_share_handler_and_catalog_metadata_matches_role_091() {
     };
     let args = json!({"event_key":n.event_key,"event_name":n.event_name});
     let management = crate::wire::event_request(
-        &frame(json!({"method":"events_get","params":args})),
+        &frame(json!({"method":"events_get","params":args.clone()})),
         Some(&publisher),
         viewer(Some(&caller)),
     )
     .unwrap();
-    let tool = crate::wire::event_request(
+    let result: Value = serde_json::from_slice(&management.body).unwrap();
+    assert_eq!(result["result"]["body"].as_str(), Some(n.body.as_str()));
+    assert_eq!(result["result"]["digest"].as_str(), Some(n.digest.as_str()));
+
+    let tool_error = crate::wire::event_request(
         &frame(json!({"name":"events_get","arguments":args})),
         Some(&publisher),
         viewer(Some(&caller)),
     )
-    .unwrap();
-    assert_eq!(management.body, tool.body);
-    // 0.9.1 src/catalog.rs:345-360 serializes Some(false) as a top-level boolean.
-    // Its catalog has no query/kind field; query is the management operation's kind.
-    let descriptor = catalog_tool();
-    assert_eq!(
-        serde_json::to_string(&descriptor).unwrap(),
-        include_str!("../../testdata/events-get-tool-091.json").trim()
-    );
-    assert_eq!(
-        serde_json::to_string(&descriptor["emits_events"]).unwrap(),
-        "false"
-    );
-    assert_eq!(descriptor["name"], "events_get");
-    assert!(descriptor.get("kind").is_none());
-    assert_eq!(
-        descriptor["input_schema"]["properties"]["version"]["type"],
-        "integer"
-    );
+    .unwrap_err();
+    assert_eq!(tool_error.to_string(), "invalid event operation");
+
     let manifest = serde_json::to_value(crate::wire::manifest(None)).unwrap();
+    let provides = manifest["provides"].as_array().unwrap();
+    assert!(!provides.iter().any(|role| role["role"] == "tool_provider"));
+    let manifest_text = serde_json::to_string(&manifest).unwrap();
+    assert!(manifest_text.contains(subc_protocol::scope::FLOW_SCOPES_CAPABILITY));
+    assert!(!manifest_text.contains(cortexkit_role_tool_provider::PROVIDES));
     assert_eq!(manifest["events"].as_array().unwrap().len(), 4);
-    let management_role = manifest["provides"]
-        .as_array()
-        .unwrap()
+    let management_role = provides
         .iter()
-        .find(|r| r["role"] == "management_surface")
+        .find(|role| role["role"] == "management_surface")
         .unwrap();
     assert!(management_role["operations"]
         .as_array()

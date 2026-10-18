@@ -61,17 +61,14 @@ pub(crate) fn manifest_declaring(
         .trust_tier(Some(TrustTier::FirstParty))
         .capabilities(Some(CapabilityDeclarations {
             provides: if declare_agent_data {
-                vec![cortexkit_role_agent_data::PROVIDES.into(), cortexkit_role_tool_provider::PROVIDES.into(), subc_protocol::scope::FLOW_SCOPES_CAPABILITY.into()]
+                vec![cortexkit_role_agent_data::PROVIDES.into(), subc_protocol::scope::FLOW_SCOPES_CAPABILITY.into()]
             } else {
-                vec![cortexkit_role_tool_provider::PROVIDES.into(), subc_protocol::scope::FLOW_SCOPES_CAPABILITY.into()]
+                vec![subc_protocol::scope::FLOW_SCOPES_CAPABILITY.into()]
             },
             requires: vec![],
             must_never_reach: vec![],
         }))
-        .provides(agent_data_roles(declare_agent_data).into_iter().chain([ProviderRole::ToolProvider {
-            tools: vec![], identity_scope: vec![IdentityScope::Project, IdentityScope::Session],
-            concurrency: Concurrency::ModuleManaged, emits_push: false, sub_supervises: false,
-        }, ProviderRole::ManagementSurface {
+        .provides(agent_data_roles(declare_agent_data).into_iter().chain([ProviderRole::ManagementSurface {
             operations: vec![
                 ManagementOperation { name: "events_get".into(), kind: ManagementOperationKind::Query, description: None },
                 ManagementOperation {
@@ -732,8 +729,8 @@ fn event_operation(frame: &Frame) -> Option<String> {
         return None;
     }
     let body: serde_json::Value = serde_json::from_slice(&frame.body).ok()?;
-    let op = body.get("method").or_else(|| body.get("name"))?.as_str()?;
-    matches!(op, "events_get" | "tool.catalog" | "role.describe").then(|| op.into())
+    let op = body.get("method")?.as_str()?;
+    (op == "events_get").then(|| op.into())
 }
 
 pub(crate) fn event_request(
@@ -743,35 +740,14 @@ pub(crate) fn event_request(
 ) -> Result<Frame, Error> {
     use serde_json::json;
     let body: serde_json::Value = serde_json::from_slice(&frame.body)?;
-    let op = event_operation(frame).ok_or("invalid event operation")?;
-    let result = match op.as_str() {
-        "role.describe" => Ok(
-            json!({"majors":[{"version":"tool-provider/v1","ops":["role.describe","tool.catalog"],"stability":"alpha"}],"implementation_version":env!("CARGO_PKG_VERSION"),"capabilities":[]}),
-        ),
-        "tool.catalog" => {
-            let tools = if publisher.is_some() {
-                vec![crate::session_events::catalog_tool()]
-            } else {
-                vec![]
-            };
-            let digest = crate::session_events::catalog_digest(&tools);
-            Ok(json!({"generation":digest,"catalog_digest":digest,"tools":tools}))
-        }
-        "events_get" => {
-            let args = body
-                .get("params")
-                .or_else(|| body.get("arguments"))
-                .cloned()
-                .unwrap_or(json!({}));
-            match serde_json::from_value::<crate::session_events::Get>(args) {
-                Ok(request) => match publisher {
-                    Some(publisher) => publisher.get(&request, viewer),
-                    None => Err(crate::session_events::not_visible()),
-                },
-                Err(_) => return error(frame, "invalid_request", "invalid events_get arguments"),
-            }
-        }
-        _ => unreachable!("event operation checked"),
+    event_operation(frame).ok_or("invalid event operation")?;
+    let args = body.get("params").cloned().unwrap_or(json!({}));
+    let result = match serde_json::from_value::<crate::session_events::Get>(args) {
+        Ok(request) => match publisher {
+            Some(publisher) => publisher.get(&request, viewer),
+            None => Err(crate::session_events::not_visible()),
+        },
+        Err(_) => return error(frame, "invalid_request", "invalid events_get arguments"),
     };
     match result {
         Ok(result) => reply(frame, FrameType::Response, json!({"result":result})),

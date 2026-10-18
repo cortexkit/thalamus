@@ -10405,3 +10405,21 @@ expect_red = ["opencode::tests::delete_closed_private_history_never_restarts_a_h
 select = "expected"
 timeout_s = 600
 build_timeout_s = 1800
+
+[[control]]
+id = "harness-module-session-events-no-tool-provider-role"
+guards = "The harness manifest must never declare a tool-provider role alongside management operations."
+file = "crates/thalamus-harness-module/src/wire.rs"
+old = '''chain([ProviderRole::ManagementSurface {'''
+new = '''chain([ProviderRole::ToolProvider {
+            tools: vec![], identity_scope: vec![IdentityScope::Project, IdentityScope::Session],
+            concurrency: Concurrency::ModuleManaged, emits_push: false, sub_supervises: false,
+        }, ProviderRole::ManagementSurface { /* NON-VACUITY BREAK */'''
+test_file = "crates/thalamus-harness-module/src/session_events/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["session_events::tests::events_get_is_management_only_and_tool_calls_are_refused"]
+select = "expected"
+timeout_s = 300
+build_timeout_s = 1800
