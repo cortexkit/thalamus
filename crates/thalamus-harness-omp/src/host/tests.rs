@@ -151,8 +151,34 @@ async fn fake_host_authenticates_records_session_and_combines_interrupt() {
         serde_json::from_slice(&fs::read(host.private.root.join("fake-launched")).unwrap())
             .unwrap();
     let env = capture["env"].as_object().unwrap();
-    assert!(env.keys().all(|key| host.private.env.contains_key(key)
-        || ["THALAMUS_OMP_TOKEN_FD", "PWD", "LC_CTYPE"].contains(&key.as_str())));
+    // The fake runtime is /usr/bin/python3. On macOS that is the Xcode shim, which adds
+    // these keys to its own environment before the fake captures it; the host never sets
+    // them, so they say nothing about what the host passed.
+    let interpreter_added: &[&str] = if cfg!(target_os = "macos") {
+        &[
+            "CPATH",
+            "LIBRARY_PATH",
+            "MANPATH",
+            "SDKROOT",
+            "__CF_USER_TEXT_ENCODING",
+        ]
+    } else {
+        &[]
+    };
+    let unexpected: Vec<&String> = env
+        .keys()
+        .filter(|key| {
+            !host.private.env.contains_key(*key)
+                // PWD and SHLVL come from the `/bin/sh` supervisor the host launches through
+                // (macOS's bash-as-sh sets SHLVL, Linux's dash does not); neither carries data.
+                && !["THALAMUS_OMP_TOKEN_FD", "PWD", "SHLVL", "LC_CTYPE"].contains(&key.as_str())
+                && !interpreter_added.contains(&key.as_str())
+        })
+        .collect();
+    assert!(
+        unexpected.is_empty(),
+        "host leaked environment keys: {unexpected:?}"
+    );
     assert_eq!(env["THALAMUS_OMP_TOKEN_FD"], "4");
     let argv = capture["argv"].to_string();
     assert!(argv.contains("--trusted-extension") && argv.contains("--no-tools"));
