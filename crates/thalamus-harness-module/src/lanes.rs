@@ -79,6 +79,32 @@ impl From<runner::Runner> for Runner {
     }
 }
 impl Runner {
+    pub async fn read_history(
+        &self,
+        session: &SessionHandle,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<thalamus_harness::read_surface::Page, thalamus_harness::read_surface::ReadError>
+    {
+        match self {
+            Self::V1(runner) => Adapter::read_history(runner, session, cursor, limit).await,
+            Self::V2(runner) => Adapter::read_history(runner, session, cursor, limit).await,
+            Self::Pi(runner) => runner.read_history(session, cursor, limit).await,
+            Self::Claude(_) => Err(thalamus_harness::read_surface::ReadError::Unsupported),
+        }
+    }
+    pub async fn status_snapshot(
+        &self,
+        session: &SessionHandle,
+    ) -> Result<thalamus_harness::read_surface::Status, thalamus_harness::read_surface::ReadError>
+    {
+        match self {
+            Self::V1(runner) => runner.status_snapshot(session).await,
+            Self::V2(runner) => runner.status_snapshot(session).await,
+            Self::Pi(runner) => runner.status_snapshot(session).await,
+            Self::Claude(_) => Err(thalamus_harness::read_surface::ReadError::Unsupported),
+        }
+    }
     #[cfg(test)]
     pub async fn session_status(
         &self,
@@ -190,6 +216,23 @@ pub enum Host {
     Pi(std::sync::Arc<tokio::sync::Mutex<thalamus_harness_pi::host::PiHost>>),
 }
 impl Host {
+    pub async fn exit_reason(&self) -> Option<ExitReason> {
+        match self {
+            Self::Opencode(host) => {
+                let process = &host.record()?.process;
+                match thalamus_harness::process_identity::read_identity(process.pid) {
+                    Ok(Some(current)) if current == *process => None,
+                    Ok(_) => Some(ExitReason::Unknown),
+                    Err(_) => None,
+                }
+            }
+            Self::Pi(host) => host
+                .lock()
+                .await
+                .exited()
+                .map(|exit| ExitReason::from_exit_status(exit.code, exit.signal)),
+        }
+    }
     #[cfg(test)]
     pub fn record(&self) -> Option<&thalamus_harness_opencode::host::HostRecord> {
         match self {

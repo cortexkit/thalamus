@@ -76,12 +76,29 @@ impl Http {
     }
     /// A JSON 404 (`SessionNotFoundError`, `MessageNotFoundError`) is `None`; an HTML 404 or
     /// any other non-JSON reply is an error, never an absence.
+    pub async fn history_json(
+        &self,
+        path: &str,
+        budget: Duration,
+    ) -> Result<Option<Value>, RunnerError> {
+        self.json_mode("GET", path, None, budget, true).await
+    }
     pub async fn json(
         &self,
         method: &str,
         path: &str,
         body: Option<Value>,
         budget: Duration,
+    ) -> Result<Option<Value>, RunnerError> {
+        self.json_mode(method, path, body, budget, false).await
+    }
+    async fn json_mode(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+        budget: Duration,
+        preserve: bool,
     ) -> Result<Option<Value>, RunnerError> {
         tokio::time::timeout(budget, async {
             let response = self.request(method, path, body).await?;
@@ -97,8 +114,12 @@ impl Http {
                 .await
                 .map_err(|_| RunnerError::Transport)?
                 .to_bytes();
-            let value: Value =
-                serde_json::from_slice(&bytes).map_err(|_| RunnerError::InvalidResponse)?;
+            let value: Value = (if preserve {
+                thalamus_harness::read_surface::decode_host_history(&bytes)
+            } else {
+                serde_json::from_slice(&bytes)
+            })
+            .map_err(|_| RunnerError::InvalidResponse)?;
             Ok((status != 404).then_some(value))
         })
         .await

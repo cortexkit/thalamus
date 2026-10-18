@@ -42,6 +42,7 @@ mod delivery;
 mod fake;
 #[cfg(test)]
 mod live_tests;
+mod read_surface;
 #[cfg(test)]
 mod tests;
 mod turns;
@@ -184,6 +185,10 @@ struct Checkpoint {
     /// Turns opened so far; the current turn id is derived from it.
     epoch: u64,
     turn_open: bool,
+    #[serde(default)]
+    turn_start_cursor: Option<String>,
+    #[serde(default)]
+    finished: Option<read_surface::Finished>,
     /// `stopReason` of the newest assistant `message_end` in the open turn.
     last_stop: Option<String>,
     /// An `agent_settled` seen but not yet confirmed idle by `get_state`, with its
@@ -478,6 +483,8 @@ impl Runner {
                 sequence: 0,
                 epoch: 0,
                 turn_open: false,
+                turn_start_cursor: None,
+                finished: None,
                 last_stop: None,
                 settle: None,
                 cursor: leaf,

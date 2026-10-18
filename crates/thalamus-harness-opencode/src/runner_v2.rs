@@ -37,6 +37,7 @@ mod http;
 mod ids;
 #[cfg(test)]
 mod live_tests;
+mod read_surface;
 #[cfg(test)]
 mod tests;
 

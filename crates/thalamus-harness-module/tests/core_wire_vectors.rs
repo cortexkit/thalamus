@@ -42,13 +42,13 @@ const OPEN_NATIVE_ZERO: &[u8] = br#"{"method":"harness.open","params":{"harness"
 const OPEN_NATIVE_UNKNOWN_PRESET: &[u8] = br#"{"method":"harness.open","params":{"harness":"opencode","project_root":"/work/project","native_tools":[{"capabilities":["code.read/v1"],"preset":"unknown"}]}}"#;
 const OPEN_NATIVE_SPANS: &[u8] = br#"{"method":"harness.open","params":{"harness":"opencode","project_root":"/work/project","native_tools":[{"capabilities":["code.read/v1","repository.read/v1"]}]}}"#;
 const OPEN_NATIVE_COLLISION: &[u8] = br#"{"method":"harness.open","params":{"harness":"opencode","project_root":"/work/project","native_tools":[{"capabilities":["code.read/v1"]},{"capabilities":["repository.read/v1"]}]}}"#;
-const REPLY_NATIVE_ABSENT: &[u8] = br#"{"result":{"native_tools":[],"ok":true,"session":{"host":{"harness":"opencode","id":"host-vector"},"id":"session-vector","native_id":"ses_vector"}}}"#;
-const REPLY_NATIVE_NAMES: &[u8] = br#"{"result":{"native_tools":[{"dropped":["missing"],"module_id":"aft","names":["read"],"preset":"worker"}],"ok":true,"session":{"host":{"harness":"opencode","id":"host-vector"},"id":"session-vector","native_id":"ses_vector"}}}"#;
-const REPLY_NATIVE_ALL: &[u8] = br#"{"result":{"native_tools":[{"dropped":[],"module_id":"aft","names":["read","edit"],"preset":null}],"ok":true,"session":{"host":{"harness":"opencode","id":"host-vector"},"id":"session-vector","native_id":"ses_vector"}}}"#;
-const REPLY_NATIVE_DEFAULT_ALLOW: &[u8] = br#"{"result":{"native_tools":[{"dropped":[],"module_id":"aft","names":["read"],"preset":null}],"ok":true,"session":{"host":{"harness":"opencode","id":"host-vector"},"id":"session-vector","native_id":"ses_vector"}}}"#;
-const REPLY_NATIVE_ZERO: &[u8] = br#"{"result":{"native_tools":[{"dropped":["missing"],"module_id":"aft","names":[],"preset":null}],"ok":true,"session":{"host":{"harness":"opencode","id":"host-vector"},"id":"session-vector","native_id":"ses_vector"}}}"#;
-const REPLY_NATIVE_DISABLED: &[u8] = br#"{"result":{"native_tools":[],"native_tools_disabled":true,"ok":true,"session":{"host":{"harness":"opencode","id":"host-vector"},"id":"session-vector","native_id":"ses_vector"}}}"#;
-const REPLY_NATIVE_UNREACHABLE: &[u8] = br#"{"result":{"native_tools":[{"dropped":[],"module_id":"aft","names":["read"],"preset":null}],"ok":true,"session":{"host":{"harness":"opencode","id":"host-vector"},"id":"session-vector","native_id":"ses_vector"},"unreachable":["restricted"]}}"#;
+const REPLY_NATIVE_ABSENT: &[u8] = br#"{"result":{"native_tools":[],"ok":true,"session":{"host":{"harness":"opencode","id":"host-vector"},"id":"session-vector","native_id":"ses_vector"},"session_ref":"0123456789abcdef0123456789abcdef"}}"#;
+const REPLY_NATIVE_NAMES: &[u8] = br#"{"result":{"native_tools":[{"dropped":["missing"],"module_id":"aft","names":["read"],"preset":"worker"}],"ok":true,"session":{"host":{"harness":"opencode","id":"host-vector"},"id":"session-vector","native_id":"ses_vector"},"session_ref":"0123456789abcdef0123456789abcdef"}}"#;
+const REPLY_NATIVE_ALL: &[u8] = br#"{"result":{"native_tools":[{"dropped":[],"module_id":"aft","names":["read","edit"],"preset":null}],"ok":true,"session":{"host":{"harness":"opencode","id":"host-vector"},"id":"session-vector","native_id":"ses_vector"},"session_ref":"0123456789abcdef0123456789abcdef"}}"#;
+const REPLY_NATIVE_DEFAULT_ALLOW: &[u8] = br#"{"result":{"native_tools":[{"dropped":[],"module_id":"aft","names":["read"],"preset":null}],"ok":true,"session":{"host":{"harness":"opencode","id":"host-vector"},"id":"session-vector","native_id":"ses_vector"},"session_ref":"0123456789abcdef0123456789abcdef"}}"#;
+const REPLY_NATIVE_ZERO: &[u8] = br#"{"result":{"native_tools":[{"dropped":["missing"],"module_id":"aft","names":[],"preset":null}],"ok":true,"session":{"host":{"harness":"opencode","id":"host-vector"},"id":"session-vector","native_id":"ses_vector"},"session_ref":"0123456789abcdef0123456789abcdef"}}"#;
+const REPLY_NATIVE_DISABLED: &[u8] = br#"{"result":{"native_tools":[],"native_tools_disabled":true,"ok":true,"session":{"host":{"harness":"opencode","id":"host-vector"},"id":"session-vector","native_id":"ses_vector"},"session_ref":"0123456789abcdef0123456789abcdef"}}"#;
+const REPLY_NATIVE_UNREACHABLE: &[u8] = br#"{"result":{"native_tools":[{"dropped":[],"module_id":"aft","names":["read"],"preset":null}],"ok":true,"session":{"host":{"harness":"opencode","id":"host-vector"},"id":"session-vector","native_id":"ses_vector"},"session_ref":"0123456789abcdef0123456789abcdef","unreachable":["restricted"]}}"#;
 const REFUSAL_NATIVE_SCOPE_UNSERVED: &[u8] = br#"{"result":{"capability":"code.read/v1","error":"capability_unserved","ok":false,"unreachable":["aft"]}}"#;
 const REFUSAL_NATIVE_UNSERVED: &[u8] =
     br#"{"result":{"capability":"code.read/v1","error":"capability_unserved","ok":false}}"#;
@@ -539,6 +539,16 @@ async fn live_describe_reports_each_session_in_the_pinned_shape() {
     assert_eq!(opened["result"]["ok"], true, "{opened}");
     let session: SessionHandle =
         serde_json::from_value(opened["result"]["session"].clone()).unwrap();
+    assert_eq!(
+        opened["result"]["session_ref"],
+        thalamus_harness::session_events::SessionRef::of(
+            thalamus_harness::session_events::Harness::Opencode,
+            "/work/project",
+            &session.native_id.0
+        )
+        .as_str()
+    );
+    opened["result"]["session_ref"] = json!("0123456789abcdef0123456789abcdef");
     opened["result"]["session"]["id"] = json!("session-vector");
     opened["result"]["session"]["native_id"] = json!("ses_vector");
     opened["result"]["session"]["host"]["id"] = json!("host-vector");
@@ -622,6 +632,7 @@ async fn native_vector_reply(request: &[u8], providers: native_catalog::Provider
             lane.registrations().to_vec(),
             false,
             lane.unreachable().to_vec(),
+            "0123456789abcdef0123456789abcdef",
         ),
         Err(error) => error.reply(),
     };
@@ -656,8 +667,13 @@ async fn native_selection_vectors_are_frozen_catalog_and_open_reply_bytes() {
             String::from_utf8_lossy(request)
         );
     }
-    let disabled =
-        thalamus_harness_module::management::open_reply(vector_session(), vec![], true, vec![]);
+    let disabled = thalamus_harness_module::management::open_reply(
+        vector_session(),
+        vec![],
+        true,
+        vec![],
+        "0123456789abcdef0123456789abcdef",
+    );
     assert_eq!(
         serde_json::to_vec(&json!({"result":disabled})).unwrap(),
         REPLY_NATIVE_DISABLED
@@ -795,4 +811,133 @@ async fn delete_request_and_step_replies_are_the_module_frame_bytes() {
         assert_eq!(path.join("journal.jsonl").exists(), mc_active);
         connection.stop().await;
     }
+}
+
+const READ: &[u8] = br#"{"method":"harness.read","params":{"session":"session-vector","cursor":"opaque","limit":25}}"#;
+const STATUS: &[u8] = br#"{"method":"harness.status","params":{"session":"session-vector"}}"#;
+const READ_REPLY: &[u8] = br#"{"result":{"entries":[{"role":"assistant","text":"done\n","usage":{"input":0,"output":2}},{"role":"tool","text":"ok","tool":{"arguments":"{ \"z\":1, \"a\":2 }","arguments_source":"host_history","name":"bash","status":"completed"}}],"next_cursor":"opaque","ok":true,"reset":false}}"#;
+const STATUS_REPLY: &[u8] = br#"{"result":{"last_turn":{"ended_at_ms":42,"outcome":"succeeded"},"ok":true,"result_text":"done\n","session":"session-vector","session_ref":"0123456789abcdef0123456789abcdef","state":"busy","usage_total":{"input":0,"output":2}}}"#;
+#[test]
+fn read_status_vectors_pin_requests_replies_and_query_manifest() {
+    use thalamus_harness::read_surface::*;
+    let Request::Read { params } = serde_json::from_slice(READ).unwrap() else {
+        panic!("not read")
+    };
+    assert_eq!(params.session.0, "session-vector");
+    assert_eq!(params.cursor.as_deref(), Some("opaque"));
+    assert_eq!(params.limit, 25);
+    let Request::Status { params } = serde_json::from_slice(STATUS).unwrap() else {
+        panic!("not status")
+    };
+    assert_eq!(params.session.0, "session-vector");
+    for bytes in [READ, STATUS] {
+        let mut value: Value = serde_json::from_slice(bytes).unwrap();
+        value["params"]["caller"] = "forged".into();
+        assert!(serde_json::from_value::<Request>(value).is_err());
+    }
+    let usage = Usage {
+        input: 0,
+        output: 2,
+        cache_read: None,
+        cache_write: None,
+    };
+    let page = Page {
+        entries: vec![
+            Entry {
+                role: Role::Assistant,
+                text: "done\n".into(),
+                tool: None,
+                usage: Some(usage.clone()),
+            },
+            Entry {
+                role: Role::Tool,
+                text: "ok".into(),
+                tool: Some(Tool::new(
+                    "bash".into(),
+                    ToolStatus::Completed,
+                    "{ \"z\":1, \"a\":2 }",
+                )),
+                usage: None,
+            },
+        ],
+        next_cursor: Some("opaque".into()),
+        reset: false,
+    };
+    let reply = thalamus_harness_module::management::read_reply(page).unwrap();
+    assert_eq!(
+        serde_json::to_vec(&json!({"result":reply})).unwrap(),
+        READ_REPLY
+    );
+    let status = thalamus_harness_module::management::status_reply(
+        &params.session,
+        "0123456789abcdef0123456789abcdef",
+        thalamus_harness::read_surface::Status {
+            state: State::Busy,
+            ended_reason: None,
+            last_turn: Some(LastTurn {
+                outcome: TurnOutcome::Succeeded,
+                ended_at_ms: 42,
+            }),
+            usage_total: Some(usage),
+            todos: None,
+            result_text: Some("done\n".into()),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        serde_json::to_vec(&json!({"result":status})).unwrap(),
+        STATUS_REPLY
+    );
+    let manifest = serde_json::to_value(wire::manifest(None)).unwrap();
+    let management = manifest["provides"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|role| role["role"] == "management_surface")
+        .unwrap();
+    for name in ["harness.read", "harness.status"] {
+        assert!(
+            management["operations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|op| op["name"] == name && op["kind"] == "query"),
+            "missing query {name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn another_caller_cannot_read_or_status_a_session() {
+    use thalamus_harness::read_surface::ReadError;
+    let root = Scratch(scratch::scratch("read-owner"));
+    let shared = ledger("read-owner");
+    let manager = manager(&root.0, fake_config(&root.0), shared);
+    let session = manager.open("read-owner", None, false).await.unwrap();
+    assert!(tokio::time::timeout(
+        Duration::from_secs(10),
+        manager.read("read-owner", &session.id, None, 20)
+    )
+    .await
+    .expect("read deadlocked")
+    .is_ok());
+    assert_eq!(
+        manager.read("other", &session.id, None, 20).await,
+        Err(ReadError::NotAdmitted)
+    );
+    assert_eq!(
+        manager
+            .read("other", &SessionId("unknown".into()), None, 20)
+            .await,
+        Err(ReadError::NotAdmitted)
+    );
+    assert_eq!(
+        manager.status("other", &session.id).await,
+        Err(ReadError::NotAdmitted)
+    );
+    assert_eq!(
+        manager.status("other", &SessionId("unknown".into())).await,
+        Err(ReadError::NotAdmitted)
+    );
+    manager.shutdown().await;
 }

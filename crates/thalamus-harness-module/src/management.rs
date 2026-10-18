@@ -14,6 +14,10 @@ pub enum Request {
     Open { params: OpenParams },
     #[serde(rename = "harness.close")]
     Close { params: SessionParams },
+    #[serde(rename = "harness.read")]
+    Read { params: ReadParams },
+    #[serde(rename = "harness.status")]
+    Status { params: SessionParams },
     #[serde(rename = "harness.delete")]
     Delete { params: SessionParams },
     #[serde(rename = "harness.interrupt")]
@@ -166,8 +170,9 @@ pub fn open_reply(
     native_tools: Vec<crate::native_tools::Registration>,
     disabled: bool,
     unreachable: Vec<String>,
+    session_ref: &str,
 ) -> serde_json::Value {
-    let mut reply = serde_json::json!({"ok":true,"session":session,"native_tools":native_tools});
+    let mut reply = serde_json::json!({"ok":true,"session":session,"session_ref":session_ref,"native_tools":native_tools});
     if disabled {
         reply["native_tools_disabled"] = serde_json::json!(true);
     }
@@ -224,6 +229,14 @@ pub struct SessionParams {
     pub session: SessionId,
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadParams {
+    pub session: SessionId,
+    pub cursor: Option<String>,
+    pub limit: usize,
+}
+
 // Reject unknown delivery RPC fields here. The ledger's DeliveryRequest also
 // deserializes older persisted receipts, so wire-only strictness stays in this DTO.
 #[derive(Debug, Deserialize)]
@@ -259,7 +272,7 @@ pub struct DeliverRefusal {
 }
 
 pub fn describe() -> serde_json::Value {
-    serde_json::json!({"module_id":MODULE_ID,"contract_version":1,"operations":["harness.describe","harness.open","harness.deliver","harness.close","harness.delete","harness.interrupt"],"adapters":crate::opencode::descriptions(),"admitted_adapters":0,"sessions":[]})
+    serde_json::json!({"module_id":MODULE_ID,"contract_version":1,"operations":["harness.describe","harness.open","harness.deliver","harness.close","harness.delete","harness.interrupt","harness.read","harness.status"],"adapters":crate::opencode::descriptions(),"admitted_adapters":0,"sessions":[]})
 }
 
 pub fn dispatch(request: Request, ledger: &SharedLedger) -> Result<serde_json::Value, Error> {
@@ -273,9 +286,11 @@ pub fn dispatch(request: Request, ledger: &SharedLedger) -> Result<serde_json::V
             Err(refusal) => refusal.reply(),
             Ok(_) => serde_json::json!({"ok":false,"error":"no_adapter"}),
         }),
-        Request::Close { .. } | Request::Delete { .. } | Request::Interrupt { .. } => {
-            Ok(serde_json::json!({"ok":false,"error":"no_adapter"}))
-        }
+        Request::Close { .. }
+        | Request::Delete { .. }
+        | Request::Interrupt { .. }
+        | Request::Read { .. }
+        | Request::Status { .. } => Ok(serde_json::json!({"ok":false,"error":"no_adapter"})),
         Request::Deliver { params } => {
             let mut ledger = ledger.lock().map_err(|_| "ledger mutex poisoned")?;
             let request = DeliveryRequest::from(params);
@@ -362,12 +377,22 @@ pub(crate) async fn dispatch_live_scoped(
             {
                 Ok(session) => {
                     let native_tools = manager.native_registrations(caller).await;
-                    Ok(open_reply(
+                    let session_ref = thalamus_harness::session_events::SessionBinding::new(
+                        session.host.harness,
+                        &project_root.to_string_lossy(),
+                        &session.native_id.0,
+                        None,
+                    )
+                    .expect("open harness has session event identity")
+                    .session_ref;
+                    let reply = open_reply(
                         session,
                         native_tools,
                         !params.native_tools.is_empty() && !manager.native_tools_enabled(),
                         manager.native_unreachable(caller).await,
-                    ))
+                        session_ref.as_str(),
+                    );
+                    Ok(reply)
                 }
                 Err(crate::opencode::Refusal::NativeTools(error)) => Ok(error.reply()),
                 Err(crate::opencode::Refusal::ProjectRootMismatch(source)) => {
@@ -389,6 +414,22 @@ pub(crate) async fn dispatch_live_scoped(
         }
         Request::Close { params } => match manager.close(caller, &params.session).await {
             Ok(()) => Ok(serde_json::json!({"ok":true})),
+            Err(error) => Ok(serde_json::json!({"ok":false,"error":error})),
+        },
+        Request::Read { params } => match manager
+            .read(
+                caller,
+                &params.session,
+                params.cursor.as_deref(),
+                params.limit,
+            )
+            .await
+        {
+            Ok(page) => Ok(read_reply(page)?),
+            Err(error) => Ok(serde_json::json!({"ok":false,"error":error})),
+        },
+        Request::Status { params } => match manager.status(caller, &params.session).await {
+            Ok(status) => Ok(status),
             Err(error) => Ok(serde_json::json!({"ok":false,"error":error})),
         },
         Request::Delete { params } => {
@@ -417,4 +458,23 @@ pub(crate) async fn dispatch_live_scoped(
             Ok(manager.user_session(principal, crate::user_bridge::Op::List))
         }
     }
+}
+
+pub fn read_reply(
+    page: thalamus_harness::read_surface::Page,
+) -> Result<serde_json::Value, serde_json::Error> {
+    let mut reply = serde_json::to_value(page)?;
+    reply["ok"] = true.into();
+    Ok(reply)
+}
+pub fn status_reply(
+    session: &SessionId,
+    session_ref: &str,
+    status: thalamus_harness::read_surface::Status,
+) -> Result<serde_json::Value, serde_json::Error> {
+    let mut reply = serde_json::to_value(status)?;
+    reply["ok"] = true.into();
+    reply["session"] = serde_json::to_value(session)?;
+    reply["session_ref"] = session_ref.into();
+    Ok(reply)
 }

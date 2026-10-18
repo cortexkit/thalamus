@@ -71,6 +71,8 @@ pub(crate) fn manifest_declaring(
         .provides(agent_data_roles(declare_agent_data).into_iter().chain([ProviderRole::ManagementSurface {
             operations: vec![
                 ManagementOperation { name: "events_get".into(), kind: ManagementOperationKind::Query, description: None },
+                ManagementOperation { name: "harness.read".into(), kind: ManagementOperationKind::Query, description: None },
+                ManagementOperation { name: "harness.status".into(), kind: ManagementOperationKind::Query, description: None },
                 ManagementOperation {
                     name: "harness.describe".into(),
                     kind: ManagementOperationKind::Query,

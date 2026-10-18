@@ -6,6 +6,7 @@ pub mod liveness;
 pub mod mc_ui;
 pub mod mcp_front;
 pub mod process_identity;
+pub mod read_surface;
 pub mod session_events;
 
 pub use contract::*;

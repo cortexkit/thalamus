@@ -296,8 +296,12 @@ fn dispatch(
     inner: &Inner,
     events: &mpsc::UnboundedSender<Value>,
 ) -> Result<(), RpcError> {
-    let value: Value = serde_json::from_slice(record)
+    let mut value: Value = serde_json::from_slice(record)
         .map_err(|error| RpcError::Protocol(format!("malformed record: {error}")))?;
+    if value["type"] == "response" && value["command"] == "get_entries" {
+        value = thalamus_harness::read_surface::decode_host_history(record)
+            .map_err(|error| RpcError::Protocol(format!("malformed history: {error}")))?;
+    }
     if !value.is_object() {
         return Err(RpcError::Protocol("record is not an object".into()));
     }

@@ -305,6 +305,22 @@ impl Adapter for Runner {
         };
         Ok(facts)
     }
+    async fn read_history(
+        &self,
+        session: &SessionHandle,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<thalamus_harness::read_surface::Page, thalamus_harness::read_surface::ReadError>
+    {
+        self.public_read(session, cursor, limit).await
+    }
+    async fn status_snapshot(
+        &self,
+        session: &SessionHandle,
+    ) -> Result<thalamus_harness::read_surface::Status, thalamus_harness::read_surface::ReadError>
+    {
+        self.public_status(session).await
+    }
     async fn close_session(&self, session: &SessionHandle) -> Result<Done, CloseSessionError> {
         let mut state = self
             .locked(session)

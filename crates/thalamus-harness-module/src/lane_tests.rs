@@ -475,6 +475,9 @@ async fn opencode2_native_tools_use_the_frozen_owner_catalog() {
 }
 
 fn lane_provider(pi: bool) -> (ChildGuard, u16) {
+    lane_provider_version(pi, false)
+}
+fn lane_provider_version(pi: bool, v1: bool) -> (ChildGuard, u16) {
     let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let driver = r#"
 import json,sys,threading
@@ -488,7 +491,10 @@ class Provider(Model):
     def do_POST(self):
         class ToolRootOutput:
             def __init__(self, stream): self.stream=stream
-            def write(self, data): return self.stream.write(data.replace(b'printf PROBE_TOOL',b'pwd; cat thalamus-root-marker.txt'))
+            def write(self, data):
+                data=data.replace(b'printf PROBE_TOOL',b'pwd; cat thalamus-root-marker.txt')
+                if sys.argv[2] == 'v1': data=data.replace(b'"name": "shell"',b'"name": "bash"')
+                return self.stream.write(data)
             def __getattr__(self, name): return getattr(self.stream,name)
         self.wfile=ToolRootOutput(self.wfile)
         return super().do_POST()
@@ -503,7 +509,13 @@ server.serve_forever()
         Command::new("python3")
             .args(["-u", "-c", driver])
             .arg(repo.join(if pi { "probes/pi" } else { "probes/opencode2" }))
-            .arg(if pi { "pi" } else { "v2" })
+            .arg(if pi {
+                "pi"
+            } else if v1 {
+                "v1"
+            } else {
+                "v2"
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()
@@ -516,15 +528,20 @@ server.serve_forever()
     (child, line.trim().parse().unwrap())
 }
 async fn real_session(pi: bool) {
+    real_session_version(pi, false, false).await;
+}
+async fn real_session_version(pi: bool, v1: bool, read_checks: bool) {
     let root = Scratch(scratch::scratch(if pi {
         "real-module-pi"
     } else {
         "real-module-opencode2"
     }));
-    let (_provider, port) = lane_provider(pi);
+    let (_provider, port) = lane_provider_version(pi, v1);
     let binary = PathBuf::from(
         std::env::var_os(if pi {
             "THALAMUS_PI_BIN"
+        } else if v1 {
+            "THALAMUS_OPENCODE_BIN"
         } else {
             "THALAMUS_OPENCODE2_BIN"
         })
@@ -552,7 +569,11 @@ async fn real_session(pi: bool) {
     } else {
         real_config(
             binary,
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../opencode-plugin/thalamus"),
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(if v1 {
+                "../../opencode-plugin/thalamus/index.mjs"
+            } else {
+                "../../opencode-plugin/thalamus"
+            }),
             port,
         )
     };
@@ -612,12 +633,16 @@ async fn real_session(pi: bool) {
     let mut events = match runner {
         Runner::V2(runner) => runner.events(&session).await.unwrap(),
         Runner::Pi(runner) => runner.events(&session).await.unwrap(),
-        Runner::V1(_) | Runner::Claude(_) => unreachable!(),
+        Runner::V1(runner) => runner.events(&session).await.unwrap(),
+        Runner::Claude(_) => unreachable!(),
     };
     for (id, origin) in [
         ("hello", DeliveryOrigin::Person),
         ("notice", DeliveryOrigin::SystemNotice),
-    ] {
+    ]
+    .into_iter()
+    .take(if v1 { 1 } else { 2 })
+    {
         let mut delivery = request(&session, id, DeliveryClass::Steer, origin);
         if origin == DeliveryOrigin::Person {
             delivery.text = "TOOL_TURN".into();
@@ -688,11 +713,27 @@ async fn real_session(pi: bool) {
             );
         }
     }
+    if read_checks {
+        assert_real_read_status(&manager, &session, &opened, pi).await;
+    }
     let facts = manager.sessions().await;
-    assert_eq!(facts[0].version, if pi { "1.3.0" } else { "2.0.26" });
+    assert_eq!(
+        facts[0].version,
+        if pi {
+            "1.3.0"
+        } else if v1 {
+            "1.18.35"
+        } else {
+            "2.0.26"
+        }
+    );
     assert_eq!(
         facts[0].turn_end_quality,
-        if pi { Quality::Weak } else { Quality::Strong }
+        if pi || v1 {
+            Quality::Weak
+        } else {
+            Quality::Strong
+        }
     );
     manager.interrupt("caller", &session.id).await.unwrap();
     manager.close("caller", &session.id).await.unwrap();
@@ -1193,4 +1234,79 @@ async fn real_pi_magic_context_lane() {
         "real Pi 1.3.0 Magic Context lane: memory via the module relay, {} relay calls, deadline/aborted/relay_unavailable refused with no model request, no fallback",
         fake.seen.lock().unwrap().len()
     );
+}
+
+async fn assert_real_read_status(
+    manager: &Manager,
+    session: &SessionHandle,
+    opened: &Value,
+    pi: bool,
+) {
+    use thalamus_harness::read_surface::{Role, ToolStatus};
+    let page = manager
+        .read("caller", &session.id, None, 200)
+        .await
+        .unwrap();
+    assert!(!page.reset);
+    assert!(page
+        .entries
+        .iter()
+        .any(|e| e.role == Role::Assistant && e.text == "PROBE_DONE"));
+    let tool = page
+        .entries
+        .iter()
+        .find(|e| {
+            e.tool
+                .as_ref()
+                .is_some_and(|t| t.status == ToolStatus::Completed)
+        })
+        .expect("real host stored no completed tool");
+    assert!(tool.text.contains("PROJECT_A_TOOL_MARKER"));
+    let arguments = tool.tool.as_ref().unwrap();
+    assert_eq!(arguments.arguments_source, "host_history");
+    assert!(
+        serde_json::from_str::<Value>(&arguments.arguments).unwrap()["command"]
+            .as_str()
+            .unwrap()
+            .contains("thalamus-root-marker.txt")
+    );
+    assert!(page
+        .entries
+        .iter()
+        .any(|e| e.usage.as_ref().is_some_and(|u| u.input > 0)));
+    let status = manager.status("caller", &session.id).await.unwrap();
+    assert_eq!(status["result_text"], "PROBE_DONE");
+    assert_eq!(status["session_ref"], opened["session_ref"]);
+    assert!(status["last_turn"]["ended_at_ms"].as_u64().is_some());
+    assert!(status["usage_total"]["input"].as_u64().unwrap() > 0);
+    if pi {
+        assert!(status.get("todos").is_none());
+    }
+    assert_eq!(
+        manager
+            .read("other", &session.id, None, 200)
+            .await
+            .unwrap_err(),
+        thalamus_harness::read_surface::ReadError::NotAdmitted
+    );
+    assert_eq!(
+        manager.status("other", &session.id).await.unwrap_err(),
+        thalamus_harness::read_surface::ReadError::NotAdmitted
+    );
+    println!("read/status: real tool result, host-source arguments, optional usage, finished result, session_ref and owner-only access passed");
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs pinned OpenCode 1.18.35 in THALAMUS_OPENCODE_BIN; loopback fake provider"]
+async fn real_opencode1_read_and_status() {
+    real_session_version(false, true, true).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs pinned OpenCode 2.0.26 in THALAMUS_OPENCODE2_BIN; loopback fake provider"]
+async fn real_opencode2_read_and_status() {
+    real_session_version(false, false, true).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs pinned Pi 1.3.0 in THALAMUS_PI_BIN; loopback fake provider"]
+async fn real_pi_read_and_status() {
+    real_session_version(true, false, true).await;
 }

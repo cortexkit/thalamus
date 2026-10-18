@@ -2227,3 +2227,55 @@ async fn delete_closed_private_history_never_restarts_a_host() {
         Refusal::ResumeUnsupported
     );
 }
+
+#[tokio::test]
+async fn read_status_reports_observed_host_exit_without_inventing_usage() {
+    let root = Scratch(scratch::scratch("read-status-exit"));
+    let (_store, ledger) = open(&root.0.join("ledger.db"));
+    let manager = Managed::new(
+        Manager::new(
+            fake_config(&root.0, true),
+            root.0.clone(),
+            ledger,
+            Arc::new(Core(std::sync::Mutex::new(vec![]))),
+            Arc::new(Health::default()),
+        )
+        .unwrap(),
+    );
+    let session = manager.open("caller", None, false).await.unwrap();
+    let status = manager.status("caller", &session.id).await.unwrap();
+    assert_eq!(status["state"], "idle");
+    assert!(status.get("usage_total").is_none());
+    assert!(status.get("result_text").is_none());
+    let process = {
+        let slot = manager.slot("caller").await;
+        let live = slot.lock().await;
+        live.as_ref()
+            .unwrap()
+            .host
+            .record()
+            .unwrap()
+            .process
+            .clone()
+    };
+    thalamus_harness::process_identity::signal_checked(
+        &process,
+        thalamus_harness::process_identity::KILL,
+    )
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while thalamus_harness::process_identity::read_identity(process.pid)
+            .unwrap()
+            .is_some()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let ended = manager.status("caller", &session.id).await.unwrap();
+    assert_eq!(ended["state"], "ended");
+    assert_eq!(ended["ended_reason"], "unknown");
+    assert_eq!(ended["session_ref"], status["session_ref"]);
+    assert!(ended.get("usage_total").is_none());
+}

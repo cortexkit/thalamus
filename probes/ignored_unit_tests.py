@@ -56,6 +56,11 @@ CORPUS_REPLAYS = {
 # run by hand on a machine that has the program, and their fake-backed siblings are the
 # CI gate. Kept apart from CORPUS_REPLAYS because what they need is different.
 LOCAL_HOST_BINARY = {
+    # Pinned OpenCode 1.18.35 / 2.0.26 and Pi 1.3.0: private module sessions,
+    # loopback fake model, one real tool call, then owner-only history and status.
+    "thalamus-harness-module opencode::tests::lanes::real_opencode1_read_and_status",
+    "thalamus-harness-module opencode::tests::lanes::real_opencode2_read_and_status",
+    "thalamus-harness-module opencode::tests::lanes::real_pi_read_and_status",
     # THALAMUS_OPENCODE_BIN (1.18.35): private server close and deletion of its owned
     # state, no prompts, operator database, provider credentials, or model requests.
     "thalamus-harness-module opencode::tests::real_private_host_close_delete",

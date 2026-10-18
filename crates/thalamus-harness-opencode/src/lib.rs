@@ -12,6 +12,7 @@
 //! OpenCode 2 server over its `/api/session` API. Both runners record every delivery in the
 //! receipt ledger and take the same constructor inputs, so the module can hold either.
 
+mod history_projection;
 pub mod host;
 pub mod runner;
 pub mod runner_v2;

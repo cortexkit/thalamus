@@ -10423,3 +10423,76 @@ expect_red = ["session_events::tests::events_get_is_management_only_and_tool_cal
 select = "expected"
 timeout_s = 300
 build_timeout_s = 1800
+
+[[control]]
+id = "harness-status-never-streaming-partial"
+guards = "result_text remains the last finished turn's final assistant text while a later assistant streams"
+file = "crates/thalamus-harness-opencode/src/history_projection.rs"
+old = '''let result = rows[start..end]
+            .iter()
+            .rev()
+            .find(|r| r["type"] == "assistant" && r["time"]["completed"].is_number())'''
+new = '''let result = rows[start..] // NON-VACUITY BREAK: read beyond the durable idle boundary
+            .iter()
+            .rev()
+            .find(|r| r["type"] == "assistant")'''
+test_file = "crates/thalamus-harness-opencode/src/history_projection.rs"
+runner = "cargo"
+package = "thalamus-harness-opencode"
+target = "--lib"
+expect_red = ["history_projection::tests::streaming_partial_is_not_result_text"]
+select = "expected"
+
+[[control]]
+id = "harness-read-missing-usage-is-not-zero"
+guards = "A transcript without recorded usage has no usage_total rather than fabricated zero tokens"
+file = "crates/thalamus-harness/src/read_surface.rs"
+old = "let mut total: Option<Usage> = None;"
+new = "let mut total: Option<Usage> = Some(Usage { input: 0, output: 0, cache_read: None, cache_write: None }); // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness/src/read_surface.rs"
+runner = "cargo"
+package = "thalamus-harness"
+target = "--lib"
+expect_red = ["read_surface::tests::missing_usage_is_absent_not_zero"]
+select = "expected"
+
+[[control]]
+id = "harness-read-host-arguments-are-not-reserialized"
+guards = "Tool arguments retain exact host-history JSON source, including whitespace and object order"
+file = "crates/thalamus-harness/src/read_surface.rs"
+old = "result.insert(annotation.into(), Value::String(value.get().into()));"
+new = "result.insert(annotation.into(), Value::String(serde_json::to_string(&serde_json::from_str::<Value>(value.get())?)?)); // NON-VACUITY BREAK: normalize host JSON"
+test_file = "crates/thalamus-harness/src/read_surface.rs"
+runner = "cargo"
+package = "thalamus-harness"
+target = "--lib"
+expect_red = ["read_surface::tests::arguments_preserve_json_source_and_bound_bytes"]
+select = "expected"
+
+[[control]]
+id = "harness-read-is-owner-only"
+guards = "Another authenticated management caller cannot read or status the owner's session; refusal equals unknown session"
+file = "crates/thalamus-harness-module/src/opencode.rs"
+old = "let read_slot = self.slot(caller).await;"
+new = 'let read_slot = self.slot("read-owner").await; // NON-VACUITY BREAK: use another caller slot'
+test_file = "crates/thalamus-harness-module/tests/core_wire_vectors.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--test core_wire_vectors"
+expect_red = ["another_caller_cannot_read_or_status_a_session"]
+select = "expected"
+
+[[control]]
+id = "harness-read-unhonourable-cursor-resets"
+guards = "An invalid, foreign or edited-history cursor resets to the beginning instead of silently skipping rows"
+file = "crates/thalamus-harness/src/read_surface.rs"
+old = '''let reset = cursor.is_some() && parsed.is_none();
+    let start = parsed.unwrap_or(0);'''
+new = '''let reset = false; // NON-VACUITY BREAK: hide an unhonourable cursor
+    let start = parsed.unwrap_or(rows.len());'''
+test_file = "crates/thalamus-harness/src/read_surface.rs"
+runner = "cargo"
+package = "thalamus-harness"
+target = "--lib"
+expect_red = ["read_surface::tests::unhonourable_cursor_resets_instead_of_skipping"]
+select = "expected"

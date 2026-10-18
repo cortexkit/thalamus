@@ -18,6 +18,7 @@ mod adapter;
 mod events;
 mod http;
 mod ids;
+mod read_surface;
 pub use events::EventStamp;
 #[cfg(test)]
 mod tests;

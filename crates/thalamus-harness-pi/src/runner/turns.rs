@@ -55,6 +55,7 @@ impl Runner {
         if state.checkpoint.turn_open {
             return Ok(());
         }
+        state.checkpoint.turn_start_cursor = state.checkpoint.cursor.clone();
         state.checkpoint.turn_open = true;
         state.checkpoint.epoch += 1;
         state.checkpoint.last_stop = None;
@@ -71,6 +72,14 @@ impl Runner {
             return Ok(());
         }
         state.checkpoint.turn_open = false;
+        state.checkpoint.finished = Some(read_surface::Finished {
+            start: state.checkpoint.turn_start_cursor.clone(),
+            end: state.checkpoint.cursor.clone(),
+            turn: thalamus_harness::read_surface::LastTurn {
+                outcome,
+                ended_at_ms: self.inner.clock.now().0,
+            },
+        });
         state.checkpoint.settle = None;
         let turn_id = Self::turn_id(state);
         self.emit(state, AdapterEventKind::TurnEnded { turn_id, outcome })

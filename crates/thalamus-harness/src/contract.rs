@@ -474,6 +474,20 @@ pub trait Adapter: Send + Sync {
         cursor: Option<&TranscriptCursor>,
     ) -> Result<TranscriptPage, ReadTranscriptError>;
     async fn host_facts(&self, session: &SessionHandle) -> Result<HostFacts, HostFactsError>;
+    async fn read_history(
+        &self,
+        _session: &SessionHandle,
+        _cursor: Option<&str>,
+        _limit: usize,
+    ) -> Result<crate::read_surface::Page, crate::read_surface::ReadError> {
+        Err(crate::read_surface::ReadError::Unsupported)
+    }
+    async fn status_snapshot(
+        &self,
+        _session: &SessionHandle,
+    ) -> Result<crate::read_surface::Status, crate::read_surface::ReadError> {
+        Err(crate::read_surface::ReadError::Unsupported)
+    }
     async fn close_session(&self, session: &SessionHandle) -> Result<Done, CloseSessionError>;
     async fn events(&self, session: &SessionHandle) -> Result<EventStream, EventsError>;
 }

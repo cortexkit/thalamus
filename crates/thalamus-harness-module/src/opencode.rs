@@ -278,6 +278,7 @@ struct Live {
     native_policy: Vec<crate::native_tools::Selection>,
     native_registrations: Vec<crate::native_tools::Registration>,
     native_unreachable: Vec<String>,
+    last_read_status: Option<thalamus_harness::read_surface::Status>,
 }
 impl Drop for Live {
     fn drop(&mut self) {
@@ -1158,6 +1159,7 @@ impl Manager {
                     native_policy: native_policy.to_vec(),
                     native_registrations,
                     native_unreachable,
+                    last_read_status: None,
                 });
                 self.health.session_for(caller, json!({"harness":harness,"lane":lane.name(),"version":lane.version(),"turn_end_quality":turn_end_quality,"magic_context":lane == Lane::V1 && self.config.magic_context.enabled,"magic_context_reason":if lane == Lane::V1 { None } else { Some("magic_context_adapter_unavailable") },"native_tools":offered,"native_tools_reason":if pi { Some(crate::pi::NATIVE_TOOLS_UNAVAILABLE) } else { None }}));
                 Ok(session)
@@ -1279,6 +1281,89 @@ impl Manager {
             return Err(CloseSessionError::NotAdmitted);
         }
         self.close_locked(caller, &mut slot).await
+    }
+
+    pub async fn read(
+        &self,
+        caller: &str,
+        session: &SessionId,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<thalamus_harness::read_surface::Page, thalamus_harness::read_surface::ReadError>
+    {
+        use thalamus_harness::read_surface::ReadError;
+        let read_slot = self.slot(caller).await;
+        let slot = read_slot.lock().await;
+        let live = slot
+            .as_ref()
+            .filter(|live| live.session.id == *session)
+            .ok_or(ReadError::NotAdmitted)?;
+        live.runner.read_history(&live.session, cursor, limit).await
+    }
+
+    pub async fn status(
+        &self,
+        caller: &str,
+        session: &SessionId,
+    ) -> Result<Value, thalamus_harness::read_surface::ReadError> {
+        use thalamus_harness::read_surface::{ReadError, State, Status};
+        let slot = self.slot(caller).await;
+        let mut slot = slot.lock().await;
+        let live = slot
+            .as_mut()
+            .filter(|live| live.session.id == *session)
+            .ok_or(ReadError::NotAdmitted)?;
+        let status = if let Some(reason) = live.host.exit_reason().await {
+            let mut status = live.last_read_status.clone().unwrap_or(Status {
+                state: State::Ended,
+                ended_reason: None,
+                last_turn: None,
+                usage_total: None,
+                todos: None,
+                result_text: None,
+            });
+            status.state = State::Ended;
+            status.ended_reason = Some(reason);
+            status
+        } else {
+            live.runner.status_snapshot(&live.session).await?
+        };
+        live.last_read_status = Some(status.clone());
+        let reply = crate::management::status_reply(session, &self.live_session_ref(live), status)
+            .map_err(|_| ReadError::TransportUnavailable)?;
+        if serde_json::to_vec(&reply)
+            .map_err(|_| ReadError::TransportUnavailable)?
+            .len()
+            > thalamus_harness::read_surface::MAX_PAGE_BYTES
+        {
+            return Err(ReadError::EntryTooLarge);
+        }
+        Ok(reply)
+    }
+
+    fn live_session_ref(&self, live: &Live) -> String {
+        use thalamus_harness::session_events::{Harness, SessionRef};
+        let harness = Harness::for_identity(live.session.host.harness)
+            .expect("managed harness has event identity");
+        SessionRef::of(
+            harness,
+            &live
+                .project_root
+                .as_deref()
+                .unwrap_or(&self.root)
+                .to_string_lossy(),
+            &live.session.native_id.0,
+        )
+        .as_str()
+        .into()
+    }
+
+    pub async fn session_ref(&self, caller: &str, session: &SessionId) -> Option<String> {
+        let slot = self.slot(caller).await;
+        let slot = slot.lock().await;
+        slot.as_ref()
+            .filter(|live| live.session.id == *session)
+            .map(|live| self.live_session_ref(live))
     }
     async fn close_locked(
         &self,
