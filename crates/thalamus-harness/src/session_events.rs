@@ -118,7 +118,6 @@ pub fn stream(acct: &str) -> Result<String, InvalidValue> {
 pub enum Harness {
     Opencode,
     Pi,
-    Omp,
     ClaudeCode,
     Codex,
 }
@@ -128,20 +127,21 @@ impl Harness {
         match self {
             Self::Opencode => "opencode",
             Self::Pi => "pi",
-            Self::Omp => "omp",
             Self::ClaudeCode => "claude-code",
             Self::Codex => "codex",
         }
     }
 }
-impl From<HarnessIdentity> for Harness {
-    fn from(value: HarnessIdentity) -> Self {
+impl Harness {
+    /// Returns the published v1 value, or `None` for an internal-only identity.
+    pub fn for_identity(value: HarnessIdentity) -> Option<Self> {
         match value {
-            HarnessIdentity::Opencode => Self::Opencode,
-            HarnessIdentity::Pi => Self::Pi,
-            HarnessIdentity::Omp => Self::Omp,
-            HarnessIdentity::ClaudeCode => Self::ClaudeCode,
-            HarnessIdentity::Codex => Self::Codex,
+            HarnessIdentity::Opencode => Some(Self::Opencode),
+            HarnessIdentity::Pi => Some(Self::Pi),
+            HarnessIdentity::ClaudeCode => Some(Self::ClaudeCode),
+            HarnessIdentity::Codex => Some(Self::Codex),
+            // OMP has no v1 wire value; publishing its events needs session-events v2.
+            HarnessIdentity::Omp => None,
         }
     }
 }
@@ -627,19 +627,20 @@ pub struct SessionBinding {
 }
 impl SessionBinding {
     /// `project_root` is the project root exactly as the session was admitted and `session`
-    /// the host's native session id; only their hash leaves this function.
+    /// the host's native session id; only their hash leaves this function. Identities
+    /// without a v1 wire value cannot bind and return `None`.
     pub fn new(
         harness: HarnessIdentity,
         project_root: &str,
         session: &str,
         scope: Option<Scope>,
-    ) -> Self {
-        let harness = Harness::from(harness);
-        Self {
+    ) -> Option<Self> {
+        let harness = Harness::for_identity(harness)?;
+        Some(Self {
             session_ref: SessionRef::of(harness, project_root, session),
             scope,
             harness,
-        }
+        })
     }
 }
 

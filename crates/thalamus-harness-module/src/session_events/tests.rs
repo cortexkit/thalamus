@@ -62,7 +62,8 @@ pub(super) fn notice() -> Notice {
         "/project",
         "native-session",
         Some(contract::Scope::new("reserved:prefrontal-core", "session", 3).unwrap()),
-    );
+    )
+    .unwrap();
     let event = AdapterEvent {
         session: SessionId("module-session".into()),
         sequence: 1,
@@ -130,7 +131,7 @@ async fn fake_bus_publishes_v1_vectors_byte_for_byte() {
             detail: serde_json::from_value(o["detail"].clone()).unwrap(),
         };
         let event = serde_json::from_value(vector["adapter_event"].clone()).unwrap();
-        publisher.observe(&binding, None, None, &event, &observed);
+        publisher.observe(binding.as_ref(), None, None, &event, &observed);
         publisher.flush_one(&bus).await;
         if let Some(payload) = vector["payload"].as_str() {
             published += 1;
@@ -219,7 +220,7 @@ async fn outage_drops_oldest_and_never_blocks_adapter_observation() {
     tokio::time::timeout(Duration::from_millis(200), async {
         for sequence in 2..=4 {
             publisher.observe(
-                &binding,
+                binding.as_ref(),
                 None,
                 None,
                 &AdapterEvent {
@@ -636,4 +637,63 @@ async fn publication_failure_logs_reason_codes_never_a_body() {
     assert!(!output.contains(&n.body), "a canonical body was logged");
     assert!(!output.contains(&n.session_ref), "session data was logged");
     assert!(!output.contains("agent-a"), "session agent was logged");
+}
+
+#[tokio::test]
+async fn omp_binding_publishes_no_v1_event() {
+    let (_root, _store, publisher) = fixture();
+    let bus = FakeBus::default();
+    let binding = SessionBinding::new(HarnessIdentity::Omp, "/project", "omp-session", None);
+    for (sequence, kind) in [
+        AdapterEventKind::TurnStarted {
+            turn_id: TurnId("turn".into()),
+        },
+        AdapterEventKind::TurnEnded {
+            turn_id: TurnId("turn".into()),
+            outcome: TurnOutcome::Succeeded,
+        },
+        AdapterEventKind::Idle,
+        AdapterEventKind::HostExited {
+            reason: ExitReason::Exited,
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        publisher.observe(
+            binding.as_ref(),
+            None,
+            None,
+            &AdapterEvent {
+                session: SessionId("omp-module-session".into()),
+                sequence: sequence as u64 + 1,
+                quality: Quality::Strong,
+                source: FactSource::Protocol,
+                kind,
+            },
+            &Observation::default(),
+        );
+        publisher.flush_one(&bus).await;
+    }
+    assert!(bus.records.lock().unwrap().is_empty());
+    assert_eq!(publisher.snapshot()["queued"], 0);
+    assert_eq!(publisher.snapshot()["published"], 0);
+
+    // The same publisher and bus still publish a supported v1 identity.
+    let pi = SessionBinding::new(HarnessIdentity::Pi, "/project", "pi-session", None);
+    publisher.observe(
+        pi.as_ref(),
+        None,
+        None,
+        &AdapterEvent {
+            session: SessionId("pi-module-session".into()),
+            sequence: 1,
+            quality: Quality::Strong,
+            source: FactSource::Protocol,
+            kind: AdapterEventKind::Idle,
+        },
+        &Observation::default(),
+    );
+    publisher.flush_one(&bus).await;
+    assert_eq!(bus.records.lock().unwrap().len(), 1);
 }

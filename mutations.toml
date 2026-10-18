@@ -9797,3 +9797,20 @@ timeout_s = 120
 build_timeout_s = 600
 [control.select]
 filter = "runner::tests"
+
+[[control]]
+id = "omp-has-no-session-events-v1-wire-value"
+guards = "OMP has no published session-events v1 harness value and must not publish under another harness identity."
+file = "crates/thalamus-harness/src/session_events.rs"
+old = "HarnessIdentity::Omp => None,"
+new = "HarnessIdentity::Omp => Some(Self::Pi), /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/session_events/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["session_events::tests::omp_binding_publishes_no_v1_event"]
+only = true
+timeout_s = 120
+build_timeout_s = 600
+[control.select]
+filter = "session_events::tests"

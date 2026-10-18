@@ -10,7 +10,8 @@ pub fn sample() -> (SessionBinding, AdapterEvent, Observation) {
             "/private-session-events-project",
             "pi-session",
             Some(Scope::new("reserved:prefrontal-core", "carrier", 1).unwrap()),
-        ),
+        )
+        .expect("pi has a v1 wire value"),
         AdapterEvent {
             session: SessionId("module-session".into()),
             sequence: 1,

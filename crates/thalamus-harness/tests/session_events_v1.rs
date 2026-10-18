@@ -97,6 +97,7 @@ fn binding(bind: &Bind) -> SessionBinding {
         &bind.session,
         bind.scope.clone(),
     )
+    .expect("v1 fixture identity")
 }
 
 /// Runs a vector's adapter event through the mapper.
@@ -168,7 +169,8 @@ fn vectors_cover_every_kind_and_the_edge_cases() {
 
 #[test]
 fn mapper_copies_each_host_exit_reason() {
-    let binding = SessionBinding::new(HarnessIdentity::Pi, "/work/project", "pi-session-42", None);
+    let binding = SessionBinding::new(HarnessIdentity::Pi, "/work/project", "pi-session-42", None)
+        .expect("v1 fixture identity");
     for reason in [
         ExitReason::Exited,
         ExitReason::Killed,
@@ -316,7 +318,8 @@ fn no_payload_carries_a_planted_secret_text_or_path() {
         &planted.project_root,
         &planted.secret,
         Some(scope),
-    );
+    )
+    .expect("v1 fixture identity");
     let kinds = [
         AdapterEventKind::TurnStarted {
             turn_id: TurnId(leak.clone()),
@@ -419,9 +422,11 @@ fn no_payload_carries_a_planted_secret_text_or_path() {
 /// token, other turns and other sessions get different ones, and the host's id is not in it.
 #[test]
 fn turn_id_pairs_start_and_end_of_one_turn_and_hides_the_host_id() {
-    let session = SessionBinding::new(HarnessIdentity::Pi, "/work/project", "pi-session-42", None);
+    let session = SessionBinding::new(HarnessIdentity::Pi, "/work/project", "pi-session-42", None)
+        .expect("v1 fixture identity");
     let other_session =
-        SessionBinding::new(HarnessIdentity::Pi, "/work/project", "pi-session-43", None);
+        SessionBinding::new(HarnessIdentity::Pi, "/work/project", "pi-session-43", None)
+            .expect("v1 fixture identity");
     let event = |binding: &SessionBinding, turn: &str, end: bool| {
         let kind = if end {
             AdapterEventKind::TurnEnded {
@@ -510,7 +515,8 @@ fn every_encodable_turn_end_satisfies_the_failure_rule_and_decodes() {
 /// the outcome field the weak event happens to carry.
 #[test]
 fn weak_turn_end_never_invents_an_outcome() {
-    let binding = SessionBinding::new(HarnessIdentity::ClaudeCode, "/work/p", "s", None);
+    let binding = SessionBinding::new(HarnessIdentity::ClaudeCode, "/work/p", "s", None)
+        .expect("v1 fixture identity");
     for quality in [Quality::Weak, Quality::None] {
         for guessed in [
             TurnOutcome::Succeeded,
@@ -587,6 +593,7 @@ fn session_ref_is_the_llm_runner_reference_over_the_exact_inputs() {
             let expected = cortexkit_role_llm_runner::session_ref(name, root, "native-1");
             assert_eq!(
                 SessionBinding::new(identity, root, "native-1", None)
+                    .expect("v1 fixture identity")
                     .session_ref
                     .as_str(),
                 expected
@@ -598,8 +605,12 @@ fn session_ref_is_the_llm_runner_reference_over_the_exact_inputs() {
         }
     }
     assert_ne!(
-        SessionBinding::new(HarnessIdentity::Pi, "/work/project/", "n", None).session_ref,
-        SessionBinding::new(HarnessIdentity::Pi, "/work/project", "n", None).session_ref,
+        SessionBinding::new(HarnessIdentity::Pi, "/work/project/", "n", None)
+            .unwrap()
+            .session_ref,
+        SessionBinding::new(HarnessIdentity::Pi, "/work/project", "n", None)
+            .unwrap()
+            .session_ref,
         "a trailing slash names a different session"
     );
     assert!(serde_json::from_str::<SessionRef>("\"0123456789abcdef0123456789abcdef\"").is_ok());
@@ -673,4 +684,61 @@ fn detail_is_a_machine_code_of_at_most_64_characters() {
     ] {
         assert!(Detail::try_from(bad).is_err(), "{bad:?} accepted");
     }
+}
+
+#[test]
+fn v1_harness_mapping_refuses_omp_and_preserves_published_values() {
+    use thalamus_harness::session_events::Harness;
+    assert_eq!(Harness::for_identity(HarnessIdentity::Omp), None);
+    assert_eq!(
+        SessionBinding::new(HarnessIdentity::Omp, "/work/project", "omp-session", None),
+        None
+    );
+    for (identity, harness, name) in [
+        (HarnessIdentity::Opencode, Harness::Opencode, "opencode"),
+        (HarnessIdentity::Pi, Harness::Pi, "pi"),
+        (
+            HarnessIdentity::ClaudeCode,
+            Harness::ClaudeCode,
+            "claude-code",
+        ),
+        (HarnessIdentity::Codex, Harness::Codex, "codex"),
+    ] {
+        assert_eq!(Harness::for_identity(identity), Some(harness));
+        assert_eq!(harness.as_str(), name);
+        let bytes = format!("\"{name}\"");
+        assert_eq!(serde_json::to_string(&harness).unwrap(), bytes);
+        assert_eq!(serde_json::from_str::<Harness>(&bytes).unwrap(), harness);
+    }
+    assert!(serde_json::from_str::<Harness>("\"omp\"").is_err());
+}
+
+#[test]
+fn v1_decoder_refuses_omp_for_every_event_kind() {
+    assert!(!VECTORS.contains("\"omp\""));
+    assert!(!VECTORS.contains("\\\"omp\\\""));
+    let mut tested = BTreeSet::new();
+    for vector in load().vectors {
+        let Some(payload) = vector.payload else {
+            continue;
+        };
+        let kind = vector.kind.unwrap();
+        let decoded = SessionEvent::decode(kind, payload.as_bytes()).unwrap();
+        assert_eq!(decoded.to_bytes(), payload.as_bytes(), "{}", vector.name);
+        let mut changed: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        changed["harness"] = serde_json::json!("omp");
+        assert!(
+            SessionEvent::decode(kind, &serde_json::to_vec(&changed).unwrap()).is_err(),
+            "{} accepted omp",
+            vector.name
+        );
+        tested.insert(kind.as_str());
+    }
+    assert_eq!(
+        tested,
+        EventKind::ALL
+            .into_iter()
+            .map(|kind| kind.as_str())
+            .collect()
+    );
 }

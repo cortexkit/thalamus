@@ -73,7 +73,7 @@ pub(crate) async fn subscribe(
         while let Some(event) = events.next().await {
             match event {
                 Ok(event) => publisher.observe(
-                    &binding,
+                    binding.as_ref(),
                     scope.clone(),
                     agent.clone(),
                     &event,
@@ -246,14 +246,18 @@ impl Publisher {
         });
     }
     /// Mapping and a bounded memory push only: neither SQLite nor the bus runs on a turn.
+    /// A missing v1 binding publishes nothing.
     pub fn observe(
         &self,
-        binding: &SessionBinding,
+        binding: Option<&SessionBinding>,
         scope: Option<crate::management::SessionScope>,
         agent: Option<String>,
         event: &AdapterEvent,
         observed: &Observation,
     ) {
+        let Some(binding) = binding else {
+            return;
+        };
         if let Some(event) = contract::from_adapter_event(binding, event, observed) {
             self.enqueue(Notice::new(&event, agent, scope));
         }

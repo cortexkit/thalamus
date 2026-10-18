@@ -495,8 +495,8 @@ mod tests {
             assert!(serde_json::from_str::<HarnessIdentity>(&format!("\"{name}\"")).is_err());
         }
         assert_eq!(
-            crate::session_events::Harness::from(HarnessIdentity::Omp).as_str(),
-            "omp"
+            crate::session_events::Harness::for_identity(HarnessIdentity::Omp),
+            None
         );
         assert_eq!(crate::agent_data::ref_kind(HarnessIdentity::Omp), None);
     }

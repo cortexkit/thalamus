@@ -27,7 +27,7 @@ async fn main() -> Result<(), Error> {
                     .unwrap_or(0);
                 while injected < requested {
                     publisher.observe(
-                        &binding,
+                        Some(&binding),
                         Some(scope.clone()),
                         Some("agent-a".into()),
                         &event,
