@@ -31,7 +31,6 @@ struct Part {
     mid: &'static str,
     part: u32,
     kind: PartKind,
-    origin: Origin,
     digest: String,
     content: &'static str,
 }
@@ -42,15 +41,9 @@ impl Part {
             mid,
             part,
             kind: kind(PartKind::TEXT),
-            origin: Origin::Person,
             digest: part_digest(content),
             content,
         }
-    }
-
-    fn origin(mut self, origin: Origin) -> Self {
-        self.origin = origin;
-        self
     }
 
     fn new_part(&self) -> NewPart<'_> {
@@ -58,7 +51,6 @@ impl Part {
             mid: self.mid,
             part: self.part,
             kind: &self.kind,
-            origin: &self.origin,
             digest: &self.digest,
             content: self.content,
         }
@@ -123,7 +115,7 @@ fn changed_digest_is_refused_not_retagged() {
 }
 
 #[test]
-fn changed_kind_content_origin_or_lineage_is_refused() {
+fn changed_kind_content_or_lineage_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let ledger = open(dir.path());
     let original = Part::text("m1", 0, "text");
@@ -143,17 +135,7 @@ fn changed_kind_content_origin_or_lineage_is_refused() {
         Err(TagError::ContentChanged { .. })
     ));
 
-    // Origin is per message: a new part of the same message cannot claim another one.
-    let other_origin = Part::text("m1", 1, "more").origin(Origin::Peer);
-    assert!(matches!(
-        assign(&ledger, "s", &other_origin),
-        Err(TagError::OriginChanged {
-            recorded: Origin::Person,
-            offered: Origin::Peer,
-            ..
-        })
-    ));
-
+    // Lineage is per message: a new part of the same message cannot claim another one.
     assert!(matches!(
         ledger.assign("s", "lineage-2", Part::text("m1", 1, "more").new_part()),
         Err(TagError::LineageChanged { .. })
@@ -252,8 +234,8 @@ fn fork_continues_from_parent_high_water() {
     let dir = tempfile::tempdir().unwrap();
     let ledger = open(dir.path());
     let m1 = Part::text("m1", 0, "first");
-    let m2a = Part::text("m2", 0, "second a").origin(Origin::ToolResult);
-    let m2b = Part::text("m2", 1, "second b").origin(Origin::ToolResult);
+    let m2a = Part::text("m2", 0, "second a");
+    let m2b = Part::text("m2", 1, "second b");
     let m3 = Part::text("m3", 0, "third");
     for part in [&m1, &m2a, &m2b, &m3] {
         assign(&ledger, "parent", part).unwrap();
@@ -276,7 +258,7 @@ fn fork_continues_from_parent_high_water() {
             .resolve("child", Tag::new(tag).unwrap(), None)
             .unwrap();
         assert_eq!(resolved.text, part.content);
-        assert_eq!(resolved.row.origin, part.origin);
+        assert_eq!(resolved.row.digest, part.digest);
     }
     assert!(matches!(
         ledger.resolve("child", Tag::new(4).unwrap(), None),
@@ -355,7 +337,7 @@ fn fork_refuses_an_unknown_parent_message_or_an_existing_child() {
 }
 
 #[test]
-fn resolve_returns_exact_bytes_origin_and_digest() {
+fn resolve_returns_exact_bytes_and_digest() {
     let dir = tempfile::tempdir().unwrap();
     let ledger = open(dir.path());
     // Escapes, CRLF, a BOM-like scalar and astral characters must come back as given.
@@ -363,11 +345,13 @@ fn resolve_returns_exact_bytes_origin_and_digest() {
     let mut part = Part::text("m1", 0, "placeholder");
     part.content = content;
     part.digest = part_digest(content);
-    part.origin = Origin::module("reminders").unwrap();
+    part.kind = kind(PartKind::TOOL_RESULT);
     let tag = assign(&ledger, "s", &part).unwrap();
     let resolved = ledger.resolve("s", tag, None).unwrap();
     assert_eq!(resolved.text.as_bytes(), content.as_bytes());
-    assert_eq!(resolved.row.origin, Origin::module("reminders").unwrap());
+    assert_eq!(resolved.row.kind, kind(PartKind::TOOL_RESULT));
+    assert_eq!(resolved.row.mid, "m1");
+    assert_eq!(resolved.row.part, 0);
     assert_eq!(resolved.row.digest, part_digest(content));
     assert_eq!(resolved.row.tag, tag);
     assert_eq!(resolved.len_chars, content.chars().count());
@@ -411,35 +395,57 @@ fn resolve_with_range_counts_unicode_scalars() {
 }
 
 #[test]
-fn side_table_rows_have_the_notification_shape() {
+fn rows_keep_kind_and_digest_and_go_on_the_wire_as_part_and_tag() {
     let dir = tempfile::tempdir().unwrap();
     let ledger = open(dir.path());
-    let mut call = Part::text("m1", 1, "{\"cmd\":\"ls\"}").origin(Origin::Synthetic);
+    let mut call = Part::text("m1", 1, "{\"cmd\":\"ls\"}");
     call.kind = kind(PartKind::TOOL_CALL);
-    let text = Part::text("m1", 0, "running ls").origin(Origin::Synthetic);
+    let text = Part::text("m1", 0, "running ls");
     assign(&ledger, "s", &call).unwrap();
     assign(&ledger, "s", &text).unwrap();
     let rows = ledger.message_rows("s", "m1").unwrap();
-    assert_eq!(rows.iter().map(|row| row.part).collect::<Vec<_>>(), [0, 1]);
-    assert_eq!(number(rows[0].tag), 2);
-    let json = serde_json::to_value(&rows[1]).unwrap();
+    assert_eq!(
+        rows,
+        [
+            TagRow {
+                mid: "m1".into(),
+                part: 0,
+                tag: Tag::new(2).unwrap(),
+                kind: kind(PartKind::TEXT),
+                digest: part_digest("running ls"),
+            },
+            TagRow {
+                mid: "m1".into(),
+                part: 1,
+                tag: Tag::new(1).unwrap(),
+                kind: kind(PartKind::TOOL_CALL),
+                digest: part_digest("{\"cmd\":\"ls\"}"),
+            },
+        ]
+    );
+    let wire: Vec<WireTagRow> = rows.iter().map(TagRow::wire).collect();
+    let json = serde_json::to_value(&wire).unwrap();
     assert_eq!(
         json,
-        serde_json::json!({
-            "mid": "m1",
-            "part": 1,
-            "tag": 1,
-            "kind": "tool_call",
-            "origin": "synthetic",
-            "digest": part_digest("{\"cmd\":\"ls\"}"),
-        })
+        serde_json::json!([{"part": 0, "tag": 2}, {"part": 1, "tag": 1}])
     );
-    assert_eq!(serde_json::from_value::<TagRow>(json).unwrap(), rows[1]);
-    let extra = serde_json::json!({
-        "mid": "m1", "part": 1, "tag": 1, "kind": "text", "origin": "peer",
-        "digest": "d", "text": "smuggled",
-    });
-    assert!(serde_json::from_value::<TagRow>(extra).is_err());
+    assert_eq!(
+        serde_json::from_value::<Vec<WireTagRow>>(json).unwrap(),
+        wire
+    );
+    // The wire row is exactly {part, tag}: anything more is refused, not dropped.
+    for extra in [
+        serde_json::json!({"part": 1, "tag": 1, "mid": "m1"}),
+        serde_json::json!({"part": 1, "tag": 1, "kind": "text"}),
+        serde_json::json!({"part": 1, "tag": 1, "digest": "d"}),
+        serde_json::json!({"part": 1, "tag": 0}),
+        serde_json::json!({"part": 1}),
+    ] {
+        assert!(
+            serde_json::from_value::<WireTagRow>(extra.clone()).is_err(),
+            "{extra} was accepted"
+        );
+    }
     assert!(ledger.message_rows("s", "missing").unwrap().is_empty());
 }
 

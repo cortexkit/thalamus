@@ -16,20 +16,22 @@
 //! - [`render`] produces the canonical `§N§ ` prefix, byte-identical to the Claude
 //!   Code gateway's admission splice. [`strip_model_tags`] removes tags the model
 //!   wrote itself, so a forged tag never reaches a view.
-//! - [`TagRow`] is the per-part side-table row a compaction notification carries:
-//!   `{mid, part, tag, kind, origin, digest}`.
+//! - [`TagRow`] is the ledger's record of one part, `{mid, part, tag, kind, digest}`.
+//!   A compaction notification's side table carries only [`WireTagRow`], `{part, tag}`,
+//!   one per part.
 //!
 //! The crate depends on neither subc nor Magic Context.
 
+mod kind;
 mod ledger;
-mod origin;
 mod tag;
 
 #[cfg(test)]
 mod vector_tests;
 
+pub use kind::{InvalidPartKind, PartKind};
 pub use ledger::{
-    part_digest, ForkOutcome, NewPart, Resolved, TagError, TagLedger, TagRow, MIGRATIONS, NAMESPACE,
+    part_digest, ForkOutcome, NewPart, Resolved, TagError, TagLedger, TagRow, WireTagRow,
+    MIGRATIONS, NAMESPACE,
 };
-pub use origin::{InvalidOrigin, InvalidPartKind, Origin, PartKind};
 pub use tag::{render, render_for_run, strip_model_tags, InvalidTag, Tag};

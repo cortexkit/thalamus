@@ -7,8 +7,8 @@
 //! - one row per session with the highest number it has ever handed out, so a number
 //!   is never reused after a restart, a reset (a new lineage in the same session) or a
 //!   fork, even if every part using it were gone;
-//! - one row per message with its lineage, its origin and its position in the
-//!   session, which decides what a fork keeps;
+//! - one row per message with its lineage and its position in the session, which
+//!   decides what a fork keeps;
 //! - one row per part with its tag, kind, digest and exact text.
 //!
 //! A part's assignment never changes. Offering the same part again with the same
@@ -24,7 +24,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::origin::{Origin, PartKind};
+use crate::kind::PartKind;
 use crate::tag::Tag;
 
 /// The migration namespace for runner tags.
@@ -57,7 +57,6 @@ pub const MIGRATIONS: &[Migration] = &[Migration {
             mid         TEXT NOT NULL,
             ordinal     INTEGER NOT NULL,
             lineage     TEXT NOT NULL,
-            origin      TEXT NOT NULL,
             PRIMARY KEY (session_id, mid),
             UNIQUE (session_id, ordinal)
         );
@@ -95,24 +94,40 @@ pub struct NewPart<'a> {
     /// The part's index within the message.
     pub part: u32,
     pub kind: &'a PartKind,
-    /// The message's origin. Every part of one message must name the same one.
-    pub origin: &'a Origin,
     /// The runner's digest of the part, such as [`part_digest`] of its text.
     pub digest: &'a str,
     /// The part's exact text, kept so [`TagLedger::resolve`] returns these bytes.
     pub content: &'a str,
 }
 
-/// The per-part side-table row a compaction notification carries.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// The ledger's record of one tagged part.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TagRow {
     pub mid: String,
     pub part: u32,
     pub tag: Tag,
     pub kind: PartKind,
-    pub origin: Origin,
     pub digest: String,
+}
+
+impl TagRow {
+    /// The row as a compaction notification's side table carries it.
+    pub fn wire(&self) -> WireTagRow {
+        WireTagRow {
+            part: self.part,
+            tag: self.tag,
+        }
+    }
+}
+
+/// One side-table row of a compaction notification: a part index and its tag. The
+/// notification already groups parts under their message, so the row names no
+/// message, and the part's kind and digest stay in the runner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WireTagRow {
+    pub part: u32,
+    pub tag: Tag,
 }
 
 /// A resolved tag: the part's stored text, or the requested character range of it.
@@ -171,12 +186,6 @@ pub enum TagError {
         mid: String,
         part: u32,
         tag: Tag,
-    },
-    /// The message is recorded with a different origin.
-    OriginChanged {
-        mid: String,
-        recorded: Origin,
-        offered: Origin,
     },
     /// The message is recorded under a different lineage of the session.
     LineageChanged {
@@ -243,14 +252,6 @@ impl fmt::Display for TagError {
             Self::ContentChanged { mid, part, tag } => write!(
                 f,
                 "part {part} of message {mid} is tagged {tag}; same digest offered with different text"
-            ),
-            Self::OriginChanged {
-                mid,
-                recorded,
-                offered,
-            } => write!(
-                f,
-                "message {mid} is recorded from {recorded}; offered from {offered}"
             ),
             Self::LineageChanged {
                 mid,
@@ -319,10 +320,6 @@ fn stored_tag(column: usize, number: i64) -> rusqlite::Result<Tag> {
         .ok_or_else(|| corrupt(column, "tag", &number.to_string()))
 }
 
-fn stored_origin(column: usize, text: &str) -> rusqlite::Result<Origin> {
-    Origin::parse(text).map_err(|_| corrupt(column, "origin", text))
-}
-
 fn stored_kind(column: usize, text: String) -> rusqlite::Result<PartKind> {
     PartKind::new(text.clone()).map_err(|_| corrupt(column, "kind", &text))
 }
@@ -384,17 +381,15 @@ fn byte_span(text: &str, range: &Range<usize>) -> Option<Range<usize>> {
     Some(start..end)
 }
 
-const ROW_COLUMNS: &str = "p.mid, p.part, p.tag, p.kind, m.origin, p.digest";
+const ROW_COLUMNS: &str = "p.mid, p.part, p.tag, p.kind, p.digest";
 
 fn read_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TagRow> {
-    let origin: String = row.get(4)?;
     Ok(TagRow {
         mid: row.get(0)?,
         part: row.get(1)?,
         tag: stored_tag(2, row.get(2)?)?,
         kind: stored_kind(3, row.get(3)?)?,
-        origin: stored_origin(4, &origin)?,
-        digest: row.get(5)?,
+        digest: row.get(4)?,
     })
 }
 
@@ -423,33 +418,24 @@ impl TagLedger {
 
     /// The tag of one part, assigning the session's next number on its first ingest.
     ///
-    /// Idempotent: the same part offered again with the same digest, kind, text,
-    /// origin and lineage answers its existing tag. A different digest, kind or text
-    /// for an assigned part, or a different origin or lineage for a recorded message,
-    /// is refused and nothing changes.
+    /// Idempotent: the same part offered again with the same digest, kind, text and
+    /// lineage answers its existing tag. A different digest, kind or text for an
+    /// assigned part, or a different lineage for a recorded message, is refused and
+    /// nothing changes.
     pub fn assign(&self, session: &str, lineage: &str, part: NewPart<'_>) -> Result<Tag, TagError> {
         require("session", session)?;
         require("lineage", lineage)?;
         require("mid", part.mid)?;
         require("digest", part.digest)?;
         let outcome = self.store.with_conn_fenced(|tx| {
-            let message: Option<(String, String)> = tx
+            let message: Option<String> = tx
                 .query_row(
-                    "SELECT lineage, origin FROM runner_tag_message \
-                     WHERE session_id = ?1 AND mid = ?2",
+                    "SELECT lineage FROM runner_tag_message WHERE session_id = ?1 AND mid = ?2",
                     params![session, part.mid],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    |row| row.get(0),
                 )
                 .optional()?;
-            if let Some((recorded_lineage, recorded_origin)) = &message {
-                let recorded_origin = stored_origin(1, recorded_origin)?;
-                if &recorded_origin != part.origin {
-                    return Ok(Err(TagError::OriginChanged {
-                        mid: part.mid.to_string(),
-                        recorded: recorded_origin,
-                        offered: part.origin.clone(),
-                    }));
-                }
+            if let Some(recorded_lineage) = &message {
                 if recorded_lineage != lineage {
                     return Ok(Err(TagError::LineageChanged {
                         mid: part.mid.to_string(),
@@ -491,15 +477,9 @@ impl TagLedger {
             )?;
             if message.is_none() {
                 tx.execute(
-                    "INSERT INTO runner_tag_message (session_id, mid, ordinal, lineage, origin) \
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![
-                        session,
-                        part.mid,
-                        next_ordinal,
-                        lineage,
-                        part.origin.to_string()
-                    ],
+                    "INSERT INTO runner_tag_message (session_id, mid, ordinal, lineage) \
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![session, part.mid, next_ordinal, lineage],
                 )?;
                 tx.execute(
                     "UPDATE runner_tag_session SET next_ordinal = ?2 WHERE session_id = ?1",
@@ -609,8 +589,8 @@ impl TagLedger {
                 params![child, parent_high, through + 1, parent, through_mid],
             )?;
             tx.execute(
-                "INSERT INTO runner_tag_message (session_id, mid, ordinal, lineage, origin) \
-                 SELECT ?1, mid, ordinal, lineage, origin FROM runner_tag_message \
+                "INSERT INTO runner_tag_message (session_id, mid, ordinal, lineage) \
+                 SELECT ?1, mid, ordinal, lineage FROM runner_tag_message \
                  WHERE session_id = ?2 AND ordinal <= ?3",
                 params![child, parent, through],
             )?;
@@ -637,7 +617,7 @@ impl TagLedger {
     }
 
     /// The exact stored text of a tagged part, or the characters `range` names (by
-    /// Unicode scalar index, end exclusive), with its origin and digest.
+    /// Unicode scalar index, end exclusive), with its kind and digest.
     pub fn resolve(
         &self,
         session: &str,
@@ -656,8 +636,8 @@ impl TagLedger {
                 |row| {
                     Ok((
                         read_row(row)?,
+                        row.get::<_, String>(5)?,
                         row.get::<_, String>(6)?,
-                        row.get::<_, String>(7)?,
                     ))
                 },
             )
@@ -692,12 +672,12 @@ impl TagLedger {
         })
     }
 
-    /// The side-table rows of one message, in part order.
+    /// The ledger rows of one message, in part order. [`TagRow::wire`] gives each
+    /// one as a notification side table carries it.
     pub fn message_rows(&self, session: &str, mid: &str) -> Result<Vec<TagRow>, TagError> {
         Ok(self.store.with_read(|conn| {
             let mut statement = conn.prepare(&format!(
-                "SELECT {ROW_COLUMNS} FROM runner_tag_part p JOIN runner_tag_message m \
-                   ON m.session_id = p.session_id AND m.mid = p.mid \
+                "SELECT {ROW_COLUMNS} FROM runner_tag_part p \
                  WHERE p.session_id = ?1 AND p.mid = ?2 ORDER BY p.part"
             ))?;
             let rows = statement.query_map(params![session, mid], read_row)?;
