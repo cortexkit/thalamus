@@ -4,11 +4,12 @@
 //! agent's execution scope.
 
 use std::{io, sync::Arc, time::Duration};
-use thalamus_harness::mcp_front::{CallId, CallOwners, Config, Execution, McpFront};
+use thalamus_harness::mcp_front::{CallId, CallOwners, Config, McpFront};
 use uuid::Uuid;
 
 pub use thalamus_harness::mcp_front::{
-    AgentRef, ToolCarrier, ToolDefinition, ToolError, DEFAULT_ATTRIBUTION_WAIT,
+    AgentRef, ToolCarrier, ToolDefinition, ToolError, DEADLINE_EXCEEDED, DEFAULT_ATTRIBUTION_WAIT,
+    DEFAULT_CALL_DEADLINE, OWNER_UNAVAILABLE,
 };
 
 /// A non-blocking lookup of the owner recorded from an assistant's tool-use frame.
@@ -52,7 +53,7 @@ impl McpServer {
                 session_id: Uuid::new_v4().to_string(),
                 metadata_key: "claudecode/toolUseId",
                 call_id: CallId::Attribution,
-                execution: Execution::Inline,
+                call_deadline: DEFAULT_CALL_DEADLINE,
                 attribution_wait,
                 valid_tool_name: |name| !name.is_empty(),
                 server_name: "thalamus",

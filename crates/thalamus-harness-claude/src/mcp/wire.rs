@@ -85,29 +85,54 @@ async fn wire_characterization() {
     }
     let mut captured = BTreeMap::new();
     for (label, req) in cases {
-        let (status, headers, body) = request(&server, req).await;
-        let headers: BTreeMap<_, _> = headers
-            .iter()
-            .map(|(name, value)| {
-                let value = match name.as_str() {
-                    "date" => {
-                        assert!(value.to_str().unwrap().ends_with(" GMT"));
-                        "<http-date>"
-                    }
-                    "mcp-session-id" => {
-                        assert!(!value.is_empty());
-                        "<session>"
-                    }
-                    _ => value.to_str().unwrap(),
-                };
-                (name.as_str().to_owned(), value.to_owned())
-            })
-            .collect();
-        captured.insert(label, json!({"status":status.as_u16(), "headers":headers, "body":String::from_utf8(body.to_vec()).unwrap()}));
+        captured.insert(label, snapshot(request(&server, req).await));
     }
-    let captured = serde_json::to_string_pretty(&captured).unwrap() + "\n";
+    // Calls now isolate owner panics and enforce catalog-derived execution deadlines.
+    // These named failures replace a dropped connection or an indefinitely pending call.
+    use thalamus_harness::mcp_front::test_support::{ControlledCarrier, Reply};
+    for (label, reply) in [
+        ("call-panic", Reply::Panic),
+        ("call-owner-down", Reply::OwnerDown),
+        ("call-deadline", Reply::Pending),
+    ] {
+        let carrier = ControlledCarrier::new(Some(Duration::from_millis(20)), reply);
+        let failure = McpServer::bind(catalog(), owners.clone(), carrier, Duration::ZERO)
+            .await
+            .unwrap();
+        captured.insert(
+            label.into(),
+            snapshot(
+                request(
+                    &failure,
+                    post(&failure, "tools/call", call("known", "wire")),
+                )
+                .await,
+            ),
+        );
+    }
     assert_eq!(
-        serde_json::from_str::<Value>(&captured).unwrap(),
+        serde_json::to_value(captured).unwrap(),
         serde_json::from_str::<Value>(include_str!("wire.json")).unwrap()
     );
+}
+
+fn snapshot((status, headers, body): (StatusCode, hyper::HeaderMap, Bytes)) -> Value {
+    let headers: BTreeMap<_, _> = headers
+        .iter()
+        .map(|(name, value)| {
+            let value = match name.as_str() {
+                "date" => {
+                    assert!(value.to_str().unwrap().ends_with(" GMT"));
+                    "<http-date>"
+                }
+                "mcp-session-id" => {
+                    assert!(!value.is_empty());
+                    "<session>"
+                }
+                _ => value.to_str().unwrap(),
+            };
+            (name.as_str().to_owned(), value.to_owned())
+        })
+        .collect();
+    json!({"status":status.as_u16(), "headers":headers, "body":String::from_utf8(body.to_vec()).unwrap()})
 }

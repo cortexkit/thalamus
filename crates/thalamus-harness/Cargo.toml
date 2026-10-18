@@ -27,5 +27,6 @@ tokio = { workspace = true, features = ["net", "time", "macros", "rt"] }
 tokio-stream = { workspace = true }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 cortexkit-role-agent-data = { workspace = true, features = ["test-vectors"] }
 tempfile = { workspace = true }

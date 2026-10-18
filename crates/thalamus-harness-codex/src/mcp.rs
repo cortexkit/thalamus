@@ -4,15 +4,13 @@
 
 use crate::config::ToolFrontBinding;
 use std::{io, sync::Arc, time::Duration};
-use thalamus_harness::mcp_front::{CallId, CallOwners, Config, Execution, McpFront};
+use thalamus_harness::mcp_front::{CallId, CallOwners, Config, McpFront};
 
 pub use thalamus_harness::mcp_front::{
     AgentRef, RequestCounts, ToolCarrier, ToolDefinition, ToolError, DEADLINE_EXCEEDED,
-    DEFAULT_ATTRIBUTION_WAIT, OWNER_UNAVAILABLE, UNATTRIBUTABLE,
+    DEFAULT_ATTRIBUTION_WAIT, DEFAULT_CALL_DEADLINE, OWNER_UNAVAILABLE, UNATTRIBUTABLE,
 };
 
-/// The per-call deadline used when the module declares none.
-pub const DEFAULT_CALL_DEADLINE: Duration = Duration::from_secs(60);
 /// The `[mcp_servers.<name>]` key Codex registers under namespace `mcp__thalamus`.
 pub const SERVER_NAME: &str = "thalamus";
 
@@ -28,7 +26,7 @@ impl CallOwners for Owners {
     }
 }
 
-/// Bounds for thread registration and one call's execution.
+/// Bounds for thread registration and the fallback call budget when the carrier declares none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
     pub attribution_wait: Duration,
@@ -66,7 +64,7 @@ impl McpServer {
                 session_id: random_hex(),
                 metadata_key: "threadId",
                 call_id: CallId::Sequence,
-                execution: Execution::Bounded(limits.call_deadline),
+                call_deadline: limits.call_deadline,
                 attribution_wait: limits.attribution_wait,
                 valid_tool_name: crate::config::valid_tool_name,
                 server_name: SERVER_NAME,
@@ -86,7 +84,8 @@ impl McpServer {
     pub fn request_counts(&self) -> Arc<RequestCounts> {
         self.front.request_counts()
     }
-    /// Private Codex configuration, with a client timeout beyond the front's own bounds.
+    /// Private Codex configuration, with a client timeout beyond the configured bounds.
+    /// A carrier with larger declared budgets must be paired with limits that cover them.
     pub fn binding(&self) -> ToolFrontBinding {
         let front_bound = (self.limits.attribution_wait + self.limits.call_deadline).as_secs() + 5;
         ToolFrontBinding {

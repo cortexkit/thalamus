@@ -571,3 +571,6 @@ mod live_tests;
 
 #[path = "wire.rs"]
 mod wire;
+
+#[path = "security.rs"]
+mod security;

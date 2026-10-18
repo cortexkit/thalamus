@@ -191,6 +191,17 @@ impl mcp::ToolUseOwners for Carrier {
 }
 #[async_trait]
 impl mcp::ToolCarrier for Carrier {
+    fn call_deadline(&self, name: &str, args: &Value) -> Option<Duration> {
+        let lane = self.lane.as_ref()?;
+        let catalog = lane.catalog();
+        let tool = catalog["tools"]
+            .as_array()?
+            .iter()
+            .find(|t| t["name"] == name)?;
+        let tool = serde_json::from_value(tool.clone()).ok()?;
+        Some(Duration::from_millis(lane.deadline(&tool, args)))
+    }
+
     async fn execute(
         &self,
         owner: mcp::AgentRef,

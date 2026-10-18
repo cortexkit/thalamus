@@ -392,6 +392,70 @@ async fn mcp_front_forwards_native_tool_id_and_worker_scope() {
     f.close(&s).await;
 }
 
+#[tokio::test]
+async fn mcp_carrier_uses_the_frozen_lane_reply_budget() {
+    use crate::native_tools::{OpenedRoute, Outcome, Provider, Route};
+    struct Catalog;
+    #[async_trait]
+    impl Route for Catalog {
+        async fn request(&self, body: Value, _: Duration) -> Result<Value, Outcome> {
+            assert_eq!(body["name"], "tool.catalog");
+            let mut catalog = crate::native_tools::tests::catalog(7);
+            for tool in catalog["tools"].as_array_mut().unwrap() {
+                match tool["name"].as_str().unwrap() {
+                    "edit" => tool["reply"]["max_ms"] = json!(300_000),
+                    "write" => {
+                        tool.as_object_mut().unwrap().remove("reply");
+                    }
+                    _ => {}
+                }
+            }
+            Ok(catalog)
+        }
+        async fn close(&self) {}
+    }
+    #[async_trait]
+    impl Provider for Catalog {
+        async fn open(
+            &self,
+            _: Option<&str>,
+            _: Option<&SessionScope>,
+        ) -> Result<OpenedRoute, Outcome> {
+            Ok(OpenedRoute {
+                route: Arc::new(Catalog),
+                pushes: tokio::sync::mpsc::channel(1).1,
+            })
+        }
+    }
+    let f = Fixture::new();
+    let lane = crate::native_tools::Lane::freeze(
+        Arc::new(Catalog),
+        f.ledger.clone(),
+        crate::native_tools::tests::scope(),
+    )
+    .await
+    .unwrap();
+    let carrier = Carrier {
+        lane: Some(lane),
+        ..Default::default()
+    };
+    for (name, millis) in [("read", 7), ("edit", 300_000), ("write", 120_000)] {
+        assert_eq!(
+            mcp::ToolCarrier::call_deadline(&carrier, name, &json!({})),
+            Some(Duration::from_millis(millis)),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        mcp::ToolCarrier::call_deadline(&carrier, "absent", &json!({})),
+        None
+    );
+    assert_eq!(
+        mcp::ToolCarrier::call_deadline(&Carrier::default(), "read", &json!({})),
+        None
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires THALAMUS_CLAUDE_BIN (Claude Code 2.1.291) and local Node; loopback fake provider only"]
 async fn real_claude_module_session() {

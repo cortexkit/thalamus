@@ -24,6 +24,7 @@ tokio-stream = { workspace = true, features = ["sync"] }
 uuid = { version = "1", features = ["v4", "v5", "serde"] }
 
 [dev-dependencies]
+thalamus-harness = { path = "../thalamus-harness", features = ["test-support"] }
 cortexkit-store = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util", "rt-multi-thread"] }

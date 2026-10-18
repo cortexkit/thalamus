@@ -21,8 +21,18 @@ use std::{
 use subtle::ConstantTimeEq;
 use tokio::{net::TcpListener, task::JoinSet, time::Instant};
 
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
+
+#[cfg(test)]
+mod tests;
+
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 const OWNER_POLL: Duration = Duration::from_millis(5);
+/// Last-resort execution budget when neither the carrier nor its caller supplies one.
+pub const DEFAULT_CALL_DEADLINE: Duration = Duration::from_secs(120);
+/// Bounds uploads, including bodies consumed only to deliver a refusal reliably.
+pub const BODY_READ_DEADLINE: Duration = Duration::from_secs(2);
 pub const DEFAULT_ATTRIBUTION_WAIT: Duration = Duration::from_secs(1);
 pub const OWNER_UNAVAILABLE: &str = "tool_owner_unavailable";
 pub const DEADLINE_EXCEEDED: &str = "tool_deadline_exceeded";
@@ -40,6 +50,12 @@ pub trait CallOwners: Send + Sync {
 /// Executes a call under its runner-supplied scope. The adapter chooses the call-key policy.
 #[async_trait]
 pub trait ToolCarrier: Send + Sync {
+    /// Effective tool reply budget, calculated from the frozen catalog and call arguments.
+    /// `None` uses the front's configured fallback; a declared budget is never clamped to it.
+    fn call_deadline(&self, _name: &str, _args: &Value) -> Option<Duration> {
+        None
+    }
+
     async fn execute(
         &self,
         owner: AgentRef,
@@ -69,19 +85,13 @@ pub enum CallId {
     Sequence,
 }
 
-/// Legacy adapters can execute inline; bounded calls isolate owner panics and cancellation.
-pub enum Execution {
-    Inline,
-    Bounded(Duration),
-}
-
 /// Only adapter policy belongs here; HTTP admission and JSON-RPC encoding are shared.
 pub struct Config {
     pub authorization: String,
     pub session_id: String,
     pub metadata_key: &'static str,
     pub call_id: CallId,
-    pub execution: Execution,
+    pub call_deadline: Duration,
     pub attribution_wait: Duration,
     pub valid_tool_name: fn(&str) -> bool,
     pub server_name: &'static str,
@@ -141,7 +151,7 @@ impl McpFront {
                 ));
             }
         }
-        if matches!(config.execution, Execution::Bounded(deadline) if deadline.is_zero()) {
+        if config.call_deadline.is_zero() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "call deadline must be positive",
@@ -227,7 +237,15 @@ impl Drop for McpFront {
 
 impl Front {
     async fn handle(&self, req: Request<Incoming>) -> Response<Full<Bytes>> {
-        let mut auth = req.headers().get_all("authorization").iter();
+        let (parts, body) = req.into_parts();
+        // macOS can reset a connection closed with unread upload data, hiding the
+        // refusal from the client. Consume a bounded body before any admission reply.
+        let body = tokio::time::timeout(
+            BODY_READ_DEADLINE,
+            Limited::new(body, MAX_BODY_BYTES).collect(),
+        )
+        .await;
+        let mut auth = parts.headers.get_all("authorization").iter();
         let authorized = auth
             .next()
             .is_some_and(|h| bool::from(h.as_bytes().ct_eq(self.config.authorization.as_bytes())))
@@ -244,28 +262,26 @@ impl Front {
                 Bytes::from_static(b"unauthorized"),
             );
         }
-        if req.uri().path() != "/mcp" {
+        if parts.uri.path() != "/mcp" {
             return response(StatusCode::NOT_FOUND, Bytes::new());
         }
-        if req.method() != Method::POST {
+        if parts.method != Method::POST {
             // No unsolicited notifications are sent, so there is no GET SSE stream.
             let mut reply = response(StatusCode::METHOD_NOT_ALLOWED, Bytes::new());
             reply.headers_mut().insert("allow", "POST".parse().unwrap());
             return reply;
         }
-        if req
-            .headers()
+        if parts
+            .headers
             .get("mcp-session-id")
             .is_some_and(|sid| sid.as_bytes() != self.config.session_id.as_bytes())
         {
             return response(StatusCode::NOT_FOUND, Bytes::new());
         }
-        let body = match Limited::new(req.into_body(), MAX_BODY_BYTES)
-            .collect()
-            .await
-        {
-            Ok(body) => body.to_bytes(),
-            Err(_) => return response(StatusCode::PAYLOAD_TOO_LARGE, Bytes::new()),
+        let body = match body {
+            Ok(Ok(body)) => body.to_bytes(),
+            Ok(Err(_)) => return response(StatusCode::PAYLOAD_TOO_LARGE, Bytes::new()),
+            Err(_) => return response(StatusCode::REQUEST_TIMEOUT, Bytes::new()),
         };
         let message: Value = match serde_json::from_slice(&body) {
             Ok(message) => message,
@@ -363,34 +379,27 @@ impl Front {
                 self.calls.fetch_add(1, Ordering::Relaxed)
             ),
         };
-        let outcome = match self.config.execution {
-            Execution::Inline => self.carrier.execute(owner, name, &call_id, args).await,
-            Execution::Bounded(deadline) => {
-                let carrier = self.carrier.clone();
-                let tool = name.to_owned();
-                let mut task =
-                    tokio::spawn(
-                        async move { carrier.execute(owner, &tool, &call_id, args).await },
-                    );
-                match tokio::time::timeout(deadline, &mut task).await {
-                    Ok(Ok(outcome)) => outcome,
-                    Ok(Err(_)) => return tool_error(id, OWNER_UNAVAILABLE, name),
-                    Err(_) => {
-                        task.abort();
-                        return tool_error(id, DEADLINE_EXCEEDED, name);
-                    }
-                }
-            }
+        let deadline = self
+            .carrier
+            .call_deadline(name, &args)
+            .unwrap_or(self.config.call_deadline);
+        let carrier = self.carrier.clone();
+        let tool = name.to_owned();
+        // Dropping the connection or timing out must also cancel the scoped work.
+        // JoinSet aborts its children on drop, unlike a detached JoinHandle.
+        let mut calls = JoinSet::new();
+        calls.spawn(async move { carrier.execute(owner, &tool, &call_id, args).await });
+        let outcome = match tokio::time::timeout(deadline, calls.join_next()).await {
+            Ok(Some(Ok(outcome))) => outcome,
+            Ok(_) => return tool_error(id, OWNER_UNAVAILABLE, name),
+            Err(_) => return tool_error(id, DEADLINE_EXCEEDED, name),
         };
         match outcome {
             Ok(result) => rpc_result(
                 id,
                 json!({"content": [{"type": "text", "text": result.to_string()}], "isError": false}),
             ),
-            Err(error)
-                if matches!(self.config.execution, Execution::Bounded(_))
-                    && error.code == OWNER_UNAVAILABLE =>
-            {
+            Err(error) if error.code == OWNER_UNAVAILABLE => {
                 tool_error(id, OWNER_UNAVAILABLE, &format!("{name}: {}", error.message))
             }
             Err(error) => tool_error(id, &error.code, &error.message),

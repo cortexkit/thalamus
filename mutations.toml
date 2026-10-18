@@ -2954,6 +2954,70 @@ expect_message = "initialize"
 timeout_s = 60
 
 [[control]]
+id = "shared-mcp-read-before-refuse-both-adapters"
+guards = "Both adapters consume bounded uploads before refusing authentication, so closing the connection cannot hide a refusal behind a reset."
+file = "crates/thalamus-harness/src/mcp_front.rs"
+old = "let (parts, body) = req.into_parts();"
+new = '''let (parts, body) = req.into_parts();
+        if parts.headers.get("authorization").is_none_or(|h| !bool::from(h.as_bytes().ct_eq(self.config.authorization.as_bytes()))) {
+            return response(StatusCode::UNAUTHORIZED, Bytes::from_static(b"unauthorized")); // NON-VACUITY BREAK: refuse with unread upload data.
+        }'''
+test_file = "crates/thalamus-harness-claude/src/mcp/security.rs"
+runner = "command"
+command = ["cargo", "test", "--locked", "-p", "thalamus-harness-claude", "-p", "thalamus-harness-codex", "--lib", "--no-fail-fast", "{test}", "--", "--exact"]
+test_count_pattern = "running {count} test"
+expect_red = ["mcp::tests::security::refusals_read_the_upload_before_answering"]
+expect_message = "refused before upload was read"
+timeout_s = 60
+
+[[control]]
+id = "shared-mcp-refusal-no-reset-on-macos"
+guards = "Full uploads to either MCP adapter receive their refusal before connection close, without macOS resetting unread data."
+file = "crates/thalamus-harness/src/mcp_front.rs"
+old = "let (parts, body) = req.into_parts();"
+new = '''let (parts, body) = req.into_parts();
+        if parts.headers.get("authorization").is_none_or(|h| !bool::from(h.as_bytes().ct_eq(self.config.authorization.as_bytes()))) {
+            return response(StatusCode::UNAUTHORIZED, Bytes::from_static(b"unauthorized")); // NON-VACUITY BREAK: refuse with unread upload data.
+        }'''
+test_file = "crates/thalamus-harness-claude/src/mcp/security.rs"
+runner = "command"
+command = ["cargo", "test", "--locked", "-p", "thalamus-harness-claude", "-p", "thalamus-harness-codex", "--lib", "--no-fail-fast", "{test}", "--", "--exact"]
+test_count_pattern = "running {count} test"
+expect_red = ["mcp::tests::security::macos_refusals_survive_connection_close_without_reset"]
+platforms = ["macos"]
+timeout_s = 60
+
+[[control]]
+id = "claude-mcp-declared-reply-budget"
+guards = "The Claude module carrier uses the frozen Lane's reply-budget calculation instead of imposing a fixed timeout on declared tools."
+file = "crates/thalamus-harness-module/src/claude.rs"
+old = "Some(Duration::from_millis(lane.deadline(&tool, args)))"
+new = "Some({ let _ = lane.deadline(&tool, args); Duration::from_secs(120) }) // NON-VACUITY BREAK: discard the declared reply budget."
+test_file = "crates/thalamus-harness-module/src/claude_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["claude::tests::mcp_carrier_uses_the_frozen_lane_reply_budget"]
+expect_message = "read"
+select = "expected"
+timeout_s = 60
+
+[[control]]
+id = "claude-mcp-call-deadline"
+guards = "Claude tool calls stop at the carrier's declared reply budget rather than running indefinitely."
+file = "crates/thalamus-harness/src/mcp_front.rs"
+old = "let outcome = match tokio::time::timeout(deadline, calls.join_next()).await {"
+new = "let outcome = match tokio::time::timeout(Duration::from_secs(3600), calls.join_next()).await { // NON-VACUITY BREAK: ignore the declared deadline."
+test_file = "crates/thalamus-harness-claude/src/mcp/security.rs"
+runner = "cargo"
+package = "thalamus-harness-claude"
+target = "--lib"
+expect_red = ["mcp::tests::security::declared_deadline_stops_a_claude_call"]
+expect_message = "Claude call lost its declared deadline"
+select = "expected"
+timeout_s = 60
+
+[[control]]
 id = "claude-mcp-unknown-owner-refused"
 guards = "A tool-use id still unknown after the attribution deadline must never execute under the head's scope"
 file = "crates/thalamus-harness/src/mcp_front.rs"
