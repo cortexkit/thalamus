@@ -40,7 +40,7 @@ exceptions included, into an abort. The extension registers:
 | `magic-context.mjs` | Loads MC's Pi adapter from the binding, binds context messages to journal entries, runs the pass, fallback and completion rules. |
 | `mc-relay.mjs` | MC calls over the module's relay endpoint; byte-identical to the OpenCode plugin's (a test enforces it). |
 | `journal.mjs` | The one journal owner per session behind MC's `reloadSession`; refuses an incomplete compaction and restores the leaf when Pi's write fails. |
-| `mc-material.mjs` | The system strings and sent tools of the request body Pi hands to `before_provider_request` (`openai-completions` only). |
+| `mc-material.mjs` | Exact system strings from every Pi 1.3.0 built-in API payload; complete sent-tool material remains `openai-completions` only. |
 | `mc-host-facts.mjs` | The `provider_response` facts MC's Pi adapter accepts, from Pi's own events. System prompts use the receipt-free prepare/check API, never host facts. |
 | `mc-marker.mjs` | When the extension may ask MC to move Pi's native compaction boundary, and with what. |
 | `check.mjs` | Syntax check of every file. |
@@ -49,6 +49,8 @@ exceptions included, into an abort. The extension registers:
 | `test/live.py` | Local-only test with real Pi 1.3.0, the probes' mock provider and a fake module. |
 | `test/fixtures/sabotage.mjs` | Test-only extension the live test loads first to make the bridge's own code throw. |
 | `test/fixtures/pi-1.3.0-request.json` | Two model steps recorded from real Pi 1.3.0 and the mock provider: `context`, the `before_provider_request` body (identical to what the provider received) and `message_end`. |
+
+System-prompt extraction follows each provider's Pi 1.3.0 payload shape; the source map and field paths are listed in `docs/harness-bridge-protocol.md`. Magic Context accepts only one exact system string, so separate text blocks remain separate and a multi-block request is refused rather than joined. Only `openai-completions` exposes complete tool definitions for the native compaction marker; other APIs return system text without tool data, so their requests cannot advance Pi's native compaction marker.
 
 ## Verification
 

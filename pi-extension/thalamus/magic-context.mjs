@@ -264,8 +264,8 @@ export function piMagicContextLane(adapter, journal, { pi, report = () => {}, no
     },
     checkSystemPrompt(sessionId, payload, ctx) {
       const material = requestMaterial(ctx?.model?.api, payload);
-      // Pi's supported provider emits exactly one system/developer string. Do not join parts:
-      // separators would invent bytes the provider never received and could hide a mismatch.
+      // Magic Context accepts one system string here. Keep provider blocks separate: joining
+      // them would invent bytes the provider never received and could hide a mismatch.
       if (!material || material.system.length !== 1) throw failure("system_prompt_unavailable");
       return serial(async () => {
         let checked;

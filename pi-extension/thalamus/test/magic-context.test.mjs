@@ -751,6 +751,170 @@ test("the request material is the recorded body's system strings and exactly the
   assert.equal(requestMaterial("openai-completions", { ...payload, tools: [{ type: "function" }] }), undefined);
 });
 
+test("Pi 1.3.0 provider payloads preserve their exact system strings", () => {
+  // These request bodies mirror the provider parameters built by @earendil-works/pi-ai@1.3.0.
+  // `system` contains separate strings, never a joined approximation of provider blocks.
+  const cases = [
+    {
+      // Mirrors buildParams' request envelope and convertMessages' system/developer messages
+      // (openai-completions.js:568-610, 913-925).
+      api: "openai-completions",
+      single: { model: "m", messages: [{ role: "system", content: "managed" }], stream: true },
+      multiple: { model: "m", messages: [{ role: "system", content: "first" }, { role: "system", content: "second" }], stream: true },
+      missing: { model: "m", messages: [{ role: "user", content: "hello" }], stream: true },
+      expectedMultiple: ["first", "second"],
+      expectedMissing: [],
+    },
+    {
+      // Mirrors the input array from buildParams and convertResponsesMessages
+      // (openai-responses.js:239-263; openai-responses-shared.js:123-145).
+      api: "openai-responses",
+      single: { model: "m", input: [{ role: "developer", content: "managed" }], stream: true },
+      multiple: { model: "m", input: [{ role: "developer", content: "first" }, { role: "developer", content: "second" }], stream: true },
+      missing: { model: "m", input: [{ role: "user", content: [{ type: "input_text", text: "hello" }] }], stream: true },
+      expectedMultiple: ["first", "second"],
+      expectedMissing: [],
+    },
+    {
+      // Mirrors Azure's input array and the shared system-message converter
+      // (azure-openai-responses.js:133-153; openai-responses-shared.js:123-145).
+      api: "azure-openai-responses",
+      single: { model: "deployment", input: [{ role: "system", content: "managed" }], stream: true },
+      multiple: { model: "deployment", input: [{ role: "system", content: "first" }, { role: "system", content: "second" }], stream: true },
+      missing: { model: "deployment", input: [{ role: "user", content: [{ type: "input_text", text: "hello" }] }], stream: true },
+      expectedMultiple: ["first", "second"],
+      expectedMissing: [],
+    },
+    {
+      // Covers the initial `instructions` field and later input-item updates
+      // (openai-codex-responses.js:374-400; openai-responses-shared.js:123-145).
+      api: "openai-codex-responses",
+      single: { model: "m", instructions: "managed", input: [{ role: "user", content: "hello" }], stream: true },
+      multiple: { model: "m", instructions: "first", input: [{ role: "developer", content: "second" }], stream: true },
+      missing: { model: "m", instructions: "You are a helpful assistant.", input: [{ role: "user", content: "hello" }], stream: true },
+      expectedMultiple: ["first", "second"],
+      expectedMissing: ["You are a helpful assistant."],
+    },
+    {
+      // Covers OAuth's separate system blocks and later system-update messages
+      // (anthropic-messages.js:893-900, 923-955, 1050-1086).
+      api: "anthropic-messages",
+      single: { model: "m", system: [{ type: "text", text: "managed" }], messages: [], stream: true },
+      multiple: {
+        model: "m",
+        system: [{ type: "text", text: "Claude Code identity" }, { type: "text", text: "managed" }],
+        messages: [{ role: "system", content: [{ type: "text", text: "later update" }, { type: "tool_addition", tool: {} }] }],
+        stream: true,
+      },
+      missing: { model: "m", messages: [], stream: true },
+      expectedMultiple: ["Claude Code identity", "managed", "later update"],
+      expectedMissing: [],
+    },
+    {
+      // bedrock-converse-stream.js:144-150, 706-716. The optional cache point is not prompt text.
+      api: "bedrock-converse-stream",
+      single: { modelId: "m", system: [{ text: "managed" }], messages: [] },
+      multiple: { modelId: "m", system: [{ text: "managed" }, { cachePoint: { type: "default" } }], messages: [] },
+      missing: { modelId: "m", system: undefined, messages: [] },
+      expectedMultiple: ["managed"],
+      expectedMissing: [],
+    },
+    {
+      // google-generative-ai.js:285-335. Pi passes a scalar `config.systemInstruction`.
+      api: "google-generative-ai",
+      single: { model: "m", contents: [], config: { systemInstruction: "managed" } },
+      multiple: { model: "m", contents: [], config: { systemInstruction: "first\n\nsecond" } },
+      missing: { model: "m", contents: [], config: {} },
+      expectedMultiple: ["first\n\nsecond"],
+      expectedMissing: [],
+    },
+    {
+      // google-vertex.js:355-405 uses the same scalar `config.systemInstruction` shape.
+      api: "google-vertex",
+      single: { model: "m", contents: [], config: { systemInstruction: "managed" } },
+      multiple: { model: "m", contents: [], config: { systemInstruction: "first\n\nsecond" } },
+      missing: { model: "m", contents: [], config: {} },
+      expectedMultiple: ["first\n\nsecond"],
+      expectedMissing: [],
+    },
+    {
+      // Mirrors the system-role strings in Mistral's outgoing messages
+      // (mistral-conversations.js:378-399, 627-635).
+      api: "mistral-conversations",
+      single: { model: "m", stream: true, messages: [{ role: "system", content: "managed" }] },
+      multiple: { model: "m", stream: true, messages: [{ role: "system", content: "first" }, { role: "system", content: "second" }] },
+      missing: { model: "m", stream: true, messages: [{ role: "user", content: "hello" }] },
+      expectedMultiple: ["first", "second"],
+      expectedMissing: [],
+    },
+    {
+      // pi-messages.js:254-279; types.d.ts:340-355 defines raw system content as a string or TextContent[].
+      api: "pi-messages",
+      single: { model: "m", context: { messages: [{ role: "system", content: "managed", timestamp: 1 }] }, options: {} },
+      multiple: { model: "m", context: { messages: [{ role: "system", content: [{ type: "text", text: "first" }, { type: "text", text: "second" }], timestamp: 1 }] }, options: {} },
+      missing: { model: "m", context: { messages: [{ role: "user", content: "hello", timestamp: 1 }] }, options: {} },
+      expectedMultiple: ["first", "second"],
+      expectedMissing: [],
+    },
+  ];
+
+  for (const row of cases) {
+    assert.deepEqual(requestMaterial(row.api, row.single)?.system, ["managed"], `${row.api}: single system string`);
+    assert.deepEqual(requestMaterial(row.api, row.multiple)?.system, row.expectedMultiple, `${row.api}: multi-part or scalar system bytes`);
+    assert.deepEqual(requestMaterial(row.api, row.missing)?.system, row.expectedMissing, `${row.api}: missing system`);
+    if (row.api !== "openai-completions") {
+      const material = requestMaterial(row.api, row.single);
+      assert.deepEqual(Object.keys(material), ["system"], `${row.api}: tool material remains unknown`);
+      assert.equal(completeMaterial(material), false, `${row.api}: unknown tool schemas cannot authorize a marker`);
+    }
+  }
+  assert.equal(requestMaterial("pi-messages", {
+    model: "m", context: { messages: [{ role: "system", content: "base", sections: { magic_context: "managed" }, timestamp: 1 }] }, options: {},
+  }), undefined, "raw structured sections do not reveal the rendered system bytes");
+  for (const api of ["unknown-provider-api", "toString", "__proto__"]) {
+    assert.equal(requestMaterial(api, { system: "must not be read" }), undefined, `${api}: unknown API must remain unavailable`);
+  }
+});
+
+test("Google system instruction comes from Pi's nested config field", () => {
+  const payload = { model: "m", contents: [], config: { systemInstruction: "exact managed bytes" } };
+  assert.deepEqual(requestMaterial("google-generative-ai", payload), { system: ["exact managed bytes"] }, "Google's configured instruction was not read");
+  assert.deepEqual(requestMaterial("google-vertex", payload), { system: ["exact managed bytes"] }, "Vertex's configured instruction was not read");
+  assert.deepEqual(requestMaterial("google-generative-ai", { model: "m", contents: [], config: {}, systemInstruction: "wrong field" }), { system: [] });
+  assert.equal(requestMaterial("google-generative-ai", { model: "m", contents: [], config: { systemInstruction: { parts: [{ text: "one" }, { text: "two" }] } } }), undefined, "a non-Pi multi-part shape must not be flattened");
+});
+
+test("Anthropic text blocks remain separate in the provider payload", () => {
+  const payload = {
+    model: "m",
+    system: [{ type: "text", text: "first exact block" }, { type: "text", text: "second exact block" }],
+    messages: [],
+    stream: true,
+  };
+  assert.deepEqual(requestMaterial("anthropic-messages", payload)?.system, ["first exact block", "second exact block"], "Anthropic text blocks were joined or reordered");
+});
+
+test("the final prompt check refuses separate provider system blocks without joining them", async () => {
+  const checks = [];
+  const adapter = {
+    systemPrompt: async () => ({}),
+    checkSystemPrompt: async (input) => { checks.push(input); return { managed: true }; },
+    clearSystemPrompt() {},
+    run: async () => ({}),
+    isFallbackAdmissible: async () => false,
+    completeRequest: async () => {},
+    receipt: () => undefined,
+    onSessionDeleted: async () => {},
+    dispose: async () => {},
+  };
+  const multiBlockSession = `${SESSION}-multi-block`;
+  const lane = piMagicContextLane(adapter, {}, { pi: {} });
+  const payload = { model: "m", system: [{ type: "text", text: "first" }, { type: "text", text: "second" }], messages: [] };
+  assert.throws(() => lane.checkSystemPrompt(multiBlockSession, payload, { model: { api: "anthropic-messages" } }),
+    (error) => error.code === "system_prompt_unavailable");
+  assert.deepEqual(checks, [], "Magic Context must receive one unmodified string or no check at all");
+});
+
 test("unobserved_tools names exactly the sent tools whose definition cannot be counted", () => {
   const { payload } = RECORDED.steps[0].before_provider_request;
   // Pi sends a grammar-constrained tool as `custom` (pi-ai openai-completions.js:1133-1150) and

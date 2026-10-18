@@ -10278,6 +10278,41 @@ expect_red = ["the final provider system bytes are checked after a later byte ch
 timeout_s = 30
 
 [[control]]
+id = "pi-mc-google-system-field"
+guards = "Google provider material reads Pi 1.3.0's nested config.systemInstruction field, never a similarly named top-level field."
+file = "pi-extension/thalamus/mc-material.mjs"
+old = '''  const instruction = payload.config.systemInstruction;'''
+new = '''  const instruction = payload.systemInstruction; // NON-VACUITY BREAK: read the wrong field'''
+test_file = "pi-extension/thalamus/test/magic-context.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "pi-extension/thalamus/test/magic-context.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["Google system instruction comes from Pi's nested config field"]
+expect_message = "Google's configured instruction was not read"
+timeout_s = 30
+
+[[control]]
+id = "pi-mc-anthropic-blocks-not-joined"
+guards = "Anthropic system text blocks remain separate exact strings; the prompt check never invents separator bytes by joining them."
+file = "pi-extension/thalamus/mc-material.mjs"
+old = '''        if (!plain(block) || block.type !== "text" || typeof block.text !== "string" ||
+            Object.keys(block).some((key) => !["type", "text", "cache_control"].includes(key)) ||
+            (block.cache_control !== undefined && !plain(block.cache_control))) return;
+        system.push(block.text);
+      }
+    } else return;'''
+new = '''        if (system.length === 0) system.push(value.map((part) => part.text).join("\\n\\n")); // NON-VACUITY BREAK: join Anthropic blocks
+      }
+    } else return;'''
+test_file = "pi-extension/thalamus/test/magic-context.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "pi-extension/thalamus/test/magic-context.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["Anthropic text blocks remain separate in the provider payload"]
+expect_message = "Anthropic text blocks were joined or reordered"
+timeout_s = 30
+
+[[control]]
 id = "pi-mc-system-mismatch-refused"
 guards = "Magic Context's system_prompt_mismatch is a refusal, never a successful check."
 file = "pi-extension/thalamus/magic-context.mjs"
