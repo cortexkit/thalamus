@@ -111,7 +111,8 @@ pub struct TagRow {
 }
 
 impl TagRow {
-    /// The row as a compaction notification's side table carries it.
+    /// This row reduced to the `{part, tag}` form a compaction notification's side
+    /// table carries for each part.
     pub fn wire(&self) -> WireTagRow {
         WireTagRow {
             part: self.part,
@@ -672,8 +673,8 @@ impl TagLedger {
         })
     }
 
-    /// The ledger rows of one message, in part order. [`TagRow::wire`] gives each
-    /// one as a notification side table carries it.
+    /// The ledger rows of one message, in part order. [`TagRow::wire`] reduces each
+    /// row to the `{part, tag}` form a notification's side table carries.
     pub fn message_rows(&self, session: &str, mid: &str) -> Result<Vec<TagRow>, TagError> {
         Ok(self.store.with_read(|conn| {
             let mut statement = conn.prepare(&format!(

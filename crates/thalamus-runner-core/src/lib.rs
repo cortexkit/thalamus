@@ -13,9 +13,10 @@
 //!   host that stores messages itself, "write time" is the runner's first ingest of
 //!   the part: the number is assigned then, recorded here, and rendered into the
 //!   outgoing view, while the host's stored bytes stay untouched.
-//! - [`render`] produces the canonical `§N§ ` prefix, byte-identical to the Claude
-//!   Code gateway's admission splice. [`strip_model_tags`] removes tags the model
-//!   wrote itself, so a forged tag never reaches a view.
+//! - [`render`] produces the canonical `§N§ ` prefix: the same bytes the Claude Code
+//!   gateway inserts after a text field's opening quote when it tags a message.
+//!   [`strip_model_tags`] removes tags the model wrote itself, so a forged tag never
+//!   reaches a view.
 //! - [`TagRow`] is the ledger's record of one part, `{mid, part, tag, kind, digest}`.
 //!   A compaction notification's side table carries only [`WireTagRow`], `{part, tag}`,
 //!   one per part.
