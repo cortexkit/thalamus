@@ -1142,6 +1142,7 @@ async fn next_matching(
         loop {
             let line = lines.next_line().await.unwrap().expect("Pi closed stdout");
             let record: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_no_extension_error(&record);
             if matches(&record) {
                 return record;
             }
@@ -1149,6 +1150,30 @@ async fn next_matching(
     })
     .await
     .expect("Pi never sent the expected record")
+}
+
+fn assert_no_extension_error(record: &serde_json::Value) {
+    assert_ne!(
+        record["type"], "extension_error",
+        "Pi extension failed: {record}"
+    );
+}
+
+#[test]
+#[should_panic(expected = "BOOTSTRAP_EXTENSION_FAILURE")]
+fn extension_errors_fail_rpc_observation_with_the_host_diagnostic() {
+    assert_no_extension_error(&serde_json::json!({
+        "type":"extension_error", "extensionPath":"/private/probe.mjs",
+        "event":"session_start", "error":"BOOTSTRAP_EXTENSION_FAILURE"
+    }));
+}
+
+#[test]
+fn normal_rpc_records_are_not_extension_errors() {
+    assert_no_extension_error(
+        &serde_json::json!({"type":"extension_ui_request","method":"notify","message":"bootstrap"}),
+    );
+    assert_no_extension_error(&serde_json::json!({"type":"response","id":"ready","success":true}));
 }
 
 /// Readies a launched Pi and starts the long tool; returns the tool child's PID.
@@ -1235,7 +1260,8 @@ async fn real_pi_bootstrap_config() {
     fixture.config.disabled_builtins = vec!["bash".into(), "edit".into()];
     fs::write(&fixture.bridge.extension, r#"export default function(pi) {
       pi.on('session_start', async (_event, ctx) => {
-        process.stdout.write(JSON.stringify({bootstrap:true,system:ctx.getSystemPrompt(),tools:pi.getActiveTools()})+'\n');
+        ctx.ui.notify(JSON.stringify({bootstrap:true,system:ctx.getSystemPrompt(),tools:pi.getActiveTools()}), 'info');
+        throw new Error('BOOTSTRAP_EXPECTED_EXTENSION_ERROR');
       });
     }"#).unwrap();
     let (mut host, stdio) = fixture
@@ -1243,7 +1269,15 @@ async fn real_pi_bootstrap_config() {
         .await
         .unwrap();
     let mut lines = BufReader::new(stdio.stdout).lines();
-    let applied = next_matching(&mut lines, |value| value["bootstrap"] == true).await;
+    // RPC reserves stdout for protocol records and redirects extension writes to stderr.
+    // Pi's notification bridge carries the extension's runtime observation as a JSONL event.
+    let notification = next_matching(&mut lines, |value| {
+        value["type"] == "extension_ui_request" && value["method"] == "notify"
+    })
+    .await;
+    let applied: serde_json::Value =
+        serde_json::from_str(notification["message"].as_str().unwrap()).unwrap();
+    assert_eq!(applied["bootstrap"], true);
     assert!(applied["system"]
         .as_str()
         .unwrap()
@@ -1253,6 +1287,27 @@ async fn real_pi_bootstrap_config() {
     assert!(
         tools.iter().any(|name| name == "read"),
         "all tools vanished instead of only excluded tools"
+    );
+    // The probe throws only after publishing its snapshot. Check the host's error channel
+    // directly here; every unexpected extension error in next_matching fails immediately.
+    let line = tokio::time::timeout(Duration::from_secs(30), lines.next_line())
+        .await
+        .expect("Pi did not surface the probe extension error")
+        .unwrap()
+        .expect("Pi closed stdout before reporting the extension error");
+    let error: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(error["type"], "extension_error", "{error}");
+    assert_eq!(error["event"], "session_start", "{error}");
+    assert_eq!(
+        error["extensionPath"],
+        fixture.bridge.extension.to_str().unwrap()
+    );
+    assert!(
+        error["error"]
+            .as_str()
+            .unwrap()
+            .contains("BOOTSTRAP_EXPECTED_EXTENSION_ERROR"),
+        "{error}"
     );
     host.shutdown().await.unwrap();
 }
