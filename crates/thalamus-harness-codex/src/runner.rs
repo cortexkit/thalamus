@@ -63,22 +63,12 @@ pub enum CallError {
     /// The request may have been written; whether Codex acted on it is unknown.
     Uncertain(String),
 }
-impl CallError {
-    fn reason(&self) -> &str {
-        match self {
-            Self::Rejected { message, .. }
-            | Self::Refused(message)
-            | Self::Unavailable(message)
-            | Self::Uncertain(message) => message,
-        }
-    }
-}
 /// Why no event was returned.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EventError {
     /// Nothing arrived before the deadline; the process is still running.
     Timeout,
-    /// The process is gone.
+    /// The process or its transport is gone.
     Gone(String),
 }
 
@@ -100,6 +90,19 @@ pub trait Connection: Send {
     fn next_event(&mut self, timeout: Duration) -> Result<Event, EventError>;
     fn answer(&mut self, id: &Id, result: Value, timeout: Duration) -> Result<(), CallError>;
     fn alive(&self) -> bool;
+    /// The shared identity check, when available, determines whether this process still belongs
+    /// to this host.
+    fn process_alive(&self) -> Option<bool> {
+        None
+    }
+    /// Classify a failed host connection from process status and identity, never from its
+    /// diagnostic text.
+    fn exit_reason(&mut self) -> ExitReason {
+        match self.process_alive() {
+            Some(true) => ExitReason::TransportLost,
+            Some(false) | None => ExitReason::Unknown,
+        }
+    }
     fn stop(&mut self);
 }
 

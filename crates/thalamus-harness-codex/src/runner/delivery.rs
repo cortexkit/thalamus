@@ -82,7 +82,7 @@ impl Runner {
             return Ok(decided);
         }
         if !state.conn.alive() {
-            self.host_gone(state, "Codex process is not running")?;
+            self.host_gone(state)?;
             return self.record(&id);
         }
         // Recorded before the write: after a crash the runner cannot know whether the bytes
@@ -129,12 +129,12 @@ impl Runner {
             Err(CallError::Rejected { .. } | CallError::Refused(_)) => {
                 let refused = self.refuse(&id, method)?;
                 if !state.conn.alive() {
-                    self.host_gone(state, "Codex process stopped after a refused request")?;
+                    self.host_gone(state)?;
                 }
                 Ok(refused)
             }
             // Never written, and the process cannot take it.
-            Err(CallError::Unavailable(reason)) => {
+            Err(CallError::Unavailable(_)) => {
                 let refused = self.transition(
                     &id,
                     ReceiptState::NotSent {
@@ -143,13 +143,13 @@ impl Runner {
                         },
                     },
                 )?;
-                self.host_gone(state, &reason)?;
+                self.host_gone(state)?;
                 Ok(refused)
             }
-            Err(CallError::Uncertain(reason)) => {
+            Err(CallError::Uncertain(_)) => {
                 // The bytes may have reached Codex: this is not evidence that nothing landed.
                 let unknown = self.transition(&id, ReceiptState::OutcomeUnknown)?;
-                self.host_gone(state, &reason)?;
+                self.host_gone(state)?;
                 Ok(unknown)
             }
         }
@@ -267,9 +267,9 @@ impl Runner {
         );
         let thread = match read {
             Ok(reply) => reply,
-            Err(error) => {
+            Err(_) => {
                 if !state.conn.alive() {
-                    self.host_gone(state, error.reason())?;
+                    self.host_gone(state)?;
                 }
                 return Ok(None);
             }
@@ -383,11 +383,14 @@ impl Runner {
         Ok(())
     }
 
-    /// The process is gone: nothing handed to it can be observed any more.
-    pub(super) fn host_gone(&self, state: &mut Session, reason: &str) -> Result<(), RunnerError> {
+    /// Stop an adapter session after its connection failed. The identity-checked liveness
+    /// probe distinguishes a live process behind a lost transport from a process whose exit
+    /// status is no longer observable; the original RPC prose is not used as a cause.
+    pub(super) fn host_gone(&self, state: &mut Session) -> Result<(), RunnerError> {
         if state.gone {
             return Ok(());
         }
+        let reason = state.conn.exit_reason();
         state.gone = true;
         state.conn.stop();
         for receipt in self.receipts(&state.checkpoint.handle.id)? {
@@ -396,11 +399,6 @@ impl Runner {
             }
         }
         self.report_liveness(state, ReportedLiveness::Gone);
-        self.emit(
-            state,
-            AdapterEventKind::HostExited {
-                reason: reason.into(),
-            },
-        )
+        self.emit(state, AdapterEventKind::HostExited { reason })
     }
 }

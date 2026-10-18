@@ -125,10 +125,10 @@ No turn is running and nothing is queued for the session.
 - `stopped`: the harness module stopped the host on purpose;
 - `killed`: a signal from outside the harness module ended it;
 - `exited`: the host exited on its own, with any exit code;
-- `transport_lost`: the connection to the host broke, so what happened to it was not seen;
+- `transport_lost`: the connection to the host broke while the process was still identified as alive;
 - `attach_failed`: the harness module could not attach to the host;
-- `unknown`: none of these could be established. A host that reports its exit only as free
-  text is published as `unknown`; that text is never sent and never parsed.
+- `unknown`: the adapter could not establish any of the causes above. The internal adapter event
+  carries this same closed enum, never exit prose; prose is neither parsed nor sent.
 
 ### Quality
 

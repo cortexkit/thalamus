@@ -67,6 +67,12 @@ impl Connection for HostConnection {
     fn alive(&self) -> bool {
         self.host.is_alive()
     }
+    fn process_alive(&self) -> Option<bool> {
+        self.host.process_alive()
+    }
+    fn exit_reason(&mut self) -> thalamus_harness::contract::ExitReason {
+        self.host.exit_reason()
+    }
     fn stop(&mut self) {
         let _ = self.host.stop();
     }

@@ -12,8 +12,8 @@ use async_trait::async_trait;
 use serde_json::Value;
 use thalamus_harness::{
     contract::{
-        DeliveryClass, DeliveryId, DeliveryOrigin, LandedVia, MessageId, NativeSessionId, Quality,
-        SessionId,
+        DeliveryClass, DeliveryId, DeliveryOrigin, ExitReason, LandedVia, MessageId,
+        NativeSessionId, Quality, SessionId,
     },
     ledger::{
         DeliveryRequest, HostDeliveryMetadata, LandedEvidence, Ledger, NotSentReason, Receipt,
@@ -155,7 +155,9 @@ pub enum Event {
     CompactBoundary {
         uuid: Option<Uuid>,
     },
-    HostExited,
+    HostExited {
+        reason: ExitReason,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -253,8 +255,9 @@ impl Session {
         self.command(Command::Maintain).await
     }
     /// Called by the process watcher; stdout EOF alone does not prove the process is dead.
-    pub async fn host_exited(&self) -> Result<(), RunnerError> {
-        self.command(Command::HostExited).await
+    pub async fn host_exited(&self, reason: ExitReason) -> Result<(), RunnerError> {
+        self.command(|reply| Command::HostExited(reason, reply))
+            .await
     }
     async fn command(&self, build: impl FnOnce(Reply) -> Command) -> Result<(), RunnerError> {
         let (tx, rx) = oneshot::channel();
@@ -274,7 +277,7 @@ enum Command {
     Interrupt(Reply),
     Compact(Reply),
     Maintain(Reply),
-    HostExited(Reply),
+    HostExited(ExitReason, Reply),
     Permission {
         request_id: String,
         decision: PermissionDecision,
@@ -328,6 +331,7 @@ impl Runner {
             next_control: 0,
             interrupt_request: None,
             permissions: HashMap::new(),
+            host_exit_emitted: false,
         };
         Ok((handle, tokio::spawn(actor.run(read))))
     }
@@ -353,6 +357,7 @@ struct Actor<W> {
     next_control: u64,
     interrupt_request: Option<String>,
     permissions: HashMap<String, JoinHandle<()>>,
+    host_exit_emitted: bool,
 }
 
 impl<W: AsyncWrite + Unpin + Send + 'static> Actor<W> {
@@ -366,27 +371,27 @@ impl<W: AsyncWrite + Unpin + Send + 'static> Actor<W> {
                     Ok(Some(line)) if line.trim().is_empty() => Ok(()),
                     Ok(Some(line)) => match protocol_shim::decode_line(line.as_bytes()) {
                         Ok(frame) => self.inbound(frame).await,
-                        Err(_) => { readable = false; self.exit(false) }
+                        Err(_) => { readable = false; self.exit(false, None) }
                     },
-                    _ => { readable = false; self.exit(false) }
+                    _ => { readable = false; self.exit(false, None) }
                 },
                 command = self.rx.recv() => match command {
                     Some(Command::Deliver(request, reply)) => { let _ = reply.send(self.deliver(request).await); Ok(()) },
                     Some(Command::Interrupt(reply)) => { let result = self.interrupt().await; let _ = reply.send(result); Ok(()) },
                     Some(Command::Compact(reply)) => { self.compact_pending = true; let result = self.drain().await; let _ = reply.send(result); Ok(()) },
                     Some(Command::Maintain(reply)) => { let result = self.maintain().await; let _ = reply.send(result); Ok(()) },
-                    Some(Command::HostExited(reply)) => { let result = self.exit(true); let _ = reply.send(result); return Ok(()); },
+                    Some(Command::HostExited(reason, reply)) => { let result = self.exit(true, Some(reason)); let _ = reply.send(result); return Ok(()); },
                     Some(Command::Permission { request_id, decision }) => {
                         if self.permissions.remove(&request_id).is_some() && !self.gone {
                             self.send(Outbound::PermissionAnswer { request_id, decision }).await
                         } else { Ok(()) }
                     },
-                    None => { self.exit(false)?; return Ok(()); },
+                    None => { self.exit(false, None)?; return Ok(()); },
                 },
                 _ = timer.tick() => self.maintain().await,
             };
             if let Err(error) = result {
-                self.exit(false)?;
+                self.exit(false, None)?;
                 return Err(error);
             }
         }

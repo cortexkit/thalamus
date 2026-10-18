@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -186,6 +186,21 @@ impl Host {
 
     pub fn identity(&self) -> &identity::ProcessIdentity {
         &self.owner.identity
+    }
+    /// Consult the shared kernel identity record rather than treating a closed RPC pipe as
+    /// proof that Codex exited; `None` means the identity check itself was inconclusive.
+    pub fn process_alive(&self) -> Option<bool> {
+        match identity::read_identity(self.identity().pid) {
+            Ok(Some(current)) => Some(current == *self.identity()),
+            Ok(None) => Some(false),
+            Err(_) => None,
+        }
+    }
+    /// Resolve a host failure from the child wait status or the shared process identity.
+    /// This is called before the runner's cleanup stop ladder, so a later signal from our
+    /// cleanup cannot be mistaken for the cause of the original failure.
+    pub fn exit_reason(&mut self) -> thalamus_harness::contract::ExitReason {
+        self.owner.exit_reason()
     }
     pub fn workspace(&self) -> std::path::PathBuf {
         self.config.workspace()
@@ -450,6 +465,22 @@ struct GroupOwner {
     stopped: bool,
 }
 impl GroupOwner {
+    fn exit_reason(&mut self) -> thalamus_harness::contract::ExitReason {
+        use thalamus_harness::contract::ExitReason;
+
+        if self.stopped {
+            return ExitReason::Stopped;
+        }
+        match self.child.try_wait() {
+            Ok(Some(status)) => exit_status_reason(&status),
+            Ok(None) => match identity::read_identity(self.identity.pid) {
+                Ok(Some(current)) if current == self.identity => ExitReason::TransportLost,
+                _ => ExitReason::Unknown,
+            },
+            Err(_) => ExitReason::Unknown,
+        }
+    }
+
     fn spawn(cmd: &mut Command) -> Result<Self> {
         #[cfg(unix)]
         {
@@ -507,6 +538,18 @@ impl GroupOwner {
         self.stopped = true;
         self.child.wait().map_err(|e| e.to_string())?;
         term
+    }
+}
+
+fn exit_status_reason(status: &ExitStatus) -> thalamus_harness::contract::ExitReason {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        thalamus_harness::contract::ExitReason::from_exit_status(status.code(), status.signal())
+    }
+    #[cfg(not(unix))]
+    {
+        thalamus_harness::contract::ExitReason::from_exit_status(status.code(), None)
     }
 }
 impl Drop for GroupOwner {

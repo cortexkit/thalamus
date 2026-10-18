@@ -20,6 +20,7 @@ struct MockState {
     delay_route: String,
     hide_row: bool,
     html_notice: bool,
+    status_unavailable: bool,
     sse: Vec<Value>,
     calls: Vec<String>,
     preflight_clock: Option<Arc<TestClock>>,
@@ -147,14 +148,20 @@ async fn serve(
             reply(200, json!({"id": "ses_mock"}))
         }
         ("GET", "/session/ses_mock") => reply(200, json!({"id": "ses_mock"})),
-        ("GET", "/session/status") => reply(
-            200,
-            if s.busy {
-                json!({"ses_mock": {"type":"busy"}})
+        ("GET", "/session/status") => {
+            if s.status_unavailable {
+                reply(503, json!({}))
             } else {
-                json!({})
-            },
-        ),
+                reply(
+                    200,
+                    if s.busy {
+                        json!({"ses_mock": {"type":"busy"}})
+                    } else {
+                        json!({})
+                    },
+                )
+            }
+        }
         ("GET", "/session/ses_mock/message") => {
             let mut rows: Vec<Value> = s.rows.values().cloned().collect();
             rows.sort_by_key(|row| {
@@ -788,11 +795,30 @@ async fn stream_drop_reconciles_status_history_and_unresolved_ids_before_queue()
     f.send("active", DeliveryClass::Steer).await;
     f.send("queued", DeliveryClass::Queue).await;
     f.mock.finish("zz_end", None);
+    let session = f.runner.session(&f.handle).unwrap();
+    let mut adapter_events = session.lock().await.events.subscribe();
     let generation = f.runner.begin_stream(&f.handle).await.unwrap();
     f.runner
         .stream_dropped(&f.handle, generation)
         .await
         .unwrap();
+    let exit = loop {
+        let event = adapter_events.try_recv().unwrap().unwrap();
+        if matches!(
+            &event.kind,
+            AdapterEventKind::HostExited {
+                reason: ExitReason::TransportLost
+            }
+        ) {
+            break event.kind;
+        }
+    };
+    assert_eq!(
+        exit,
+        AdapterEventKind::HostExited {
+            reason: ExitReason::TransportLost,
+        }
+    );
     assert_eq!(
         f.writes(),
         1,
@@ -811,6 +837,37 @@ async fn stream_drop_reconciles_status_history_and_unresolved_ids_before_queue()
         f.receipt("active").state,
         ReceiptState::Landed { .. }
     ));
+}
+
+#[tokio::test]
+async fn stream_drop_without_process_status_reports_unknown_reason() {
+    let f = Fixture::new().await;
+    let session = f.runner.session(&f.handle).unwrap();
+    let mut adapter_events = session.lock().await.events.subscribe();
+    let generation = f.runner.begin_stream(&f.handle).await.unwrap();
+    f.mock.state.lock().unwrap().status_unavailable = true;
+    assert!(f
+        .runner
+        .stream_dropped(&f.handle, generation)
+        .await
+        .is_err());
+    let exit = loop {
+        let event = adapter_events.try_recv().unwrap().unwrap();
+        if matches!(
+            &event.kind,
+            AdapterEventKind::HostExited {
+                reason: ExitReason::Unknown
+            }
+        ) {
+            break event.kind;
+        }
+    };
+    assert_eq!(
+        exit,
+        AdapterEventKind::HostExited {
+            reason: ExitReason::Unknown,
+        }
+    );
 }
 #[tokio::test]
 async fn actual_sse_idle_repeats_and_eof_are_reconciled() {

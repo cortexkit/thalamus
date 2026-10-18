@@ -48,6 +48,17 @@ pub struct Config {
 fn default_model() -> String {
     "claude-sonnet-4-5".into()
 }
+fn process_exit_reason(status: &std::process::ExitStatus) -> ExitReason {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        ExitReason::from_exit_status(status.code(), status.signal())
+    }
+    #[cfg(not(unix))]
+    {
+        ExitReason::from_exit_status(status.code(), None)
+    }
+}
 impl Config {
     pub fn check(&self) -> Result<(), Error> {
         let loopback = self
@@ -611,6 +622,7 @@ impl Manager {
         });
         *carrier.admission.write().unwrap() = Some(admission.clone());
         let stop = Arc::new(Notify::new());
+        let pipe_closed = Arc::new(Notify::new());
         let host::HostChild {
             stdin,
             stdout,
@@ -622,6 +634,7 @@ impl Manager {
         let (read, mut forwarded) = tokio::io::duplex(256 * 1024);
         let init_admission = admission.clone();
         let init_stop = stop.clone();
+        let report_pipe_closed = pipe_closed.clone();
         let init_model = model.id.clone();
         let init_health = self.health.clone();
         let init_caller = caller.to_owned();
@@ -641,6 +654,7 @@ impl Manager {
                             init_health
                                 .bridge_for(&init_caller, Some("Claude init refused".into()));
                             init_stop.notify_one();
+                            report_pipe_closed.notify_one();
                             return;
                         }
                         init_admission.initialized.store(true, Ordering::Release);
@@ -653,6 +667,7 @@ impl Manager {
                     break;
                 }
             }
+            report_pipe_closed.notify_one();
         });
         let (runner, actor) = runner::Runner::spawn(
             session.id.clone(),
@@ -672,6 +687,8 @@ impl Manager {
         .map_err(|_| Refusal::HostUnavailable)?;
         *carrier.runner.write().unwrap() = Some((runner.clone(), session.clone()));
         let monitor_stop = stop.clone();
+        let monitor_pipe_closed = pipe_closed.clone();
+        let process_identity = record.process.clone();
         let monitor_admission = admission.clone();
         let monitor_runner = runner.clone();
         let monitor_health = self.health.clone();
@@ -686,15 +703,27 @@ impl Manager {
             let mut ticks = tokio::time::interval(Duration::from_secs(1));
             let result = loop {
                 tokio::select! {
-                    status = &mut exit => break status.map(|_| ()).map_err(|e| e.to_string()),
+                    biased;
                     _ = monitor_stop.notified() => {
                         monitor_admission.allowed.store(false, Ordering::Release);
                         actor.abort();
                         pipe.abort();
                         let _ = actor.await;
                         match host::stop_process(record, true).await {
-                            Ok(_) => break exit.await.map(|_| ()).map_err(|e| e.to_string()),
+                            Ok(_) => break exit.await.map(|_| ExitReason::Stopped).map_err(|e| e.to_string()),
                             Err(_) => return Err("Claude stop failed; worker remains active".into()),
+                        }
+                    }
+                    status = &mut exit => break status.map(|status| process_exit_reason(&status)).map_err(|e| e.to_string()),
+                    _ = monitor_pipe_closed.notified() => {
+                        let process_is_still_ours = thalamus_harness::process_identity::read_identity(process_identity.pid)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|current| current == process_identity);
+                        if process_is_still_ours {
+                            // The stdout reader ended while the identity-checked host process
+                            // remained alive, so this is a lost transport rather than an exit.
+                            break Ok(ExitReason::TransportLost);
                         }
                     }
                     _ = ticks.tick() => {
@@ -722,7 +751,8 @@ impl Manager {
                 }
                 None => Ok(()),
             };
-            let _ = monitor_runner.host_exited().await;
+            let exit_reason = result.as_ref().copied().unwrap_or(ExitReason::Unknown);
+            let _ = monitor_runner.host_exited(exit_reason).await;
             if let Some(lane) = &monitor_carrier.lane {
                 lane.close().await;
             }

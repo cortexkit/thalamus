@@ -271,7 +271,7 @@ impl Fixture {
         self.barrier().await;
     }
     async fn close(self) {
-        self.session.host_exited().await.unwrap();
+        self.session.host_exited(ExitReason::Stopped).await.unwrap();
         self.task.await.unwrap().unwrap();
     }
 }
@@ -465,7 +465,7 @@ async fn child_exit_mid_turn_preserves_unknown_handoffs() {
     let mut f = Fixture::new();
     f.start("one").await;
     f.offer("held", DeliveryClass::Queue).await;
-    f.session.host_exited().await.unwrap();
+    f.session.host_exited(ExitReason::Exited).await.unwrap();
     (&mut f.task).await.unwrap().unwrap();
     assert_eq!(f.session.liveness(), Liveness::Gone);
     let mut ended = false;
@@ -476,7 +476,12 @@ async fn child_exit_mid_turn_preserves_unknown_handoffs() {
                 epoch: 1,
                 outcome: Outcome::Failed(Failure::HostExited),
             };
-        exited |= event == Event::HostExited;
+        exited |= matches!(
+            event,
+            Event::HostExited {
+                reason: ExitReason::Exited
+            }
+        );
     }
     assert!(
         ended && exited,
@@ -850,13 +855,29 @@ async fn conflicting_landing_stays_unknown_after_death() {
     f.lifecycle("one", "completed").await;
     f.barrier().await;
     assert_eq!(f.receipt("one").state, ReceiptState::OutcomeUnknown);
-    f.session.host_exited().await.unwrap();
+    f.session.host_exited(ExitReason::Exited).await.unwrap();
     (&mut f.task).await.unwrap().unwrap();
     assert_eq!(
         f.receipt("one").state,
         ReceiptState::OutcomeUnknown,
         "unmeasured queue replay was treated as not sent"
     );
+}
+
+#[tokio::test]
+async fn process_monitor_reason_is_preserved_in_host_exit_event() {
+    for reason in [
+        ExitReason::Exited,
+        ExitReason::Killed,
+        ExitReason::Stopped,
+        ExitReason::TransportLost,
+        ExitReason::Unknown,
+    ] {
+        let mut f = Fixture::new();
+        f.session.host_exited(reason).await.unwrap();
+        (&mut f.task).await.unwrap().unwrap();
+        assert_eq!(f.events.try_recv().unwrap(), Event::HostExited { reason });
+    }
 }
 
 #[tokio::test]
@@ -899,7 +920,7 @@ async fn currentness_timeout_and_expiry_during_recheck_never_grant() {
 async fn restart_never_rewrites_unknown_queue_but_resolves_exact_history() {
     let mut f = Fixture::new();
     f.start("one").await;
-    f.session.host_exited().await.unwrap();
+    f.session.host_exited(ExitReason::Exited).await.unwrap();
     (&mut f.task).await.unwrap().unwrap();
     let (runner, cli) = duplex(65536);
     let (read, write) = tokio::io::split(runner);

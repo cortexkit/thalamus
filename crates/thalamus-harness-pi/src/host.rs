@@ -32,7 +32,10 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Child, Command, Stdio};
-use std::sync::{mpsc, Arc, Mutex, PoisonError};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc, Arc, Mutex, PoisonError,
+};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
@@ -381,6 +384,7 @@ pub struct PiHost {
     stdin: StdinSlot,
     exit: watch::Receiver<Option<HostExit>>,
     stopped: bool,
+    stop_requested: Arc<AtomicBool>,
     /// Device and inode of the token pipe's read end, so tests can prove the module kept no
     /// descriptor for it.
     #[cfg(test)]
@@ -410,6 +414,23 @@ impl PiHost {
         *self.exit.borrow()
     }
 
+    /// Shared with the runner's exit waiter so an exit caused by this host's stop ladder is
+    /// reported as `stopped`, not as an outside signal.
+    pub fn stop_requested(&self) -> Arc<AtomicBool> {
+        self.stop_requested.clone()
+    }
+
+    fn mark_stop_requested(&self) {
+        if self.exited().is_none()
+            && matches!(
+                read_identity(self.record.process.pid),
+                Ok(Some(current)) if current == self.record.process
+            )
+        {
+            self.stop_requested.store(true, Ordering::SeqCst);
+        }
+    }
+
     /// Stops Pi by the ladder (stdin close, SIGTERM, SIGKILL) and removes its record once it
     /// is gone. A failed stop keeps the record for the next owner's startup sweep.
     pub async fn shutdown(&mut self) -> Result<StopReport, HostError> {
@@ -420,6 +441,7 @@ impl PiHost {
             });
         }
         self.stopped = true;
+        self.mark_stop_requested();
         let record = self.record.clone();
         let record_path = self.record_path.clone();
         let stdin = self.stdin.clone();
@@ -447,6 +469,7 @@ impl Drop for PiHost {
         if self.stopped {
             return;
         }
+        self.mark_stop_requested();
         let record = self.record.clone();
         let record_path = self.record_path.clone();
         let stdin = self.stdin.clone();
@@ -927,6 +950,7 @@ fn spawn(prepared: Prepared, version: String) -> Result<(PiHost, PiStdio), HostE
         stdin: stdin.clone(),
         exit: exit_rx,
         stopped: false,
+        stop_requested: Arc::new(AtomicBool::new(false)),
         #[cfg(test)]
         token_pipe: token_pipe_id,
     };

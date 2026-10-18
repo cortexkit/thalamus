@@ -36,6 +36,7 @@ struct MockState {
     hold_delivery: bool,
     /// Answer message reads with 404, as for an input not yet delivered.
     hide_rows: bool,
+    status_unavailable: bool,
     /// Echo no model at session create, as a host that ignored the requested model would.
     drop_model: bool,
     created_with: Value,
@@ -210,10 +211,16 @@ async fn serve(
             reply(200, json!({"data": session}))
         }
         ("GET", SESSION) => reply(200, json!({"data": {"id": "ses_mock"}})),
-        ("GET", "/api/session/active") => reply(
-            200,
-            json!({"data": if s.busy { json!({"ses_mock": {"type": "running"}}) } else { json!({}) }}),
-        ),
+        ("GET", "/api/session/active") => {
+            if s.status_unavailable {
+                reply(503, json!({}))
+            } else {
+                reply(
+                    200,
+                    json!({"data": if s.busy { json!({"ses_mock": {"type": "running"}}) } else { json!({}) }}),
+                )
+            }
+        }
         ("GET", _) if path == format!("{SESSION}/inbox") => reply(200, json!({"data": s.inbox})),
         ("GET", _) if path == format!("{SESSION}/message") => {
             let param = |name: &str| {
@@ -1011,6 +1018,8 @@ async fn stream_drop_reconciles_from_history_without_a_duplicate_or_lost_turn_en
     let started = f.mock.with(|s| s.event("session.execution.started"));
     f.ingest(generation, 1, started.clone()).await;
     f.send("queued", DeliveryClass::Queue).await;
+    let session = f.runner.session(&f.handle).unwrap();
+    let mut adapter_events = session.lock().await.events.subscribe();
     // The execution ends while the stream is down; its terminal frame never arrives.
     f.mock.finish("succeeded");
     let missed = f.mock.with(|s| s.event("session.execution.succeeded"));
@@ -1018,6 +1027,23 @@ async fn stream_drop_reconciles_from_history_without_a_duplicate_or_lost_turn_en
         .stream_dropped(&f.handle, generation)
         .await
         .unwrap();
+    let exit = loop {
+        let event = adapter_events.try_recv().unwrap().unwrap();
+        if matches!(
+            &event.kind,
+            AdapterEventKind::HostExited {
+                reason: ExitReason::TransportLost
+            }
+        ) {
+            break event.kind;
+        }
+    };
+    assert_eq!(
+        exit,
+        AdapterEventKind::HostExited {
+            reason: ExitReason::TransportLost,
+        }
+    );
     let kinds = f.emitted();
     let first = turn_starts(&kinds);
     assert_eq!(first.len(), 1);
@@ -1049,6 +1075,37 @@ async fn stream_drop_reconciles_from_history_without_a_duplicate_or_lost_turn_en
     assert_eq!(
         turn_ends(&f.emitted()),
         vec![(second[0].clone(), TurnOutcome::Succeeded)]
+    );
+}
+
+#[tokio::test]
+async fn stream_drop_without_process_status_reports_unknown_reason() {
+    let f = Fixture::new().await;
+    let session = f.runner.session(&f.handle).unwrap();
+    let mut adapter_events = session.lock().await.events.subscribe();
+    let generation = f.runner.begin_stream(&f.handle).await.unwrap();
+    f.mock.with(|state| state.status_unavailable = true);
+    assert!(f
+        .runner
+        .stream_dropped(&f.handle, generation)
+        .await
+        .is_err());
+    let exit = loop {
+        let event = adapter_events.try_recv().unwrap().unwrap();
+        if matches!(
+            &event.kind,
+            AdapterEventKind::HostExited {
+                reason: ExitReason::Unknown
+            }
+        ) {
+            break event.kind;
+        }
+    };
+    assert_eq!(
+        exit,
+        AdapterEventKind::HostExited {
+            reason: ExitReason::Unknown,
+        }
     );
 }
 #[tokio::test]

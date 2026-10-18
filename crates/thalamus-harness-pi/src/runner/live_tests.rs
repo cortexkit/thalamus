@@ -88,7 +88,7 @@ struct RealPi {
     node_dir: PathBuf,
     root: PathBuf,
     wire: Arc<Mutex<Vec<u8>>>,
-    exits: Arc<Mutex<Vec<String>>>,
+    exits: Arc<Mutex<Vec<ExitReason>>>,
 }
 
 impl RealPi {
@@ -157,16 +157,33 @@ impl Launcher for RealPi {
             .kill_on_drop(true)
             .spawn()
             .map_err(|_| LaunchError::Unavailable)?;
+        let process_identity = child
+            .id()
+            .and_then(|pid| {
+                thalamus_harness::process_identity::read_identity(pid)
+                    .ok()
+                    .flatten()
+            })
+            .expect("read launched Pi process identity");
         let stdin = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
         let exits = self.exits.clone();
         let (sender, receiver) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
             let reason = match child.wait().await {
-                Ok(status) => format!("exit {:?}", status.code()),
-                Err(error) => format!("wait failed: {error}"),
+                Ok(status) => {
+                    #[cfg(unix)]
+                    let signal = {
+                        use std::os::unix::process::ExitStatusExt;
+                        status.signal()
+                    };
+                    #[cfg(not(unix))]
+                    let signal = None;
+                    ExitReason::from_exit_status(status.code(), signal)
+                }
+                Err(_) => ExitReason::Unknown,
             };
-            exits.lock().unwrap().push(reason.clone());
+            exits.lock().unwrap().push(reason);
             let _ = sender.send(reason);
         });
         Ok(PiStdio {
@@ -175,7 +192,8 @@ impl Launcher for RealPi {
                 log: self.wire.clone(),
             }),
             stdout: Box::new(stdout),
-            exited: Box::pin(async move { receiver.await.unwrap_or_else(|_| "lost".into()) }),
+            exited: Box::pin(async move { receiver.await.unwrap_or(ExitReason::Unknown) }),
+            process_identity: Some(process_identity),
         })
     }
 }
@@ -454,9 +472,10 @@ async fn real_pi_runner_delivery_turns_and_interrupt() {
         !launcher.exits.lock().unwrap().is_empty()
     })
     .await;
-    let exit = launcher.exits.lock().unwrap()[0].clone();
+    let exit = launcher.exits.lock().unwrap()[0];
     assert_eq!(
-        exit, "exit Some(0)",
+        exit,
+        ExitReason::Exited,
         "Pi did not exit cleanly on stdin close"
     );
     let _ = provider.kill().await;

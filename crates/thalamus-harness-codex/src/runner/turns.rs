@@ -29,7 +29,7 @@ impl Runner {
                 self.window_elapsed(state);
                 Err(RunnerError::Timeout)
             }
-            Err(EventError::Gone(reason)) => self.host_gone(state, &reason),
+            Err(EventError::Gone(_)) => self.host_gone(state),
         }
     }
 
@@ -68,13 +68,13 @@ impl Runner {
                 // Approvals and questions are not routed to module asks yet. Refuse each one
                 // at once so the turn does not wait forever, and never approve anything.
                 let refusal = crate::approvals::refusal(&kind, &params);
-                if let Err(error) = state
+                if state
                     .conn
                     .answer(&id, refusal, self.inner.options.rpc_timeout)
+                    .is_err()
+                    && !state.conn.alive()
                 {
-                    if !state.conn.alive() {
-                        self.host_gone(state, error.reason())?;
-                    }
+                    self.host_gone(state)?;
                 }
                 Ok(())
             }
@@ -157,8 +157,8 @@ impl Runner {
                 Ok(_) | Err(CallError::Rejected { .. } | CallError::Refused(_)) => {}
                 // Losing the process does not prove the turn was interrupted, so nothing is
                 // withdrawn.
-                Err(error @ (CallError::Unavailable(_) | CallError::Uncertain(_))) => {
-                    self.host_gone(state, error.reason())?;
+                Err(CallError::Unavailable(_) | CallError::Uncertain(_)) => {
+                    self.host_gone(state)?;
                     return Err(RunnerError::Transport);
                 }
             }
@@ -181,9 +181,16 @@ impl Runner {
                     self.transition(&receipt.request.delivery_id, ReceiptState::OutcomeUnknown)?;
                 }
             }
+            let reason = if state.conn.process_alive() == Some(true) {
+                ExitReason::Stopped
+            } else {
+                state.conn.exit_reason()
+            };
             state.closed = true;
+            // `close` is the module's explicit stop request; after the process-identity-checked
+            // group stop, publish that cause rather than the resulting signal as `killed`.
             state.conn.stop();
-            self.save(state)
+            self.emit(state, AdapterEventKind::HostExited { reason })
         })
     }
 }

@@ -833,6 +833,10 @@ async fn real_pi_magic_context_lane() {
         unreachable!()
     };
     let stderr = pi_host.lock().await.stderr_log_path();
+    let (process_identity, stop_requested) = {
+        let pi_host = pi_host.lock().await;
+        (pi_host.record().process.clone(), pi_host.stop_requested())
+    };
     let runner = crate::pi::runner(
         ledger,
         Arc::new(Current(Arc::new(Core(std::sync::Mutex::new(vec![]))))),
@@ -847,7 +851,15 @@ async fn real_pi_magic_context_lane() {
             thalamus_harness_pi::runner::PiStdio {
                 stdin: Box::new(stdio.stdin),
                 stdout: Box::new(stdio.stdout),
-                exited: Box::pin(async move { format!("{:?}", stdio.exit.await) }),
+                exited: Box::pin(async move {
+                    let exit = stdio.exit.await;
+                    if stop_requested.load(std::sync::atomic::Ordering::SeqCst) {
+                        ExitReason::Stopped
+                    } else {
+                        ExitReason::from_exit_status(exit.code, exit.signal)
+                    }
+                }),
+                process_identity: Some(process_identity),
             },
         )
         .await

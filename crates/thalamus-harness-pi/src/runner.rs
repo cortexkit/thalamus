@@ -83,13 +83,15 @@ impl Admission for Unadmitted {
     }
 }
 
-/// A launched Pi RPC child as the runner sees it: its stdio and a future that resolves,
-/// with a reason, when the process has exited. Process identity, signals and the stop
-/// ladder stay with the launcher.
+/// A launched Pi RPC child as the runner sees it: its stdio and a future that resolves with
+/// the process exit reason when it exits. The launcher retains the process identity, signal
+/// handling, and stop sequence.
 pub struct PiStdio {
     pub stdin: Box<dyn AsyncWrite + Send + Unpin>,
     pub stdout: Box<dyn AsyncRead + Send + Unpin>,
-    pub exited: Pin<Box<dyn Future<Output = String> + Send>>,
+    pub exited: Pin<Box<dyn Future<Output = ExitReason> + Send>>,
+    /// The process identity used to distinguish a broken RPC pipe from a dead child.
+    pub process_identity: Option<thalamus_harness::process_identity::ProcessIdentity>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LaunchMode {
@@ -411,6 +413,7 @@ impl Runner {
             stdin,
             stdout,
             exited,
+            process_identity,
         } = stdio;
         let (rpc, events) = RpcClient::spawn(stdout, stdin);
         let open = self.inner.options.open_timeout;
@@ -510,7 +513,10 @@ impl Runner {
         self.save(&state)?;
         // The pump starts now but waits for this lock, so it sees every event after the
         // reconcile below, in order.
-        tokio::spawn(self.clone().pump(session.clone(), events, exited));
+        tokio::spawn(
+            self.clone()
+                .pump(session.clone(), events, exited, process_identity),
+        );
         // Resolve what a previous child or module left uncertain, from the recorded anchors.
         // A new child starts with an empty queue, so absence now is final.
         self.check_outstanding(&mut state, true).await?;

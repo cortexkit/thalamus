@@ -33,6 +33,13 @@ fn usage(message: &Value) -> Option<ProviderUsage> {
     })
 }
 
+fn process_is_still_ours(recorded: &thalamus_harness::process_identity::ProcessIdentity) -> bool {
+    matches!(
+        thalamus_harness::process_identity::read_identity(recorded.pid),
+        Ok(Some(current)) if current == *recorded
+    )
+}
+
 impl Runner {
     pub(super) fn turn_id(state: &Session) -> TurnId {
         TurnId(format!(
@@ -73,7 +80,8 @@ impl Runner {
         self,
         session: Arc<AsyncMutex<Session>>,
         mut events: Events,
-        mut exited: Pin<Box<dyn Future<Output = String> + Send>>,
+        mut exited: Pin<Box<dyn Future<Output = ExitReason> + Send>>,
+        process_identity: Option<thalamus_harness::process_identity::ProcessIdentity>,
     ) {
         let mut open = true;
         let reason = loop {
@@ -89,7 +97,12 @@ impl Runner {
                         // the next settle retry from durable state.
                         let _ = self.on_event(&mut state, event).await;
                     }
-                    None => open = false,
+                    None => {
+                        open = false;
+                        if process_identity.as_ref().is_some_and(process_is_still_ours) {
+                            break ExitReason::TransportLost;
+                        }
+                    }
                 },
                 reason = &mut exited => break reason,
             }
@@ -237,7 +250,9 @@ impl Runner {
         self.save(state)
     }
 
-    fn on_exit(&self, state: &mut Session, reason: String) -> Result<(), RunnerError> {
+    /// `pump` uses the launcher's wait status or the recorded process identity after RPC EOF;
+    /// it never derives an exit cause from diagnostic text.
+    fn on_exit(&self, state: &mut Session, reason: ExitReason) -> Result<(), RunnerError> {
         if state.gone {
             return Ok(());
         }

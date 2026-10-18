@@ -937,3 +937,42 @@ fn approval_and_question_requests_are_denied_without_stalling_the_turn() {
         }
     }
 }
+
+#[test]
+fn host_exit_reason_uses_process_status_or_identity_before_cleanup() {
+    for (reason, expected) in [
+        (ExitReason::TransportLost, ExitReason::TransportLost),
+        (ExitReason::Killed, ExitReason::Killed),
+        (ExitReason::Exited, ExitReason::Exited),
+        (ExitReason::Unknown, ExitReason::Unknown),
+    ] {
+        let mut f = Fixture::new();
+        if reason != ExitReason::TransportLost {
+            f.launcher.exit_as(reason);
+        }
+        f.runner
+            .with_session(&f.handle, |state| f.runner.host_gone(state))
+            .unwrap();
+        let event = f
+            .seen()
+            .into_iter()
+            .find(|event| matches!(event.kind, AdapterEventKind::HostExited { .. }))
+            .expect("host-gone publishes its typed cause");
+        assert_eq!(
+            event.kind,
+            AdapterEventKind::HostExited { reason: expected }
+        );
+    }
+}
+
+#[test]
+fn close_reports_the_module_stop_request_as_stopped() {
+    let mut f = Fixture::new();
+    f.runner.close(&f.handle).unwrap();
+    assert!(f.seen().iter().any(|event| {
+        event.kind
+            == AdapterEventKind::HostExited {
+                reason: ExitReason::Stopped,
+            }
+    }));
+}

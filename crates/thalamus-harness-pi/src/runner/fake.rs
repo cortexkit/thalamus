@@ -56,6 +56,8 @@ pub(super) struct Script {
     pub swallow_once: Option<String>,
     /// Never answer `get_state`.
     pub stall_get_state: bool,
+    /// Process identity supplied when the test models a broken pipe to a still-live host.
+    pub process_identity: Option<thalamus_harness::process_identity::ProcessIdentity>,
 }
 
 pub(super) struct FakeState {
@@ -71,7 +73,7 @@ pub(super) struct FakeState {
     pub runs: usize,
     abort: bool,
     released: bool,
-    exit: Option<oneshot::Sender<String>>,
+    exit: Option<oneshot::Sender<ExitReason>>,
 }
 
 pub(super) struct FakePi {
@@ -96,6 +98,7 @@ impl FakePi {
         let (stdin_near, mut stdin_far) = duplex(1 << 20);
         let (stdout_near, stdout_far) = duplex(1 << 20);
         let (exit_tx, exit_rx) = oneshot::channel();
+        let process_identity = script.process_identity.clone();
         let fake = Arc::new(Self {
             state: Mutex::new(FakeState {
                 session_id: session_id.into(),
@@ -134,12 +137,13 @@ impl FakePi {
                 }
             }
             // Pi exits when stdin closes.
-            reader.exit("stdin closed").await;
+            reader.exit(ExitReason::Exited).await;
         });
         let stdio = PiStdio {
             stdin: Box::new(stdin_near),
             stdout: Box::new(stdout_near),
-            exited: Box::pin(async move { exit_rx.await.unwrap_or_else(|_| "dropped".into()) }),
+            exited: Box::pin(async move { exit_rx.await.unwrap_or(ExitReason::Unknown) }),
+            process_identity,
         };
         (fake, stdio)
     }
@@ -172,14 +176,19 @@ impl FakePi {
         self.out.lock().await.is_none()
     }
 
+    /// Close the RPC transport without resolving the child-exit future.
+    pub(super) async fn drop_transport(&self) {
+        self.out.lock().await.take();
+    }
+
     /// The process ends: stdout closes and the exit future resolves.
-    pub(super) async fn exit(&self, reason: &str) {
+    pub(super) async fn exit(&self, reason: ExitReason) {
         if let Some(mut out) = self.out.lock().await.take() {
             let _ = out.shutdown().await;
         }
         let exit = self.lock().exit.take();
         if let Some(exit) = exit {
-            let _ = exit.send(reason.into());
+            let _ = exit.send(reason);
         }
     }
 

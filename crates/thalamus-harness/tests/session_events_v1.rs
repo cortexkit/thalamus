@@ -66,8 +66,6 @@ struct ObservationInput {
     error_class: Option<ErrorClass>,
     #[serde(default)]
     detail: Option<Detail>,
-    #[serde(default)]
-    exit_reason: Option<ExitReason>,
 }
 impl From<&ObservationInput> for Observation {
     fn from(o: &ObservationInput) -> Self {
@@ -77,7 +75,6 @@ impl From<&ObservationInput> for Observation {
             reconciled_outcome: o.reconciled_outcome,
             error_class: o.error_class,
             detail: o.detail.clone(),
-            exit_reason: o.exit_reason,
         }
     }
 }
@@ -126,6 +123,27 @@ fn vectors_cover_every_kind_and_the_edge_cases() {
     for kind in EventKind::ALL {
         assert!(kinds.contains(kind.as_str()), "no vector for {kind:?}");
     }
+    let exit_reasons: Vec<ExitReason> = file
+        .vectors
+        .iter()
+        .filter_map(|vector| match &vector.adapter_event.kind {
+            AdapterEventKind::HostExited { reason } => Some(*reason),
+            _ => None,
+        })
+        .collect();
+    for reason in [
+        ExitReason::Exited,
+        ExitReason::Killed,
+        ExitReason::Stopped,
+        ExitReason::TransportLost,
+        ExitReason::AttachFailed,
+        ExitReason::Unknown,
+    ] {
+        assert!(
+            exit_reasons.contains(&reason),
+            "no host-exit vector for {reason:?}"
+        );
+    }
     let has = |needle: &str| {
         published
             .iter()
@@ -146,6 +164,33 @@ fn vectors_cover_every_kind_and_the_edge_cases() {
             .any(|v| v.kind == Some(EventKind::TurnEnded) && v.payload.is_none()),
         "no vector for a weak turn end that is not published"
     );
+}
+
+#[test]
+fn mapper_copies_each_host_exit_reason() {
+    let binding = SessionBinding::new(HarnessIdentity::Pi, "/work/project", "pi-session-42", None);
+    for reason in [
+        ExitReason::Exited,
+        ExitReason::Killed,
+        ExitReason::Stopped,
+        ExitReason::TransportLost,
+        ExitReason::AttachFailed,
+        ExitReason::Unknown,
+    ] {
+        let event = AdapterEvent {
+            session: SessionId("pi-session-42".into()),
+            sequence: 1,
+            quality: Quality::Strong,
+            source: FactSource::Protocol,
+            kind: AdapterEventKind::HostExited { reason },
+        };
+        let mapped = from_adapter_event(&binding, &event, &Observation::default())
+            .expect("host exits publish");
+        let SessionEvent::HostExited(mapped) = mapped else {
+            panic!("host-exit adapter event mapped to another event kind");
+        };
+        assert_eq!(mapped.reason, reason);
+    }
 }
 
 #[test]
@@ -238,8 +283,8 @@ fn adapter_turn_id(event: &AdapterEvent) -> Option<&str> {
 /// Payloads never carry message text, tool arguments, credentials, or paths. The project
 /// root and native session id reach the wire only inside the `session_ref` hash, and the
 /// host's turn id only inside the `turn_id` hash. The planted values appear in the vectors'
-/// inputs (project root, adapter turn ids, free-text exit reasons, tool arguments, message
-/// ids), so a mapper that copied any of them through would leak them.
+/// inputs (project root, adapter turn ids, tool arguments, message ids), so a mapper that
+/// copied any of them through would leak them.
 #[test]
 fn no_payload_carries_a_planted_secret_text_or_path() {
     let file = load();
@@ -302,7 +347,7 @@ fn no_payload_carries_a_planted_secret_text_or_path() {
         },
         AdapterEventKind::Idle,
         AdapterEventKind::HostExited {
-            reason: leak.clone(),
+            reason: ExitReason::Unknown,
         },
     ];
     let forbidden = [

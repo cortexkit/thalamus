@@ -385,8 +385,39 @@ pub enum AdapterEventKind {
     },
     Idle,
     HostExited {
-        reason: String,
+        reason: ExitReason,
     },
+}
+
+/// The known causes of a host exit, also used by session-events v1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExitReason {
+    /// The harness module stopped the host on purpose.
+    Stopped,
+    /// A signal from outside the harness module ended the host.
+    Killed,
+    /// The host exited by itself with any exit code.
+    Exited,
+    /// The connection to a still-running host was lost.
+    TransportLost,
+    /// The harness module failed to attach to the host.
+    AttachFailed,
+    /// The adapter could not determine the exit reason.
+    Unknown,
+}
+
+impl ExitReason {
+    /// Classify an observed child status without interpreting a diagnostic message.
+    pub fn from_exit_status(code: Option<i32>, signal: Option<i32>) -> Self {
+        if signal.is_some() {
+            Self::Killed
+        } else if code.is_some() {
+            Self::Exited
+        } else {
+            Self::Unknown
+        }
+    }
 }
 /// The ingest sequence is monotonic within one session, across all source kinds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -459,6 +490,36 @@ mod tests {
             );
         }
         assert!(serde_json::from_str::<HarnessIdentity>("\"mcp:opencode\"").is_err());
+    }
+    #[test]
+    fn host_exit_reason_is_closed_and_uses_only_observed_status() {
+        assert_eq!(
+            ExitReason::from_exit_status(Some(1), None),
+            ExitReason::Exited
+        );
+        assert_eq!(
+            ExitReason::from_exit_status(None, Some(9)),
+            ExitReason::Killed
+        );
+        assert_eq!(
+            ExitReason::from_exit_status(None, None),
+            ExitReason::Unknown
+        );
+        for reason in [
+            ExitReason::Stopped,
+            ExitReason::Killed,
+            ExitReason::Exited,
+            ExitReason::TransportLost,
+            ExitReason::AttachFailed,
+            ExitReason::Unknown,
+        ] {
+            let bytes = serde_json::to_vec(&reason).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<ExitReason>(&bytes).unwrap(),
+                reason
+            );
+        }
+        assert!(serde_json::from_str::<ExitReason>("\"other\"").is_err());
     }
     #[test]
     fn measured_session_capabilities_and_worker_attribution_round_trip() {

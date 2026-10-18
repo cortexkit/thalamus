@@ -725,7 +725,10 @@ async fn stop_ladder_closes_stdin_first_and_never_signals_a_cooperative_child() 
         .unwrap();
     let pid = host.record().process.pid;
     fixture.captured(pid).await;
+    let stop_requested = host.stop_requested();
+    assert!(!stop_requested.load(std::sync::atomic::Ordering::SeqCst));
     let report = host.shutdown().await.unwrap();
+    assert!(stop_requested.load(std::sync::atomic::Ordering::SeqCst));
     assert_eq!(
         fixture.events(pid),
         vec!["eof"],

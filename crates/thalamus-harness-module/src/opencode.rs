@@ -763,6 +763,17 @@ impl Manager {
                 &launch,
                 lane_facts(Lane::Pi),
             );
+            let (process_identity, stop_requested) = match &host {
+                Host::Pi(pi_host) => {
+                    let pi_host = pi_host.lock().await;
+                    (
+                        Some(pi_host.record().process.clone()),
+                        Some(pi_host.stop_requested()),
+                    )
+                }
+                Host::Opencode(_) => (None, None),
+            };
+            let exit = stdio.exit;
             let opened = tokio::time::timeout_at(
                 deadline,
                 runner.attach(
@@ -771,7 +782,19 @@ impl Manager {
                     thalamus_harness_pi::runner::PiStdio {
                         stdin: Box::new(stdio.stdin),
                         stdout: Box::new(stdio.stdout),
-                        exited: Box::pin(async move { format!("{:?}", stdio.exit.await) }),
+                        // The Pi host waiter reports the child's OS exit status here; keep the
+                        // classification typed instead of forwarding a debug string.
+                        exited: Box::pin(async move {
+                            let exit = exit.await;
+                            if stop_requested
+                                .is_some_and(|stop| stop.load(std::sync::atomic::Ordering::SeqCst))
+                            {
+                                ExitReason::Stopped
+                            } else {
+                                ExitReason::from_exit_status(exit.code, exit.signal)
+                            }
+                        }),
+                        process_identity,
                     },
                 ),
             )

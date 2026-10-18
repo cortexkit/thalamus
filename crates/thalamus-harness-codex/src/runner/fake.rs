@@ -73,6 +73,7 @@ pub(super) struct Process {
     /// Frames written by Codex and not yet read by the runner.
     outbox: VecDeque<Value>,
     alive: bool,
+    observed_exit: Option<thalamus_harness::contract::ExitReason>,
 }
 
 fn with_id(mut frame: Value, id: &Value) -> Value {
@@ -322,6 +323,19 @@ impl Connection for FakeCodex {
     fn alive(&self) -> bool {
         lock(&self.process).alive
     }
+    fn process_alive(&self) -> Option<bool> {
+        Some(lock(&self.process).alive)
+    }
+    fn exit_reason(&mut self) -> thalamus_harness::contract::ExitReason {
+        let process = lock(&self.process);
+        process.observed_exit.unwrap_or_else(|| {
+            if process.alive {
+                thalamus_harness::contract::ExitReason::TransportLost
+            } else {
+                thalamus_harness::contract::ExitReason::Unknown
+            }
+        })
+    }
     fn stop(&mut self) {
         lock(&self.process).alive = false;
     }
@@ -370,7 +384,17 @@ impl FakeLauncher {
     }
     /// The process dies without the runner having written or read anything.
     pub(super) fn kill(&self) {
-        lock(&self.process()).alive = false;
+        let process = self.process();
+        let mut process = lock(&process);
+        process.alive = false;
+        process.observed_exit = Some(thalamus_harness::contract::ExitReason::Killed);
+    }
+    /// Record a natural child exit or a cause the fixture cannot establish.
+    pub(super) fn exit_as(&self, reason: thalamus_harness::contract::ExitReason) {
+        let process = self.process();
+        let mut process = lock(&process);
+        process.alive = false;
+        process.observed_exit = Some(reason);
     }
     /// Codex finishes the running turn on its side; the runner has not read it yet.
     pub(super) fn complete(&self) {

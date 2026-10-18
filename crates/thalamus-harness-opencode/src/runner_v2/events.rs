@@ -296,7 +296,20 @@ impl Runner {
         state.checkpoint.status = SessionStatus::Uncertain;
         state.checkpoint.reconciled = false;
         self.save(&state)?;
-        self.reconcile_locked(&mut state).await?;
+        let reconciliation = self.reconcile_locked(&mut state).await;
+        // Reaching private status and history endpoints proves the host is alive and only its
+        // SSE transport was lost. If reconciliation fails too, the process cause is unknown.
+        let reason = if reconciliation.is_ok() {
+            ExitReason::TransportLost
+        } else {
+            ExitReason::Unknown
+        };
+        self.emit(
+            &mut state,
+            AdapterEventKind::HostExited { reason },
+            FactSource::Heuristic,
+        )?;
+        reconciliation?;
         self.drain(&mut state).await
     }
     pub(super) async fn pump(

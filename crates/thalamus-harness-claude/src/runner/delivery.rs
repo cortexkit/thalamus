@@ -183,7 +183,7 @@ impl<W: AsyncWrite + Unpin + Send + 'static> Actor<W> {
             .await;
         if result.is_err() {
             self.transition(&receipt.request.delivery_id, ReceiptState::OutcomeUnknown)?;
-            self.exit(false)?;
+            self.exit(false, None)?;
         }
         result
     }
@@ -298,7 +298,11 @@ impl<W: AsyncWrite + Unpin + Send + 'static> Actor<W> {
         Ok(())
     }
 
-    pub(super) fn exit(&mut self, confirmed: bool) -> Result<(), RunnerError> {
+    pub(super) fn exit(
+        &mut self,
+        confirmed: bool,
+        reason: Option<ExitReason>,
+    ) -> Result<(), RunnerError> {
         if !self.gone {
             self.gone = true;
             self.live(Liveness::Gone);
@@ -309,10 +313,13 @@ impl<W: AsyncWrite + Unpin + Send + 'static> Actor<W> {
                 });
                 self.turns.open = false;
             }
-            self.emit(Event::HostExited);
             for (_, task) in self.permissions.drain() {
                 task.abort();
             }
+        }
+        if let Some(reason) = reason.filter(|_| !self.host_exit_emitted) {
+            self.emit(Event::HostExited { reason });
+            self.host_exit_emitted = true;
         }
         for receipt in self.receipts()? {
             self.reconcile(&receipt)?;

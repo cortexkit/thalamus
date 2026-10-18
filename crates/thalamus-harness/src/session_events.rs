@@ -16,6 +16,7 @@
 //!
 //! The project root and the host's session id reach the wire only inside the `session_ref`
 //! hash, and the host's turn id only inside the `turn_id` hash.
+pub use crate::contract::ExitReason;
 use crate::contract::{
     AdapterEvent, AdapterEventKind, FactSource, HarnessIdentity, Quality as AdapterQuality,
     TurnOutcome,
@@ -393,24 +394,6 @@ pub enum ErrorClass {
     Unknown,
 }
 
-/// Why the host process went away.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ExitReason {
-    /// The host exited on its own, with any exit code.
-    Exited,
-    /// A signal from outside the harness module ended it.
-    Killed,
-    /// The harness module stopped it on purpose.
-    Stopped,
-    /// The connection to the host broke, so what happened to it was not seen.
-    TransportLost,
-    /// The harness module could not attach to the host.
-    AttachFailed,
-    /// None of the above could be established.
-    Unknown,
-}
-
 /// `scope` is required on the wire and may be `null`. A plain `Option` field would also
 /// accept a payload that leaves the key out, which hides a publisher that forgot it.
 fn required_nullable<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
@@ -673,9 +656,6 @@ pub struct Observation {
     pub error_class: Option<ErrorClass>,
     /// A machine code refining `error_class`. Ignored on a turn that did not fail.
     pub detail: Option<Detail>,
-    /// Why the host went away, when the adapter has a typed reason. The adapter's free-text
-    /// reason is never parsed; without a typed reason the event says `unknown`.
-    pub exit_reason: Option<ExitReason>,
 }
 
 /// Maps one internal adapter event to the session event it publishes, or `None` when it
@@ -751,13 +731,13 @@ pub fn from_adapter_event(
             quality,
             source,
         })),
-        AdapterEventKind::HostExited { .. } => Some(SessionEvent::HostExited(HostExited {
+        AdapterEventKind::HostExited { reason } => Some(SessionEvent::HostExited(HostExited {
             session_ref,
             scope,
             harness,
             seq,
             at_ms,
-            reason: observed.exit_reason.unwrap_or(ExitReason::Unknown),
+            reason: *reason,
             error_class: observed.error_class,
             detail: observed.detail.clone(),
         })),

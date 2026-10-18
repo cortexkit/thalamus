@@ -985,7 +985,7 @@ async fn restart_reconciles_from_the_anchor() {
     // Silent: the runner saw no events, so both are still only handed over.
     assert_eq!(f.receipt("lands").state, ReceiptState::HandedToHost);
     // The module dies; its child exits with it, and a new module sweeps the ledger.
-    old.exit("owner died").await;
+    old.exit(ExitReason::Unknown).await;
     while f.runner.liveness(&f.handle).await.unwrap().unwrap().state
         != thalamus_harness::liveness::Liveness::Gone
     {
@@ -1048,14 +1048,14 @@ async fn host_exit_marks_gone_and_unknown() {
     .await;
     f.steer("h", "HELD").await;
     f.until_fake(|s| s.runs == 1).await;
-    f.fake().exit("killed").await;
+    f.fake().exit(ExitReason::Killed).await;
     let exited = f
         .until_event(|k| matches!(k, AdapterEventKind::HostExited { .. }))
         .await;
     assert_eq!(
         exited,
         AdapterEventKind::HostExited {
-            reason: "killed".into()
+            reason: ExitReason::Killed
         }
     );
     assert!(f.seen.iter().any(|k| matches!(
@@ -1083,6 +1083,55 @@ async fn host_exit_marks_gone_and_unknown() {
         )
         .await;
     assert!(matches!(refused, Err(RunnerError::Gone)), "{refused:?}");
+}
+
+#[tokio::test]
+async fn host_exit_preserves_available_wait_status_classifications() {
+    for reason in [
+        ExitReason::Exited,
+        ExitReason::Killed,
+        ExitReason::Stopped,
+        ExitReason::Unknown,
+    ] {
+        let mut f = Fixture::with(Script::default(), |_| {}).await;
+        f.fake().exit(reason).await;
+        let exited = f
+            .until_event(|kind| matches!(kind, AdapterEventKind::HostExited { .. }))
+            .await;
+        assert_eq!(exited, AdapterEventKind::HostExited { reason });
+    }
+}
+
+#[tokio::test]
+async fn rpc_eof_while_the_recorded_process_is_alive_is_transport_lost() {
+    let mut child = tokio::process::Command::new("sleep")
+        .arg("30")
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let process_identity = thalamus_harness::process_identity::read_identity(child.id().unwrap())
+        .unwrap()
+        .unwrap();
+    let mut f = Fixture::with(
+        Script {
+            process_identity: Some(process_identity),
+            ..Script::default()
+        },
+        |_| {},
+    )
+    .await;
+    f.fake().drop_transport().await;
+    let exited = f
+        .until_event(|kind| matches!(kind, AdapterEventKind::HostExited { .. }))
+        .await;
+    assert_eq!(
+        exited,
+        AdapterEventKind::HostExited {
+            reason: ExitReason::TransportLost,
+        }
+    );
+    child.kill().await.unwrap();
+    let _ = child.wait().await;
 }
 
 #[tokio::test]
