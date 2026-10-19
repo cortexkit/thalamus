@@ -79,6 +79,9 @@ LIVE_STATES = {
     ("crates/thalamus-harness-module/src/agent_data/opencode.rs", "activating"): "in-flight "
     "activation marker: set when an activation starts and cleared by a drop guard when it "
     "ends on any path, so status never reads a stale verdict",
+    ("crates/thalamus-harness-module/src/bridge/shim.rs", "journal"): "lazily opened journal "
+    "handle: set on the first successful open; a failed open returns the error and the next "
+    "shim request tries again, so it never holds a verdict that the store is unavailable",
     ("crates/thalamus-harness-module/src/mc_relay.rs", "route"): "cached MC route handle: "
     "cleared on relay_unavailable and closed on revocation; a later call reopens it, "
     "not a verdict that MC is healthy",
