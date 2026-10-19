@@ -305,7 +305,8 @@ Implement the kit's `LlmRunnerSubject: cortexkit_role_harness::Harness` and
 `RunnerRoute`. `session_route(handle, session, stamp)` opens a real daemon-attested,
 session-bound management route, preserving names across restart. `request` sends
 one `{method,params}` REQUEST and decodes the terminal frame; `subscribe` collects
-stream events through a quiet window. **Never call `Runner::dispatch` in-process** or
+stream events until no new event has arrived for the kit's settle interval, then
+returns what it has. **Never call `Runner::dispatch` in-process** or
 synthesize management replies. `owner_stamp` and `stranger_stamp` must represent
 distinct actual principals. `capabilities` must exactly match discovery groups plus
 honestly implemented fixture hooks; a missing fixture hook is not a runner capability
@@ -324,7 +325,8 @@ is not this configurable scripted adapter.
 
 Serve model-facing `conformance_echo` through a real tool-provider module admitted
 by the session's frozen fetch plan, using a tool item that names the provider module.
-Execute the script's exact arguments/result and count invocations outside
+Execute the tool call exactly as the case's `Script` scripted it (its arguments and
+its result), and count invocations outside
 the runner process/state root; held calls must resolve `await_tool_call` and wait for
 `release_tool_call`. Supply a native unattributable-record fixture independently of
 reads, or explicitly prove the host cannot store one (`NotSupported` fails the case).
