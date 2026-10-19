@@ -292,12 +292,13 @@ cargo metadata --locked --manifest-path probes/harness-llm-runner-conformance/Ca
 cargo run --locked --manifest-path probes/harness-llm-runner-conformance/Cargo.toml --example inventory
 ```
 
-**No live conformance case has been run or passed here.** The following inventory is
-an adapter handoff, not a suite report. Live conformance is unverified pending the
-separate live adapter. Unit tests and the existing real-OpenCode smoke are not
-substitutes for that adapter. Some otherwise applicable cases may expose existing
-host limitations (especially dispatch evidence); do not omit a declared group's
-cases to manufacture a pass.
+The live adapter is the ignored `real_runner_conformance` test in that workspace; its
+README has the exact Mac command and the latest per-case results. The inventory below
+is the adapter handoff written before that adapter existed: its "unverified" column
+means "needs the live adapter", not a result. Unit tests and the existing
+real-OpenCode smoke are not substitutes for the live adapter. Some otherwise
+applicable cases expose host limitations (especially dispatch evidence); do not omit
+a declared group's cases to manufacture a pass.
 
 ### Required adapter interfaces
 
@@ -345,7 +346,7 @@ with nothing after it reaching storage. The inventory below names the fixture ho
 the kit's complete narrowing list is `NARROWINGS`. In particular, the kit checks only
 Setup for compaction and has no live case for send-at-ceiling refusal.
 
-### Durable crash-point placement (not installed by this change)
+### Durable crash-point placement
 
 | Exact point | Location for the adapter's hook | Constraint |
 |---|---|---|
@@ -360,7 +361,16 @@ Setup for compaction and has no live case for send-at-ceiling refusal.
 | `CompactionApplied` | Future views WAL application, before the next model request | Not yet present; means fetched async view durably recorded, not removed synchronous `compaction.ready` |
 
 All paths in this table are below `crates/thalamus-harness-module/src/`. The named
-points are the exact contract spellings; there are no crash-cut hooks in this change.
+points are the exact contract spellings. `Admitted`, `SendRecorded`,
+`ToolResultRecorded`, `Terminal` and `RetentionTombstoned` have hooks at exactly these
+locations (`runner/crash_hook.rs`), compiled only with the test-only
+`runner-crash-hooks` feature. The conformance probe arms one point through
+`THALAMUS_RUNNER_CRASH_DIR`; the runner stops itself with SIGSTOP right after the
+point's transaction, and the probe kills it with SIGKILL. A normal build has no hook
+code and ignores the variable (`runner::tests::crash_points` and
+`tests/runner_crash_hooks.rs`). `ToolResultRecorded` is as coarse as the observer:
+when the host finished quickly, the same transaction can also hold the run's terminal
+state. The other points have no hook.
 
 ### Every published 0.7.0 case
 

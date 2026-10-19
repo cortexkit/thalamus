@@ -5,20 +5,34 @@
 `ck-thalamus-harness` process and stock OpenCode **1.18.35**. It is not a CI job.
 The kit is a dev-dependency of this separate workspace, with its own lockfile;
 its SUBC 0.32 / runner 0.3 contracts do not change the production workspace pins.
-The module is consumed by path with the opt-in `test-support` feature. The binary
-uses the module's actual `src/main.rs`, not a replacement wire server.
+The module is consumed by path with its opt-in `test-support` and
+`runner-crash-hooks` features. The binary uses the module's actual `src/main.rs`,
+not a replacement wire server. The kit and runner contract are pinned exactly
+(`=0.7.0`, `=0.3.0`); adding them to the root workspace would bring SUBC 0.32 beside
+production's 0.31 graph and break the production lock/daemon invariant checked by
+`probes/pin_reachability.py`.
+
+The `inventory` example prints all 109 published cases with their requirements,
+read from the kit's own `CASES`:
+
+```sh
+cargo run --locked --manifest-path probes/harness-llm-runner-conformance/Cargo.toml --example inventory
+```
 
 ## What is real
 
 The test starts a private daemon at the revision in root
 `Cargo.toml`'s `[workspace.metadata.subc-test-daemon]`. It supervises the harness,
-two scope owners and a tool provider. Every supervised executable passes through
+three scope owners and a tool provider. Every supervised executable passes through
 `cortexkit_test_support::ckdev_binary`; the daemon never launches a guessed
 `target/` path. The explicit daemon binary is a Cargo-reported build artifact,
 and its source checkout must match the root revision before the test starts.
 
-Routes are authenticated with credentials minted for the private
-`conformance-owner` and `conformance-stranger` scope-owner processes. `route.open` asks the daemon for the management route bound to
+Routes are authenticated with credentials minted for three private scope-owner
+processes: `conformance-owner` (the session owner), `conformance-stranger` (a caller
+the runner must refuse) and `conformance-sender` (the module a plan names in
+`senders`, for the delivery-order cases). `route.open` asks the daemon for the
+management route bound to
 `(opencode, private project root, kit session name)`. The daemon stamps its
 principal and scope. `RunnerRoute` returns the actual RESPONSE or ERROR body;
 it **does not unwrap `result`, repair schemas or call `Runner::dispatch`**.
@@ -51,34 +65,63 @@ vault, provider account, native host database or installed OpenCode is used.
 Failed runs retain private diagnostics; successful runs remove their state.
 Launch credentials are never copied into the durable kit report.
 
+## Capabilities
+
+The kit's group capabilities are derived from `thalamus_harness_module::runner::GROUPS`,
+the list the runner's `role.describe` advertises, so the rig can never declare a group
+the runner does not serve. `plans` has no kit capability and declares nothing. The
+rig adds one fixture capability, `hold_tool_calls`, which the tool provider
+implements. Everything the runner does not advertise stays undeclared and its cases
+skip by name: `adopt`, `compaction`, `model_view`, `structured_output`,
+`input_token_cap`, `dispatch_attribution`, `tags`, `run_cancel.at: step_boundary`.
+Fixture capabilities the rig does not implement also stay undeclared:
+`hold_context_ceiling`, `host_metadata_change` and `advance_retention_clock`.
+`turn_system_supported` is false: OpenCode 1 has no turn-scoped system message.
+
 ## Crash cuts
 
-The kill-and-restart implementation arms `crash/arm` with a named point and waits
-for an atomically published `crash/reached` containing only `{point, pid}`.
-Arming refuses symlinks, non-owned directories, permissions other than 0700 and
-an already armed directory. The acknowledgement must name the requested point,
-contain exactly those two fields and address a positive process ID, not a
-process group. The rig stops supervision before SIGKILL and tears down that
-private daemon before restarting on the same root. It never truncates SQLite
-or treats an in-memory reset as a process kill. Unit tests exercise the actual
-signal/reap/same-root restart primitive with a child process.
+The runner has named crash points, compiled only with the module's test-only
+`runner-crash-hooks` feature (`crates/thalamus-harness-module/src/runner/crash_hook.rs`).
+A shipped build has no hook code and ignores `THALAMUS_RUNNER_CRASH_DIR`; the module's
+`runner::tests::crash_points` and `tests/runner_crash_hooks.rs` prove both. The rig
+declares exactly the points with hooks:
 
-At contract 0.2.6 the runner has **no named hooks**: the adapter declares no
-points, and the kit correctly fails its overall verdict with “no kill was made”.
-The machinery is present but makes no named-cut coverage claim until runner
-hooks exist. Hooks must be compiled only with test support; a normal-build test
-must prove that setting `THALAMUS_RUNNER_CRASH_DIR` has no effect.
+| Point | Where the runner stops |
+|---|---|
+| `Admitted` | after the transaction holding the new session, its send and its run |
+| `SendRecorded` | after the send's transaction, before the host receives the prompt |
+| `ToolResultRecorded` | after the transaction ingesting a finished host row that closes a tool call |
+| `Terminal` | after the transaction recording a run's terminal state |
+| `RetentionTombstoned` | after the tombstone and content erasure, before the host copy is deleted |
+
+`StepRecorded` and `DispatchIntent` are not declared: OpenCode runs the model step and
+the tool dispatch itself, and the runner only sees them afterwards in host history.
+`FoldRecorded` and `CompactionApplied` belong to compaction, which is not served.
+`ToolResultRecorded` is only as fine as the runner's observation: when the host
+finished quickly, the same transaction also holds the run's terminal state, and
+OpenCode itself may already have asked the model for the next step.
+
+`kill_at` arms `crash/arm` with the point name and waits for `crash/reached`. Arming
+refuses symlinks, directories not owned by the user, permissions other than 0700 and
+an already armed directory. When the runner reaches the armed point it consumes the
+arm, stops its whole process with SIGSTOP, and only then publishes `reached`
+atomically, holding exactly `{point, pid}`. The acknowledgement must name the requested
+point and a positive process ID, never a process group. The rig stops the daemon (so it
+cannot respawn the module), sends SIGKILL to that process, tears the private daemon
+down, and reaps the orphaned OpenCode servers with the harness's own inventory sweep
+(`thalamus_harness_opencode::host::sweep`). `restart` clears the crash files and the
+previous daemon's connection and identity files, then starts a new daemon and module
+on the same root and store. Each kill is reported as `fault_hook_then_process_kill`,
+a real process kill. It never truncates SQLite or resets state in memory.
 
 The native unknown-origin attribution fixture writes an imported user message
 and text part into the private OpenCode database. Its ordinal comes from the
 native insertion transaction, never from `session.read`; it creates no runner
-receipt or invented run. Adoption requires a production host-start path with a
-plan already applied; the adapter does not inject an applied plan into runner
-storage. The base runner advertises adoption, so its cases are declared and
-can fail. A runner that no longer advertises it must omit that subject capability.
-Retention uses real time; the kit skips waits above 30 seconds by name rather
-than asserting deletion from an `expired` read. No accelerated-clock capability
-is claimed.
+receipt or invented run. Retention uses real time; the kit skips waits above 30
+seconds by name rather than asserting deletion from an `expired` read, and the runner
+promises deletion within 5 minutes, so every retention case that waits for expiry
+skips (including `crash_at_RetentionTombstoned`, whose hook is therefore present but
+not exercised live).
 
 ## Published source requirements
 
@@ -93,25 +136,28 @@ Paths below are relative to the downloaded registry package
 | Select turns by assistant history count; scripts survive kills | `src/subject.rs:546-555` |
 | Scripted tool's arguments/result/hold, external invocation count and release | `src/subject.rs:276-295,675-704` |
 | Native unknown-origin fixture; construction-derived ordinal/marker, no synthetic replies | `src/subject.rs:588-600`, `README.md:33-50` |
-| Host-start adoption hook must apply plan outside role sends | `src/subject.rs:448-475` |
+| Host-start adoption hook must apply plan outside role sends (unused: adoption is not advertised) | `src/subject.rs:448-475` |
+| Delivery-order cases need a plan-named sender module and its plan members | `src/subject.rs:483-504`, `src/delivery_order.rs:68-110` |
 | Retention inspection must use durable completion and stores, not expired replies | `src/subject.rs:706-735` |
 | Real-time retention waits above 30 seconds skip without a clock hook | `README.md:74-82` |
 | Declare supported groups; omitted requirements are skipped, never passed | `src/subject.rs:372-377`, `src/runner.rs:219-250` |
 | Arm before polling trigger; dropping a handle stops its module; restart on same root | `cortexkit-role-harness-0.1.0/src/lib.rs:194-238` |
 | Durable state ends exactly at named point; at least one real process kill | `cortexkit-role-harness-0.1.0/src/lib.rs:17-47,84-106`; kit `src/runner.rs:165-190` |
+| Kill points are derived from `declared_points`, never from capabilities | `src/runner.rs:59-72`, `src/subject.rs:78-82` |
+| What each crash point means | `cortexkit-role-llm-runner-0.3.0/src/points.rs:10-66` |
+| Crash scenario: second session read before the kill, trigger is the cut session's first send, same-`send_id` retry after restart | `src/crash.rs:87-317` |
 | Per-case outcome, including skips/inapplicable rules, and full suite verdict | `src/report.rs:481-623`, `README.md:84-94` |
 
 `probes/opencode/mock_provider.py:5-18` delegates to the hard-coded probe model;
 `probes/opencode/probe.py:79-123` answers fixed probe markers rather than accepting
 the kit's scripts. This workspace therefore implements a script-driven codec
-instead of silently substituting that model. Unsupported compaction, structured
-output, input-cap, tags and delivery-order groups are not declared.
+instead of silently substituting that model.
 
 ## Exact Mac command
 
 From the Thalamus repository root, install the stock native OpenCode package and
-build the pinned daemon privately. These are the commands used for the baseline;
-Cargo artifact discovery avoids assuming a target directory. Requires Git,
+build the pinned daemon privately. These are the commands used for the results
+below; Cargo artifact discovery avoids assuming a target directory. Requires Git,
 Python 3, npm and the repository Rust toolchain.
 
 ```sh
@@ -131,28 +177,47 @@ export CK_SUBC_BIN="$(python3 -c 'import json,sys; print(next(m["executable"] fo
 export THALAMUS_SUBCONSCIOUS_ROOT="$PROBE/.scratch/subconscious"
 export THALAMUS_OPENCODE_BIN="$PROBE/.scratch/opencode/node_modules/opencode-darwin-arm64/bin/opencode"
 # Use an absolute durable evidence path, outside target/ or other build caches.
-export CONFORMANCE_REPORT="$PWD/.cortexkit/internal-docs/investigations/llm-runner-conformance.txt"
+export CONFORMANCE_REPORT="$PWD/.cortexkit/internal-docs/investigations/llm-runner-conformance-030.txt"
 mkdir -p "$(dirname "$CONFORMANCE_REPORT")"
 cargo test --locked --manifest-path "$PROBE/Cargo.toml" --test live \
   real_runner_conformance -- --ignored --exact --nocapture
 ```
 
-Use `opencode-darwin-x64@1.18.35` and its corresponding native binary on Intel
-Macs. Missing prerequisites fail; they never produce an early-return pass.
-The live test fails when any kit case fails or no named real kill occurred.
+To run another OpenCode build, point `THALAMUS_OPENCODE_BIN` at it; the rig refuses any
+binary whose `--version` is not `1.18.35`. Use `opencode-darwin-x64@1.18.35` and its
+native binary on Intel Macs. Missing prerequisites fail; they never produce an
+early-return pass. The live test fails when any kit case fails or no named real kill
+occurred. A failed run keeps its private scratch root (daemon, module and OpenCode
+logs, stores) under `.scratch/run-*` and prints its path.
 
 ## Status and checks
 
-The 0.2.6 baseline reaches the real runner and records every kit case. The
-independent model/echo preflight passes. Across 109 kit cases, the baseline reports
-3 PASS, 53 FAIL, 48 SKIP and 5 N/A lines. Three N/A lines are missing-compaction
-skips; two are inapplicable because the runner declares every relevant mode or
-group. The suite is
-**not conforming**: bare
-role replies are wrapped in `result`, so shape/admission-dependent cases fail,
-and no named kill is possible. The full rendered kit output, with exact replies,
-is saved at `CONFORMANCE_REPORT`; skips retain their precise missing requirements.
-Do not interpret an expected baseline failure as a passing conformance gate.
+Last run on 2026-10-19 on macOS (arm64), runner contract 0.3.0, stock OpenCode
+1.18.35, daemon at the pinned revision; about 520 s. The independent model/echo
+preflight passes (two model requests, one echo invocation, scripted result in the
+second request). Of 109 cases: **46 PASS, 5 FAIL, 50 SKIP, 8 N/A**. Four named real
+kills were recorded (`Admitted`, `SendRecorded`, `ToolResultRecorded`, `Terminal`, each
+`fault_hook_then_process_kill`), each followed by a same-root restart. The suite
+**fails** on the five cases below; every one is a runner or host behaviour, not a rig
+defect:
+
+| Case | Kit output | Cause |
+|---|---|---|
+| `crash_at_Admitted`, `crash_at_SendRecorded` | the run did not end within 400 polls | After the restart the module refuses to reopen the OpenCode session (`harness_launch` refused with `resume_unsupported`), so the accepted-but-never-delivered send is never handed over and its run stays `pending` |
+| `run_tool_calls_listed_in_dispatch_order` | run.tool_calls listed 2 calls, the run made 3 | The case gives two sibling calls the same model call id. OpenCode stored one tool part for that id (the second call's input) and dispatched only one of them: the provider saw two of the three calls |
+| `run_tool_calls_indeterminate_until_result` | while its call is held, run.tool_calls lists [] | The runner withholds unfinished host rows, so a held call is not listed |
+| `delivery_order_first_possible_mode` | the send naming tool_result first records delivery steer | OpenCode 1 cannot land a prompt as a tool result; the runner falls through to steer |
+
+The 50 skips name what is missing: groups the runner does not advertise (adopt,
+structured_output, input_token_cap, tags, dispatch_attribution and compaction-related
+kill points), `run_cancel.at: step_boundary`, unimplemented fixture capabilities
+(`hold_context_ceiling`, `host_metadata_change`), and `advance_retention_clock` for
+retention waits of 303–605 s. The 8 N/A lines are three compaction cases, three rules
+with nothing to refuse because the group is declared
+(`delivery_order_list_refused_without_group`, `undeclared_delivery_refused`,
+`retention_without_group_refused`), `guaranteed_steer_never_pending_or_unknown` (steer
+receipts are `confirm`), and `send_id_retry_settled_same_answer`, whose queued send's
+reply names no run.
 
 ```sh
 cargo metadata --locked --manifest-path probes/harness-llm-runner-conformance/Cargo.toml --format-version 1
@@ -167,4 +232,4 @@ ckdev-mutate check
 
 The ignored-test catalogue explicitly lists this workspace's `live` target,
 following `probes/harness-session-events-bus`. The main workspace `Cargo.lock`
-and daemon pin remain unchanged.
+and daemon pin are unchanged by this workspace.
