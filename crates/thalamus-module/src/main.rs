@@ -74,6 +74,7 @@ mod engram_catalog;
 mod gateway_tests;
 mod guidance_client;
 mod reduce_client;
+mod runner_read;
 mod step_contract;
 // Credential clients install only with explicit opt-in. The daemon must identify
 // the launch-management caller as reserved:thalamus-harness; a request-body caller
@@ -339,10 +340,18 @@ fn migration_chains_requested(args: impl IntoIterator<Item = OsString>) -> bool 
 /// `{"<namespace>": <highest version>, ...}`, the form `probes/rollback_floor_check.py`
 /// reads.
 fn migration_chains_json() -> String {
-    let chains: serde_json::Map<String, serde_json::Value> = thalamus_core::migration_chains()
+    let mut chains: serde_json::Map<String, serde_json::Value> = thalamus_core::migration_chains()
         .into_iter()
         .map(|(namespace, version)| (namespace.to_string(), version.into()))
         .collect();
+    chains.insert(
+        thalamus_runner_core::NAMESPACE.into(),
+        thalamus_runner_core::MIGRATIONS
+            .last()
+            .expect("tag migrations")
+            .version
+            .into(),
+    );
     serde_json::Value::Object(chains).to_string()
 }
 
@@ -674,6 +683,7 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
         guidance_smoke: Mutex::new(None),
         storage: Mutex::new(None),
         store_guard: Mutex::new(None),
+        runner_read: Mutex::new(None),
         mid_latency_stats: Mutex::new(None),
         transform_stats: Mutex::new(None),
         deadline_stats: Mutex::new(None),
@@ -820,6 +830,7 @@ impl ValueLeg {
 
 #[derive(Default)]
 struct ManagementCallers {
+    role_bindings: runner_read::Bindings,
     // The u16 channel key bounds this map to 65,536 entries even if GOODBYE is lost.
     routes: BTreeMap<u16, String>,
     principals: BTreeMap<(u16, u32), Principal>,
@@ -927,6 +938,7 @@ struct StatusView {
     storage: Mutex<Option<StoreBootReport>>,
     /// Holds the lease-owning store for the module lifetime, even without a transform.
     store_guard: Mutex<Option<Arc<MidStore>>>,
+    runner_read: Mutex<Option<Arc<runner_read::RunnerRead>>>,
     /// Shared rolling resolve timings from the MID sidecar, filled when the store boots.
     mid_latency_stats: Mutex<Option<MidLatencyStats>>,
     /// Filled after HELLO_ACK when the transform pipeline installs; the shared
@@ -1463,6 +1475,17 @@ where
     }
     if let Ok(mut slot) = status.store_guard.lock() {
         *slot = mid_store.clone();
+    }
+    if let Some(mids) = &mid_store {
+        match runner_read::RunnerRead::from_mids(mids) {
+            Ok(runner) => {
+                *status
+                    .runner_read
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(runner))
+            }
+            Err(error) => tracing::warn!(%error, "runner transcript reader unavailable"),
+        }
     }
     if let Ok(mut slot) = status.mid_latency_stats.lock() {
         *slot = mid_store.as_ref().map(|store| store.latency_stats());
@@ -2296,6 +2319,10 @@ async fn handle_frame(
         }
         FrameType::Goodbye if frame.header.channel == 0 => Ok(false),
         FrameType::Goodbye => {
+            runner_read::unbind(
+                &mut status.management_callers().role_bindings,
+                frame.header.channel,
+            );
             status
                 .management_callers()
                 .principals
@@ -2311,6 +2338,24 @@ async fn handle_frame(
             Ok(true)
         }
         FrameType::Request => {
+            let binding = status
+                .management_callers()
+                .role_bindings
+                .get(frame.header.channel, frame.header.epoch);
+            if let Some(binding) = binding {
+                let runner = status
+                    .runner_read
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                let writer = writer.clone();
+                tokio::task::spawn_blocking(move || {
+                    if let Ok(reply) = runner_read::handle(&binding, runner.as_deref(), &frame) {
+                        let _ = writer.blocking_send(reply);
+                    }
+                });
+                return Ok(true);
+            }
             // Attribute before spawning so a later rebind or GOODBYE cannot relabel it.
             let body = serde_json::from_slice::<serde_json::Value>(&frame.body).ok();
             let method = body
@@ -2368,6 +2413,7 @@ async fn handle_control_request(
             .await;
         }
     };
+    runner_read::bind(&mut status.management_callers().role_bindings, &request);
     let body = match request {
         ModuleControlRequest::RouteBind {
             route_channel,
@@ -2773,6 +2819,11 @@ fn control_flags() -> Flags {
 fn manifest(module_id: &str, nonce_source: Option<subc_os::LaunchNonceSource>) -> ModuleManifest {
     ModuleManifest::builder(module_id, env!("CARGO_PKG_VERSION"))
         .trust_tier(Some(TrustTier::FirstParty))
+        .capabilities(Some(subc_protocol::manifest::CapabilityDeclarations {
+            provides: vec![cortexkit_role_llm_runner::PROVIDES.into()],
+            requires: vec![],
+            must_never_reach: vec![],
+        }))
         .provides(vec![ProviderRole::ManagementSurface {
             operations: vec![
                 ManagementOperation {
@@ -3080,6 +3131,7 @@ mod tests {
             guidance_smoke: Mutex::new(None),
             storage: Mutex::new(storage),
             store_guard: Mutex::new(None),
+            runner_read: Mutex::new(None),
             mid_latency_stats: Mutex::new(None),
             transform_stats: Mutex::new(None),
             deadline_stats: Mutex::new(None),
@@ -3481,7 +3533,11 @@ mod tests {
         let printed: serde_json::Value = serde_json::from_str(&migration_chains_json()).unwrap();
         let object = printed.as_object().expect("a JSON object");
         let expected = thalamus_core::migration_chains();
-        assert_eq!(object.len(), expected.len());
+        assert_eq!(object.len(), expected.len() + 1);
+        assert_eq!(
+            object[thalamus_runner_core::NAMESPACE],
+            thalamus_runner_core::MIGRATIONS.last().unwrap().version
+        );
         for (namespace, version) in expected {
             assert_eq!(object[namespace], serde_json::json!(version), "{namespace}");
         }

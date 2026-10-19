@@ -9753,6 +9753,18 @@ runner = "cargo"
 package = "thalamus-harness-module"
 target = "--lib"
 expect_red = ["runner::system_tests::placement_is_one_entry_with_exact_separator_and_plan_order"]
+
+[[control]]
+id = "gateway-runner-provider-only"
+guards = "Only the daemon-attested compaction provider may read, without an existence or body-validity oracle."
+file = "crates/thalamus-module/src/runner_read.rs"
+old = '!matches!(&self.principal, Some(Principal::Reserved { module_id }) if module_id == PROVIDER)'
+new = 'false && !matches!(&self.principal, Some(Principal::Reserved { module_id }) if module_id == PROVIDER) /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-module/src/runner_read/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["runner_read::tests::only_attested_provider_is_admitted_without_existence_or_body_oracles"]
 select = "expected"
 timeout_s = 600
 build_timeout_s = 1800
@@ -9768,6 +9780,18 @@ runner = "cargo"
 package = "thalamus-harness-module"
 target = "--lib"
 expect_red = ["runner::system_tests::freezes_host_bytes_without_writing_again_and_refreezes_on_first_new_model_request"]
+
+[[control]]
+id = "gateway-runner-cache-free-body"
+guards = "The anthropic-messages body strips only the profile's named cache-control locations."
+file = "crates/thalamus-module/src/runner_read/codec.rs"
+old = 'RawValue::from_string(ingest.raw().get().to_owned())'
+new = 'RawValue::from_string(raw.get().to_owned()) /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-module/src/runner_read/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["runner_read::tests::published_anthropic_profile_vectors_strip_exactly_the_pinned_locations"]
 select = "expected"
 timeout_s = 600
 build_timeout_s = 1800
@@ -9812,6 +9836,18 @@ runner = "cargo"
 package = "thalamus-harness-module"
 target = "--lib"
 expect_red = ["runner::system_tests::frozen_prefix_survives_store_reopen"]
+
+[[control]]
+id = "gateway-runner-bounded-page"
+guards = "A small page must not materialize a whole 175000-message conversation."
+file = "crates/thalamus-module/src/runner_read/store.rs"
+old = 'let bound = limit + 1;'
+new = 'let bound = i64::MAX as u64; // NON-VACUITY BREAK'
+test_file = "crates/thalamus-module/src/runner_read/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["runner_read::tests::pages_load_only_an_indexed_bounded_range_not_the_conversation"]
 select = "expected"
 timeout_s = 600
 build_timeout_s = 1800
@@ -9843,6 +9879,22 @@ runner = "cargo"
 package = "thalamus-harness-module"
 target = "--lib"
 expect_red = ["runner::system_tests::expiry_erases_prefix_and_new_lineage_captures_fresh_host"]
+
+[[control]]
+id = "gateway-runner-first-admitted-bytes"
+guards = "A resend with an equivalent body cannot replace the provenance bytes already returned."
+file = "crates/thalamus-core/src/cc_step_state/store.rs"
+old = '''return Ok(Ok(Admission {
+                    source: known,
+                    newly_admitted: false,
+                }));'''
+new = '''tx.conn.execute("UPDATE cc_step_source SET provenance = ?3 WHERE lineage_id = ?1 AND mid = ?2", rusqlite::params![tx.lineage, source.mid, source.provenance])?; // NON-VACUITY BREAK
+                return Ok(Ok(Admission { source: known, newly_admitted: false }));'''
+test_file = "crates/thalamus-module/src/runner_read/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["runner_read::tests::first_admitted_bytes_survive_later_readmission_and_restart"]
 select = "expected"
 timeout_s = 600
 build_timeout_s = 1800
@@ -9858,6 +9910,18 @@ runner = "cargo"
 package = "thalamus-harness-module"
 target = "--lib"
 expect_red = ["runner::system_tests::new_lineage_refreezes_even_if_an_old_prefix_row_remains"]
+
+[[control]]
+id = "gateway-runner-bare-answers"
+guards = "Runner role answers must be bare objects, never the legacy management result envelope."
+file = "crates/thalamus-module/src/runner_read.rs"
+old = 'serde_json::to_vec(value).map_err(Refusal::unavailable)'
+new = 'serde_json::to_vec(&json!({"result":value})).map_err(Refusal::unavailable) // NON-VACUITY BREAK'
+test_file = "crates/thalamus-module/src/runner_read/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["runner_read::tests::describe_and_answers_are_bare_and_only_declare_reads_and_tags"]
 select = "expected"
 timeout_s = 600
 build_timeout_s = 1800
@@ -10386,4 +10450,19 @@ target = "--lib"
 expect_red = ["runner::tests::steer_races::restart_during_reconciliation_keeps_the_original_deadline"]
 select = "expected"
 timeout_s = 120
+build_timeout_s = 1800
+
+[[control]]
+id = "gateway-runner-unknown-block-cache-marker"
+guards = "Every top-level block loses its transport cache marker, including future block types."
+file = "crates/thalamus-module/src/cc_step_codec/raw.rs"
+old = '''!nested || matches!(block_kind.as_deref(), Some("text" | "image" | "document"))'''
+new = '''matches!(block_kind.as_deref(), Some("text" | "image" | "document")) || (!nested && matches!(block_kind.as_deref(), Some("thinking" | "redacted_thinking" | "tool_use" | "tool_result"))) /* NON-VACUITY BREAK */'''
+test_file = "crates/thalamus-module/src/runner_read/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["runner_read::tests::unknown_top_level_marker_is_removed_but_nested_payload_is_preserved"]
+select = "expected"
+timeout_s = 600
 build_timeout_s = 1800

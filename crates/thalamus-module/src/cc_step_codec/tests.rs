@@ -337,7 +337,7 @@ fn golden_native_roundtrip_is_byte_exact() {
 #[test]
 fn cache_stripping_preserves_non_cache_members() {
     let input = r#"{"role":"user","cache_control":{"message":"annotation"},"content":[{"type":"text","provider_extra":7,"text":"cache_control is text"},{"cache_control":{"type":"ephemeral"},"type":"tool_use","input":{"cache_control":true},"id":"t","name":"x"},{"type":"future","cache_control":{"keep":"opaque"},"raw":{"cache_control":4}}]}"#;
-    let expected = r#"{"role":"user","cache_control":{"message":"annotation"},"content":[{"type":"text","provider_extra":7,"text":"cache_control is text"},{"type":"tool_use","input":{"cache_control":true},"id":"t","name":"x"},{"type":"future","cache_control":{"keep":"opaque"},"raw":{"cache_control":4}}]}"#;
+    let expected = r#"{"role":"user","cache_control":{"message":"annotation"},"content":[{"type":"text","provider_extra":7,"text":"cache_control is text"},{"type":"tool_use","input":{"cache_control":true},"id":"t","name":"x"},{"type":"future","raw":{"cache_control":4}}]}"#;
     assert_eq!(
         native(input).raw().get(),
         expected,
@@ -438,16 +438,36 @@ fn cache_ranks_match_current_policy_for_each_budget() {
 fn opaque_markers_are_charged_and_scalar_or_media_anchors_are_excluded() {
     let scalar = native(r#"{"role":"user","content":"scalar"}"#);
     let media = native(
-        r#"{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"fake"}},{"type":"future","cache_control":{}}]}"#,
+        r#"{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"fake"}},{"type":"tool_result","tool_use_id":"nested-call","content":[{"type":"future","cache_control":{}}]}]}"#,
     );
     let tail = [text("eligible"), scalar.clone(), media];
     let head = [text("m0"), text("m1")];
     let output = render(&head, &tail, cache(1)).unwrap();
-    assert_eq!(output.anchors, vec![(2, 0), (0, 0)]);
+    assert_eq!(output.anchors, vec![(4, 1), (0, 0)]);
     assert_eq!(output.messages[3].get(), scalar.raw().get());
+    let last: Value = serde_json::from_str(output.messages[4].get()).unwrap();
+    assert!(last["content"][0].get("cache_control").is_none());
+    assert_eq!(last["content"][1]["content"][0]["cache_control"], json!({}));
     assert_eq!(
         1 + thalamus_core::encoded_messages_cache_control_count(&output.messages).unwrap(),
         4
+    );
+    let mut messages: Vec<Value> = output
+        .messages
+        .iter()
+        .map(|raw| serde_json::from_str(raw.get()).unwrap())
+        .collect();
+    messages.insert(4, json!({"role":"assistant","content":[{"type":"tool_use","id":"nested-call","name":"read","input":{}}]}));
+    let mut body = json!({"messages":messages,"system":[{"type":"text","text":"system","cache_control":{"type":"ephemeral"}}]});
+    thalamus_core::validate_anthropic_outbound(&serde_json::to_vec(&body).unwrap()).unwrap();
+    body["system"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type":"text","text":"fifth","cache_control":{"type":"ephemeral"}}));
+    assert!(
+        thalamus_core::validate_anthropic_outbound(&serde_json::to_vec(&body).unwrap())
+            .unwrap_err()
+            .contains("5 cache_control markers")
     );
     assert_eq!(
         render(&[scalar, text("m1")], &[], cache(0))
@@ -588,5 +608,6 @@ fn edited_text_does_not_reconstruct_neighboring_signed_blocks() {
 #[test]
 fn opaque_and_malformed_blocks_retain_raw_spelling() {
     let raw = r#"{"role":"user","content":[ {"type":42,"cache_control":"opaque"}, {"future":true,"cache_control":"data"}, null ]}"#;
-    assert_eq!(native(raw).raw().get(), raw);
+    let expected = r#"{"role":"user","content":[ {"type":42}, {"future":true}, null ]}"#;
+    assert_eq!(native(raw).raw().get(), expected);
 }

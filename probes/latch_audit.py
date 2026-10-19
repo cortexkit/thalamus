@@ -287,6 +287,8 @@ def classify(path, body, name):
         return "diagnostic", "most-recent semantics: the next occurrence replaces it"
     if name.endswith("_stats") or name in {"storage", "store_guard", "command_store"}:
         return "publication", "holds a handle created once, not a verdict about health"
+    if (path, name) == ("crates/thalamus-module/src/main.rs", "runner_read"):
+        return "publication", "publishes the shared transcript-store reader after boot; availability is checked by each read"
     if (path, name) == ("crates/thalamus-module/src/main.rs", "replay_lane"):
         # Compiled only with the test-only replay-harness feature: the installed step lane,
         # published once at pipeline install so a replay can read Magic Context's status.

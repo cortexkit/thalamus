@@ -23,6 +23,10 @@ codex-conformance = []
 
 [dependencies]
 thalamus-core = { path = "../thalamus-core" }
+thalamus-runner-core = { path = "../thalamus-runner-core" }
+cortexkit-role-llm-runner = "=0.3.0"
+cortexkit-store = { workspace = true }
+rusqlite = { workspace = true }
 subc-protocol = { workspace = true }
 subc-transport = { workspace = true }
 subc-client-rs = { workspace = true }
@@ -48,6 +52,8 @@ tokio = { workspace = true }
 async-trait = { workspace = true }
 
 [dev-dependencies]
+cortexkit-role-compaction-provider-v3 = { package = "cortexkit-role-compaction-provider", version = "=0.3.1" }
+tempfile = { workspace = true }
 cortexkit-chatgpt-policy = { version = "=0.1.0", features = ["test-vectors"] }
 thalamus-harness-module = { path = "../thalamus-harness-module" }
 rustls = { workspace = true }

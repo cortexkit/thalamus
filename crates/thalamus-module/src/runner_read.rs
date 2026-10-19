@@ -1,0 +1,306 @@
+//! Provider-only, immutable transcript reads for Claude Code's gateway sessions.
+
+mod codec;
+mod store;
+mod wire;
+
+#[cfg(test)]
+mod tests;
+
+use cortexkit_role_llm_runner::{baseline, describe, errors, ops, read, tags};
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::borrow::Cow;
+use std::sync::Arc;
+use subc_protocol::{BindIdentity, Principal};
+use thalamus_core::mid::MidStore;
+use thalamus_runner_core::{Tag, TagError, TagLedger};
+
+pub(crate) use wire::{bind, handle, unbind, Bindings};
+
+pub(crate) const PROVIDER: &str = "magic-context";
+const RUNNER_BIND_HARNESS: &str = "runner";
+pub(crate) const DEFAULT_BYTES: u64 = 1024 * 1024;
+pub(crate) const MAX_BYTES: u64 = 3 * 1024 * 1024;
+const DEFAULT_LIMIT: u64 = 100;
+const MAX_LIMIT: u64 = 1000;
+const FRAME_LIMIT: usize = 4_194_304;
+const OPS: &[&str] = &[
+    ops::ROLE_DESCRIBE,
+    ops::SESSION_BASELINE,
+    ops::SESSION_READ,
+    ops::SESSION_HEAD,
+    ops::SESSION_RESOLVE,
+];
+
+/// A durable store or a page's already-loaded raw message, sharing one body profile.
+pub(crate) trait MessageSource {
+    fn message_body(&self, lineage: &str, ordinal: u64) -> Result<Cow<'_, RawValue>, Refusal>;
+}
+
+/// The read entry's `message` value, also the input to a notice's `content_digest`.
+/// Parsing the shared raw body preserves the served bytes while giving both the
+/// page metadata and JCS hashing the same JSON values and number interpretation.
+pub(crate) fn message_value(
+    source: &impl MessageSource,
+    lineage: &str,
+    ordinal: u64,
+) -> Result<Value, Refusal> {
+    let body = source.message_body(lineage, ordinal)?;
+    serde_json::from_str(body.get()).map_err(Refusal::unavailable)
+}
+
+/// Keep the native session spelling shared with Setup, notices and tool bindings.
+pub(crate) fn session_ref(project_root: &str, session_id: &str, agent_id: Option<&str>) -> String {
+    let session = agent_id.map_or_else(|| session_id.to_owned(), |id| format!("{session_id}/{id}"));
+    cortexkit_role_llm_runner::session_ref("claude-code", project_root, &session)
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Binding {
+    identity: BindIdentity,
+    principal: Option<Principal>,
+}
+
+impl Binding {
+    fn authorize(&self) -> Result<(), Refusal> {
+        // Bind identity is caller-controlled; only the daemon's nonce attestation
+        // grants access. Check it before decoding requests or looking up sessions.
+        if !matches!(&self.principal, Some(Principal::Reserved { module_id }) if module_id == PROVIDER)
+        {
+            return Err(Refusal::forbidden());
+        }
+        if self.identity.harness != RUNNER_BIND_HARNESS && self.identity.harness != "claude-code" {
+            return Err(Refusal::invalid("harness"));
+        }
+        Ok(())
+    }
+
+    fn coordinates(&self) -> Result<(&str, &str, Option<&str>), Refusal> {
+        let root = self
+            .identity
+            .project_root
+            .to_str()
+            .ok_or_else(|| Refusal::invalid("project_root"))?;
+        let (session, agent) = self
+            .identity
+            .session
+            .split_once('/')
+            .map_or((self.identity.session.as_str(), None), |(s, a)| {
+                (s, Some(a))
+            });
+        if session.is_empty() || agent.is_some_and(|id| id.is_empty() || id.contains('/')) {
+            return Err(Refusal::invalid("session"));
+        }
+        Ok((root, session, agent))
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct Refusal {
+    code: &'static str,
+    message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<Value>,
+}
+
+impl Refusal {
+    fn new(code: &'static str) -> Self {
+        Self {
+            code,
+            message: code.into(),
+            detail: None,
+        }
+    }
+    fn invalid(field: &str) -> Self {
+        Self {
+            code: errors::INVALID_PARAMS,
+            message: format!("invalid parameter {field}"),
+            detail: Some(json!({"field": field})),
+        }
+    }
+    fn forbidden() -> Self {
+        Self {
+            code: errors::SCOPE_OWNER_MISMATCH,
+            message: "only the session's compaction provider may read".into(),
+            detail: Some(json!({"provider": PROVIDER})),
+        }
+    }
+    fn unavailable(_: impl std::fmt::Display) -> Self {
+        Self::new(errors::TRANSIENT)
+    }
+}
+
+pub(crate) struct RunnerRead {
+    store: Arc<cortexkit_store::SqliteStore>,
+    tags: TagLedger,
+    #[cfg(test)]
+    loaded: std::sync::atomic::AtomicUsize,
+}
+
+impl RunnerRead {
+    pub(crate) fn from_mids(mids: &MidStore) -> Result<Self, String> {
+        let store = mids.shared_store();
+        thalamus_core::mid::cc_step_state::StepLedger::from_shared(Arc::clone(&store))
+            .map_err(|e| e.to_string())?;
+        let tags = TagLedger::from_shared(Arc::clone(&store)).map_err(|e| e.to_string())?;
+        Ok(Self {
+            store,
+            tags,
+            #[cfg(test)]
+            loaded: Default::default(),
+        })
+    }
+
+    fn dispatch(&self, binding: &Binding, body: &[u8]) -> Result<Vec<u8>, Refusal> {
+        binding.authorize()?;
+        let request: Value =
+            serde_json::from_slice(body).map_err(|_| Refusal::invalid("method"))?;
+        let object = object(&request, &["method", "params"])?;
+        let method = object
+            .get("method")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Refusal::invalid("method"))?;
+        let empty = json!({});
+        let params = object.get("params").unwrap_or(&empty);
+        match method {
+            ops::ROLE_DESCRIBE => {
+                object_params(params, &[])?;
+                encode(&describe())
+            }
+            ops::SESSION_BASELINE => {
+                object_params(params, &[])?;
+                let snapshot = self.snapshot(binding)?;
+                if snapshot.as_ref().is_none_or(|s| s.last.is_none()) {
+                    return encode(&baseline::BaselineReply::not_yet());
+                }
+                let composition = json!({"compaction": {"provider": PROVIDER}});
+                let digest = format!("{:x}", Sha256::digest(encode(&composition)?));
+                encode(&baseline::BaselineReply::ready(baseline::Baseline::new(
+                    vec![],
+                    digest,
+                    vec![],
+                )))
+            }
+            ops::SESSION_HEAD => {
+                object_params(params, &[])?;
+                encode(&self.head(binding)?)
+            }
+            ops::SESSION_READ => {
+                let request: read::ReadRequest = decode(
+                    params,
+                    &[
+                        "from_ordinal",
+                        "after_mid",
+                        "lineage_id",
+                        "limit",
+                        "max_bytes",
+                        "include_originals",
+                        "view",
+                    ],
+                )?;
+                self.read(binding, &request)
+            }
+            ops::SESSION_RESOLVE => {
+                let request: tags::ResolveRequest = decode(params, &["tag", "range"])?;
+                encode(&self.resolve(binding, request)?)
+            }
+            _ => Err(Refusal::invalid("method")),
+        }
+    }
+
+    fn resolve(
+        &self,
+        binding: &Binding,
+        request: tags::ResolveRequest,
+    ) -> Result<tags::ResolveReply, Refusal> {
+        let number = tags::parse_tag(&request.tag).ok_or_else(|| Refusal::invalid("tag"))?;
+        let tag = Tag::new(number).map_err(Refusal::unavailable)?;
+        let (root, session, agent) = binding.coordinates()?;
+        let resolved = self
+            .tags
+            .resolve(&session_ref(root, session, agent), tag, None)
+            .map_err(|e| match e {
+                TagError::UnknownTag { .. } => Refusal::new(errors::UNKNOWN_TAG),
+                other => Refusal::unavailable(other),
+            })?;
+        // A tag may outlive a fork. It resolves only if its message is admitted in
+        // the current lineage, including any retained prefix re-admitted there.
+        let source = self
+            .find_mid(binding, &resolved.row.mid)?
+            .ok_or_else(|| Refusal::new(errors::UNKNOWN_TAG))?;
+        let content =
+            tags::slice(&resolved.text, request.range.as_ref()).map_err(Refusal::invalid)?;
+        let mut reply = tags::ResolveReply::new(
+            request.tag,
+            source,
+            resolved.row.mid,
+            resolved.row.part.to_string(),
+            content,
+        );
+        reply.range = request.range;
+        Ok(reply)
+    }
+}
+
+pub(crate) fn describe() -> describe::RoleDescribe {
+    describe::RoleDescribe::new(
+        vec![describe::Major::new(
+            cortexkit_role_llm_runner::PROVIDES,
+            OPS.iter().map(|s| (*s).into()).collect(),
+            "alpha",
+        )],
+        env!("CARGO_PKG_VERSION"),
+    )
+    .with_capabilities(vec!["transcript_reads".into(), "tags".into()])
+    .with_session_capabilities_from("baseline")
+    .with_max_bytes(DEFAULT_BYTES, MAX_BYTES)
+}
+
+fn object<'a>(
+    value: &'a Value,
+    known: &[&str],
+) -> Result<&'a serde_json::Map<String, Value>, Refusal> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| Refusal::invalid("params"))?;
+    if let Some(field) = object.keys().find(|key| !known.contains(&key.as_str())) {
+        return Err(Refusal::invalid(field));
+    }
+    Ok(object)
+}
+fn object_params(value: &Value, known: &[&str]) -> Result<(), Refusal> {
+    object(value, known).map(|_| ())
+}
+fn decode<T: for<'de> Deserialize<'de>>(value: &Value, known: &[&str]) -> Result<T, Refusal> {
+    let fields = object(value, known)?;
+    // Validate individual members so malformed values name their field, even
+    // when serde's primitive-type error does not include a JSON path.
+    for (field, member) in fields {
+        let valid = match field.as_str() {
+            "from_ordinal" | "limit" | "max_bytes" => {
+                serde_json::from_value::<Option<u64>>(member.clone()).is_ok()
+            }
+            "lineage_id" | "after_mid" => {
+                serde_json::from_value::<Option<String>>(member.clone()).is_ok()
+            }
+            "include_originals" => member.is_boolean(),
+            "view" => serde_json::from_value::<Option<read::ReadView>>(member.clone()).is_ok(),
+            "tag" => member.is_string(),
+            "range" => serde_json::from_value::<Option<tags::CharRange>>(member.clone()).is_ok(),
+            _ => false,
+        };
+        if !valid {
+            return Err(Refusal::invalid(field));
+        }
+    }
+    if known.contains(&"tag") && !fields.contains_key("tag") {
+        return Err(Refusal::invalid("tag"));
+    }
+    serde_json::from_value(value.clone()).map_err(|_| Refusal::invalid("params"))
+}
+fn encode(value: &impl Serialize) -> Result<Vec<u8>, Refusal> {
+    serde_json::to_vec(value).map_err(Refusal::unavailable)
+}

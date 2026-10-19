@@ -128,19 +128,16 @@ fn strip_blocks(raw: &str, nested: bool) -> Result<String, CodecError> {
 }
 
 fn strip_block(raw: &str, nested: bool) -> Result<String, CodecError> {
-    // Unknown blocks and arbitrary tool input can contain user data named
-    // cache_control; interpreting it as a directive would silently delete data.
+    // Every top-level block owns a transport marker, even a future block type.
+    // Only named nested block types own markers; arbitrary nested payloads and
+    // tool input may contain user data named cache_control and must stay intact.
     if !raw.starts_with('{') {
         return Ok(raw.to_owned());
     }
     let members = object(raw)?;
     let block_kind = kind(&members)?;
-    let recognized = matches!(block_kind.as_deref(), Some("text" | "image" | "document"))
-        || (!nested
-            && matches!(
-                block_kind.as_deref(),
-                Some("thinking" | "redacted_thinking" | "tool_use" | "tool_result")
-            ));
+    let recognized =
+        !nested || matches!(block_kind.as_deref(), Some("text" | "image" | "document"));
     if !recognized {
         return Ok(raw.to_owned());
     }
