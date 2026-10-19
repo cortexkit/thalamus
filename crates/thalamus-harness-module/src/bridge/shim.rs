@@ -23,6 +23,7 @@ pub const MIGRATIONS: &[Migration] = &[Migration {
 pub const PROTOCOL_VERSION: u64 = 3;
 pub const HANDSHAKE: &str = "/bridge/v3/shim/handshake";
 pub const STEP: &str = "/bridge/v3/shim/step";
+pub const SYSTEM: &str = "/bridge/v3/shim/system";
 /// The largest request body the bridge reads. The handshake reports it so the plugin
 /// can split a full resync into pages that each fit.
 pub const MAX_BODY_BYTES: usize = LIMIT;
@@ -268,19 +269,49 @@ pub(crate) struct Shim {
     store: Option<Arc<SqliteStore>>,
     journal: Mutex<Option<Arc<Journal>>>,
     views: std::sync::RwLock<Arc<dyn ViewSource>>,
+    system_store: Mutex<Option<crate::runner::store::Store>>,
 }
 
 impl Shim {
+    #[cfg(test)]
+    pub(crate) fn reopen_system_store(&self) {
+        *self.system_store.lock().unwrap() = None;
+    }
     pub(crate) fn new(store: Option<Arc<SqliteStore>>) -> Self {
         Self {
             store,
             journal: Mutex::new(None),
             views: std::sync::RwLock::new(Arc::new(IdentityView)),
+            system_store: Mutex::new(None),
         }
     }
 
     pub(crate) fn set_views(&self, views: Arc<dyn ViewSource>) {
         *self.views.write().expect("shim views") = views;
+    }
+
+    fn compose_system(
+        &self,
+        session_ref: &str,
+        session: &str,
+        model: &str,
+        host: &str,
+    ) -> Result<String, Error> {
+        let mut store = self
+            .system_store
+            .lock()
+            .map_err(|_| "system store poisoned")?;
+        if store.is_none() {
+            *store = Some(crate::runner::store::Store::open(
+                self.store.clone().ok_or("system store unavailable")?,
+            )?);
+        }
+        store.as_ref().expect("opened system store").compose_system(
+            session_ref,
+            session,
+            model,
+            host,
+        )
     }
 
     fn views(&self) -> Arc<dyn ViewSource> {
@@ -364,7 +395,7 @@ pub(super) async fn exchange(
         .as_str()
         .expect("validated session")
         .to_owned();
-    {
+    let session_ref = {
         let Ok(launch) = launch.lock() else {
             return response(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -378,13 +409,40 @@ pub(super) async fn exchange(
         {
             return response(StatusCode::UNAUTHORIZED, json!({"error":"not_admitted"}));
         }
-    }
+        launch.runner_session_ref.clone()
+    };
     let unavailable = || {
         response(
             StatusCode::SERVICE_UNAVAILABLE,
             json!({"error":"shim_unavailable"}),
         )
     };
+    if path == SYSTEM {
+        let (Some(session_ref), Some(model), Some(host)) = (
+            session_ref,
+            value["model"].as_str(),
+            value["host_system"].as_str(),
+        ) else {
+            return invalid();
+        };
+        if model.is_empty() || host.is_empty() {
+            return invalid();
+        }
+        let model = model.to_owned();
+        let host = host.to_owned();
+        let shim = shim.clone();
+        let composed = tokio::task::spawn_blocking(move || {
+            shim.compose_system(&session_ref, &session, &model, &host)
+        })
+        .await;
+        return match composed {
+            Ok(Ok(system)) => response(
+                StatusCode::OK,
+                json!({"protocol_version":PROTOCOL_VERSION,"request_id":value["request_id"],"system":system}),
+            ),
+            _ => unavailable(),
+        };
+    }
     let Ok(journal) = shim.journal() else {
         return unavailable();
     };

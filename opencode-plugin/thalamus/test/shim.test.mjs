@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createBridge } from "../bridge.mjs";
 import { canonical, digest, modelView } from "../shim/digest.mjs";
-import { createShim, HANDSHAKE, REFUSAL_REASON, STEP } from "../shim/index.mjs";
+import { createShim, HANDSHAKE, REFUSAL_REASON, STEP, SYSTEM } from "../shim/index.mjs";
+import { STOCK_TITLE_PROMPT } from "../mc-title.mjs";
 import { apply, compile } from "../shim/view.mjs";
 import { envFor, httpServer, json } from "./helpers.mjs";
 
@@ -26,6 +27,7 @@ async function shimModule(t, { maxBody = 1_048_576, other } = {}) {
   const sessions = new Map();
   const requests = [];
   const views = new Map();
+  const prefixes = new Map();
   let fault = null;
   const stateOf = (id) => {
     if (!sessions.has(id)) sessions.set(id, { messages: [], cursor: { last_mid: null, last_digest: null } });
@@ -38,6 +40,11 @@ async function shimModule(t, { maxBody = 1_048_576, other } = {}) {
     const state = stateOf(body.session_id);
     const view = views.get(body.session_id) ?? { version: 0, edits: [] };
     const reply = { protocol_version: 3, request_id: body.request_id };
+    if (request.url === SYSTEM) {
+      const frozen = prefixes.get(body.session_id);
+      if (!frozen || frozen.model !== body.model) prefixes.set(body.session_id, { model: body.model, host: body.host_system });
+      return json(response, { ...reply, system: prefixes.get(body.session_id).host + "\n\nPersona\n\nAFT\n\nMagic Context" });
+    }
     if (request.url === HANDSHAKE) {
       return json(response, { ...reply, cursor: { ...state.cursor, view_version: view.version }, max_body_bytes: maxBody });
     }
@@ -532,4 +539,235 @@ test("insert replays byte-identically without sharing messages across steps", ()
   apply(second, view);
   assert.equal(JSON.stringify(second), expected);
   assert.equal(edits[0].messages[0].parts[0].text, "text of before");
+});
+
+const systemRefused = { code: "THALAMUS_MODEL_SEND_REFUSED", reason: "runner_system_unavailable" };
+const systemModel = () => ({ providerID: "probe", id: "probe" });
+function systemMessages(id = "m1") {
+  const messages = history([id]);
+  messages[0].info.agent = "build";
+  return messages;
+}
+const paramsOf = (model, messages) => ({ sessionID: SESSION, model, agent: "build", message: messages[0].info });
+
+for (const order of ["system-first", "messages-first"]) {
+  test(`runner system placement and freezing use module bytes in ${order} order`, async (t) => {
+    const module = await shimModule(t);
+    const shim = createShim();
+    const oneStep = async (host, model = systemModel()) => {
+      const messages = systemMessages();
+      const output = { system: [host] };
+      if (order === "messages-first") await shim.step(module.settings, SESSION, messages);
+      await shim.system(module.settings, { sessionID: SESSION, model }, output);
+      if (order === "system-first") await shim.step(module.settings, SESSION, messages);
+      shim.params(paramsOf(model, messages));
+      return output.system;
+    };
+    assert.deepEqual(await oneStep("Host\nToday's date: Monday"), ["Host\nToday's date: Monday\n\nPersona\n\nAFT\n\nMagic Context"]);
+    assert.deepEqual(await oneStep("Edited AGENTS.md\nToday's date: Tuesday"), ["Host\nToday's date: Monday\n\nPersona\n\nAFT\n\nMagic Context"]);
+    assert.deepEqual(await oneStep("New provider header", { providerID: "other", id: "new" }), ["New provider header\n\nPersona\n\nAFT\n\nMagic Context"]);
+    assert.equal(module.requests.filter((r) => r.path === SYSTEM).length, 3, "every request must ask the module, not trust a previous pass");
+  });
+}
+
+test("runner title passthrough neither captures nor rewrites the pinned title prompt", async (t) => {
+  const module = await shimModule(t);
+  const shim = createShim();
+  const model = systemModel();
+  const title = { system: [STOCK_TITLE_PROMPT] };
+  await shim.system(module.settings, { sessionID: SESSION, model }, title);
+  assert.deepEqual(title.system, [STOCK_TITLE_PROMPT]);
+  assert.equal(module.requests.length, 0, "title was captured as the host prefix");
+  shim.params({ sessionID: SESSION, model, agent: "title" });
+  assert.throws(() => shim.params({ sessionID: SESSION, model, agent: "title" }), systemRefused);
+  assert.throws(() => shim.params({ sessionID: SESSION, agent: "build" }), systemRefused);
+});
+
+test("runner params refuses tampering and a previous request cannot authorize a missing system hook", async (t) => {
+  const module = await shimModule(t);
+  const shim = createShim();
+  const messages = systemMessages();
+  const model = systemModel();
+  const output = { system: ["Host"] };
+  await shim.step(module.settings, SESSION, messages);
+  await shim.system(module.settings, { sessionID: SESSION, model }, output);
+  shim.params(paramsOf(model, messages));
+  output.system[0] = "Another plugin replaced it";
+  assert.throws(() => shim.params(paramsOf(model, messages)), systemRefused);
+  await shim.step(module.settings, SESSION, messages);
+  assert.throws(() => shim.params(paramsOf(model, messages)), systemRefused);
+});
+
+test("runner system module-down refusal never authorizes raw or cached text", async (t) => {
+  const module = await shimModule(t);
+  const reports = [];
+  const shim = createShim({ report: (r) => reports.push(r) });
+  const messages = systemMessages();
+  const model = systemModel();
+  await shim.step(module.settings, SESSION, messages);
+  await shim.system(module.settings, { sessionID: SESSION, model }, { system: ["Frozen host"] });
+  shim.params(paramsOf(model, messages));
+  await shim.step(module.settings, SESSION, messages);
+  await module.close();
+  const raw = { system: ["Secret prompt must not be logged"] };
+  await assert.rejects(shim.system(module.settings, { sessionID: SESSION, model }, raw), systemRefused);
+  assert.throws(() => shim.params(paramsOf(model, messages)), systemRefused);
+  assert.deepEqual(raw.system, ["Secret prompt must not be logged"]);
+  assert.deepEqual(reports.at(-1), { code: "THALAMUS_SHIM_REFUSED", reason: "runner_system_unavailable" });
+});
+
+test("bridge runner system hooks compose and enforce params while unmanaged sessions stay untouched", async (t) => {
+  for (const managed of [true, false]) {
+    const module = await shimModule(t, { other: (request, response, body) => json(response, request.url === "/bridge/v2/observe"
+      ? { protocol_version: 2, request_id: body.request_id, accepted: true }
+      : { protocol_version: 2, request_id: body.request_id, decision: "allow", magic_context: null, runner_managed: managed }) });
+    const b = createBridge({ env: envFor(module.url), report: () => {} });
+    const model = systemModel();
+    const output = { system: ["Host"] };
+    const messages = systemMessages();
+    await b.hooks["experimental.chat.system.transform"]({ sessionID: SESSION, model }, output);
+    await b.hooks["experimental.chat.messages.transform"]({}, { messages });
+    await b.hooks["chat.params"](paramsOf(model, messages));
+    assert.deepEqual(output.system, managed ? ["Host\n\nPersona\n\nAFT\n\nMagic Context"] : ["Host"]);
+    if (managed) {
+      output.system.push("unmanaged entry");
+      await assert.rejects(b.hooks["chat.params"](paramsOf(model, messages)), systemRefused);
+    }
+    await b.idle();
+  }
+});
+
+for (const [name, fault] of [
+  ["refused", (_req, res) => json(res, { error: "shim_unavailable" }, 503)],
+  ["malformed", (_req, res, body) => json(res, { protocol_version: 3, request_id: body.request_id, system: null })],
+  ["timed out", () => {}],
+]) {
+  test(`runner system ${name} response refuses without authorizing params`, async (t) => {
+    const module = await shimModule(t);
+    const shim = createShim({ budgetMs: 100 });
+    const model = systemModel();
+    const messages = systemMessages();
+    await shim.step(module.settings, SESSION, messages);
+    module.setFault(fault);
+    await assert.rejects(shim.system(module.settings, { sessionID: SESSION, model }, { system: ["Host"] }), systemRefused);
+    assert.throws(() => shim.params(paramsOf(model, messages)), systemRefused);
+  });
+}
+
+test("runner params rejects a system-first array changed before the messages hook", async (t) => {
+  const module = await shimModule(t);
+  const shim = createShim();
+  const messages = systemMessages();
+  const model = systemModel();
+  const output = { system: ["Host"] };
+  await shim.system(module.settings, { sessionID: SESSION, model }, output);
+  output.system[0] = "A later plugin changed the composed text";
+  await shim.step(module.settings, SESSION, messages);
+  assert.throws(() => shim.params(paramsOf(model, messages)), systemRefused);
+});
+
+test("runner restart applies the durable module prefix and a new lineage applies fresh bytes", async (t) => {
+  const module = await shimModule(t);
+  const step = async (host) => {
+    const shim = createShim();
+    const model = systemModel();
+    const messages = systemMessages();
+    const output = { system: [host] };
+    await shim.system(module.settings, { sessionID: SESSION, model }, output);
+    await shim.step(module.settings, SESSION, messages);
+    shim.params(paramsOf(model, messages));
+    return output.system;
+  };
+  assert.deepEqual(await step("Frozen host"), ["Frozen host\n\nPersona\n\nAFT\n\nMagic Context"]);
+  assert.deepEqual(await step("Live host after plugin restart"), ["Frozen host\n\nPersona\n\nAFT\n\nMagic Context"]);
+  module.setFault((request, response, body) => {
+    if (request.url === SYSTEM) return json(response, { protocol_version: 3, request_id: body.request_id, system: "Fresh lineage host\n\nNew plan" });
+    module.setFault(null);
+    return json(response, { protocol_version: 3, request_id: body.request_id, cursor: { last_mid: null, last_digest: null, view_version: 0 }, max_body_bytes: 1_048_576 });
+  });
+  assert.deepEqual(await step("Fresh lineage host"), ["Fresh lineage host\n\nNew plan"]);
+});
+
+test("runner params binds model values and refuses system-array reassignment", async (t) => {
+  const module = await shimModule(t);
+  const shim = createShim();
+  const model = systemModel();
+  const messages = systemMessages();
+  const output = { system: ["Host"] };
+  await shim.step(module.settings, SESSION, messages);
+  await shim.system(module.settings, { sessionID: SESSION, model }, output);
+  shim.params(paramsOf({ ...model }, messages));
+  assert.throws(() => shim.params(paramsOf({ ...model, id: "different" }, messages)), systemRefused);
+  output.system = ["Reassigned raw system"];
+  assert.throws(() => shim.params(paramsOf(model, messages)), systemRefused);
+});
+
+test("runner tool steps bind params through the tail assistant's user link", async (t) => {
+  for (const order of ["system-first", "messages-first"]) {
+    const module = await shimModule(t);
+    const shim = createShim();
+    const model = systemModel();
+    const user = systemMessages("current")[0];
+    const assistant = msg("tool-step", { role: "assistant" });
+    assistant.info.parentID = user.info.id;
+    assistant.info.agent = "build";
+    const messages = [msg("old-user"), user, assistant];
+    const output = { system: ["Host"] };
+    if (order === "messages-first") await shim.step(module.settings, SESSION, messages);
+    await shim.system(module.settings, { sessionID: SESSION, model }, output);
+    if (order === "system-first") await shim.step(module.settings, SESSION, messages);
+    shim.params({ sessionID: SESSION, model, agent: "build", message: user.info });
+    assert.throws(() => shim.params({ sessionID: SESSION, model, agent: "build", message: messages[0].info }), systemRefused);
+  }
+});
+
+test("runner title agent cannot bypass the barrier with a normal system", async (t) => {
+  for (const order of ["system-first", "messages-first"]) {
+    for (const earlierTitle of [false, true]) {
+      const module = await shimModule(t);
+      const shim = createShim();
+      const model = systemModel();
+      const messages = systemMessages();
+      messages[0].info.agent = "title";
+      if (earlierTitle) await shim.system(module.settings, { sessionID: SESSION, model }, { system: [STOCK_TITLE_PROMPT] });
+      const output = { system: ["Normal host system"] };
+      if (order === "messages-first") await shim.step(module.settings, SESSION, messages);
+      await shim.system(module.settings, { sessionID: SESSION, model }, output);
+      if (order === "system-first") await shim.step(module.settings, SESSION, messages);
+      output.system.splice(0, output.system.length, "Normal host system");
+      assert.throws(() => shim.params({ sessionID: SESSION, model, agent: "title", message: messages[0].info }), systemRefused);
+    }
+  }
+});
+
+test("runner title exemption is one-use, session-local and bound to unchanged content", async (t) => {
+  const module = await shimModule(t);
+  const shim = createShim();
+  const model = systemModel();
+  const output = { system: [STOCK_TITLE_PROMPT] };
+  await shim.system(module.settings, { sessionID: SESSION, model }, output);
+  assert.throws(() => shim.params({ sessionID: "ses_other", model, agent: "title" }), systemRefused);
+  shim.params({ sessionID: SESSION, model, agent: "title" });
+  assert.throws(() => shim.params({ sessionID: SESSION, model, agent: "title" }), systemRefused);
+  await shim.system(module.settings, { sessionID: SESSION, model }, output);
+  output.system[0] += "\nA later plugin changed the title";
+  assert.throws(() => shim.params({ sessionID: SESSION, model, agent: "title" }), systemRefused);
+  output.system[0] = STOCK_TITLE_PROMPT;
+  assert.throws(() => shim.params({ sessionID: SESSION, model, agent: "title" }), systemRefused);
+  await shim.system(module.settings, { sessionID: SESSION, model }, output);
+  assert.throws(() => shim.params({ sessionID: SESSION, model: { ...model, id: "other" }, agent: "title" }), systemRefused);
+  assert.equal(module.requests.length, 0, "title exemption fetched or froze a conversation prefix");
+});
+
+test("runner title params do not consume an interleaved conversation pass", async (t) => {
+  const module = await shimModule(t);
+  const shim = createShim();
+  const model = systemModel();
+  await shim.system(module.settings, { sessionID: SESSION, model }, { system: [STOCK_TITLE_PROMPT] });
+  const messages = systemMessages();
+  await shim.step(module.settings, SESSION, messages);
+  await shim.system(module.settings, { sessionID: SESSION, model }, { system: ["Conversation host"] });
+  shim.params(paramsOf(model, messages));
+  shim.params({ sessionID: SESSION, model, agent: "title" });
+  assert.throws(() => shim.params({ sessionID: SESSION, model, agent: "title" }), systemRefused);
 });

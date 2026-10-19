@@ -7,15 +7,18 @@
 use super::*;
 
 pub const NAMESPACE: &str = "harness_runner";
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 pub const MIGRATIONS: &[Migration] = &[Migration {
-    version: VERSION,
+    version: 1,
     statements: "CREATE TABLE harness_runner_session (session_ref TEXT PRIMARY KEY NOT NULL, record TEXT NOT NULL, updated_at INTEGER NOT NULL);
 CREATE TABLE harness_runner_send (session_ref TEXT NOT NULL, send_id TEXT NOT NULL, seq INTEGER NOT NULL, record TEXT NOT NULL, PRIMARY KEY(session_ref, send_id));
 CREATE TABLE harness_runner_run (session_ref TEXT NOT NULL, run_id TEXT NOT NULL, seq INTEGER NOT NULL, record TEXT NOT NULL, PRIMARY KEY(session_ref, run_id));
 CREATE TABLE harness_runner_adopt (session_ref TEXT NOT NULL, send_id TEXT NOT NULL, record TEXT NOT NULL, PRIMARY KEY(session_ref, send_id));
 CREATE TABLE harness_runner_event (session_ref TEXT NOT NULL, wal_seq INTEGER NOT NULL, sub_index INTEGER NOT NULL, event TEXT NOT NULL, PRIMARY KEY(session_ref, wal_seq, sub_index));
 CREATE TABLE harness_runner_tombstone (session_ref TEXT NOT NULL, lineage TEXT NOT NULL, expired_at INTEGER NOT NULL, deleted INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(session_ref, lineage));",
+}, Migration {
+    version: 2,
+    statements: "CREATE TABLE harness_runner_system (session_ref TEXT PRIMARY KEY NOT NULL, lineage TEXT NOT NULL, model TEXT NOT NULL, host TEXT NOT NULL);",
 }];
 
 /// Install the runner tables on `store`. A store recorded at a newer version of this

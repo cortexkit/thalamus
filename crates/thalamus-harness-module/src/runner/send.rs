@@ -456,6 +456,7 @@ impl Runner {
         };
         let key = format!("runner:{session_ref}:{lineage_no}");
         let launch = host::Launch {
+            session_ref: session_ref.to_owned(),
             project_root: project_root.clone(),
             model,
             variant,

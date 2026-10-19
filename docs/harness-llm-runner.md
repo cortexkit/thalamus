@@ -34,10 +34,21 @@ gets `transient`.
 ## Sessions and ownership
 
 - **Admission.** A session is admitted by its first `session.send`. The runner launches
-  the private host through the existing manager. The launch applies the model, the
-  system text, the agent, the deny rules and the disabled built-ins, plus the frozen
+  the private host through the existing manager. The launch applies the model,
+  the agent, the deny rules and the disabled built-ins, plus the frozen
   plan's tools as native-tool registrations, each named by its provider module. The
   admission reply carries the baseline. The bind's `harness` must be `opencode`.
+- **System text.** Runner system text is not a private-host `instructions` file.
+  The module composes the host's own system text, frozen on the lineage's first
+  conversation request, then exactly `"\n\n"`, then the admitted plan's system
+  items in plan order (or the plan-less send's `system`). The result replaces
+  the original system entry. Without plan text (absent or empty), the result is
+  exactly the frozen host text, with no added separator. The frozen host includes
+  the environment date and
+  AGENTS.md. It survives store reopen, and is re-frozen only on a new lineage
+  or the first request to a different provider/model. A missing composition
+  refuses the conversation before any provider send; `chat.params` independently
+  verifies the retained array. Stock OpenCode's title prompt is left untouched.
 - **Model.** The send's `model` is `{provider, model, variant?}`. The host runs
   `provider/model`, and `variant` (core sends `"max"`) rides on every prompt of the
   session as OpenCode's `variant` prompt input. A later send may repeat the model or
@@ -141,10 +152,19 @@ change signal, which the writer raises after each commit that appends events.
 
 ## Storage and rollback
 
-Runner records live in a store namespace of their own, `harness_runner` (version 1),
+Runner records live in a store namespace of their own, `harness_runner` (version 2),
 which `--migration-chains` reports. A build that predates it ignores the namespace, so
 rolling back to such a build keeps the store openable.
+Version 2 adds the frozen host prefix in its own table, so changing run records
+does not rewrite that text. A version-1 runner is not a rollback for version 2.
 `probes/test_rollback_floor_check.py` pins both directions. A send's prompt is kept in
 the runner's own records only until the receipt ledger holds it. When retention expires, the runner writes a
 tombstone, erases the run records and the private host history, and keeps only ids and
 digests.
+
+The loopback-provider test `real_opencode1_frozen_system_and_fail_closed` runs
+against both OpenCode 1.18.35 builds using `THALAMUS_OPENCODE_BIN`. It restarts
+the runner and reopens the bridge's system-store handle while preserving the
+live host; a separate unit test closes and reopens SQLite. Neither proves a
+host relaunch after a full module-process restart: the existing manager still
+refuses cross-launch native-session resume.

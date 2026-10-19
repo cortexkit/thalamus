@@ -11,7 +11,9 @@
 //! hooks are undeclared, and optional tool items, which need the
 //! `fetch-plan-optional-tools/v1` token this runner does not advertise.
 use super::Refusal;
-use crate::native_tools::{fetch_catalog, All, Allow, OpenSessionError, Provider, Selection};
+use crate::native_tools::{
+    fetch_plan_catalog as fetch_catalog, All, Allow, OpenSessionError, Provider, Selection,
+};
 use cortexkit_role_llm_runner::{
     baseline::{AbsentItem, Baseline, BaselineItem},
     errors,
@@ -258,10 +260,11 @@ fn fetch_unavailable(provider: &str, reason: &str, code: Option<&str>) -> Refusa
 }
 
 /// Why one fetch failed, as `(reason, provider_code)` in the fetch-plan vocabulary.
-fn failure(error: &OpenSessionError) -> (&'static str, Option<&'static str>) {
+fn failure(error: &OpenSessionError) -> (&'static str, Option<String>) {
     match error {
-        OpenSessionError::NativePresetInvalid { .. } => ("refused", Some("invalid_request")),
-        OpenSessionError::ScopeNotCarrier => ("refused", Some("scope_not_carrier")),
+        OpenSessionError::NativePresetInvalid { .. } => ("refused", Some("invalid_request".into())),
+        OpenSessionError::ScopeNotCarrier => ("refused", Some("scope_not_carrier".into())),
+        OpenSessionError::NativeCatalogRefused { code, .. } => ("refused", Some(code.clone())),
         // The scoped fetch reports every other failure as unavailable without saying
         // whether the provider refused or never answered, so it is reported as the
         // retryable case.
@@ -321,7 +324,7 @@ pub async fn fetch(
             .with_composition(plan.composition.clone());
         let answer: CatalogAnswer = get(item.provider.clone(), request)
             .await
-            .map_err(|(reason, code)| fetch_unavailable(&item.provider, reason, code))?;
+            .map_err(|(reason, code)| fetch_unavailable(&item.provider, reason, code.as_deref()))?;
         if let Some(got) = &answer.composition_digest {
             if *got != plan.composition_digest {
                 differences.push(json!({"kind":"composition_digest","provider":item.provider,"expected":plan.composition_digest,"got":got}));
@@ -387,11 +390,13 @@ pub async fn fetch(
                     provider: item.provider.clone(),
                     kind: "system_text".into(),
                     reason: reason.into(),
-                    provider_code: code.map(str::to_owned),
+                    provider_code: code,
                 });
                 continue;
             }
-            Err((reason, code)) => return Err(fetch_unavailable(&item.provider, reason, code)),
+            Err((reason, code)) => {
+                return Err(fetch_unavailable(&item.provider, reason, code.as_deref()))
+            }
         };
         let Some(text) = &answer.system_text else {
             return Err(fetch_unavailable(

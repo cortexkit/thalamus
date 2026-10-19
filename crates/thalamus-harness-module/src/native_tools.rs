@@ -142,6 +142,10 @@ pub enum OpenSessionError {
     NativeCatalogUnavailable {
         module_id: String,
     },
+    NativeCatalogRefused {
+        module_id: String,
+        code: String,
+    },
     ScopeNotCarrier,
 }
 impl OpenSessionError {
@@ -300,6 +304,27 @@ pub(crate) async fn fetch_catalog(
     scope: &crate::management::SessionScope,
     request: CatalogRequest,
 ) -> Result<CatalogAnswer, OpenSessionError> {
+    fetch_catalog_inner(provider, module_id, scope, request, false).await
+}
+
+pub(crate) async fn fetch_plan_catalog(
+    provider: &Arc<dyn Provider>,
+    module_id: &str,
+    scope: &crate::management::SessionScope,
+    request: CatalogRequest,
+) -> Result<CatalogAnswer, OpenSessionError> {
+    // Plan admission reports the catalog's refusal by name; legacy discovery
+    // keeps its existing unavailable/refused distinction.
+    fetch_catalog_inner(provider, module_id, scope, request, true).await
+}
+
+async fn fetch_catalog_inner(
+    provider: &Arc<dyn Provider>,
+    module_id: &str,
+    scope: &crate::management::SessionScope,
+    request: CatalogRequest,
+    preserve_refusal: bool,
+) -> Result<CatalogAnswer, OpenSessionError> {
     let unavailable = || OpenSessionError::NativeCatalogUnavailable {
         module_id: module_id.into(),
     };
@@ -311,6 +336,12 @@ pub(crate) async fn fetch_catalog(
             .map_err(|outcome| match outcome {
                 Outcome::ProviderError { code, .. } if code == "scope_not_carrier" => {
                     OpenSessionError::ScopeNotCarrier
+                }
+                Outcome::ProviderError { code, .. } if preserve_refusal => {
+                    OpenSessionError::NativeCatalogRefused {
+                        module_id: module_id.into(),
+                        code,
+                    }
                 }
                 _ => unavailable(),
             })?;
@@ -331,6 +362,12 @@ pub(crate) async fn fetch_catalog(
             OpenSessionError::NativePresetInvalid {
                 module_id: module_id.into(),
                 preset: request.preset.clone().unwrap(),
+            }
+        }
+        Outcome::ProviderError { code, .. } if preserve_refusal => {
+            OpenSessionError::NativeCatalogRefused {
+                module_id: module_id.into(),
+                code,
             }
         }
         _ => unavailable(),

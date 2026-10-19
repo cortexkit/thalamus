@@ -6,9 +6,11 @@ import { failure } from "../transport.mjs";
 import { digest, wireMessage } from "./digest.mjs";
 import { shimEnvelope, shimExchange } from "./transport.mjs";
 import { apply, compile } from "./view.mjs";
+import { stockTitleSystem } from "../mc-title.mjs";
 
 export const HANDSHAKE = "/bridge/v3/shim/handshake";
 export const STEP = "/bridge/v3/shim/step";
+export const SYSTEM = "/bridge/v3/shim/system";
 // A full resync of a long session is many requests; one model step may spend this
 // long on them before it is refused.
 export const STEP_BUDGET_MS = 30_000;
@@ -19,6 +21,83 @@ export const REFUSAL_REASON = "runner_view_unavailable";
 const MARKER = "THALAMUS_MODEL_SEND_REFUSED";
 const NO_BASE = Object.freeze({ last_mid: null, last_digest: null });
 const DIGEST = /^[0-9a-f]{64}$/;
+const modelKey = (model) => typeof model?.providerID === "string" && typeof model?.id === "string"
+  ? JSON.stringify([model.providerID, model.id]) : undefined;
+
+// Bind arrays to a single messages pass in either hook order. Only the latest
+// user's identity is retained, never a second copy of the conversation history.
+function systemTracker() {
+  const sessions = new Map();
+  const stateOf = (id) => {
+    if (!sessions.has(id)) sessions.set(id, { pending: new Set(), pass: null, title: null });
+    return sessions.get(id);
+  };
+  const add = (set, request) => { if (set.size < 2) set.add(request); };
+  return {
+    system(id, output, model) {
+      const state = stateOf(id);
+      if (stockTitleSystem(output?.system)) {
+        state.title = { output, system: output.system, text: output.system[0], model: modelKey(model) };
+        return;
+      }
+      if (state.pass?.consumed) state.pass = null;
+      const request = { output, system: output?.system, model: modelKey(model), manage: true, ready: !!state.pass };
+      add(state.pass?.systems ?? state.pending, request);
+      return request;
+    },
+    consumeTitle(input) {
+      const state = sessions.get(input?.sessionID);
+      const title = state?.title;
+      // Title and conversation preparation can overlap. The agent/model only
+      // correlate this call with the content-bound token; names never grant it.
+      if (!title || input?.agent !== "title") return false;
+      state.title = null;
+      return typeof title.model === "string" && title.model === modelKey(input.model) &&
+        title.output.system === title.system && Array.isArray(title.system) && title.system.length === 1 &&
+        title.system[0] === title.text && stockTitleSystem(title.system) && state.pending.size === 0 &&
+        !(state.pass?.agent === "title" && state.pass.systems.size > 0);
+    },
+    rotate(id) {
+      const state = stateOf(id);
+      const pass = { systems: state.pending, consumed: false };
+      state.pending = new Set();
+      state.pass = pass;
+      return pass;
+    },
+    claim(_id, pass, messages) {
+      // OpenCode's tail is the current user or an assistant linked to that user.
+      // The link avoids scanning the session's history again just to bind params.
+      const tail = messages?.at(-1)?.info;
+      pass.agent = tail?.agent;
+      pass.userID = tail?.role === "user" ? tail.id : tail?.role === "assistant" ? tail.parentID : undefined;
+    },
+    deferred(id, pass) {
+      if (sessions.get(id)?.pass !== pass || pass.systems.size !== 1) return;
+      return [...pass.systems][0];
+    },
+    managed(id, request) {
+      if (sessions.get(id)?.pass?.systems.has(request)) request.managed = [...request.system];
+    },
+    failed(id, pass) { if (sessions.get(id)?.pass === pass) sessions.get(id).pass = null; },
+    rejectedSystem(id, request) {
+      const state = sessions.get(id);
+      if (state?.pass?.systems.has(request)) state.pass = null;
+      state?.pending.delete(request);
+    },
+    request(input) {
+      const pass = sessions.get(input?.sessionID)?.pass;
+      const request = pass?.systems.size === 1 ? [...pass.systems][0] : undefined;
+      if (pass) pass.consumed = true;
+      const managed = typeof request?.model === "string" && request.model === modelKey(input.model) &&
+        request.output?.system === request.system && typeof pass?.agent === "string" && pass.agent === input.agent &&
+        typeof pass.userID === "string" && pass.userID === input.message?.id && Array.isArray(request?.managed) &&
+        Array.isArray(request.system) && request.system.length === request.managed.length &&
+        request.system.every((text, index) => text === request.managed[index]);
+      return { managed, system: request?.system };
+    },
+    forget(id) { sessions.delete(id); },
+  };
+}
 
 // A message the host will not change any more. Only a prefix of these moves the
 // cursor; the first message still in progress, and everything after it, is sent
@@ -80,6 +159,34 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
   // Per session: the module's cursor as last confirmed (null until a handshake), the
   // module's request cap, the compiled view, and the tail of its serialized steps.
   const sessions = new Map();
+  const material = systemTracker();
+  const composed = new WeakMap();
+
+  function systemRefusal() {
+    report({ code: "THALAMUS_SHIM_REFUSED", reason: "runner_system_unavailable" });
+    const error = failure(MARKER);
+    error.reason = "runner_system_unavailable";
+    return error;
+  }
+
+  async function compose(settings, sessionID, request) {
+    try {
+      const { model, system } = request;
+      if (!Array.isArray(system) || !system.every((s) => typeof s === "string") ||
+          typeof model !== "string") throw failure("invalid_system");
+      const body = { ...shimEnvelope(sessionID), model, host_system: system.join("\n\n") };
+      const reply = await shimExchange(settings, SYSTEM, body, JSON.stringify(body), now() + budgetMs, now);
+      if (typeof reply.system !== "string") throw failure("invalid_reply");
+      // OpenCode copies these strings before params. Keep the same array object,
+      // with the module's entire composition in one entry, before that copy.
+      system.splice(0, system.length, reply.system);
+      composed.set(system, reply.system);
+      if (request.ready) material.managed(sessionID, request);
+    } catch {
+      material.rejectedSystem(sessionID, request);
+      throw systemRefusal();
+    }
+  }
 
   function refuse(cause) {
     const error = failure(MARKER);
@@ -172,21 +279,45 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
   }
 
   return {
+    // The system hook can precede /bridge/v2/admit's reply. Retain its system
+    // array without changing it until messages.transform confirms runner ownership.
+    capture(input, output) { material.system(input?.sessionID, output, input?.model); },
+    async system(settings, input, output) {
+      const request = material.system(input?.sessionID, output, input?.model);
+      if (!request?.manage) return;
+      await compose(settings, input.sessionID, request);
+    },
+    params(input) {
+      if (material.consumeTitle(input)) return;
+      const request = material.request(input);
+      if (!request?.managed || request.system.length !== 1 ||
+          !composed.has(request.system) || request.system[0] !== composed.get(request.system)) throw systemRefusal();
+    },
     // Rewrites `messages` (the host's array) in place for this model step, or throws
     // the model-send refusal.
     step(settings, sessionID, messages) {
+      const taken = material.rotate(sessionID);
+      material.claim(sessionID, taken, messages);
       let state = sessions.get(sessionID);
       if (!state) {
         state = { cursor: null, maxBody: 0, view: null, tail: Promise.resolve() };
         sessions.set(sessionID, state);
       }
-      const result = state.tail.then(() => run(settings, sessionID, messages, state));
+      const result = state.tail.then(async () => {
+        await run(settings, sessionID, messages, state);
+        const request = material.deferred(sessionID, taken);
+        if (request) {
+          if (!composed.has(request.system)) await compose(settings, sessionID, request);
+          material.managed(sessionID, request);
+        }
+      }).catch((error) => { material.failed(sessionID, taken); throw error; });
       state.tail = result.catch(() => {});
       return result;
     },
     // Drops a session's cursor and view cache; the next step starts with a handshake.
     forget(sessionID) {
       sessions.delete(sessionID);
+      material.forget(sessionID);
     },
     // Forgets a session once it is deleted or goes idle.
     event(event, sessionID) {
@@ -194,6 +325,7 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
       if (type === "session.deleted" || type === "session.idle" ||
           (type === "session.status" && event?.properties?.status?.type === "idle")) {
         sessions.delete(sessionID);
+        material.forget(sessionID);
       }
     },
     cached: (sessionID) => sessions.get(sessionID)?.view ?? null,

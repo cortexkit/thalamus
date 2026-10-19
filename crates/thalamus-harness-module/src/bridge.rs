@@ -53,6 +53,7 @@ struct LaunchState {
     /// The runner owns this session's history: admission tells the plugin to route
     /// model steps through its thin shim, and only then may it call the shim routes.
     runner_managed: bool,
+    runner_session_ref: Option<String>,
 }
 #[derive(Clone)]
 pub struct Launch {
@@ -123,6 +124,12 @@ impl Launch {
             state.runner_managed = managed;
         }
     }
+    pub(crate) fn set_runner_session(&self, session_ref: Option<&str>) {
+        if let Ok(mut state) = self.state.lock() {
+            state.runner_managed = session_ref.is_some();
+            state.runner_session_ref = session_ref.map(str::to_owned);
+        }
+    }
     pub fn require_scope(&self, missing: bool) {
         if let Ok(mut state) = self.state.lock() {
             state.scope_missing = missing;
@@ -180,6 +187,19 @@ pub struct Bridge {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 impl Bridge {
+    #[cfg(test)]
+    pub(crate) fn reopen_system_store(&self) {
+        self.state.shim.reopen_system_store();
+    }
+    #[cfg(test)]
+    pub(crate) fn stop_for_tests(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
     pub fn start(health: Arc<Health>) -> Result<Self, Error> {
         Self::with_mc_relay(health, &crate::mc_relay::Config::default())
     }

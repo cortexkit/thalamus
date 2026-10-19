@@ -348,6 +348,7 @@ pub struct OpenOptions<'a> {
     /// The OpenCode 1 model variant every prompt of the session carries. It is not part of
     /// the `harness.open` wire; only the module's `llm-runner/v1` admission sets it.
     pub model_variant: Option<&'a str>,
+    pub runner_session_ref: Option<&'a str>,
     pub native_tools: &'a [crate::native_tools::Selection],
 }
 impl std::fmt::Display for Refusal {
@@ -357,6 +358,31 @@ impl std::fmt::Display for Refusal {
 }
 impl std::error::Error for Refusal {}
 impl Manager {
+    #[cfg(test)]
+    pub(crate) fn reopen_runner_system_store(&self) {
+        self.bridge.reopen_system_store();
+    }
+    #[cfg(test)]
+    pub(crate) fn stop_runner_bridge(&mut self) {
+        self.bridge.stop_for_tests();
+    }
+    #[cfg(test)]
+    pub(crate) async fn runner_test_endpoint(
+        &self,
+        key: &str,
+    ) -> (host::ServerEndpoint, host::HostRecord, PathBuf) {
+        let slot = self.slot(key).await;
+        let live = slot.lock().await;
+        let live = live.as_ref().unwrap();
+        let Host::Opencode(host) = &live.host else {
+            panic!("expected OpenCode host")
+        };
+        (
+            host.endpoint().clone(),
+            host.record().unwrap().clone(),
+            host.log_path().unwrap(),
+        )
+    }
     pub fn native_tools_enabled(&self) -> bool {
         self.config.native_tools.enabled
     }
@@ -675,6 +701,7 @@ impl Manager {
             project_root,
             model,
             model_variant,
+            runner_session_ref,
             native_tools: native_policy,
         } = options;
         if (harness == crate::management::OpenHarness::Pi && self.config.pi.is_none())
@@ -821,6 +848,7 @@ impl Manager {
             .bridge
             .launch_with_lanes(magic_context.clone(), native_tools)
             .map_err(|_| Refusal::HostUnavailable)?;
+        launch.set_runner_session(runner_session_ref);
         launch.require_scope(self.config.native_tools.enabled && scope.is_none());
         if self.config.mc_relay.enabled {
             // The UI relay must share the step relay's exact binding, so both use one

@@ -92,7 +92,7 @@ async fn shim_routes_are_fenced_to_the_bound_runner_managed_session() {
         admit(SESSION),
     )
     .await;
-    for route in [HANDSHAKE, STEP] {
+    for route in [HANDSHAKE, STEP, SYSTEM] {
         let body = if route == HANDSHAKE {
             envelope(SESSION)
         } else {

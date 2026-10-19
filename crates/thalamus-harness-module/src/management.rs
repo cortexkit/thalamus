@@ -96,6 +96,9 @@ pub struct OpenParams {
     /// admission sets it, from the first send's `model.variant`.
     #[serde(skip)]
     pub model_variant: Option<String>,
+    /// Internal runner binding; the management wire cannot opt into runner authority.
+    #[serde(skip)]
+    pub runner_session_ref: Option<String>,
 }
 
 /// Immutable host instructions and native tool policy for a session.

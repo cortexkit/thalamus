@@ -967,7 +967,12 @@ async fn adopt_binds_the_owner_to_the_applied_plan_in_contract_order() {
 
 /// Wait up to `seconds` for `run_id` to reach a terminal state, reading it the way a
 /// consumer does.
-async fn settle(runner: &Runner, binding: &Binding, run_id: &Value, seconds: u64) -> Value {
+pub(super) async fn settle(
+    runner: &Runner,
+    binding: &Binding,
+    run_id: &Value,
+    seconds: u64,
+) -> Value {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(seconds);
     loop {
         let body = json!({"method": "run.status", "params": {"run_id": run_id}}).to_string();
@@ -1049,13 +1054,14 @@ async fn real_opencode1_llm_runner_session() {
     let wake = Arc::new(tokio::sync::Notify::new());
     let health = Arc::new(crate::health::Health::default());
     let manager = Arc::new(
-        crate::opencode::Manager::new(
+        crate::opencode::Manager::new_with_store(
             config,
             root.clone(),
             ledger.clone(),
             // Exactly the wiring the module uses: the runner's own deliveries are current.
             Arc::new(RunnerCore::new(Arc::new(Core), wake.clone())),
             health.clone(),
+            Some(store.clone()),
         )
         .unwrap(),
     );

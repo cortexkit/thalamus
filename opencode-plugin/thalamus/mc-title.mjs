@@ -1,7 +1,7 @@
 // OpenCode v1.18.35 packages/opencode/src/agent/prompt/title.txt. The stock
 // title agent uses this base before any user-system suffix (agent/agent.ts,
-// session/llm/request.ts). A content match is only an exemption from rewriting:
-// chat.params still refuses a conversation agent carrying this raw prompt.
+// session/llm/request.ts). This content match identifies the one-use title
+// exemption; an agent name alone never authorizes an unmanaged provider send.
 export const STOCK_TITLE_PROMPT = `You are a title generator. You output ONLY a thread title. Nothing else.
 
 <task>

@@ -29,6 +29,8 @@ pub(crate) struct Store {
     /// How many times the event log was read, so tests can prove an idle subscription
     /// costs nothing.
     event_reads: Arc<AtomicU64>,
+    #[cfg(test)]
+    write_transactions: Arc<AtomicU64>,
 }
 
 pub(crate) struct Tx<'a> {
@@ -53,6 +55,19 @@ fn decode<T: DeserializeOwned>(text: &str) -> rusqlite::Result<T> {
 }
 
 impl Tx<'_> {
+    pub(crate) fn refreeze_system(
+        &self,
+        lineage: &str,
+        model: &str,
+        host: &str,
+    ) -> rusqlite::Result<String> {
+        self.tx.execute(
+            "INSERT INTO harness_runner_system(session_ref,lineage,model,host) VALUES (?1,?2,?3,?4)
+             ON CONFLICT(session_ref) DO UPDATE SET lineage=excluded.lineage, model=excluded.model, host=excluded.host",
+            params![self.session_ref, lineage, model, host],
+        )?;
+        Ok(host.to_owned())
+    }
     pub fn session<T: DeserializeOwned>(&self) -> rusqlite::Result<Option<T>> {
         self.tx
             .query_row(
@@ -176,6 +191,10 @@ impl Tx<'_> {
     /// adoption records hold only ids and digests, which the contract lets a runner keep.
     pub fn erase_content(&self) -> rusqlite::Result<()> {
         self.tx.execute(
+            "DELETE FROM harness_runner_system WHERE session_ref=?1",
+            [self.session_ref],
+        )?;
+        self.tx.execute(
             "DELETE FROM harness_runner_run WHERE session_ref=?1",
             [self.session_ref],
         )?;
@@ -202,6 +221,54 @@ impl Tx<'_> {
     }
 }
 
+pub(crate) fn join_system(host: &str, plan: &str) -> String {
+    if plan.is_empty() {
+        host.to_owned()
+    } else {
+        format!("{host}\n\n{plan}")
+    }
+}
+
+fn system_state(
+    connection: &rusqlite::Connection,
+    session_ref: &str,
+    native_id: &str,
+    model: &str,
+) -> rusqlite::Result<(super::SessionRecord, Option<String>)> {
+    // One SELECT keeps the session and prefix in the same snapshot without
+    // reserving SQLite's write lock for an ordinary model request.
+    let (record, lineage, frozen_model, prefix): (
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = connection.query_row(
+        "SELECT s.record, f.lineage, f.model, f.host FROM harness_runner_session s
+         LEFT JOIN harness_runner_system f ON f.session_ref=s.session_ref
+         WHERE s.session_ref=?1",
+        [session_ref],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    let session: super::SessionRecord = decode(&record)?;
+    if session.expired_at.is_some()
+        || !session
+            .host
+            .as_ref()
+            .is_some_and(|h| h.native_id.0 == native_id)
+    {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let prefix = match (lineage, frozen_model, prefix) {
+        (Some(lineage), Some(frozen_model), Some(prefix))
+            if lineage == session.lineage && frozen_model == model =>
+        {
+            Some(prefix)
+        }
+        _ => None,
+    };
+    Ok((session, prefix))
+}
+
 fn rows<T: DeserializeOwned>(
     tx: &Transaction<'_>,
     sql: &str,
@@ -215,12 +282,50 @@ fn rows<T: DeserializeOwned>(
 }
 
 impl Store {
+    /// Freeze only at a lineage or model boundary. Keeping the prefix separate from
+    /// the changing session record avoids rewriting it as each model step completes.
+    pub(crate) fn compose_system(
+        &self,
+        session_ref: &str,
+        native_id: &str,
+        model: &str,
+        host: &str,
+    ) -> Result<String, Error> {
+        let (session, prefix) = self
+            .db
+            .with_conn(|c| system_state(c, session_ref, native_id, model))?;
+        let (session, prefix) = if let Some(prefix) = prefix {
+            (session, prefix)
+        } else {
+            self.write(session_ref, |tx| {
+                // Another request may have frozen the prefix, or expired/replaced
+                // the lineage, while this request waited for the write transaction.
+                let (session, prefix) = system_state(tx.tx, session_ref, native_id, model)?;
+                let prefix = match prefix {
+                    Some(prefix) => prefix,
+                    None => tx.refreeze_system(&session.lineage, model, host)?,
+                };
+                Ok((session, prefix))
+            })?
+        };
+        Ok(join_system(
+            &prefix,
+            session
+                .launch
+                .bootstrap
+                .system
+                .as_deref()
+                .unwrap_or_default(),
+        ))
+    }
     pub fn open(store: Arc<SqliteStore>) -> Result<Self, Error> {
         thalamus_harness::ledger::llm_runner::enable(&store)?;
         Ok(Self {
             db: store,
             signals: Arc::default(),
             event_reads: Arc::default(),
+            #[cfg(test)]
+            write_transactions: Arc::default(),
         })
     }
     fn sender(&self, session_ref: &str) -> watch::Sender<u64> {
@@ -240,6 +345,10 @@ impl Store {
     pub fn event_reads(&self) -> u64 {
         self.event_reads.load(Ordering::SeqCst)
     }
+    #[cfg(test)]
+    pub fn write_transactions(&self) -> u64 {
+        self.write_transactions.load(Ordering::SeqCst)
+    }
     /// Run `f` in one immediate transaction on `session_ref`'s records. The events it
     /// queues are appended before the commit.
     pub fn write<T>(
@@ -247,6 +356,8 @@ impl Store {
         session_ref: &str,
         f: impl FnOnce(&mut Tx<'_>) -> rusqlite::Result<T>,
     ) -> Result<T, Error> {
+        #[cfg(test)]
+        self.write_transactions.fetch_add(1, Ordering::SeqCst);
         let (value, appended) = self.db.with_conn_fenced(|tx| {
             let mut handle = Tx {
                 tx,

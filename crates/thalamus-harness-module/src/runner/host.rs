@@ -18,6 +18,8 @@ use thalamus_harness::{
 /// can relaunch the same native session with the same frozen settings.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Launch {
+    #[serde(default)]
+    pub session_ref: String,
     pub project_root: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<OpenModel>,
@@ -109,6 +111,9 @@ fn open_params(launch: &Launch) -> Result<OpenParams, Value> {
     }
     let mut params: OpenParams =
         serde_json::from_value(params).map_err(|_| json!({"ok":false,"error":"invalid_launch"}))?;
+    // Runner system text travels through the system transform, never an instructions file.
+    params.bootstrap.system = None;
+    params.runner_session_ref = Some(launch.session_ref.clone());
     params.model_variant = launch.variant.clone();
     Ok(params)
 }
@@ -166,5 +171,32 @@ impl Host for crate::opencode::Manager {
     }
     async fn delete(&self, key: &str, session: &SessionId) -> bool {
         crate::opencode::Manager::delete(self, key, session).await["ok"] == true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runner_system_is_not_materialized_as_host_instructions() {
+        let launch = Launch {
+            session_ref: "runner-binding".into(),
+            project_root: "/project".into(),
+            model: None,
+            variant: None,
+            bootstrap: Bootstrap {
+                system: Some("Plan text".into()),
+                ..Default::default()
+            },
+            selections: vec![],
+            scope: None,
+            native_id: None,
+            open_id: uuid::Uuid::new_v4(),
+        };
+        let params = open_params(&launch).unwrap();
+        assert_eq!(params.bootstrap.system, None);
+        assert_eq!(params.runner_session_ref.as_deref(), Some("runner-binding"));
+        assert_eq!(launch.bootstrap.system.as_deref(), Some("Plan text"));
     }
 }

@@ -369,6 +369,7 @@ export function createBridge({ env = process.env, openCodeClient, directory, dre
     },
     async "chat.params"(input) {
       if (historian.children.has(input?.sessionID) || dreamer.owns(input?.sessionID)) return;
+      if (sessions.get(input?.sessionID)?.runnerManaged) return shim.params(input);
       // Preparation has already copied the system strings into provider messages
       // (or OAuth instructions). This is a refusal barrier, not a rewrite seam.
       const step = material.request(input);
@@ -405,6 +406,8 @@ export function createBridge({ env = process.env, openCodeClient, directory, dre
     },
     "experimental.chat.system.transform"(input, output) {
       if (historian.children.has(input?.sessionID) || dreamer.owns(input?.sessionID)) return;
+      if (sessions.get(input?.sessionID)?.runnerManaged) return shim.system(settings, input, output);
+      if (!sessions.get(input?.sessionID)?.admitted) shim.capture(input, output);
       // The agent name is absent here. Keep this request's exact system array.
       // For a Magic Context-owned conversation, ask Magic Context for system
       // guidance and replace these strings in place once its adapter has

@@ -130,7 +130,7 @@ class RollbackFloorCheck(unittest.TestCase):
     # migrated the store, must both pass.
     DEPLOYED_HARNESS = {"harness_ledger": 5, "harness_ui": 1, "harness_user_bridge": 1}
     # What this build applies: the deployed chains plus the delete, open and runner ones.
-    STAGED_HARNESS = {**DEPLOYED_HARNESS, "harness_delete": 1, "harness_open": 1, "harness_runner": 1}
+    STAGED_HARNESS = {**DEPLOYED_HARNESS, "harness_delete": 1, "harness_open": 1, "harness_runner": 2}
 
     def test_harness_runner_namespace_places_over_the_deployed_build(self) -> None:
         store = self.store(self.DEPLOYED_HARNESS)
@@ -138,14 +138,29 @@ class RollbackFloorCheck(unittest.TestCase):
         rollback = self.binary("rollback-harness", self.DEPLOYED_HARNESS)
         code, out = self.run_probe("--staged", staged, "--rollback", rollback, "--store", store)
         self.assertEqual(code, 0, out)
-        self.assertIn("harness_runner: staged 1, not in store (new chain, rollback ignores it)", out)
+        self.assertIn("harness_runner: staged 2, not in store (new chain, rollback ignores it)", out)
 
     def test_deployed_build_still_opens_a_store_the_runner_build_migrated(self) -> None:
         store = self.store(self.STAGED_HARNESS)
         deployed = self.binary("deployed-harness", self.DEPLOYED_HARNESS)
         code, out = self.run_probe("--staged", deployed, "--store", store)
         self.assertEqual(code, 0, out)
-        self.assertIn("harness_runner: store 1, not applied by staged (leftover, ignored)", out)
+        self.assertIn("harness_runner: store 2, not applied by staged (leftover, ignored)", out)
+
+    def test_runner_v1_is_not_a_rollback_for_runner_v2(self) -> None:
+        store = self.store({**self.STAGED_HARNESS, "harness_runner": 1})
+        staged = self.binary("runner-v2", self.STAGED_HARNESS)
+        rollback = self.binary("runner-v1", {**self.STAGED_HARNESS, "harness_runner": 1})
+        code, out = self.run_probe("--staged", staged, "--rollback", rollback, "--store", store)
+        self.assertEqual(code, 1, out)
+        self.assertIn("harness_runner: staged build migrates 1 -> 2", out)
+
+    def test_runner_v2_rollback_opens_its_own_store(self) -> None:
+        store = self.store(self.STAGED_HARNESS)
+        staged = self.binary("runner-v2", self.STAGED_HARNESS)
+        rollback = self.binary("rollback-v2", self.STAGED_HARNESS)
+        code, out = self.run_probe("--staged", staged, "--rollback", rollback, "--store", store)
+        self.assertEqual(code, 0, out)
 
     def test_old_rollback_falls_back_to_the_store_and_still_refuses(self) -> None:
         store = self.store(self.PRODUCTION)

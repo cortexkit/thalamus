@@ -11114,3 +11114,210 @@ package = "thalamus-runner-core"
 target = "--lib"
 select = "expected"
 expect_red = ["compaction::performance::step_write_bound_is_constant_for_one_new_message"]
+
+[[control]]
+id = "runner-system-placement-separator"
+guards = "The host prefix and ordered plan text share one entry separated by exactly two newlines."
+file = "crates/thalamus-harness-module/src/runner/store.rs"
+old = 'format!("{host}\n\n{plan}")'
+new = 'format!("{host}\n{plan}") /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/runner/system_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::system_tests::placement_is_one_entry_with_exact_separator_and_plan_order"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "runner-system-freeze-not-live-host"
+guards = "Later requests in a lineage render the frozen host, not a changed live prompt."
+file = "crates/thalamus-harness-module/src/runner/store.rs"
+old = '&prefix,'
+new = 'host, /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/runner/system_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::system_tests::freezes_host_bytes_without_writing_again_and_refreezes_on_first_new_model_request"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "runner-system-title-passthrough"
+guards = "Stock OpenCode's title prompt is never captured as the conversation host or rewritten."
+file = "opencode-plugin/thalamus/shim/index.mjs"
+old = '      if (stockTitleSystem(output?.system)) {'
+new = '      if (false && stockTitleSystem(output?.system)) { // NON-VACUITY BREAK'
+test_file = "opencode-plugin/thalamus/test/shim.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/shim.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["runner title passthrough neither captures nor rewrites the pinned title prompt"]
+expect_message = "Expected values to be strictly deep-equal"
+timeout_s = 60
+
+[[control]]
+id = "runner-system-final-params-refusal"
+guards = "The final params barrier refuses a conversation with missing or altered composition."
+file = "opencode-plugin/thalamus/shim/index.mjs"
+old = '''      if (!request?.managed || request.system.length !== 1 ||
+          !composed.has(request.system) || request.system[0] !== composed.get(request.system)) throw systemRefusal();'''
+new = '      if (false) throw systemRefusal(); // NON-VACUITY BREAK'
+test_file = "opencode-plugin/thalamus/test/shim.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/shim.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["runner params refuses tampering and a previous request cannot authorize a missing system hook"]
+expect_message = "Missing expected exception"
+timeout_s = 60
+
+[[control]]
+id = "runner-system-durable-prefix"
+guards = "The frozen host bytes are persisted and recovered after SQLite is closed and reopened."
+file = "crates/thalamus-harness-module/src/runner/store.rs"
+old = '            params![self.session_ref, lineage, model, host],'
+new = '            params![self.session_ref, lineage, model, ""], /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/runner/system_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::system_tests::frozen_prefix_survives_store_reopen"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "runner-system-module-down-refusal"
+guards = "An unavailable composition endpoint throws the fixed refusal rather than returning raw host text."
+file = "opencode-plugin/thalamus/shim/index.mjs"
+old = '''      material.rejectedSystem(sessionID, request);
+      throw systemRefusal();'''
+new = '''      material.rejectedSystem(sessionID, request);
+      return; // NON-VACUITY BREAK'''
+test_file = "opencode-plugin/thalamus/test/shim.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/shim.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["runner system module-down refusal never authorizes raw or cached text"]
+expect_message = "Missing expected rejection"
+timeout_s = 60
+
+[[control]]
+id = "runner-system-retention-erases-prefix"
+guards = "Retention deletes frozen host text as session content."
+file = "crates/thalamus-harness-module/src/runner/store.rs"
+old = '            "DELETE FROM harness_runner_system WHERE session_ref=?1",'
+new = '            "DELETE FROM harness_runner_system WHERE session_ref=?1 AND 0", /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/runner/system_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::system_tests::expiry_erases_prefix_and_new_lineage_captures_fresh_host"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "runner-system-new-lineage-refreezes"
+guards = "A prefix row from an older lineage cannot supply a newly admitted lineage's host."
+file = "crates/thalamus-harness-module/src/runner/store.rs"
+old = 'if lineage == session.lineage && frozen_model == model =>'
+new = 'if frozen_model == model => /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/runner/system_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::system_tests::new_lineage_refreezes_even_if_an_old_prefix_row_remains"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "runner-system-params-checks-module-bytes"
+guards = "A later messages hook cannot bless text another plugin changed after the system hook."
+file = "opencode-plugin/thalamus/shim/index.mjs"
+old = '          !composed.has(request.system) || request.system[0] !== composed.get(request.system)) throw systemRefusal();'
+new = '          false) throw systemRefusal(); // NON-VACUITY BREAK'
+test_file = "opencode-plugin/thalamus/test/shim.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/shim.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["runner params rejects a system-first array changed before the messages hook"]
+expect_message = "Missing expected exception"
+timeout_s = 60
+
+[[control]]
+id = "runner-system-first-new-model-request-refreezes"
+guards = "The very first request to another model captures that model's host header, not the preceding model's."
+file = "crates/thalamus-harness-module/src/runner/store.rs"
+old = 'if lineage == session.lineage && frozen_model == model =>'
+new = 'if lineage == session.lineage => /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/runner/system_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::system_tests::freezes_host_bytes_without_writing_again_and_refreezes_on_first_new_model_request"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "runner-system-empty-plan-no-separator"
+guards = "Absent or empty plan text leaves the frozen host bytes exactly unchanged."
+file = "crates/thalamus-harness-module/src/runner/store.rs"
+old = 'if plan.is_empty() {'
+new = 'if false && plan.is_empty() { /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/runner/system_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::system_tests::absent_or_empty_plan_text_preserves_the_exact_frozen_host"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "runner-system-steady-state-read-only"
+guards = "A matching lineage/model prefix is composed without acquiring a write transaction."
+file = "crates/thalamus-harness-module/src/runner/store.rs"
+old = 'let (session, prefix) = if let Some(prefix) = prefix {'
+new = 'let (session, prefix) = if let Some(prefix) = None::<String> { /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/runner/system_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::system_tests::steady_state_composition_takes_no_write_transaction"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "runner-system-title-agent-name-is-not-authority"
+guards = "A title-named agent with normal unmanaged system text cannot bypass the final barrier."
+file = "opencode-plugin/thalamus/shim/index.mjs"
+old = '      if (material.consumeTitle(input)) return;'
+new = '      if (input?.agent === "title") return; // NON-VACUITY BREAK'
+test_file = "opencode-plugin/thalamus/test/shim.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/shim.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["runner title agent cannot bypass the barrier with a normal system"]
+expect_message = "Missing expected exception"
+timeout_s = 60
+
+[[control]]
+id = "runner-system-title-exemption-is-one-use"
+guards = "One pinned title system hook cannot authorize more than one params call."
+file = "opencode-plugin/thalamus/shim/index.mjs"
+old = '      state.title = null;'
+new = '      // NON-VACUITY BREAK: retain the title exemption for repeated requests'
+test_file = "opencode-plugin/thalamus/test/shim.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/shim.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["runner title exemption is one-use, session-local and bound to unchanged content"]
+expect_message = "Missing expected exception"
+timeout_s = 60

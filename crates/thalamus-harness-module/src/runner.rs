@@ -15,8 +15,12 @@ mod events;
 pub mod host;
 pub mod plan;
 mod read;
+#[cfg(test)]
+mod real_system_tests;
 mod send;
-mod store;
+pub(crate) mod store;
+#[cfg(test)]
+mod system_tests;
 #[cfg(test)]
 mod tests;
 
