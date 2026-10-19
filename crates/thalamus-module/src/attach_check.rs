@@ -210,22 +210,55 @@ mod tests {
 
     #[test]
     fn linked_role_packages_match_the_lockfile() {
-        // Cargo.lock lists each package as a `[[package]]` table whose first two
-        // lines are its name and version.
+        // The versions this crate declares to Magic Context must be the ones it links.
+        // Other workspace crates can lock a newer version of the same contract crate,
+        // so read this crate's own dependency edge rather than every locked version.
+        // Cargo.lock lists each package as a `[[package]]` table. A `dependencies`
+        // entry is the bare name when one version is locked, and "name version" when
+        // several are.
         let lock = include_str!("../../../Cargo.lock");
+        let packages: Vec<&str> = lock.split("[[package]]").collect();
+        let ours = packages
+            .iter()
+            .find(|entry| {
+                entry
+                    .lines()
+                    .any(|line| line == "name = \"thalamus-module\"")
+            })
+            .expect("thalamus-module is in Cargo.lock");
         for (role, version) in LINKED_ROLE_PACKAGES {
-            let name_line = format!("name = \"cortexkit-role-{role}\"");
-            let locked: Vec<&str> = lock
-                .split("[[package]]")
-                .filter(|entry| entry.lines().any(|line| line == name_line))
-                .filter_map(|entry| {
-                    entry
-                        .lines()
-                        .find_map(|line| line.strip_prefix("version = \""))
-                        .and_then(|rest| rest.strip_suffix('"'))
+            let name = format!("cortexkit-role-{role}");
+            let edge = ours
+                .lines()
+                .map(|line| line.trim().trim_end_matches(',').trim_matches('"'))
+                .find_map(|dep| match dep.split_once(' ') {
+                    Some((dep_name, dep_version)) if dep_name == name => Some(dep_version),
+                    None if dep == name => Some(""),
+                    _ => None,
                 })
-                .collect();
-            assert_eq!(locked, [version], "{name_line} in Cargo.lock");
+                .unwrap_or_else(|| panic!("thalamus-module does not depend on {name}"));
+            let linked = if edge.is_empty() {
+                let name_line = format!("name = \"{name}\"");
+                let locked: Vec<&str> = packages
+                    .iter()
+                    .filter(|entry| entry.lines().any(|line| line == name_line))
+                    .filter_map(|entry| {
+                        entry
+                            .lines()
+                            .find_map(|line| line.strip_prefix("version = \""))
+                            .and_then(|rest| rest.strip_suffix('"'))
+                    })
+                    .collect();
+                assert_eq!(
+                    locked.len(),
+                    1,
+                    "{name}: a bare edge, but {locked:?} are locked"
+                );
+                locked[0]
+            } else {
+                edge
+            };
+            assert_eq!(linked, version, "{name} as linked by thalamus-module");
         }
     }
 
