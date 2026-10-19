@@ -68,6 +68,9 @@ bytes = { workspace = true }
 tokio-stream = { workspace = true }
 flate2 = { workspace = true }
 thalamus-test-procinfo = { path = "../thalamus-test-procinfo" }
+# Tests compute a bind's project root with the daemon's own function, independently of
+# the gateway's canonicalization, so a gateway that stops canonicalizing goes red.
+cortexkit-paths = "0.1.2"
 
 [[test]]
 name = "harness_split_spike"

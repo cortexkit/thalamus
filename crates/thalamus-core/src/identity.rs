@@ -16,6 +16,11 @@
 //! session-id is the store key (aligned 1:1 with a conversation), the
 //! project_root is the scope.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::Duration;
+use tokio::sync::watch;
+
 /// The header Claude Code stamps on every request in a conversation. Stable
 /// across resume; equals the transcript filename.
 pub const SESSION_ID_HEADER: &str = "x-claude-code-session-id";
@@ -152,6 +157,10 @@ pub struct RequestIdentity {
     /// system prompt did not carry a "Primary working directory" line (e.g. a
     /// title-generation sub-request), in which case the request is not a
     /// compaction candidate.
+    ///
+    /// [`extract_identity`] fills this with the directive's lexical spelling; the request
+    /// path replaces it with the daemon's canonical spelling through
+    /// [`RequestIdentity::canonicalize_project_root`] before anything keys on it.
     pub project_root: Option<String>,
 }
 
@@ -287,9 +296,22 @@ enum PathFlavor {
     Windows,
 }
 
-/// Produce a lexical identity key, without filesystem IO on the request path.
-/// Only the drive letter and separators are normalized on Windows: folding directory
-/// names or resolving symlinks could conflate distinct project scopes.
+/// Check one directive's path and give it a spelling to compare against the request's
+/// other directives, without touching the filesystem, so a body whose directives
+/// disagree is refused before any IO. Only the drive letter and separators are
+/// normalized on Windows.
+///
+/// This spelling is not the session's identity. [`canonical_project_root`] turns the
+/// agreed root into the daemon's canonical spelling, and only that spelling reaches the
+/// store, `session_ref`, tags, notices and Setup binds.
+///
+/// The gateway used to keep this lexical spelling as the identity, on the reasoning that
+/// resolving symlinks could conflate distinct project scopes. That distinction no longer
+/// holds anywhere it matters: the daemon resolves the project root of every bind through
+/// realpath, so Magic Context already sees one root for every spelling of a directory. A
+/// gateway that kept the spellings apart stored a session under a root no bind can name
+/// (on macOS, `/var/...` against the daemon's `/private/var/...`), which split the session
+/// from its Magic Context state.
 fn project_root_key(path: &str, flavor: PathFlavor) -> Option<String> {
     match flavor {
         PathFlavor::Unix => path.starts_with('/').then(|| path.to_owned()),
@@ -320,6 +342,204 @@ fn project_root_key(path: &str, flavor: PathFlavor) -> Option<String> {
             }
             Some(key)
         }
+    }
+}
+
+/// The project root exactly as the subconscious daemon spells it on every bind.
+///
+/// The daemon canonicalizes a bind's `project_root` with
+/// `cortexkit_paths::ProjectRootId::from_path_allowing_missing` (subconscious
+/// `crates/subc-daemon/src/control.rs`, the bind handler): realpath on the longest
+/// existing ancestor, with the missing tail re-appended. Calling that same published
+/// function, rather than a copy of its rule, keeps the gateway's key byte-identical to the
+/// root Magic Context binds with, including macOS's `/private/var` for `/var`.
+///
+/// This is the only place the gateway turns a working-directory directive into a stored
+/// root. Everything keyed by project (the step ledger, `session_ref`, tags, notices, Setup
+/// binds and the runner read surface) inherits its spelling from here.
+///
+/// `None` when the path cannot be resolved (a permission error, a symlink loop, a missing
+/// `..` tail) or the result is not UTF-8. The daemon's identical call fails on such a root
+/// too, so there is no spelling both sides could share; the request is treated as
+/// having no project scope rather than keyed under a root no bind can reach.
+///
+/// This touches the filesystem. The request path reaches it only through
+/// [`ProjectRootCanonicalizer`], which caches it and runs it off the async workers.
+pub fn canonical_project_root(root: &str) -> Option<String> {
+    // The Windows comparison key uses forward slashes; hand the OS its native separator
+    // so an extended-length prefix keeps its meaning.
+    #[cfg(windows)]
+    let root = &root.replace('/', "\\");
+    let id = cortexkit_paths::ProjectRootId::from_path_allowing_missing(root).ok()?;
+    id.as_path().to_str().map(str::to_owned)
+}
+
+/// How many resolved roots the shared canonicalizer remembers. A gateway serves a
+/// handful of projects; the bound only stops a stream of distinct directives from
+/// growing the cache without limit.
+const CANONICAL_ROOT_CACHE_CAPACITY: usize = 256;
+
+/// How long a request waits for a root's first resolution. Realpath answers in
+/// microseconds on a healthy filesystem; past this the filesystem is treated as stalled
+/// and the request proceeds without a project scope, while the resolution keeps running
+/// and fills the cache for later requests.
+const CANONICAL_ROOT_DEADLINE: Duration = Duration::from_secs(2);
+
+type RootResolver = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
+/// The value a pending resolution publishes: `None` while it runs, then its result.
+type PendingRoot = watch::Receiver<Option<Option<String>>>;
+
+/// Caches [`canonical_project_root`] per directive string for the request path.
+///
+/// A request pays at most one realpath per new root, and later turns on the same root
+/// pay none. The resolution runs on the blocking pool, never on an async worker, and a
+/// request waits for it at most [`CANONICAL_ROOT_DEADLINE`], so a stalled filesystem
+/// cannot hold a turn. Concurrent requests for a root still being resolved share the one
+/// resolution. Failures are not cached, so a root that becomes readable is picked up on
+/// the next request.
+#[derive(Clone)]
+pub struct ProjectRootCanonicalizer {
+    inner: Arc<CanonicalizerInner>,
+}
+
+struct CanonicalizerInner {
+    resolve: RootResolver,
+    capacity: usize,
+    deadline: Duration,
+    slots: Mutex<HashMap<String, RootSlot>>,
+}
+
+enum RootSlot {
+    Resolved(String),
+    Pending(PendingRoot),
+}
+
+/// What a cache lookup found for one root.
+enum Lookup {
+    Cached(String),
+    Wait(PendingRoot),
+    /// Too many resolutions are already stalled; none was started.
+    Saturated,
+}
+
+impl ProjectRootCanonicalizer {
+    fn new(resolve: RootResolver, capacity: usize, deadline: Duration) -> Self {
+        Self {
+            inner: Arc::new(CanonicalizerInner {
+                resolve,
+                capacity,
+                deadline,
+                slots: Mutex::new(HashMap::new()),
+            }),
+        }
+    }
+
+    /// The canonicalizer the gateway's request path shares, over
+    /// [`canonical_project_root`].
+    pub fn shared() -> &'static Self {
+        static SHARED: OnceLock<ProjectRootCanonicalizer> = OnceLock::new();
+        SHARED.get_or_init(|| {
+            Self::new(
+                Arc::new(canonical_project_root),
+                CANONICAL_ROOT_CACHE_CAPACITY,
+                CANONICAL_ROOT_DEADLINE,
+            )
+        })
+    }
+
+    /// The canonical spelling of `root`, or `None` when it cannot be resolved in time.
+    pub async fn resolve(&self, root: &str) -> Option<String> {
+        let mut pending = match self.lookup_or_start(root) {
+            Lookup::Cached(canonical) => return Some(canonical),
+            Lookup::Wait(pending) => pending,
+            Lookup::Saturated => {
+                tracing::warn!(target: "thalamus.identity",
+                    "project root not canonicalized: too many resolutions in flight");
+                return None;
+            }
+        };
+        let waited = tokio::time::timeout(self.inner.deadline, pending.wait_for(Option::is_some))
+            .await
+            .map(|answer| answer.map(|result| result.clone().flatten()));
+        match waited {
+            Ok(Ok(Some(canonical))) => Some(canonical),
+            Ok(_) => {
+                tracing::warn!(target: "thalamus.identity",
+                    "project root not canonicalized: the path could not be resolved");
+                None
+            }
+            Err(_) => {
+                tracing::warn!(target: "thalamus.identity",
+                    "project root not canonicalized: the filesystem did not answer in time");
+                None
+            }
+        }
+    }
+
+    fn lookup_or_start(&self, root: &str) -> Lookup {
+        let mut slots = self
+            .inner
+            .slots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match slots.get(root) {
+            Some(RootSlot::Resolved(canonical)) => return Lookup::Cached(canonical.clone()),
+            // A closed channel means the resolution died without answering; start a
+            // fresh one rather than failing every later request on that root.
+            Some(RootSlot::Pending(pending)) if pending.has_changed().is_ok() => {
+                return Lookup::Wait(pending.clone());
+            }
+            _ => {}
+        }
+        slots.remove(root);
+        if slots.len() >= self.inner.capacity {
+            let evict = slots
+                .iter()
+                .find(|(_, slot)| matches!(slot, RootSlot::Resolved(_)))
+                .map(|(key, _)| key.clone());
+            // Every slot is a resolution still in flight, so the filesystem is stalled on
+            // that many roots. Starting another would only park one more blocking thread.
+            let Some(evict) = evict else {
+                return Lookup::Saturated;
+            };
+            slots.remove(&evict);
+        }
+        let (sender, pending) = watch::channel(None);
+        slots.insert(root.to_owned(), RootSlot::Pending(pending.clone()));
+        let inner = Arc::clone(&self.inner);
+        let key = root.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let resolved = (inner.resolve)(&key);
+            let mut slots = inner.slots.lock().unwrap_or_else(PoisonError::into_inner);
+            match &resolved {
+                Some(canonical) => {
+                    slots.insert(key, RootSlot::Resolved(canonical.clone()));
+                }
+                None => {
+                    slots.remove(&key);
+                }
+            }
+            drop(slots);
+            let _ = sender.send(Some(resolved));
+        });
+        Lookup::Wait(pending)
+    }
+}
+
+impl RequestIdentity {
+    /// Replace the directive's lexical project root with the daemon's canonical spelling
+    /// (see [`canonical_project_root`]). The gateway calls this once, where it extracts the
+    /// identity, so every later use sees the spelling Magic Context binds with. A root that
+    /// cannot be canonicalized becomes `None`: the request has no usable project scope.
+    pub async fn canonicalize_project_root(
+        mut self,
+        canonicalizer: &ProjectRootCanonicalizer,
+    ) -> Self {
+        if let Some(root) = self.project_root.take() {
+            self.project_root = canonicalizer.resolve(&root).await;
+        }
+        self
     }
 }
 
@@ -895,5 +1115,123 @@ mod tests {
         ];
         let id = extract_identity(headers, &parent_body()).unwrap();
         assert_eq!(id.agent, AgentClass::Untrusted);
+    }
+
+    /// The daemon's canonical root for a directive reached through a symlinked directory
+    /// and ending in components that do not exist yet: the existing ancestor resolves and
+    /// the missing tail is re-appended, exactly as `cortexkit-paths` does for a bind.
+    #[cfg(unix)]
+    #[test]
+    fn canonical_root_follows_symlinks_and_keeps_a_missing_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir_all(real.join("project")).unwrap();
+        std::os::unix::fs::symlink(&real, dir.path().join("link")).unwrap();
+        let spelled = dir.path().join("link/project");
+        let daemon = cortexkit_paths::ProjectRootId::from_path_allowing_missing(&spelled).unwrap();
+        let canonical = canonical_project_root(spelled.to_str().unwrap()).unwrap();
+        assert_eq!(canonical, daemon.as_path().to_str().unwrap());
+        assert_ne!(canonical, spelled.to_str().unwrap());
+        assert!(canonical.ends_with("/real/project"));
+
+        let missing = dir.path().join("link/project/not-yet/created");
+        let canonical = canonical_project_root(missing.to_str().unwrap()).unwrap();
+        assert!(canonical.ends_with("/real/project/not-yet/created"));
+        assert_eq!(
+            canonical,
+            cortexkit_paths::ProjectRootId::from_path_allowing_missing(&missing)
+                .unwrap()
+                .as_path()
+                .to_str()
+                .unwrap()
+        );
+    }
+
+    fn counting(
+        answer: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
+    ) -> (RootResolver, Arc<std::sync::atomic::AtomicUsize>) {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let resolver: RootResolver = Arc::new(move |root: &str| {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            answer(root)
+        });
+        (resolver, calls)
+    }
+
+    /// Steady-state turns pay no filesystem call: one resolution per new root, shared
+    /// by concurrent requests, and the cache never grows past its bound.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn canonicalizer_resolves_each_root_once_and_stays_bounded() {
+        let (resolver, calls) = counting(|root| {
+            std::thread::sleep(Duration::from_millis(50));
+            Some(format!("/canonical{root}"))
+        });
+        let canonicalizer = ProjectRootCanonicalizer::new(resolver, 2, Duration::from_secs(5));
+        let (first, second) =
+            tokio::join!(canonicalizer.resolve("/a"), canonicalizer.resolve("/a"));
+        assert_eq!(first.as_deref(), Some("/canonical/a"));
+        assert_eq!(second.as_deref(), Some("/canonical/a"));
+        for _ in 0..5 {
+            assert_eq!(
+                canonicalizer.resolve("/a").await.as_deref(),
+                Some("/canonical/a")
+            );
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        for root in ["/b", "/c", "/d"] {
+            canonicalizer.resolve(root).await.unwrap();
+        }
+        assert!(canonicalizer.inner.slots.lock().unwrap().len() <= 2);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 4);
+    }
+
+    /// A stalled filesystem never holds a turn past the deadline. The resolution keeps
+    /// running off the async workers and serves later turns once it answers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stalled_resolution_releases_the_turn_and_fills_the_cache_later() {
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let gate = Mutex::new(gate);
+        let (resolver, calls) = counting(move |root| {
+            gate.lock().unwrap().recv().unwrap();
+            Some(format!("/canonical{root}"))
+        });
+        let canonicalizer = ProjectRootCanonicalizer::new(resolver, 4, Duration::from_millis(100));
+        let started = std::time::Instant::now();
+        assert_eq!(canonicalizer.resolve("/stalled").await, None);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        // A second turn while the first resolution is still stalled shares it rather
+        // than parking another blocking thread.
+        assert_eq!(canonicalizer.resolve("/stalled").await, None);
+        release.send(()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(canonical) = canonicalizer.resolve("/stalled").await {
+                assert_eq!(canonical, "/canonical/stalled");
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "cache never filled");
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// A root that cannot be resolved yields no scope and is retried on the next turn,
+    /// so a directory that becomes readable later is picked up.
+    #[tokio::test]
+    async fn unresolvable_root_is_not_cached() {
+        let (resolver, calls) = counting(|_| None);
+        let canonicalizer = ProjectRootCanonicalizer::new(resolver, 4, Duration::from_secs(5));
+        assert_eq!(canonicalizer.resolve("/gone").await, None);
+        assert_eq!(canonicalizer.resolve("/gone").await, None);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let identity = RequestIdentity {
+            session_id: "s".into(),
+            agent: AgentClass::Parent,
+            project_root: Some("/gone".into()),
+        }
+        .canonicalize_project_root(&canonicalizer)
+        .await;
+        assert_eq!(identity.project_root, None);
     }
 }

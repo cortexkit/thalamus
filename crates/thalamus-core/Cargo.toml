@@ -27,6 +27,9 @@ rusqlite = { workspace = true }
 rand = { workspace = true }
 sha2 = { workspace = true }
 subtle = "2.6.1"
+# The daemon's own project-root canonicalization, published so the gateway keys a
+# Claude Code session under the exact spelling the daemon presents on every bind.
+cortexkit-paths = "0.1.2"
 async-trait = { workspace = true }
 # gzip decompression for the cache-read probe (the captured SSE response bodies
 # are gzipped, since the proxy forwards CC's gzip-advertising request verbatim).

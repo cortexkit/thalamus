@@ -335,6 +335,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "cortexkit-paths"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "57e7ea934b88f1cd195c79fdeb56bda1a4595252a444eba543689fda561ea7a4"
+
+[[package]]
 name = "cortexkit-role-agent-data"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1775,6 +1781,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "bytes",
+ "cortexkit-paths",
  "cortexkit-store",
  "flate2",
  "http-body-util",
@@ -1969,6 +1976,7 @@ dependencies = [
  "cortexkit-chatgpt-policy",
  "cortexkit-claustrum-client",
  "cortexkit-log",
+ "cortexkit-paths",
  "cortexkit-role-compaction-provider 0.2.2",
  "cortexkit-role-compaction-provider 0.3.1",
  "cortexkit-role-llm-runner 0.3.0",

@@ -938,3 +938,77 @@ fn notice_digest_uses_the_exact_read_message_value_without_reencoding_its_bytes(
         errors::UNKNOWN_MID
     );
 }
+
+/// Claude Code names its working directory through a symlinked path, while Magic
+/// Context's bind reaches the gateway in the daemon's canonical spelling. Admission keys
+/// the session under the root the request path extracts; the provider's read must find
+/// that same session and compute the same `session_ref`.
+#[cfg(unix)]
+#[test]
+fn symlinked_project_root_names_one_session_for_admission_and_provider_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real");
+    std::fs::create_dir_all(real.join("project")).unwrap();
+    std::os::unix::fs::symlink(&real, dir.path().join("link")).unwrap();
+    let spelled = dir.path().join("link/project");
+
+    // Admission: the root comes from Claude Code's directive through the same
+    // extraction and canonicalization the gateway's request path runs. The store blocks
+    // on its own runtime, so only the canonicalization runs on this one.
+    let body = json!({"system": format!("- Primary working directory: {}", spelled.display())});
+    let identity = tokio::runtime::Runtime::new().unwrap().block_on(
+        thalamus_core::identity::extract_identity(
+            [("x-claude-code-session-id", "linked-session")],
+            &body,
+        )
+        .unwrap()
+        .canonicalize_project_root(thalamus_core::identity::ProjectRootCanonicalizer::shared()),
+    );
+    let admitted_root = identity.project_root.unwrap();
+
+    let descriptor = StorageDescriptor {
+        module_id: "thalamus".into(),
+        storage_namespace: "thalamus".into(),
+        isolation: Isolation::Module,
+        backend: StorageBackend::Sqlite {
+            path: dir.path().join("store.db").to_str().unwrap().into(),
+        },
+    };
+    let mids = MidStore::open(&descriptor).unwrap();
+    let runner = RunnerRead::from_mids(&mids).unwrap();
+    let ledger = StepLedger::from_shared(mids.shared_store()).unwrap();
+    let key = thalamus_core::conversation_key::conversation_key("linked-session", None, 0);
+    let scope = ledger.current_scope(&admitted_root, &key).unwrap();
+    ledger
+        .with_actor(&scope, |actor| {
+            let raw = br#"{"role":"user","content":"through the link"}"#.to_vec();
+            actor
+                .admit(SourceMessage::native(0, raw.clone(), raw))
+                .map(|_| ())
+        })
+        .unwrap();
+
+    // Read: the bind's root is what the daemon stamps, computed here with the daemon's
+    // own function rather than the gateway's.
+    let bind_root = cortexkit_paths::ProjectRootId::from_path_allowing_missing(&spelled)
+        .unwrap()
+        .into_path_buf();
+    let reader = Binding {
+        identity: BindIdentity::new(&bind_root, RUNNER_BIND_HARNESS, "linked-session"),
+        principal: provider().principal,
+    };
+    let page: Value = serde_json::from_slice(
+        &runner
+            .dispatch(&reader, br#"{"method":"session.read"}"#)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        page["messages"][0]["message"]["content"], "through the link",
+        "the provider's bind did not reach the admitted session: {page}"
+    );
+    assert_eq!(
+        session_ref(&admitted_root, "linked-session", None),
+        session_ref(bind_root.to_str().unwrap(), "linked-session", None)
+    );
+}

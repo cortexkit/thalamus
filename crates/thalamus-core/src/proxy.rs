@@ -1190,12 +1190,22 @@ async fn forward(
     } else {
         None
     };
-    let request_identity = messages_body.as_ref().and_then(|body_json| {
+    let request_identity = match messages_body.as_ref().and_then(|body_json| {
         extract_identity(
             req_headers.iter().map(|(k, v)| (k.as_str(), v.as_str())),
             body_json,
         )
-    });
+    }) {
+        // The one place the gateway turns the working-directory directive into the root
+        // it keys sessions by: the daemon's canonical spelling, the same one every Magic
+        // Context bind carries.
+        Some(identity) => Some(
+            identity
+                .canonicalize_project_root(crate::identity::ProjectRootCanonicalizer::shared())
+                .await,
+        ),
+        None => None,
+    };
     if let (Some(identity), Some(token)) = (&request_identity, &exact_instance_token) {
         if matches!(identity.agent, crate::identity::AgentClass::Parent) {
             state

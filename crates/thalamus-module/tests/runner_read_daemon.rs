@@ -165,7 +165,29 @@ async fn gateway_provider_reads_session_over_real_daemon() {
         common::create_private_dir_all(dir).unwrap();
     }
     let path = data.join("cortexkit/thalamus/store.db");
-    let seed_root = project.clone();
+    // Magic Context binds with a spelling the daemon must canonicalize: a symlink back to
+    // the rig on every platform, on top of macOS's own `/var` -> `/private/var` link.
+    let linked_rig = rig.join("alias");
+    std::os::unix::fs::symlink(&rig, &linked_rig).unwrap();
+    let bind_project = linked_rig.join("project");
+    // Seed under the root the gateway's admission derives from Claude Code's directive,
+    // through the same extraction and canonicalization its request path runs.
+    let directive =
+        json!({"system": format!("- Primary working directory: {}", project.display())});
+    let seed_root = thalamus_core::identity::extract_identity(
+        [("x-claude-code-session-id", "daemon-session")],
+        &directive,
+    )
+    .unwrap()
+    .canonicalize_project_root(thalamus_core::identity::ProjectRootCanonicalizer::shared())
+    .await
+    .project_root
+    .unwrap();
+    assert_ne!(
+        bind_project.to_str().unwrap(),
+        seed_root,
+        "the bind spelling must differ from the stored root for this test to mean anything"
+    );
     tokio::task::spawn_blocking(move || {
         // Seed through the same durable admission and tag APIs the gateway uses,
         // then release the lease before its supervised process opens the store.
@@ -179,20 +201,15 @@ async fn gateway_provider_reads_session_over_real_daemon() {
         };
         let mids = MidStore::open(&descriptor).unwrap();
         let ledger = StepLedger::from_shared(mids.shared_store()).unwrap();
-        let scope = ledger
-            .current_scope(seed_root.to_str().unwrap(), "daemon-session")
-            .unwrap();
+        let scope = ledger.current_scope(&seed_root, "daemon-session").unwrap();
         let bytes = br#"{ "role": "user", "content": "durably admitted" }"#.to_vec();
         let source = SourceMessage::native(0, bytes.clone(), bytes);
         ledger
             .with_actor(&scope, |actor| actor.admit(source.clone()).map(|_| ()))
             .unwrap();
         let tags = TagLedger::from_shared(mids.shared_store()).unwrap();
-        let session = cortexkit_role_llm_runner::session_ref(
-            "claude-code",
-            seed_root.to_str().unwrap(),
-            "daemon-session",
-        );
+        let session =
+            cortexkit_role_llm_runner::session_ref("claude-code", &seed_root, "daemon-session");
         tags.assign(
             &session,
             &scope.lineage_id(),
@@ -218,7 +235,7 @@ async fn gateway_provider_reads_session_over_real_daemon() {
     let answers = rig.join("answers.json");
     let configuration = json!({"version":1,"storage":{"backend":"sqlite","data_home":data},"modules":{
         "thalamus":{"program":gateway,"reserved":true,"args":[],"env":{"AIPROXY_LISTEN":"127.0.0.1:0","AIPROXY_TRANSFORM_TARGET":"","AIPROXY_STATE_DIR":rig.join("state")}},
-        "magic-context":{"program":wrapper,"reserved":true,"args":[],"env":{"RUNNER_READ_PROVIDER":"yes","RUNNER_READ_PROJECT":project,"RUNNER_READ_ANSWERS":answers}}
+        "magic-context":{"program":wrapper,"reserved":true,"args":[],"env":{"RUNNER_READ_PROVIDER":"yes","RUNNER_READ_PROJECT":bind_project,"RUNNER_READ_ANSWERS":answers}}
     }});
     std::fs::write(
         config.join("subc.jsonc"),

@@ -10600,3 +10600,18 @@ expect_red = ["runner::tests::crash_points::an_armed_point_stops_the_runner_righ
 select = "expected"
 timeout_s = 180
 build_timeout_s = 1800
+
+[[control]]
+id = "gateway-project-root-canonical-spelling"
+guards = "The gateway keys a Claude Code session under the daemon's canonical project root, so a provider bind through any spelling of the directory reaches it."
+file = "crates/thalamus-core/src/identity.rs"
+old = 'id.as_path().to_str().map(str::to_owned)'
+new = 'Some(root.to_string()) // NON-VACUITY BREAK'
+test_file = "crates/thalamus-module/src/runner_read/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["runner_read::tests::symlinked_project_root_names_one_session_for_admission_and_provider_reads"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
