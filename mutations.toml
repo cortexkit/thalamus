@@ -10991,3 +10991,126 @@ expect_red = ["upstream_credential::vault::tests::request_after_watch_task_abort
 select = "expected"
 timeout_s = 600
 build_timeout_s = 1800
+[[control]]
+id = "runner-async-prefix-check"
+guards = "A view whose coverage is not a transcript prefix is discarded before staging"
+file = "crates/thalamus-runner-core/src/compaction/store.rs"
+old = "        let stage = outcome == ViewDisposition::Apply"
+new = "        let outcome = if outcome == ViewDisposition::Discard { ViewDisposition::Apply } else { outcome }; // NON-VACUITY BREAK\n        let stage = outcome == ViewDisposition::Apply"
+test_file = "crates/thalamus-runner-core/src/compaction/tests.rs"
+runner = "cargo"
+package = "thalamus-runner-core"
+target = "--lib"
+select = "expected"
+expect_red = ["compaction::tests::prefix_mismatch_is_discarded_before_persistence"]
+
+[[control]]
+id = "runner-async-wal-before-apply"
+guards = "A renderable plan escapes only after its applied acknowledgement is durable"
+file = "crates/thalamus-runner-core/src/compaction/store.rs"
+old = '''            if scalar!=cache.scalar {write_scalar(conn,&self.session,&scalar)?;}
+            Ok(Ok(()))'''
+new = '''            // NON-VACUITY BREAK: expose an applied plan without its durable acknowledgement
+            Ok(Ok(()))'''
+test_file = "crates/thalamus-runner-core/src/compaction/tests.rs"
+runner = "cargo"
+package = "thalamus-runner-core"
+target = "--lib"
+select = "expected"
+expect_red = ["compaction::tests::wal_before_render_and_reopen_repeats_acknowledgement"]
+
+[[control]]
+id = "runner-async-replacement-bytes-final"
+guards = "Provider replacement bytes never receive runner tag edits"
+file = "crates/thalamus-runner-core/src/compaction/plan.rs"
+old = "if !replaced && harness.is_text(part) && assistant_allowed {"
+new = "if harness.is_text(part) && assistant_allowed { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-runner-core/src/compaction/tests.rs"
+runner = "cargo"
+package = "thalamus-runner-core"
+target = "--lib"
+select = "expected"
+expect_red = ["compaction::tests::replacement_bytes_are_final_and_only_kept_text_gets_tags"]
+
+[[control]]
+id = "runner-async-rewrite-timeout-not-terminal"
+guards = "A rewrite ride timeout cannot become a ceiling refusal"
+file = "crates/thalamus-runner-core/src/compaction/rides.rs"
+old = "            self.rewrite_deadline = None;"
+new = "            if outcome.is_none() { self.ceiling = Some(Hold { deadline: 0, overflowed: true, version: None, unavailable: false }); self.policy = Some(CeilingPolicy::new(0.9, 1)); } // NON-VACUITY BREAK\n            self.rewrite_deadline = None;"
+test_file = "crates/thalamus-runner-core/src/compaction/tests.rs"
+runner = "cargo"
+package = "thalamus-runner-core"
+target = "--lib"
+select = "expected"
+expect_red = ["compaction::tests::rewrite_timeout_never_ends_the_run"]
+
+[[control]]
+id = "runner-async-no-oversend-without-ceiling"
+guards = "No request larger than the model window is sent even without a ceiling policy"
+file = "crates/thalamus-runner-core/src/compaction/rides.rs"
+old = "    if size > window {"
+new = "    if false { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-runner-core/src/compaction/tests.rs"
+runner = "cargo"
+package = "thalamus-runner-core"
+target = "--lib"
+select = "expected"
+expect_red = ["compaction::tests::without_ceiling_never_sends_over_window"]
+
+[[control]]
+id = "runner-async-assistant-tags-provider-gated"
+guards = "Non-Anthropic assistant text tags remain metadata only"
+file = "crates/thalamus-runner-core/src/compaction/plan.rs"
+old = "if !replaced && harness.is_text(part) && assistant_allowed {"
+new = "if !replaced && harness.is_text(part) && (assistant_allowed || entry.role == \"assistant\") { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-runner-core/src/compaction/tests.rs"
+runner = "cargo"
+package = "thalamus-runner-core"
+target = "--lib"
+select = "expected"
+expect_red = ["compaction::tests::assistant_tags_are_provider_specific_and_frozen_at_first_render"]
+
+[[control]]
+id = "opencode-shim-replace-part-replay"
+guards = "Arbitrary part replacements never share nested objects between steps"
+file = "opencode-plugin/thalamus/shim/view.mjs"
+old = "      parts[change.part] = structuredClone(change.value);"
+new = "      parts[change.part] = change.value; // NON-VACUITY BREAK"
+test_file = "opencode-plugin/thalamus/test/shim.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/shim.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["replace_part replays byte-identically and never shares replacement objects"]
+
+[[control]]
+id = "opencode-shim-insert-replay"
+guards = "Inserted messages never share nested host-mutable objects between steps"
+file = "opencode-plugin/thalamus/shim/view.mjs"
+old = '''    for (const insert of changes.filter((change) => change.position === "before")) {
+      const replacement = structuredClone(insert.messages);'''
+new = '''    for (const insert of changes.filter((change) => change.position === "before")) {
+      const replacement = insert.messages; // NON-VACUITY BREAK'''
+test_file = "opencode-plugin/thalamus/test/shim.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/shim.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["insert replays byte-identically without sharing messages across steps"]
+
+[[control]]
+id = "runner-async-one-ledger-query-per-suffix"
+guards = "An unchanged view reads tag rows once for the new suffix, never once per historical message"
+file = "crates/thalamus-runner-core/src/compaction/store.rs"
+old = '''        refresh_tags(&self.session, &input, &mut cache, applied.is_some())?;
+        #[cfg(test)]
+        let tags_ms'''
+new = '''        for entry in input.transcript { let _ = input.ledger.message_rows(&self.session, &entry.mid)?; } // NON-VACUITY BREAK
+        refresh_tags(&self.session, &input, &mut cache, applied.is_some())?;
+        #[cfg(test)]
+        let tags_ms'''
+test_file = "crates/thalamus-runner-core/src/compaction/performance.rs"
+runner = "cargo"
+package = "thalamus-runner-core"
+target = "--lib"
+select = "expected"
+expect_red = ["compaction::performance::step_write_bound_is_constant_for_one_new_message"]

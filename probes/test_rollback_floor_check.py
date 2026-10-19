@@ -155,6 +155,19 @@ class RollbackFloorCheck(unittest.TestCase):
         self.assertEqual(code, 1, out)
         self.assertIn("rollback cannot report its chains", out)
 
+    def test_runner_compaction_namespace_is_a_new_chain_rollback_ignores(self) -> None:
+        store = self.store({"runner_tags": 1})
+        staged = self.binary("staged-runner", {"runner_tags": 1, "runner_compaction": 1})
+        rollback = self.binary("rollback-runner", {"runner_tags": 1})
+        code, out = self.run_probe("--staged", staged, "--rollback", rollback, "--store", store)
+        self.assertEqual(code, 0, out)
+        self.assertIn("runner_compaction: staged 1, not in store (new chain", out)
+        with sqlite3.connect(store) as conn:
+            conn.execute("INSERT INTO cortexkit_schema_version VALUES ('runner_compaction', 1)")
+        code, out = self.run_probe("--staged", rollback, "--store", store)
+        self.assertEqual(code, 0, out)
+        self.assertIn("runner_compaction: store 1, not applied by staged (leftover", out)
+
     def test_a_rollback_that_reaches_the_new_version_makes_it_safe(self) -> None:
         store = self.store(self.PRODUCTION)
         staged = self.binary("staged", {"mid": 5, "deferred_commands": 2, "descent_edges": 1})

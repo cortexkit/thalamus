@@ -42,6 +42,11 @@ pub enum Field {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Edit {
+    Insert {
+        anchor_mid: String,
+        position: InsertPosition,
+        messages: Vec<Value>,
+    },
     /// Removes the messages from `from_mid` through `through_mid`, inclusive.
     Drop {
         from_mid: String,
@@ -76,6 +81,19 @@ pub enum Edit {
     },
     /// Removes one part, such as a signed reasoning block.
     RemovePart { mid: String, part: u32 },
+    /// Replaces the entire host part, including non-text fields such as tool state.
+    ReplacePart {
+        mid: String,
+        part: u32,
+        value: Value,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InsertPosition {
+    Before,
+    After,
 }
 
 /// A view: its version and its edits.

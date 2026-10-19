@@ -3,7 +3,7 @@ name = "thalamus-runner-core"
 version = "0.1.0"
 edition = "2021"
 publish = false
-description = "Runner-owned part tags shared by every thalamus LLM runner: a durable per-session tag ledger, exact-byte resolve, and the canonical tag rendering. No subc or Magic Context dependency."
+description = "Harness-neutral runner tags and durable asynchronous compaction."
 
 [dependencies]
 # The ledger lives in the runner's leased SQLite store under its own migration
@@ -13,6 +13,9 @@ cortexkit-store = { workspace = true }
 rusqlite = { workspace = true }
 serde = { workspace = true }
 sha2 = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
+cortexkit-role-compaction-provider = "=0.3.1"
+cortexkit-role-llm-runner = "=0.3.0"
 
 [dev-dependencies]
 # raw_value lets the shared admission-tag vector test find each target string's

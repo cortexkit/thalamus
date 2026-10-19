@@ -31,19 +31,27 @@ export function compile(version, edits) {
   if (!Number.isSafeInteger(version) || version < 0 || !Array.isArray(edits)) throw invalid();
   const parts = new Map();
   const ranges = [];
+  const inserts = [];
   for (const edit of edits) {
     if (!edit || typeof edit !== "object") throw invalid();
-    if (edit.op === "drop" || edit.op === "replace") {
+    if (edit.op === "insert") {
+      if (edit.position !== "before" && edit.position !== "after") throw invalid();
+      if (!Array.isArray(edit.messages) || !edit.messages.every((m) => m && typeof m === "object" && m.info && Array.isArray(m.parts))) throw invalid();
+      inserts.push({ anchor: id(edit.anchor_mid), position: edit.position, messages: structuredClone(edit.messages) });
+    } else if (edit.op === "drop" || edit.op === "replace") {
       const range = { from: id(edit.from_mid), through: id(edit.through_mid), messages: null };
       if (edit.op === "replace") {
         if (!Array.isArray(edit.messages) || !edit.messages.every((m) => m && typeof m === "object" && m.info && Array.isArray(m.parts))) throw invalid();
         range.messages = edit.messages;
       }
       ranges.push(range);
-    } else if (TEXT_OPS.has(edit.op) || edit.op === "remove_part") {
+    } else if (TEXT_OPS.has(edit.op) || edit.op === "remove_part" || edit.op === "replace_part") {
       const target = id(edit.mid);
       const change = { op: edit.op, part: part(edit.part) };
-      if (edit.op !== "remove_part") {
+      if (edit.op === "replace_part") {
+        if (!edit.value || typeof edit.value !== "object" || Array.isArray(edit.value)) throw invalid();
+        change.value = structuredClone(edit.value);
+      } else if (edit.op !== "remove_part") {
         if (typeof edit.text !== "string") throw invalid();
         const field = edit.field ?? "text";
         if (field !== "text" && field !== "output") throw invalid();
@@ -56,7 +64,7 @@ export function compile(version, edits) {
       throw invalid();
     }
   }
-  return Object.freeze({ version, parts, ranges, size: edits.length });
+  return Object.freeze({ version, parts, ranges, inserts, size: edits.length });
 }
 
 function edited(text, change) {
@@ -77,6 +85,8 @@ function editParts(message, changes) {
     if (!current || typeof current !== "object") continue;
     if (change.op === "remove_part") {
       (removed ??= new Set()).add(change.part);
+    } else if (change.op === "replace_part") {
+      parts[change.part] = structuredClone(change.value);
     } else if (change.field === "text" && typeof current.text === "string") {
       parts[change.part] = { ...current, text: edited(current.text, change) };
     } else if (change.field === "output" && typeof current.state?.output === "string") {
@@ -98,12 +108,18 @@ function editParts(message, changes) {
 // the host has moved the array's start (a compaction marker) into the range.
 // Ranges that overlap an earlier-starting range are skipped.
 export function apply(messages, view) {
+  // Validate anchors before changing anything. An insertion cannot be safely
+  // replayed against a host array that no longer contains its finished anchor.
+  for (const insert of view.inserts) {
+    if (!messages.some((message) => message?.info?.id === insert.anchor)) throw invalid();
+  }
   if (view.parts.size) {
     for (let index = 0; index < messages.length; index++) {
       const changes = view.parts.get(messages[index]?.info?.id);
       if (changes) messages[index] = editParts(messages[index], changes);
     }
   }
+  insertMessages(messages, view.inserts);
   if (!view.ranges.length) return messages;
   // Only the ranges' endpoint ids are indexed, not the whole history.
   const positions = new Map();
@@ -154,4 +170,28 @@ export function apply(messages, view) {
   messages.length = 0;
   for (const message of result) messages.push(message);
   return messages;
+}
+
+function insertMessages(messages, inserts) {
+  if (!inserts.length) return;
+  const byAnchor = new Map();
+  for (const insert of inserts) {
+    if (!byAnchor.has(insert.anchor)) byAnchor.set(insert.anchor, []);
+    byAnchor.get(insert.anchor).push(insert);
+  }
+  const result = [];
+  for (const message of messages) {
+    const changes = byAnchor.get(message?.info?.id) ?? [];
+    for (const insert of changes.filter((change) => change.position === "before")) {
+      const replacement = structuredClone(insert.messages);
+      for (const value of replacement) result.push(value);
+    }
+    result.push(message);
+    for (const insert of changes.filter((change) => change.position === "after")) {
+      const replacement = structuredClone(insert.messages);
+      for (const value of replacement) result.push(value);
+    }
+  }
+  messages.length = 0;
+  for (const value of result) messages.push(value);
 }

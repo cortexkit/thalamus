@@ -398,6 +398,8 @@ fn read_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TagRow> {
 #[derive(Clone)]
 pub struct TagLedger {
     store: Arc<SqliteStore>,
+    #[cfg(test)]
+    read_queries: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl TagLedger {
@@ -414,7 +416,11 @@ impl TagLedger {
                 outcome.recorded, outcome.chain_max
             ))));
         }
-        Ok(Self { store })
+        Ok(Self {
+            store,
+            #[cfg(test)]
+            read_queries: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        })
     }
 
     /// The tag of one part, assigning the session's next number on its first ingest.
@@ -676,6 +682,9 @@ impl TagLedger {
     /// The ledger rows of one message, in part order. [`TagRow::wire`] reduces each
     /// row to the `{part, tag}` form a notification's side table carries.
     pub fn message_rows(&self, session: &str, mid: &str) -> Result<Vec<TagRow>, TagError> {
+        #[cfg(test)]
+        self.read_queries
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(self.store.with_read(|conn| {
             let mut statement = conn.prepare(&format!(
                 "SELECT {ROW_COLUMNS} FROM runner_tag_part p \
@@ -684,6 +693,57 @@ impl TagLedger {
             let rows = statement.query_map(params![session, mid], read_row)?;
             rows.collect()
         })?)
+    }
+
+    /// One indexed query for a batch of host ids, independent of SQLite's
+    /// parameter limit. Rendering reads only the tag projection, not host content.
+    pub fn message_tags(
+        &self,
+        session: &str,
+        mids: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> Result<std::collections::HashMap<String, Vec<(u32, Tag)>>, TagError> {
+        let mids: Vec<String> = mids
+            .into_iter()
+            .map(|mid| mid.as_ref().to_owned())
+            .collect();
+        if mids.is_empty() {
+            return Ok(Default::default());
+        }
+        self.read_tags(
+            session,
+            Some(&serde_json::to_string(&mids).expect("message ids are JSON strings")),
+        )
+    }
+    /// A full rebuild streams the session's rows directly; constructing a large
+    /// SQL IN set would add a second index traversal for every historical message.
+    pub fn all_message_tags(
+        &self,
+        session: &str,
+    ) -> Result<std::collections::HashMap<String, Vec<(u32, Tag)>>, TagError> {
+        self.read_tags(session, None)
+    }
+    fn read_tags(
+        &self,
+        session: &str,
+        mids: Option<&str>,
+    ) -> Result<std::collections::HashMap<String, Vec<(u32, Tag)>>, TagError> {
+        #[cfg(test)]
+        self.read_queries
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(self.store.with_read(|conn| {
+            let sql=if mids.is_some() {"SELECT mid,part,tag FROM runner_tag_part WHERE session_id=?1 AND mid IN (SELECT value FROM json_each(?2))"} else {"SELECT mid,part,tag FROM runner_tag_part WHERE session_id=?1"};
+            let mut query=conn.prepare_cached(sql)?;
+            let mut rows=if let Some(mids)=mids {query.query(params![session,mids])?} else {query.query([session])?};
+            let mut tags:std::collections::HashMap<String,Vec<(u32,Tag)>>=Default::default();
+            while let Some(row)=rows.next()? {tags.entry(row.get(0)?).or_default().push((row.get(1)?,stored_tag(2,row.get(2)?)?));}
+            for parts in tags.values_mut() {parts.sort_unstable_by_key(|row|row.0);}Ok(tags)
+        })?)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_read_queries(&self) -> usize {
+        self.read_queries
+            .swap(0, std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The highest number the session has handed out, or 0 for a session with none.

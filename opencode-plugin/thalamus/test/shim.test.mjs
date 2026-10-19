@@ -481,3 +481,55 @@ test("measure: 175,000-message session, delta bytes per step and 50,000-edit app
   t.diagnostic(`bytes per step after resync (one new message each): ${perStep.join(", ")}`);
   t.diagnostic(`apply of ${view.size} cached edits to ${count} messages: median ${samples[12].toFixed(2)} ms, p90 ${samples[22].toFixed(2)} ms, max ${samples[24].toFixed(2)} ms`);
 });
+
+test("replace_part replays byte-identically and never shares replacement objects", () => {
+  const replacement = { type: "tool", callID: "c1", state: { status: "completed", output: "short", metadata: { x: 1 } } };
+  const view = compile(1, [{ op: "replace_part", mid: "m1", part: 0, value: replacement }]);
+  const source = history(["m1"]);
+  const first = structuredClone(source);
+  apply(first, view);
+  const expected = JSON.stringify(first);
+  assert.deepEqual(first[0].parts[0], replacement);
+  first[0].parts[0].state.output = "host changed";
+  first[0].parts[0].state.metadata.x = 99;
+  const second = structuredClone(source);
+  apply(second, view);
+  assert.equal(JSON.stringify(second), expected);
+  assert.equal(replacement.state.output, "short");
+  assert.equal(source[0].parts[0].text, "text of m1");
+  for (const value of [null, [], "text"]) assert.throws(() => compile(1, [{ op: "replace_part", mid: "m1", part: 0, value }]), /invalid_view/);
+});
+
+test("insert supports both positions and refuses a missing anchor before edits", () => {
+  const source = history(["m1", "m2"]);
+  const view = compile(1, [
+    { op: "insert", anchor_mid: "m1", position: "before", messages: history(["head"]) },
+    { op: "insert", anchor_mid: "m1", position: "after", messages: history(["fold"]) },
+    { op: "replace", from_mid: "m1", through_mid: "m1", messages: history(["summary"]) },
+  ]);
+  const out = structuredClone(source);
+  apply(out, view);
+  assert.deepEqual(out.map((m) => m.info.id), ["head", "summary", "fold", "m2"]);
+  const missing = compile(2, [
+    { op: "replace_text", mid: "m1", part: 0, text: "must not change" },
+    { op: "insert", anchor_mid: "absent", position: "after", messages: history(["fold"]) },
+  ]);
+  const before = JSON.stringify(source);
+  assert.throws(() => apply(source, missing), /invalid_view/);
+  assert.equal(JSON.stringify(source), before);
+  assert.throws(() => compile(1, [{ op: "insert", anchor_mid: "m1", position: "around", messages: [] }]), /invalid_view/);
+});
+
+test("insert replays byte-identically without sharing messages across steps", () => {
+  const edits = ["before", "after"].map((position) => ({ op: "insert", anchor_mid: "m1", position, messages: history([position]) }));
+  const view = compile(1, edits);
+  const first = history(["m1"]);
+  apply(first, view);
+  const expected = JSON.stringify(first);
+  first[0].parts[0].text = "changed before";
+  first[2].parts[0].text = "changed after";
+  const second = history(["m1"]);
+  apply(second, view);
+  assert.equal(JSON.stringify(second), expected);
+  assert.equal(edits[0].messages[0].parts[0].text, "text of before");
+});

@@ -23,6 +23,7 @@
 //!
 //! The crate depends on neither subc nor Magic Context.
 
+pub mod compaction;
 mod kind;
 mod ledger;
 mod tag;
