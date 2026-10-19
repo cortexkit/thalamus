@@ -29,7 +29,9 @@ Passes on macOS with cortexkit-bus-testkit 0.1.1, which gives each supervised
 module the daemon's own SQLite storage descriptor, as production does. Verified on
 2026-10-18 with ck-subc and ck-bus built from subconscious
 `668dfbde461d30aa63580dd032c91cf3f1b75f5f` and nats-server 2.15.0 (about 25 s).
-After the test daemon moved to the production line, it passed on Linux on
+When the workspace's test daemon pin (`[workspace.metadata.subc-test-daemon]` in the
+root `Cargo.toml`) moved to the commit the production 0.36 daemon line and ck-bus
+0.4.7 are built from, it passed on Linux on
 2026-10-19 with ck-subc and ck-bus (0.4.7) built from subconscious
 `481b9d4a8189ae42f4c691fb29bd9d3b464955eb` and nats-server 2.15.0 (about 54 s);
 the Mac command below has not yet been rerun at that commit.
