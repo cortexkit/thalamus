@@ -822,8 +822,10 @@ impl Runner {
             }
             Ok(())
         })?;
-        // Both points sit after the one transaction that holds the session, its send and
-        // its run, and before the host sees the prompt.
+        // The conformance kit's Admitted and SendRecorded crash points both fire here:
+        // after the transaction above has durably written the session, this send and its
+        // run, and before the prompt is handed to the host. A crash here must leave the
+        // send recoverable on restart.
         #[cfg(feature = "runner-crash-hooks")]
         {
             if first {

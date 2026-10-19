@@ -109,8 +109,10 @@ LOCAL_HOST_BINARY = {
     # THALAMUS_CLAUDE_BIN: module management through Claude Code 2.1.291 with a
     # private HOME/config and the loopback fake provider; no production gateway or quota.
     "thalamus-harness-module claude::tests::real_claude_module_session",
-    # CK_SUBC_BIN at the workspace daemon pin and private stock OpenCode 1.18.35:
-    # real management routes, scripted loopback model and supervised conformance_echo.
+    # Needs CK_SUBC_BIN (a ck-subc built at the subconscious commit pinned in Cargo.toml)
+    # and a privately installed standard OpenCode 1.18.35. Drives the llm-runner
+    # conformance kit over real daemon management routes, with a scripted loopback
+    # model and the kit's conformance_echo tool module running under the test daemon.
     "harness-llm-runner-conformance::live real_runner_conformance",
     # CK_SUBC_BIN and CK_BUS_BIN select test builds; CK_NATS_SERVER_BIN (or PATH)
     # selects nats-server. CK_BUS_TESTKIT_REQUIRE=1 refuses missing prerequisites.
