@@ -41,6 +41,29 @@ impl Runner {
         }
         Ok(rows.clone())
     }
+    /// The session's host rows, one per message, each exactly as the host sent it: key
+    /// order, whitespace and number spelling are kept. The same checks as `history`
+    /// apply, so a row from another session or without an id or parts is refused.
+    pub async fn history_raw(
+        &self,
+        handle: &SessionHandle,
+    ) -> Result<Vec<Box<serde_json::value::RawValue>>, RunnerError> {
+        let lock = self.session(handle)?;
+        let state = lock.lock().await;
+        if state.checkpoint.handle != *handle || state.checkpoint.status == SessionStatus::Closed {
+            return Err(RunnerError::NotAdmitted);
+        }
+        let bytes = self
+            .inner
+            .http
+            .raw_json(
+                &format!("/session/{}/message", http::segment(&handle.native_id.0)),
+                self.inner.options.http_timeout,
+            )
+            .await?
+            .ok_or(RunnerError::Gone)?;
+        split_rows(&bytes, &handle.native_id.0)
+    }
     pub(super) async fn read_status(
         &self,
         handle: &SessionHandle,
@@ -373,5 +396,64 @@ fn error_outcome(error: &Value) -> TurnOutcome {
         TurnOutcome::Interrupted
     } else {
         TurnOutcome::Failed
+    }
+}
+
+/// Split a host message list into its rows without re-encoding any of them, and check
+/// each row belongs to `native_id` and has an id and a parts list.
+pub(crate) fn split_rows(
+    bytes: &[u8],
+    native_id: &str,
+) -> Result<Vec<Box<serde_json::value::RawValue>>, RunnerError> {
+    #[derive(serde::Deserialize)]
+    struct Info<'a> {
+        #[serde(borrow)]
+        id: Option<&'a serde_json::value::RawValue>,
+        #[serde(rename = "sessionID")]
+        session: Option<String>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Row<'a> {
+        #[serde(borrow)]
+        info: Info<'a>,
+        parts: Option<Vec<&'a serde_json::value::RawValue>>,
+    }
+    let rows: Vec<Box<serde_json::value::RawValue>> =
+        serde_json::from_slice(bytes).map_err(|_| RunnerError::InvalidResponse)?;
+    for row in &rows {
+        let row: Row<'_> =
+            serde_json::from_str(row.get()).map_err(|_| RunnerError::InvalidResponse)?;
+        if !row.info.id.is_some_and(|id| id.get().starts_with('"'))
+            || row.info.session.as_deref() != Some(native_id)
+            || row.parts.is_none()
+        {
+            return Err(RunnerError::InvalidResponse);
+        }
+    }
+    Ok(rows)
+}
+
+#[cfg(test)]
+mod raw_row_tests {
+    use super::*;
+    #[test]
+    fn raw_rows_keep_key_order_and_number_spelling_byte_for_byte() {
+        let row = r#"{"info":{"sessionID":"ses_a","id":"msg_1","role":"assistant","time":{"created":1.50e3}},"parts":[{"z":1,"a":2.0}]}"#;
+        let body = format!("[ {row} ,\n{row}]");
+        let rows = split_rows(body.as_bytes(), "ses_a").unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].get(), row);
+        assert_eq!(rows[1].get(), row);
+        assert!(matches!(
+            split_rows(body.as_bytes(), "ses_b"),
+            Err(RunnerError::InvalidResponse)
+        ));
+        assert!(matches!(
+            split_rows(
+                br#"[{"info":{"sessionID":"ses_a","id":1},"parts":[]}]"#,
+                "ses_a"
+            ),
+            Err(RunnerError::InvalidResponse)
+        ));
     }
 }

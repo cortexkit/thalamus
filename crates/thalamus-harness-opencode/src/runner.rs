@@ -72,6 +72,8 @@ pub struct RunnerOptions {
     pub stream_timeout: Duration,
     pub maintenance_interval: Option<Duration>,
     pub model: Option<Value>,
+    /// The model variant every prompt carries as OpenCode's `variant` prompt input.
+    pub variant: Option<String>,
 }
 impl Default for RunnerOptions {
     fn default() -> Self {
@@ -85,6 +87,7 @@ impl Default for RunnerOptions {
             stream_timeout: Duration::from_secs(30),
             maintenance_interval: Some(Duration::from_millis(250)),
             model: None,
+            variant: None,
         }
     }
 }
@@ -459,10 +462,13 @@ impl Runner {
             return Ok(held);
         }
         let notice = receipt.request.origin == DeliveryOrigin::SystemNotice;
-        let mut body = json!({ "messageID": ids.message_id.0, "parts": [{ "id": ids.part_id, "type": "text", "text": receipt.request.text, "synthetic": notice }] });
-        if let Some(model) = &self.inner.options.model {
-            body["model"] = model.clone();
-        }
+        let mut body = prompt_body(
+            ids,
+            &receipt.request.text,
+            notice,
+            self.inner.options.model.as_ref(),
+            self.inner.options.variant.as_deref(),
+        );
         let route = if notice {
             body["noReply"] = json!(true);
             "message"
@@ -612,5 +618,45 @@ impl Runner {
             "{}:{}",
             state.checkpoint.handle.id.0, state.checkpoint.epoch
         ))
+    }
+}
+
+/// The body of one OpenCode 1 prompt (`prompt_async`) or notice (`message`): the
+/// delivery's text under its pre-allocated ids, plus the session's model and variant
+/// (OpenCode 1.18.35 `PromptInput`, packages/opencode/src/session/prompt.ts:1499-1521).
+fn prompt_body(
+    ids: &HostDeliveryMetadata,
+    text: &str,
+    notice: bool,
+    model: Option<&Value>,
+    variant: Option<&str>,
+) -> Value {
+    let mut body = json!({ "messageID": ids.message_id.0, "parts": [{ "id": ids.part_id, "type": "text", "text": text, "synthetic": notice }] });
+    if let Some(model) = model {
+        body["model"] = model.clone();
+    }
+    if let Some(variant) = variant {
+        body["variant"] = json!(variant);
+    }
+    body
+}
+
+#[cfg(test)]
+mod prompt_body_tests {
+    use super::*;
+    #[test]
+    fn every_prompt_carries_the_session_variant_beside_its_model() {
+        let ids = HostDeliveryMetadata {
+            encoding: ENCODING.into(),
+            message_id: MessageId("msg_1".into()),
+            part_id: "prt_1".into(),
+        };
+        let model = json!({"providerID": "anthropic", "modelID": "claude-opus-5"});
+        let body = prompt_body(&ids, "hello", false, Some(&model), Some("max"));
+        assert_eq!(body["variant"], "max");
+        assert_eq!(body["model"], model);
+        assert!(prompt_body(&ids, "hello", false, Some(&model), None)
+            .get("variant")
+            .is_none());
     }
 }

@@ -64,6 +64,9 @@ LOCAL_HOST_BINARY = {
     # Private pinned hosts expose the effective bootstrap config/runtime; no operator state or quota.
     "thalamus-harness-opencode host::tests::real_opencode_bootstrap_config",
     "thalamus-harness-pi host::tests::real_pi_bootstrap_config",
+    # THALAMUS_OPENCODE_BIN (1.18.35), python3: the llm-runner/v1 surface admits a private
+    # session, sends, steers, reads, checks status and subscribes; loopback fake model.
+    "thalamus-harness-module runner::tests::real_opencode1_llm_runner_session",
     # THALAMUS_OPENCODE_BIN (1.18.35): private server close and deletion of its owned
     # state, no prompts, operator database, provider credentials, or model requests.
     "thalamus-harness-module opencode::tests::real_private_host_close_delete",

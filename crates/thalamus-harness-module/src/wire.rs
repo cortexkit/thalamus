@@ -290,7 +290,7 @@ async fn run_inner(
     let health = Arc::new(Health::default());
     health.connected(true);
     let boot = tokio::task::spawn_blocking(move || open_ledger(&ack)).await?;
-    let (ledger, drainer, manager, door, participant) = match boot {
+    let (ledger, drainer, manager, door, participant, runner) = match boot {
         Ok((store, ledger, root)) => {
             health.storage(None);
             // Declare this module's backup catalog before anything is served: Engram
@@ -305,11 +305,23 @@ async fn run_inner(
                     nonce.as_ref(),
                 )),
             );
-            let client = Arc::new(SubcCoreClient::new(
-                connection_file_path.clone(),
-                root.clone(),
-            ));
+            // Receipts and currentness checks for the runner's own deliveries are answered
+            // locally; everything else still reaches core.
+            let wake = Arc::new(tokio::sync::Notify::new());
+            let client: Arc<dyn crate::core_client::CoreClient> =
+                Arc::new(crate::runner::RunnerCore::new(
+                    Arc::new(SubcCoreClient::new(
+                        connection_file_path.clone(),
+                        root.clone(),
+                    )),
+                    wake.clone(),
+                ));
             let (config, rows) = runtime_config()?;
+            let opencode1 = config
+                .as_ref()
+                .ok()
+                .filter(|c| c.opencode2.is_none() && !c.executable.as_os_str().is_empty())
+                .map(|c| c.native_tools.clone());
             let participant =
                 crate::agent_data::Participant::open(store.clone(), rows)?.map(Arc::new);
             let manager = configure_opencode(
@@ -327,8 +339,34 @@ async fn run_inner(
                 events.start(connection_file_path, root);
                 observe(events.clone());
             }
+            let runner = match (&manager, opencode1) {
+                (Some(manager), Some(native_tools)) => {
+                    let plans = crate::native_tools::SubcProvider::from_config(&native_tools)
+                        .ok()
+                        .flatten();
+                    crate::runner::Runner::new(
+                        store.clone(),
+                        ledger.clone(),
+                        manager.clone(),
+                        plans,
+                        wake,
+                    )
+                    .inspect_err(|_| {
+                        tracing::error!(target: "runner", reason = "runner_store_unavailable", "llm-runner surface disabled");
+                    })
+                    .ok()
+                }
+                _ => None,
+            };
             let drainer = spawn_drainer(ledger.clone(), store, client, health.clone());
-            (Some(ledger), Some(drainer), manager, door, participant)
+            (
+                Some(ledger),
+                Some(drainer),
+                manager,
+                door,
+                participant,
+                runner,
+            )
         }
         Err(e) => {
             health.storage(Some(e.to_string()));
@@ -339,9 +377,11 @@ async fn run_inner(
                 Arc::new(thalamus_harness::agent_data::UnwiredDoor)
                     as Arc<dyn thalamus_harness::agent_data::Door + Send + Sync>,
                 None,
+                None,
             )
         }
     };
+    let watcher = runner.as_ref().map(|runner| runner.spawn_watcher());
     let (mut reader, mut writer) = tokio::io::split(stream);
     let (tx, mut rx) = mpsc::channel::<Frame>(QUEUE_CAPACITY);
     let mut writer_task = tokio::spawn(async move {
@@ -351,9 +391,12 @@ async fn run_inner(
         Ok::<_, Error>(())
     });
     let result = tokio::select! {
-        result = serve_with_participant(&mut reader, &tx, ledger.clone(), health.clone(), manager.clone(), door, participant) => result,
+        result = serve_with_participant(&mut reader, &tx, ledger.clone(), health.clone(), manager.clone(), door, participant, runner) => result,
         result = &mut writer_task => match result { Ok(Ok(())) => Ok(()), Ok(Err(e)) => Err(e), Err(e) => Err(e.into()) },
     };
+    if let Some(watcher) = watcher {
+        watcher.abort();
+    }
     if let Some(manager) = manager {
         manager.shutdown().await;
     }
@@ -451,9 +494,33 @@ pub async fn serve_with_door<R: AsyncRead + Unpin>(
     manager: Option<Arc<crate::opencode::Manager>>,
     door: Arc<dyn thalamus_harness::agent_data::Door + Send + Sync>,
 ) -> Result<(), Error> {
-    serve_with_participant(reader, tx, ledger, health, manager, door, None).await
+    serve_with_participant(reader, tx, ledger, health, manager, door, None, None).await
 }
 
+/// Serve with the `llm-runner/v1` surface wired to `runner`, as the module does when it
+/// hosts OpenCode 1 sessions.
+pub async fn serve_with_runner<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    tx: &mpsc::Sender<Frame>,
+    ledger: Option<SharedLedger>,
+    health: Arc<Health>,
+    manager: Option<Arc<crate::opencode::Manager>>,
+    runner: Option<Arc<crate::runner::Runner>>,
+) -> Result<(), Error> {
+    serve_with_participant(
+        reader,
+        tx,
+        ledger,
+        health,
+        manager,
+        Arc::new(thalamus_harness::agent_data::UnwiredDoor),
+        None,
+        runner,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn serve_with_participant<R: AsyncRead + Unpin>(
     reader: &mut R,
     tx: &mpsc::Sender<Frame>,
@@ -462,7 +529,11 @@ async fn serve_with_participant<R: AsyncRead + Unpin>(
     manager: Option<Arc<crate::opencode::Manager>>,
     door: Arc<dyn thalamus_harness::agent_data::Door + Send + Sync>,
     participant: Option<Arc<crate::agent_data::Participant>>,
+    runner: Option<Arc<crate::runner::Runner>>,
 ) -> Result<(), Error> {
+    let mut subscriptions =
+        std::collections::HashMap::<(u16, u32, u64), tokio::task::AbortHandle>::new();
+    let mut runner_jobs = tokio::task::JoinSet::new();
     let events = manager.as_ref().and_then(|m| m.session_events.clone());
     let queries = Arc::new(crate::session_events::scope_query::Queries::default());
     let worker_queries = queries.clone();
@@ -473,6 +544,7 @@ async fn serve_with_participant<R: AsyncRead + Unpin>(
             Option<subc_protocol::Principal>,
             subc_protocol::RouteTarget,
             Option<subc_protocol::scope::ScopeStamp>,
+            Option<subc_protocol::BindIdentity>,
         ),
     >::new();
     let (work_tx, mut work_rx) = mpsc::channel::<Job>(QUEUE_CAPACITY);
@@ -631,6 +703,8 @@ async fn serve_with_participant<R: AsyncRead + Unpin>(
                                                 principal,
                                                 target,
                                                 serde_json::from_value(body["scope"].clone()).ok(),
+                                                serde_json::from_value(body["identity"].clone())
+                                                    .ok(),
                                             ),
                                         );
                                     }
@@ -647,8 +721,8 @@ async fn serve_with_participant<R: AsyncRead + Unpin>(
                 let binding = routes
                     .get(&(frame.header.channel, frame.header.epoch))
                     .cloned();
-                if binding.as_ref().is_some_and(|(_, _, target, _)| matches!(target, subc_protocol::RouteTarget::InternalService { module_id, service_id } if module_id == MODULE_ID && service_id == cortexkit_role_agent_data::SERVICE_ID)) {
-                    let principal = binding.and_then(|(_, p, _, _)| p);
+                if binding.as_ref().is_some_and(|(_, _, target, _, _)| matches!(target, subc_protocol::RouteTarget::InternalService { module_id, service_id } if module_id == MODULE_ID && service_id == cortexkit_role_agent_data::SERVICE_ID)) {
+                    let principal = binding.and_then(|(_, p, _, _, _)| p);
                     if !crate::agent_data::admitted(principal.as_ref()) {
                         send(tx, error(&frame, "caller_forbidden", "only entorhinal may move agent data")?).await?;
                         continue;
@@ -681,10 +755,12 @@ async fn serve_with_participant<R: AsyncRead + Unpin>(
                         continue;
                     }
                     let events = events.clone();
-                    let stamp = binding.as_ref().and_then(|(_, _, _, stamp)| stamp.clone());
+                    let stamp = binding
+                        .as_ref()
+                        .and_then(|(_, _, _, stamp, _)| stamp.clone());
                     let principal = binding
                         .as_ref()
-                        .and_then(|(_, principal, _, _)| principal.clone());
+                        .and_then(|(_, principal, _, _, _)| principal.clone());
                     let egress = tx.clone();
                     agent_jobs.spawn(async move {
                         let response = tokio::task::spawn_blocking(move || {
@@ -704,6 +780,74 @@ async fn serve_with_participant<R: AsyncRead + Unpin>(
                     });
                     continue;
                 }
+                if let Some((method, params)) = runner_operation(&frame) {
+                    while runner_jobs.try_join_next().is_some() {}
+                    subscriptions.retain(|_, handle| !handle.is_finished());
+                    let Some(runner) = runner.clone() else {
+                        send(
+                            tx,
+                            error(
+                                &frame,
+                                "transient",
+                                "the llm-runner surface is not available",
+                            )?,
+                        )
+                        .await?;
+                        continue;
+                    };
+                    let Some(identity) = binding
+                        .as_ref()
+                        .and_then(|(_, _, _, _, identity)| identity.clone())
+                    else {
+                        send(
+                            tx,
+                            error(&frame, "invalid_params", "the route has no bind identity")?,
+                        )
+                        .await?;
+                        continue;
+                    };
+                    if runner_jobs.len() + subscriptions.len() >= QUEUE_CAPACITY {
+                        send(tx, error(&frame, "transient", "bounded runner queue full")?).await?;
+                        continue;
+                    }
+                    let runner_binding = crate::runner::Binding {
+                        identity,
+                        principal: binding
+                            .as_ref()
+                            .and_then(|(_, principal, _, _, _)| principal.clone()),
+                        stamp: binding
+                            .as_ref()
+                            .and_then(|(_, _, _, stamp, _)| stamp.clone()),
+                    };
+                    let egress = tx.clone();
+                    if method == cortexkit_role_llm_runner::ops::SESSION_SUBSCRIBE {
+                        let key = (frame.header.channel, frame.header.epoch, frame.header.corr);
+                        let handle = runner_jobs.spawn(subscribe_stream(
+                            runner,
+                            runner_binding,
+                            params,
+                            frame,
+                            egress,
+                        ));
+                        subscriptions.insert(key, handle);
+                    } else {
+                        runner_jobs.spawn(async move {
+                            let response = match runner.dispatch(&runner_binding, &frame.body).await
+                            {
+                                Ok(text) => reply_text(
+                                    &frame,
+                                    FrameType::Response,
+                                    &format!("{{\"result\":{text}}}"),
+                                ),
+                                Err(refusal) => refusal_frame(&frame, &refusal),
+                            };
+                            if let Ok(frame) = response {
+                                let _ = send(&egress, frame).await;
+                            }
+                        });
+                    }
+                    continue;
+                }
                 let parsed = if frame.body.len() <= MAX_REQUEST_BYTES {
                     serde_json::from_slice::<Request>(&frame.body).map_err(|e| e.to_string())
                 } else {
@@ -714,9 +858,11 @@ async fn serve_with_participant<R: AsyncRead + Unpin>(
                         if let Err(job) = work_tx.try_send(Job {
                             frame,
                             request,
-                            caller: binding.as_ref().map(|(caller, _, _, _)| caller.clone()),
-                            scope: binding.as_ref().and_then(|(_, _, _, stamp)| stamp.clone()),
-                            principal: binding.and_then(|(_, principal, _, _)| principal),
+                            caller: binding.as_ref().map(|(caller, _, _, _, _)| caller.clone()),
+                            scope: binding
+                                .as_ref()
+                                .and_then(|(_, _, _, stamp, _)| stamp.clone()),
+                            principal: binding.and_then(|(_, principal, _, _, _)| principal),
                         }) {
                             send(
                                 tx,
@@ -732,7 +878,93 @@ async fn serve_with_participant<R: AsyncRead + Unpin>(
                     Err(e) => send(tx, error(&frame, "invalid_request", &e)?).await?,
                 }
             }
+            FrameType::Cancel => {
+                if let Some(handle) = subscriptions.remove(&(
+                    frame.header.channel,
+                    frame.header.epoch,
+                    frame.header.corr,
+                )) {
+                    handle.abort();
+                }
+            }
             _ => {}
+        }
+    }
+}
+
+/// The method and params of a request this module's `llm-runner/v1` surface serves.
+fn runner_operation(frame: &Frame) -> Option<(String, serde_json::Value)> {
+    if frame.body.len() > MAX_REQUEST_BYTES {
+        return None;
+    }
+    let body: serde_json::Value = serde_json::from_slice(&frame.body).ok()?;
+    let method = body.get("method")?.as_str()?;
+    crate::runner::serves(method, body.get("params")).then(|| {
+        (
+            method.to_owned(),
+            body.get("params").cloned().unwrap_or(serde_json::json!({})),
+        )
+    })
+}
+
+fn reply_text(request: &Frame, ty: FrameType, text: &str) -> Result<Frame, Error> {
+    Ok(Frame::build_with_version(
+        request.header.ver,
+        ty,
+        flags(),
+        request.header.channel,
+        request.header.epoch,
+        request.header.corr,
+        text.as_bytes().to_vec(),
+    )?)
+}
+
+fn refusal_frame(request: &Frame, refusal: &crate::runner::Refusal) -> Result<Frame, Error> {
+    reply(request, FrameType::Error, serde_json::to_value(refusal)?)
+}
+
+/// Serve one `session.subscribe`: refuse a bad attach point, otherwise stream every
+/// durable event after it as STREAM_DATA frames, then keep following the session until
+/// the caller cancels or the connection closes.
+async fn subscribe_stream(
+    runner: Arc<crate::runner::Runner>,
+    binding: crate::runner::Binding,
+    params: serde_json::Value,
+    frame: Frame,
+    egress: mpsc::Sender<Frame>,
+) {
+    let mut subscription = match runner.subscribe(&binding, &params) {
+        Ok(subscription) => subscription,
+        Err(refusal) => {
+            if let Ok(frame) = refusal_frame(&frame, &refusal) {
+                let _ = send(&egress, frame).await;
+            }
+            return;
+        }
+    };
+    loop {
+        // Waits on the session's change signal; an idle stream does no work.
+        let events = match runner.next_events(&mut subscription).await {
+            Ok(events) => events,
+            Err(e) => {
+                let _ = send(
+                    &egress,
+                    match error(&frame, "transient", &e.to_string()) {
+                        Ok(f) => f,
+                        Err(_) => return,
+                    },
+                )
+                .await;
+                return;
+            }
+        };
+        for event in events {
+            let Ok(data) = reply(&frame, FrameType::StreamData, event) else {
+                return;
+            };
+            if send(&egress, data).await.is_err() {
+                return;
+            }
         }
     }
 }

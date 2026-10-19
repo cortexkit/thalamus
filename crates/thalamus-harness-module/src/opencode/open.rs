@@ -150,6 +150,7 @@ impl Manager {
                     project_root: Some(&root),
                     model: params.model.as_ref(),
                     native_tools: &params.native_tools,
+                    model_variant: params.model_variant.as_deref(),
                 },
                 stamp,
             )

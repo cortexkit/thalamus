@@ -1,0 +1,459 @@
+//! The fetch plan core sends on a session's first `session.send` (and on
+//! `session.adopt`), in the shape core's `PlanSpec`/`PlanItem` produce and Broca admits:
+//! `{tool_items, system_text_items, compaction_item?, step_transform_items, composition,
+//! composition_digest}`. Everything that knows that shape lives in this file: decoding
+//! and the admission checks that need no provider ([`PlanSpec::decode`]), the plan's
+//! identity ([`identity`]), and the provider fetches ([`fetch`]), which turn the plan
+//! into the system text, the native-tool selections and the frozen baseline.
+//!
+//! What this runner does not declare is refused here by name: a compaction item (or
+//! `composition.compaction`) while `compaction` is undeclared, step transforms while
+//! hooks are undeclared, and optional tool items, which need the
+//! `fetch-plan-optional-tools/v1` token this runner does not advertise.
+use super::Refusal;
+use crate::native_tools::{fetch_catalog, All, Allow, OpenSessionError, Provider, Selection};
+use cortexkit_role_llm_runner::{
+    baseline::{AbsentItem, Baseline, BaselineItem},
+    errors,
+};
+use cortexkit_role_tool_provider::catalog::{
+    composition_digest, CatalogAnswer, CatalogRequest, SystemTextItem,
+};
+use serde_json::{json, Map, Value};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::Duration,
+};
+
+/// Broca's one admission deadline, which this runner shares: every provider fetch of
+/// one admission finishes inside it.
+pub const ADMISSION_DEADLINE: Duration = Duration::from_secs(10);
+/// System texts are joined with this separator (join version 1); an empty text adds
+/// nothing.
+pub const SYSTEM_JOIN: &str = "\n\n";
+
+/// Tools as `(name, capability tags)`, in a provider's catalog order.
+pub type Tools = Vec<(String, Vec<String>)>;
+
+/// One plan item: a provider module, its preset and its params, carried verbatim.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlanItem {
+    pub provider: String,
+    pub preset: String,
+    pub params: Map<String, Value>,
+    pub optional: bool,
+}
+
+/// A decoded plan that passed every check admission can make without a provider.
+#[derive(Clone, Debug)]
+pub struct PlanSpec {
+    pub tool_items: Vec<PlanItem>,
+    pub system_text_items: Vec<PlanItem>,
+    pub composition: Map<String, Value>,
+    pub composition_digest: String,
+    /// The plan's identity: SHA-256 over its JCS bytes as received.
+    pub identity: String,
+}
+
+/// What a plan admits to: the joined system text, one module-named native-tool
+/// selection per tool item, and the baseline to freeze.
+#[derive(Clone, Debug)]
+pub struct Admitted {
+    pub system: Option<String>,
+    pub selections: Vec<Selection>,
+    /// Tool names per provider, in model-facing order, as the fetch answered them.
+    pub tools: Vec<(String, Vec<String>)>,
+    pub baseline: Baseline,
+}
+
+fn invalid(field: impl Into<String>) -> Refusal {
+    Refusal::invalid(field)
+}
+
+/// SHA-256 over the JCS bytes of the whole plan as received: the identity `plan_drift`
+/// and `session.adopt` compare.
+pub fn identity(plan: &Map<String, Value>) -> Result<String, Refusal> {
+    composition_digest(&Value::Object(plan.clone())).map_err(|_| invalid("plan"))
+}
+
+fn items(
+    plan: &Map<String, Value>,
+    list: &str,
+    optional_allowed: bool,
+) -> Result<Vec<PlanItem>, Refusal> {
+    let field = format!("plan.{list}");
+    let array = plan
+        .get(list)
+        .and_then(Value::as_array)
+        .ok_or_else(|| invalid(&field))?;
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for (index, item) in array.iter().enumerate() {
+        let at = format!("{field}[{index}]");
+        let object = item.as_object().ok_or_else(|| invalid(&at))?;
+        if let Some(name) = object
+            .keys()
+            .find(|k| !matches!(k.as_str(), "provider" | "preset" | "params" | "optional"))
+        {
+            return Err(invalid(format!("{at}.{name}")));
+        }
+        let provider = object
+            .get("provider")
+            .and_then(Value::as_str)
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| invalid(format!("{at}.provider")))?;
+        let preset = object
+            .get("preset")
+            .and_then(Value::as_str)
+            .ok_or_else(|| invalid(format!("{at}.preset")))?;
+        let params = object
+            .get("params")
+            .and_then(Value::as_object)
+            .ok_or_else(|| invalid(format!("{at}.params")))?;
+        let optional = match object.get("optional") {
+            None => false,
+            // Producers omit the member rather than write `false`, and only `true` is
+            // an encoding this runner admits.
+            Some(Value::Bool(true)) if optional_allowed => true,
+            Some(_) => return Err(invalid(format!("{at}.optional"))),
+        };
+        if !seen.insert(provider.to_owned()) {
+            return Err(invalid(&field));
+        }
+        out.push(PlanItem {
+            provider: provider.into(),
+            preset: preset.into(),
+            params: params.clone(),
+            optional,
+        });
+    }
+    Ok(out)
+}
+
+/// The composition's tool list for each provider, after checking it is in canonical
+/// order (providers by id, tools by name, each tool's capabilities, all bytewise and
+/// without repeats).
+fn composed(composition: &Map<String, Value>) -> Result<BTreeMap<String, Tools>, Refusal> {
+    let refuse = || invalid("plan.composition");
+    let providers = composition
+        .get("providers")
+        .and_then(Value::as_array)
+        .ok_or_else(refuse)?;
+    let mut out = BTreeMap::new();
+    let mut last: Option<String> = None;
+    for entry in providers {
+        let provider = entry["provider"].as_str().ok_or_else(refuse)?.to_owned();
+        if last.as_ref().is_some_and(|last| *last >= provider) {
+            return Err(refuse());
+        }
+        let mut tools = Vec::new();
+        let mut last_tool: Option<String> = None;
+        for tool in entry["tools"].as_array().ok_or_else(refuse)? {
+            let name = tool["name"].as_str().ok_or_else(refuse)?.to_owned();
+            if last_tool.as_ref().is_some_and(|last| *last >= name) {
+                return Err(refuse());
+            }
+            let capabilities = tool["capabilities"]
+                .as_array()
+                .ok_or_else(refuse)?
+                .iter()
+                .map(|c| c.as_str().map(str::to_owned).ok_or_else(refuse))
+                .collect::<Result<Vec<_>, _>>()?;
+            if capabilities.windows(2).any(|w| w[0] >= w[1]) {
+                return Err(refuse());
+            }
+            last_tool = Some(name.clone());
+            tools.push((name, capabilities));
+        }
+        last = Some(provider.clone());
+        out.insert(provider, tools);
+    }
+    Ok(out)
+}
+
+impl PlanSpec {
+    /// Decode `plan` and make every check that needs no provider. `compaction_declared`
+    /// is whether this runner declares the `compaction` group; it never does yet.
+    pub fn decode(plan: &Map<String, Value>, compaction_declared: bool) -> Result<Self, Refusal> {
+        const MEMBERS: &[&str] = &[
+            "tool_items",
+            "system_text_items",
+            "compaction_item",
+            "step_transform_items",
+            "composition",
+            "composition_digest",
+        ];
+        if let Some(name) = plan.keys().find(|k| !MEMBERS.contains(&k.as_str())) {
+            return Err(invalid(format!("plan.{name}")));
+        }
+        let composition = plan
+            .get("composition")
+            .and_then(Value::as_object)
+            .ok_or_else(|| invalid("plan.composition"))?;
+        // This runner never calls a compaction provider, so a plan naming one is refused
+        // in either spelling (`compaction_item` or `composition.compaction`).
+        let carries_compaction = plan.get("compaction_item").is_some_and(|v| !v.is_null())
+            || composition.contains_key("compaction");
+        if carries_compaction && !compaction_declared {
+            return Err(invalid(
+                cortexkit_role_llm_runner::compaction::PLAN_COMPACTION_ITEM_FIELD,
+            ));
+        }
+        let steps = plan
+            .get("step_transform_items")
+            .and_then(Value::as_array)
+            .ok_or_else(|| invalid("plan.step_transform_items"))?;
+        if !steps.is_empty() {
+            // Hooks are not declared, so no step transform could ever run.
+            return Err(invalid("plan.step_transform_items"));
+        }
+        let tool_items = items(plan, "tool_items", false)?;
+        let system_text_items = items(plan, "system_text_items", true)?;
+        let listed = composed(composition)?;
+        let named: BTreeSet<&str> = tool_items
+            .iter()
+            .chain(&system_text_items)
+            .map(|i| i.provider.as_str())
+            .collect();
+        if named != listed.keys().map(String::as_str).collect() {
+            return Err(invalid("plan.composition"));
+        }
+        let digest = plan
+            .get("composition_digest")
+            .and_then(Value::as_str)
+            .ok_or_else(|| invalid("plan.composition_digest"))?;
+        let computed = composition_digest(&Value::Object(composition.clone()))
+            .map_err(|_| invalid("plan.composition"))?;
+        if digest != computed {
+            return Err(invalid("plan.composition_digest"));
+        }
+        Ok(Self {
+            tool_items,
+            system_text_items,
+            composition: composition.clone(),
+            composition_digest: computed,
+            identity: identity(plan)?,
+        })
+    }
+
+    fn composed_tools(&self, provider: &str) -> Tools {
+        composed(&self.composition)
+            .ok()
+            .and_then(|mut c| c.remove(provider))
+            .unwrap_or_default()
+    }
+}
+
+fn fetch_unavailable(provider: &str, reason: &str, code: Option<&str>) -> Refusal {
+    let mut detail = json!({"provider": provider, "reason": reason});
+    if let Some(code) = code {
+        detail["provider_code"] = json!(code);
+    }
+    Refusal::new(
+        errors::FETCH_UNAVAILABLE,
+        "a required plan item could not be fetched",
+        Some(detail),
+    )
+}
+
+/// Why one fetch failed, as `(reason, provider_code)` in the fetch-plan vocabulary.
+fn failure(error: &OpenSessionError) -> (&'static str, Option<&'static str>) {
+    match error {
+        OpenSessionError::NativePresetInvalid { .. } => ("refused", Some("invalid_request")),
+        OpenSessionError::ScopeNotCarrier => ("refused", Some("scope_not_carrier")),
+        // The scoped fetch reports every other failure as unavailable without saying
+        // whether the provider refused or never answered, so it is reported as the
+        // retryable case.
+        _ => ("timeout", None),
+    }
+}
+
+fn stale(differences: Vec<Value>) -> Refusal {
+    Refusal::new(
+        errors::PLAN_STALE,
+        "fetched items disagree with the composition",
+        Some(json!({"differences": differences})),
+    )
+}
+
+/// Fetch every plan item from its provider under the session's scope, within
+/// [`ADMISSION_DEADLINE`], and check what came back against the composition. Tools are
+/// fetched first; text items follow with the admitted composition, as core's plan
+/// expects. Nothing is written: a refusal leaves no trace.
+pub async fn fetch(
+    plan: &PlanSpec,
+    provider: &Arc<dyn Provider>,
+    scope: &crate::management::SessionScope,
+) -> Result<Admitted, Refusal> {
+    let deadline = tokio::time::Instant::now() + ADMISSION_DEADLINE;
+    let modules: BTreeSet<String> = provider
+        .modules()
+        .await
+        .map(|m| m.into_iter().collect())
+        .unwrap_or_default();
+    let get = |module: String, request: CatalogRequest| {
+        let provider = provider.clone();
+        let scope = scope.clone();
+        async move {
+            match tokio::time::timeout_at(
+                deadline,
+                fetch_catalog(&provider, &module, &scope, request),
+            )
+            .await
+            {
+                Ok(answer) => answer.map_err(|e| failure(&e)),
+                Err(_) => Err(("timeout", None)),
+            }
+        }
+    };
+    let mut tools: Vec<(String, Vec<String>)> = Vec::new();
+    let mut items = Vec::new();
+    let mut absent = Vec::new();
+    let mut differences = Vec::new();
+    let mut offered: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for item in &plan.tool_items {
+        if !modules.contains(&item.provider) {
+            return Err(fetch_unavailable(&item.provider, "unknown_module", None));
+        }
+        let request = CatalogRequest::new(item.params.clone())
+            .with_preset(&item.preset)
+            .with_composition(plan.composition.clone());
+        let answer: CatalogAnswer = get(item.provider.clone(), request)
+            .await
+            .map_err(|(reason, code)| fetch_unavailable(&item.provider, reason, code))?;
+        if let Some(got) = &answer.composition_digest {
+            if *got != plan.composition_digest {
+                differences.push(json!({"kind":"composition_digest","provider":item.provider,"expected":plan.composition_digest,"got":got}));
+            }
+        }
+        let expected = plan.composed_tools(&item.provider);
+        let expected_names: BTreeSet<&str> = expected.iter().map(|(n, _)| n.as_str()).collect();
+        let got_names: BTreeSet<&str> = answer.tools.iter().map(|t| t.name.as_str()).collect();
+        if expected_names != got_names {
+            differences.push(json!({
+                "kind":"tools","provider":item.provider,
+                "missing": expected_names.difference(&got_names).collect::<Vec<_>>(),
+                "unexpected": got_names.difference(&expected_names).collect::<Vec<_>>(),
+            }));
+        }
+        for (name, capabilities) in &expected {
+            if let Some(tool) = answer.tools.iter().find(|t| &t.name == name) {
+                let mut got = tool.capabilities.clone();
+                got.sort();
+                got.dedup();
+                if &got != capabilities {
+                    differences.push(json!({"kind":"capabilities","provider":item.provider,"tool":name,"expected":capabilities,"got":got}));
+                }
+            }
+        }
+        let names: Vec<String> = answer.tools.iter().map(|t| t.name.clone()).collect();
+        for name in &names {
+            offered
+                .entry(name.clone())
+                .or_default()
+                .push(item.provider.clone());
+        }
+        items.push(BaselineItem::new(&item.provider, &answer.catalog_digest).with_item("tools"));
+        tools.push((item.provider.clone(), names));
+    }
+    if let Some((name, providers)) = offered.iter().find(|(_, p)| p.len() > 1) {
+        return Err(Refusal::new(
+            errors::TOOL_NAME_COLLISION,
+            "plan tools share a model-facing name",
+            Some(json!({"name": name, "providers": providers})),
+        ));
+    }
+    if !differences.is_empty() {
+        return Err(stale(differences));
+    }
+    let mut texts = Vec::new();
+    for item in &plan.system_text_items {
+        let request = CatalogRequest::new(Map::new())
+            .with_composition(plan.composition.clone())
+            .with_system_text(SystemTextItem {
+                preset: item.preset.clone(),
+                params: item.params.clone(),
+            });
+        let answer = if modules.contains(&item.provider) {
+            get(item.provider.clone(), request).await
+        } else {
+            Err(("unknown_module", None))
+        };
+        let answer = match answer {
+            Ok(answer) => answer,
+            Err((reason, code)) if item.optional => {
+                absent.push(AbsentItem {
+                    provider: item.provider.clone(),
+                    kind: "system_text".into(),
+                    reason: reason.into(),
+                    provider_code: code.map(str::to_owned),
+                });
+                continue;
+            }
+            Err((reason, code)) => return Err(fetch_unavailable(&item.provider, reason, code)),
+        };
+        let Some(text) = &answer.system_text else {
+            return Err(fetch_unavailable(
+                &item.provider,
+                "refused",
+                Some("system_text_missing"),
+            ));
+        };
+        if let Some(got) = &text.composition_digest {
+            if *got != plan.composition_digest {
+                differences.push(json!({"kind":"composition_digest","provider":item.provider,"expected":plan.composition_digest,"got":got}));
+            }
+        }
+        if let Some(body) = &text.text {
+            let fetched: BTreeSet<&str> = tools
+                .iter()
+                .filter(|(p, _)| *p == item.provider)
+                .flat_map(|(_, names)| names.iter().map(String::as_str))
+                .collect();
+            let named: BTreeSet<&str> = text
+                .tool_names
+                .iter()
+                .flatten()
+                .map(String::as_str)
+                .collect();
+            if text.tool_names.is_none() || fetched != named {
+                differences.push(json!({
+                    "kind":"text_tool_names","provider":item.provider,
+                    "missing": fetched.difference(&named).collect::<Vec<_>>(),
+                    "unexpected": named.difference(&fetched).collect::<Vec<_>>(),
+                }));
+            }
+            if !body.is_empty() {
+                texts.push(body.clone());
+            }
+        }
+        items.push(
+            BaselineItem::new(&item.provider, &text.item_digest)
+                .with_item("system_text")
+                .with_preflight_digest(&text.preflight_digest),
+        );
+    }
+    if !differences.is_empty() {
+        return Err(stale(differences));
+    }
+    let tool_names = tools.iter().flat_map(|(_, n)| n.clone()).collect();
+    let baseline =
+        Baseline::new(items, &plan.composition_digest, tool_names).with_absent_items(absent);
+    Ok(Admitted {
+        system: (!texts.is_empty()).then(|| texts.join(SYSTEM_JOIN)),
+        selections: plan
+            .tool_items
+            .iter()
+            .map(|item| Selection {
+                capabilities: vec![],
+                preset: Some(item.preset.clone()),
+                params: Some(item.params.clone()),
+                allow: Allow::All(All::All),
+                module_id: Some(item.provider.clone()),
+            })
+            .collect(),
+        tools,
+        baseline,
+    })
+}

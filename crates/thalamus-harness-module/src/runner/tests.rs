@@ -1,0 +1,1323 @@
+//! Per-op tests of the `llm-runner/v1` surface against an in-memory private host.
+use crate as hm;
+#[path = "../../tests/support/runner_fakes.rs"]
+mod fakes;
+
+use super::*;
+use fakes::*;
+use std::sync::atomic::{AtomicU64, Ordering};
+use subc_protocol::scope::ScopeKind;
+
+pub(super) struct Fixture {
+    pub _dir: tempfile::TempDir,
+    pub runner: Arc<Runner>,
+    pub host: Arc<FakeHost>,
+    pub provider: Arc<FakeProvider>,
+    pub clock: Arc<AtomicU64>,
+    pub store: Arc<cortexkit_store::SqliteStore>,
+    pub ledger: crate::management::SharedLedger,
+}
+
+pub(super) fn fixture() -> Fixture {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, ledger) = crate::tests::open(&dir.path().join("store.db"));
+    let provider = FakeProvider::with_modules(&["aft", "prefrontal-core", "magic-context"]);
+    let host = FakeHost::new(ledger.clone(), Some(provider.clone()));
+    let clock = Arc::new(AtomicU64::new(1_000_000));
+    let runner = runner_on(&store, &ledger, &host, &provider, &clock);
+    Fixture {
+        _dir: dir,
+        runner,
+        host,
+        provider,
+        clock,
+        store,
+        ledger,
+    }
+}
+
+fn runner_on(
+    store: &Arc<cortexkit_store::SqliteStore>,
+    ledger: &crate::management::SharedLedger,
+    host: &Arc<FakeHost>,
+    provider: &Arc<FakeProvider>,
+    clock: &Arc<AtomicU64>,
+) -> Arc<Runner> {
+    let tick = clock.clone();
+    Runner::with_clock(
+        store.clone(),
+        ledger.clone(),
+        host.clone(),
+        Some(Arc::new(ProviderHandle(provider.clone()))),
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(move || tick.load(Ordering::SeqCst)),
+    )
+    .unwrap()
+}
+
+impl Fixture {
+    /// The same store, ledger and host under a new runner, as after a module restart.
+    pub fn restart(&mut self) {
+        self.runner = runner_on(
+            &self.store,
+            &self.ledger,
+            &self.host,
+            &self.provider,
+            &self.clock,
+        );
+    }
+    pub async fn call(
+        &self,
+        binding: &Binding,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, Refusal> {
+        let body = json!({"method": method, "params": params}).to_string();
+        self.runner
+            .dispatch(binding, body.as_bytes())
+            .await
+            .map(|text| serde_json::from_str(&text).unwrap())
+    }
+    pub fn sessions_written(&self) -> i64 {
+        self.store
+            .with_conn(|c| c.query_row("SELECT (SELECT count(*) FROM harness_runner_session) + (SELECT count(*) FROM harness_runner_send) + (SELECT count(*) FROM harness_runner_run) + (SELECT count(*) FROM harness_runner_event)", [], |r| r.get(0)))
+            .unwrap()
+    }
+}
+
+fn principal(module: &str) -> Principal {
+    Principal::Reserved {
+        module_id: module.into(),
+    }
+}
+
+pub(super) fn binding_as(module: &str) -> Binding {
+    Binding {
+        identity: BindIdentity::new("/tmp/project", "opencode", "s1"),
+        principal: Some(principal(module)),
+        stamp: Some(ScopeStamp::new(
+            principal("prefrontal-core"),
+            "agent-scope",
+            1,
+            ScopeKind::Worker,
+        )),
+    }
+}
+pub(super) fn owner() -> Binding {
+    binding_as("prefrontal-core")
+}
+fn stranger() -> Binding {
+    let mut binding = binding_as("magic-context");
+    binding.stamp = None;
+    binding
+}
+
+fn send(prompt: &str, send_id: &str) -> Value {
+    json!({"prompt": prompt, "send_id": send_id, "model": {"provider": "anthropic", "model": "claude-opus-5"}})
+}
+
+#[test]
+fn describe_declares_exactly_the_served_groups_and_the_delete_extension() {
+    let value = describe();
+    let decoded: cortexkit_role_llm_runner::describe::RoleDescribe =
+        serde_json::from_value(value.clone()).unwrap();
+    cortexkit_role_llm_runner::describe::check_describe(&value)
+        .expect("describe fails the consumer check");
+    assert_eq!(decoded.capabilities, GROUPS);
+    for absent in [
+        "compaction",
+        "session_change",
+        "structured_output",
+        "input_token_cap",
+        "model_view",
+        "dispatch_attribution",
+    ] {
+        assert!(!decoded.declares(absent), "{absent} declared");
+    }
+    assert_eq!(
+        decoded.session_capabilities_from.as_deref(),
+        Some("admission")
+    );
+    assert_eq!(decoded.steer_receipt(), "confirm");
+    assert_eq!(value["extensions"], json!(["harness.delete"]));
+    // Every op listed is one this module answers, and every op a declared group needs
+    // is listed.
+    for (group, ops) in cortexkit_role_llm_runner::capabilities::GROUPS {
+        if decoded.declares(group) {
+            for op in *ops {
+                assert!(OPS.contains(op), "{group} needs {op}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn first_send_admits_the_session_and_answers_with_the_baseline_hint() {
+    let f = fixture();
+    let reply = f
+        .call(&owner(), "session.send", json!({"prompt": "hello", "send_id": "a", "model": {"provider": "anthropic", "model": "claude-opus-5", "variant": "max"}, "system": "Be brief.", "work_class": "mason"}))
+        .await
+        .unwrap();
+    assert_eq!(reply["state"], "active", "{reply}");
+    assert!(reply["run_id"].as_str().is_some());
+    assert_eq!(
+        reply["baseline"],
+        json!({"items": [], "tool_names": [], "accepted_generation": 0, "applied_generation": 0})
+    );
+    let launch = f.host.launches.lock().unwrap()[0].clone();
+    assert_eq!(launch.model, Some(model()));
+    assert_eq!(launch.variant.as_deref(), Some("max"));
+    assert_eq!(launch.bootstrap.system.as_deref(), Some("Be brief."));
+    assert_eq!(launch.project_root, "/tmp/project");
+    // The baseline answers the owner afterwards with the same facts.
+    let baseline = f
+        .call(&owner(), "session.baseline", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(baseline["state"], "ready");
+    assert_eq!(baseline["baseline"], reply["baseline"]);
+}
+
+#[tokio::test]
+async fn send_id_replays_the_same_send_and_refuses_another_payload_without_writing() {
+    let f = fixture();
+    let first = f
+        .call(&owner(), "session.send", send("hello", "a"))
+        .await
+        .unwrap();
+    let again = f
+        .call(&owner(), "session.send", send("hello", "a"))
+        .await
+        .unwrap();
+    assert_eq!(first["run_id"], again["run_id"]);
+    assert_eq!(
+        f.host.launches.lock().unwrap().len(),
+        1,
+        "a replay launched again"
+    );
+    let before = f.sessions_written();
+    let error = f
+        .call(&owner(), "session.send", send("other", "a"))
+        .await
+        .expect_err("a reused send_id with another prompt was accepted");
+    assert_eq!(error.code, "send_id_reuse");
+    assert_eq!(error.detail, Some(json!({"field": "prompt"})));
+    let mut steer = send("hello", "a");
+    steer["delivery"] = json!("steer");
+    let error = f.call(&owner(), "session.send", steer).await.unwrap_err();
+    assert_eq!(error.detail, Some(json!({"field": "delivery"})));
+    assert_eq!(f.sessions_written(), before, "a refused send wrote");
+}
+
+#[tokio::test]
+async fn only_an_attested_owner_sends_and_reads_the_baseline() {
+    let f = fixture();
+    let mut direct = owner();
+    direct.principal = Some(Principal::Direct);
+    let error = f
+        .call(&direct, "session.send", send("hello", "a"))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "scope_owner_mismatch");
+    assert_eq!(f.sessions_written(), 0);
+    // A carrier admits the session under core's scope: both are owners from then on.
+    let carrier = binding_as("broca");
+    f.call(&carrier, "session.send", send("hello", "a"))
+        .await
+        .unwrap();
+    f.call(&carrier, "session.baseline", json!({}))
+        .await
+        .unwrap();
+    let before = f.sessions_written();
+    for (method, params) in [
+        ("session.send", send("intruder", "b")),
+        ("session.baseline", json!({})),
+        ("session.retract", json!({"submission_id": "a"})),
+        ("run.cancel", json!({"run_id": "x"})),
+        ("session.adopt", json!({"send_id": "x", "plan": {}})),
+    ] {
+        let Err(error) = f.call(&stranger(), method, params).await else {
+            panic!("a stranger's request was accepted: {method}");
+        };
+        assert_eq!(error.code, "scope_owner_mismatch", "{method}");
+    }
+    assert_eq!(f.sessions_written(), before, "a stranger's request wrote");
+    // The scope stamp's owner is admitted even on a route that carries no stamp.
+    let mut scope_owner = binding_as("prefrontal-core");
+    scope_owner.stamp = None;
+    f.call(&scope_owner, "session.baseline", json!({}))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn unhonoured_per_send_fields_are_refused_by_name_and_write_nothing() {
+    let f = fixture();
+    for field in super::send::REFUSED_FIELDS {
+        let mut params = send("hello", "a");
+        params[*field] = json!({});
+        let error = f.call(&owner(), "session.send", params).await.unwrap_err();
+        assert_eq!(
+            (error.code.as_str(), error.detail),
+            ("invalid_params", Some(json!({"field": field})))
+        );
+    }
+    let mut params = send("hello", "a");
+    params["delivery"] = json!("later");
+    assert_eq!(
+        f.call(&owner(), "session.send", params)
+            .await
+            .unwrap_err()
+            .detail,
+        Some(json!({"field": "delivery"}))
+    );
+    assert_eq!(f.sessions_written(), 0);
+    assert!(f.host.launches.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn steer_joins_the_running_turn_and_is_confirmed_from_host_history() {
+    let f = fixture();
+    let first = f
+        .call(&owner(), "session.send", send("hello", "a"))
+        .await
+        .unwrap();
+    let mut steer = send("also this", "b");
+    steer["delivery"] = json!("steer");
+    let reply = f.call(&owner(), "session.send", steer).await.unwrap();
+    assert_eq!(reply["run_id"], first["run_id"]);
+    assert_eq!(reply["state"], "active");
+    assert_eq!(reply["delivered"]["as"], "step");
+    assert!(reply["delivered"]["ref"]
+        .as_str()
+        .unwrap()
+        .starts_with("msg_"));
+    f.host.answer(&f.host.only(), "done", None);
+    let status = f
+        .call(&owner(), "run.status", json!({"run_id": first["run_id"]}))
+        .await
+        .unwrap();
+    assert_eq!(status["state"], "completed");
+    assert_eq!(status["undelivered_steers"], json!([]));
+    assert_eq!(status["final_step_finish_reason"], "stop");
+}
+
+#[tokio::test]
+async fn a_queued_send_waits_for_the_turn_and_can_be_retracted_before_it_starts() {
+    let f = fixture();
+    let first = f
+        .call(&owner(), "session.send", send("hello", "a"))
+        .await
+        .unwrap();
+    let queued = f
+        .call(&owner(), "session.send", send("next", "b"))
+        .await
+        .unwrap();
+    assert_eq!(queued["state"], "pending");
+    assert_eq!(queued["submission_id"], "b");
+    let retracted = f
+        .call(&owner(), "session.retract", json!({"submission_id": "b"}))
+        .await
+        .unwrap();
+    assert_eq!(retracted, "retracted");
+    assert_eq!(
+        f.call(&owner(), "session.retract", json!({"submission_id": "b"}))
+            .await
+            .unwrap(),
+        "not_pending"
+    );
+    let error = f
+        .call(&owner(), "session.send", send("next", "b"))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "send_retracted");
+    // A send that will run: queued behind the turn, it starts when the turn ends.
+    let queued = f
+        .call(&owner(), "session.send", send("then", "c"))
+        .await
+        .unwrap();
+    assert_eq!(queued["state"], "pending");
+    f.host.answer(&f.host.only(), "first done", None);
+    let after = f
+        .call(&owner(), "session.send", send("then", "c"))
+        .await
+        .unwrap();
+    assert_eq!(after["state"], "active", "{after}");
+    assert_ne!(after["run_id"], first["run_id"]);
+    assert_eq!(
+        after["delivered"],
+        json!({"as": "turn", "ref": after["run_id"]})
+    );
+    assert_eq!(
+        f.call(&owner(), "session.retract", json!({"submission_id": "c"}))
+            .await
+            .unwrap(),
+        "already_started"
+    );
+    let status = f
+        .call(&owner(), "run.status", json!({"run_id": first["run_id"]}))
+        .await
+        .unwrap();
+    assert_eq!(status["state"], "completed");
+}
+
+#[tokio::test]
+async fn interrupt_cancels_the_running_turn_and_starts_the_new_message() {
+    let f = fixture();
+    let first = f
+        .call(&owner(), "session.send", send("hello", "a"))
+        .await
+        .unwrap();
+    let mut interrupt = send("stop and do this", "b");
+    interrupt["delivery"] = json!("interrupt");
+    let reply = f.call(&owner(), "session.send", interrupt).await.unwrap();
+    assert_eq!(reply["state"], "active", "{reply}");
+    let status = f
+        .call(&owner(), "run.status", json!({"run_id": first["run_id"]}))
+        .await
+        .unwrap();
+    assert_eq!(status["state"], "cancelled");
+    assert_eq!(f.host.session(|s| s.interrupts), 1);
+}
+
+#[tokio::test]
+async fn run_cancel_acks_an_active_run_and_ends_it_cancelled() {
+    let f = fixture();
+    let first = f
+        .call(&owner(), "session.send", send("hello", "a"))
+        .await
+        .unwrap();
+    assert_eq!(
+        f.call(&owner(), "run.cancel", json!({"run_id": first["run_id"]}))
+            .await
+            .unwrap(),
+        "ack"
+    );
+    let result = f
+        .call(&owner(), "run.result", json!({"run_id": first["run_id"]}))
+        .await
+        .unwrap();
+    assert_eq!(result["state"], "cancelled");
+    assert_eq!(
+        f.call(&owner(), "run.cancel", json!({"run_id": first["run_id"]}))
+            .await
+            .unwrap(),
+        "not_active"
+    );
+    assert_eq!(
+        f.call(&owner(), "run.cancel", json!({"run_id": "nope"}))
+            .await
+            .unwrap(),
+        "not_active"
+    );
+    assert_eq!(
+        f.call(&owner(), "run.status", json!({"run_id": "nope"}))
+            .await
+            .unwrap(),
+        json!({"state": "unknown"})
+    );
+    assert_eq!(
+        f.call(&owner(), "run.result", json!({"run_id": "nope"}))
+            .await
+            .unwrap_err()
+            .code,
+        "unknown_run"
+    );
+}
+
+#[tokio::test]
+async fn reads_page_host_rows_verbatim_with_their_envelope_and_run_attribution() {
+    let f = fixture();
+    assert_eq!(
+        f.call(&owner(), "session.read", json!({})).await.unwrap(),
+        json!({"messages": []})
+    );
+    assert_eq!(
+        f.call(&owner(), "session.head", json!({})).await.unwrap(),
+        json!({})
+    );
+    let first = f
+        .call(&owner(), "session.send", send("hello", "a"))
+        .await
+        .unwrap();
+    f.host.answer(&f.host.only(), "done", Some("call_1"));
+    let page = f.call(&owner(), "session.read", json!({})).await.unwrap();
+    let lineage = page["lineage_id"].as_str().unwrap().to_owned();
+    let messages = page["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2);
+    let rows = f.host.session(|s| s.rows.clone());
+    for (index, message) in messages.iter().enumerate() {
+        assert_eq!(message["ordinal"], index);
+        assert_eq!(
+            message["message"].to_string(),
+            rows[index],
+            "body was re-rendered"
+        );
+        assert_eq!(message["run"]["run_id"], first["run_id"]);
+    }
+    assert_eq!(messages[0]["role"], "user");
+    assert_eq!(messages[1]["run"]["final"], true);
+    assert_eq!(messages[0]["run"]["final"], false);
+    assert_eq!(
+        messages[1]["tool_calls"],
+        json!([{"tool_call_id": "call_1", "indeterminate": false}])
+    );
+    assert!(page.get("next_from_ordinal").is_none());
+    assert!(page["head"]["wal_seq"].is_u64());
+    // Range, after-message, byte cap and the refusals.
+    let range = f
+        .call(&owner(), "session.read", json!({"from_ordinal": 1}))
+        .await
+        .unwrap();
+    assert_eq!(range["messages"].as_array().unwrap().len(), 1);
+    let small = f
+        .call(
+            &owner(),
+            "session.read",
+            json!({"from_ordinal": 0, "max_bytes": 1}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        small["messages"].as_array().unwrap().len(),
+        1,
+        "one oversized message comes alone"
+    );
+    assert_eq!(small["next_from_ordinal"], 1);
+    let mid = messages[0]["mid"].clone();
+    let after = f
+        .call(
+            &owner(),
+            "session.read",
+            json!({"after_mid": mid, "lineage_id": lineage}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(after["messages"][0]["ordinal"], 1);
+    for (params, code) in [
+        (
+            json!({"after_mid": "msg_none", "lineage_id": lineage}),
+            "unknown_mid",
+        ),
+        (json!({"lineage_id": "lin_other"}), "lineage_changed"),
+        (json!({"after_mid": mid}), "invalid_params"),
+        (json!({"form_ordinal": 1}), "invalid_params"),
+    ] {
+        assert_eq!(
+            f.call(&owner(), "session.read", params.clone())
+                .await
+                .unwrap_err()
+                .code,
+            code,
+            "{params}"
+        );
+    }
+    // `model_view` is not declared, so the model view is refused, never served.
+    let Err(error) = f
+        .call(&owner(), "session.read", json!({"view": "model"}))
+        .await
+    else {
+        panic!("the undeclared model view was served");
+    };
+    assert_eq!(error.detail, Some(json!({"field": "view"})));
+    let head = f.call(&owner(), "session.head", json!({})).await.unwrap();
+    assert_eq!(head["lineage_id"], lineage);
+    assert_eq!(head["last_ordinal"], 1);
+    assert_eq!(
+        head["last_run_state"],
+        json!({"run_id": first["run_id"], "state": "completed"})
+    );
+    let result = f
+        .call(&owner(), "run.result", json!({"run_id": first["run_id"]}))
+        .await
+        .unwrap();
+    assert_eq!(
+        result["final_message"],
+        json!({"ordinal": 1, "mid": messages[1]["mid"], "text": "done"})
+    );
+}
+
+#[tokio::test]
+async fn subscribe_replays_from_start_and_a_cursor_survives_a_module_restart() {
+    let mut f = fixture();
+    f.call(&owner(), "session.send", send("hello", "a"))
+        .await
+        .unwrap();
+    let mut from_start = f
+        .runner
+        .subscribe(&owner(), &json!({"from": "start"}))
+        .unwrap();
+    let events = f.runner.poll(&mut from_start).unwrap();
+    assert_eq!(events[0]["event"], "admitted");
+    assert!(events.iter().all(|e| e["kind"] == "control"));
+    let head = events.last().unwrap()["cursor"].clone();
+    let mut live = f.runner.subscribe(&owner(), &json!({})).unwrap();
+    assert!(f.runner.poll(&mut live).unwrap().is_empty());
+    f.restart();
+    f.host.answer(&f.host.only(), "done", None);
+    f.call(&owner(), "session.head", json!({})).await.unwrap();
+    let mut resumed = f
+        .runner
+        .subscribe(&owner(), &json!({"from": head}))
+        .unwrap();
+    let after = f.runner.poll(&mut resumed).unwrap();
+    assert!(
+        !after.is_empty(),
+        "a cursor from before the restart lost its continuation"
+    );
+    let first_after = &after[0]["cursor"];
+    assert!(
+        (
+            first_after["wal_seq"].as_u64(),
+            first_after["sub_index"].as_u64()
+        ) > (head["wal_seq"].as_u64(), head["sub_index"].as_u64()),
+        "the stream repeated an event"
+    );
+    assert!(after.iter().any(|e| e["event"] == "run_ended"));
+    for from in [
+        json!("sometime"),
+        json!({"wal_seq": 999, "sub_index": 0}),
+        json!({"wal": 1}),
+    ] {
+        assert_eq!(
+            f.runner
+                .subscribe(&owner(), &json!({"from": from}))
+                .unwrap_err()
+                .code,
+            "invalid_params"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_restarted_module_relaunches_the_same_native_session() {
+    let mut f = fixture();
+    f.call(&owner(), "session.send", send("hello", "a"))
+        .await
+        .unwrap();
+    f.host.answer(&f.host.only(), "done", None);
+    forget_hosts(&f.host);
+    f.restart();
+    let page = f.call(&owner(), "session.read", json!({})).await.unwrap();
+    assert_eq!(page["messages"].as_array().unwrap().len(), 2);
+    let launches = f.host.launches.lock().unwrap().clone();
+    assert_eq!(launches.len(), 2);
+    assert_eq!(
+        launches[1].native_id,
+        launches[0]
+            .native_id
+            .clone()
+            .or(launches[1].native_id.clone())
+    );
+    assert!(
+        launches[1].native_id.is_some(),
+        "the relaunch did not resume the native session"
+    );
+    assert_ne!(launches[0].open_id, launches[1].open_id);
+}
+
+#[tokio::test]
+async fn retention_is_lower_only_and_an_expired_lineage_reads_expired_then_restarts_fresh() {
+    let f = fixture();
+    let mut first = send("hello", "a");
+    first["retention"] = json!(60);
+    f.call(&owner(), "session.send", first).await.unwrap();
+    let mut longer = send("more", "b");
+    longer["retention"] = json!(120);
+    assert_eq!(
+        f.call(&owner(), "session.send", longer)
+            .await
+            .unwrap_err()
+            .detail,
+        Some(json!({"field": "retention"}))
+    );
+    let mut zero = send("more", "b");
+    zero["retention"] = json!(0);
+    assert_eq!(
+        f.call(&owner(), "session.send", zero)
+            .await
+            .unwrap_err()
+            .code,
+        "invalid_params"
+    );
+    let page = f.call(&owner(), "session.read", json!({})).await.unwrap();
+    let old_lineage = page["lineage_id"].clone();
+    f.host.answer(&f.host.only(), "done", None);
+    f.call(&owner(), "session.head", json!({})).await.unwrap();
+    f.clock.fetch_add(61_000, Ordering::SeqCst);
+    let error = f
+        .call(&owner(), "session.read", json!({}))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "expired");
+    assert!(error.detail.unwrap()["expired_at_ms"].is_u64());
+    assert_eq!(
+        f.call(&owner(), "run.status", json!({"run_id": "x"}))
+            .await
+            .unwrap_err()
+            .code,
+        "expired"
+    );
+    f.runner.sweep().await;
+    assert!(
+        f.host.sessions.lock().unwrap().values().all(|s| s.deleted),
+        "expired history was kept"
+    );
+    let fresh = f
+        .call(&owner(), "session.send", send("again", "c"))
+        .await
+        .unwrap();
+    assert_eq!(fresh["state"], "active");
+    let page = f.call(&owner(), "session.read", json!({})).await.unwrap();
+    assert_ne!(page["lineage_id"], old_lineage);
+    assert_eq!(
+        page["messages"].as_array().unwrap().len(),
+        1,
+        "the fresh lineage replayed expired content"
+    );
+    let error = f
+        .call(&owner(), "session.read", json!({"lineage_id": old_lineage}))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "lineage_changed");
+}
+
+#[tokio::test]
+async fn delete_extension_erases_the_bound_session_for_its_owner_only() {
+    let f = fixture();
+    f.call(&owner(), "session.send", send("hello", "a"))
+        .await
+        .unwrap();
+    assert_eq!(
+        f.call(&stranger(), "harness.delete", json!({}))
+            .await
+            .unwrap_err()
+            .code,
+        "scope_owner_mismatch"
+    );
+    assert_eq!(
+        f.call(&owner(), "harness.delete", json!({})).await.unwrap(),
+        json!({"ok": true})
+    );
+    assert!(f.host.sessions.lock().unwrap().values().all(|s| s.deleted));
+    assert!(serves("harness.delete", Some(&json!({}))));
+    assert!(!serves("harness.delete", Some(&json!({"session": "x"}))));
+}
+
+pub(super) fn worker_plan() -> Value {
+    let text = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/fetch-plan-v1/broca-worker.json"
+    ))
+    .unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+#[tokio::test]
+async fn a_plan_is_fetched_from_its_providers_and_frozen() {
+    let f = fixture();
+    f.provider
+        .texts
+        .lock()
+        .unwrap()
+        .insert("prefrontal-core".into(), "You are a mason.".into());
+    f.provider
+        .texts
+        .lock()
+        .unwrap()
+        .insert("aft".into(), "Use AFT tools.".into());
+    let mut params = send("hello", "a");
+    params["plan"] = worker_plan();
+    let reply = f
+        .call(&owner(), "session.send", params.clone())
+        .await
+        .unwrap();
+    let baseline = &reply["baseline"];
+    assert_eq!(
+        baseline["composition_digest"],
+        worker_plan()["composition_digest"]
+    );
+    assert_eq!(
+        baseline["tool_names"],
+        json!([
+            "bash",
+            "edit",
+            "read",
+            "ask",
+            "browser_use",
+            "computer_use",
+            "knowhow",
+            "sidekick"
+        ])
+    );
+    let launch = f.host.launches.lock().unwrap()[0].clone();
+    assert_eq!(
+        launch.bootstrap.system.as_deref(),
+        Some("You are a mason.\n\nUse AFT tools.")
+    );
+    assert_eq!(
+        launch
+            .selections
+            .iter()
+            .map(|s| s.module_id.clone().unwrap())
+            .collect::<Vec<_>>(),
+        ["aft", "prefrontal-core"]
+    );
+    // An identical later plan is a no-op; another one is drift.
+    let mut repeat = send("more", "b");
+    repeat["plan"] = worker_plan();
+    f.call(&owner(), "session.send", repeat).await.unwrap();
+    let mut drifted = send("more", "c");
+    drifted["plan"] = worker_plan();
+    drifted["plan"]["tool_items"][0]["params"]["scope"] = json!("read");
+    let error = f.call(&owner(), "session.send", drifted).await.unwrap_err();
+    assert_eq!(error.code, "plan_drift");
+    assert_eq!(
+        error.detail.as_ref().unwrap()["frozen"],
+        baseline_identity(&worker_plan())
+    );
+    assert_eq!(f.host.launches.lock().unwrap().len(), 1);
+}
+
+fn baseline_identity(plan: &Value) -> Value {
+    json!(super::plan::identity(plan.as_object().unwrap()).unwrap())
+}
+
+#[tokio::test]
+async fn plan_admission_refusals_write_nothing() {
+    // Each case: how it breaks the fixture or the send, then the refusal it must get.
+    type Case = (Box<dyn Fn(&Fixture, &mut Value)>, &'static str, Value);
+    let cases: Vec<Case> = vec![
+        (
+            Box::new(|_, p| {
+                p["plan"]["compaction_item"] =
+                    json!({"provider": "magic-context", "preset": "worker", "params": {}})
+            }),
+            "invalid_params",
+            json!({"field": "plan.compaction_item"}),
+        ),
+        (
+            Box::new(|_, p| {
+                p["plan"]["step_transform_items"] = json!([{"provider": "magic-context"}])
+            }),
+            "invalid_params",
+            json!({"field": "plan.step_transform_items"}),
+        ),
+        (
+            Box::new(|_, p| p["plan"]["composition_digest"] = json!("0".repeat(64))),
+            "invalid_params",
+            json!({"field": "plan.composition_digest"}),
+        ),
+        (
+            Box::new(|_, p| p["system"] = json!("x")),
+            "invalid_params",
+            json!({"field": "system"}),
+        ),
+        (
+            Box::new(|f, _| {
+                f.provider.down.lock().unwrap().insert("aft".into());
+            }),
+            "fetch_unavailable",
+            json!({"provider": "aft", "reason": "timeout"}),
+        ),
+        (
+            Box::new(|f, _| {
+                f.provider.modules.lock().unwrap().remove("aft");
+            }),
+            "fetch_unavailable",
+            json!({"provider": "aft", "reason": "unknown_module"}),
+        ),
+        (
+            Box::new(|f, _| {
+                f.provider
+                    .extra
+                    .lock()
+                    .unwrap()
+                    .insert("prefrontal-core".into(), vec![("read".into(), vec![])]);
+            }),
+            "tool_name_collision",
+            json!({"name": "read", "providers": ["aft", "prefrontal-core"]}),
+        ),
+        (
+            Box::new(|f, _| {
+                f.provider
+                    .extra
+                    .lock()
+                    .unwrap()
+                    .insert("aft".into(), vec![("write".into(), vec![])]);
+            }),
+            "plan_stale",
+            json!({"differences": [{"kind": "tools", "provider": "aft", "missing": [], "unexpected": ["write"]}]}),
+        ),
+    ];
+    for (setup, code, detail) in cases {
+        let f = fixture();
+        let mut params = send("hello", "a");
+        params["plan"] = worker_plan();
+        setup(&f, &mut params);
+        let error = f.call(&owner(), "session.send", params).await.unwrap_err();
+        assert_eq!(
+            (error.code.as_str(), error.detail.clone()),
+            (code, Some(detail.clone())),
+            "{error:?}"
+        );
+        assert_eq!(
+            f.sessions_written(),
+            0,
+            "a refused plan admission wrote: {code}"
+        );
+        assert!(
+            f.host.launches.lock().unwrap().is_empty(),
+            "{code} launched a host"
+        );
+    }
+    // A plan needs the route's scope to fetch under.
+    let f = fixture();
+    let mut unscoped = owner();
+    unscoped.stamp = None;
+    let mut params = send("hello", "a");
+    params["plan"] = worker_plan();
+    let error = f.call(&unscoped, "session.send", params).await.unwrap_err();
+    assert_eq!(error.detail.unwrap()["field"], "plan");
+}
+
+#[tokio::test]
+async fn adopt_binds_the_owner_to_the_applied_plan_in_contract_order() {
+    let f = fixture();
+    let plan = worker_plan();
+    // No plan applied: drift with no frozen identity.
+    let error = f
+        .call(
+            &owner(),
+            "session.adopt",
+            json!({"send_id": "adopt-1", "plan": plan}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "plan_drift");
+    assert!(error.detail.as_ref().unwrap().get("frozen").is_none());
+    let mut params = send("hello", "a");
+    params["plan"] = plan.clone();
+    f.call(&owner(), "session.send", params).await.unwrap();
+    let reply = f
+        .call(
+            &owner(),
+            "session.adopt",
+            json!({"send_id": "adopt-1", "plan": plan}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply["owner_bound"], true);
+    assert_eq!(reply["applied_plan_digest"], baseline_identity(&plan));
+    assert_eq!(reply["last_ordinal"], 0);
+    f.host.answer(&f.host.only(), "done", None);
+    let replay = f
+        .call(
+            &owner(),
+            "session.adopt",
+            json!({"send_id": "adopt-1", "plan": plan}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay, reply, "a replay did not answer the original reply");
+    let mut other = plan.clone();
+    other["tool_items"][0]["params"]["scope"] = json!("read");
+    let error = f
+        .call(
+            &owner(),
+            "session.adopt",
+            json!({"send_id": "adopt-1", "plan": other}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (error.code.as_str(), error.detail),
+        ("send_id_reuse", Some(json!({"field": "plan"})))
+    );
+    let error = f
+        .call(
+            &owner(),
+            "session.adopt",
+            json!({"send_id": "adopt-2", "plan": other}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "plan_drift");
+    let error = f
+        .call(
+            &stranger(),
+            "session.adopt",
+            json!({"send_id": "adopt-1", "plan": plan}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "scope_owner_mismatch");
+    assert_eq!(
+        f.call(
+            &owner(),
+            "session.adopt",
+            json!({"send_id": "adopt-3", "plan": plan, "session": "x"})
+        )
+        .await
+        .unwrap_err()
+        .detail,
+        Some(json!({"field": "session"}))
+    );
+}
+
+/// Wait up to `seconds` for `run_id` to reach a terminal state, reading it the way a
+/// consumer does.
+async fn settle(runner: &Runner, binding: &Binding, run_id: &Value, seconds: u64) -> Value {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(seconds);
+    loop {
+        let body = json!({"method": "run.status", "params": {"run_id": run_id}}).to_string();
+        let status: Value =
+            serde_json::from_str(&runner.dispatch(binding, body.as_bytes()).await.unwrap())
+                .unwrap();
+        if !matches!(status["state"].as_str(), Some("active" | "paused")) {
+            return status;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "run {run_id} did not end: {status}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs pinned OpenCode 1.18.35 in THALAMUS_OPENCODE_BIN; loopback fake model, no quota"]
+async fn real_opencode1_llm_runner_session() {
+    use std::io::BufRead;
+    let executable = std::path::PathBuf::from(
+        std::env::var_os("THALAMUS_OPENCODE_BIN")
+            .expect("set THALAMUS_OPENCODE_BIN to OpenCode 1.18.35"),
+    );
+    let repo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut model = std::process::Command::new("python3")
+        .arg(repo.join("probes/opencode/mock_provider.py"))
+        .current_dir(repo.join("probes/opencode"))
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    struct Kill(std::process::Child);
+    impl Drop for Kill {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut line = String::new();
+    std::io::BufReader::new(model.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let port: u16 = line
+        .trim()
+        .parse()
+        .expect("the fake model did not publish its port");
+    let _model = Kill(model);
+    let root = crate::tests::scratch::scratch("real-opencode1-llm-runner");
+    let (store, ledger) = crate::tests::open(&root.join("store.db"));
+    let config = crate::opencode::Config {
+        allowed_roots: vec![root.clone()],
+        session_events: false,
+        opencode2: None,
+        pi: None,
+        claude_code: None,
+        executable,
+        plugin: repo.join("opencode-plugin/thalamus/index.mjs"),
+        providers: json!({"model":"probe/probe","enabled_providers":["probe"],"provider":{"probe":{"npm":"@ai-sdk/openai-compatible","name":"Loopback probe","options":{"baseURL":format!("http://127.0.0.1:{port}/v1"),"apiKey":"fake"},"models":{"probe":{"name":"Probe","limit":{"context":32768,"output":1024}}}}}}),
+        magic_context: Default::default(),
+        native_tools: Default::default(),
+        mc_relay: Default::default(),
+        mc_ui: Default::default(),
+        mc_historian: false,
+        mc_dreamer: false,
+        user_bridge: Default::default(),
+    };
+    struct Core;
+    #[async_trait::async_trait]
+    impl crate::core_client::CoreClient for Core {
+        async fn call(
+            &self,
+            _op: &str,
+            _body: Vec<u8>,
+        ) -> Result<Vec<u8>, crate::core_client::CoreError> {
+            Ok(br#"{"current":false,"reason":"not core's delivery"}"#.to_vec())
+        }
+    }
+    let wake = Arc::new(tokio::sync::Notify::new());
+    let health = Arc::new(crate::health::Health::default());
+    let manager = Arc::new(
+        crate::opencode::Manager::new(
+            config,
+            root.clone(),
+            ledger.clone(),
+            // Exactly the wiring the module uses: the runner's own deliveries are current.
+            Arc::new(RunnerCore::new(Arc::new(Core), wake.clone())),
+            health.clone(),
+        )
+        .unwrap(),
+    );
+    let runner = Runner::new(store, ledger, manager.clone(), None, wake).unwrap();
+    let _watcher = runner.spawn_watcher();
+    let project = root.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let mut binding = owner();
+    binding.identity = BindIdentity::new(&project, "opencode", "real-session");
+    let call = |method: &'static str, params: Value| {
+        let runner = runner.clone();
+        let binding = binding.clone();
+        async move {
+            let body = json!({"method": method, "params": params}).to_string();
+            runner
+                .dispatch(&binding, body.as_bytes())
+                .await
+                .map(|text| serde_json::from_str::<Value>(&text).unwrap())
+        }
+    };
+    let model = json!({"provider": "probe", "model": "probe"});
+    // A send can come back `pending`, carrying a submission id and no run id, while the
+    // host is still starting. A consumer learns the run by replaying the same send,
+    // which answers its current state and names the run once it has started.
+    let run_of = |params: Value| async move {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+        loop {
+            let reply = call("session.send", params.clone())
+                .await
+                .unwrap_or_else(|refusal| panic!("send refused: {refusal:?}"));
+            assert!(
+                matches!(
+                    reply["state"].as_str(),
+                    Some("active" | "pending" | "finished")
+                ),
+                "{reply}"
+            );
+            if !reply["run_id"].is_null() {
+                return reply;
+            }
+            assert_eq!(reply["state"], "pending", "{reply}");
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the send never started a run: {reply}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    };
+    call(
+        "session.send",
+        json!({"prompt": "Say hello.", "send_id": "real-1", "model": model}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("admission refused: {refusal:?}; {:?}", health.report()));
+    let first = run_of(json!({"prompt": "Say hello.", "send_id": "real-1", "model": model})).await;
+    assert!(first["baseline"].is_object());
+    let run = first["run_id"].clone();
+    call("session.send", json!({"prompt": "Also say goodbye.", "send_id": "real-2", "delivery": "steer", "model": model}))
+        .await
+        .unwrap();
+    let steer = run_of(json!({"prompt": "Also say goodbye.", "send_id": "real-2", "delivery": "steer", "model": model})).await;
+    let status = settle(&runner, &binding, &run, 120).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    assert!(status["undelivered_steers"].is_array(), "{status}");
+    if steer["run_id"] != run {
+        let status = settle(&runner, &binding, &steer["run_id"], 120).await;
+        assert_eq!(status["state"], "completed", "{status}");
+    }
+    let replay = call("session.send", json!({"prompt": "Also say goodbye.", "send_id": "real-2", "delivery": "steer", "model": model}))
+        .await
+        .unwrap();
+    assert!(
+        matches!(replay["delivered"]["as"].as_str(), Some("step" | "turn")),
+        "the steer was never confirmed from host history: {replay}"
+    );
+    let page = call("session.read", json!({})).await.unwrap();
+    let messages = page["messages"].as_array().unwrap();
+    assert!(messages.len() >= 3, "{page}");
+    assert_eq!(messages[0]["role"], "user");
+    assert_eq!(messages[0]["run"]["run_id"], run);
+    assert!(messages
+        .iter()
+        .all(|m| m["message"]["info"]["id"] == m["mid"]));
+    let result = call("run.result", json!({"run_id": run})).await.unwrap();
+    assert_eq!(result["state"], "completed");
+    assert!(result["final_message"]["text"].is_string(), "{result}");
+    let head = call("session.head", json!({})).await.unwrap();
+    assert_eq!(head["lineage_id"], page["lineage_id"]);
+    let mut stream = runner
+        .subscribe(&binding, &json!({"from": "start"}))
+        .unwrap();
+    let events = runner.poll(&mut stream).unwrap();
+    for kind in [
+        "admitted",
+        "send_accepted",
+        "delivered",
+        "run_started",
+        "run_ended",
+        "message",
+    ] {
+        assert!(
+            events.iter().any(|e| e["event"] == kind),
+            "no {kind} event in {events:?}"
+        );
+    }
+    assert_eq!(
+        call("harness.delete", json!({})).await.unwrap(),
+        json!({"ok": true})
+    );
+    manager.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A real manager and V1 runner over the fake OpenCode 1 host, which here also records
+/// every prompt body it receives: the send's model variant must reach OpenCode as the
+/// prompt's `variant`, beside its model, on every send.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_send_model_variant_reaches_every_opencode_prompt() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = crate::tests::scratch::scratch("runner-variant");
+    let (store, ledger) = crate::tests::open(&root.join("store.db"));
+    let executable = root.join("opencode");
+    let fake = include_str!("../../../thalamus-harness-opencode/src/host/fake_opencode.py");
+    let recorder = format!(
+        "            message = body[\"messageID\"]\n            with open({:?}, \"a\") as log:\n                log.write(json.dumps(body) + \"\\n\")",
+        root.join("prompts.jsonl").display().to_string()
+    );
+    assert!(
+        fake.contains("            message = body[\"messageID\"]"),
+        "the fake host changed shape"
+    );
+    // As in the manager's own fake-host tests, the session answer names the project the
+    // host was asked to open, which the manager checks before admitting it.
+    let fake = fake
+        .replace("            message = body[\"messageID\"]", &recorder)
+        .replace(
+            r#"result = {"id": "ses_fake"}"#,
+            r#"result = {"id": "ses_fake", "directory": self.headers.get("x-opencode-directory")}"#,
+        );
+    std::fs::write(&executable, fake).unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(
+        root.join("options.json"),
+        json!({"bridge": true}).to_string(),
+    )
+    .unwrap();
+    let plugin = root.join("plugin.mjs");
+    std::fs::write(&plugin, "export default async function() { return {} }").unwrap();
+    let project = root.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let config = crate::opencode::Config {
+        allowed_roots: vec![root.clone()],
+        session_events: false,
+        opencode2: None,
+        pi: None,
+        claude_code: None,
+        executable,
+        plugin,
+        providers: json!({}),
+        magic_context: Default::default(),
+        native_tools: Default::default(),
+        mc_relay: Default::default(),
+        mc_ui: Default::default(),
+        mc_historian: false,
+        mc_dreamer: false,
+        user_bridge: Default::default(),
+    };
+    struct Core;
+    #[async_trait::async_trait]
+    impl crate::core_client::CoreClient for Core {
+        async fn call(
+            &self,
+            _op: &str,
+            _body: Vec<u8>,
+        ) -> Result<Vec<u8>, crate::core_client::CoreError> {
+            Ok(br#"{"current":false,"reason":"not core's delivery"}"#.to_vec())
+        }
+    }
+    let wake = Arc::new(tokio::sync::Notify::new());
+    let manager = Arc::new(
+        crate::opencode::Manager::new(
+            config,
+            root.clone(),
+            ledger.clone(),
+            Arc::new(RunnerCore::new(Arc::new(Core), wake.clone())),
+            Arc::new(crate::health::Health::default()),
+        )
+        .unwrap(),
+    );
+    let runner = Runner::new(store, ledger, manager.clone(), None, wake).unwrap();
+    let mut binding = owner();
+    binding.identity = BindIdentity::new(&project, "opencode", "variant-session");
+    let model = json!({"provider": "anthropic", "model": "claude-opus-5", "variant": "max"});
+    let body = json!({"method": "session.send", "params": {"prompt": "first", "send_id": "v1", "model": model}}).to_string();
+    runner.dispatch(&binding, body.as_bytes()).await.unwrap();
+    let body = json!({"method": "session.send", "params": {"prompt": "second", "send_id": "v2", "delivery": "steer"}}).to_string();
+    runner.dispatch(&binding, body.as_bytes()).await.unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    let prompts = loop {
+        let prompts: Vec<Value> = std::fs::read_to_string(root.join("prompts.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        if prompts.len() >= 2 {
+            break prompts;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "prompts never reached the host: {prompts:?}"
+        );
+        runner.sweep().await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    };
+    for prompt in &prompts {
+        assert_eq!(
+            prompt["variant"], "max",
+            "a prompt lost the send's variant: {prompt}"
+        );
+        assert_eq!(
+            prompt["model"],
+            json!({"providerID": "anthropic", "modelID": "claude-opus-5"})
+        );
+    }
+    manager.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_idle_subscription_reads_nothing_until_an_event_commits() {
+    let f = fixture();
+    f.call(&owner(), "session.send", send("hello", "a"))
+        .await
+        .unwrap();
+    let mut subscription = f.runner.subscribe(&owner(), &json!({})).unwrap();
+    let runner = f.runner.clone();
+    let waiting = tokio::spawn(async move { runner.next_events(&mut subscription).await.unwrap() });
+    // Let the subscription make its first read and settle on the signal.
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    let settled = f.runner.event_reads();
+    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+    let idle = f.runner.event_reads() - settled;
+    assert_eq!(
+        idle, 0,
+        "an idle subscription read the event log while it waited: {idle} reads in 60 s"
+    );
+    assert!(!waiting.is_finished());
+    // An append wakes it at once, with no time passing, and it reads exactly once.
+    let started = tokio::time::Instant::now();
+    f.call(&owner(), "session.send", send("next", "b"))
+        .await
+        .unwrap();
+    let events = waiting.await.unwrap();
+    assert_eq!(
+        tokio::time::Instant::now(),
+        started,
+        "the event waited for a timer"
+    );
+    assert_eq!(events[0]["event"], "send_accepted", "{events:?}");
+    assert_eq!(
+        f.runner.event_reads() - settled,
+        1,
+        "the woken subscription read more than once"
+    );
+}

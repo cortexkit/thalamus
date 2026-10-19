@@ -91,6 +91,11 @@ pub struct OpenParams {
     pub open_id: Option<uuid::Uuid>,
     #[serde(flatten)]
     pub bootstrap: Bootstrap,
+    /// The OpenCode 1 model variant every prompt carries. Never on the `harness.open`
+    /// wire, whose `model` stays `{id, provider}`: only the module's `llm-runner/v1`
+    /// admission sets it, from the first send's `model.variant`.
+    #[serde(skip)]
+    pub model_variant: Option<String>,
 }
 
 /// Immutable host instructions and native tool policy for a session.

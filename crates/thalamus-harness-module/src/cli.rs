@@ -56,7 +56,7 @@ pub fn version() -> String {
 }
 
 pub fn migration_chains() -> String {
-    serde_json::json!({HARNESS_LEDGER_NAMESPACE: MIGRATION_VERSION, thalamus_harness::ledger::delete::NAMESPACE: thalamus_harness::ledger::delete::VERSION, thalamus_harness::ledger::open::NAMESPACE: thalamus_harness::ledger::open::VERSION, crate::ledger_ui::NAMESPACE: crate::ledger_ui::MIGRATION_VERSION, crate::user_bridge::NAMESPACE: crate::user_bridge::MIGRATION_VERSION, crate::bridge::shim::NAMESPACE: crate::bridge::shim::MIGRATION_VERSION}).to_string()
+    serde_json::json!({HARNESS_LEDGER_NAMESPACE: MIGRATION_VERSION, thalamus_harness::ledger::delete::NAMESPACE: thalamus_harness::ledger::delete::VERSION, thalamus_harness::ledger::open::NAMESPACE: thalamus_harness::ledger::open::VERSION, thalamus_harness::ledger::llm_runner::NAMESPACE: thalamus_harness::ledger::llm_runner::VERSION, crate::ledger_ui::NAMESPACE: crate::ledger_ui::MIGRATION_VERSION, crate::user_bridge::NAMESPACE: crate::user_bridge::MIGRATION_VERSION, crate::bridge::shim::NAMESPACE: crate::bridge::shim::MIGRATION_VERSION}).to_string()
 }
 
 pub fn provenance(nonce: Option<subc_os::LaunchNonceSource>) -> ManifestProvenance {
@@ -136,7 +136,7 @@ mod tests {
         }
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&migration_chains()).unwrap(),
-            serde_json::json!({"harness_delete":1,"harness_ledger":5,"harness_open":1,"harness_shim":1,"harness_ui":1,"harness_user_bridge":1})
+            serde_json::json!({"harness_delete":1,"harness_ledger":5,"harness_open":1,"harness_runner":1,"harness_shim":1,"harness_ui":1,"harness_user_bridge":1})
         );
         assert_eq!(
             provenance(None).wire_crate_version.as_deref(),

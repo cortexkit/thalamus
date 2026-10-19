@@ -345,6 +345,9 @@ pub struct OpenOptions<'a> {
     pub scope: Option<&'a crate::management::SessionScope>,
     pub project_root: Option<&'a std::path::Path>,
     pub model: Option<&'a crate::management::OpenModel>,
+    /// The OpenCode 1 model variant every prompt of the session carries. It is not part of
+    /// the `harness.open` wire; only the module's `llm-runner/v1` admission sets it.
+    pub model_variant: Option<&'a str>,
     pub native_tools: &'a [crate::native_tools::Selection],
 }
 impl std::fmt::Display for Refusal {
@@ -671,6 +674,7 @@ impl Manager {
             scope,
             project_root,
             model,
+            model_variant,
             native_tools: native_policy,
         } = options;
         if (harness == crate::management::OpenHarness::Pi && self.config.pi.is_none())
@@ -1046,6 +1050,9 @@ impl Manager {
                     model: effective_model
                         .as_ref()
                         .map(|m| json!({"providerID":m.provider,"modelID":m.id})),
+                    // A variant belongs to the model the open named, never to the
+                    // configured fallback model.
+                    variant: model.and(model_variant).map(str::to_owned),
                     ..RunnerOptions::default()
                 };
                 Runner::V1(
@@ -1369,6 +1376,24 @@ impl Manager {
             .filter(|live| live.session.id == *session)
             .ok_or(ReadError::NotAdmitted)?;
         live.runner.read_history(&live.session, cursor, limit).await
+    }
+
+    /// The OpenCode message rows of `caller`'s session, each exactly as the host returned
+    /// it. Like `read`, it answers only for the session `caller` opened and still holds.
+    pub(crate) async fn raw_history(
+        &self,
+        caller: &str,
+        session: &SessionId,
+    ) -> Result<Vec<Box<serde_json::value::RawValue>>, thalamus_harness::read_surface::ReadError>
+    {
+        use thalamus_harness::read_surface::ReadError;
+        let owned = self.slot(caller).await;
+        let slot = owned.lock().await;
+        let live = slot
+            .as_ref()
+            .filter(|live| live.session.id == *session)
+            .ok_or(ReadError::NotAdmitted)?;
+        live.runner.history_raw(&live.session).await
     }
 
     pub async fn status(

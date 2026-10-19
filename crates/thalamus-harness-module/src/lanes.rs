@@ -125,6 +125,26 @@ impl Runner {
             _ => Err(runner::RunnerError::NotAdmitted),
         }
     }
+    /// OpenCode 1 host rows exactly as the host sent them. Other lanes have no raw
+    /// row reader yet and answer `Unsupported`.
+    pub async fn history_raw(
+        &self,
+        session: &SessionHandle,
+    ) -> Result<Vec<Box<serde_json::value::RawValue>>, thalamus_harness::read_surface::ReadError>
+    {
+        use thalamus_harness::read_surface::ReadError;
+        match self {
+            Self::V1(runner) => runner
+                .history_raw(session)
+                .await
+                .map_err(|error| match error {
+                    runner::RunnerError::NotAdmitted => ReadError::NotAdmitted,
+                    runner::RunnerError::Gone => ReadError::SessionGone,
+                    _ => ReadError::TransportUnavailable,
+                }),
+            _ => Err(ReadError::Unsupported),
+        }
+    }
     pub async fn submit(
         &self,
         session: &SessionHandle,

@@ -10180,8 +10180,8 @@ id = "harness-native-unserved-capability"
 guards = "An unresolved capability refuses the open rather than picking a provider by name"
 file = "crates/thalamus-harness-module/src/native_tools.rs"
 old = '''return Err(OpenSessionError::CapabilityUnserved {
-                            capability: capability.clone(),
-                        })'''
+                                capability: capability.clone(),
+                            })'''
 new = '''owners.insert("aft".into()); // NON-VACUITY BREAK'''
 test_file = "crates/thalamus-harness-module/src/native_tools/tests.rs"
 runner = "cargo"
@@ -10238,8 +10238,8 @@ id = "harness-native-discovery-excludes-self"
 guards = "Native tool discovery never opens a route to the harness module's own tool-provider surface"
 file = "crates/thalamus-harness-module/src/native_tools.rs"
 old = '''if module_id == crate::MODULE_ID {
-                    continue;
-                }'''
+                        continue;
+                    }'''
 new = '''// NON-VACUITY BREAK: attempt the harness's own tool-provider surface'''
 test_file = "crates/thalamus-harness-module/src/native_tools/tests.rs"
 runner = "cargo"
@@ -10663,13 +10663,13 @@ id = "harness-native-discovery-uses-entry-preset"
 guards = "A capability published only in an entry's preset is discoverable for that entry"
 file = "crates/thalamus-harness-module/src/native_tools.rs"
 old = '''module_id,
-                    &scope,
-                    catalog_request(selection),
-                    &mut catalog_cache,'''
+                        &scope,
+                        catalog_request(selection),
+                        &mut catalog_cache,'''
 new = '''module_id,
-                    &scope,
-                    CatalogRequest::default(), // NON-VACUITY BREAK
-                    &mut catalog_cache,'''
+                        &scope,
+                        CatalogRequest::default(), // NON-VACUITY BREAK
+                        &mut catalog_cache,'''
 test_file = "crates/thalamus-harness-module/src/native_tools/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
@@ -10814,3 +10814,102 @@ command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{tes
 test_count_pattern = "# tests {count}\n# suites"
 expect_red = ["a summary written to the cursor's user message does not force a resync"]
 expect_message = "the summary forced a full resync"
+
+[[control]]
+id = "harness-runner-send-id-reuse-accepted"
+guards = "A send_id reused with another payload is refused send_id_reuse naming the field, never accepted as a replay"
+file = "crates/thalamus-harness-module/src/runner/send.rs"
+old = "if let Some(field) = reused_field(&existing.fields, &fields) {"
+new = "if let Some(field) = None::<String>.filter(|_| reused_field(&existing.fields, &fields).is_some()) { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-module/src/runner/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::send_id_replays_the_same_send_and_refuses_another_payload_without_writing"]
+expect_message = "a reused send_id with another prompt was accepted"
+
+[[control]]
+id = "harness-runner-undeclared-group-served"
+guards = "The runner serves no op or view of a group role.describe does not declare: a model-view read is refused naming view"
+file = "crates/thalamus-harness-module/src/runner/read.rs"
+old = "if request.view == Some(ReadView::Model) {"
+new = "if false && request.view == Some(ReadView::Model) { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-module/src/runner/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::reads_page_host_rows_verbatim_with_their_envelope_and_run_attribution"]
+expect_message = "the undeclared model view was served"
+
+[[control]]
+id = "harness-runner-refusal-writes"
+guards = "A refused plan admission writes no runner record, event or host"
+file = "crates/thalamus-harness-module/src/runner/send.rs"
+old = "let admitted = plan::fetch(&spec, &provider, scope).await?;"
+new = '''self.store.write(session_ref, |tx| { tx.event(json!({"event": "probe"})); Ok(()) })?; // NON-VACUITY BREAK
+                let admitted = plan::fetch(&spec, &provider, scope).await?;'''
+test_file = "crates/thalamus-harness-module/src/runner/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::plan_admission_refusals_write_nothing"]
+expect_message = "a refused plan admission wrote"
+
+[[control]]
+id = "harness-runner-non-owner-send-accepted"
+guards = "Only the session's attested owner principals may send into an admitted session"
+file = "crates/thalamus-harness-module/src/runner/send.rs"
+old = "Some(r) if !r.owner.admits(binding) => return Err(Refusal::not_owner(Some(&r.owner))),"
+new = "Some(r) if false && !r.owner.admits(binding) => return Err(Refusal::not_owner(Some(&r.owner))), // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-module/src/runner/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::only_an_attested_owner_sends_and_reads_the_baseline"]
+expect_message = "a stranger's request was accepted"
+
+[[control]]
+id = "harness-runner-subscribe-cursor-lost-across-restart"
+guards = "A subscription resumed from a head cursor written before a module restart continues strictly after it, with nothing the restarted module wrote dropped"
+file = "crates/thalamus-harness-module/src/runner/events.rs"
+old = '''                Some(cursor)
+            }
+        };
+        Ok(Subscription {'''
+new = '''                let _ = cursor;
+                last // NON-VACUITY BREAK: a resumed cursor attaches at the live end
+            }
+        };
+        Ok(Subscription {'''
+test_file = "crates/thalamus-harness-module/src/runner/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::subscribe_replays_from_start_and_a_cursor_survives_a_module_restart"]
+expect_message = "a cursor from before the restart lost its continuation"
+
+[[control]]
+id = "harness-native-named-module-uses-discovery"
+guards = "A native-tool entry that names its module is fetched from exactly that module, never resolved by capability discovery"
+file = "crates/thalamus-harness-module/src/native_tools.rs"
+old = "if let Some(module_id) = &selection.module_id {"
+new = "if let Some(module_id) = None::<&String>.or(selection.module_id.as_ref().filter(|_| false)) { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-module/src/native_tools/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["native_tools::tests::native_named_module_selection_registers_that_module_even_when_a_tag_is_shared"]
+expect_message = "a named module was resolved through discovery"
+
+[[control]]
+id = "harness-runner-subscribe-polls-while-idle"
+guards = "An idle session.subscribe waits on the session's change signal and reads the event log only after an append commits, never on a timer"
+file = "crates/thalamus-harness-module/src/runner/events.rs"
+old = "if subscription.changes.changed().await.is_err() {"
+new = "tokio::time::sleep(std::time::Duration::from_millis(200)).await; if false { // NON-VACUITY BREAK: poll every 200 ms"
+test_file = "crates/thalamus-harness-module/src/runner/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::an_idle_subscription_reads_nothing_until_an_event_commits"]
+expect_message = "an idle subscription read the event log while it waited"

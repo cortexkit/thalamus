@@ -1,0 +1,170 @@
+//! The host operations the runner drives, behind one trait so the runner's rules can be
+//! tested against an in-memory host. [`Manager`](crate::opencode::Manager) implements it
+//! with the existing private-host manager: launch through `open_managed` (bootstrap,
+//! native tools, durable open records), delivery and interrupt through the receipt
+//! ledger paths, and history as the host's raw message rows.
+use crate::management::{Bootstrap, OpenModel, OpenParams, SessionScope};
+use crate::native_tools::{Registration, Selection};
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, value::RawValue, Value};
+use thalamus_harness::{
+    contract::*,
+    ledger::{DeliveryRequest, Receipt},
+    read_surface::{ReadError, Usage},
+};
+
+/// Everything one host launch needs. It is stored with the session so a module restart
+/// can relaunch the same native session with the same frozen settings.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Launch {
+    pub project_root: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<OpenModel>,
+    /// The model variant every prompt carries (OpenCode's `variant` prompt input).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant: Option<String>,
+    #[serde(default)]
+    pub bootstrap: Bootstrap,
+    #[serde(default)]
+    pub selections: Vec<Selection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<SessionScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_id: Option<NativeSessionId>,
+    /// The manager's open idempotency key: a retried launch after a crash replays the
+    /// recorded open instead of starting a second host.
+    pub open_id: uuid::Uuid,
+}
+
+#[derive(Clone, Debug)]
+pub struct Launched {
+    pub session: SessionHandle,
+    pub registrations: Vec<Registration>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostState {
+    Idle,
+    Busy,
+    /// The host is gone; nothing more will happen in it.
+    Ended,
+    /// The host is up but its status could not be read.
+    Unknown,
+}
+
+#[async_trait]
+pub trait Host: Send + Sync {
+    /// Launch (or relaunch, with `launch.native_id`) the private host. A refusal is the
+    /// manager's `{"ok":false,...}` reply.
+    async fn launch(
+        &self,
+        key: &str,
+        launch: &Launch,
+        stamp: Option<&subc_protocol::scope::ScopeStamp>,
+    ) -> Result<Launched, Value>;
+    async fn deliver(&self, key: &str, request: DeliveryRequest) -> Result<Receipt, DeliverError>;
+    async fn interrupt(&self, key: &str, session: &SessionId) -> Result<(), InterruptError>;
+    /// The host's message rows in order, each exactly as the host stored it.
+    async fn rows(&self, key: &str, session: &SessionId) -> Result<Vec<Box<RawValue>>, ReadError>;
+    async fn state(
+        &self,
+        key: &str,
+        session: &SessionId,
+    ) -> Result<(HostState, Option<Usage>), ReadError>;
+    /// Erase the session's private host history. True when it is gone.
+    async fn delete(&self, key: &str, session: &SessionId) -> bool;
+}
+
+fn open_params(launch: &Launch) -> Result<OpenParams, Value> {
+    let mut params = json!({
+        "harness": "opencode",
+        "project_root": launch.project_root,
+        "open_id": launch.open_id,
+        "native_tools": launch.selections,
+    });
+    for (key, value) in [
+        (
+            "model",
+            serde_json::to_value(&launch.model).unwrap_or(Value::Null),
+        ),
+        (
+            "scope",
+            serde_json::to_value(&launch.scope).unwrap_or(Value::Null),
+        ),
+        (
+            "native_id",
+            serde_json::to_value(&launch.native_id).unwrap_or(Value::Null),
+        ),
+    ] {
+        if !value.is_null() {
+            params[key] = value;
+        }
+    }
+    if let (Some(object), Value::Object(bootstrap)) = (
+        params.as_object_mut(),
+        serde_json::to_value(&launch.bootstrap).unwrap_or(Value::Null),
+    ) {
+        object.extend(bootstrap);
+    }
+    let mut params: OpenParams =
+        serde_json::from_value(params).map_err(|_| json!({"ok":false,"error":"invalid_launch"}))?;
+    params.model_variant = launch.variant.clone();
+    Ok(params)
+}
+
+#[async_trait]
+impl Host for crate::opencode::Manager {
+    async fn launch(
+        &self,
+        key: &str,
+        launch: &Launch,
+        stamp: Option<&subc_protocol::scope::ScopeStamp>,
+    ) -> Result<Launched, Value> {
+        let params = open_params(launch)?;
+        let reply = self
+            .open_managed(key, &params, stamp)
+            .await
+            .map_err(|_| json!({"ok":false,"error":"transport_unavailable"}))?;
+        if reply["ok"] != true || reply.get("ended").is_some() {
+            return Err(reply);
+        }
+        let session = serde_json::from_value(reply["session"].clone())
+            .map_err(|_| json!({"ok":false,"error":"invalid_open_reply"}))?;
+        let registrations =
+            serde_json::from_value(reply["native_tools"].clone()).unwrap_or_default();
+        Ok(Launched {
+            session,
+            registrations,
+        })
+    }
+    async fn deliver(&self, key: &str, request: DeliveryRequest) -> Result<Receipt, DeliverError> {
+        crate::opencode::Manager::deliver(self, key, request).await
+    }
+    async fn interrupt(&self, key: &str, session: &SessionId) -> Result<(), InterruptError> {
+        crate::opencode::Manager::interrupt(self, key, session).await
+    }
+    async fn rows(&self, key: &str, session: &SessionId) -> Result<Vec<Box<RawValue>>, ReadError> {
+        self.raw_history(key, session).await
+    }
+    async fn state(
+        &self,
+        key: &str,
+        session: &SessionId,
+    ) -> Result<(HostState, Option<Usage>), ReadError> {
+        let status = self.status(key, session).await?;
+        let state = match status["state"].as_str() {
+            Some("idle") => HostState::Idle,
+            Some("busy") => HostState::Busy,
+            Some("ended" | "closed") => HostState::Ended,
+            _ => HostState::Unknown,
+        };
+        Ok((
+            state,
+            serde_json::from_value(status["usage_total"].clone()).ok(),
+        ))
+    }
+    async fn delete(&self, key: &str, session: &SessionId) -> bool {
+        crate::opencode::Manager::delete(self, key, session).await["ok"] == true
+    }
+}

@@ -1,0 +1,494 @@
+//! The module's `llm-runner/v1` surface for OpenCode 1 sessions.
+//!
+//! Every op is a `{method, params}` request on a session-bound management route; the
+//! session is the route bind's `(harness, project_root, session)`, keyed by its
+//! `session_ref` (contract §14.1), never a request field. The runner keeps its own
+//! records in the `harness_runner` store namespace and drives the private host through
+//! the existing manager ([`host::Host`]): it launches the host at admission with the
+//! frozen bootstrap and plan, delivers prompts through the receipt ledger, and reads
+//! the host's own history for pages, run outcomes and the event stream.
+//!
+//! What it declares is exactly what [`describe`] lists. A request for anything else is
+//! refused with the contract's own code, and a refusal writes nothing.
+mod core_relay;
+mod events;
+pub mod host;
+pub mod plan;
+mod read;
+mod send;
+mod store;
+#[cfg(test)]
+mod tests;
+
+pub use core_relay::RunnerCore;
+pub use events::Subscription;
+
+use crate::native_tools::{Provider, Registration};
+use cortexkit_role_llm_runner::{
+    baseline::Baseline, capabilities as groups, describe::Major, errors, ops, send::Delivered,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+};
+use store::Store;
+use subc_protocol::{scope::ScopeStamp, BindIdentity, Principal};
+use thalamus_harness::contract::SessionHandle;
+
+pub type Error = crate::Error;
+
+/// Every delivery the runner makes carries this prefix, so the core relay
+/// ([`RunnerCore`]) can tell the runner's deliveries from core's own.
+pub const DELIVERY_PREFIX: &str = "llmr:";
+/// The default and largest `session.read` byte caps. The largest leaves room under the
+/// 4 MiB transport frame for the page envelope.
+pub const MAX_BYTES_DEFAULT: u64 = 1024 * 1024;
+pub const MAX_BYTES_MAXIMUM: u64 = 3 * 1024 * 1024;
+/// The retention limits this runner states in its `role.describe` answer: the longest
+/// retention a send may ask for, and how soon after expiry deletion completes.
+pub const RETENTION_MAX_SECONDS: u64 = 365 * 24 * 60 * 60;
+pub const RETENTION_DELETE_WITHIN_MS: u64 = 5 * 60 * 1000;
+/// The runner extension this module serves beside the role's ops: delete the bound
+/// session and its private host history. It is not part of `llm-runner/v1`.
+pub const DELETE_EXTENSION: &str = "harness.delete";
+
+/// The capability groups this runner declares.
+pub const GROUPS: &[&str] = &[
+    groups::TRANSCRIPT_READS,
+    groups::RUN_OPS,
+    groups::RUN_STATUS,
+    groups::RUN_CANCEL,
+    groups::QUEUE,
+    groups::STEER,
+    groups::INTERRUPT,
+    groups::RETRACT,
+    groups::STREAMING,
+    groups::PLANS,
+    groups::ADOPT,
+    groups::RETENTION,
+];
+
+/// The role ops served, which are exactly the ops of [`GROUPS`] plus the required ones.
+pub const OPS: &[&str] = &[
+    ops::ROLE_DESCRIBE,
+    ops::SESSION_BASELINE,
+    ops::SESSION_SEND,
+    ops::SESSION_READ,
+    ops::SESSION_HEAD,
+    ops::RUN_RESULT,
+    ops::RUN_STATUS,
+    ops::RUN_CANCEL,
+    ops::SESSION_RETRACT,
+    ops::SESSION_SUBSCRIBE,
+    ops::SESSION_ADOPT,
+];
+
+/// Whether `method` belongs to this surface rather than to the `harness.*` dialect.
+/// `harness.delete` with no `session` param is the runner extension acting on the
+/// bound session; with a `session` param it is the older management op.
+pub fn serves(method: &str, params: Option<&Value>) -> bool {
+    OPS.contains(&method)
+        || (method == DELETE_EXTENSION
+            && params.is_none_or(|p| p.as_object().is_some_and(|p| !p.contains_key("session"))))
+}
+
+/// The `role.describe` answer: a build-level description, the same for every session.
+pub fn describe() -> Value {
+    let describe = cortexkit_role_llm_runner::describe::RoleDescribe::new(
+        vec![Major::new(
+            cortexkit_role_llm_runner::PROVIDES,
+            OPS.iter().map(|op| (*op).to_owned()).collect(),
+            "alpha",
+        )],
+        env!("CARGO_PKG_VERSION"),
+    )
+    .with_capabilities(GROUPS.iter().map(|g| (*g).to_owned()).collect())
+    .with_session_capabilities_from(groups::source::ADMISSION)
+    .with_max_bytes(MAX_BYTES_DEFAULT, MAX_BYTES_MAXIMUM)
+    .with_steer_receipt(cortexkit_role_llm_runner::describe::steer_receipt::CONFIRM)
+    .with_retention(RETENTION_MAX_SECONDS, RETENTION_DELETE_WITHIN_MS);
+    let mut value = serde_json::to_value(describe).expect("role.describe is JSON");
+    value["extensions"] = json!([DELETE_EXTENSION]);
+    value
+}
+
+/// A refusal: the `{code, message, detail?}` body of an ERROR frame.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Refusal {
+    pub code: String,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<Value>,
+}
+impl Refusal {
+    pub fn new(code: &str, message: &str, detail: Option<Value>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            detail,
+        }
+    }
+    pub fn invalid(field: impl Into<String>) -> Self {
+        let field = field.into();
+        Self::new(
+            errors::INVALID_PARAMS,
+            &format!("invalid or unsupported parameter {field}"),
+            Some(json!({ "field": field })),
+        )
+    }
+    fn not_owner(owner: Option<&Owner>) -> Self {
+        Self::new(
+            errors::SCOPE_OWNER_MISMATCH,
+            "only the session's owner may do this",
+            owner.map(|o| json!({ "owner": o.principal })),
+        )
+    }
+    fn transient(message: &str) -> Self {
+        Self::new(errors::TRANSIENT, message, None)
+    }
+    fn expired(expired_at_ms: u64) -> Self {
+        Self::new(
+            errors::EXPIRED,
+            "the session's retention expired",
+            Some(json!({ "expired_at_ms": expired_at_ms })),
+        )
+    }
+}
+impl From<Error> for Refusal {
+    fn from(error: Error) -> Self {
+        Self::transient(&error.to_string())
+    }
+}
+
+/// What the daemon stamped on the route a request arrived on.
+#[derive(Clone, Debug)]
+pub struct Binding {
+    pub identity: BindIdentity,
+    pub principal: Option<Principal>,
+    pub stamp: Option<ScopeStamp>,
+}
+impl Binding {
+    pub fn session_ref(&self) -> String {
+        cortexkit_role_llm_runner::session_ref(
+            &self.identity.harness,
+            &self.identity.project_root.to_string_lossy(),
+            &self.identity.session,
+        )
+    }
+    /// The caller's daemon-attested module identity. A `direct` or unverified caller
+    /// has none and can never be a session's owner.
+    fn attested(&self) -> Option<&Principal> {
+        self.principal
+            .as_ref()
+            .filter(|p| matches!(p, Principal::Reserved { .. }))
+    }
+}
+
+/// A session's owner principals: the attested principal of the route that admitted it,
+/// and the owner of that route's scope stamp. Either is admitted on any route.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Owner {
+    pub principal: Principal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_owner: Option<Principal>,
+}
+impl Owner {
+    fn admits(&self, binding: &Binding) -> bool {
+        binding
+            .attested()
+            .is_some_and(|p| *p == self.principal || Some(p) == self.scope_owner.as_ref())
+    }
+}
+
+/// A durable stream position: `{wal_seq, sub_index}`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Cursor {
+    pub wal_seq: u64,
+    pub sub_index: u64,
+}
+impl Cursor {
+    pub fn to_head(self) -> Map<String, Value> {
+        match serde_json::to_value(self) {
+            Ok(Value::Object(map)) => map,
+            _ => Map::new(),
+        }
+    }
+}
+
+/// The runner's record of one session lineage.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct SessionRecord {
+    pub harness: String,
+    pub project_root: String,
+    pub session: String,
+    pub lineage: String,
+    pub lineage_no: u64,
+    pub owner: Owner,
+    /// The manager caller key the private host is launched under.
+    pub key: String,
+    pub launch: host::Launch,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<SessionHandle>,
+    #[serde(default)]
+    pub registrations: Vec<Registration>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_identity: Option<String>,
+    pub baseline: Baseline,
+    pub admission_send_id: String,
+    /// Send members frozen at admission, which later sends must repeat or omit.
+    #[serde(default)]
+    pub frozen: Map<String, Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention: Option<u64>,
+    pub last_activity: u64,
+    #[serde(default)]
+    pub observed_rows: u64,
+    #[serde(default)]
+    pub launches: u64,
+    /// Set once retention expired and the tombstone was written; the lineage serves
+    /// `expired` from then on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expired_at: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SendState {
+    Accepted,
+    Retracted,
+}
+
+/// One accepted `session.send`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct SendRecord {
+    pub send_id: String,
+    pub lineage: String,
+    /// Digest of each request member, so a reused `send_id` names the differing field.
+    pub fields: BTreeMap<String, String>,
+    pub delivery: String,
+    pub run_id: String,
+    pub delivery_id: String,
+    pub state: SendState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered: Option<Delivered>,
+    pub first: bool,
+    pub accepted_at: u64,
+    /// The prompt, kept only until the host ledger holds it in a receipt, so a crash
+    /// between this record and the handoff can still hand it over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+}
+
+/// One run: started by a queue or interrupt send (or a steer with no run active), and
+/// joined by later steers.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct RunRecord {
+    pub run_id: String,
+    pub lineage: String,
+    pub send_id: String,
+    /// `pending` until its prompt lands, then `active`, then a terminal state.
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<Value>,
+    /// The host id of the user message that started the run, once it landed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_message: Option<String>,
+    #[serde(default)]
+    pub steers: Vec<String>,
+    #[serde(default)]
+    pub cancel_requested: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<u64>,
+}
+impl RunRecord {
+    fn terminal(&self) -> bool {
+        !matches!(self.state.as_str(), "pending" | "active")
+    }
+}
+
+pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+pub struct Runner {
+    store: Store,
+    ledger: crate::management::SharedLedger,
+    host: Arc<dyn host::Host>,
+    plans: Option<Arc<dyn Provider>>,
+    locks: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    wake: Arc<tokio::sync::Notify>,
+    clock: Clock,
+}
+
+impl Runner {
+    /// `plans` is the tool-provider route factory plan items are fetched through; without
+    /// one, a plan is refused `fetch_unavailable`. `wake` is shared with [`RunnerCore`],
+    /// so a receipt change wakes the runner's watcher.
+    pub fn new(
+        store: Arc<cortexkit_store::SqliteStore>,
+        ledger: crate::management::SharedLedger,
+        host: Arc<dyn host::Host>,
+        plans: Option<Arc<dyn Provider>>,
+        wake: Arc<tokio::sync::Notify>,
+    ) -> Result<Arc<Self>, Error> {
+        Self::with_clock(
+            store,
+            ledger,
+            host,
+            plans,
+            wake,
+            Arc::new(|| crate::now().0),
+        )
+    }
+    pub fn with_clock(
+        store: Arc<cortexkit_store::SqliteStore>,
+        ledger: crate::management::SharedLedger,
+        host: Arc<dyn host::Host>,
+        plans: Option<Arc<dyn Provider>>,
+        wake: Arc<tokio::sync::Notify>,
+        clock: Clock,
+    ) -> Result<Arc<Self>, Error> {
+        Ok(Arc::new(Self {
+            store: Store::open(store)?,
+            ledger,
+            host,
+            plans,
+            locks: Mutex::new(BTreeMap::new()),
+            wake,
+            clock,
+        }))
+    }
+    fn now(&self) -> u64 {
+        (self.clock)()
+    }
+    /// One session's mutations run one at a time.
+    async fn lock(&self, session_ref: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = self
+            .locks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(session_ref.to_owned())
+            .or_default()
+            .clone();
+        lock.lock_owned().await
+    }
+
+    /// Serve one request. The reply is JSON text, so host message bodies pass through
+    /// without being re-encoded.
+    pub async fn dispatch(&self, binding: &Binding, body: &[u8]) -> Result<String, Refusal> {
+        let request: Value =
+            serde_json::from_slice(body).map_err(|_| Refusal::invalid("method"))?;
+        let object = request
+            .as_object()
+            .ok_or_else(|| Refusal::invalid("method"))?;
+        if let Some(name) = object
+            .keys()
+            .find(|k| !matches!(k.as_str(), "method" | "params"))
+        {
+            return Err(Refusal::invalid(name.clone()));
+        }
+        let method = object
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let params = object.get("params").cloned().unwrap_or_else(|| json!({}));
+        if !params.is_object() {
+            return Err(Refusal::invalid("params"));
+        }
+        let text = |value: Value| Ok(value.to_string());
+        match method {
+            ops::ROLE_DESCRIBE => text(describe()),
+            ops::SESSION_BASELINE => text(self.baseline(binding, &params).await?),
+            ops::SESSION_SEND => text(self.send(binding, params).await?),
+            ops::SESSION_ADOPT => text(self.adopt(binding, &params).await?),
+            ops::SESSION_RETRACT => text(self.retract(binding, &params).await?),
+            ops::RUN_CANCEL => text(self.cancel(binding, &params).await?),
+            ops::RUN_STATUS => text(self.run_status(binding, &params).await?),
+            ops::RUN_RESULT => text(self.run_result(binding, &params).await?),
+            ops::SESSION_HEAD => text(self.head(binding, &params).await?),
+            ops::SESSION_READ => self.read(binding, &params).await,
+            DELETE_EXTENSION => text(self.delete(binding).await?),
+            // Subscriptions stream; the wire serves them through `subscribe`.
+            ops::SESSION_SUBSCRIBE => Err(Refusal::invalid("method")),
+            _ => Err(Refusal::invalid("method")),
+        }
+    }
+
+    fn session(&self, session_ref: &str) -> Result<Option<SessionRecord>, Refusal> {
+        Ok(self.store.read(session_ref, |tx| tx.session())?)
+    }
+
+    /// The bound session's record, after the caller passed the owner check.
+    fn owned(&self, binding: &Binding) -> Result<Option<SessionRecord>, Refusal> {
+        let record = self.session(&binding.session_ref())?;
+        match &record {
+            Some(record) if !record.owner.admits(binding) => {
+                Err(Refusal::not_owner(Some(&record.owner)))
+            }
+            _ => Ok(record),
+        }
+    }
+
+    async fn baseline(&self, binding: &Binding, params: &Value) -> Result<Value, Refusal> {
+        strict_empty(params)?;
+        Ok(match self.owned(binding)? {
+            Some(record) => serde_json::to_value(
+                cortexkit_role_llm_runner::baseline::BaselineReply::ready(record.baseline),
+            )
+            .expect("baseline is JSON"),
+            None => {
+                serde_json::to_value(cortexkit_role_llm_runner::baseline::BaselineReply::not_yet())
+                    .expect("baseline is JSON")
+            }
+        })
+    }
+
+    /// The runner extension: retire the bound session and erase its private host history.
+    async fn delete(&self, binding: &Binding) -> Result<Value, Refusal> {
+        let session_ref = binding.session_ref();
+        let _guard = self.lock(&session_ref).await;
+        let Some(record) = self.owned(binding)? else {
+            return Ok(json!({"ok": false, "error": "not_admitted"}));
+        };
+        let deleted = match &record.host {
+            Some(host) => self.host.delete(&record.key, &host.id).await,
+            None => true,
+        };
+        Ok(json!({"ok": deleted}))
+    }
+}
+
+/// Refuse any member of a request that takes none.
+fn strict_empty(params: &Value) -> Result<(), Refusal> {
+    match params.as_object().and_then(|p| p.keys().next()) {
+        Some(name) => Err(Refusal::invalid(name.clone())),
+        None => Ok(()),
+    }
+}
+
+/// Decode a strict request, naming the first unknown or malformed member.
+fn decode_strict<T: serde::de::DeserializeOwned>(
+    params: &Value,
+    known: &[&str],
+) -> Result<T, Refusal> {
+    if let Some(name) = params
+        .as_object()
+        .and_then(|p| p.keys().find(|k| !known.contains(&k.as_str())))
+    {
+        return Err(Refusal::invalid(name.clone()));
+    }
+    serde_json::from_value(params.clone()).map_err(|error| {
+        let text = error.to_string();
+        let field = known
+            .iter()
+            .find(|k| text.contains(&format!("`{k}`")) || text.starts_with(&format!("{k} ")))
+            .copied()
+            .unwrap_or_else(|| known.first().copied().unwrap_or("params"));
+        Refusal::invalid(field)
+    })
+}

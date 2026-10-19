@@ -1,0 +1,522 @@
+//! Keeping the runner's records in step with the host, retention, and the durable event
+//! stream `session.subscribe` serves.
+//!
+//! [`Runner::observe_locked`] is the one place runner state moves on its own: it reads
+//! each pending receipt from the ledger and the host's rows, and records deliveries,
+//! run starts, run ends and new messages, each with its stream event in the same
+//! transaction. It runs after every mutating op, before every read, and from the
+//! watcher whenever a receipt changes or a second passes with work outstanding.
+use super::read::{attribute, outcome, parse_rows};
+use super::send::delivered_for;
+use super::*;
+use cortexkit_role_llm_runner::subscribe::{kinds, SubscribeFrom};
+use thalamus_harness::{contract::DeliveryId, ledger::ReceiptState};
+
+const WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+/// Events one subscription poll returns at most; the stream continues on the next poll.
+pub const SUBSCRIBE_BATCH: usize = 256;
+
+/// One open `session.subscribe`: the session it follows, the last event it served, and
+/// the session's change signal.
+#[derive(Clone, Debug)]
+pub struct Subscription {
+    pub session_ref: String,
+    pub after: Option<Cursor>,
+    changes: tokio::sync::watch::Receiver<u64>,
+}
+
+impl Runner {
+    pub(super) async fn observe(&self, session_ref: &str) {
+        let _guard = self.lock(session_ref).await;
+        self.observe_locked(session_ref).await;
+    }
+
+    /// Bring `session_ref`'s records up to date. Callers hold its lock.
+    pub(super) async fn observe_locked(&self, session_ref: &str) {
+        if let Err(error) = self.observe_inner(session_ref).await {
+            tracing::warn!(target: "runner", reason = "observe_failed", error = %error, "runner state was not refreshed");
+        }
+    }
+
+    /// Relaunch the private host for a lineage whose host this module no longer holds
+    /// (after a module restart, say), resuming the same native session.
+    async fn relaunch(&self, session_ref: &str, session: &mut SessionRecord) -> Result<(), Error> {
+        let mut launch = session.launch.clone();
+        launch.open_id = {
+            use sha2::{Digest, Sha256};
+            let digest = Sha256::digest(format!(
+                "{session_ref}:{}:{}",
+                session.lineage_no, session.launches
+            ));
+            let mut bytes = [0u8; 16];
+            bytes.copy_from_slice(&digest[..16]);
+            uuid::Builder::from_random_bytes(bytes).into_uuid()
+        };
+        let launched = self
+            .host
+            .launch(&session.key, &launch, None)
+            .await
+            .map_err(|reply| format!("relaunch refused: {reply}"))?;
+        session.host = Some(launched.session);
+        session.launches += 1;
+        Ok(())
+    }
+
+    async fn observe_inner(&self, session_ref: &str) -> Result<(), Error> {
+        let Some(mut session) = self
+            .store
+            .read(session_ref, |tx| tx.session::<SessionRecord>())?
+        else {
+            return Ok(());
+        };
+        if session.expired_at.is_some() {
+            return Ok(());
+        }
+        let Some(host) = session.host.clone() else {
+            return Ok(());
+        };
+        let mut state = self.host.state(&session.key, &host.id).await;
+        if matches!(
+            state,
+            Err(thalamus_harness::read_surface::ReadError::NotAdmitted)
+        ) && self.relaunch(session_ref, &mut session).await.is_ok()
+        {
+            let host = session.host.clone().expect("relaunch sets the host");
+            state = self.host.state(&session.key, &host.id).await;
+        }
+        let host = session.host.clone().expect("host checked above");
+        let state = match state {
+            Ok((state, _)) => state,
+            Err(thalamus_harness::read_surface::ReadError::NotAdmitted) => host::HostState::Ended,
+            Err(_) => host::HostState::Unknown,
+        };
+        let mut sends: Vec<SendRecord> = self.store.read(session_ref, |tx| tx.sends())?;
+        let mut runs: Vec<RunRecord> = self.store.read(session_ref, |tx| tx.runs())?;
+        let mut events = Vec::new();
+        let mut changed_sends = Vec::new();
+        let mut changed_runs = BTreeSet::new();
+        let now = self.now();
+        for (index, send) in sends.iter_mut().enumerate() {
+            if send.lineage != session.lineage || send.state != SendState::Accepted {
+                continue;
+            }
+            if send
+                .delivered
+                .as_ref()
+                .is_some_and(|d| d.is_delivered() || d.r#as == "unknown")
+            {
+                continue;
+            }
+            let receipt = self
+                .ledger
+                .lock()
+                .map_err(|_| "ledger mutex poisoned")?
+                .record(&DeliveryId(send.delivery_id.clone()))?;
+            let receipt = match receipt {
+                Some(receipt) => receipt,
+                None => {
+                    // Accepted but never handed over: the runner died between its record
+                    // and the handoff. Hand it over now.
+                    if let Some(request) = send
+                        .prompt
+                        .as_deref()
+                        .and_then(|p| Self::delivery_request(&session, send, p))
+                    {
+                        let _ = self.host.deliver(&session.key, request).await;
+                    }
+                    continue;
+                }
+            };
+            if send.prompt.take().is_some() {
+                changed_sends.push(index);
+            }
+            // A queued send waits in the ledger while a turn runs; offer it again once
+            // the host is idle. The ledger keeps the handoff idempotent.
+            if receipt.state == ReceiptState::Accepted && state == host::HostState::Idle {
+                let _ = self
+                    .host
+                    .deliver(&session.key, receipt.request.clone())
+                    .await;
+            }
+            let receipt = self
+                .ledger
+                .lock()
+                .map_err(|_| "ledger mutex poisoned")?
+                .record(&DeliveryId(send.delivery_id.clone()))?
+                .unwrap_or(receipt);
+            let starts_run = runs
+                .iter()
+                .any(|r| r.run_id == send.run_id && r.send_id == send.send_id);
+            let message = receipt
+                .host_metadata
+                .as_ref()
+                .map(|m| m.message_id.0.clone());
+            if let Some(delivered) =
+                delivered_for(send, starts_run, &receipt.state, message.as_deref())
+            {
+                send.delivered = Some(delivered.clone());
+                if !changed_sends.contains(&index) {
+                    changed_sends.push(index);
+                }
+                events.push(json!({"event": "delivered", "send_id": send.send_id, "as": delivered.r#as, "ref": delivered.r#ref}));
+            }
+            if let Some(run) = runs
+                .iter_mut()
+                .find(|r| r.run_id == send.run_id && r.send_id == send.send_id)
+            {
+                if run.state == "pending" {
+                    match &receipt.state {
+                        ReceiptState::Landed { .. } => {
+                            run.state = "active".into();
+                            run.start_message = message.clone();
+                            run.started_at = Some(now);
+                            changed_runs.insert(run.run_id.clone());
+                            events.push(json!({"event": "run_started", "run_id": run.run_id}));
+                        }
+                        ReceiptState::NotSent { .. } | ReceiptState::OutcomeUnknown => {
+                            run.state = "interrupted".into();
+                            run.reason = Some("not_sent".into());
+                            run.ended_at = Some(now);
+                            changed_runs.insert(run.run_id.clone());
+                            events.push(json!({"event": "run_ended", "run_id": run.run_id, "state": run.state, "reason": run.reason}));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let rows = if state == host::HostState::Ended {
+            None
+        } else {
+            self.host
+                .rows(&session.key, &host.id)
+                .await
+                .ok()
+                .map(parse_rows)
+        };
+        if let Some(rows) = &rows {
+            for (ordinal, row) in rows.iter().enumerate().skip(session.observed_rows as usize) {
+                events.push(json!({"event": "message", "ordinal": ordinal, "mid": row.id, "role": row.role}));
+            }
+            if rows.len() as u64 != session.observed_rows {
+                session.observed_rows = rows.len() as u64;
+            }
+        }
+        // Decide which active runs have ended, from the host's own rows.
+        let messages = {
+            let ledger = self.ledger.lock().map_err(|_| "ledger mutex poisoned")?;
+            let mut messages = BTreeMap::new();
+            for send in sends.iter().filter(|s| s.lineage == session.lineage) {
+                if let Ok(Some(receipt)) = ledger.record(&DeliveryId(send.delivery_id.clone())) {
+                    if let Some(metadata) = receipt.host_metadata {
+                        messages.insert(metadata.message_id.0, send.run_id.clone());
+                    }
+                }
+            }
+            messages
+        };
+        let attribution = rows.as_ref().map(|rows| attribute(rows, &messages));
+        let starts: Vec<(String, usize)> = match (&rows, &attribution) {
+            (Some(rows), Some(_)) => runs
+                .iter()
+                .filter_map(|r| {
+                    let id = r.start_message.as_ref()?;
+                    rows.iter()
+                        .position(|row| &row.id == id)
+                        .map(|i| (r.run_id.clone(), i))
+                })
+                .collect(),
+            _ => vec![],
+        };
+        for run in runs
+            .iter_mut()
+            .filter(|r| r.lineage == session.lineage && r.state == "active")
+        {
+            let ended = if state == host::HostState::Ended {
+                Some((
+                    if run.cancel_requested {
+                        "cancelled"
+                    } else {
+                        "interrupted"
+                    }
+                    .to_owned(),
+                    None,
+                ))
+            } else if let (Some(rows), Some(attribution)) = (&rows, &attribution) {
+                let start = starts
+                    .iter()
+                    .find(|(id, _)| *id == run.run_id)
+                    .map(|(_, i)| *i);
+                let later_started =
+                    start.is_some_and(|s| starts.iter().any(|(id, i)| *id != run.run_id && *i > s));
+                let mine: Vec<&super::read::Row> = rows
+                    .iter()
+                    .zip(attribution)
+                    .filter(|(_, a)| a.as_deref() == Some(run.run_id.as_str()))
+                    .map(|(r, _)| r)
+                    .collect();
+                match outcome(&mine, run.cancel_requested) {
+                    Some(found) if state == host::HostState::Idle || later_started => Some(found),
+                    None if later_started => Some(("interrupted".to_owned(), None)),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some((terminal, error)) = ended {
+                // A run a caller cancelled ends `cancelled` even when the host reports
+                // the abort as a failure; one that completed first stays completed.
+                let terminal = if run.cancel_requested && terminal != "completed" {
+                    "cancelled".to_owned()
+                } else {
+                    terminal
+                };
+                run.state = terminal;
+                run.error = error.map(|e| serde_json::to_value(e).expect("run error is JSON"));
+                run.ended_at = Some(now);
+                changed_runs.insert(run.run_id.clone());
+                session.last_activity = now;
+                events
+                    .push(json!({"event": "run_ended", "run_id": run.run_id, "state": run.state}));
+            }
+        }
+        if events.is_empty() && changed_sends.is_empty() && changed_runs.is_empty() {
+            let unchanged = self
+                .store
+                .read(session_ref, |tx| tx.session::<SessionRecord>())?;
+            if unchanged.as_ref().is_some_and(|u| {
+                u.observed_rows == session.observed_rows && u.launches == session.launches
+            }) {
+                return Ok(());
+            }
+        }
+        self.store.write(session_ref, |tx| {
+            tx.put_session(&session, now)?;
+            for index in &changed_sends {
+                tx.put_send(&sends[*index].send_id, &sends[*index])?;
+            }
+            for run in runs.iter().filter(|r| changed_runs.contains(&r.run_id)) {
+                tx.put_run(&run.run_id, run)?;
+            }
+            for event in events {
+                tx.event(event);
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// When the lineage expires: wall-clock last activity plus its retention, and never
+    /// while a run has not ended. `None` while it has not expired.
+    pub(super) fn expiry(&self, session: &SessionRecord) -> Option<u64> {
+        let seconds = session.retention?;
+        let session_ref = self.session_ref_of(session);
+        let runs: Vec<RunRecord> = self.store.read(&session_ref, |tx| tx.runs()).ok()?;
+        if runs.iter().any(|r| {
+            r.lineage == session.lineage && matches!(r.state.as_str(), "pending" | "active")
+        }) {
+            return None;
+        }
+        let at = session
+            .last_activity
+            .saturating_add(seconds.saturating_mul(1000));
+        (self.now() >= at).then_some(at)
+    }
+
+    /// Tombstone an expired lineage, then delete its transcript and every runner-held
+    /// copy. The tombstone is written first and survives, so a crash mid-deletion is
+    /// finished by the watcher and expiry stays distinguishable from a session never
+    /// written.
+    pub(super) async fn expire(
+        &self,
+        session_ref: &str,
+        mut session: SessionRecord,
+    ) -> Result<(), Error> {
+        let expired_at = session
+            .expired_at
+            .or_else(|| self.expiry(&session))
+            .unwrap_or_else(|| self.now());
+        if session.expired_at.is_none() {
+            session.expired_at = Some(expired_at);
+            // Expiry deletes the session's content. The system text frozen into the
+            // launch when the session was admitted (`launch.bootstrap`) is content too,
+            // so it goes with the prompts.
+            session.launch.bootstrap = Default::default();
+            let now = self.now();
+            self.store.write(session_ref, |tx| {
+                tx.tombstone(&session.lineage, expired_at)?;
+                tx.put_session(&session, now)?;
+                let mut sends: Vec<SendRecord> = tx.sends()?;
+                for send in sends.iter_mut().filter(|s| s.prompt.is_some()) {
+                    send.prompt = None;
+                    tx.put_send(&send.send_id.clone(), send)?;
+                }
+                tx.erase_content()?;
+                Ok(())
+            })?;
+        }
+        if self
+            .store
+            .tombstone(session_ref, &session.lineage)?
+            .is_some_and(|(_, deleted)| deleted)
+        {
+            return Ok(());
+        }
+        let deleted = match &session.host {
+            Some(host) => self.host.delete(&session.key, &host.id).await,
+            None => true,
+        };
+        if deleted {
+            self.store
+                .write(session_ref, |tx| tx.tombstone_deleted(&session.lineage))?;
+        }
+        Ok(())
+    }
+
+    /// One pass over every session: refresh the ones with work outstanding, and expire
+    /// or finish deleting the ones past their retention.
+    pub async fn sweep(&self) {
+        let Ok(refs) = self.store.session_refs() else {
+            return;
+        };
+        for session_ref in refs {
+            let _guard = self.lock(&session_ref).await;
+            let Ok(Some(session)) = self.session(&session_ref) else {
+                continue;
+            };
+            if session.expired_at.is_some() || self.expiry(&session).is_some() {
+                let _ = self.expire(&session_ref, session).await;
+                continue;
+            }
+            let outstanding = self
+                .store
+                .read(&session_ref, |tx| {
+                    let runs: Vec<RunRecord> = tx.runs()?;
+                    let sends: Vec<SendRecord> = tx.sends()?;
+                    Ok(runs
+                        .iter()
+                        .any(|r| r.lineage == session.lineage && !r.terminal())
+                        || sends.iter().any(|s| {
+                            s.lineage == session.lineage
+                                && s.state == SendState::Accepted
+                                && s.delivered.is_none()
+                        }))
+                })
+                .unwrap_or(false);
+            if outstanding {
+                self.observe_locked(&session_ref).await;
+            }
+        }
+    }
+
+    /// Run [`Runner::sweep`] whenever a receipt changes, and at least every second.
+    pub fn spawn_watcher(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        let runner = Arc::downgrade(self);
+        let wake = self.wake.clone();
+        tokio::spawn(async move {
+            loop {
+                let _ = tokio::time::timeout(WATCH_INTERVAL, wake.notified()).await;
+                let Some(runner) = runner.upgrade() else {
+                    return;
+                };
+                runner.sweep().await;
+            }
+        })
+    }
+
+    /// Start a subscription on the bound session. `from` is `"start"`, `"live"` (the
+    /// default), or a `head` cursor returned by an earlier read page or event.
+    pub fn subscribe(&self, binding: &Binding, params: &Value) -> Result<Subscription, Refusal> {
+        if let Some(name) = params
+            .as_object()
+            .and_then(|p| p.keys().find(|k| k.as_str() != "from"))
+        {
+            return Err(Refusal::invalid(name.clone()));
+        }
+        let from = match params.get("from") {
+            None | Some(Value::Null) => SubscribeFrom::Live,
+            Some(value) => {
+                serde_json::from_value(value.clone()).map_err(|_| Refusal::invalid("from"))?
+            }
+        };
+        let session_ref = binding.session_ref();
+        if let Some(session) = self.session(&session_ref)? {
+            if let Some(at) = session.expired_at {
+                return Err(Refusal::expired(at));
+            }
+        }
+        // Register on the change signal before the position is read, so an append that
+        // commits in between is still signalled to this subscription.
+        let changes = self.store.changes(&session_ref);
+        let last = self.store.last_cursor(&session_ref)?;
+        let after = match from {
+            SubscribeFrom::Start => None,
+            SubscribeFrom::Live => last,
+            SubscribeFrom::After(head) => {
+                let cursor: Cursor = serde_json::from_value(Value::Object(head))
+                    .map_err(|_| Refusal::invalid("from"))?;
+                // A position this stream never reached is not one to continue from.
+                if last.is_none_or(|last| cursor > last) {
+                    return Err(Refusal::invalid("from"));
+                }
+                Some(cursor)
+            }
+        };
+        Ok(Subscription {
+            session_ref,
+            after,
+            changes,
+        })
+    }
+
+    /// Wait for the next durable events after the subscription's position and return
+    /// them as stream events.
+    ///
+    /// It reads the log, and when nothing is new it sleeps on the session's change
+    /// signal with no timer: every append to this log goes through `Store::write` in this
+    /// process, which signals after its commit, so there is no signal to lose and an idle
+    /// subscription makes no reads at all. The signal is marked seen before each read, so
+    /// an append committed between the read and the wait wakes the wait at once.
+    pub async fn next_events(&self, subscription: &mut Subscription) -> Result<Vec<Value>, Error> {
+        loop {
+            subscription.changes.borrow_and_update();
+            let events = self.poll(subscription)?;
+            if !events.is_empty() {
+                return Ok(events);
+            }
+            if subscription.changes.changed().await.is_err() {
+                return Err("the session's change signal closed".into());
+            }
+        }
+    }
+
+    /// How many times the event log has been read, for tests that prove an idle
+    /// subscription costs nothing.
+    #[cfg(test)]
+    pub(crate) fn event_reads(&self) -> u64 {
+        self.store.event_reads()
+    }
+
+    /// Return the durable events after the subscription's position as stream events, and
+    /// move the position past them.
+    pub fn poll(&self, subscription: &mut Subscription) -> Result<Vec<Value>, Error> {
+        let events = self.store.events_after(
+            &subscription.session_ref,
+            subscription.after,
+            SUBSCRIBE_BATCH,
+        )?;
+        Ok(events
+            .into_iter()
+            .map(|(cursor, mut event)| {
+                subscription.after = Some(cursor);
+                if let Some(object) = event.as_object_mut() {
+                    object.insert("kind".into(), json!(kinds::CONTROL));
+                    object.insert("cursor".into(), Value::Object(cursor.to_head()));
+                }
+                event
+            })
+            .collect())
+    }
+}
+
+use std::collections::BTreeSet;

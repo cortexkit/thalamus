@@ -1,0 +1,341 @@
+//! The runner's durable records, in the `harness_runner` namespace of the module store.
+//!
+//! Every record is a JSON document validated by its Rust type before it is written. A
+//! write that also appends stream events does both in one transaction, so a subscriber
+//! never sees an event whose state change was lost, or a state change without its event.
+//!
+//! Each session's event log also has a change signal: a `watch` channel the writer bumps
+//! after a transaction that appended events has committed. A subscription waits on it
+//! instead of polling the store, so an idle session costs no reads at all.
+use super::{Cursor, Error};
+use cortexkit_store::SqliteStore;
+use rusqlite::{params, OptionalExtension, Transaction};
+use serde::{de::DeserializeOwned, Serialize};
+use serde_json::Value;
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+};
+use tokio::sync::watch;
+
+#[derive(Clone)]
+pub(crate) struct Store {
+    db: Arc<SqliteStore>,
+    /// Per session: a counter bumped after each committed write that appended events.
+    signals: Arc<Mutex<HashMap<String, watch::Sender<u64>>>>,
+    /// How many times the event log was read, so tests can prove an idle subscription
+    /// costs nothing.
+    event_reads: Arc<AtomicU64>,
+}
+
+pub(crate) struct Tx<'a> {
+    tx: &'a Transaction<'a>,
+    session_ref: &'a str,
+    events: Vec<Value>,
+}
+
+fn encode<T: Serialize>(value: &T) -> rusqlite::Result<String> {
+    serde_json::to_string(value).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
+}
+fn decode<T: DeserializeOwned>(text: &str) -> rusqlite::Result<T> {
+    // A record this build cannot read came from a newer writer; it is refused by name
+    // rather than skipped or treated as corruption.
+    serde_json::from_str(text).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(
+            0,
+            rusqlite::types::Type::Text,
+            format!("runner record from a newer writer: {e}").into(),
+        )
+    })
+}
+
+impl Tx<'_> {
+    pub fn session<T: DeserializeOwned>(&self) -> rusqlite::Result<Option<T>> {
+        self.tx
+            .query_row(
+                "SELECT record FROM harness_runner_session WHERE session_ref=?1",
+                [self.session_ref],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .map(|t| decode(&t))
+            .transpose()
+    }
+    pub fn put_session<T: Serialize>(&self, record: &T, now: u64) -> rusqlite::Result<()> {
+        self.tx.execute(
+            "INSERT INTO harness_runner_session(session_ref,record,updated_at) VALUES (?1,?2,?3)
+             ON CONFLICT(session_ref) DO UPDATE SET record=excluded.record, updated_at=excluded.updated_at",
+            params![self.session_ref, encode(record)?, now as i64],
+        )?;
+        Ok(())
+    }
+    pub fn send<T: DeserializeOwned>(&self, send_id: &str) -> rusqlite::Result<Option<T>> {
+        self.tx
+            .query_row(
+                "SELECT record FROM harness_runner_send WHERE session_ref=?1 AND send_id=?2",
+                [self.session_ref, send_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .map(|t| decode(&t))
+            .transpose()
+    }
+    pub fn put_send<T: Serialize>(&self, send_id: &str, record: &T) -> rusqlite::Result<()> {
+        let seq: i64 = self.tx.query_row(
+            "SELECT COALESCE((SELECT seq FROM harness_runner_send WHERE session_ref=?1 AND send_id=?2),
+                    (SELECT COALESCE(MAX(seq),0)+1 FROM harness_runner_send WHERE session_ref=?1))",
+            [self.session_ref, send_id],
+            |r| r.get(0),
+        )?;
+        self.tx.execute(
+            "INSERT INTO harness_runner_send(session_ref,send_id,seq,record) VALUES (?1,?2,?3,?4)
+             ON CONFLICT(session_ref,send_id) DO UPDATE SET record=excluded.record",
+            params![self.session_ref, send_id, seq, encode(record)?],
+        )?;
+        Ok(())
+    }
+    pub fn sends<T: DeserializeOwned>(&self) -> rusqlite::Result<Vec<T>> {
+        rows(
+            self.tx,
+            "SELECT record FROM harness_runner_send WHERE session_ref=?1 ORDER BY seq",
+            self.session_ref,
+        )
+    }
+    pub fn run<T: DeserializeOwned>(&self, run_id: &str) -> rusqlite::Result<Option<T>> {
+        self.tx
+            .query_row(
+                "SELECT record FROM harness_runner_run WHERE session_ref=?1 AND run_id=?2",
+                [self.session_ref, run_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .map(|t| decode(&t))
+            .transpose()
+    }
+    pub fn put_run<T: Serialize>(&self, run_id: &str, record: &T) -> rusqlite::Result<()> {
+        let seq: i64 = self.tx.query_row(
+            "SELECT COALESCE((SELECT seq FROM harness_runner_run WHERE session_ref=?1 AND run_id=?2),
+                    (SELECT COALESCE(MAX(seq),0)+1 FROM harness_runner_run WHERE session_ref=?1))",
+            [self.session_ref, run_id],
+            |r| r.get(0),
+        )?;
+        self.tx.execute(
+            "INSERT INTO harness_runner_run(session_ref,run_id,seq,record) VALUES (?1,?2,?3,?4)
+             ON CONFLICT(session_ref,run_id) DO UPDATE SET record=excluded.record",
+            params![self.session_ref, run_id, seq, encode(record)?],
+        )?;
+        Ok(())
+    }
+    pub fn runs<T: DeserializeOwned>(&self) -> rusqlite::Result<Vec<T>> {
+        rows(
+            self.tx,
+            "SELECT record FROM harness_runner_run WHERE session_ref=?1 ORDER BY seq",
+            self.session_ref,
+        )
+    }
+    pub fn adopt<T: DeserializeOwned>(&self, send_id: &str) -> rusqlite::Result<Option<T>> {
+        self.tx
+            .query_row(
+                "SELECT record FROM harness_runner_adopt WHERE session_ref=?1 AND send_id=?2",
+                [self.session_ref, send_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .map(|t| decode(&t))
+            .transpose()
+    }
+    pub fn put_adopt<T: Serialize>(&self, send_id: &str, record: &T) -> rusqlite::Result<()> {
+        self.tx.execute(
+            "INSERT INTO harness_runner_adopt(session_ref,send_id,record) VALUES (?1,?2,?3)",
+            params![self.session_ref, send_id, encode(record)?],
+        )?;
+        Ok(())
+    }
+    /// Queue a durable stream event; it is written with the rest of this transaction.
+    pub fn event(&mut self, event: Value) {
+        self.events.push(event);
+    }
+    pub fn tombstone(&self, lineage: &str, expired_at: u64) -> rusqlite::Result<()> {
+        self.tx.execute(
+            "INSERT OR IGNORE INTO harness_runner_tombstone(session_ref,lineage,expired_at) VALUES (?1,?2,?3)",
+            params![self.session_ref, lineage, expired_at as i64],
+        )?;
+        Ok(())
+    }
+    pub fn tombstone_deleted(&self, lineage: &str) -> rusqlite::Result<()> {
+        self.tx.execute(
+            "UPDATE harness_runner_tombstone SET deleted=1 WHERE session_ref=?1 AND lineage=?2",
+            params![self.session_ref, lineage],
+        )?;
+        Ok(())
+    }
+    /// Remove every run and the stream of a lineage being deleted at expiry. Send and
+    /// adoption records hold only ids and digests, which the contract lets a runner keep.
+    pub fn erase_content(&self) -> rusqlite::Result<()> {
+        self.tx.execute(
+            "DELETE FROM harness_runner_run WHERE session_ref=?1",
+            [self.session_ref],
+        )?;
+        Ok(())
+    }
+    /// Append the queued events. True when there were any, so the caller signals the
+    /// session's subscribers once the transaction has committed.
+    fn flush(self) -> rusqlite::Result<bool> {
+        if self.events.is_empty() {
+            return Ok(false);
+        }
+        let wal_seq: i64 = self.tx.query_row(
+            "SELECT COALESCE(MAX(wal_seq),0)+1 FROM harness_runner_event WHERE session_ref=?1",
+            [self.session_ref],
+            |r| r.get(0),
+        )?;
+        for (index, event) in self.events.iter().enumerate() {
+            self.tx.execute(
+                "INSERT INTO harness_runner_event(session_ref,wal_seq,sub_index,event) VALUES (?1,?2,?3,?4)",
+                params![self.session_ref, wal_seq, index as i64, encode(event)?],
+            )?;
+        }
+        Ok(true)
+    }
+}
+
+fn rows<T: DeserializeOwned>(
+    tx: &Transaction<'_>,
+    sql: &str,
+    key: &str,
+) -> rusqlite::Result<Vec<T>> {
+    let mut query = tx.prepare(sql)?;
+    let texts = query
+        .query_map([key], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    texts.iter().map(|t| decode(t)).collect()
+}
+
+impl Store {
+    pub fn open(store: Arc<SqliteStore>) -> Result<Self, Error> {
+        thalamus_harness::ledger::llm_runner::enable(&store)?;
+        Ok(Self {
+            db: store,
+            signals: Arc::default(),
+            event_reads: Arc::default(),
+        })
+    }
+    fn sender(&self, session_ref: &str) -> watch::Sender<u64> {
+        self.signals
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(session_ref.to_owned())
+            .or_insert_with(|| watch::channel(0).0)
+            .clone()
+    }
+    /// A receiver of `session_ref`'s change signal. It sees every bump made after it was
+    /// created, so a reader that subscribes before reading never misses an append.
+    pub fn changes(&self, session_ref: &str) -> watch::Receiver<u64> {
+        self.sender(session_ref).subscribe()
+    }
+    #[cfg(test)]
+    pub fn event_reads(&self) -> u64 {
+        self.event_reads.load(Ordering::SeqCst)
+    }
+    /// Run `f` in one immediate transaction on `session_ref`'s records. The events it
+    /// queues are appended before the commit.
+    pub fn write<T>(
+        &self,
+        session_ref: &str,
+        f: impl FnOnce(&mut Tx<'_>) -> rusqlite::Result<T>,
+    ) -> Result<T, Error> {
+        let (value, appended) = self.db.with_conn_fenced(|tx| {
+            let mut handle = Tx {
+                tx,
+                session_ref,
+                events: Vec::new(),
+            };
+            let value = f(&mut handle)?;
+            let appended = handle.flush()?;
+            Ok((value, appended))
+        })?;
+        // `with_conn_fenced` has committed by the time it returns, so a woken subscriber
+        // reads the events this write appended.
+        if appended {
+            self.sender(session_ref)
+                .send_modify(|n| *n = n.wrapping_add(1));
+        }
+        Ok(value)
+    }
+    /// A read in one transaction, so the records it sees come from one snapshot.
+    pub fn read<T>(
+        &self,
+        session_ref: &str,
+        f: impl FnOnce(&mut Tx<'_>) -> rusqlite::Result<T>,
+    ) -> Result<T, Error> {
+        self.write(session_ref, f)
+    }
+    pub fn last_cursor(&self, session_ref: &str) -> Result<Option<Cursor>, Error> {
+        Ok(self.db.with_conn(|c| {
+            c.query_row(
+                "SELECT wal_seq, sub_index FROM harness_runner_event WHERE session_ref=?1 ORDER BY wal_seq DESC, sub_index DESC LIMIT 1",
+                [session_ref],
+                |r| Ok(Cursor { wal_seq: r.get::<_, i64>(0)? as u64, sub_index: r.get::<_, i64>(1)? as u64 }),
+            )
+            .optional()
+        })?)
+    }
+    /// Durable events strictly after `after` (from the first event when `None`), at most
+    /// `limit` of them, in stream order.
+    pub fn events_after(
+        &self,
+        session_ref: &str,
+        after: Option<Cursor>,
+        limit: usize,
+    ) -> Result<Vec<(Cursor, Value)>, Error> {
+        let (wal, sub) = after.map_or((0, -1), |c| (c.wal_seq as i64, c.sub_index as i64));
+        self.event_reads.fetch_add(1, Ordering::SeqCst);
+        Ok(self.db.with_conn(|c| {
+            let mut query = c.prepare(
+                "SELECT wal_seq, sub_index, event FROM harness_runner_event WHERE session_ref=?1 AND (wal_seq > ?2 OR (wal_seq = ?2 AND sub_index > ?3)) ORDER BY wal_seq, sub_index LIMIT ?4",
+            )?;
+            let rows = query
+                .query_map(params![session_ref, wal, sub, limit as i64], |r| {
+                    Ok((
+                        Cursor {
+                            wal_seq: r.get::<_, i64>(0)? as u64,
+                            sub_index: r.get::<_, i64>(1)? as u64,
+                        },
+                        r.get::<_, String>(2)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows.into_iter()
+                .map(|(cursor, text)| Ok((cursor, decode(&text)?)))
+                .collect()
+        })?)
+    }
+    pub fn session_refs(&self) -> Result<Vec<String>, Error> {
+        Ok(self.db.with_conn(|c| {
+            let mut query =
+                c.prepare("SELECT session_ref FROM harness_runner_session ORDER BY session_ref")?;
+            let refs = query
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(refs)
+        })?)
+    }
+    /// The expiry tombstone of `lineage`, as `(expired_at_ms, deleted)`.
+    pub fn tombstone(
+        &self,
+        session_ref: &str,
+        lineage: &str,
+    ) -> Result<Option<(u64, bool)>, Error> {
+        Ok(self.db.with_conn(|c| {
+            c.query_row(
+                "SELECT expired_at, deleted FROM harness_runner_tombstone WHERE session_ref=?1 AND lineage=?2",
+                [session_ref, lineage],
+                |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? != 0)),
+            )
+            .optional()
+        })?)
+    }
+}

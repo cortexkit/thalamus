@@ -1,0 +1,935 @@
+//! `session.send` (admission and the three delivery modes), `session.adopt`,
+//! `session.retract` and `run.cancel`.
+use super::*;
+use crate::management::{Bootstrap, OpenModel, SessionScope};
+use cortexkit_role_llm_runner::{
+    adopt::{check_drift, AdoptReply, AdoptRequest},
+    describe::Retention,
+    retract::RetractRequest,
+    run::RunCancelRequest,
+    send::{delivered_as, SendReply},
+};
+use cortexkit_role_tool_provider::catalog::composition_digest;
+use sha2::{Digest, Sha256};
+use thalamus_harness::{
+    contract::{DeliveryClass, DeliveryId, DeliveryOrigin},
+    ledger::{
+        DeliveryCaller, DeliveryRequest, HoldLimit, LedgerError, LedgerRefusal, NotSentReason,
+        ReceiptState,
+    },
+};
+
+/// Per-send members this runner cannot honour yet. Each is refused
+/// `invalid_params` naming it, before anything is written, so the owner strips it by
+/// capability rather than have it silently ignored.
+pub(crate) const REFUSED_FIELDS: &[&str] = &[
+    "budget",
+    "stop_when",
+    "tool_choice",
+    "finalize_at_tool_calls",
+    "finalize_text",
+    "generation",
+    "keep_warm",
+    "cache",
+    "prompt_blocks",
+    "one_shot",
+    "auth",
+    "on_restart",
+    "structured_output",
+    "tools",
+    "context_management",
+];
+/// Members frozen at admission that a later send must repeat exactly or omit.
+const FROZEN_FIELDS: &[&str] = &[
+    "model",
+    "system",
+    "agent",
+    "permissions",
+    "disabled_builtins",
+];
+/// How long a queued send may wait behind a running turn before the host gives it up:
+/// 7 days. A queued send is meant to wait for the turn to end, and a turn can run for
+/// hours, so the limit sits far beyond any real turn instead of a few minutes.
+const QUEUE_HOLD_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+
+/// The canonical (JCS) digest of one send member, named `name`. Members are plain JSON
+/// from the wire, so canonicalizing them does not fail in practice. If it ever does, the
+/// send is refused naming the member: replays are matched by these digests, and hashing
+/// some members another way would let one send take two identities.
+fn digest(name: &str, value: &Value) -> Result<String, Refusal> {
+    composition_digest(value).map_err(|_| Refusal::invalid(name.to_owned()))
+}
+
+/// The digest of every member that makes up a send's identity. `delivery` is part of it,
+/// with an absent value meaning `queue`.
+fn field_digests(object: &Map<String, Value>) -> Result<BTreeMap<String, String>, Refusal> {
+    let mut fields = BTreeMap::new();
+    for (name, value) in object
+        .iter()
+        .filter(|(k, v)| k.as_str() != "send_id" && !v.is_null())
+    {
+        fields.insert(name.clone(), digest(name, value)?);
+    }
+    if !fields.contains_key("delivery") {
+        fields.insert("delivery".into(), digest("delivery", &json!("queue"))?);
+    }
+    Ok(fields)
+}
+
+/// The first member, by name, whose digest differs between two sends.
+fn reused_field(old: &BTreeMap<String, String>, new: &BTreeMap<String, String>) -> Option<String> {
+    old.keys()
+        .chain(new.keys())
+        .filter(|k| old.get(*k) != new.get(*k))
+        .min()
+        .cloned()
+}
+
+fn short(text: &str) -> String {
+    format!("{:x}", Sha256::digest(text.as_bytes()))[..24].to_owned()
+}
+
+/// A stable UUID for a launch, so a retried launch replays the manager's open record.
+fn launch_id(session_ref: &str, lineage_no: u64, launch: u64) -> uuid::Uuid {
+    let digest = Sha256::digest(format!("{session_ref}:{lineage_no}:{launch}"));
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    uuid::Builder::from_random_bytes(bytes).into_uuid()
+}
+
+/// The send's `model` as the host's model and its optional variant.
+fn parse_model(value: Option<&Value>) -> Result<(Option<OpenModel>, Option<String>), Refusal> {
+    let Some(value) = value.filter(|v| !v.is_null()) else {
+        return Ok((None, None));
+    };
+    let object = value.as_object().ok_or_else(|| Refusal::invalid("model"))?;
+    if let Some(name) = object
+        .keys()
+        .find(|k| !matches!(k.as_str(), "provider" | "model" | "variant"))
+    {
+        return Err(Refusal::invalid(format!("model.{name}")));
+    }
+    let text = |name: &str| {
+        object
+            .get(name)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| Refusal::invalid(format!("model.{name}")))
+    };
+    let variant = if object.contains_key("variant") {
+        Some(text("variant")?)
+    } else {
+        None
+    };
+    let model = OpenModel {
+        provider: text("provider")?,
+        id: text("model")?,
+    };
+    Ok((Some(model), variant))
+}
+
+fn bootstrap(object: &Map<String, Value>) -> Result<Bootstrap, Refusal> {
+    let mut bootstrap = Bootstrap::default();
+    for name in ["system", "agent", "permissions", "disabled_builtins"] {
+        let Some(value) = object.get(name).filter(|v| !v.is_null()) else {
+            continue;
+        };
+        let one: Bootstrap =
+            serde_json::from_value(json!({ name: value })).map_err(|_| Refusal::invalid(name))?;
+        match name {
+            "system" => bootstrap.system = one.system,
+            "agent" => bootstrap.agent = one.agent,
+            "permissions" => bootstrap.permissions = one.permissions,
+            _ => bootstrap.disabled_builtins = one.disabled_builtins,
+        }
+    }
+    if bootstrap.permissions.as_ref().is_some_and(|p| !p.valid()) {
+        return Err(Refusal::invalid("permissions"));
+    }
+    if bootstrap
+        .agent
+        .as_ref()
+        .is_some_and(|a| !matches!(a.as_str(), "build" | "plan"))
+    {
+        return Err(Refusal::invalid("agent"));
+    }
+    Ok(bootstrap)
+}
+
+/// Map a manager open refusal onto the role's codes.
+fn launch_refusal(reply: Value, offered: &[(String, Vec<String>)]) -> Refusal {
+    let error = reply["error"].as_str().unwrap_or("transient").to_owned();
+    match error.as_str() {
+        "native_catalog_unavailable" => Refusal::new(
+            errors::FETCH_UNAVAILABLE,
+            "a plan provider's catalog was unavailable at launch",
+            Some(json!({"provider": reply["module_id"], "reason": "timeout"})),
+        ),
+        "native_preset_invalid" => Refusal::new(
+            errors::FETCH_UNAVAILABLE,
+            "a plan provider refused its preset",
+            Some(
+                json!({"provider": reply["module_id"], "reason": "refused", "provider_code": "invalid_request"}),
+            ),
+        ),
+        "native_tool_name_collision" => {
+            let name = reply["name"].as_str().unwrap_or_default();
+            let providers: Vec<&String> = offered
+                .iter()
+                .filter(|(_, names)| names.iter().any(|n| n == name))
+                .map(|(p, _)| p)
+                .collect();
+            Refusal::new(
+                errors::TOOL_NAME_COLLISION,
+                "plan tools share a model-facing name",
+                Some(json!({"name": name, "providers": providers})),
+            )
+        }
+        "bootstrap_unsupported" | "bootstrap_invalid" => {
+            Refusal::invalid(reply["field"].as_str().unwrap_or("system"))
+        }
+        "host_unavailable" | "transport_unavailable" | "host_lost" | "session_gone" => {
+            Refusal::transient("the private host could not start")
+        }
+        _ => Refusal::new(&error, "the private host refused the session", Some(reply)),
+    }
+}
+
+impl Runner {
+    pub(super) fn submission_id(send: &SendRecord) -> String {
+        send.send_id.clone()
+    }
+
+    /// The reply to a send, from the records as they stand now: the state of its run,
+    /// and its delivery receipt, which only moves forward.
+    pub(super) fn reply_for(
+        &self,
+        session: &SessionRecord,
+        send: &SendRecord,
+        run: Option<&RunRecord>,
+    ) -> Value {
+        let mut reply = match run {
+            Some(run) if run.state == "pending" => {
+                SendReply::new(cortexkit_role_llm_runner::send::states::PENDING)
+                    .with_submission_id(Self::submission_id(send))
+            }
+            Some(run) if run.terminal() => {
+                SendReply::new(cortexkit_role_llm_runner::send::states::FINISHED)
+                    .with_run_id(&run.run_id)
+            }
+            Some(run) => SendReply::new(cortexkit_role_llm_runner::send::states::ACTIVE)
+                .with_run_id(&run.run_id),
+            None => SendReply::new(cortexkit_role_llm_runner::send::states::FINISHED),
+        };
+        if let Some(delivered) = &send.delivered {
+            reply = reply.with_delivered(delivered.clone());
+        }
+        if send.first {
+            reply = reply.with_baseline(session.baseline.clone());
+        }
+        serde_json::to_value(reply).expect("send reply is JSON")
+    }
+
+    pub(super) fn delivery_request(
+        session: &SessionRecord,
+        send: &SendRecord,
+        prompt: &str,
+    ) -> Option<DeliveryRequest> {
+        let host = session.host.as_ref()?;
+        Some(DeliveryRequest {
+            delivery_id: DeliveryId(send.delivery_id.clone()),
+            session: host.id.clone(),
+            class: if send.delivery == "steer" {
+                DeliveryClass::Steer
+            } else {
+                DeliveryClass::Queue
+            },
+            origin: DeliveryOrigin::Person,
+            text: prompt.to_owned(),
+            caller: DeliveryCaller::Core,
+            hold_limit: Some(HoldLimit(QUEUE_HOLD_MS)),
+        })
+    }
+
+    pub(super) async fn send(&self, binding: &Binding, params: Value) -> Result<Value, Refusal> {
+        let session_ref = binding.session_ref();
+        let _guard = self.lock(&session_ref).await;
+        let object = params.as_object().cloned().unwrap_or_default();
+        let prompt = object
+            .get("prompt")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Refusal::invalid("prompt"))?
+            .to_owned();
+        let send_id = object
+            .get("send_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| Refusal::invalid("send_id"))?
+            .to_owned();
+        let delivery = match object.get("delivery") {
+            None | Some(Value::Null) => "queue".to_owned(),
+            Some(Value::String(mode))
+                if matches!(mode.as_str(), "queue" | "steer" | "interrupt") =>
+            {
+                mode.clone()
+            }
+            Some(_) => return Err(Refusal::invalid("delivery")),
+        };
+        let retention = match object.get("retention") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(
+                value
+                    .as_u64()
+                    .ok_or_else(|| Refusal::invalid("retention"))?,
+            ),
+        };
+        let fields = field_digests(&object)?;
+        let mut record = self.session(&session_ref)?;
+        // The caller first: a stranger repeating the owner's exact send is still refused.
+        match &record {
+            Some(r) if !r.owner.admits(binding) => return Err(Refusal::not_owner(Some(&r.owner))),
+            None if binding.attested().is_none() => return Err(Refusal::not_owner(None)),
+            _ => {}
+        }
+        // Then the key: the same key and payload answer the existing state; another
+        // payload under it is refused, naming the member that differs.
+        let existing: Option<SendRecord> = self.store.read(&session_ref, |tx| tx.send(&send_id))?;
+        if let Some(existing) = existing {
+            if let Some(field) = reused_field(&existing.fields, &fields) {
+                return Err(Refusal::new(
+                    errors::SEND_ID_REUSE,
+                    "send_id was used for a different send",
+                    Some(json!({ "field": field })),
+                ));
+            }
+            if existing.state == SendState::Retracted {
+                return Err(Refusal::new(
+                    errors::SEND_RETRACTED,
+                    "this send was retracted",
+                    None,
+                ));
+            }
+            if record.is_none() {
+                return Err(Refusal::transient("session record missing"));
+            }
+            self.observe_locked(&session_ref).await;
+            let (session, send, run) = self.store.read(&session_ref, |tx| {
+                let send: Option<SendRecord> = tx.send(&send_id)?;
+                let run = match &send {
+                    Some(s) => tx.run(&s.run_id)?,
+                    None => None,
+                };
+                Ok((tx.session::<SessionRecord>()?, send, run))
+            })?;
+            let session = session.ok_or_else(|| Refusal::transient("session record missing"))?;
+            let send = send.unwrap_or(existing);
+            return Ok(self.reply_for(&session, &send, run.as_ref()));
+        }
+        if let Some(name) = REFUSED_FIELDS.iter().find(|f| object.contains_key(**f)) {
+            return Err(Refusal::invalid(*name));
+        }
+        // A lineage past its retention is expired even before deletion finishes; a send
+        // to it starts a fresh lineage and never replays the expired content.
+        if let Some(session) = &record {
+            if self.expiry(session).is_some() || session.expired_at.is_some() {
+                self.expire(&session_ref, session.clone()).await?;
+                record = None;
+            }
+        }
+        match record {
+            None => {
+                self.admit(
+                    binding,
+                    &session_ref,
+                    object,
+                    prompt,
+                    send_id,
+                    delivery,
+                    retention,
+                    fields,
+                )
+                .await
+            }
+            Some(session) => {
+                self.follow(
+                    binding,
+                    &session_ref,
+                    session,
+                    object,
+                    prompt,
+                    send_id,
+                    delivery,
+                    retention,
+                    fields,
+                )
+                .await
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn admit(
+        &self,
+        binding: &Binding,
+        session_ref: &str,
+        object: Map<String, Value>,
+        prompt: String,
+        send_id: String,
+        delivery: String,
+        retention: Option<u64>,
+        fields: BTreeMap<String, String>,
+    ) -> Result<Value, Refusal> {
+        if binding.identity.harness != "opencode" {
+            return Err(Refusal::new(
+                errors::INVALID_PARAMS,
+                "this runner hosts OpenCode sessions only",
+                Some(json!({"field": "harness"})),
+            ));
+        }
+        let (model, variant) = parse_model(object.get("model"))?;
+        let mut bootstrap = bootstrap(&object)?;
+        let plan = match object.get("plan") {
+            None | Some(Value::Null) => None,
+            Some(Value::Object(plan)) => Some(plan.clone()),
+            Some(_) => return Err(Refusal::invalid("plan")),
+        };
+        if let Some(seconds) = retention {
+            if seconds == 0 {
+                return Err(Refusal::invalid("retention"));
+            }
+            if seconds > RETENTION_MAX_SECONDS {
+                return Err(Refusal::new(
+                    errors::INVALID_PARAMS,
+                    "retention is above the runner's maximum",
+                    Some(json!({"field": "retention", "max_seconds": RETENTION_MAX_SECONDS})),
+                ));
+            }
+        }
+        let scope = binding.stamp.as_ref().map(|stamp| SessionScope {
+            owner: stamp.owner.clone(),
+            scope_ref: stamp.scope_ref.clone(),
+            epoch: stamp.scope_epoch,
+        });
+        let project_root = binding.identity.project_root.to_string_lossy().into_owned();
+        let previous = self
+            .store
+            .read(session_ref, |tx| tx.session::<SessionRecord>())?;
+        let lineage_no = previous.as_ref().map_or(1, |p| p.lineage_no + 1);
+        let (admitted, plan_identity) = match &plan {
+            None => (None, None),
+            Some(plan) => {
+                // A plan carries the session's system text and tools; a send must not
+                // carry them beside it.
+                if bootstrap.system.is_some() {
+                    return Err(Refusal::invalid("system"));
+                }
+                let spec = plan::PlanSpec::decode(plan, false)?;
+                let scope = scope.as_ref().ok_or_else(|| {
+                    Refusal::new(
+                        errors::INVALID_PARAMS,
+                        "a plan is fetched under the route's scope, and this route has none",
+                        Some(json!({"field": "plan", "problem": "scope_required"})),
+                    )
+                })?;
+                let provider = self.plans.clone().ok_or_else(|| {
+                    let provider = spec
+                        .tool_items
+                        .iter()
+                        .chain(&spec.system_text_items)
+                        .next()
+                        .map(|i| i.provider.clone())
+                        .unwrap_or_default();
+                    Refusal::new(
+                        errors::FETCH_UNAVAILABLE,
+                        "plan providers are not reachable from this module",
+                        Some(json!({"provider": provider, "reason": "unknown_module"})),
+                    )
+                })?;
+                let provider = provider
+                    .for_root(std::path::Path::new(&project_root))
+                    .unwrap_or(provider);
+                let admitted = plan::fetch(&spec, &provider, scope).await?;
+                bootstrap.system = admitted.system.clone();
+                (Some(admitted), Some(spec.identity))
+            }
+        };
+        let key = format!("runner:{session_ref}:{lineage_no}");
+        let launch = host::Launch {
+            project_root: project_root.clone(),
+            model,
+            variant,
+            bootstrap,
+            selections: admitted
+                .as_ref()
+                .map(|a| a.selections.clone())
+                .unwrap_or_default(),
+            scope,
+            native_id: None,
+            open_id: launch_id(session_ref, lineage_no, 0),
+        };
+        let offered = admitted
+            .as_ref()
+            .map(|a| a.tools.clone())
+            .unwrap_or_default();
+        let launched = self
+            .host
+            .launch(&key, &launch, binding.stamp.as_ref())
+            .await
+            .map_err(|reply| launch_refusal(reply, &offered))?;
+        // The host registers the plan's tools from its own fetch. If it registered other
+        // names than admission froze, the plan changed in between: refuse, and leave no
+        // host behind.
+        for (provider, names) in &offered {
+            let registered: Vec<&String> = launched
+                .registrations
+                .iter()
+                .filter(|r| &r.module_id == provider)
+                .flat_map(|r| r.names.iter())
+                .collect();
+            if registered
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<std::collections::BTreeSet<_>>()
+                != names.iter().map(String::as_str).collect()
+            {
+                self.host.delete(&key, &launched.session.id).await;
+                return Err(Refusal::new(
+                    errors::PLAN_STALE,
+                    "the host registered different tools than admission fetched",
+                    Some(
+                        json!({"differences": [{"kind": "tools", "provider": provider, "missing": names, "unexpected": registered}]}),
+                    ),
+                ));
+            }
+        }
+        let baseline = match admitted {
+            Some(admitted) => admitted.baseline,
+            None => Baseline::plan_less(
+                launched
+                    .registrations
+                    .iter()
+                    .flat_map(|r| r.names.clone())
+                    .collect(),
+            ),
+        };
+        let now = self.now();
+        let owner = Owner {
+            principal: binding
+                .attested()
+                .cloned()
+                .expect("admission requires an attested caller"),
+            scope_owner: binding.stamp.as_ref().map(|s| s.owner.clone()),
+        };
+        let frozen: Map<String, Value> = FROZEN_FIELDS
+            .iter()
+            .filter_map(|f| {
+                object
+                    .get(*f)
+                    .filter(|v| !v.is_null())
+                    .map(|v| ((*f).to_owned(), v.clone()))
+            })
+            .collect();
+        let lineage = format!(
+            "lin_{}",
+            short(&format!(
+                "{session_ref}:{lineage_no}:{}",
+                launched.session.native_id.0
+            ))
+        );
+        let mut launch = launch;
+        launch.native_id = Some(launched.session.native_id.clone());
+        let session = SessionRecord {
+            harness: binding.identity.harness.clone(),
+            project_root,
+            session: binding.identity.session.clone(),
+            lineage: lineage.clone(),
+            lineage_no,
+            owner,
+            key,
+            launch,
+            host: Some(launched.session),
+            registrations: launched.registrations,
+            plan_identity,
+            baseline,
+            admission_send_id: send_id.clone(),
+            frozen,
+            retention,
+            last_activity: now,
+            observed_rows: 0,
+            launches: 1,
+            expired_at: None,
+        };
+        self.accept(
+            session_ref,
+            session,
+            prompt,
+            send_id,
+            delivery,
+            fields,
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn follow(
+        &self,
+        _binding: &Binding,
+        session_ref: &str,
+        mut session: SessionRecord,
+        object: Map<String, Value>,
+        prompt: String,
+        send_id: String,
+        delivery: String,
+        retention: Option<u64>,
+        fields: BTreeMap<String, String>,
+    ) -> Result<Value, Refusal> {
+        if let Some(plan) = object.get("plan").filter(|p| !p.is_null()) {
+            let plan = plan.as_object().ok_or_else(|| Refusal::invalid("plan"))?;
+            let sent = plan::identity(plan)?;
+            if session.plan_identity.as_deref() != Some(sent.as_str()) {
+                return Err(Refusal::new(
+                    errors::PLAN_DRIFT,
+                    "the plan differs from the one the session froze",
+                    Some(json!(errors::PlanDriftDetail::new(
+                        session.plan_identity.clone(),
+                        sent
+                    ))),
+                ));
+            }
+        }
+        // A send never runs under settings other than the ones it named: anything it
+        // names must be what the session froze.
+        for field in FROZEN_FIELDS {
+            if let Some(value) = object.get(*field).filter(|v| !v.is_null()) {
+                if session.frozen.get(*field) != Some(value) {
+                    return Err(Refusal::invalid(*field));
+                }
+            }
+        }
+        if let Some(seconds) = retention {
+            let limits = Retention::new(RETENTION_MAX_SECONDS, RETENTION_DELETE_WITHIN_MS);
+            let check = cortexkit_role_llm_runner::send::SendRequest::new(&prompt, &send_id)
+                .with_retention(seconds)
+                .check_retention(Some(&limits), Some(session.retention));
+            if let Err(detail) = check {
+                return Err(Refusal::new(
+                    errors::INVALID_PARAMS,
+                    "retention may only be shortened",
+                    Some(
+                        serde_json::to_value(detail)
+                            .unwrap_or_else(|_| json!({"field": "retention"})),
+                    ),
+                ));
+            }
+            session.retention = Some(seconds);
+        }
+        session.last_activity = self.now();
+        self.accept(
+            session_ref,
+            session,
+            prompt,
+            send_id,
+            delivery,
+            fields,
+            false,
+        )
+        .await
+    }
+
+    /// Write the send, its run and the session in one transaction, then hand the prompt
+    /// to the host. The reply follows the write: a crash after it is recovered by the
+    /// watcher, which hands over any accepted send that has no receipt yet.
+    #[allow(clippy::too_many_arguments)]
+    async fn accept(
+        &self,
+        session_ref: &str,
+        session: SessionRecord,
+        prompt: String,
+        send_id: String,
+        delivery: String,
+        fields: BTreeMap<String, String>,
+        first: bool,
+    ) -> Result<Value, Refusal> {
+        // Bring run states up to date so a steer joins a run that is really running.
+        let runs: Vec<RunRecord> = self.store.read(session_ref, |tx| tx.runs())?;
+        let active = runs
+            .iter()
+            .rev()
+            .find(|r| r.lineage == session.lineage && r.state == "active")
+            .cloned();
+        let joins = delivery == "steer" && active.is_some();
+        let run_id = match (&active, joins) {
+            (Some(active), true) => active.run_id.clone(),
+            _ => format!(
+                "run_{}",
+                short(&format!("{session_ref}:{}:{send_id}", session.lineage))
+            ),
+        };
+        let send = SendRecord {
+            send_id: send_id.clone(),
+            lineage: session.lineage.clone(),
+            fields,
+            delivery: delivery.clone(),
+            run_id: run_id.clone(),
+            delivery_id: format!(
+                "{DELIVERY_PREFIX}{session_ref}:{}:{}",
+                session.lineage_no,
+                short(&send_id)
+            ),
+            state: SendState::Accepted,
+            delivered: None,
+            first,
+            accepted_at: self.now(),
+            prompt: Some(prompt.clone()),
+        };
+        let interrupting = delivery == "interrupt" && active.is_some();
+        let now = self.now();
+        self.store.write(session_ref, |tx| {
+            if first {
+                tx.event(json!({"event": "admitted", "lineage_id": session.lineage}));
+            }
+            tx.put_session(&session, now)?;
+            tx.put_send(&send_id, &send)?;
+            tx.event(json!({"event": "send_accepted", "send_id": send_id, "delivery": delivery, "run_id": run_id}));
+            if joins {
+                let mut run: RunRecord = tx.run(&run_id)?.expect("active run exists");
+                run.steers.push(send_id.clone());
+                tx.put_run(&run_id, &run)?;
+            } else {
+                tx.put_run(
+                    &run_id,
+                    &RunRecord {
+                        run_id: run_id.clone(),
+                        lineage: session.lineage.clone(),
+                        send_id: send_id.clone(),
+                        state: "pending".into(),
+                        reason: None,
+                        error: None,
+                        start_message: None,
+                        steers: vec![],
+                        cancel_requested: false,
+                        started_at: None,
+                        ended_at: None,
+                    },
+                )?;
+            }
+            if interrupting {
+                let mut current = active.clone().expect("interrupt has an active run");
+                current.cancel_requested = true;
+                tx.put_run(&current.run_id, &current)?;
+            }
+            Ok(())
+        })?;
+        if let Some(request) = Self::delivery_request(&session, &send, &prompt) {
+            // A delivery refusal is not a send refusal: the send is durable and its
+            // receipt says what happened.
+            let _ = self.host.deliver(&session.key, request).await;
+        }
+        if interrupting {
+            if let Some(host) = &session.host {
+                let _ = self.host.interrupt(&session.key, &host.id).await;
+            }
+        }
+        self.observe_locked(session_ref).await;
+        let (session, send, run) = self.store.read(session_ref, |tx| {
+            let send: SendRecord = tx.send(&send_id)?.expect("send was written");
+            let run = tx.run(&send.run_id)?;
+            Ok((
+                tx.session::<SessionRecord>()?.expect("session was written"),
+                send,
+                run,
+            ))
+        })?;
+        Ok(self.reply_for(&session, &send, run.as_ref()))
+    }
+
+    pub(super) async fn adopt(&self, binding: &Binding, params: &Value) -> Result<Value, Refusal> {
+        let request: AdoptRequest = decode_strict(params, &["send_id", "plan"])?;
+        let session_ref = binding.session_ref();
+        let _guard = self.lock(&session_ref).await;
+        let record = self.session(&session_ref)?;
+        if binding.attested().is_none() {
+            return Err(Refusal::not_owner(record.as_ref().map(|r| &r.owner)));
+        }
+        if let Some(record) = &record {
+            if !record.owner.admits(binding) {
+                return Err(Refusal::not_owner(Some(&record.owner)));
+            }
+        }
+        #[derive(Serialize, Deserialize)]
+        struct Adoption {
+            request: AdoptRequest,
+            reply: AdoptReply,
+        }
+        let earlier: Option<Adoption> = self
+            .store
+            .read(&session_ref, |tx| tx.adopt(&request.send_id))?;
+        if let Some(earlier) = earlier {
+            return match request.reused_field(&earlier.request) {
+                None => Ok(serde_json::to_value(earlier.reply).expect("adopt reply is JSON")),
+                Some(field) => Err(Refusal::new(
+                    errors::SEND_ID_REUSE,
+                    "send_id was used to adopt another plan",
+                    Some(json!({ "field": field })),
+                )),
+            };
+        }
+        let sent = plan::identity(&request.plan)?;
+        let applied = record.as_ref().and_then(|r| r.plan_identity.clone());
+        check_drift(applied.as_deref(), &sent).map_err(|detail| {
+            Refusal::new(
+                errors::PLAN_DRIFT,
+                "the plan differs from the one applied at host start",
+                Some(json!(detail)),
+            )
+        })?;
+        let record = record.expect("a plan was applied, so the session exists");
+        let mut reply = AdoptReply::new(&sent);
+        if record.observed_rows > 0 {
+            reply = reply.with_last_ordinal(record.observed_rows - 1);
+        }
+        let adoption = Adoption { request, reply };
+        self.store.write(&session_ref, |tx| {
+            tx.put_adopt(&adoption.request.send_id, &adoption)?;
+            tx.event(json!({"event": "adopted", "send_id": adoption.request.send_id}));
+            Ok(())
+        })?;
+        Ok(serde_json::to_value(adoption.reply).expect("adopt reply is JSON"))
+    }
+
+    pub(super) async fn retract(
+        &self,
+        binding: &Binding,
+        params: &Value,
+    ) -> Result<Value, Refusal> {
+        let request: RetractRequest = decode_strict(params, &["submission_id"])?;
+        let session_ref = binding.session_ref();
+        let _guard = self.lock(&session_ref).await;
+        let Some(session) = self.owned(binding)? else {
+            return Ok(json!("not_pending"));
+        };
+        if let Some(at) = session.expired_at.or_else(|| self.expiry(&session)) {
+            return Err(Refusal::expired(at));
+        }
+        let send: Option<SendRecord> = self
+            .store
+            .read(&session_ref, |tx| tx.send(&request.submission_id))?;
+        let Some(mut send) =
+            send.filter(|s| s.state == SendState::Accepted && s.lineage == session.lineage)
+        else {
+            return Ok(json!("not_pending"));
+        };
+        let run: Option<RunRecord> = self.store.read(&session_ref, |tx| tx.run(&send.run_id))?;
+        let starts_run = run.as_ref().is_some_and(|r| r.send_id == send.send_id);
+        if starts_run && run.as_ref().is_some_and(|r| r.state != "pending") {
+            return Ok(json!("already_started"));
+        }
+        if send.delivered.as_ref().is_some_and(|d| d.is_delivered()) {
+            return Ok(json!("already_started"));
+        }
+        // The ledger decides between the retraction and the host handoff: whichever moves
+        // the receipt out of `accepted` first wins, so a send is never both.
+        let withdrawn = {
+            let mut ledger = self
+                .ledger
+                .lock()
+                .map_err(|_| Refusal::transient("ledger unavailable"))?;
+            let id = DeliveryId(send.delivery_id.clone());
+            match ledger.record(&id) {
+                Ok(None) => Ok(()),
+                Ok(Some(_)) => ledger
+                    .transition(
+                        &id,
+                        ReceiptState::NotSent {
+                            reason: NotSentReason::NoLongerCurrent,
+                        },
+                        crate::now(),
+                    )
+                    .map(|_| ()),
+                Err(error) => Err(error),
+            }
+        };
+        match withdrawn {
+            Ok(()) => {}
+            Err(LedgerError::Refused(LedgerRefusal::InvalidTransition { .. })) => {
+                return Ok(json!("already_started"));
+            }
+            Err(error) => return Err(Refusal::transient(&error.to_string())),
+        }
+        send.state = SendState::Retracted;
+        self.store.write(&session_ref, |tx| {
+            tx.put_send(&send.send_id, &send)?;
+            if let Some(mut run) = run {
+                if starts_run {
+                    run.state = "retracted".into();
+                } else {
+                    run.steers.retain(|s| s != &send.send_id);
+                }
+                tx.put_run(&run.run_id.clone(), &run)?;
+            }
+            tx.event(json!({"event": "retracted", "submission_id": send.send_id}));
+            Ok(())
+        })?;
+        Ok(json!("retracted"))
+    }
+
+    pub(super) async fn cancel(&self, binding: &Binding, params: &Value) -> Result<Value, Refusal> {
+        // Lenient on fields: `at` is not advertised, so it is ignored and the run is
+        // cancelled now, as the contract describes for such runners.
+        let request: RunCancelRequest =
+            serde_json::from_value(params.clone()).map_err(|_| Refusal::invalid("run_id"))?;
+        let session_ref = binding.session_ref();
+        let _guard = self.lock(&session_ref).await;
+        let Some(session) = self.owned(binding)? else {
+            return Ok(json!("not_active"));
+        };
+        if let Some(at) = session.expired_at.or_else(|| self.expiry(&session)) {
+            return Err(Refusal::expired(at));
+        }
+        let run: Option<RunRecord> = self
+            .store
+            .read(&session_ref, |tx| tx.run(&request.run_id))?;
+        let Some(mut run) = run.filter(|r| r.lineage == session.lineage && r.state == "active")
+        else {
+            return Ok(json!("not_active"));
+        };
+        run.cancel_requested = true;
+        self.store
+            .write(&session_ref, |tx| tx.put_run(&run.run_id.clone(), &run))?;
+        if let Some(host) = &session.host {
+            let _ = self.host.interrupt(&session.key, &host.id).await;
+        }
+        self.observe_locked(&session_ref).await;
+        Ok(json!("ack"))
+    }
+}
+
+/// The delivered receipt a send's ledger receipt implies, for a send that starts its
+/// own run (`turn`, naming the run) or joins one (`step`, naming the host message).
+pub(super) fn delivered_for(
+    send: &SendRecord,
+    starts_run: bool,
+    state: &ReceiptState,
+    message: Option<&str>,
+) -> Option<Delivered> {
+    match state {
+        ReceiptState::Landed { .. } if starts_run => {
+            Some(Delivered::new(delivered_as::TURN).with_ref(&send.run_id))
+        }
+        ReceiptState::Landed { .. } => {
+            let delivered = Delivered::new(delivered_as::STEP);
+            Some(match message {
+                Some(id) => delivered.with_ref(id),
+                None => delivered,
+            })
+        }
+        // The host may or may not have taken it, or it will never land: either way the
+        // owner must not send it again, which is what `unknown` tells it.
+        ReceiptState::OutcomeUnknown | ReceiptState::NotSent { .. } => {
+            Some(Delivered::new(delivered_as::UNKNOWN))
+        }
+        ReceiptState::Accepted | ReceiptState::HandedToHost => None,
+    }
+}

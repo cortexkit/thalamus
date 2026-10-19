@@ -803,3 +803,46 @@ async fn native_selected_catalog_reuses_successful_discovery_catalog() {
     assert_eq!(lane.registrations()[0].names, ["read"]);
     assert_eq!(provider.opens.lock().unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn native_named_module_selection_registers_that_module_even_when_a_tag_is_shared() {
+    let (_root, ledger) = freeze_ledger();
+    let provider = FakeAft::new(1000);
+    // `repository` serves the same `code.read/v1` tag as `aft`, which makes capability
+    // discovery ambiguous. Naming the module must bypass discovery entirely.
+    provider.modules.lock().unwrap().push("repository".into());
+    let mut repository = catalog(1000);
+    repository["tools"] = json!([repository["tools"][0].clone()]);
+    repository["tools"][0]["name"] = json!("repo_read");
+    provider
+        .catalogs
+        .lock()
+        .unwrap()
+        .insert("repository".into(), repository);
+    let named: Selection = serde_json::from_value(
+        json!({"capabilities":[],"module_id":"repository","preset":"worker","params":{"scope":"read"}}),
+    )
+    .unwrap();
+    let lane = Lane::freeze(provider.clone(), ledger.clone(), scope(), &[named])
+        .await
+        .expect("a named module was resolved through discovery");
+    assert_eq!(
+        serde_json::to_value(lane.registrations()).unwrap(),
+        json!([{"module_id":"repository","preset":"worker","names":["repo_read"],"dropped":[]}])
+    );
+    assert_eq!(*provider.targets.lock().unwrap(), ["repository"]);
+    // A failed fetch of the named module never falls back to discovery.
+    provider.mode.store(1, Ordering::SeqCst);
+    let named: Selection =
+        serde_json::from_value(json!({"capabilities":[],"module_id":"aft"})).unwrap();
+    assert_eq!(
+        Lane::freeze(provider, ledger, scope(), &[named])
+            .await
+            .err()
+            .unwrap()
+            .refusal,
+        OpenSessionError::NativeCatalogUnavailable {
+            module_id: "aft".into()
+        }
+    );
+}

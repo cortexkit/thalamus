@@ -1,0 +1,486 @@
+//! In-memory doubles for the `llm-runner/v1` surface's tests: a private host that keeps
+//! OpenCode 1 shaped message rows and records deliveries in the real receipt ledger, and
+//! a tool-provider factory that answers `tool.catalog` from the plan's own composition.
+//!
+//! Included by the crate's unit tests (`use crate as hm;`) and by the integration tests
+//! (`use thalamus_harness_module as hm;`), so it names the module only through `hm`.
+#![allow(dead_code)]
+use super::hm::{
+    management::{OpenModel, SessionScope, SharedLedger},
+    native_tools::{OpenedRoute, Outcome, Provider, Registration, Route},
+    runner::host::{Host, HostState, Launch, Launched},
+};
+use async_trait::async_trait;
+use serde_json::{json, value::RawValue, Value};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use thalamus_harness::{
+    contract::*,
+    ledger::{
+        DeliveryRequest, HostDeliveryMetadata, LandedEvidence, Receipt, ReceiptState, Timestamp,
+    },
+    read_surface::{ReadError, Usage},
+};
+
+/// Tools as `(name, capability tags)`.
+type Tools = Vec<(String, Vec<String>)>;
+
+/// A tool provider that answers every `tool.catalog` with the tools the composition
+/// lists for it, so a plan's fetch always agrees with the plan unless a test says
+/// otherwise.
+#[derive(Default)]
+pub struct FakeProvider {
+    pub modules: Mutex<BTreeSet<String>>,
+    /// Modules whose fetch fails as unavailable.
+    pub down: Mutex<BTreeSet<String>>,
+    /// Extra tools a module answers beyond its composition entry: `(name, capabilities)`.
+    pub extra: Mutex<BTreeMap<String, Tools>>,
+    /// System text per module; a module without one answers an empty text.
+    pub texts: Mutex<BTreeMap<String, String>>,
+    /// The last composition seen, used for fetches that carry none (the host's own).
+    pub composition: Mutex<Option<Value>>,
+    pub requests: Mutex<Vec<(String, Value)>>,
+}
+
+impl FakeProvider {
+    pub fn with_modules(modules: &[&str]) -> Arc<Self> {
+        let provider = Self::default();
+        *provider.modules.lock().unwrap() = modules.iter().map(|m| (*m).to_owned()).collect();
+        Arc::new(provider)
+    }
+    /// The tools the provider answers for `module`, in catalog order.
+    pub fn tools(&self, module: &str, composition: Option<&Value>) -> Tools {
+        let remembered = self.composition.lock().unwrap().clone();
+        let composition = composition.cloned().or(remembered).unwrap_or(Value::Null);
+        let mut tools: Tools = composition["providers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|p| p["provider"] == module)
+            .flat_map(|p| p["tools"].as_array().cloned().unwrap_or_default())
+            .map(|t| {
+                (
+                    t["name"].as_str().unwrap().to_owned(),
+                    t["capabilities"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|c| c.as_str().unwrap().to_owned())
+                        .collect(),
+                )
+            })
+            .collect();
+        tools.extend(
+            self.extra
+                .lock()
+                .unwrap()
+                .get(module)
+                .cloned()
+                .unwrap_or_default(),
+        );
+        tools
+    }
+}
+
+struct FakeRoute {
+    module: String,
+    provider: Arc<FakeProvider>,
+}
+
+fn digest(value: &Value) -> String {
+    cortexkit_role_tool_provider::catalog::composition_digest(value).unwrap()
+}
+
+#[async_trait]
+impl Route for FakeRoute {
+    async fn request(&self, body: Value, _timeout: Duration) -> Result<Value, Outcome> {
+        self.provider
+            .requests
+            .lock()
+            .unwrap()
+            .push((self.module.clone(), body.clone()));
+        if self.provider.down.lock().unwrap().contains(&self.module) {
+            return Err(Outcome::ProviderUnavailable {
+                provider: self.module.clone(),
+                message: "down".into(),
+            });
+        }
+        let arguments = &body["arguments"];
+        let composition = arguments.get("composition").cloned();
+        if let Some(composition) = &composition {
+            *self.provider.composition.lock().unwrap() = Some(composition.clone());
+        }
+        let tools = self.provider.tools(&self.module, composition.as_ref());
+        let mut answer =
+            json!({"generation": "fake", "catalog_digest": format!("catalog-{}", self.module)});
+        if let Some(composition) = &composition {
+            answer["composition_digest"] = json!(digest(composition));
+        }
+        if arguments.get("system_text").is_some() {
+            let text = self
+                .provider
+                .texts
+                .lock()
+                .unwrap()
+                .get(&self.module)
+                .cloned()
+                .unwrap_or_default();
+            let mut names: Vec<String> = tools.iter().map(|(n, _)| n.clone()).collect();
+            names.sort();
+            answer["tools"] = json!([]);
+            answer["system_text"] = json!({
+                "text": text,
+                "item_digest": cortexkit_role_tool_provider::catalog::system_text_digest(&text),
+                "preflight_digest": format!("preflight-{}", self.module),
+                "composition_digest": answer["composition_digest"],
+                "tool_names": names,
+            });
+        } else {
+            answer["tools"] = tools
+                .iter()
+                .map(|(name, capabilities)| {
+                    json!({
+                        "name": name,
+                        "schema_digest": "a".repeat(64),
+                        "semantics": 1,
+                        "capabilities": capabilities,
+                        "description": format!("{name} from {}", self.module),
+                        "input_schema": {"type": "object", "properties": {}},
+                    })
+                })
+                .collect();
+        }
+        Ok(answer)
+    }
+    async fn close(&self) {}
+}
+
+pub struct ProviderHandle(pub Arc<FakeProvider>);
+
+#[async_trait]
+impl Provider for ProviderHandle {
+    async fn modules(&self) -> Result<Vec<String>, Outcome> {
+        Ok(self.0.modules.lock().unwrap().iter().cloned().collect())
+    }
+    async fn open(
+        &self,
+        module_id: &str,
+        _session: Option<&str>,
+        scope: Option<&SessionScope>,
+    ) -> Result<OpenedRoute, Outcome> {
+        scope.ok_or(Outcome::SessionScopeMissing)?;
+        let (_tx, pushes) = tokio::sync::mpsc::channel(1);
+        Ok(OpenedRoute {
+            route: Arc::new(FakeRoute {
+                module: module_id.to_owned(),
+                provider: self.0.clone(),
+            }),
+            pushes,
+        })
+    }
+}
+
+/// One private host session.
+#[derive(Default)]
+pub struct FakeSession {
+    pub native: String,
+    pub rows: Vec<String>,
+    pub busy: bool,
+    pub ended: bool,
+    pub deleted: bool,
+    pub interrupts: u32,
+}
+
+/// A private host. A prompt landing at idle starts a turn that stays busy until the
+/// test answers it with [`FakeHost::answer`]; a steer lands at once; a queued prompt
+/// waits in the ledger while a turn runs.
+pub struct FakeHost {
+    pub ledger: SharedLedger,
+    pub provider: Option<Arc<FakeProvider>>,
+    pub sessions: Mutex<BTreeMap<String, FakeSession>>,
+    /// Session id per manager key: which host session each runner lineage holds.
+    pub keys: Mutex<BTreeMap<String, String>>,
+    pub launches: Mutex<Vec<Launch>>,
+    /// The reply the next launch refuses with, if any.
+    pub refuse: Mutex<Option<Value>>,
+    pub next: Mutex<u64>,
+}
+
+impl FakeHost {
+    pub fn new(ledger: SharedLedger, provider: Option<Arc<FakeProvider>>) -> Arc<Self> {
+        Arc::new(Self {
+            ledger,
+            provider,
+            sessions: Mutex::default(),
+            keys: Mutex::default(),
+            launches: Mutex::default(),
+            refuse: Mutex::default(),
+            next: Mutex::new(0),
+        })
+    }
+    fn tick(&self) -> u64 {
+        let mut next = self.next.lock().unwrap();
+        *next += 1;
+        *next
+    }
+    /// The only live session's id; tests here hold one session at a time.
+    pub fn only(&self) -> String {
+        self.sessions
+            .lock()
+            .unwrap()
+            .keys()
+            .last()
+            .cloned()
+            .unwrap()
+    }
+    /// Read the only live session. The lock is taken once, so `f` must not call back
+    /// into the host.
+    pub fn session<T>(&self, f: impl FnOnce(&FakeSession) -> T) -> T {
+        let id = self.only();
+        f(&self.sessions.lock().unwrap()[&id])
+    }
+    /// Append a host row exactly as given, as if the host stored it on its own.
+    pub fn push_raw(&self, row: &str) {
+        let id = self.only();
+        self.sessions
+            .lock()
+            .unwrap()
+            .get_mut(&id)
+            .unwrap()
+            .rows
+            .push(row.to_owned());
+    }
+    /// End the running turn with an assistant answer, optionally with a tool call.
+    pub fn answer(&self, session: &str, text: &str, tool_call: Option<&str>) {
+        let n = self.tick();
+        let mut sessions = self.sessions.lock().unwrap();
+        let s = sessions.get_mut(session).unwrap();
+        let parent = last_user(&s.rows);
+        let mut parts = vec![json!({"id": format!("prt_{n}a"), "type": "text", "text": text})];
+        if let Some(call) = tool_call {
+            parts.push(json!({"id": format!("prt_{n}b"), "type": "tool", "callID": call, "tool": "read", "state": {"status": "completed", "input": {"filePath": "/x"}, "output": "ok"}}));
+        }
+        s.rows.push(
+            json!({"info": {"id": format!("msg_{n:04}"), "sessionID": s.native, "role": "assistant", "parentID": parent, "finish": "stop", "time": {"created": n, "completed": n}}, "parts": parts})
+                .to_string(),
+        );
+        s.busy = false;
+    }
+}
+
+fn last_user(rows: &[String]) -> Value {
+    rows.iter()
+        .rev()
+        .map(|r| serde_json::from_str::<Value>(r).unwrap())
+        .find(|r| r["info"]["role"] == "user")
+        .map(|r| r["info"]["id"].clone())
+        .unwrap_or(Value::Null)
+}
+
+#[async_trait]
+impl Host for FakeHost {
+    async fn launch(
+        &self,
+        key: &str,
+        launch: &Launch,
+        _stamp: Option<&subc_protocol::scope::ScopeStamp>,
+    ) -> Result<Launched, Value> {
+        if let Some(refusal) = self.refuse.lock().unwrap().take() {
+            return Err(refusal);
+        }
+        self.launches.lock().unwrap().push(launch.clone());
+        let n = self.tick();
+        let id = format!("session:fake-{n}");
+        let native = launch
+            .native_id
+            .as_ref()
+            .map(|n| n.0.clone())
+            .unwrap_or_else(|| format!("ses_fake{n}"));
+        {
+            let mut sessions = self.sessions.lock().unwrap();
+            // A relaunch resumes the same native history in a new host session.
+            let rows = sessions
+                .values()
+                .find(|s| s.native == native)
+                .map(|s| s.rows.clone())
+                .unwrap_or_default();
+            sessions.insert(
+                id.clone(),
+                FakeSession {
+                    native: native.clone(),
+                    rows,
+                    ..FakeSession::default()
+                },
+            );
+        }
+        self.keys.lock().unwrap().insert(key.to_owned(), id.clone());
+        let registrations = launch
+            .selections
+            .iter()
+            .filter_map(|selection| {
+                let module = selection.module_id.clone()?;
+                let names = self
+                    .provider
+                    .as_ref()
+                    .map(|p| p.tools(&module, None).into_iter().map(|(n, _)| n).collect())
+                    .unwrap_or_default();
+                Some(Registration {
+                    module_id: module,
+                    preset: selection.preset.clone(),
+                    names,
+                    dropped: vec![],
+                })
+            })
+            .collect();
+        Ok(Launched {
+            session: SessionHandle {
+                id: SessionId(id),
+                host: HostHandle {
+                    id: HostId(format!("host-{n}")),
+                    harness: HarnessIdentity::Opencode,
+                },
+                native_id: NativeSessionId(native),
+            },
+            registrations,
+        })
+    }
+
+    async fn deliver(&self, key: &str, request: DeliveryRequest) -> Result<Receipt, DeliverError> {
+        if self.keys.lock().unwrap().get(key) != Some(&request.session.0) {
+            return Err(DeliverError::NotAdmitted);
+        }
+        let now = Timestamp(self.tick());
+        let id = request.delivery_id.clone();
+        let receipt = self
+            .ledger
+            .lock()
+            .unwrap()
+            .accept(request.clone(), now)
+            .map_err(|_| DeliverError::TransportUnavailable)?
+            .receipt;
+        if receipt.state != ReceiptState::Accepted {
+            return Ok(receipt);
+        }
+        let n = self.tick();
+        let mut sessions = self.sessions.lock().unwrap();
+        let s = sessions
+            .get_mut(&request.session.0)
+            .ok_or(DeliverError::SessionGone)?;
+        if s.ended {
+            return Err(DeliverError::SessionGone);
+        }
+        if request.class == DeliveryClass::Queue && s.busy {
+            return Ok(receipt);
+        }
+        let message = MessageId(format!("msg_{n:04}"));
+        let mut ledger = self.ledger.lock().unwrap();
+        ledger
+            .bind_host_metadata(
+                &id,
+                HostDeliveryMetadata {
+                    encoding: "fake".into(),
+                    message_id: message.clone(),
+                    part_id: format!("prt_{n}"),
+                },
+            )
+            .unwrap();
+        ledger
+            .transition(&id, ReceiptState::HandedToHost, now)
+            .unwrap();
+        let landed = ledger
+            .transition(
+                &id,
+                ReceiptState::Landed {
+                    via: LandedVia::Native,
+                    evidence: LandedEvidence::HostHistory {
+                        message_id: message.clone(),
+                    },
+                },
+                now,
+            )
+            .unwrap();
+        s.rows.push(
+            json!({"info": {"id": message.0, "sessionID": s.native, "role": "user", "time": {"created": n}}, "parts": [{"id": format!("prt_{n}"), "type": "text", "text": request.text}]})
+                .to_string(),
+        );
+        s.busy = true;
+        Ok(landed)
+    }
+
+    async fn interrupt(&self, _key: &str, session: &SessionId) -> Result<(), InterruptError> {
+        let n = self.tick();
+        let mut sessions = self.sessions.lock().unwrap();
+        let s = sessions
+            .get_mut(&session.0)
+            .ok_or(InterruptError::SessionGone)?;
+        s.interrupts += 1;
+        if s.busy {
+            let parent = last_user(&s.rows);
+            s.rows.push(
+                json!({"info": {"id": format!("msg_{n:04}"), "sessionID": s.native, "role": "assistant", "parentID": parent, "error": {"name": "MessageAbortedError", "data": {"message": "aborted"}}, "time": {"created": n, "completed": n}}, "parts": []})
+                    .to_string(),
+            );
+            s.busy = false;
+        }
+        Ok(())
+    }
+
+    async fn rows(&self, key: &str, session: &SessionId) -> Result<Vec<Box<RawValue>>, ReadError> {
+        if self.keys.lock().unwrap().get(key) != Some(&session.0) {
+            return Err(ReadError::NotAdmitted);
+        }
+        let sessions = self.sessions.lock().unwrap();
+        let s = sessions.get(&session.0).ok_or(ReadError::NotAdmitted)?;
+        Ok(s.rows
+            .iter()
+            .map(|r| RawValue::from_string(r.clone()).unwrap())
+            .collect())
+    }
+
+    async fn state(
+        &self,
+        key: &str,
+        session: &SessionId,
+    ) -> Result<(HostState, Option<Usage>), ReadError> {
+        if self.keys.lock().unwrap().get(key) != Some(&session.0) {
+            return Err(ReadError::NotAdmitted);
+        }
+        let sessions = self.sessions.lock().unwrap();
+        let s = sessions.get(&session.0).ok_or(ReadError::NotAdmitted)?;
+        Ok((
+            if s.ended {
+                HostState::Ended
+            } else if s.busy {
+                HostState::Busy
+            } else {
+                HostState::Idle
+            },
+            None,
+        ))
+    }
+
+    async fn delete(&self, _key: &str, session: &SessionId) -> bool {
+        let mut sessions = self.sessions.lock().unwrap();
+        if let Some(s) = sessions.get_mut(&session.0) {
+            s.deleted = true;
+            s.rows.clear();
+        }
+        true
+    }
+}
+
+/// A module that forgot every live host, as after a restart: the next operation finds
+/// no host for its key and relaunches the same native session.
+pub fn forget_hosts(host: &FakeHost) {
+    host.keys.lock().unwrap().clear();
+}
+
+pub fn model() -> OpenModel {
+    OpenModel {
+        id: "claude-opus-5".into(),
+        provider: "anthropic".into(),
+    }
+}

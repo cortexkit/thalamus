@@ -1,0 +1,514 @@
+//! `session.read`, `session.head`, `run.status` and `run.result`, all read from the
+//! host's own message rows.
+//!
+//! Each page entry is one host message: the envelope (`ordinal`, `mid`, `role`, `time`,
+//! `tool_calls`, and `run` where the runner knows it) is filled from the row, and the
+//! row itself rides as `message`, byte for byte as the host stored it. The ordinal is
+//! the row's position in the host's history and `mid` is the host's message id.
+use super::*;
+use cortexkit_role_llm_runner::{
+    read::{
+        HeadMeta, LastRunState, ReadMode, ReadRequest, ReadView, RunAttribution,
+        ToolCallAttribution,
+    },
+    run::{
+        FinalMessage, RunError, RunReason, RunResult, RunResultRequest, RunStatus, RunStatusRequest,
+    },
+};
+use serde_json::value::RawValue;
+use thalamus_harness::contract::DeliveryId;
+
+/// The transport frame limit a complete reply must fit, header included.
+const FRAME_LIMIT: u64 = 4_194_304;
+const FRAME_HEADER: u64 = 21;
+pub(super) const DEFAULT_LIMIT: u64 = 50;
+pub(super) const MAX_LIMIT: u64 = 500;
+
+/// What the runner reads from one host row; the row's bytes are kept beside it.
+pub(super) struct Row {
+    pub raw: Box<RawValue>,
+    pub id: String,
+    pub role: String,
+    pub parent: Option<String>,
+    pub time: Value,
+    pub finish: Option<String>,
+    pub error: Option<Value>,
+    pub completed: bool,
+    pub summary: bool,
+    pub text: Vec<String>,
+    pub tool_calls: Vec<String>,
+}
+
+pub(super) fn parse_rows(raw: Vec<Box<RawValue>>) -> Vec<Row> {
+    raw.into_iter()
+        .map(|raw| {
+            let value: Value = serde_json::from_str(raw.get()).unwrap_or(Value::Null);
+            let info = &value["info"];
+            let parts = value["parts"].as_array().cloned().unwrap_or_default();
+            Row {
+                id: info["id"].as_str().unwrap_or_default().to_owned(),
+                role: info["role"].as_str().unwrap_or_default().to_owned(),
+                parent: info["parentID"].as_str().map(str::to_owned),
+                time: info["time"].clone(),
+                finish: info["finish"].as_str().map(str::to_owned),
+                error: info.get("error").cloned(),
+                completed: info["time"]["completed"].is_number(),
+                summary: info["summary"] == true,
+                text: parts
+                    .iter()
+                    .filter(|p| p["type"] == "text")
+                    .filter_map(|p| p["text"].as_str().map(str::to_owned))
+                    .collect(),
+                tool_calls: parts
+                    .iter()
+                    .filter(|p| p["type"] == "tool")
+                    .filter_map(|p| p["callID"].as_str().map(str::to_owned))
+                    .collect(),
+                raw,
+            }
+        })
+        .collect()
+}
+
+/// The run each row belongs to. A user row is attributed by its host id, which the
+/// receipt ledger recorded when the runner delivered it; an assistant row by its parent
+/// user row. A row the runner did not write (a person's own turn, say) has no run, and
+/// nor does anything that answers it.
+pub(super) fn attribute(rows: &[Row], messages: &BTreeMap<String, String>) -> Vec<Option<String>> {
+    let mut current: Option<String> = None;
+    rows.iter()
+        .map(|row| {
+            if row.role == "user" {
+                current = messages.get(&row.id).cloned();
+                current.clone()
+            } else {
+                match row.parent.as_ref().and_then(|p| messages.get(p)) {
+                    Some(run) => Some(run.clone()),
+                    None if row.parent.is_some() => None,
+                    None => current.clone(),
+                }
+            }
+        })
+        .collect()
+}
+
+/// The terminal outcome of the run whose host rows are `rows`, if its last answer has ended:
+/// `(state, error)`. `cancelled` says whether a caller asked to cancel it.
+pub(super) fn outcome(rows: &[&Row], cancelled: bool) -> Option<(String, Option<RunError>)> {
+    let last = rows
+        .iter()
+        .rev()
+        .find(|r| r.role == "assistant" && !r.summary && r.completed)?;
+    if let Some(error) = &last.error {
+        let name = error["name"].as_str().unwrap_or("error");
+        if name == "MessageAbortedError" {
+            return Some((
+                if cancelled {
+                    "cancelled"
+                } else {
+                    "interrupted"
+                }
+                .into(),
+                None,
+            ));
+        }
+        let message = error["data"]["message"].as_str().unwrap_or(name).to_owned();
+        return Some((
+            "error".into(),
+            Some(RunError::new("provider", message, name)),
+        ));
+    }
+    (last.finish.as_deref() == Some("stop")).then(|| ("completed".into(), None))
+}
+
+#[derive(Serialize)]
+struct Entry<'a> {
+    ordinal: u64,
+    mid: &'a str,
+    role: &'a str,
+    time: &'a Value,
+    tool_calls: Vec<ToolCallAttribution>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    run: Option<RunAttribution>,
+    message: &'a RawValue,
+}
+
+impl Runner {
+    /// Host message ids the runner delivered, mapped to the run each belongs to.
+    pub(super) fn delivered_messages(
+        &self,
+        session: &SessionRecord,
+    ) -> Result<BTreeMap<String, String>, Refusal> {
+        let sends: Vec<SendRecord> = self
+            .store
+            .read(&self.session_ref_of(session), |tx| tx.sends())?;
+        let ledger = self
+            .ledger
+            .lock()
+            .map_err(|_| Refusal::transient("ledger unavailable"))?;
+        let mut messages = BTreeMap::new();
+        for send in sends.iter().filter(|s| s.lineage == session.lineage) {
+            if let Ok(Some(receipt)) = ledger.record(&DeliveryId(send.delivery_id.clone())) {
+                if let Some(metadata) = receipt.host_metadata {
+                    messages.insert(metadata.message_id.0, send.run_id.clone());
+                }
+            }
+        }
+        Ok(messages)
+    }
+
+    pub(super) fn session_ref_of(&self, session: &SessionRecord) -> String {
+        cortexkit_role_llm_runner::session_ref(
+            &session.harness,
+            &session.project_root,
+            &session.session,
+        )
+    }
+
+    /// The current lineage for a read, or the refusal a read of it gets.
+    async fn readable(&self, binding: &Binding) -> Result<Option<SessionRecord>, Refusal> {
+        let session_ref = binding.session_ref();
+        self.observe(&session_ref).await;
+        let Some(session) = self.session(&session_ref)? else {
+            return Ok(None);
+        };
+        if let Some(at) = session.expired_at.or_else(|| self.expiry(&session)) {
+            return Err(Refusal::expired(at));
+        }
+        Ok(Some(session))
+    }
+
+    async fn rows(&self, session: &SessionRecord) -> Result<Vec<Row>, Refusal> {
+        let host = session
+            .host
+            .as_ref()
+            .ok_or_else(|| Refusal::transient("no host"))?;
+        let raw = self
+            .host
+            .rows(&session.key, &host.id)
+            .await
+            .map_err(|_| Refusal::transient("the host's history could not be read"))?;
+        Ok(parse_rows(raw))
+    }
+
+    pub(super) async fn read(&self, binding: &Binding, params: &Value) -> Result<String, Refusal> {
+        let request: ReadRequest = decode_strict(
+            params,
+            &[
+                "from_ordinal",
+                "after_mid",
+                "lineage_id",
+                "limit",
+                "max_bytes",
+                "include_originals",
+                "view",
+            ],
+        )?;
+        let mode = request.mode().map_err(Refusal::invalid)?;
+        if request.view == Some(ReadView::Model) {
+            // The model view belongs to the `model_view` group, which this runner does not
+            // declare.
+            return Err(Refusal::invalid("view"));
+        }
+        let Some(session) = self.readable(binding).await? else {
+            return Ok(json!({"messages": []}).to_string());
+        };
+        if request
+            .lineage_id
+            .as_ref()
+            .is_some_and(|l| *l != session.lineage)
+        {
+            return Err(Refusal::new(
+                errors::LINEAGE_CHANGED,
+                "the session's lineage changed",
+                None,
+            ));
+        }
+        let session_ref = binding.session_ref();
+        let head = self.store.last_cursor(&session_ref)?;
+        let rows = self.rows(&session).await?;
+        let messages = self.delivered_messages(&session)?;
+        let runs: Vec<RunRecord> = self.store.read(&session_ref, |tx| tx.runs())?;
+        let attribution = attribute(&rows, &messages);
+        let finals: BTreeMap<String, usize> = runs
+            .iter()
+            .filter(|r| r.terminal() && r.lineage == session.lineage)
+            .filter_map(|r| {
+                attribution
+                    .iter()
+                    .rposition(|a| a.as_deref() == Some(&r.run_id))
+                    .map(|i| (r.run_id.clone(), i))
+            })
+            .collect();
+        let limit = request.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT) as usize;
+        let cap = request
+            .max_bytes
+            .unwrap_or(MAX_BYTES_DEFAULT)
+            .min(MAX_BYTES_MAXIMUM) as usize;
+        let encode = |index: usize| -> String {
+            let row = &rows[index];
+            let run = attribution[index].as_ref().map(|run_id| RunAttribution {
+                run_id: run_id.clone(),
+                episode: "1".into(),
+                is_final: finals.get(run_id) == Some(&index),
+            });
+            serde_json::to_string(&Entry {
+                ordinal: index as u64,
+                mid: &row.id,
+                role: &row.role,
+                time: &row.time,
+                tool_calls: row
+                    .tool_calls
+                    .iter()
+                    .map(ToolCallAttribution::new)
+                    .collect(),
+                run,
+                message: &row.raw,
+            })
+            .expect("page entry is JSON")
+        };
+        let start = match mode {
+            ReadMode::Tail => None,
+            ReadMode::Range { from_ordinal } => Some((from_ordinal as usize).min(rows.len())),
+            ReadMode::After { mid, .. } => match rows.iter().position(|r| r.id == mid) {
+                Some(index) => Some(index + 1),
+                None => {
+                    return Err(Refusal::new(
+                        errors::UNKNOWN_MID,
+                        "no such message in the lineage",
+                        None,
+                    ))
+                }
+            },
+        };
+        let mut picked: Vec<(usize, String)> = Vec::new();
+        let mut bytes = 0;
+        let fits =
+            |bytes: usize, entry: &String, count: usize| count == 0 || bytes + entry.len() < cap;
+        match start {
+            Some(start) => {
+                for index in start..rows.len() {
+                    let entry = encode(index);
+                    if picked.len() == limit || !fits(bytes, &entry, picked.len()) {
+                        break;
+                    }
+                    bytes += entry.len() + 1;
+                    picked.push((index, entry));
+                }
+            }
+            None => {
+                for index in (0..rows.len()).rev() {
+                    let entry = encode(index);
+                    if picked.len() == limit || !fits(bytes, &entry, picked.len()) {
+                        break;
+                    }
+                    bytes += entry.len() + 1;
+                    picked.push((index, entry));
+                }
+                picked.reverse();
+            }
+        }
+        let next = picked
+            .last()
+            .map(|(index, _)| index + 1)
+            .or(start)
+            .filter(|next| *next < rows.len());
+        let mut page = format!(
+            "{{\"lineage_id\":{},\"messages\":[{}]",
+            json!(session.lineage),
+            picked
+                .iter()
+                .map(|(_, e)| e.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        if let Some(next) = next {
+            page.push_str(&format!(",\"next_from_ordinal\":{next}"));
+        }
+        if let Some(head) = head {
+            page.push_str(&format!(",\"head\":{}", Value::Object(head.to_head())));
+        }
+        page.push('}');
+        // The wire wraps the page as `{"result":...}`.
+        let framed = page.len() as u64 + 11 + FRAME_HEADER;
+        if framed > FRAME_LIMIT {
+            let ordinal = picked.first().map_or(0, |(i, _)| *i as u64);
+            return Err(Refusal::new(
+                errors::REPLY_TOO_LARGE,
+                "the message does not fit one transport frame",
+                Some(
+                    json!({"bytes": framed, "limit": FRAME_LIMIT, "subject": {"kind": "message", "session": session_ref, "ordinal": ordinal}}),
+                ),
+            ));
+        }
+        Ok(page)
+    }
+
+    pub(super) async fn head(&self, binding: &Binding, params: &Value) -> Result<Value, Refusal> {
+        strict_empty(params)?;
+        let Some(session) = self.readable(binding).await? else {
+            return Ok(serde_json::to_value(HeadMeta::no_lineage()).expect("head is JSON"));
+        };
+        let session_ref = binding.session_ref();
+        let mut meta = HeadMeta::new(&session.lineage, session.last_activity);
+        if session.observed_rows > 0 {
+            meta = meta.with_last_ordinal(session.observed_rows - 1);
+        }
+        if let Some(head) = self.store.last_cursor(&session_ref)? {
+            meta = meta.with_head(head.to_head());
+        }
+        let runs: Vec<RunRecord> = self.store.read(&session_ref, |tx| tx.runs())?;
+        if let Some(run) = runs.iter().rev().find(|r| {
+            r.lineage == session.lineage && !matches!(r.state.as_str(), "pending" | "retracted")
+        }) {
+            meta = meta.with_last_run_state(LastRunState {
+                run_id: run.run_id.clone(),
+                state: run.state.clone(),
+                reason: run.reason.clone(),
+            });
+        }
+        Ok(serde_json::to_value(meta).expect("head is JSON"))
+    }
+
+    fn run_in(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        run_id: &str,
+    ) -> Result<Option<RunRecord>, Refusal> {
+        let run: Option<RunRecord> = self.store.read(session_ref, |tx| tx.run(run_id))?;
+        Ok(run.filter(|r| r.lineage == session.lineage && r.state != "retracted"))
+    }
+
+    pub(super) async fn run_status(
+        &self,
+        binding: &Binding,
+        params: &Value,
+    ) -> Result<Value, Refusal> {
+        let request: RunStatusRequest = decode_strict(params, &["run_id"])?;
+        let Some(session) = self.readable(binding).await? else {
+            return Ok(json!({"state": "unknown"}));
+        };
+        let session_ref = binding.session_ref();
+        let Some(run_id) = request.run_id else {
+            // The optional session-level form, in this runner's own schema.
+            let state = match &session.host {
+                Some(host) => match self.host.state(&session.key, &host.id).await {
+                    Ok((host::HostState::Idle, _)) => "idle",
+                    Ok((host::HostState::Busy, _)) => "busy",
+                    Ok((host::HostState::Ended, _)) => "ended",
+                    _ => "unknown",
+                },
+                None => "unknown",
+            };
+            return Ok(json!({"state": state, "lineage_id": session.lineage}));
+        };
+        let Some(run) = self.run_in(&session_ref, &session, &run_id)? else {
+            return Ok(json!({"state": "unknown"}));
+        };
+        let state = if run.state == "pending" {
+            "active"
+        } else {
+            run.state.as_str()
+        };
+        let mut status = RunStatus::new(state);
+        if let Some(reason) = &run.reason {
+            status = status.with_reason(RunReason::from(reason.clone()));
+        }
+        if let Some(error) = run
+            .error
+            .clone()
+            .and_then(|e| serde_json::from_value(e).ok())
+        {
+            status = status.with_error(error);
+        }
+        if run.terminal() {
+            let sends: Vec<SendRecord> = self.store.read(&session_ref, |tx| tx.sends())?;
+            let undelivered = run
+                .steers
+                .iter()
+                .filter(|id| {
+                    !sends.iter().any(|s| {
+                        &&s.send_id == id && s.delivered.as_ref().is_some_and(|d| d.is_delivered())
+                    })
+                })
+                .cloned()
+                .collect();
+            status = status.with_undelivered_steers(undelivered);
+        }
+        let mut value = serde_json::to_value(status).expect("run status is JSON");
+        if run.terminal() {
+            if let Ok(rows) = self.rows(&session).await {
+                let attribution = attribute(&rows, &self.delivered_messages(&session)?);
+                if let Some(last) = rows
+                    .iter()
+                    .zip(&attribution)
+                    .rev()
+                    .find(|(r, a)| a.as_deref() == Some(&run.run_id) && r.role == "assistant")
+                {
+                    if let Some(finish) = &last.0.finish {
+                        value["final_step_finish_reason"] = json!(finish);
+                    }
+                }
+            }
+        }
+        Ok(value)
+    }
+
+    pub(super) async fn run_result(
+        &self,
+        binding: &Binding,
+        params: &Value,
+    ) -> Result<Value, Refusal> {
+        let request: RunResultRequest = decode_strict(params, &["run_id"])?;
+        let unknown = || Refusal::new(errors::UNKNOWN_RUN, "the session has no such run", None);
+        let session = self.readable(binding).await?.ok_or_else(unknown)?;
+        let session_ref = binding.session_ref();
+        let run = self
+            .run_in(&session_ref, &session, &request.run_id)?
+            .ok_or_else(unknown)?;
+        let state = if run.state == "pending" {
+            "active"
+        } else {
+            run.state.as_str()
+        };
+        let mut result = RunResult::new(&run.run_id, state);
+        if let Some(reason) = &run.reason {
+            result = result.with_reason(reason);
+        }
+        if let Some(error) = run
+            .error
+            .clone()
+            .and_then(|e| serde_json::from_value(e).ok())
+        {
+            result = result.with_error(error);
+        }
+        if run.state == "completed" {
+            let rows = self.rows(&session).await?;
+            let attribution = attribute(&rows, &self.delivered_messages(&session)?);
+            let index = rows
+                .iter()
+                .zip(&attribution)
+                .rposition(|(r, a)| a.as_deref() == Some(&run.run_id) && r.role == "assistant")
+                .or_else(|| {
+                    attribution
+                        .iter()
+                        .rposition(|a| a.as_deref() == Some(&run.run_id))
+                });
+            if let Some(index) = index {
+                let row = &rows[index];
+                let text = if row.role == "assistant" {
+                    cortexkit_role_llm_runner::run::join_text_parts(&row.text)
+                } else {
+                    String::new()
+                };
+                result = result.with_final_message(FinalMessage {
+                    ordinal: index as u64,
+                    mid: row.id.clone(),
+                    text,
+                });
+            }
+        }
+        Ok(serde_json::to_value(result).expect("run result is JSON"))
+    }
+}

@@ -87,6 +87,32 @@ impl Http {
     ) -> Result<Option<Value>, RunnerError> {
         self.json_mode(method, path, body, budget, false).await
     }
+    /// The response body exactly as the host sent it, for readers that must pass host
+    /// rows on without re-encoding them. `None` when the host answers 404.
+    pub async fn raw_json(
+        &self,
+        path: &str,
+        budget: Duration,
+    ) -> Result<Option<Bytes>, RunnerError> {
+        tokio::time::timeout(budget, async {
+            let response = self.request("GET", path, None).await?;
+            if response.status() == 404 {
+                return Ok(None);
+            }
+            if !response.status().is_success() || !json_content_type(&response) {
+                return Err(RunnerError::InvalidResponse);
+            }
+            Ok(Some(
+                Limited::new(response.into_body(), 8 * 1024 * 1024)
+                    .collect()
+                    .await
+                    .map_err(|_| RunnerError::Transport)?
+                    .to_bytes(),
+            ))
+        })
+        .await
+        .map_err(|_| RunnerError::Transport)?
+    }
     async fn json_mode(
         &self,
         method: &str,
