@@ -40,6 +40,14 @@ fn error(e: impl std::fmt::Display) -> HarnessError {
 fn json_file(path: &Path, value: &Value) -> Result<(), HarnessError> {
     std::fs::write(path, value.to_string()).map_err(error)
 }
+/// Open a log for appending, so a restart on the same root keeps the earlier daemon's lines.
+fn append(path: &Path) -> Result<std::fs::File, HarnessError> {
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(error)
+}
 async fn wait_file(path: &Path) -> Result<(), HarnessError> {
     tokio::time::timeout(Duration::from_secs(60), async {
         while !path.exists() {
@@ -238,8 +246,8 @@ impl Subject {
             .env("SUBC_PORT", "0")
             .current_dir(root)
             .process_group(0)
-            .stdout(std::fs::File::create(root.join("daemon.log")).map_err(error)?)
-            .stderr(std::fs::File::create(root.join("daemon.stderr")).map_err(error)?);
+            .stdout(append(&root.join("daemon.log"))?)
+            .stderr(append(&root.join("daemon.stderr"))?);
         unsafe {
             command.pre_exec(|| {
                 libc::umask(0o077);

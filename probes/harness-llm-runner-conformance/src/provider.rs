@@ -156,7 +156,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 request.header.channel,
                 request.header.epoch,
                 request.header.corr,
-                serde_json::to_vec(&response).unwrap(),
+                // A PONG is a header-only frame: the daemon rejects any body.
+                if ty.is_pure_header() {
+                    Vec::new()
+                } else {
+                    serde_json::to_vec(&response).unwrap()
+                },
             )
             .unwrap();
             let _ = write_frame(&mut *writer.lock().await, &frame).await;

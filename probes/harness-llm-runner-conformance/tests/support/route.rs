@@ -36,15 +36,13 @@ pub async fn send(
     body: Value,
 ) -> Result<(), RouteFailure> {
     let flags = Flags::new(false, Priority::Interactive, false);
-    let frame = Frame::build(
-        ty,
-        flags,
-        channel,
-        epoch,
-        corr,
-        serde_json::to_vec(&body).map_err(failure)?,
-    )
-    .map_err(failure)?;
+    // CANCEL, PING, PONG and GOODBYE are header-only frames: the daemon rejects any body.
+    let body = if ty.is_pure_header() {
+        Vec::new()
+    } else {
+        serde_json::to_vec(&body).map_err(failure)?
+    };
+    let frame = Frame::build(ty, flags, channel, epoch, corr, body).map_err(failure)?;
     write_frame(stream, &frame).await.map_err(failure)
 }
 async fn receive(stream: &mut TcpStream, corr: u64) -> Result<Frame, RouteFailure> {
