@@ -1,0 +1,106 @@
+#![cfg(unix)]
+#[path = "support/crash.rs"]
+mod crash;
+#[path = "support/model.rs"]
+mod model;
+#[path = "support/native.rs"]
+mod native;
+#[path = "support/rig.rs"]
+mod rig;
+#[path = "support/route.rs"]
+mod route;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires private pinned CK_SUBC_BIN, THALAMUS_SUBCONSCIOUS_ROOT and stock THALAMUS_OPENCODE_BIN; see README"]
+async fn real_runner_conformance() {
+    let subject = rig::Subject::new();
+    let scratch = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".scratch");
+    rig::private_dir(&scratch).unwrap();
+    let root = tempfile::Builder::new()
+        .prefix("run-")
+        .tempdir_in(scratch)
+        .unwrap();
+    let work = root.path().join("suite");
+    use cortexkit_role_harness::Harness;
+    use cortexkit_role_llm_runner_conformance::{
+        LlmRunnerSubject, RunnerRoute, Script, ScriptedPart, ScriptedToolCall, ScriptedTurn,
+    };
+    let smoke = subject.spawn(&root.path().join("smoke")).await.unwrap();
+    let arguments = serde_json::json!({"probe":"live-adapter-preflight"});
+    subject
+        .install_script(
+            "preflight",
+            Script {
+                turns: vec![
+                    ScriptedTurn::new(vec![ScriptedPart::ToolCall(ScriptedToolCall {
+                        tool_call_id: "preflight-call".into(),
+                        tool: "conformance_echo".into(),
+                        arguments: arguments.clone(),
+                        result: serde_json::json!({"marker":"PREFLIGHT_ECHO_RESULT"}),
+                        hold: false,
+                    })]),
+                    ScriptedTurn::new(vec![ScriptedPart::Text("PREFLIGHT_COMPLETE".into())]),
+                ],
+            },
+        )
+        .await
+        .unwrap();
+    let route = subject
+        .session_route(&smoke, "preflight", &subject.owner_stamp())
+        .await
+        .unwrap();
+    let mut params = subject.send_fields("preflight", true);
+    params.insert(
+        "prompt".into(),
+        serde_json::json!("Exercise the scripted model and echo provider."),
+    );
+    params.insert("send_id".into(), serde_json::json!("preflight"));
+    let admission = route
+        .request("session.send", serde_json::Value::Object(params))
+        .await;
+    println!("PREFLIGHT_ADMISSION {admission:?}");
+    let preflight = tokio::time::timeout(std::time::Duration::from_secs(45), async {
+        while {
+            let state = subject.model.shared.0.lock().unwrap();
+            let completed_exchange = state.requests.iter().any(|request| {
+                request["messages"].as_array().is_some_and(|messages| {
+                    messages.iter().any(|m| {
+                        m["role"] == "tool" && m.to_string().contains("PREFLIGHT_ECHO_RESULT")
+                    })
+                })
+            });
+            state.counts.get(&arguments.to_string()).copied() != Some(1) || !completed_exchange
+        } {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    let model_requests = subject.model.shared.0.lock().unwrap().requests.len();
+    println!(
+        "PREFLIGHT model_requests={} echo_invocations={} completed_exchange={}",
+        model_requests,
+        subject.tool_invocations(&arguments).await,
+        preflight.is_ok()
+    );
+    std::fs::write(
+        root.path().join("model-requests.json"),
+        serde_json::to_vec_pretty(&subject.model.shared.0.lock().unwrap().requests).unwrap(),
+    )
+    .unwrap();
+    drop(route);
+    drop(smoke);
+    let report = cortexkit_role_llm_runner_conformance::run_suite(&subject, &work)
+        .await
+        .unwrap();
+    let rendered = report.render();
+    println!("{rendered}");
+    let destination = std::path::PathBuf::from(
+        std::env::var_os("CONFORMANCE_REPORT")
+            .expect("set CONFORMANCE_REPORT to a durable report path outside target/"),
+    );
+    std::fs::write(&destination, &rendered).unwrap();
+    if preflight.is_err() || !matches!(report.verdict, cortexkit_role_llm_runner_conformance::SuiteVerdict::Passed | cortexkit_role_llm_runner_conformance::SuiteVerdict::ConformingForDeclaredCapabilities { .. }) {
+        let kept = root.keep();
+        panic!("conformance failed; kit report: {}; private daemon evidence: {}", destination.display(), kept.display());
+    }
+}

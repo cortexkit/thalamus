@@ -4,16 +4,34 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
-# The published conformance driver uses a newer SUBC wire generation than production.
+# The conformance kit uses a newer wire contract than the private test daemon.
 [workspace]
+
+[[bin]]
+name = "ck-thalamus-harness"
+path = "../../crates/thalamus-harness-module/src/main.rs"
+
+[[bin]]
+name = "conformance-provider"
+path = "src/provider.rs"
 
 [dependencies]
 thalamus-harness-module = { path = "../../crates/thalamus-harness-module", features = ["test-support"] }
+subc-protocol = "=0.31.0"
+subc-transport = "=0.12.0"
+subc-os = "0.1.15"
+cortexkit-role-tool-provider = "0.7.2"
+serde_json = "1"
+tracing = "0.1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
 
 [dev-dependencies]
 cortexkit-role-llm-runner-conformance = "=0.7.0"
 cortexkit-role-llm-runner = "=0.3.0"
-serde_json = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+cortexkit-role-harness = "=0.1.0"
+cortexkit-test-support = "0.1.6"
 async-trait = "0.1"
+libc = "0.2"
 tempfile = "3"
+tiny_http = "0.12"
+rusqlite = { version = "0.32", features = ["bundled"] }

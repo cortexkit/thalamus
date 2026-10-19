@@ -109,6 +109,9 @@ LOCAL_HOST_BINARY = {
     # THALAMUS_CLAUDE_BIN: module management through Claude Code 2.1.291 with a
     # private HOME/config and the loopback fake provider; no production gateway or quota.
     "thalamus-harness-module claude::tests::real_claude_module_session",
+    # CK_SUBC_BIN at the workspace daemon pin and private stock OpenCode 1.18.35:
+    # real management routes, scripted loopback model and supervised conformance_echo.
+    "harness-llm-runner-conformance::live real_runner_conformance",
     # CK_SUBC_BIN and CK_BUS_BIN select test builds; CK_NATS_SERVER_BIN (or PATH)
     # selects nats-server. CK_BUS_TESTKIT_REQUIRE=1 refuses missing prerequisites.
     # The kit starts isolated processes/state, never installed ck-* defaults or operator data.
@@ -170,6 +173,9 @@ def listed(run_ignored: str) -> set[str]:
     return listed_in(run_ignored, ["--workspace", "--lib", "--bins"]) | listed_in(
         run_ignored,
         ["--manifest-path", "probes/harness-session-events-bus/Cargo.toml", "--test", "bus"],
+    ) | listed_in(
+        run_ignored,
+        ["--manifest-path", "probes/harness-llm-runner-conformance/Cargo.toml", "--test", "live"],
     )
 
 

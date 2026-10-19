@@ -1,0 +1,186 @@
+use cortexkit_role_harness::HarnessError;
+use cortexkit_role_llm_runner_conformance::{Reply, RouteFailure, RunnerRoute, SubscribeOutcome};
+use serde_json::{json, Value};
+use std::{path::Path, time::Duration};
+use subc_protocol::{Flags, Frame, FrameType, Priority};
+use subc_transport::{authenticate_client, connection_file, read_frame, write_frame};
+use tokio::{
+    net::TcpStream,
+    sync::Mutex,
+    time::{timeout, Instant},
+};
+
+fn failure(error: impl std::fmt::Display) -> RouteFailure {
+    RouteFailure::new(error.to_string())
+}
+pub async fn connect(path: &Path) -> Result<TcpStream, HarnessError> {
+    let config = connection_file::read(path).map_err(|e| HarnessError::new(e.to_string()))?;
+    let endpoint = &config.endpoints[0];
+    if endpoint.host != "127.0.0.1" && endpoint.host != "localhost" {
+        return Err(HarnessError::new("private daemon must use loopback"));
+    }
+    let mut stream = TcpStream::connect((endpoint.host.as_str(), endpoint.port))
+        .await
+        .map_err(|e| HarnessError::new(e.to_string()))?;
+    authenticate_client(&mut stream, &config, Duration::from_secs(3))
+        .await
+        .map_err(|e| HarnessError::new(e.to_string()))?;
+    Ok(stream)
+}
+pub async fn send(
+    stream: &mut TcpStream,
+    ty: FrameType,
+    channel: u16,
+    epoch: u32,
+    corr: u64,
+    body: Value,
+) -> Result<(), RouteFailure> {
+    let flags = Flags::new(false, Priority::Interactive, false);
+    let frame = Frame::build(
+        ty,
+        flags,
+        channel,
+        epoch,
+        corr,
+        serde_json::to_vec(&body).map_err(failure)?,
+    )
+    .map_err(failure)?;
+    write_frame(stream, &frame).await.map_err(failure)
+}
+async fn receive(stream: &mut TcpStream, corr: u64) -> Result<Frame, RouteFailure> {
+    loop {
+        let frame = read_frame(stream)
+            .await
+            .map_err(failure)?
+            .ok_or_else(|| failure("daemon EOF"))?;
+        if frame.header.ty == FrameType::Ping {
+            send(
+                stream,
+                FrameType::Pong,
+                frame.header.channel,
+                frame.header.epoch,
+                frame.header.corr,
+                Value::Null,
+            )
+            .await?;
+        } else if frame.header.corr == corr {
+            return Ok(frame);
+        }
+    }
+}
+pub async fn rpc(
+    stream: &mut TcpStream,
+    channel: u16,
+    epoch: u32,
+    corr: u64,
+    body: Value,
+) -> Result<Reply, RouteFailure> {
+    send(stream, FrameType::Request, channel, epoch, corr, body).await?;
+    let frame = timeout(Duration::from_secs(90), receive(stream, corr))
+        .await
+        .map_err(failure)??;
+    match frame.header.ty {
+        FrameType::Response => Ok(Reply::Response(
+            serde_json::from_slice(&frame.body).map_err(failure)?,
+        )),
+        FrameType::Error => Ok(Reply::Error(
+            serde_json::from_slice(&frame.body).map_err(failure)?,
+        )),
+        ty => Err(failure(format!("unexpected RPC frame {ty:?}"))),
+    }
+}
+pub struct Route {
+    pub stream: Mutex<TcpStream>,
+    pub channel: u16,
+    pub epoch: u32,
+}
+impl Route {
+    pub async fn open(path: &Path, request: Value) -> Result<Self, HarnessError> {
+        let mut stream = connect(path).await?;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut corr = 1;
+        loop {
+            let reply = rpc(&mut stream, 0, 0, corr, request.clone())
+                .await
+                .map_err(|e| HarnessError::new(e.message))?;
+            match reply {
+                Reply::Response(value) => {
+                    return Ok(Self {
+                        stream: Mutex::new(stream),
+                        channel: value["route_channel"]
+                            .as_u64()
+                            .ok_or_else(|| HarnessError::new(format!("bad route.open: {value}")))?
+                            as u16,
+                        epoch: value["route_epoch"]
+                            .as_u64()
+                            .ok_or_else(|| HarnessError::new("missing route epoch"))?
+                            as u32,
+                    })
+                }
+                Reply::Error(value)
+                    if ["target_unavailable", "module_warming"].contains(&value.code.as_str())
+                        && Instant::now() < deadline =>
+                {
+                    corr += 1;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                reply => return Err(HarnessError::new(format!("route.open: {reply:?}"))),
+            }
+        }
+    }
+}
+#[async_trait::async_trait]
+impl RunnerRoute for Route {
+    async fn request(&self, method: &str, params: Value) -> Result<Reply, RouteFailure> {
+        rpc(
+            &mut *self.stream.lock().await,
+            self.channel,
+            self.epoch,
+            1000,
+            json!({"method":method,"params":params}),
+        )
+        .await
+    }
+    async fn subscribe(&self, params: Value) -> Result<SubscribeOutcome, RouteFailure> {
+        let mut stream = self.stream.lock().await;
+        send(
+            &mut stream,
+            FrameType::Request,
+            self.channel,
+            self.epoch,
+            1001,
+            json!({"method":"session.subscribe","params":params}),
+        )
+        .await?;
+        let mut events = Vec::new();
+        loop {
+            match timeout(Duration::from_millis(500), receive(&mut stream, 1001)).await {
+                Err(_) => break,
+                Ok(Err(error)) => return Err(error),
+                Ok(Ok(frame)) => match frame.header.ty {
+                    FrameType::Error => {
+                        return Ok(SubscribeOutcome::Refused(
+                            serde_json::from_slice(&frame.body).map_err(failure)?,
+                        ))
+                    }
+                    FrameType::StreamData => {
+                        events.push(serde_json::from_slice(&frame.body).map_err(failure)?)
+                    }
+                    FrameType::StreamEnd => break,
+                    FrameType::Response => {}
+                    ty => return Err(failure(format!("unexpected subscription frame {ty:?}"))),
+                },
+            }
+        }
+        send(
+            &mut stream,
+            FrameType::Cancel,
+            self.channel,
+            self.epoch,
+            1001,
+            Value::Null,
+        )
+        .await?;
+        Ok(SubscribeOutcome::Events(events))
+    }
+}
