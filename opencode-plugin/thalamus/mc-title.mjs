@@ -1,7 +1,10 @@
-// OpenCode v1.18.35 packages/opencode/src/agent/prompt/title.txt. The stock
-// title agent uses this base before any user-system suffix (agent/agent.ts,
-// session/llm/request.ts). This content match identifies the one-use title
-// exemption; an agent name alone never authorizes an unmanaged provider send.
+// The system prompt OpenCode v1.18.35 gives its built-in title generator
+// (packages/opencode/src/agent/prompt/title.txt), which it sends before any
+// user-configured system text (agent/agent.ts, session/llm/request.ts).
+// A runner-managed session refuses any request whose system prompt the module
+// didn't compose, except OpenCode's own title request. That exception is
+// recognised by this exact prompt text, and only once per sighting, never by
+// the request's agent name alone, which any agent could carry.
 export const STOCK_TITLE_PROMPT = `You are a title generator. You output ONLY a thread title. Nothing else.
 
 <task>

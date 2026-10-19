@@ -24,8 +24,11 @@ const DIGEST = /^[0-9a-f]{64}$/;
 const modelKey = (model) => typeof model?.providerID === "string" && typeof model?.id === "string"
   ? JSON.stringify([model.providerID, model.id]) : undefined;
 
-// Bind arrays to a single messages pass in either hook order. Only the latest
-// user's identity is retained, never a second copy of the conversation history.
+// Pairs each system-prompt array OpenCode hands the system hook with the one
+// history transform (`messages.transform`) of the same model request, whichever
+// of the two hooks OpenCode calls first; builds differ in that order. Per
+// session it keeps only the newest user message's id and agent for that
+// pairing, never a copy of the conversation history.
 function systemTracker() {
   const sessions = new Map();
   const stateOf = (id) => {
@@ -177,8 +180,10 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
       const body = { ...shimEnvelope(sessionID), model, host_system: system.join("\n\n") };
       const reply = await shimExchange(settings, SYSTEM, body, JSON.stringify(body), now() + budgetMs, now);
       if (typeof reply.system !== "string") throw failure("invalid_reply");
-      // OpenCode copies these strings before params. Keep the same array object,
-      // with the module's entire composition in one entry, before that copy.
+      // OpenCode copies the system strings into the provider request before it
+      // calls `chat.params`, so the composed prompt must be in place by then.
+      // Replace the contents of the array OpenCode passed in (never swap in a
+      // new array), with the module's whole composition as its single entry.
       system.splice(0, system.length, reply.system);
       composed.set(system, reply.system);
       if (request.ready) material.managed(sessionID, request);
