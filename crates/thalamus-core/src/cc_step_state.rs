@@ -150,6 +150,13 @@ pub const MIGRATIONS: &[Migration] = &[
             UNIQUE (lineage_id, dispatch_seq)
         );",
     },
+    Migration {
+        version: 7,
+        // Admission times describe durable history, not the time a read or retry
+        // happened. Existing rows remain unknown rather than inventing a timestamp.
+        statements: "ALTER TABLE cc_step_source ADD COLUMN admitted_at_ms INTEGER;
+        ALTER TABLE cc_step_lineage ADD COLUMN updated_at_ms INTEGER;",
+    },
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -529,6 +536,8 @@ pub struct Head {
 struct LineageState {
     scope: Scope,
     next_ordinal: u64,
+    #[serde(skip)]
+    updated_at_ms: Option<i64>,
     #[serde(default, rename = "sources", skip_serializing)]
     legacy_sources: BTreeMap<String, SourceMessage>,
     #[serde(default, rename = "steps", skip_serializing)]
@@ -545,6 +554,7 @@ impl LineageState {
         Self {
             scope,
             next_ordinal: 0,
+            updated_at_ms: None,
             legacy_sources: BTreeMap::new(),
             legacy_steps: BTreeMap::new(),
             legacy_publications: BTreeMap::new(),

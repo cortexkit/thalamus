@@ -74,6 +74,86 @@ fn refused<T>(result: Result<T, Error>, expected: Refusal) {
 }
 
 #[test]
+fn admission_times_are_durable_write_once_and_update_only_for_new_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    let descriptor = descriptor(&dir);
+    let first = source(0, "first");
+    let second = source(1, "second");
+    {
+        let ledger = StepLedger::open(&descriptor).unwrap();
+        ledger
+            .with_actor(&scope(), |actor| {
+                assert_eq!(actor.updated_at_ms()?, None);
+                actor.admit_at(first.clone(), 1000)?;
+                assert_eq!(actor.source_admitted_at_ms(&first.mid)?, Some(1000));
+                assert_eq!(actor.updated_at_ms()?, Some(1000));
+                actor.admit_at(first.clone(), 2000)?;
+                assert_eq!(actor.source_admitted_at_ms(&first.mid)?, Some(1000));
+                assert_eq!(actor.updated_at_ms()?, Some(1000));
+                actor.admit_at(second.clone(), 3000)?;
+                assert_eq!(actor.updated_at_ms()?, Some(3000));
+                Ok(())
+            })
+            .unwrap();
+    }
+    let ledger = StepLedger::open(&descriptor).unwrap();
+    ledger
+        .with_actor(&scope(), |actor| {
+            assert_eq!(actor.source_admitted_at_ms(&first.mid)?, Some(1000));
+            assert_eq!(actor.source_admitted_at_ms(&second.mid)?, Some(3000));
+            assert_eq!(actor.updated_at_ms()?, Some(3000));
+            assert_eq!(actor.source_admitted_at_ms("unknown")?, None);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn admission_time_migration_leaves_older_rows_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(cortexkit_store::open_sqlite(&descriptor(&dir)).unwrap());
+    db.migrate(NAMESPACE, &MIGRATIONS[..6]).unwrap();
+    db.with_conn_fenced(|conn| {
+        conn.execute("INSERT INTO cc_step_lineage (lineage_id,state_json) VALUES (?1,?2)", rusqlite::params![scope().lineage_id(), serde_json::to_string(&LineageState::new(scope())).unwrap()])?;
+        conn.execute("INSERT INTO cc_step_source (lineage_id,ordinal,mid,ingest,provenance) VALUES (?1,0,'old',x'7b7d',x'7b7d')", [scope().lineage_id()])?;
+        Ok(())
+    }).unwrap();
+    let ledger = StepLedger::from_shared(db).unwrap();
+    ledger
+        .with_actor(&scope(), |actor| {
+            assert_eq!(actor.source_admitted_at_ms("old")?, None);
+            assert_eq!(actor.updated_at_ms()?, None);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn admission_time_and_lineage_progress_roll_back_with_a_failed_admission() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(cortexkit_store::open_sqlite(&descriptor(&dir)).unwrap());
+    let ledger = StepLedger::from_shared(db.clone()).unwrap();
+    let first = source(0, "first");
+    ledger
+        .with_actor(&scope(), |actor| actor.admit_at(first.clone(), 1000))
+        .unwrap();
+    db.with_conn_fenced(|conn| {
+        conn.execute_batch("CREATE TRIGGER fail_admission_time BEFORE UPDATE ON cc_step_lineage BEGIN SELECT RAISE(ABORT,'reject progress'); END;")
+    }).unwrap();
+    ledger
+        .with_actor(&scope(), |actor| {
+            let second = source(1, "second");
+            assert!(actor.admit_at(second.clone(), 2000).is_err());
+            assert_eq!(actor.source_admitted_at_ms(&second.mid)?, None);
+            assert_eq!(actor.updated_at_ms()?, Some(1000));
+            assert_eq!(actor.sources()?, vec![first]);
+            assert_eq!(actor.next_ordinal()?, 1);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
 fn ids_are_message_local_across_prefix_rewrite() {
     let old_prefix = source(0, "original prefix");
     let tail = source(1, "unchanged tail");
@@ -435,7 +515,7 @@ fn pre_format_store_loads_legacy_empty_and_nonempty_applied_records() {
         db.migrate(NAMESPACE, MIGRATIONS).unwrap();
         db.with_conn(|conn| {
             conn.execute(
-                "INSERT INTO cc_step_lineage VALUES (?1, ?2)",
+                "INSERT INTO cc_step_lineage (lineage_id, state_json) VALUES (?1, ?2)",
                 rusqlite::params![
                     scope().lineage_id(),
                     r#"{
@@ -458,7 +538,7 @@ fn pre_format_store_loads_legacy_empty_and_nonempty_applied_records() {
                     br#"{"role":"user","content":"legacy N"}"#.as_slice()
                 };
                 conn.execute(
-                    "INSERT INTO cc_step_source VALUES (?1, ?2, ?3, ?4, ?4)",
+                    "INSERT INTO cc_step_source (lineage_id, ordinal, mid, ingest, provenance) VALUES (?1, ?2, ?3, ?4, ?4)",
                     rusqlite::params![scope().lineage_id(), ordinal, mid, ingest],
                 )?;
                 conn.execute(
@@ -857,7 +937,7 @@ fn new_namespace_keeps_rollback_migration_chains_unchanged() {
         before,
         vec![
             ("cc_hook_cut_step", 1),
-            ("cc_step_state", 6),
+            ("cc_step_state", 7),
             ("deferred_commands", 2),
             ("descent_edges", 1),
             ("hook_cut", 1),
@@ -892,7 +972,7 @@ fn new_namespace_keeps_rollback_migration_chains_unchanged() {
         assert!(!outcome.store_ahead());
     }
     let new_outcome = db.migrate(NAMESPACE, MIGRATIONS).unwrap();
-    assert_eq!(new_outcome.recorded, 6);
+    assert_eq!(new_outcome.recorded, 7);
     assert_ne!(NAMESPACE, "mid");
 }
 

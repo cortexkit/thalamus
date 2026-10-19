@@ -409,6 +409,17 @@ impl LineageActor<'_> {
     }
 
     pub fn admit(&self, source: SourceMessage) -> Result<Admission, Error> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+            .min(i64::MAX as u128) as i64;
+        self.admit_at(source, now)
+    }
+
+    /// A turn can use one wall-clock time for its whole admitted batch. Replays
+    /// preserve the first time, even when the caller presents a later timestamp.
+    pub fn admit_at(&self, source: SourceMessage, admitted_at_ms: i64) -> Result<Admission, Error> {
         self.tx(|tx, state| {
             if let Some(known) = source_by_mid(tx, &source.mid)? {
                 if known.ordinal != source.ordinal || known.ingest != source.ingest {
@@ -425,15 +436,33 @@ impl LineageActor<'_> {
             let Some(next) = source.ordinal.checked_add(1) else {
                 return Ok(Err(Refusal::ExhaustedOrdinal));
             };
-            insert_source(tx, &source)?;
+            insert_source_at(tx, &source, Some(admitted_at_ms))?;
             inherit_reused(tx, state, &source)?;
             state.next_ordinal = next;
+            state.updated_at_ms = Some(admitted_at_ms);
             save_state(tx, state)?;
             Ok(Ok(Admission {
                 source,
                 newly_admitted: true,
             }))
         })
+    }
+
+    pub fn source_admitted_at_ms(&self, mid: &str) -> Result<Option<i64>, Error> {
+        self.tx(|tx, _| {
+            tx.conn
+                .query_row(
+                    "SELECT admitted_at_ms FROM cc_step_source WHERE lineage_id=?1 AND mid=?2",
+                    rusqlite::params![tx.lineage, mid],
+                    |row| row.get::<_, Option<i64>>(0),
+                )
+                .optional()
+                .map(|value| Ok(value.flatten()))
+        })
+    }
+
+    pub fn updated_at_ms(&self) -> Result<Option<i64>, Error> {
+        self.tx(|_, state| Ok(Ok(state.updated_at_ms)))
     }
 
     /// Import only untagged originals with exact legacy identity evidence. Require
@@ -1048,18 +1077,19 @@ fn reconcile_completion(tx: &Tx<'_>, request_id: &str) -> rusqlite::Result<bool>
 }
 
 fn load_state(tx: &Tx<'_>, scope: &Scope) -> rusqlite::Result<LineageState> {
-    let encoded: Option<String> = tx
+    let encoded: Option<(String, Option<i64>)> = tx
         .conn
         .query_row(
-            "SELECT state_json FROM cc_step_lineage WHERE lineage_id = ?1",
+            "SELECT state_json, updated_at_ms FROM cc_step_lineage WHERE lineage_id = ?1",
             [&tx.lineage],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    let Some(encoded) = encoded else {
+    let Some((encoded, updated_at_ms)) = encoded else {
         return Ok(LineageState::new(scope.clone()));
     };
     let mut state: LineageState = serde_json::from_str(&encoded).map_err(json_error)?;
+    state.updated_at_ms = updated_at_ms;
     // A row written before the per-message tables existed still carries its sources,
     // records and publications inline. Move them out once, in this same transaction.
     if !state.legacy_sources.is_empty()
@@ -1083,9 +1113,9 @@ fn load_state(tx: &Tx<'_>, scope: &Scope) -> rusqlite::Result<LineageState> {
 fn save_state(tx: &Tx<'_>, state: &LineageState) -> rusqlite::Result<()> {
     let encoded = serde_json::to_string(state).map_err(json_error)?;
     tx.conn.execute(
-        "INSERT INTO cc_step_lineage (lineage_id, state_json) VALUES (?1, ?2)
-         ON CONFLICT(lineage_id) DO UPDATE SET state_json = excluded.state_json",
-        rusqlite::params![tx.lineage, encoded],
+        "INSERT INTO cc_step_lineage (lineage_id, state_json, updated_at_ms) VALUES (?1, ?2, ?3)
+         ON CONFLICT(lineage_id) DO UPDATE SET state_json = excluded.state_json, updated_at_ms = excluded.updated_at_ms",
+        rusqlite::params![tx.lineage, encoded, state.updated_at_ms],
     )?;
     Ok(())
 }
@@ -1132,15 +1162,24 @@ fn ordinal_taken(tx: &Tx<'_>, ordinal: u64) -> rusqlite::Result<bool> {
 }
 
 fn insert_source(tx: &Tx<'_>, source: &SourceMessage) -> rusqlite::Result<()> {
+    insert_source_at(tx, source, None)
+}
+
+fn insert_source_at(
+    tx: &Tx<'_>,
+    source: &SourceMessage,
+    admitted_at_ms: Option<i64>,
+) -> rusqlite::Result<()> {
     tx.conn.execute(
-        "INSERT INTO cc_step_source (lineage_id, ordinal, mid, ingest, provenance)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT INTO cc_step_source (lineage_id, ordinal, mid, ingest, provenance, admitted_at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         rusqlite::params![
             tx.lineage,
             source.ordinal as i64,
             source.mid,
             source.ingest,
-            source.provenance
+            source.provenance,
+            admitted_at_ms
         ],
     )?;
     Ok(())
