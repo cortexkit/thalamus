@@ -182,7 +182,9 @@ async fn gateway_provider_reads_session_over_real_daemon() {
     .canonicalize_project_root(thalamus_core::identity::ProjectRootCanonicalizer::shared())
     .await
     .project_root
-    .unwrap();
+    .root()
+    .unwrap()
+    .to_owned();
     assert_ne!(
         bind_project.to_str().unwrap(),
         seed_root,

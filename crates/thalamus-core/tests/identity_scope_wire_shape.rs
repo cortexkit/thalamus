@@ -61,7 +61,7 @@ fn native_subagent_scope_keeps_the_valid_subagent_identity() {
         AgentClass::Subagent("a4668d5e43e7bd62d".to_string())
     );
     assert_eq!(
-        identity.project_root.as_deref(),
+        identity.project_root.root(),
         Some("/workspace/subagent-project")
     );
 }

@@ -1437,8 +1437,8 @@ expect_message = "did not exit cleanly within 10 s of its daemon connection"
 id = "guidance-off-never-forwards-raw"
 guards = "A configured scoped turn with ctx_reduce and no full guidance is refused before upstream dispatch"
 file = "crates/thalamus-core/src/proxy.rs"
-old = "if state.transform_required\n                    && identity.project_root.is_some()\n                    && identity.agent.is_compactable()\n                    && !transform_surface_ready"
-new = "if false && state.transform_required // NON-VACUITY BREAK\n                    && identity.project_root.is_some()\n                    && identity.agent.is_compactable()\n                    && !transform_surface_ready"
+old = "if state.transform_required\n                    && matches!(identity.project_root, ProjectScope::Root(_))\n                    && identity.agent.is_compactable()\n                    && !transform_surface_ready"
+new = "if false && state.transform_required // NON-VACUITY BREAK\n                    && matches!(identity.project_root, ProjectScope::Root(_))\n                    && identity.agent.is_compactable()\n                    && !transform_surface_ready"
 test_file = "crates/thalamus-core/src/proxy.rs"
 runner = "cargo"
 package = "thalamus-core"
@@ -10615,3 +10615,42 @@ expect_red = ["runner_read::tests::symlinked_project_root_names_one_session_for_
 select = "expected"
 timeout_s = 600
 build_timeout_s = 1800
+
+# A directive whose root cannot be canonicalized marks a real conversation turn. Read
+# as "no directive" (the title-request scope), a stalled filesystem or a permission
+# error would send that turn to the provider without its context management.
+[[control]]
+id = "gateway-unresolved-root-never-reads-as-absent"
+guards = "A turn whose directive's root is stalled or unresolvable stays apart from a request with no directive and is refused with the retryable 503, never forwarded raw."
+file = "crates/thalamus-core/src/identity.rs"
+old = 'Err(reason) => ProjectScope::Unresolved(reason),'
+new = 'Err(_) => ProjectScope::Absent, // NON-VACUITY BREAK'
+test_file = "crates/thalamus-core/src/proxy/unresolved_root_tests.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["proxy::tests::unresolved_root_tests::a_stalled_root_refuses_the_turn_with_and_without_a_token", "proxy::tests::unresolved_root_tests::an_unresolvable_root_refuses_the_turn_with_and_without_a_token", "proxy::tests::unresolved_root_tests::an_unresolved_root_is_refused_on_a_configured_gateway_with_nothing_installed", "proxy::tests::unresolved_root_tests::a_plain_forwarder_refuses_only_the_launched_turn_under_an_unresolved_root"]
+only = false
+timeout_s = 600
+build_timeout_s = 1800
+
+[control.select]
+filter = "proxy::tests::unresolved_root_tests"
+
+[[control]]
+id = "gateway-unresolved-root-refused-before-forwarding"
+guards = "The request path refuses a compactable turn under an unresolved root on a managing gateway, and a launched turn on any gateway, with its own reason before the transform or provider is reached."
+file = "crates/thalamus-core/src/proxy.rs"
+old = 'if is_managed_conversation_turn || (managing && identity.agent.is_compactable()) {'
+new = 'if false && (is_managed_conversation_turn || (managing && identity.agent.is_compactable())) { // NON-VACUITY BREAK'
+test_file = "crates/thalamus-core/src/proxy/unresolved_root_tests.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["proxy::tests::unresolved_root_tests::a_stalled_root_refuses_the_turn_with_and_without_a_token", "proxy::tests::unresolved_root_tests::an_unresolvable_root_refuses_the_turn_with_and_without_a_token", "proxy::tests::unresolved_root_tests::an_unresolved_root_is_refused_on_a_configured_gateway_with_nothing_installed", "proxy::tests::unresolved_root_tests::a_plain_forwarder_refuses_only_the_launched_turn_under_an_unresolved_root"]
+only = false
+timeout_s = 600
+build_timeout_s = 1800
+
+[control.select]
+filter = "proxy::tests::unresolved_root_tests"

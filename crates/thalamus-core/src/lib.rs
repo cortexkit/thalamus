@@ -79,8 +79,8 @@ pub use guidance::{
 };
 pub use identity::{
     conversation_session, exact_instance_token_from_headers, extract_identity,
-    is_valid_instance_token, AgentClass, RequestIdentity, HARNESS_CLAUDE_CODE,
-    INSTANCE_TOKEN_HEADER,
+    is_valid_instance_token, AgentClass, ProjectScope, RequestIdentity, UnresolvedRoot,
+    HARNESS_CLAUDE_CODE, INSTANCE_TOKEN_HEADER,
 };
 pub use ingress::{IngressAllocator, RequestStamp, MAX_REQUEST_SEQUENCE};
 pub use instance_map::{

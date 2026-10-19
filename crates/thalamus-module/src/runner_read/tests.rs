@@ -964,7 +964,7 @@ fn symlinked_project_root_names_one_session_for_admission_and_provider_reads() {
         .unwrap()
         .canonicalize_project_root(thalamus_core::identity::ProjectRootCanonicalizer::shared()),
     );
-    let admitted_root = identity.project_root.unwrap();
+    let admitted_root = identity.project_root.root().unwrap().to_owned();
 
     let descriptor = StorageDescriptor {
         module_id: "thalamus".into(),

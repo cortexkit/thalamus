@@ -79,7 +79,8 @@ use crate::{
         GuidanceProvider,
     },
     identity::{
-        exact_instance_token_from_headers, extract_identity, AgentClass, INSTANCE_TOKEN_HEADER,
+        exact_instance_token_from_headers, extract_identity, AgentClass, ProjectScope,
+        INSTANCE_TOKEN_HEADER,
     },
     ingress::IngressAllocator,
     instance_map::InstanceMap,
@@ -1256,22 +1257,59 @@ async fn forward(
         if let Some(pipeline) = pipeline.as_ref() {
             pipeline.stats().record_refusal();
         }
-        let managed = request_identity
-            .as_ref()
-            .is_some_and(|id| id.project_root.is_some() && id.agent.is_compactable());
+        let managed = request_identity.as_ref().is_some_and(|id| {
+            matches!(id.project_root, ProjectScope::Root(_)) && id.agent.is_compactable()
+        });
         if let Some(refusal) = crate::hook_cut::managed_summary_refusal(managed, true) {
             return Ok(managed_summary_refused(refusal.code));
         }
         return Ok(summary_refused());
     }
 
+    // A turn that carried a working-directory directive whose root could not be
+    // canonicalized (a stalled filesystem or a path with no canonical form) is a real
+    // conversation turn. It has no root the session can be keyed under, so it cannot be
+    // managed, and forwarding it raw would send the provider a conversation without its
+    // context management. It is refused with the retryable 503 instead: the client
+    // retries, and by then the resolution has usually finished and filled the cache.
+    //
+    // Refused whenever context management applies to it: a token-launched turn on any
+    // gateway (as the missing-scope refusal below does), and any compactable turn on a
+    // gateway that manages context. A plain forwarder keeps forwarding untokened turns,
+    // since it would forward them raw with a resolved root too.
+    let unresolved = request_identity
+        .as_ref()
+        .and_then(|identity| match identity.project_root {
+            ProjectScope::Unresolved(reason) => Some((identity, reason)),
+            ProjectScope::Absent | ProjectScope::Root(_) => None,
+        });
+    if let Some((identity, reason)) = unresolved {
+        let managing = state.transform_required || pipeline.is_some();
+        if is_managed_conversation_turn || (managing && identity.agent.is_compactable()) {
+            let reason = format!("project root unresolved: {}", reason.as_str());
+            tracing::warn!(target: "thalamus.proxy",
+                agent = agent_class_label(&identity.agent),
+                managed_launch = is_managed_conversation_turn,
+                "refused a turn: {reason}");
+            if let Some(pipeline) = pipeline.as_ref() {
+                pipeline.stats().record_unavailable_before_plan(&reason);
+            }
+            if let Ok(mut sink) = state.failure.lock() {
+                sink.fail(format!("refused a turn: {reason}"));
+            }
+            return Ok(transform_unavailable(&reason));
+        }
+    }
+
     // A managed turn with no unambiguous native system scope cannot be routed safely.
     // Forwarding it raw would also skip lineage resolution and instance-map publication,
     // making the wrapper's session.resolve fail even though the turn reached the gateway.
+    // An unresolved root was refused above with its own reason; matching every scope
+    // that is not a root keeps this refusal standing even if that one is reordered.
     if is_managed_conversation_turn
         && request_identity
             .as_ref()
-            .is_some_and(|identity| identity.project_root.is_none())
+            .is_some_and(|identity| !matches!(identity.project_root, ProjectScope::Root(_)))
     {
         if request_identity
             .as_ref()
@@ -1297,11 +1335,13 @@ async fn forward(
     //
     // Scoped to what context management would actually have handled. A summary request
     // was refused above; single-message side requests and untrusted agents are outside
-    // this pipeline guard, and anything outside the Messages API was never in scope.
+    // this pipeline guard, and anything outside the Messages API was never in scope. A
+    // turn whose directive's root is unresolved counts as a turn here, not as a side
+    // request; the refusal above already caught it, and this keeps it caught.
     if pipeline.is_none() && state.transform_required && messages_body.is_some() {
-        let is_turn = request_identity
-            .as_ref()
-            .is_some_and(|id| id.project_root.is_some() && id.agent.is_compactable());
+        let is_turn = request_identity.as_ref().is_some_and(|id| {
+            !matches!(id.project_root, ProjectScope::Absent) && id.agent.is_compactable()
+        });
         if is_turn {
             if let Ok(mut sink) = state.failure.lock() {
                 sink.fail(
@@ -1358,13 +1398,15 @@ async fn forward(
                     ReduceToolSurface::Absent | ReduceToolSurface::Unauthorized => None,
                 };
                 // Forward raw (no compaction) when the request is not a compaction
-                // candidate: a sub-request without a project_root (e.g. title-gen), or
+                // candidate: a sub-request without a directive (e.g. title-gen), or
                 // an `Untrusted` agent classification (a subagent-marked turn whose id
-                // we cannot trust — it must never key onto the parent lineage).
+                // we cannot trust — it must never key onto the parent lineage). A
+                // compactable turn whose root is unresolved never gets here: it was
+                // refused before the pipeline, because a pipeline is installed.
                 // Drift tripwire for a subagent outside the wrapper-managed refusal above:
                 // if its working directory could not be parsed, count the raw bypass so the
                 // miss remains observable (never a parent — see `subagent_parse_miss`).
-                if identity.project_root.is_none()
+                if matches!(identity.project_root, ProjectScope::Absent)
                     && matches!(&identity.agent, AgentClass::Subagent(_))
                 {
                     state.subagent_parse_miss.fetch_add(1, Ordering::Relaxed);
@@ -1379,7 +1421,7 @@ async fn forward(
                     no_reduce_guidance = provider
                         .resolve_guidance(
                             &identity.session_id,
-                            identity.project_root.as_deref(),
+                            identity.project_root.root(),
                             crate::GuidanceVariant::NoReduce,
                         )
                         .await;
@@ -1387,7 +1429,7 @@ async fn forward(
                         requested_full_guidance = provider
                             .resolve_guidance(
                                 &identity.session_id,
-                                identity.project_root.as_deref(),
+                                identity.project_root.root(),
                                 crate::GuidanceVariant::Full,
                             )
                             .await;
@@ -1400,7 +1442,7 @@ async fn forward(
                     &requested_full_guidance,
                 );
                 if state.transform_required
-                    && identity.project_root.is_some()
+                    && matches!(identity.project_root, ProjectScope::Root(_))
                     && identity.agent.is_compactable()
                     && !transform_surface_ready
                 {
@@ -1417,7 +1459,7 @@ async fn forward(
                     &no_reduce_guidance
                 };
 
-                if identity.project_root.is_some()
+                if matches!(identity.project_root, ProjectScope::Root(_))
                     && identity.agent.is_compactable()
                     && transform_surface_ready
                 {
@@ -3247,6 +3289,10 @@ mod tests {
 
     mod codex_route_tests {
         include!("proxy/codex_route_tests.rs");
+    }
+
+    mod unresolved_root_tests {
+        include!("proxy/unresolved_root_tests.rs");
     }
 
     /// Guidance is appended and the anchor follows it, still inside the provider's budget.

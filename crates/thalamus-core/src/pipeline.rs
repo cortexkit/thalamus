@@ -236,6 +236,12 @@ impl TransformStats {
     /// A surface refusal happens before planning, but is still an observed unavailable
     /// turn. Keep it in the same outcome and refusal counters as a failed transform.
     pub fn record_guidance_unavailable(&self, reason: &str) {
+        self.record_unavailable_before_plan(reason);
+    }
+
+    /// Record a turn refused before it reached the transform, with the reason a reader
+    /// of the status surface needs to tell it from a failed pass.
+    pub fn record_unavailable_before_plan(&self, reason: &str) {
         self.turns_observed.fetch_add(1, Ordering::Relaxed);
         self.unavailable.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut slot) = self.last_unavailable_reason.lock() {
@@ -458,7 +464,7 @@ impl TransformPipeline {
                 wire_message_count,
                 session_id: identity.session_id.clone(),
                 agent_id: identity.agent.agent_id().map(str::to_string),
-                project_root: identity.project_root.clone(),
+                project_root: identity.project_root.root().map(str::to_owned),
                 guidance_hash16: guidance_hash16.to_string(),
                 tool_present: authorized_reduce_tool_name.is_some(),
                 extended_cache_ttl_offered,
@@ -728,7 +734,7 @@ mod tests {
     fn identity() -> RequestIdentity {
         RequestIdentity {
             session_id: "s1".to_string(),
-            project_root: Some("/tmp/project".to_string()),
+            project_root: crate::identity::ProjectScope::Root("/tmp/project".to_string()),
             agent: AgentClass::Parent,
         }
     }

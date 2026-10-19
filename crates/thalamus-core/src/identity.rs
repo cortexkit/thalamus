@@ -153,15 +153,68 @@ pub struct RequestIdentity {
     /// Which conversation (parent vs a specific subagent) this turn belongs to. The
     /// second component of the compaction key; see [`AgentClass`].
     pub agent: AgentClass,
-    /// The project root (working directory) — the SCOPE component. `None` when the
-    /// system prompt did not carry a "Primary working directory" line (e.g. a
-    /// title-generation sub-request), in which case the request is not a
-    /// compaction candidate.
+    /// The project root (working directory) — the SCOPE component. See [`ProjectScope`]
+    /// for what each state means and why a root that could not be resolved is kept apart
+    /// from a request that carried no directive at all.
     ///
-    /// [`extract_identity`] fills this with the directive's lexical spelling; the request
-    /// path replaces it with the daemon's canonical spelling through
+    /// [`extract_identity`] fills [`ProjectScope::Root`] with the directive's lexical
+    /// spelling; the request path replaces it with the daemon's canonical spelling, or
+    /// with [`ProjectScope::Unresolved`], through
     /// [`RequestIdentity::canonicalize_project_root`] before anything keys on it.
-    pub project_root: Option<String>,
+    pub project_root: ProjectScope,
+}
+
+/// What a request says about the project it belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProjectScope {
+    /// The system prompt carried no working-directory directive, or carried directives
+    /// that disagree. A title-generation sub-request looks like this; it is not a
+    /// conversation turn and is forwarded as it came.
+    Absent,
+    /// The directive's root. Out of [`extract_identity`] it is the directive's lexical
+    /// spelling; after [`RequestIdentity::canonicalize_project_root`] it is the daemon's
+    /// canonical spelling, the one every Magic Context bind carries.
+    Root(String),
+    /// The request carried a directive, so it is a real conversation turn, but its root
+    /// could not be turned into the daemon's spelling. A gateway that manages context
+    /// refuses such a turn rather than forwarding it unmanaged: it is NOT the same as
+    /// [`ProjectScope::Absent`], and reading it as a title request would send a
+    /// conversation to the provider without its context management.
+    Unresolved(UnresolvedRoot),
+}
+
+impl ProjectScope {
+    /// The root, when there is one to key on. `None` for both [`ProjectScope::Absent`]
+    /// and [`ProjectScope::Unresolved`], so a caller deciding whether to forward a
+    /// request raw must match on the scope instead of testing this for `None`.
+    pub fn root(&self) -> Option<&str> {
+        match self {
+            Self::Root(root) => Some(root),
+            Self::Absent | Self::Unresolved(_) => None,
+        }
+    }
+}
+
+/// Why a directive's root could not be canonicalized.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnresolvedRoot {
+    /// The filesystem did not answer within the deadline, or so many earlier
+    /// resolutions are still waiting on it that no new one was started. Usually
+    /// transient: the resolution keeps running and fills the cache for a retry.
+    Stalled,
+    /// The filesystem answered, but the path has no canonical form: a permission error,
+    /// a symlink loop, a missing `..` tail, or a result that is not UTF-8.
+    Unresolvable,
+}
+
+impl UnresolvedRoot {
+    /// The reason as it appears in logs, the failure record and the refusal message.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stalled => "stalled",
+            Self::Unresolvable => "unresolvable",
+        }
+    }
 }
 
 /// The maximum accepted session-id length. Claude Code's id is a 36-char UUID; the
@@ -360,8 +413,9 @@ fn project_root_key(path: &str, flavor: PathFlavor) -> Option<String> {
 ///
 /// `None` when the path cannot be resolved (a permission error, a symlink loop, a missing
 /// `..` tail) or the result is not UTF-8. The daemon's identical call fails on such a root
-/// too, so there is no spelling both sides could share; the request is treated as
-/// having no project scope rather than keyed under a root no bind can reach.
+/// too, so there is no spelling both sides could share. The request becomes
+/// [`ProjectScope::Unresolved`] rather than being keyed under a root no bind can reach,
+/// and a gateway that manages context refuses it.
 ///
 /// This touches the filesystem. The request path reaches it only through
 /// [`ProjectRootCanonicalizer`], which caches it and runs it off the async workers.
@@ -381,8 +435,8 @@ const CANONICAL_ROOT_CACHE_CAPACITY: usize = 256;
 
 /// How long a request waits for a root's first resolution. Realpath answers in
 /// microseconds on a healthy filesystem; past this the filesystem is treated as stalled
-/// and the request proceeds without a project scope, while the resolution keeps running
-/// and fills the cache for later requests.
+/// and the request is refused as [`UnresolvedRoot::Stalled`], while the resolution keeps
+/// running and fills the cache for the client's retry.
 const CANONICAL_ROOT_DEADLINE: Duration = Duration::from_secs(2);
 
 type RootResolver = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
@@ -440,39 +494,47 @@ impl ProjectRootCanonicalizer {
     pub fn shared() -> &'static Self {
         static SHARED: OnceLock<ProjectRootCanonicalizer> = OnceLock::new();
         SHARED.get_or_init(|| {
+            // This crate's own request-path tests need a root that stalls and one that
+            // fails, and the request path reaches only this shared instance.
+            #[cfg(test)]
+            let resolve: RootResolver = Arc::new(test_roots::resolve);
+            #[cfg(not(test))]
+            let resolve: RootResolver = Arc::new(canonical_project_root);
             Self::new(
-                Arc::new(canonical_project_root),
+                resolve,
                 CANONICAL_ROOT_CACHE_CAPACITY,
                 CANONICAL_ROOT_DEADLINE,
             )
         })
     }
 
-    /// The canonical spelling of `root`, or `None` when it cannot be resolved in time.
-    pub async fn resolve(&self, root: &str) -> Option<String> {
+    /// The canonical spelling of `root`, or why it has none in time.
+    pub async fn resolve(&self, root: &str) -> Result<String, UnresolvedRoot> {
         let mut pending = match self.lookup_or_start(root) {
-            Lookup::Cached(canonical) => return Some(canonical),
+            Lookup::Cached(canonical) => return Ok(canonical),
             Lookup::Wait(pending) => pending,
             Lookup::Saturated => {
                 tracing::warn!(target: "thalamus.identity",
                     "project root not canonicalized: too many resolutions in flight");
-                return None;
+                return Err(UnresolvedRoot::Stalled);
             }
         };
         let waited = tokio::time::timeout(self.inner.deadline, pending.wait_for(Option::is_some))
             .await
             .map(|answer| answer.map(|result| result.clone().flatten()));
         match waited {
-            Ok(Ok(Some(canonical))) => Some(canonical),
+            Ok(Ok(Some(canonical))) => Ok(canonical),
+            // `Ok(Err(_))` is a resolution that ended without answering (its blocking
+            // task panicked); there is still no canonical spelling to offer.
             Ok(_) => {
                 tracing::warn!(target: "thalamus.identity",
                     "project root not canonicalized: the path could not be resolved");
-                None
+                Err(UnresolvedRoot::Unresolvable)
             }
             Err(_) => {
                 tracing::warn!(target: "thalamus.identity",
                     "project root not canonicalized: the filesystem did not answer in time");
-                None
+                Err(UnresolvedRoot::Stalled)
             }
         }
     }
@@ -530,16 +592,47 @@ impl ProjectRootCanonicalizer {
 impl RequestIdentity {
     /// Replace the directive's lexical project root with the daemon's canonical spelling
     /// (see [`canonical_project_root`]). The gateway calls this once, where it extracts the
-    /// identity, so every later use sees the spelling Magic Context binds with. A root that
-    /// cannot be canonicalized becomes `None`: the request has no usable project scope.
+    /// identity, so every later use sees the spelling Magic Context binds with.
+    ///
+    /// A root that cannot be canonicalized becomes [`ProjectScope::Unresolved`], never
+    /// [`ProjectScope::Absent`]: the request did carry a directive, so it is a real turn
+    /// that the request path must refuse rather than forward as if it were a title
+    /// request.
     pub async fn canonicalize_project_root(
         mut self,
         canonicalizer: &ProjectRootCanonicalizer,
     ) -> Self {
-        if let Some(root) = self.project_root.take() {
-            self.project_root = canonicalizer.resolve(&root).await;
+        if let ProjectScope::Root(root) = &self.project_root {
+            self.project_root = match canonicalizer.resolve(root).await {
+                Ok(canonical) => ProjectScope::Root(canonical),
+                Err(reason) => ProjectScope::Unresolved(reason),
+            };
         }
         self
+    }
+}
+
+/// Roots with fixed resolver behavior for this crate's request-path tests, which reach
+/// the canonicalizer only through [`ProjectRootCanonicalizer::shared`]. Every other
+/// root resolves exactly as in production.
+#[cfg(test)]
+pub(crate) mod test_roots {
+    /// Under this prefix the resolver blocks past the request deadline, then fails.
+    pub(crate) const STALLS: &str = "/thalamus-test-root-stalls/";
+    /// Under this prefix the resolver fails at once, as on a permission error.
+    pub(crate) const UNRESOLVABLE: &str = "/thalamus-test-root-unresolvable/";
+
+    pub(super) fn resolve(root: &str) -> Option<String> {
+        if root.starts_with(STALLS) {
+            std::thread::sleep(
+                super::CANONICAL_ROOT_DEADLINE + std::time::Duration::from_millis(500),
+            );
+            return None;
+        }
+        if root.starts_with(UNRESOLVABLE) {
+            return None;
+        }
+        super::canonical_project_root(root)
     }
 }
 
@@ -676,8 +769,8 @@ fn classify_agent(agent_id: Option<String>, subagent_marked: bool) -> AgentClass
 
 /// Extract the full compaction identity from a gateway request's headers and
 /// decoded body. Returns `None` when there is no session-id (not a CC request we
-/// can key), otherwise a [`RequestIdentity`] whose `project_root` may still be
-/// `None` for non-compactable sub-requests.
+/// can key), otherwise a [`RequestIdentity`] whose `project_root` is
+/// [`ProjectScope::Absent`] for a request with no usable directive.
 ///
 /// Headers are consumed once, so they are collected to classify the agent
 /// (session-id + agent-id) before the body-derived signals are read.
@@ -689,7 +782,10 @@ where
     let session_id = session_id_from_headers(header_pairs.iter().copied())?;
     let agent_id = agent_id_from_headers(header_pairs.iter().copied());
     let agent = classify_agent(agent_id, is_subagent_marked(body));
-    let project_root = project_root_from_system(body);
+    let project_root = match project_root_from_system(body) {
+        Some(root) => ProjectScope::Root(root),
+        None => ProjectScope::Absent,
+    };
     Some(RequestIdentity {
         session_id,
         agent,
@@ -956,7 +1052,7 @@ mod tests {
         });
         let id = extract_identity(headers, &body).unwrap();
         assert_eq!(id.session_id, "sess-9");
-        assert_eq!(id.project_root, Some("/w/p".to_string()));
+        assert_eq!(id.project_root, ProjectScope::Root("/w/p".to_string()));
     }
 
     #[test]
@@ -972,7 +1068,7 @@ mod tests {
         let body = json!({ "system": [{ "type": "text", "text": "Generate a title." }] });
         let id = extract_identity(headers, &body).unwrap();
         assert_eq!(id.session_id, "sess-title");
-        assert_eq!(id.project_root, None);
+        assert_eq!(id.project_root, ProjectScope::Absent);
     }
 
     // The agent classification is modeled on real CC 2.1.187 wire captures: a parent
@@ -1055,7 +1151,7 @@ mod tests {
         let id = extract_identity(headers, &body).unwrap();
         assert!(matches!(id.agent, AgentClass::Subagent(_)));
         assert!(id.agent.is_compactable());
-        assert_eq!(id.project_root.as_deref(), Some("/w/p"));
+        assert_eq!(id.project_root.root(), Some("/w/p"));
     }
 
     #[test]
@@ -1073,7 +1169,7 @@ mod tests {
         ]});
         let id = extract_identity(headers, &body).unwrap();
         assert!(matches!(id.agent, AgentClass::Subagent(_)));
-        assert_eq!(id.project_root, None);
+        assert_eq!(id.project_root, ProjectScope::Absent);
     }
 
     #[test]
@@ -1170,12 +1266,12 @@ mod tests {
         let canonicalizer = ProjectRootCanonicalizer::new(resolver, 2, Duration::from_secs(5));
         let (first, second) =
             tokio::join!(canonicalizer.resolve("/a"), canonicalizer.resolve("/a"));
-        assert_eq!(first.as_deref(), Some("/canonical/a"));
-        assert_eq!(second.as_deref(), Some("/canonical/a"));
+        assert_eq!(first.as_deref(), Ok("/canonical/a"));
+        assert_eq!(second.as_deref(), Ok("/canonical/a"));
         for _ in 0..5 {
             assert_eq!(
                 canonicalizer.resolve("/a").await.as_deref(),
-                Some("/canonical/a")
+                Ok("/canonical/a")
             );
         }
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -1199,15 +1295,21 @@ mod tests {
         });
         let canonicalizer = ProjectRootCanonicalizer::new(resolver, 4, Duration::from_millis(100));
         let started = std::time::Instant::now();
-        assert_eq!(canonicalizer.resolve("/stalled").await, None);
+        assert_eq!(
+            canonicalizer.resolve("/stalled").await,
+            Err(UnresolvedRoot::Stalled)
+        );
         assert!(started.elapsed() < Duration::from_secs(2));
         // A second turn while the first resolution is still stalled shares it rather
         // than parking another blocking thread.
-        assert_eq!(canonicalizer.resolve("/stalled").await, None);
+        assert_eq!(
+            canonicalizer.resolve("/stalled").await,
+            Err(UnresolvedRoot::Stalled)
+        );
         release.send(()).unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {
-            if let Some(canonical) = canonicalizer.resolve("/stalled").await {
+            if let Ok(canonical) = canonicalizer.resolve("/stalled").await {
                 assert_eq!(canonical, "/canonical/stalled");
                 break;
             }
@@ -1216,22 +1318,88 @@ mod tests {
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
-    /// A root that cannot be resolved yields no scope and is retried on the next turn,
-    /// so a directory that becomes readable later is picked up.
+    /// A root that cannot be resolved is retried on the next turn, so a directory that
+    /// becomes readable later is picked up, and the identity records it as unresolved
+    /// rather than as a request with no directive.
     #[tokio::test]
     async fn unresolvable_root_is_not_cached() {
         let (resolver, calls) = counting(|_| None);
         let canonicalizer = ProjectRootCanonicalizer::new(resolver, 4, Duration::from_secs(5));
-        assert_eq!(canonicalizer.resolve("/gone").await, None);
-        assert_eq!(canonicalizer.resolve("/gone").await, None);
+        assert_eq!(
+            canonicalizer.resolve("/gone").await,
+            Err(UnresolvedRoot::Unresolvable)
+        );
+        assert_eq!(
+            canonicalizer.resolve("/gone").await,
+            Err(UnresolvedRoot::Unresolvable)
+        );
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
         let identity = RequestIdentity {
             session_id: "s".into(),
             agent: AgentClass::Parent,
-            project_root: Some("/gone".into()),
+            project_root: ProjectScope::Root("/gone".into()),
         }
         .canonicalize_project_root(&canonicalizer)
         .await;
-        assert_eq!(identity.project_root, None);
+        assert_eq!(
+            identity.project_root,
+            ProjectScope::Unresolved(UnresolvedRoot::Unresolvable)
+        );
+        assert_eq!(identity.project_root.root(), None);
+    }
+
+    /// A root still unresolved at the deadline marks the identity stalled, and a request
+    /// with no directive stays absent without touching the filesystem: the two must
+    /// never look alike to the request path.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stalled_root_and_a_missing_directive_stay_distinct_scopes() {
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let gate = Mutex::new(gate);
+        let (resolver, calls) = counting(move |root| {
+            let _ = gate.lock().unwrap().recv();
+            Some(root.to_owned())
+        });
+        let canonicalizer = ProjectRootCanonicalizer::new(resolver, 4, Duration::from_millis(50));
+        let identity = |project_root| RequestIdentity {
+            session_id: "s".into(),
+            agent: AgentClass::Parent,
+            project_root,
+        };
+        let stalled = identity(ProjectScope::Root("/slow".into()))
+            .canonicalize_project_root(&canonicalizer)
+            .await;
+        assert_eq!(
+            stalled.project_root,
+            ProjectScope::Unresolved(UnresolvedRoot::Stalled)
+        );
+        let absent = identity(ProjectScope::Absent)
+            .canonicalize_project_root(&canonicalizer)
+            .await;
+        assert_eq!(absent.project_root, ProjectScope::Absent);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        release.send(()).unwrap();
+    }
+
+    /// With every slot held by a resolution that has not answered, a new root is not
+    /// started at all and reports as stalled.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_saturated_canonicalizer_reports_a_new_root_as_stalled() {
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let gate = Mutex::new(gate);
+        let (resolver, calls) = counting(move |root| {
+            let _ = gate.lock().unwrap().recv();
+            Some(root.to_owned())
+        });
+        let canonicalizer = ProjectRootCanonicalizer::new(resolver, 1, Duration::from_millis(50));
+        assert_eq!(
+            canonicalizer.resolve("/first").await,
+            Err(UnresolvedRoot::Stalled)
+        );
+        assert_eq!(
+            canonicalizer.resolve("/second").await,
+            Err(UnresolvedRoot::Stalled)
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        release.send(()).unwrap();
     }
 }
