@@ -85,11 +85,13 @@ LIVE_STATES = {
     ("crates/thalamus-harness-module/src/mc_relay.rs", "route"): "cached MC route handle: "
     "cleared on relay_unavailable and closed on revocation; a later call reopens it, "
     "not a verdict that MC is healthy",
-    ("crates/thalamus-module/src/upstream_credential/vault.rs", "roster"): "refreshable roster "
-    "snapshot: reused for less than 60 seconds and replaced on successful listing; "
-    "background renewal forces a refresh every 55 seconds; failed refreshes return an "
-    "error and are retried, not latched",
-    ("crates/thalamus-module/src/upstream_credential/vault.rs", "codex_roster"): "roster refreshes at 55 s within a 60 s life; failed refreshes are retried",
+    ("crates/thalamus-module/src/upstream_credential/vault.rs", "roster"): "watched roster snapshot: re-listed once for the first fingerprint and each changed view; healthy watches suppress timed list refreshes; refused or unknown watches use 55 s polling, with one delayed reopen after an accepted watch ends",
+    ("crates/thalamus-module/src/upstream_credential/vault.rs", "codex_roster"): "shared watched inventory snapshot: updated with the Anthropic roster on the first fingerprint and each changed view; healthy watches suppress timed list refreshes; refused or unknown watches use 55 s polling, with one delayed reopen after an accepted watch ends",
+    ("crates/thalamus-module/src/upstream_credential/vault.rs", "watch_started"): "per-client lifecycle flag: set when renewal starts and retained until the client is discarded; it gates request readiness, not vault health",
+    ("crates/thalamus-module/src/upstream_credential/vault.rs", "watch_ready"): "initialization latch: set after the first fingerprint, polling fallback, or a request's readiness timeout and direct-list attempt, so roster requests never wait on startup again",
+    ("crates/thalamus-module/src/upstream_credential/vault.rs", "watch_healthy"): "live watch state: true after an accepted fingerprint and false when the route closes or polling fallback begins; only a healthy route suppresses roster timers",
+    ("crates/thalamus-module/src/upstream_credential/vault.rs", "watch_reconnecting"): "live reconnect state: keeps the current snapshot usable during the single delayed reopen; cleared when the watch returns or polling begins",
+    ("crates/thalamus-module/src/upstream_credential/vault.rs", "polling"): "live fallback state: enabled after refusal, exhausted reopen or request readiness timeout and disabled when a watch is accepted; it selects 55 s roster refreshes",
     ("crates/thalamus-core/src/upstream_credential/registry.rs", "codex_source"): "source handle is replaced on publish, not a cached health verdict",
     ("crates/thalamus-harness-module/src/claude.rs", "allowed"): "per-child launch state: "
     "revoked on init refusal, confirmed exit or close; every launch gets a fresh state",

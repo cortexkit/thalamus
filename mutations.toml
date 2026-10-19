@@ -9914,7 +9914,7 @@ expect_message = "assertion failed"
 id = "codex-roster-typed-plan-tier-preserved"
 guards = "Codex roster candidates retain the plan tier from the typed scoped listing."
 file = "crates/thalamus-module/src/upstream_credential/vault.rs"
-old = 'plan_tier: row.plan_tier.filter(|s| !s.trim().is_empty()),'
+old = 'plan_tier: row.plan_tier.clone().filter(|s| !s.trim().is_empty()),'
 new = 'plan_tier: None, // NON-VACUITY BREAK'
 test_file = "crates/thalamus-module/tests/support/codex_credentials.rs"
 runner = "cargo"
@@ -10913,3 +10913,81 @@ package = "thalamus-harness-module"
 target = "--lib"
 expect_red = ["runner::tests::an_idle_subscription_reads_nothing_until_an_event_commits"]
 expect_message = "an idle subscription read the event log while it waited"
+
+[[control]]
+id = "credential-watch-refusal-does-not-reopen"
+guards = "A watch refused before its first fingerprint is listed once and then uses polling instead of reopening the refused route."
+file = "crates/thalamus-module/src/upstream_credential/vault.rs"
+old = '''_ => {
+                    let action = tracker.refused();
+                    self.polling_fallback(&mut tracker, action, reconnects > 0)
+                        .await;
+                    return;
+                }'''
+new = '''_ => {
+                    let action = tracker.refused();
+                    self.polling_fallback(&mut tracker, action, reconnects > 0)
+                        .await;
+                    continue; /* NON-VACUITY BREAK */
+                }'''
+test_file = "crates/thalamus-module/src/upstream_credential/vault_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["upstream_credential::vault::tests::refused_watch_lists_once_then_polls_without_reopening"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "credential-watch-unchanged-view-does-not-reread"
+guards = "An unchanged roster fingerprint does not trigger another scoped inventory list."
+file = "crates/thalamus-module/src/upstream_credential/vault.rs"
+old = '''let reread_inventory = matches!(
+            action,
+            WatchAction::Reread {
+                inventory: true,
+                ..
+            }
+        );'''
+new = "let reread_inventory = matches!(action, WatchAction::Reread { .. }); /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-module/src/upstream_credential/vault_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["upstream_credential::vault::tests::unchanged_fingerprint_does_not_reread_inventory"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+
+[[control]]
+id = "credential-watch-first-fingerprint-deadline"
+guards = "An accepted watch that never sends its initial fingerprint falls back within the vault budget and releases waiting roster requests."
+file = "crates/thalamus-module/src/upstream_credential/vault.rs"
+old = "tokio::time::timeout(Duration::from_millis(VAULT_BUDGET_MS), next).await"
+new = "Ok::<_, ()>(next.await) /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-module/src/upstream_credential/vault_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["upstream_credential::vault::tests::accepted_watch_without_first_fingerprint_releases_waiting_request"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "credential-watch-request-readiness-deadline"
+guards = "A roster request that outlives the initial watch wait lists directly rather than waiting for the watcher forever."
+file = "crates/thalamus-module/src/upstream_credential/vault.rs"
+old = '''tokio::time::timeout(Duration::from_millis(VAULT_BUDGET_MS), wait_until_ready)
+                    .await'''
+new = "std::future::pending::<Result<(), ()>>().await /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-module/src/upstream_credential/vault_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["upstream_credential::vault::tests::request_after_watch_task_abort_falls_back_to_direct_list"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800

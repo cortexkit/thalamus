@@ -1,16 +1,27 @@
 use async_trait::async_trait;
 use cortexkit_claustrum_client::{
     CredentialErrorClass, CredentialResolver, CredentialResolverError, ListedCredential,
-    ResolvedCredential,
+    ResolvedCredential, ScopedWatch, ScopedWatchNotice, ScopedWatchOutcome, WatchAction,
+    WatchNotice, WatchTracker,
 };
 use hyper::HeaderMap;
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 use thalamus_core::upstream_credential::{
     AccountCandidate, AuthFailureReport, AuthHeaderRules, AuthKind, Clock, CredentialError,
     CredentialLease, CredentialProvider, NativeProtocol, RefreshAdapter, SecretBytes,
     VAULT_BUDGET_MS,
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
+
+const ROSTER_TTL_MS: u64 = 60_000;
+const ROSTER_RENEWAL_INTERVAL: Duration = Duration::from_secs(55);
 
 struct Roster {
     checked_at_ms: u64,
@@ -51,6 +62,14 @@ impl CachedLease {
 }
 type LeaseSlot = Arc<Mutex<Option<CachedLease>>>;
 
+// Tokio detaches a child task when its handle is dropped; abort the watch when renewal stops.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Locks serialize renewal per credential, not per session. Vault failures never
 /// move an account or extend the last successful authorization timestamp.
 pub struct VaultClient {
@@ -59,8 +78,15 @@ pub struct VaultClient {
     allow_platform: bool,
     header_timeout_ms: u64,
     roster: Mutex<Option<Roster>>,
-    leases: Mutex<HashMap<String, LeaseSlot>>,
     codex_roster: Mutex<Option<CodexRoster>>,
+    roster_refresh: Mutex<()>,
+    watch_started: AtomicBool,
+    watch_ready: AtomicBool,
+    watch_ready_notify: Notify,
+    watch_healthy: AtomicBool,
+    watch_reconnecting: AtomicBool,
+    polling: AtomicBool,
+    leases: Mutex<HashMap<String, LeaseSlot>>,
     codex_leases: Mutex<HashMap<String, CodexLeaseSlot>>,
     codex_rejected: Mutex<HashMap<String, u64>>,
 }
@@ -77,8 +103,15 @@ impl VaultClient {
             allow_platform,
             header_timeout_ms,
             roster: Mutex::new(None),
-            leases: Mutex::new(HashMap::new()),
             codex_roster: Mutex::new(None),
+            roster_refresh: Mutex::new(()),
+            watch_started: AtomicBool::new(false),
+            watch_ready: AtomicBool::new(false),
+            watch_ready_notify: Notify::new(),
+            watch_healthy: AtomicBool::new(false),
+            watch_reconnecting: AtomicBool::new(false),
+            polling: AtomicBool::new(false),
+            leases: Mutex::new(HashMap::new()),
             codex_leases: Mutex::new(HashMap::new()),
             codex_rejected: Mutex::new(HashMap::new()),
         }
@@ -91,17 +124,56 @@ impl VaultClient {
             .or_insert_with(|| Arc::new(Mutex::new(None)))
             .clone()
     }
-    async fn refresh_roster(&self, force: bool) -> Result<Vec<AccountCandidate>, CredentialError> {
-        let mut cache = self.roster.lock().await;
-        let now = self.clock.now_ms();
-        if !force {
-            if let Some(roster) = cache
-                .as_ref()
-                .filter(|r| now >= r.checked_at_ms && now - r.checked_at_ms < 60_000)
-            {
-                return Ok(roster.candidates.clone());
+    async fn refresh_rosters(&self, force: bool) -> Result<(), CredentialError> {
+        let mut readiness_timed_out = false;
+        if !force
+            && self.watch_started.load(Ordering::Acquire)
+            && !self.watch_ready.load(Ordering::Acquire)
+        {
+            let wait_until_ready = async {
+                loop {
+                    let ready = self.watch_ready_notify.notified();
+                    tokio::pin!(ready);
+                    ready.as_mut().enable();
+                    if self.watch_ready.load(Ordering::Acquire) {
+                        break;
+                    }
+                    ready.await;
+                }
+            };
+            readiness_timed_out =
+                tokio::time::timeout(Duration::from_millis(VAULT_BUDGET_MS), wait_until_ready)
+                    .await
+                    .is_err()
+                    && !self.watch_ready.load(Ordering::Acquire);
+            if readiness_timed_out {
+                self.watch_healthy.store(false, Ordering::Release);
+                self.watch_reconnecting.store(false, Ordering::Release);
+                self.polling.store(true, Ordering::Release);
             }
         }
+
+        let result = self.refresh_rosters_inner(force).await;
+        if readiness_timed_out {
+            self.mark_watch_ready();
+        }
+        result
+    }
+
+    async fn refresh_rosters_inner(&self, force: bool) -> Result<(), CredentialError> {
+        let _refresh = self.roster_refresh.lock().await;
+        let now = self.clock.now_ms();
+        if !force {
+            if let Some(roster) = self.roster.lock().await.as_ref() {
+                if self.watch_healthy.load(Ordering::Acquire)
+                    || self.watch_reconnecting.load(Ordering::Acquire)
+                    || (now >= roster.checked_at_ms && now - roster.checked_at_ms < ROSTER_TTL_MS)
+                {
+                    return Ok(());
+                }
+            }
+        }
+
         let listing = tokio::time::timeout(
             Duration::from_millis(VAULT_BUDGET_MS),
             self.resolver.list_scoped(),
@@ -109,27 +181,278 @@ impl VaultClient {
         .await
         .map_err(|_| CredentialError::Connectivity)?
         .map_err(safe_error)?;
+        self.replace_rosters(listing).await;
+        Ok(())
+    }
+
+    async fn replace_rosters(&self, listing: cortexkit_claustrum_client::ScopedCredentialListing) {
+        let checked_at_ms = self.clock.now_ms();
+        let view = listing.view;
         let mut candidates = Vec::new();
+        let mut codex_candidates = Vec::new();
         let mut gaps = listing.undecodable_credentials.len() + listing.undecodable_grants.len();
+        let mut codex_gaps = gaps;
+
         for row in listing.credentials {
+            if row.categories.iter().any(|v| v == "openai-native")
+                && row.provider_ids.iter().any(|v| v == "openai")
+                && row.auth_method.as_deref() == Some("chatgpt")
+                && row.state == "active"
+                && row.operations.iter().any(|v| v == "read")
+            {
+                match row.account_id.as_ref().filter(|s| !s.trim().is_empty()) {
+                    Some(account) if !row.id.trim().is_empty() => {
+                        codex_candidates.push(CodexCandidate {
+                            credential_id: row.id.clone(),
+                            account_id: account.clone(),
+                            plan_tier: row.plan_tier.clone().filter(|s| !s.trim().is_empty()),
+                        });
+                    }
+                    _ => codex_gaps += 1,
+                }
+            }
             match candidate(row, self.allow_platform) {
-                Some(row) => candidates.push(row),
+                Some(candidate) => candidates.push(candidate),
                 None => gaps += 1,
             }
         }
+
         candidates.sort_by(|a, b| a.credential_id.cmp(&b.credential_id));
-        self.leases
-            .lock()
-            .await
-            .retain(|id, _| candidates.iter().any(|c| &c.credential_id == id));
-        *cache = Some(Roster {
-            checked_at_ms: self.clock.now_ms(),
-            candidates: candidates.clone(),
-            view: listing.view,
+        let mut accounts = std::collections::HashSet::new();
+        codex_candidates.sort_by(|a, b| a.credential_id.cmp(&b.credential_id));
+        codex_candidates.retain(|row| accounts.insert(row.account_id.clone()));
+        self.leases.lock().await.retain(|id, _| {
+            candidates
+                .iter()
+                .any(|candidate| &candidate.credential_id == id)
+        });
+        self.codex_leases.lock().await.retain(|id, _| {
+            codex_candidates
+                .iter()
+                .any(|candidate| &candidate.credential_id == id)
+        });
+        *self.roster.lock().await = Some(Roster {
+            checked_at_ms,
+            candidates,
+            view: view.clone(),
             gaps,
         });
-        Ok(candidates)
+        *self.codex_roster.lock().await = Some(CodexRoster {
+            checked_at_ms,
+            rows: codex_candidates,
+            view,
+            gaps: codex_gaps,
+        });
     }
+
+    fn mark_watch_ready(&self) {
+        self.watch_ready.store(true, Ordering::Release);
+        self.watch_ready_notify.notify_waiters();
+    }
+
+    async fn clear_rosters(&self) {
+        *self.roster.lock().await = None;
+        *self.codex_roster.lock().await = None;
+    }
+
+    async fn roster_view(&self) -> Option<String> {
+        self.roster
+            .lock()
+            .await
+            .as_ref()
+            .map(|roster| roster.view.clone())
+    }
+
+    async fn reread_watch_inventory(
+        &self,
+        tracker: &mut WatchTracker,
+    ) -> Result<(), CredentialError> {
+        self.refresh_rosters(true).await?;
+        if let Some(view) = self.roster_view().await {
+            tracker.inventory_read(view);
+        }
+        Ok(())
+    }
+
+    async fn handle_watch_notice(
+        &self,
+        tracker: &mut WatchTracker,
+        notice: &WatchNotice,
+        force_inventory: bool,
+    ) -> WatchAction {
+        let action = tracker.notice(notice);
+        let reread_inventory = matches!(
+            action,
+            WatchAction::Reread {
+                inventory: true,
+                ..
+            }
+        );
+        let mut not_found = false;
+        if action == WatchAction::ReadListOnce {
+            let result = self.reread_watch_inventory(tracker).await;
+            let _ = tracker.list_result(result.is_ok());
+            not_found = matches!(result, Err(CredentialError::NotFound));
+        } else if force_inventory || reread_inventory {
+            not_found = matches!(
+                self.reread_watch_inventory(tracker).await,
+                Err(CredentialError::NotFound)
+            );
+        }
+        if not_found {
+            self.clear_rosters().await;
+            self.watch_healthy.store(false, Ordering::Release);
+            self.watch_reconnecting.store(false, Ordering::Release);
+            self.polling.store(true, Ordering::Release);
+        }
+        if !not_found && !matches!(action, WatchAction::Fallback | WatchAction::Stop) {
+            self.watch_healthy.store(true, Ordering::Release);
+            self.watch_reconnecting.store(false, Ordering::Release);
+            self.polling.store(false, Ordering::Release);
+        }
+        self.mark_watch_ready();
+        action
+    }
+
+    async fn initial_watch_notice<F>(
+        &self,
+        tracker: &mut WatchTracker,
+        next: F,
+    ) -> Result<WatchNotice, ()>
+    where
+        F: std::future::Future<Output = Option<WatchNotice>>,
+    {
+        match tokio::time::timeout(Duration::from_millis(VAULT_BUDGET_MS), next).await {
+            Ok(Some(notice)) => Ok(notice),
+            Ok(None) | Err(_) => {
+                let action = tracker.refused();
+                self.polling_fallback(tracker, action, false).await;
+                Err(())
+            }
+        }
+    }
+
+    async fn polling_fallback(
+        &self,
+        tracker: &mut WatchTracker,
+        action: WatchAction,
+        force_list: bool,
+    ) {
+        self.watch_healthy.store(false, Ordering::Release);
+        self.watch_reconnecting.store(false, Ordering::Release);
+        if action == WatchAction::ReadListOnce {
+            let accepted = self.refresh_rosters_inner(force_list).await.is_ok();
+            let _ = tracker.list_result(accepted);
+        } else {
+            let _ = self.refresh_rosters_inner(force_list).await;
+        }
+        self.polling.store(true, Ordering::Release);
+        self.mark_watch_ready();
+    }
+
+    async fn watch_rosters(&self) {
+        let mut tracker = WatchTracker::default();
+        let mut reconnects = 0;
+        loop {
+            tracker.opened();
+            let result = tokio::time::timeout(
+                Duration::from_millis(VAULT_BUDGET_MS),
+                self.resolver.watch_scoped(None),
+            )
+            .await;
+            let mut watch: ScopedWatch = match result {
+                Ok(Ok(watch)) => watch,
+                _ => {
+                    let action = tracker.refused();
+                    self.polling_fallback(&mut tracker, action, reconnects > 0)
+                        .await;
+                    return;
+                }
+            };
+
+            let initial = self
+                .initial_watch_notice(&mut tracker, async { watch.next().await.map(watch_notice) })
+                .await;
+            let mut notice = match initial {
+                Ok(notice) => notice,
+                Err(()) => {
+                    watch.stop();
+                    return;
+                }
+            };
+
+            let mut requested_reopen = false;
+            let mut first_notice = true;
+            loop {
+                let action = self
+                    .handle_watch_notice(&mut tracker, &notice, first_notice)
+                    .await;
+                first_notice = false;
+                if matches!(action, WatchAction::Fallback | WatchAction::Stop) {
+                    self.watch_healthy.store(false, Ordering::Release);
+                    self.polling_fallback(&mut tracker, action, false).await;
+                    return;
+                }
+                if matches!(
+                    action,
+                    WatchAction::ReconnectAndReread | WatchAction::ResubscribeAndReread
+                ) {
+                    requested_reopen = true;
+                    watch.stop();
+                    break;
+                }
+                let Some(next) = watch.next().await.map(watch_notice) else {
+                    break;
+                };
+                notice = next;
+            }
+
+            let outcome = watch.closed().await;
+            self.watch_healthy.store(false, Ordering::Release);
+            if let ScopedWatchOutcome::Refused(error) = &outcome {
+                if safe_error(error.clone()) == CredentialError::NotFound {
+                    self.clear_rosters().await;
+                    self.watch_reconnecting.store(false, Ordering::Release);
+                    self.polling.store(true, Ordering::Release);
+                    self.mark_watch_ready();
+                    return;
+                }
+            }
+            let action = if requested_reopen {
+                WatchAction::ReconnectAndReread
+            } else {
+                match outcome {
+                    ScopedWatchOutcome::Unsupported => tracker.unknown_method(),
+                    ScopedWatchOutcome::TransportLost(_) => tracker.route_lost(),
+                    _ => tracker.closed(),
+                }
+            };
+            if reconnects == 0
+                && matches!(
+                    action,
+                    WatchAction::ReconnectAndReread | WatchAction::ResubscribeAndReread
+                )
+            {
+                reconnects += 1;
+                self.watch_reconnecting.store(true, Ordering::Release);
+                tokio::time::sleep(ROSTER_RENEWAL_INTERVAL).await;
+                continue;
+            }
+            self.polling_fallback(&mut tracker, action, true).await;
+            return;
+        }
+    }
+
+    async fn refresh_roster(&self, force: bool) -> Result<Vec<AccountCandidate>, CredentialError> {
+        self.refresh_rosters(force).await?;
+        self.roster
+            .lock()
+            .await
+            .as_ref()
+            .map(|roster| roster.candidates.clone())
+            .ok_or(CredentialError::Unavailable)
+    }
+
     pub async fn view(&self) -> Result<String, CredentialError> {
         self.refresh_roster(false).await?;
         Ok(self
@@ -220,19 +543,28 @@ impl VaultClient {
         *cache = Some(fresh);
         Ok(lease)
     }
-    /// Weak ownership stops renewal when the opt-in client bundle is dropped.
-    /// Early renewal leaves time for a bounded vault call before the 60s deadline.
+    /// One inventory watch serves both rosters; the timer polls them only if
+    /// that watch cannot be used, while token leases continue to renew on schedule.
     pub fn start_renewal(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        self.watch_started.store(true, Ordering::Release);
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(55));
+            let Some(client) = weak.upgrade() else {
+                return;
+            };
+            let watch_client = client.clone();
+            let watch = tokio::spawn(async move { watch_client.watch_rosters().await });
+            let _watch = AbortOnDrop(watch);
+            let mut interval = tokio::time::interval(ROSTER_RENEWAL_INTERVAL);
             interval.tick().await;
             loop {
                 interval.tick().await;
                 let Some(client) = weak.upgrade() else {
                     break;
                 };
-                let _ = client.refresh_roster(true).await;
+                if client.polling.load(Ordering::Acquire) {
+                    let _ = client.refresh_rosters(true).await;
+                }
                 let ids: Vec<_> = client.leases.lock().await.keys().cloned().collect();
                 for id in ids {
                     let _ = client
@@ -242,9 +574,6 @@ impl VaultClient {
                             true,
                         )
                         .await;
-                }
-                if client.codex_roster.lock().await.is_some() {
-                    let _ = client.codex_roster(true).await;
                 }
                 let ids: Vec<_> = client.codex_leases.lock().await.keys().cloned().collect();
                 for id in ids {
@@ -293,6 +622,16 @@ fn candidate(row: ListedCredential, allow_platform: bool) -> Option<AccountCandi
         can_read: true,
     })
 }
+fn watch_notice(notice: ScopedWatchNotice) -> WatchNotice {
+    WatchNotice {
+        kind: notice.kind,
+        epoch: notice.epoch,
+        seq: notice.seq,
+        view: notice.view,
+        keys: notice.keys,
+    }
+}
+
 fn safe_error(error: CredentialResolverError) -> CredentialError {
     match error.class {
         CredentialErrorClass::Transport | CredentialErrorClass::Transient => {
@@ -409,64 +748,15 @@ impl VaultClient {
         &self,
         force: bool,
     ) -> Result<(Vec<CodexCandidate>, String), CredentialError> {
-        let mut cache = self.codex_roster.lock().await;
-        let now = self.clock.now_ms();
-        if !force {
-            if let Some(roster) = cache
-                .as_ref()
-                .filter(|r| now >= r.checked_at_ms && now - r.checked_at_ms < 60_000)
-            {
-                return Ok((roster.rows.clone(), roster.view.clone()));
-            }
-        }
-        let listing = tokio::time::timeout(
-            Duration::from_millis(VAULT_BUDGET_MS),
-            self.resolver.list_scoped(),
-        )
-        .await
-        .map_err(|_| CredentialError::Connectivity)?
-        .map_err(safe_error)?;
-        let view = listing.view;
-        let mut candidates = Vec::new();
-        let mut gaps = listing.undecodable_credentials.len() + listing.undecodable_grants.len();
-        for row in listing.credentials {
-            if !row.categories.iter().any(|v| v == "openai-native")
-                || !row.provider_ids.iter().any(|v| v == "openai")
-                || row.auth_method.as_deref() != Some("chatgpt")
-                || row.state != "active"
-                || !row.operations.iter().any(|v| v == "read")
-            {
-                continue;
-            }
-            let Some(account) = row.account_id.filter(|s| !s.trim().is_empty()) else {
-                gaps += 1;
-                continue;
-            };
-            if row.id.trim().is_empty() {
-                gaps += 1;
-                continue;
-            }
-            candidates.push(CodexCandidate {
-                credential_id: row.id,
-                account_id: account,
-                plan_tier: row.plan_tier.filter(|s| !s.trim().is_empty()),
-            });
-        }
-        candidates.sort_by(|a, b| a.credential_id.cmp(&b.credential_id));
-        let mut accounts = std::collections::HashSet::new();
-        candidates.retain(|row| accounts.insert(row.account_id.clone()));
-        self.codex_leases
+        self.refresh_rosters(force).await?;
+        self.codex_roster
             .lock()
             .await
-            .retain(|id, _| candidates.iter().any(|c| &c.credential_id == id));
-        *cache = Some(CodexRoster {
-            checked_at_ms: self.clock.now_ms(),
-            rows: candidates.clone(),
-            view: view.clone(),
-            gaps,
-        });
-        Ok((candidates, view))
+            .as_ref()
+            .map(|roster| (roster.rows.clone(), roster.view.clone()))
+            .ok_or(CredentialError::Unavailable)
     }
+
     pub async fn codex_health_gaps(&self) -> usize {
         self.codex_roster
             .lock()
