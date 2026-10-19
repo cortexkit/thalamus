@@ -168,8 +168,9 @@ chmod 700 "$PROBE/.scratch"
 npm install --prefix "$PROBE/.scratch/opencode" --ignore-scripts \
   --no-audit --no-fund opencode-darwin-arm64@1.18.35
 git clone https://github.com/cortexkit/subconscious.git "$PROBE/.scratch/subconscious"
-git -C "$PROBE/.scratch/subconscious" checkout --detach \
-  668dfbde461d30aa63580dd032c91cf3f1b75f5f
+# The daemon commit the workspace pins in [workspace.metadata.subc-test-daemon].
+PIN="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["metadata"]["subc-test-daemon"]["rev"])')"
+git -C "$PROBE/.scratch/subconscious" checkout --detach "$PIN"
 cargo build --locked --manifest-path "$PROBE/.scratch/subconscious/Cargo.toml" \
   --bin ck-subc -j 4 --message-format=json-render-diagnostics \
   > "$PROBE/.scratch/daemon-build.jsonl"
