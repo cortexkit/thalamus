@@ -197,6 +197,7 @@ async fn outage_drops_oldest_and_never_blocks_adapter_observation() {
         buffer: Mutex::new(Buffer::default()),
         notify: tokio::sync::Notify::new(),
         capacity: 2,
+        failure_reporter: Arc::new(TracingFailureReporter),
     });
     struct Hung(Arc<tokio::sync::Notify>);
     #[async_trait]
@@ -593,37 +594,34 @@ mod visibility_conditions {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn publication_failure_logs_reason_codes_never_a_body() {
-    use std::io::Write;
-    use tracing::instrument::WithSubscriber;
+async fn publication_failure_reports_reason_codes_never_a_body() {
     #[derive(Clone)]
-    struct Output(Arc<Mutex<Vec<u8>>>);
-    impl Write for Output {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
+    struct Reports(Arc<Mutex<Vec<String>>>);
+    impl FailureReporter for Reports {
+        fn report(&self, reason: &str) {
+            self.0.lock().unwrap().push(reason.to_owned());
         }
     }
-    let captured = Output(Arc::new(Mutex::new(Vec::new())));
-    let writer = captured.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .without_time()
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .finish();
-    let (_root, _store, publisher) = fixture();
+    let root = tempfile::tempdir().unwrap();
+    let (store, _ledger) = crate::tests::open(&root.path().join("store.db"));
+    let reports = Arc::new(Mutex::new(Vec::new()));
+    let publisher = Publisher::open_with_failure_reporter(
+        store,
+        &Health::default(),
+        Arc::new(Reports(reports.clone())),
+    )
+    .unwrap();
     let n = notice();
     publisher.enqueue(n.clone());
     let bus = FakeBus::default();
     bus.fail.store(true, std::sync::atomic::Ordering::Relaxed);
-    publisher.flush_one(&bus).with_subscriber(subscriber).await;
-    let output = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+    publisher.flush_one(&bus).await;
+    let reports = reports.lock().unwrap();
+    assert_eq!(reports.as_slice(), ["bus_outage"]);
+    let output = reports.join("\n");
     assert!(
         output.contains("bus_outage"),
-        "no publication failure was logged: {output}"
+        "no publication failure was reported: {output}"
     );
     assert!(!output.contains(&n.body), "a canonical body was logged");
     assert!(!output.contains(&n.session_ref), "session data was logged");

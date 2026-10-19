@@ -163,6 +163,19 @@ pub trait Bus: Send + Sync {
     async fn publish(&self, notice: &Notice) -> Result<(), &'static str>;
 }
 
+/// Keep bodies and credentials out of the small set of values passed to logging.
+trait FailureReporter: Send + Sync {
+    fn report(&self, reason: &str);
+}
+
+struct TracingFailureReporter;
+
+impl FailureReporter for TracingFailureReporter {
+    fn report(&self, reason: &str) {
+        tracing::warn!(target: "session_events", reason, "session event unavailable");
+    }
+}
+
 #[derive(Default)]
 struct Buffer {
     notices: VecDeque<Notice>,
@@ -176,6 +189,7 @@ pub struct Publisher {
     buffer: Mutex<Buffer>,
     notify: tokio::sync::Notify,
     capacity: usize,
+    failure_reporter: Arc<dyn FailureReporter>,
 }
 impl Publisher {
     #[cfg(test)]
@@ -200,11 +214,19 @@ impl Publisher {
         store: Arc<cortexkit_store::SqliteStore>,
         health: &Health,
     ) -> Result<Arc<Self>, Error> {
+        Self::open_with_failure_reporter(store, health, Arc::new(TracingFailureReporter))
+    }
+    fn open_with_failure_reporter(
+        store: Arc<cortexkit_store::SqliteStore>,
+        health: &Health,
+        failure_reporter: Arc<dyn FailureReporter>,
+    ) -> Result<Arc<Self>, Error> {
         let publisher = Arc::new(Self {
             bodies: Bodies::open(store)?,
             buffer: Mutex::new(Buffer::default()),
             notify: tokio::sync::Notify::new(),
             capacity: BUFFER_CAPACITY,
+            failure_reporter,
         });
         health.session_events(&publisher);
         Ok(publisher)
@@ -226,7 +248,7 @@ impl Publisher {
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .reason = Some(reason);
-                    tracing::warn!(target: "session_events", reason, "session event unavailable");
+                    publisher.failure_reporter.report(reason);
                 } else {
                     let mut buffer = publisher.buffer.lock().unwrap_or_else(|p| p.into_inner());
                     if buffer.notices.is_empty() {
@@ -275,7 +297,7 @@ impl Publisher {
             .await
             .is_ok_and(|result| result.is_ok())
         {
-            tracing::warn!(target: "session_events", reason = "body_prune_failed", "session event unavailable");
+            self.failure_reporter.report("body_prune_failed");
         }
         let Some(notice) = self
             .buffer
@@ -326,8 +348,8 @@ impl Publisher {
             }
             Err(reason) => {
                 buffer.reason = Some(reason);
-                // A body, transport error or credential can contain private session data.
-                tracing::warn!(target: "session_events", reason, "session event unavailable");
+                // Keep bodies and credentials out of the logger's input.
+                self.failure_reporter.report(reason);
             }
         }
     }

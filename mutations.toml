@@ -5625,8 +5625,10 @@ expect_red = ["proxy::tests::completion_detector_json_requires_a_message_object"
 id = "cc-response-detector-reason-diagnostics"
 guards = "Every unclean completion emits a single fixed-category warning with its exact lineage key."
 file = "crates/thalamus-core/src/proxy.rs"
-old = "reason = reason.as_str(), \"unclean provider completion\");"
-new = "reason = { let _ = reason; \"unknown\" }, \"unclean provider completion\"); // NON-VACUITY BREAK"
+old = '''self.failure_reporter
+                .report(&self.lineage_key, reason.as_str());'''
+new = '''self.failure_reporter
+                .report(&self.lineage_key, "unknown"); // NON-VACUITY BREAK'''
 test_file = "crates/thalamus-core/src/proxy.rs"
 runner = "cargo"
 package = "thalamus-core"
@@ -9832,15 +9834,13 @@ timeout_s = 30
 id = "harness-module-session-event-body-never-logged"
 guards = "A publication failure reports a reason code, never a canonical event body or session identity"
 file = "crates/thalamus-harness-module/src/session_events.rs"
-old = '''// A body, transport error or credential can contain private session data.
-                tracing::warn!(target: "session_events", reason, "session event unavailable");'''
-new = '''// A body, transport error or credential can contain private session data.
-                tracing::warn!(target: "session_events", reason, body = %notice.body, "session event unavailable"); // NON-VACUITY BREAK'''
+old = '''self.failure_reporter.report(reason);'''
+new = '''// NON-VACUITY BREAK: omit the failure report.'''
 test_file = "crates/thalamus-harness-module/src/session_events/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
 target = "--lib"
-expect_red = ["session_events::tests::publication_failure_logs_reason_codes_never_a_body"]
+expect_red = ["session_events::tests::publication_failure_reports_reason_codes_never_a_body"]
 select = "expected"
 
 [[control]]

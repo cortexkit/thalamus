@@ -2352,11 +2352,26 @@ const DELIVERY_FRAME_SLICE_BYTES: usize = 4 * 1024;
 /// Delivered bytes allowed before forcing a cooperative scheduler turn.
 const DELIVERY_BUDGET_BYTES: usize = 64 * 1024;
 
+/// Keep log inputs explicit so tests can verify privacy without scoped tracing state.
+trait CompletionFailureReporter: Send + Sync {
+    fn report(&self, lineage_key: &str, reason: &str);
+}
+
+struct TracingCompletionFailureReporter;
+
+impl CompletionFailureReporter for TracingCompletionFailureReporter {
+    fn report(&self, lineage_key: &str, reason: &str) {
+        tracing::warn!(target: "thalamus.proxy", lineage_key = %lineage_key,
+            reason, "unclean provider completion");
+    }
+}
+
 /// Own the semantic decision beside the durable writer, including pre-header drops.
 /// Keeping this independent of capture lets a large stream complete without retaining it.
 struct DetectedCompletion {
     inner: crate::transform::CompletionHandle,
     lineage_key: String,
+    failure_reporter: Arc<dyn CompletionFailureReporter>,
     detector: Option<ResponseDetector>,
     finished: bool,
 }
@@ -2389,9 +2404,22 @@ impl DetectedCompletion {
         inner: crate::transform::CompletionHandle,
         lineage_key: String,
     ) -> crate::transform::CompletionHandle {
+        Self::wrap_with_failure_reporter(
+            inner,
+            lineage_key,
+            Arc::new(TracingCompletionFailureReporter),
+        )
+    }
+
+    fn wrap_with_failure_reporter(
+        inner: crate::transform::CompletionHandle,
+        lineage_key: String,
+        failure_reporter: Arc<dyn CompletionFailureReporter>,
+    ) -> crate::transform::CompletionHandle {
         crate::transform::CompletionHandle(Box::new(Self {
             inner,
             lineage_key,
+            failure_reporter,
             detector: None,
             finished: false,
         }))
@@ -2407,8 +2435,8 @@ impl DetectedCompletion {
             None => Err(CompletionUncleanReason::FailedBeforeHeaders),
         };
         if let Err(reason) = result {
-            tracing::warn!(target: "thalamus.proxy", lineage_key = %self.lineage_key,
-                reason = reason.as_str(), "unclean provider completion");
+            self.failure_reporter
+                .report(&self.lineage_key, reason.as_str());
         }
         self.inner.0.finish_with(result);
     }
@@ -3481,8 +3509,15 @@ mod tests {
             }))
         }
 
-        fn observed(&self) -> crate::transform::CompletionHandle {
-            DetectedCompletion::wrap(self.writer(), self.scope.conversation_key.clone())
+        fn observed_with_reporter(
+            &self,
+            failure_reporter: Arc<dyn CompletionFailureReporter>,
+        ) -> crate::transform::CompletionHandle {
+            DetectedCompletion::wrap_with_failure_reporter(
+                self.writer(),
+                self.scope.conversation_key.clone(),
+                failure_reporter,
+            )
         }
 
         async fn assert_terminal(&self, succeeded: bool, before_headers: bool) {
@@ -3515,40 +3550,16 @@ mod tests {
     #[derive(Clone, Default)]
     struct CompletionLogs(Arc<Mutex<Vec<std::collections::BTreeMap<String, String>>>>);
 
-    impl tracing::Subscriber for CompletionLogs {
-        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-            true
-        }
-        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-            tracing::span::Id::from_u64(1)
-        }
-        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-        fn enter(&self, _: &tracing::span::Id) {}
-        fn exit(&self, _: &tracing::span::Id) {}
-        fn event(&self, event: &tracing::Event<'_>) {
-            if event.metadata().target() != "thalamus.proxy" {
-                return;
-            }
-            struct Fields(std::collections::BTreeMap<String, String>);
-            impl tracing::field::Visit for Fields {
-                fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-                    self.0.insert(field.name().into(), value.into());
-                }
-                fn record_debug(
-                    &mut self,
-                    field: &tracing::field::Field,
-                    value: &dyn std::fmt::Debug,
-                ) {
-                    self.0.insert(field.name().into(), format!("{value:?}"));
-                }
-            }
-            let mut fields = Fields(Default::default());
-            event.record(&mut fields);
-            if fields.0.get("message").map(String::as_str) == Some("unclean provider completion") {
-                assert_eq!(*event.metadata().level(), tracing::Level::WARN);
-                self.0.lock().unwrap().push(fields.0);
-            }
+    impl CompletionFailureReporter for CompletionLogs {
+        fn report(&self, lineage_key: &str, reason: &str) {
+            self.0
+                .lock()
+                .unwrap()
+                .push(std::collections::BTreeMap::from([
+                    ("lineage_key".into(), lineage_key.into()),
+                    ("reason".into(), reason.into()),
+                    ("message".into(), "unclean provider completion".into()),
+                ]));
         }
     }
 
@@ -3573,7 +3584,8 @@ mod tests {
         expected: Result<(), CompletionUncleanReason>,
     ) {
         let fixture = CompletionFixture::new().await;
-        let mut observer = fixture.observed();
+        let logs = CompletionLogs::default();
+        let mut observer = fixture.observed_with_reporter(Arc::new(logs.clone()));
         observer.0.after_headers(status, &headers);
         let mut detector = ResponseDetector::new(status, &headers);
         for chunk in &chunks {
@@ -3599,8 +3611,6 @@ mod tests {
                 completion: Some(observer),
             },
         );
-        use tracing::instrument::WithSubscriber;
-        let logs = CompletionLogs::default();
         async {
             let mut delivered = 0;
             while let Some(frame) = tee.frame().await {
@@ -3610,7 +3620,6 @@ mod tests {
             assert_eq!(tee.accumulated.len(), length.min(TEE_ACCUMULATE_CAP));
             drop(tee);
         }
-        .with_subscriber(logs.clone())
         .await;
         logs.assert_reason(&fixture.scope.conversation_key, expected.err());
         assert_eq!(fixture.trace.delivered.load(Ordering::Relaxed), length);
@@ -3659,11 +3668,11 @@ mod tests {
 
     #[tokio::test]
     async fn completion_detector_disconnect_and_body_error_are_unclean() {
-        use tracing::instrument::WithSubscriber;
         for disconnect in [true, false] {
             let fixture = CompletionFixture::new().await;
+            let logs = CompletionLogs::default();
             let headers = hdr(&[("content-type", "text/event-stream")]);
-            let mut observer = fixture.observed();
+            let mut observer = fixture.observed_with_reporter(Arc::new(logs.clone()));
             observer.0.after_headers(200, &headers);
             let mut detector = ResponseDetector::new(200, &headers);
             detector.feed(COMPLETION_STOP);
@@ -3688,7 +3697,6 @@ mod tests {
                     completion: Some(observer),
                 },
             );
-            let logs = CompletionLogs::default();
             async {
                 assert!(tee.frame().await.unwrap().is_ok());
                 if !disconnect {
@@ -3696,7 +3704,6 @@ mod tests {
                 }
                 drop(tee);
             }
-            .with_subscriber(logs.clone())
             .await;
             logs.assert_reason(
                 &fixture.scope.conversation_key,
@@ -3710,7 +3717,7 @@ mod tests {
     async fn completion_detector_send_failure_is_unclean_before_headers() {
         let fixture = CompletionFixture::new().await;
         let logs = CompletionLogs::default();
-        tracing::subscriber::with_default(logs.clone(), || drop(fixture.observed()));
+        drop(fixture.observed_with_reporter(Arc::new(logs.clone())));
         logs.assert_reason(
             &fixture.scope.conversation_key,
             Some(CompletionUncleanReason::FailedBeforeHeaders),
