@@ -10466,3 +10466,61 @@ expect_red = ["runner_read::tests::unknown_top_level_marker_is_removed_but_neste
 select = "expected"
 timeout_s = 600
 build_timeout_s = 1800
+
+[[control]]
+id = "session-resolve-subagent-is-not-its-head"
+guards = "A subagent's tool call resolves to <session_id>/<agent_id>, never to the head conversation that shares its session id."
+file = "crates/thalamus-core/src/identity.rs"
+old = 'AgentClass::Subagent(agent_id) => Some(format!("{session_id}/{agent_id}")),'
+new = 'AgentClass::Subagent(_agent_id) => Some(session_id.to_string()), // NON-VACUITY BREAK'
+test_file = "crates/thalamus-core/src/instance_map.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["instance_map::tests::subagent_tool_call_resolves_to_its_own_session", "identity::tests::conversation_session_names_head_and_subagent_apart"]
+expect_message = "a subagent"
+select = "expected"
+
+[[control]]
+id = "session-resolve-tool-use-answer-key-is-session"
+guards = "session.resolve with a tool_use_id answers under the key `session`, which is how subc-mcp tells it from the instance answer's `session_id`."
+file = "crates/thalamus-module/src/main.rs"
+old = 'ToolUseResolution::Session(session) => json!({ "session": session }),'
+new = 'ToolUseResolution::Session(session) => json!({ "session_id": session }), // NON-VACUITY BREAK'
+test_file = "crates/thalamus-module/src/main.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["tests::session_resolve_with_tool_use_id_answers_session_key"]
+expect_message = "answered under the wrong key"
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "session-resolve-waits-for-an-unseen-tool-call"
+guards = "session.resolve waits for a tool_use id that has not streamed past yet, and answers as soon as it is recorded."
+file = "crates/thalamus-core/src/instance_map.rs"
+old = 'if tokio::time::timeout_at(deadline, recorded).await.is_err() {'
+new = 'if tokio::time::timeout_at(deadline.min(tokio::time::Instant::now()), recorded).await.is_err() { // NON-VACUITY BREAK'
+test_file = "crates/thalamus-core/src/instance_map.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["instance_map::tests::tool_use_recorded_mid_wait_resolves", "instance_map::tests::unknown_tool_use_waits_then_answers_unresolved", "instance_map::tests::tool_use_recorded_under_another_instance_is_unknown"]
+expect_message = "did not wait"
+select = "expected"
+
+[[control]]
+id = "session-resolve-tool-use-stays-in-its-instance"
+guards = "A tool call recorded under one launch's instance token never resolves for another launch."
+file = "crates/thalamus-core/src/instance_map.rs"
+old = 'if call.conversation.instance_token != instance_token'
+new = 'if (call.conversation.instance_token != instance_token && false) // NON-VACUITY BREAK'
+test_file = "crates/thalamus-core/src/instance_map.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["instance_map::tests::tool_use_recorded_under_another_instance_is_unknown"]
+expect_message = "one launch was answered with another launch's conversation"
+select = "expected"

@@ -1203,6 +1203,24 @@ async fn forward(
                 .observe_parent(&identity.session_id, token, now_ms());
         }
     }
+    // The head conversation and its subagents share one MCP connection, so a tool call
+    // reaching a module cannot say which of them made it. The response to this request
+    // can: every tool call it asks for belongs to this request's conversation. The tee
+    // records those ids so `session.resolve` can bind each call to its conversation.
+    let tool_use_recorder = match (
+        &state.instance_map,
+        &exact_instance_token,
+        &request_identity,
+    ) {
+        (Some(map), Some(token), Some(identity)) => crate::identity::conversation_session(
+            &identity.session_id,
+            &identity.agent,
+        )
+        .map(|session| {
+            map.tool_use_recorder(token, &session, i64::try_from(now_ms()).unwrap_or(i64::MAX))
+        }),
+        _ => None,
+    };
     let is_summary_request = messages_body
         .as_ref()
         .is_some_and(crate::compaction::is_compaction_request);
@@ -2031,6 +2049,9 @@ async fn forward(
     let mut tee = tee;
     tee.credential_request = credential_request;
     tee.credential_dispatch = credential_dispatch;
+    if let Some(recorder) = tool_use_recorder {
+        tee.record_tool_uses(recorder);
+    }
 
     let mut response = Response::builder().status(resp_parts.status);
     let response_connection_nominated = connection_nominated_headers(&resp_parts.headers);
@@ -2471,6 +2492,11 @@ struct ResponseDetector {
     status: u16,
     decoder: ResponseDecoder,
     decode_failed: bool,
+    /// Push every decoded byte through to the scanner before `feed` returns. A gzip
+    /// decoder otherwise holds the tail of each chunk's output until the next chunk
+    /// arrives, which is harmless for a verdict read at end of stream but too late for
+    /// a scanner that must act before the chunk it read is forwarded.
+    flush_each_feed: bool,
 }
 
 enum ResponseDecoder {
@@ -2479,16 +2505,30 @@ enum ResponseDecoder {
     Unsupported,
 }
 
+fn header_values<'a>(headers: &'a [(String, String)], name: &str) -> Vec<&'a str> {
+    headers
+        .iter()
+        .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str())
+        .collect()
+}
+
+/// Whether the response is exactly one `text/event-stream` body.
+fn is_event_stream(headers: &[(String, String)]) -> bool {
+    matches!(
+        header_values(headers, "content-type").as_slice(),
+        [value] if value
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .eq_ignore_ascii_case("text/event-stream")
+    )
+}
+
 impl ResponseDetector {
     fn new(status: u16, headers: &[(String, String)]) -> Self {
-        let values = |name: &str| {
-            headers
-                .iter()
-                .filter(move |(key, _)| key.eq_ignore_ascii_case(name))
-                .map(|(_, value)| value.as_str())
-                .collect::<Vec<_>>()
-        };
-        let media = values("content-type");
+        let media = header_values(headers, "content-type");
         let payload = match media.as_slice() {
             [value] => match value.split(';').next().unwrap_or("").trim() {
                 value if value.eq_ignore_ascii_case("text/event-stream") => {
@@ -2501,8 +2541,35 @@ impl ResponseDetector {
             },
             _ => ResponsePayload::Unknown,
         };
+        Self::with_payload(status, headers, payload, false)
+    }
+
+    /// A detector that only looks for `tool_use` blocks in a successful streamed
+    /// response, recording each one before the bytes carrying it are forwarded. `None`
+    /// for any other response: only a streamed success can ask for a tool call.
+    fn recording_tool_uses(
+        status: u16,
+        headers: &[(String, String)],
+        recorder: crate::instance_map::ToolUseRecorder,
+    ) -> Option<Self> {
+        if !(200..300).contains(&status) || !is_event_stream(headers) {
+            return None;
+        }
+        let payload = ResponsePayload::Sse(SseCompletion {
+            tool_uses: Some(ToolUseScan::new(recorder)),
+            ..SseCompletion::default()
+        });
+        Some(Self::with_payload(status, headers, payload, true))
+    }
+
+    fn with_payload(
+        status: u16,
+        headers: &[(String, String)],
+        payload: ResponsePayload,
+        flush_each_feed: bool,
+    ) -> Self {
         let decoded = DecodedResponse { payload, length: 0 };
-        let encoding = values("content-encoding");
+        let encoding = header_values(headers, "content-encoding");
         let decoder = match encoding.as_slice() {
             [] => ResponseDecoder::Identity(decoded),
             [value] if value.trim().eq_ignore_ascii_case("identity") => {
@@ -2517,6 +2584,7 @@ impl ResponseDetector {
             status,
             decoder,
             decode_failed: false,
+            flush_each_feed,
         }
     }
 
@@ -2525,9 +2593,16 @@ impl ResponseDetector {
         if self.decode_failed {
             return;
         }
+        let flush_each_feed = self.flush_each_feed;
         let result = match &mut self.decoder {
             ResponseDecoder::Identity(decoded) => decoded.write_all(bytes),
-            ResponseDecoder::Gzip(decoder) => decoder.write_all(bytes),
+            ResponseDecoder::Gzip(decoder) => decoder.write_all(bytes).and_then(|()| {
+                if flush_each_feed {
+                    decoder.flush()
+                } else {
+                    Ok(())
+                }
+            }),
             ResponseDecoder::Unsupported => return,
         };
         self.decode_failed = result.is_err();
@@ -2624,6 +2699,113 @@ struct SseCompletion {
     has_data: bool,
     last_event: Option<SseEventName>,
     saw_error: bool,
+    /// Present when this stream's tool calls are being recorded for `session.resolve`.
+    tool_uses: Option<ToolUseScan>,
+}
+
+/// The longest SSE line, and the longest event payload, kept whole while looking for
+/// tool calls. The start event of a `tool_use` block carries only an id, a name and an
+/// empty input, far below this; longer events, such as large text deltas, are skipped
+/// rather than buffered, so a hostile stream cannot grow memory through this scan.
+const TOOL_USE_EVENT_CAP: usize = 16 * 1024;
+
+/// Finds each `tool_use` block's id as its `content_block_start` event completes, and
+/// records it against the conversation that sent the request. It rides the completion
+/// scanner's line splitting, so it sees exactly the lines and event boundaries that
+/// scanner sees.
+struct ToolUseScan {
+    recorder: crate::instance_map::ToolUseRecorder,
+    line: Vec<u8>,
+    line_overflow: bool,
+    data: Vec<u8>,
+    data_overflow: bool,
+}
+
+impl ToolUseScan {
+    fn new(recorder: crate::instance_map::ToolUseRecorder) -> Self {
+        Self {
+            recorder,
+            line: Vec::new(),
+            line_overflow: false,
+            data: Vec::new(),
+            data_overflow: false,
+        }
+    }
+
+    fn push(&mut self, byte: u8) {
+        if self.line.len() < TOOL_USE_EVENT_CAP {
+            self.line.push(byte);
+        } else {
+            self.line_overflow = true;
+        }
+    }
+
+    /// A line ended. A blank line completes the event; a `data` line adds to it, joined
+    /// by a newline as the SSE format specifies; any other field is irrelevant here.
+    fn end_line(&mut self, blank: bool) {
+        if blank {
+            if !self.data_overflow && !self.data.is_empty() {
+                self.observe_event();
+            }
+            self.data.clear();
+            self.data_overflow = false;
+        } else if self.line == b"data" || self.line.starts_with(b"data:") {
+            if self.line_overflow {
+                self.data_overflow = true;
+            } else if !self.data_overflow {
+                let value = self.line.get(5..).unwrap_or_default();
+                let value = value.strip_prefix(b" ").unwrap_or(value);
+                let joiner = usize::from(!self.data.is_empty());
+                if self.data.len() + joiner + value.len() > TOOL_USE_EVENT_CAP {
+                    self.data_overflow = true;
+                } else {
+                    if joiner == 1 {
+                        self.data.push(b'\n');
+                    }
+                    self.data.extend_from_slice(value);
+                }
+            }
+        }
+        self.line.clear();
+        self.line_overflow = false;
+    }
+
+    fn observe_event(&self) {
+        #[derive(serde::Deserialize)]
+        struct BlockStart {
+            #[serde(rename = "type")]
+            kind: String,
+            content_block: Option<Block>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Block {
+            #[serde(rename = "type")]
+            kind: String,
+            id: Option<String>,
+        }
+        // Most events are deltas; skip the JSON parse for anything that cannot be a
+        // block start.
+        const NEEDLE: &[u8] = b"content_block_start";
+        if !self
+            .data
+            .windows(NEEDLE.len())
+            .any(|window| window == NEEDLE)
+        {
+            return;
+        }
+        let Ok(start) = serde_json::from_slice::<BlockStart>(&self.data) else {
+            return;
+        };
+        if start.kind != "content_block_start" {
+            return;
+        }
+        if let Some(Block { kind, id: Some(id) }) = start.content_block {
+            if kind == "tool_use" {
+                self.recorder
+                    .record(&id, i64::try_from(now_ms()).unwrap_or(i64::MAX));
+            }
+        }
+    }
 }
 
 impl SseCompletion {
@@ -2641,11 +2823,17 @@ impl SseCompletion {
                     self.line[self.line_len] = byte;
                 }
                 self.line_len = self.line_len.saturating_add(1);
+                if let Some(scan) = self.tool_uses.as_mut() {
+                    scan.push(byte);
+                }
             }
         }
     }
 
     fn end_line(&mut self) {
+        if let Some(scan) = self.tool_uses.as_mut() {
+            scan.end_line(self.line_len == 0);
+        }
         if self.line_len == 0 {
             if self.event.is_some() || self.has_data {
                 let event = self.event.take().unwrap_or_default();
@@ -2723,6 +2911,10 @@ pub struct TeeBody<B = Incoming> {
     completion: Option<crate::transform::CompletionHandle>,
     credential_request: Option<crate::upstream_credential::RegisteredRequest>,
     credential_dispatch: Option<Box<dyn crate::upstream_credential::CredentialDispatch>>,
+    /// Records the tool calls this response asks for, for `session.resolve`. It reads
+    /// each slice before the slice is handed to the client, because Claude Code can run
+    /// a tool as soon as it has the block asking for it.
+    tool_use_scan: Option<ResponseDetector>,
 }
 
 #[derive(Clone, Copy)]
@@ -2781,7 +2973,15 @@ impl<B> TeeBody<B> {
             completion: records.completion,
             credential_request: None,
             credential_dispatch: None,
+            tool_use_scan: None,
         }
+    }
+
+    /// Record the tool calls this response asks for against `recorder`'s conversation.
+    /// Does nothing unless the response is a successful event stream.
+    fn record_tool_uses(&mut self, recorder: crate::instance_map::ToolUseRecorder) {
+        self.tool_use_scan =
+            ResponseDetector::recording_tool_uses(self.status, &self.resp_headers, recorder);
     }
 
     /// Append a streamed frame to the bounded side copy: always count the true
@@ -2790,6 +2990,9 @@ impl<B> TeeBody<B> {
     /// Record bytes as they are delivered to the client. Capture length and content keep
     /// their historical delivered-byte meaning.
     fn record_delivery(&mut self, data: &[u8]) {
+        if let Some(scan) = self.tool_use_scan.as_mut() {
+            scan.feed(data);
+        }
         self.body_len = self.body_len.saturating_add(data.len());
         append_capped(&mut self.accumulated, data, TEE_ACCUMULATE_CAP);
         if let Some(completion) = self.completion.as_mut() {
@@ -7599,6 +7802,76 @@ data: {"type":"message_stop"}
         let captured = fs::read(dir.join("000-resp-body")).unwrap();
         assert_eq!(captured, data.as_ref());
         let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Each `tool_use` block's id is recorded by the time the frame completing its start
+    /// event is handed to the client, because Claude Code can run the tool as soon as it
+    /// has that frame. Checked through gzip as well, whose decoder otherwise keeps the
+    /// decoded tail of a chunk until the next chunk arrives. A text block is not a tool
+    /// call, and a failed response records nothing.
+    #[tokio::test]
+    async fn tee_records_tool_use_ids_before_handing_their_frame_to_the_client() {
+        use crate::instance_map::ToolUseResolution;
+        use std::io::Write;
+
+        let first = concat!(
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_tee\",\"name\":\"Read\",\"input\":{}}}\n\n",
+        );
+        let second = concat!(
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+        );
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(first.as_bytes()).unwrap();
+        // A sync flush ends the first chunk exactly where the first event's bytes end.
+        encoder.flush().unwrap();
+        let gzip_split = encoder.get_ref().len();
+        encoder.write_all(second.as_bytes()).unwrap();
+        let gzip = encoder.finish().unwrap();
+        let plain = [first, second].concat().into_bytes();
+
+        for (status, encoding, body, split, recorded) in [
+            (200, None, plain.clone(), first.len(), 1),
+            (200, Some("gzip"), gzip, gzip_split, 1),
+            (500, None, plain, first.len(), 0),
+        ] {
+            let map = InstanceMap::new();
+            let frames = vec![
+                Ok::<Frame<Bytes>, io::Error>(Frame::data(Bytes::copy_from_slice(&body[..split]))),
+                Ok(Frame::data(Bytes::copy_from_slice(&body[split..]))),
+            ];
+            let mut headers = vec![("content-type".to_string(), "text/event-stream".to_string())];
+            if let Some(encoding) = encoding {
+                headers.push(("content-encoding".to_string(), encoding.to_string()));
+            }
+            let mut tee = TeeBody::new(
+                StreamBody::new(iter(frames)),
+                CaptureSink::disabled(),
+                None,
+                status,
+                headers,
+                ResponseRecords {
+                    usage: None,
+                    reduce: None,
+                    lineage: None,
+                    completion: None,
+                },
+            );
+            tee.record_tool_uses(map.tool_use_recorder("tok", "sess-1", 0));
+            let _ = tee.frame().await.unwrap().unwrap();
+            if recorded == 1 {
+                assert_eq!(
+                    map.resolve_tool_use("tok", "toolu_tee", Duration::ZERO)
+                        .await,
+                    ToolUseResolution::Session("sess-1".into()),
+                    "{encoding:?}: the id was not recorded before its frame was handed on"
+                );
+            }
+            while tee.frame().await.is_some() {}
+            assert_eq!(map.tool_use_count(), recorded, "{status} {encoding:?}");
+        }
     }
 
     #[test]

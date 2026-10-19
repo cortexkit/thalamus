@@ -455,3 +455,207 @@ async fn registered_turn_secret_scan_covers_echo_capture_logs_decisions_and_stat
     scan(&root);
     eprintln!("registered privacy evidence retained at {}", root.display());
 }
+
+/// One chunk of an HTTP/1.1 chunked body.
+fn http_chunk(data: &str) -> Vec<u8> {
+    format!("{:x}\r\n{data}\r\n", data.len()).into_bytes()
+}
+
+/// Read from `stream` into `received` until `needle` has arrived.
+async fn read_until(stream: &mut TcpStream, received: &mut Vec<u8>, needle: &[u8]) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut buf = [0u8; 4096];
+        while !received.windows(needle.len()).any(|part| part == needle) {
+            let n = stream.read(&mut buf).await.unwrap();
+            assert!(n > 0, "the stream ended before {needle:?} arrived");
+            received.extend_from_slice(&buf[..n]);
+        }
+    })
+    .await
+    .expect("the proxied stream stalled");
+}
+
+/// Tool calls streamed through the real response tee bind to the conversation that
+/// asked for them: the head's to its session id, a subagent's to session and agent id.
+///
+/// The upstream holds each stream open right after the bytes carrying a `tool_use`
+/// block. The block's id is resolved while the stream is held, so the answer can only
+/// come from a record made before those bytes were forwarded to the client; a record
+/// made any later would leave the resolve waiting and then unresolved. The subagent's
+/// stream also uses CRLF line endings and splits a data-only start event across two
+/// chunks, so the record does not depend on how the provider frames its bytes.
+#[tokio::test]
+async fn tool_calls_streamed_through_the_tee_resolve_to_their_conversation() {
+    const HEAD_HOLD: &str = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_head\",\"usage\":{\"input_tokens\":3}}}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_head_1\",\"name\":\"mcp__subc__magic-context_ctx_reduce\",\"input\":{}}}\n\n",
+    );
+    const HEAD_REST: &str = concat!(
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}\n\n",
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+    );
+    const SUB_HOLD: &str = concat!(
+        "event: message_start\r\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_sub\",\"usage\":{\"input_tokens\":3}}}\r\n\r\n",
+        "event: content_block_start\r\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_sub_1\",\"name\":\"mcp__subc__magic-context_ctx_reduce\",\"input\":{}}}\r\n\r\n",
+    );
+    const SUB_SPLIT: &str = concat!(
+        "event: content_block_stop\r\ndata: {\"type\":\"content_block_stop\",\"index\":0}\r\n\r\n",
+        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_bl",
+    );
+    const SUB_REST: &str = concat!(
+        "ock\":{\"type\":\"tool_use\",\"id\":\"toolu_sub_2\",\"name\":\"Read\",\"input\":{}}}\r\n\r\n",
+        "event: message_stop\r\ndata: {\"type\":\"message_stop\"}\r\n\r\n",
+    );
+
+    let upstream_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let upstream_port = upstream_listener.local_addr().unwrap().port();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let upstream_release = Arc::clone(&release);
+    let upstream = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = upstream_listener.accept().await.unwrap();
+            let release = Arc::clone(&upstream_release);
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                let mut buf = [0u8; 4096];
+                let head_end = loop {
+                    let n = stream.read(&mut buf).await.unwrap();
+                    assert!(n > 0, "request ended inside its headers");
+                    request.extend_from_slice(&buf[..n]);
+                    if let Some(at) = request.windows(4).position(|part| part == b"\r\n\r\n") {
+                        break at + 4;
+                    }
+                };
+                let headers = String::from_utf8_lossy(&request[..head_end]).to_ascii_lowercase();
+                let length: usize = headers
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .map(|value| value.trim().parse().unwrap())
+                    .unwrap_or(0);
+                while request.len() < head_end + length {
+                    let n = stream.read(&mut buf).await.unwrap();
+                    assert!(n > 0, "request ended inside its body");
+                    request.extend_from_slice(&buf[..n]);
+                }
+                let chunks: &[&str] = if headers.contains("x-claude-code-agent-id:") {
+                    &[SUB_HOLD, SUB_SPLIT, SUB_REST]
+                } else {
+                    &[HEAD_HOLD, HEAD_REST]
+                };
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n")
+                    .await
+                    .unwrap();
+                stream.write_all(&http_chunk(chunks[0])).await.unwrap();
+                stream.flush().await.unwrap();
+                // Hold the stream right after the first tool_use block until the test
+                // has resolved it.
+                release.notified().await;
+                for chunk in &chunks[1..] {
+                    stream.write_all(&http_chunk(chunk)).await.unwrap();
+                    stream.flush().await.unwrap();
+                }
+                stream.write_all(b"0\r\n\r\n").await.unwrap();
+            });
+        }
+    });
+
+    let map = InstanceMap::new();
+    let mut status = tests::status_with_storage(None);
+    status.instance_map = Some(map.clone());
+    let status = Arc::new(status);
+    let mut state = proxy_state(
+        upstream_port,
+        &status,
+        CaptureSink::disabled(),
+        DecisionLog::disabled(),
+    );
+    state.instance_map = Some(map);
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let proxy = tokio::spawn(run_listener(listener, state));
+
+    let resolve = |tool_use_id: &'static str| {
+        let status = Arc::clone(&status);
+        async move {
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                management_json(
+                    &status,
+                    7,
+                    json!({"method":"session.resolve","params":{"instance_token":"launch-a","tool_use_id":tool_use_id}}),
+                ),
+            )
+            .await
+            .expect("the tool call was not recorded before its bytes were forwarded")
+        }
+    };
+    let send = |agent: Option<&str>| {
+        let (agent_header, system) = match agent {
+            Some(id) => (
+                format!("X-Claude-Code-Agent-Id: {id}\r\n"),
+                json!([{"type":"text","text":"x-anthropic-billing-header: cc_is_subagent=true;"}]),
+            ),
+            None => (String::new(), json!("You are the head conversation.")),
+        };
+        let body = serde_json::to_vec(&json!({
+            "model": "claude-fixture",
+            "system": system,
+            "messages": [{"role": "user", "content": "hello"}],
+            "stream": true,
+        }))
+        .unwrap();
+        async move {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let head = format!(
+                "POST /v1/messages HTTP/1.1\r\nHost: upstream\r\nAuthorization: user-owned\r\nContent-Type: application/json\r\nX-Ck-Instance: launch-a\r\nX-Claude-Code-Session-Id: sess-int\r\n{agent_header}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(head.as_bytes()).await.unwrap();
+            stream.write_all(&body).await.unwrap();
+            stream
+        }
+    };
+
+    // The head conversation.
+    let mut head = send(None).await;
+    let mut received = Vec::new();
+    read_until(&mut head, &mut received, b"toolu_head_1").await;
+    assert!(received.starts_with(b"HTTP/1.1 200"));
+    assert_eq!(
+        resolve("toolu_head_1").await,
+        json!({"result": {"session": "sess-int"}})
+    );
+    release.notify_one();
+    read_until(&mut head, &mut received, b"message_stop").await;
+
+    // A subagent of the same conversation, on the same launch.
+    let mut sub = send(Some("0123abcd")).await;
+    let mut received = Vec::new();
+    read_until(&mut sub, &mut received, b"toolu_sub_1").await;
+    assert_eq!(
+        resolve("toolu_sub_1").await,
+        json!({"result": {"session": "sess-int/0123abcd"}})
+    );
+    release.notify_one();
+    read_until(&mut sub, &mut received, b"message_stop").await;
+    assert_eq!(
+        resolve("toolu_sub_2").await,
+        json!({"result": {"session": "sess-int/0123abcd"}}),
+        "a start event split across chunks was not recorded"
+    );
+    // The head's call is still the head's after the subagent's traffic.
+    assert_eq!(
+        resolve("toolu_head_1").await,
+        json!({"result": {"session": "sess-int"}})
+    );
+
+    proxy.abort();
+    upstream.abort();
+}

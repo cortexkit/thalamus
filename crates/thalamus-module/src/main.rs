@@ -60,8 +60,9 @@ use thalamus_core::{
     proxy::{GuidanceSlot, ProxyState, ReduceSinkSlot},
     run_listener, CaptureSink, CommandStoreError, DeferredCommandStore, EnqueueCommand,
     FailureSink, GuidanceProvider, IngressAllocator, InstanceMap, LineageCohort, MidLatencyStats,
-    MidStore, PipelineSlot, ReduceSink, ReduceStats, ResponseObservationStore, TransformPipeline,
-    TransformStats, Upstream, UsageStore, MAX_REQUEST_SEQUENCE,
+    MidStore, PipelineSlot, ReduceSink, ReduceStats, ResponseObservationStore, ToolUseResolution,
+    TransformPipeline, TransformStats, UnresolvedReason, Upstream, UsageStore,
+    MAX_REQUEST_SEQUENCE,
 };
 
 mod attach_check;
@@ -120,12 +121,20 @@ const USAGE_IDLE_TTL_MS: i64 = 30 * 60 * 1000;
 /// eviction only reaps dead launches, never a live one.
 const INSTANCE_IDLE_TTL_MS: i64 = 30 * 60 * 1000;
 
-/// The `session.resolve` management op: `{ instance_token } → { session_id,
-/// last_traffic_ms } | { session_id: null }`. Resolves a per-launch instance token
-/// (carried on CC traffic as `x-ck-instance`) to the human's active PARENT
+/// The `session.resolve` management op. Without `tool_use_id`: `{ instance_token } →
+/// { session_id, last_traffic_ms } | { session_id: null }`, resolving a per-launch
+/// instance token (carried on CC traffic as `x-ck-instance`) to the human's active PARENT
 /// conversation key, so magic-context's `ctx_*` tool handlers can scope to the live
-/// conversation. Exact-match, read-only.
+/// conversation. With `tool_use_id`: `{ session } | { unresolved: true, reason }`,
+/// naming the conversation (head or subagent) whose response asked for that tool call.
+/// Exact-match, read-only.
 const SESSION_RESOLVE_OP: &str = "session.resolve";
+/// How long `session.resolve` waits for a tool call it has not seen yet. The id is
+/// normally recorded before Claude Code can run the tool, so a wait only covers the
+/// stream and the tool call racing each other. subc-mcp gives up after 8 seconds, so
+/// this stays well below that: the gateway always answers before the caller stops
+/// listening, and an unresolved answer is one subc-mcp can act on.
+const TOOL_USE_RESOLVE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 const HELLO_CORR: u64 = 1;
 const HELLO_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const EGRESS_BUFFER: usize = 64;
@@ -649,6 +658,9 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
             }
             if let Some(m) = sweep_instances.as_ref() {
                 m.sweep_idle(now, INSTANCE_IDLE_TTL_MS);
+                // A tool call's record outlives its conversation's last traffic by the
+                // same idle TTL as an instance entry.
+                m.sweep_idle_tool_uses(now, INSTANCE_IDLE_TTL_MS);
             }
             sweep_lineages.sweep(now);
         }
@@ -2464,7 +2476,7 @@ async fn handle_control_request(
 }
 
 /// A management request body: `{ "method": "<op>", "params"?: { ... } }`. Covers both
-/// `proxy.status` (no params) and `session.resolve` (`{ instance_token }`).
+/// `proxy.status` (no params) and `session.resolve` (`{ instance_token, tool_use_id? }`).
 #[derive(Debug, Deserialize)]
 struct StatusRequest {
     method: String,
@@ -2683,21 +2695,31 @@ async fn handle_status_request_with_principal(
             };
             snapshot
         }
-        SESSION_RESOLVE_OP => match resolve_session(status, &request.params) {
-            Ok(v) => v,
-            Err(msg) => {
-                return send_route_error(
-                    writer,
-                    ver,
-                    channel,
-                    epoch,
-                    corr,
-                    "invalid_request",
-                    &msg,
-                )
-                .await;
+        SESSION_RESOLVE_OP => {
+            // Only a request that names a tool call gets the new answer shape; every
+            // other caller keeps the original `session_id` answer unchanged.
+            let reply = match request.params.get("tool_use_id") {
+                None | Some(serde_json::Value::Null) => resolve_session(status, &request.params),
+                Some(_) => {
+                    resolve_tool_use_session(status, &request.params, TOOL_USE_RESOLVE_WAIT).await
+                }
+            };
+            match reply {
+                Ok(v) => v,
+                Err(msg) => {
+                    return send_route_error(
+                        writer,
+                        ver,
+                        channel,
+                        epoch,
+                        corr,
+                        "invalid_request",
+                        &msg,
+                    )
+                    .await;
+                }
             }
-        },
+        }
         SESSION_COMMAND_ENQUEUE_OP => match enqueue_session_command(status, request.params) {
             Ok(value) => value,
             Err(error) => {
@@ -2770,6 +2792,38 @@ fn resolve_session(
         }),
         // Unknown token (or no instance map at all) → explicit null, never a guess.
         None => json!({ "session_id": null }),
+    })
+}
+
+/// Handle `session.resolve { instance_token, tool_use_id } → { session } |
+/// { unresolved: true, reason }`. Names the conversation whose provider response asked
+/// for the tool call: Claude Code's session id for the head, `<session_id>/<agent_id>`
+/// for a subagent (built by `thalamus_core::conversation_session`). The key is
+/// `session`, never `session_id`: subc-mcp tells this answer from the instance answer
+/// by that key. `reason` is `unknown_tool_use` or `unknown_instance`.
+async fn resolve_tool_use_session(
+    status: &StatusView,
+    params: &serde_json::Value,
+    wait: std::time::Duration,
+) -> Result<serde_json::Value, String> {
+    let token = params
+        .get("instance_token")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "session.resolve requires a string 'instance_token' param".to_string())?;
+    let tool_use_id = params
+        .get("tool_use_id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "session.resolve 'tool_use_id' must be a string".to_string())?;
+    let resolution = match status.instance_map.as_ref() {
+        Some(map) => map.resolve_tool_use(token, tool_use_id, wait).await,
+        // No instance map means no Claude Code traffic is tracked at all.
+        None => ToolUseResolution::Unresolved(UnresolvedReason::UnknownInstance),
+    };
+    Ok(match resolution {
+        ToolUseResolution::Session(session) => json!({ "session": session }),
+        ToolUseResolution::Unresolved(reason) => {
+            json!({ "unresolved": true, "reason": reason.as_str() })
+        }
     })
 }
 
@@ -4469,6 +4523,118 @@ mod tests {
     fn session_resolve_rejects_missing_token_param() {
         let status = status_with_instances(Some(InstanceMap::new()));
         assert!(resolve_session(&status, &json!({})).is_err());
+    }
+
+    async fn session_resolve_reply(status: &Arc<StatusView>, params: serde_json::Value) -> Frame {
+        management_frame(
+            status,
+            7,
+            json!({ "method": SESSION_RESOLVE_OP, "params": params }),
+        )
+        .await
+    }
+
+    /// Without `tool_use_id` the answer is byte for byte what it was before tool calls
+    /// could be resolved, even when tool calls are recorded under the same token: the
+    /// status and prompt paths read this exact shape.
+    #[tokio::test]
+    async fn session_resolve_without_tool_use_id_keeps_the_original_answer() {
+        let map = InstanceMap::new();
+        map.upsert_parent("tok-1", "sid", 1, 4242);
+        map.tool_use_recorder("tok-1", "sid", 4242)
+            .record("toolu_1", 4242);
+        let status = Arc::new(status_with_instances(Some(map)));
+
+        let known = br#"{"result":{"last_traffic_ms":4242,"session_id":"sid"}}"#;
+        let reply = session_resolve_reply(&status, json!({ "instance_token": "tok-1" })).await;
+        assert_eq!(reply.header.ty, FrameType::Response);
+        assert_eq!(reply.body, known);
+        let reply = session_resolve_reply(
+            &status,
+            json!({ "instance_token": "tok-1", "tool_use_id": null }),
+        )
+        .await;
+        assert_eq!(reply.body, known, "a null tool_use_id is an absent one");
+        let reply = session_resolve_reply(&status, json!({ "instance_token": "nope" })).await;
+        assert_eq!(reply.body, br#"{"result":{"session_id":null}}"#);
+    }
+
+    /// With `tool_use_id` the answer names the conversation under `session`, never
+    /// `session_id`: subc-mcp tells the two answers apart by that key.
+    #[tokio::test]
+    async fn session_resolve_with_tool_use_id_answers_session_key() {
+        let map = InstanceMap::new();
+        map.tool_use_recorder("tok-1", "sess-1/a1b2", 1)
+            .record("toolu_sub", 1);
+        let status = Arc::new(status_with_instances(Some(map)));
+
+        let reply = session_resolve_reply(
+            &status,
+            json!({ "instance_token": "tok-1", "tool_use_id": "toolu_sub" }),
+        )
+        .await;
+        assert_eq!(reply.header.ty, FrameType::Response);
+        assert_eq!(
+            String::from_utf8_lossy(&reply.body),
+            r#"{"result":{"session":"sess-1/a1b2"}}"#,
+            "the conversation was answered under the wrong key"
+        );
+
+        let reply = session_resolve_reply(
+            &status,
+            json!({ "instance_token": "tok-unknown", "tool_use_id": "toolu_sub" }),
+        )
+        .await;
+        assert_eq!(
+            reply.body,
+            br#"{"result":{"reason":"unknown_instance","unresolved":true}}"#
+        );
+
+        // A gateway with no instance map tracks no instance at all.
+        let status = Arc::new(status_with_instances(None));
+        let reply = session_resolve_reply(
+            &status,
+            json!({ "instance_token": "tok-1", "tool_use_id": "toolu_sub" }),
+        )
+        .await;
+        assert_eq!(
+            reply.body,
+            br#"{"result":{"reason":"unknown_instance","unresolved":true}}"#
+        );
+    }
+
+    /// An id not seen yet is waited for exactly the named bound, then answered
+    /// unresolved, which is within the 8 seconds subc-mcp waits for the answer.
+    #[tokio::test(start_paused = true)]
+    async fn session_resolve_waits_the_named_bound_for_an_unseen_tool_call() {
+        assert!(TOOL_USE_RESOLVE_WAIT < std::time::Duration::from_secs(8));
+        let map = InstanceMap::new();
+        map.tool_use_recorder("tok-1", "sess-1", 1);
+        let status = Arc::new(status_with_instances(Some(map)));
+        let started = tokio::time::Instant::now();
+        let reply = session_resolve_reply(
+            &status,
+            json!({ "instance_token": "tok-1", "tool_use_id": "toolu_unseen" }),
+        )
+        .await;
+        assert_eq!(started.elapsed(), TOOL_USE_RESOLVE_WAIT);
+        assert_eq!(
+            reply.body,
+            br#"{"result":{"reason":"unknown_tool_use","unresolved":true}}"#
+        );
+    }
+
+    #[tokio::test]
+    async fn session_resolve_rejects_a_non_string_tool_use_id() {
+        let status = Arc::new(status_with_instances(Some(InstanceMap::new())));
+        let reply = session_resolve_reply(
+            &status,
+            json!({ "instance_token": "tok-1", "tool_use_id": 7 }),
+        )
+        .await;
+        assert_eq!(reply.header.ty, FrameType::Error);
+        let body: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(body["code"], "invalid_request");
     }
 
     fn status_with_commands(label: &str) -> StatusView {

@@ -116,6 +116,29 @@ impl AgentClass {
     }
 }
 
+/// The string that names one Claude Code conversation to the modules that work per
+/// conversation: Claude Code's session id for the head conversation, and
+/// `<session_id>/<agent_id>` for a subagent. A subagent shares the head's session id, so
+/// the agent id is what keeps the two apart. Neither part changes when a lineage is
+/// cleared or a new epoch starts, so the string is stable for the conversation's life.
+///
+/// This is the ONLY place the string is built. `session.resolve` answers a tool call with
+/// it, and the gateway's asynchronous compaction lane uses the same string as the session
+/// it sets up with Magic Context. A tool call routed to one string while the compaction
+/// state lives under another would act on the wrong conversation, so both sides must call
+/// this function rather than format the string themselves.
+///
+/// `None` for an [`AgentClass::Untrusted`] request: a turn that claims to be a subagent
+/// without a usable agent id cannot be named, and naming it as the head would hand the
+/// head's conversation to the subagent's tool calls.
+pub fn conversation_session(session_id: &str, agent: &AgentClass) -> Option<String> {
+    match agent {
+        AgentClass::Parent => Some(session_id.to_string()),
+        AgentClass::Subagent(agent_id) => Some(format!("{session_id}/{agent_id}")),
+        AgentClass::Untrusted => None,
+    }
+}
+
 /// The compaction identity extracted from a gateway request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestIdentity {
@@ -458,6 +481,22 @@ where
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// The head is named by its bare session id, a subagent by session and agent id,
+    /// and a subagent turn without a trustworthy agent id is not named at all.
+    #[test]
+    fn conversation_session_names_head_and_subagent_apart() {
+        assert_eq!(
+            conversation_session("sess-1", &AgentClass::Parent).as_deref(),
+            Some("sess-1")
+        );
+        assert_eq!(
+            conversation_session("sess-1", &AgentClass::Subagent("a1b2c3".into())).as_deref(),
+            Some("sess-1/a1b2c3"),
+            "a subagent must not be named as its head"
+        );
+        assert_eq!(conversation_session("sess-1", &AgentClass::Untrusted), None);
+    }
 
     #[test]
     fn windows_native_absolute_roots_are_lexical_and_agree() {
