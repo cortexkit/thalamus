@@ -52,14 +52,14 @@ jobs:
           path: thalamus
 
       # The E2E harness builds this exact sibling source tree directly. Keep the checkout
-      # at the revision in Cargo.toml's [workspace.metadata.subc-test-daemon], the
-      # commit the workspace's subc crates were published from. subconscious is public,
-      # so the checkout needs no token.
+      # at the revision in Cargo.toml's [workspace.metadata.subc-test-daemon], a commit
+      # on the production daemon line that is at least as new as every subc crate the
+      # workspace links. subconscious is public, so the checkout needs no token.
       - name: Checkout subconscious
         uses: actions/checkout@v5
         with:
           repository: cortexkit/subconscious
-          ref: 668dfbde461d30aa63580dd032c91cf3f1b75f5f
+          ref: 481b9d4a8189ae42f4c691fb29bd9d3b464955eb
           path: subconscious
 
       - uses: dtolnay/rust-toolchain@stable
@@ -169,6 +169,13 @@ jobs:
       - name: Pinned revisions survive a fresh clone
         if: ${{ !cancelled() }}
         run: python3 probes/pin_reachability.py
+
+      # The probe's test-daemon version rule decides which daemon/crate pairings pass,
+      # and a slip in its ordering would pass an older daemon silently, so the rule's
+      # cases are tested on their own without a network clone.
+      - name: Pin reachability rule tests
+        if: ${{ !cancelled() }}
+        run: python3 -m unittest probes/test_pin_reachability.py
 
       # A dependency taken by path from a sibling checkout builds from whatever that
       # checkout holds, so a new release there leaves this Cargo.lock stale and every
@@ -299,7 +306,7 @@ jobs:
         uses: actions/checkout@v5
         with:
           repository: cortexkit/subconscious
-          ref: 668dfbde461d30aa63580dd032c91cf3f1b75f5f
+          ref: 481b9d4a8189ae42f4c691fb29bd9d3b464955eb
           path: subconscious
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/cache/restore@v4

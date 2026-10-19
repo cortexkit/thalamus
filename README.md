@@ -67,7 +67,7 @@ subconscious checkout at the revision in `Cargo.toml`'s
 
 ```sh
 git clone https://github.com/cortexkit/subconscious ../subconscious
-git -C ../subconscious checkout 668dfbde461d30aa63580dd032c91cf3f1b75f5f
+git -C ../subconscious checkout 481b9d4a8189ae42f4c691fb29bd9d3b464955eb
 export THALAMUS_SUBCONSCIOUS_ROOT="$PWD/../subconscious"
 cargo nextest run --locked --workspace -E 'kind(test)' --run-ignored=all
 ```

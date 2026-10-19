@@ -555,7 +555,7 @@ fn start_credential_daemon_with_codex(
     assert!(actual.status.success());
     assert_eq!(
         String::from_utf8(actual.stdout).unwrap().trim(),
-        "668dfbde461d30aa63580dd032c91cf3f1b75f5f"
+        pinned_daemon::pinned_revision()
     );
     let rig = common::unique_temp_dir("credential-real-daemon");
     // Connection-file publication rejects group-writable ancestors. Use the

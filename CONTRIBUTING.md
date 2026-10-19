@@ -51,6 +51,7 @@ THALAMUS_SUBCONSCIOUS_ROOT=<subconscious checkout> \
   cargo nextest run --workspace -E 'kind(test)' --run-ignored=all --locked
 
 python3 probes/pin_reachability.py
+python3 -m unittest probes/test_pin_reachability.py
 python3 probes/no_external_path_deps.py
 python3 probes/latch_audit.py
 python3 probes/ignored_unit_tests.py
@@ -73,7 +74,7 @@ What the probes guard:
 | Probe | Refuses |
 |---|---|
 | `scripts/check-cortexkit-layout.sh` | A tracked file under `.cortexkit/` other than `release-notes/`, `skills/`, `rules/` and `WORKER.md`. |
-| `probes/pin_reachability.py` | A pinned git revision a fresh clone would not receive, or a CI subconscious checkout that disagrees with `[workspace.metadata.subc-test-daemon]`. |
+| `probes/pin_reachability.py` | A pinned git revision a fresh clone would not receive, a CI subconscious checkout that disagrees with `[workspace.metadata.subc-test-daemon]`, or a test daemon that lacks a linked subc crate or is older than it. |
 | `probes/no_external_path_deps.py` | A Cargo path dependency that resolves outside this repository. |
 | `probes/latch_audit.py` | A write-once slot in shipped code that it cannot classify as a verdict, a diagnostic or a publication. |
 | `probes/ignored_unit_tests.py` | An `#[ignore]`d unit test that is not on its list: such a test runs in neither `cargo test` nor the nextest slice. |

@@ -22,15 +22,19 @@ A comment cannot enforce agreement between two files; this can.
 
 The subc crates come from crates.io rather than git, so no git pin ties the daemon
 the integration tests build to the protocol this binary links. That commit lives
-in `[workspace.metadata.subc-test-daemon]` instead, and it is held to two things:
-the workflow's subconscious checkout must name the same commit, and the daemon
-source at that commit must declare the same version of every subc crate that
-Cargo.lock resolves from the registry. The second is what catches a crate bump
-that left the daemon behind: the files would all still agree with each other
-while the daemon under test spoke an older protocol.
+in `[workspace.metadata.subc-test-daemon]` instead. It tracks the production daemon
+line, which runs this module's older-protocol crates against a newer daemon, and it
+is held to two things: the workflow's subconscious checkout must name the same
+commit, and the daemon source at that commit must be at least as new as every subc
+crate that Cargo.lock resolves from the registry. For each such crate the daemon
+tree must declare it, at a version no lower than the locked one. The second is
+what catches a crate bump that left the daemon behind: the files would all still
+agree with each other while the daemon under test spoke an older protocol than
+the one this binary links.
 
-Exit 0 all pins reachable and the two copies agree.
-Exit 1 a pin is orphaned, or the workflow drifted from Cargo.toml.
+Exit 0 all pins reachable, the two copies agree, and the daemon is new enough.
+Exit 1 a pin is orphaned, the workflow drifted from Cargo.toml, or the test
+       daemon is older than (or lacks) a linked subc crate.
 Exit 2 the check could not run, which is never reported as success.
 """
 
@@ -60,6 +64,7 @@ LOCK_PACKAGE = re.compile(
     re.MULTILINE,
 )
 PACKAGE_VERSION = re.compile(r'^version\s*=\s*"([^"]+)"', re.MULTILINE)
+NUMERIC_VERSION = re.compile(r"^\d+(\.\d+)*$")
 
 
 def pinned_revisions(text: str) -> dict[str, set[str]]:
@@ -104,16 +109,76 @@ def registry_subc_versions(lock_text: str) -> dict[str, str]:
     }
 
 
+def version_tuple(version: str) -> tuple[int, ...]:
+    """A plain `X.Y.Z` version as integers, so `0.10.0` orders above `0.9.0`.
+
+    Anything else (a pre-release or build suffix) raises: ordering those needs
+    rules this check does not implement, and guessing could pass an older daemon.
+    """
+    if not NUMERIC_VERSION.match(version):
+        raise ValueError(f"{version!r} is not a plain numeric version")
+    return tuple(int(part) for part in version.split("."))
+
+
+def daemon_version_failures(
+    locked: dict[str, str], declared: dict[str, str | None], rev: str
+) -> list[str]:
+    """Every linked subc crate the test daemon at `rev` is not at least as new as.
+
+    `declared` maps each crate name to the version the daemon tree declares, or None
+    when the daemon tree has no such crate. A missing crate fails rather than being
+    skipped: nothing would then show the daemon speaks that part of the protocol.
+    """
+    failures: list[str] = []
+    for name, linked in sorted(locked.items()):
+        at_daemon = declared.get(name)
+        if at_daemon is None:
+            failures.append(
+                f"Cargo.lock links {name} {linked} but the test daemon at {rev[:8]} "
+                f"has no crates/{name}, so nothing shows it speaks that crate's protocol"
+            )
+            continue
+        try:
+            older = version_tuple(at_daemon) < version_tuple(linked)
+        except ValueError as error:
+            failures.append(f"cannot order {name} {linked} against the test daemon's "
+                            f"{at_daemon}: {error}")
+            continue
+        if older:
+            failures.append(
+                f"Cargo.lock links {name} {linked} but the test daemon at {rev[:8]} is "
+                f"built from {name} {at_daemon}, so the tests would talk to an older "
+                f"protocol than this binary speaks"
+            )
+    return failures
+
+
 def daemon_crate_versions(
     clone: Path, rev: str, crates: list[str]
-) -> dict[str, str] | None:
+) -> dict[str, str | None] | None:
     """The version each named crate declares in the daemon source at `rev`.
 
-    None means a crate's manifest could not be read or declares no literal version,
-    which is a failure to measure rather than a mismatch.
+    A crate the daemon tree has no `crates/<name>/Cargo.toml` for maps to None. The
+    whole result is None when a manifest that is in the tree could not be read or
+    declares no literal version, which is a failure to measure rather than a
+    mismatch.
     """
-    found: dict[str, str] = {}
+    found: dict[str, str | None] = {}
     for name in crates:
+        # The partial clone holds every tree, so whether the manifest exists is
+        # answered locally and cannot be confused with a failed blob fetch below.
+        listed = subprocess.run(
+            ["git", "-C", str(clone), "ls-tree", "--name-only", rev,
+             f"crates/{name}/Cargo.toml"],
+            capture_output=True, text=True, timeout=600,
+        )
+        if listed.returncode != 0:
+            print(f"    cannot list crates/{name} at {rev[:8]}: git exited "
+                  f"{listed.returncode}")
+            return None
+        if not listed.stdout.strip():
+            found[name] = None
+            continue
         shown = subprocess.run(
             ["git", "-C", str(clone), "show", f"{rev}:crates/{name}/Cargo.toml"],
             capture_output=True, text=True, timeout=600,
@@ -227,17 +292,13 @@ def main() -> int:
                         )
                         if at_rev is None:
                             unmeasurable.append(f"{repo}@{rev[:8]} crate versions")
-                        for name, locked in sorted(registry_subc.items()):
-                            if at_rev is None:
-                                break
-                            if at_rev[name] != locked:
-                                failures.append(
-                                    f"Cargo.lock links {name} {locked} but the test daemon "
-                                    f"at {rev[:8]} is built from {name} {at_rev[name]}, so "
-                                    f"the tests would talk to a different protocol"
-                                )
-                            else:
-                                print(f"  {name:<14} {locked}  matches the test daemon")
+                        else:
+                            short = daemon_version_failures(registry_subc, at_rev, rev)
+                            failures.extend(short)
+                            if not short:
+                                for name, locked in sorted(registry_subc.items()):
+                                    print(f"  {name:<14} {locked}  test daemon has "
+                                          f"{at_rev[name]}")
                 else:
                     print(f"  {repo:<14} {rev[:8]}  ABSENT from a fresh clone")
                     failures.append(
@@ -275,7 +336,8 @@ def main() -> int:
         for line in failures:
             print(f"FAIL: {line}")
         return 1
-    print("\nevery pin survives a fresh clone, and the workflow agrees")
+    print("\nevery pin survives a fresh clone, the workflow agrees, and the test "
+          "daemon is at least as new as every linked subc crate")
     return 0
 
 

@@ -59,9 +59,8 @@ panic = "unwind"
 # The newest release of each that agree is what belongs here.
 #
 # The daemon the integration tests run against is a separate fact, recorded in
-# `[workspace.metadata.subc-test-daemon]` below: the subconscious commit these
-# releases were published from, so the daemon under test speaks the same protocol
-# as the crates linked here.
+# `[workspace.metadata.subc-test-daemon]` below: a subconscious commit on the
+# production daemon line, which may be newer than these releases, as production is.
 #
 # A git rev (the commons and broca pins below, and that daemon commit) is only as
 # durable as the upstream history containing it. If that history is rewritten, the
@@ -152,14 +151,15 @@ rustls-native-certs = "0.8"
 tokio-stream = "0.1"
 
 # The subc daemon the real-daemon integration tests build and run (`ck-subc`). Cargo
-# ignores this table; it exists so the fact has one written home. It is the
-# subconscious commit the subc crates above were published from, so the daemon under
-# test and the crates linked into this binary speak the same protocol. Two other
-# places hold the same commit and must move with it: the sibling checkout in
-# `.github/workflows/ci.yml` and any local checkout named by
-# `THALAMUS_SUBCONSCIOUS_ROOT`. `probes/pin_reachability.py` refuses a tree where
-# the workflow disagrees with this table, or where the daemon source at this commit
-# declares different subc crate versions from those in Cargo.lock.
+# ignores this table; it exists so the fact has one written home. It tracks the
+# production daemon line: production runs this module's subc crates against a daemon
+# that is usually newer than them, so the tests run against the same pairing. That
+# makes the daemon at this commit required to be at least as new as every subc crate
+# Cargo.lock links, never older. Two other places hold the same commit and must move
+# with it: the sibling checkout in `.github/workflows/ci.yml` and any local checkout
+# named by `THALAMUS_SUBCONSCIOUS_ROOT`. `probes/pin_reachability.py` refuses a tree
+# where the workflow disagrees with this table, or where the daemon source at this
+# commit lacks a linked subc crate or declares an older version of it than Cargo.lock.
 [workspace.metadata.subc-test-daemon]
 repository = "cortexkit/subconscious"
-rev = "668dfbde461d30aa63580dd032c91cf3f1b75f5f"
+rev = "481b9d4a8189ae42f4c691fb29bd9d3b464955eb"

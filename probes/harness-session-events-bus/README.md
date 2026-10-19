@@ -29,6 +29,10 @@ Passes on macOS with cortexkit-bus-testkit 0.1.1, which gives each supervised
 module the daemon's own SQLite storage descriptor, as production does. Verified on
 2026-10-18 with ck-subc and ck-bus built from subconscious
 `668dfbde461d30aa63580dd032c91cf3f1b75f5f` and nats-server 2.15.0 (about 25 s).
+After the test daemon moved to the production line, it passed on Linux on
+2026-10-19 with ck-subc and ck-bus (0.4.7) built from subconscious
+`481b9d4a8189ae42f4c691fb29bd9d3b464955eb` and nats-server 2.15.0 (about 54 s);
+the Mac command below has not yet been rerun at that commit.
 There is deliberately no fixture-synthesized descriptor or storage fallback.
 
 ## Exact Mac command
@@ -36,8 +40,8 @@ There is deliberately no fixture-synthesized descriptor or storage fallback.
 From the Thalamus repository root, with NATS >=2.10 on PATH (verified with 2.15.0):
 
 ```sh
-SUBC="$HOME/.local/share/cortexkit/thalamus/verification/subc031-668dfbde"
-test "$(git -C "$SUBC" rev-parse HEAD)" = 668dfbde461d30aa63580dd032c91cf3f1b75f5f
+SUBC="$HOME/.local/share/cortexkit/thalamus/verification/subc-481b9d4a"
+test "$(git -C "$SUBC" rev-parse HEAD)" = 481b9d4a8189ae42f4c691fb29bd9d3b464955eb
 (cd "$SUBC" && cargo build --locked -p subc-core -p ck-bus --bin ck-subc --bin ck-bus -j 4)
 CK_SUBC_BIN="$SUBC/target/debug/ck-subc" \
 CK_BUS_BIN="$SUBC/target/debug/ck-bus" \
