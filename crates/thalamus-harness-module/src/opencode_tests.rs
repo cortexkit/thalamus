@@ -2,10 +2,6 @@ use super::delete;
 use super::*;
 #[path = "core_open_tests.rs"]
 mod core_open;
-#[path = "mc_dreamer/live.rs"]
-mod dreamer_live;
-#[path = "mc_historian/live.rs"]
-mod historian_live;
 #[path = "lane_tests.rs"]
 mod lanes;
 use crate::tests::scratch;
@@ -106,13 +102,8 @@ fn fake_config(root: &std::path::Path, bridge: bool) -> Config {
         executable,
         plugin,
         providers: json!({}),
-        magic_context: Default::default(),
         native_tools: Default::default(),
-        mc_relay: Default::default(),
         mc_ui: Default::default(),
-        mc_historian: false,
-        mc_dreamer: false,
-        user_bridge: Default::default(),
     }
 }
 
@@ -122,8 +113,7 @@ async fn ui_uses_existing_leased_store_without_creating_another_database() {
     let (store, ledger) = open(&root.0.join("ledger.db"));
     let mut config = fake_config(&root.0, true);
     config.mc_ui.enabled = true;
-    config.mc_relay.enabled = true;
-    config.mc_relay.connection_file = Some(root.0.join("subc.json"));
+    config.mc_ui.connection_file = Some(root.0.join("subc.json"));
     let data_files = || {
         fs::read_dir(&root.0)
             .unwrap()
@@ -176,16 +166,10 @@ fn ui_startup_without_existing_store_is_refused_by_name() {
     let (_store, ledger) = open(&root.0.join("ledger.db"));
     let mut config = fake_config(&root.0, true);
     config.mc_ui.enabled = true;
-    config.mc_relay.enabled = true;
-    config.mc_relay.connection_file = Some(root.0.join("subc.json"));
-    let bridge_error = Bridge::with_mc_ui(
-        Arc::new(Health::default()),
-        &config.mc_relay,
-        &config.mc_ui,
-        None,
-    )
-    .err()
-    .expect("UI bridge initialized without the existing store");
+    config.mc_ui.connection_file = Some(root.0.join("subc.json"));
+    let bridge_error = Bridge::with_mc_ui(Arc::new(Health::default()), &config.mc_ui, None)
+        .err()
+        .expect("UI bridge initialized without the existing store");
     assert_eq!(bridge_error.to_string(), "mc_ui_store_unavailable");
     let manager_error = Manager::new(
         config,
@@ -197,6 +181,30 @@ fn ui_startup_without_existing_store_is_refused_by_name() {
     .err()
     .expect("UI manager initialized without the existing store");
     assert_eq!(manager_error.to_string(), "mc_ui_store_unavailable");
+}
+
+#[test]
+fn removed_relay_configuration_is_refused_by_field_name() {
+    let root = Scratch(scratch::scratch("removed-relay-config"));
+    let path = root.0.join("config.json");
+    fs::write(
+        &path,
+        json!({
+            "executable":"/unused/opencode",
+            "plugin":"/unused/plugin.mjs",
+            "mc_relay":{"enabled":true,"connection_file":"/unused/subc.json"}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let error = match Config::from_path(path) {
+        Ok(_) => panic!("a removed relay configuration was silently accepted"),
+        Err(error) => error.to_string(),
+    };
+    assert!(
+        error.contains("mc_relay"),
+        "refusal omitted the unknown field: {error}"
+    );
 }
 
 #[tokio::test]
@@ -311,7 +319,7 @@ async fn failed_host_start_does_not_report_a_failed_bridge_handshake() {
         .unwrap(),
     );
     assert_eq!(
-        manager.open("caller", None, false).await,
+        manager.open("caller", None).await,
         Err(Refusal::HostUnavailable)
     );
     let (status, _, metrics) = health.report();
@@ -461,32 +469,26 @@ async fn fake_host_bridge_runner_and_outbox_run_end_to_end() {
         .unwrap(),
     );
     let session = manager
-        .open("caller", None, false)
+        .open("caller", None)
         .await
         .unwrap_or_else(|error| panic!("open {error:?}: {:?}", health.report()));
-    assert_eq!(manager.open("caller", None, false).await.unwrap(), session);
+    assert_eq!(manager.open("caller", None).await.unwrap(), session);
     assert_eq!(
         manager
-            .open("caller", Some(&session.native_id), false)
+            .open("caller", Some(&session.native_id))
             .await
             .unwrap(),
         session
     );
     assert_eq!(
         manager
-            .open("caller", Some(&NativeSessionId("other".into())), false)
+            .open("caller", Some(&NativeSessionId("other".into())))
             .await,
         Err(Refusal::ResumeUnsupported)
     );
     assert_eq!(
-        manager
-            .open("new-scope", Some(&session.native_id), false)
-            .await,
+        manager.open("new-scope", Some(&session.native_id)).await,
         Err(Refusal::ResumeUnsupported)
-    );
-    assert_eq!(
-        manager.open("magic-context", None, true).await,
-        Err(Refusal::UnsupportedPolicy)
     );
     receipts(&manager, &session, &ledger).await;
     assert!(manager
@@ -574,7 +576,7 @@ async fn missing_plugin_never_admits_or_dispatches_a_session() {
         .unwrap(),
     );
     assert_eq!(
-        manager.open("caller", None, false).await,
+        manager.open("caller", None).await,
         Err(Refusal::NotAdmitted)
     );
     assert!(ledger
@@ -660,13 +662,8 @@ fn real_config(executable: PathBuf, plugin: PathBuf, port: u16) -> Config {
         executable,
         plugin,
         providers: json!({"model":"probe/probe","enabled_providers":["probe"],"provider":{"probe":{"npm":"@ai-sdk/openai-compatible","name":"Loopback probe","options":{"baseURL":format!("http://127.0.0.1:{port}/v1"),"apiKey":"fake"},"models":{"probe":{"name":"Probe","limit":{"context":32768,"output":1024}}}}}}),
-        magic_context: Default::default(),
         native_tools: Default::default(),
-        mc_relay: Default::default(),
         mc_ui: Default::default(),
-        mc_historian: false,
-        mc_dreamer: false,
-        user_bridge: Default::default(),
     }
 }
 struct TieClock(std::sync::atomic::AtomicU64);
@@ -714,7 +711,7 @@ async fn real_opencode_bridge_delivery_and_tied_history_order() {
     instance.clock = clock.clone();
     let manager = Managed::new(instance);
     let session = manager
-        .open("caller", None, false)
+        .open("caller", None)
         .await
         .unwrap_or_else(|error| panic!("open {error:?}: {:?}", health.report()));
     receipts(&manager, &session, &ledger).await;
@@ -872,7 +869,7 @@ async fn real_opencode_bridge_delivery_and_tied_history_order() {
         .unwrap(),
     );
     assert_eq!(
-        negative.open("caller", None, false).await,
+        negative.open("caller", None).await,
         Err(Refusal::NotAdmitted),
         "missing plugin bypassed outer admission fence"
     );
@@ -1014,96 +1011,6 @@ async fn management_routes_open_deliver_interrupt_close_and_fence_epochs() {
     }
     drop(daemon);
     assert!(serve.await.unwrap().is_ok());
-}
-
-#[test]
-fn magic_context_configuration_defaults_off_and_requires_explicit_paths() {
-    let config = MagicContextConfig::default();
-    assert!(!config.enabled);
-    assert!(serde_json::from_value::<MagicContextConfig>(
-        json!({"enabled":true,"allowMigration":true})
-    )
-    .is_err());
-    assert!(config.launch().unwrap().is_none());
-    let enabled = MagicContextConfig {
-        enabled: true,
-        ..Default::default()
-    };
-    assert!(enabled.launch().is_err());
-    let relative = MagicContextConfig {
-        enabled: true,
-        host_runner: Some("host-runner.js".into()),
-        project_root: Some("/project".into()),
-        connection_file: Some("/subc.json".into()),
-        storage_dir: Some("/store".into()),
-        config_path: Some("/mc.jsonc".into()),
-    };
-    assert!(relative
-        .launch()
-        .unwrap_err()
-        .to_string()
-        .contains("absolute"));
-}
-
-#[test]
-#[ignore = "local-only: real OpenCode, MC f76234b8 plus staged checksum/daemon, harness/scope fixtures and v102 scratch store"]
-fn real_opencode_magic_context_lane() {
-    for variable in [
-        "THALAMUS_OPENCODE_BIN",
-        "THALAMUS_MC_HOST_RUNNER",
-        "THALAMUS_MC_SHA256",
-        "THALAMUS_MC_BIN",
-        "THALAMUS_MC_CONTEXT_FIXTURE",
-        "THALAMUS_SUBC_BIN",
-        "THALAMUS_SUBCONSCIOUS_ROOT",
-        "THALAMUS_HARNESS_BIN",
-        "THALAMUS_SCOPE_FIXTURE_BIN",
-    ] {
-        assert!(
-            std::env::var_os(variable).is_some(),
-            "set {variable} for the local-only MC proof"
-        );
-    }
-    let probe = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../probes/opencode/magic-context-live.py");
-    let checked = Command::new("python3")
-        .arg(&probe)
-        .arg("--check-inputs")
-        .output()
-        .unwrap();
-    assert!(
-        checked.status.success(),
-        "{}{}",
-        String::from_utf8_lossy(&checked.stdout),
-        String::from_utf8_lossy(&checked.stderr)
-    );
-    let mut command = Command::new("python3");
-    command.arg(probe);
-    // The ckdev copy below is re-signed, so the probe checks the staged digest on this original.
-    command.env(
-        "THALAMUS_MC_BIN_ORIGINAL",
-        std::env::var_os("THALAMUS_MC_BIN").unwrap(),
-    );
-    for variable in [
-        "THALAMUS_MC_BIN",
-        "THALAMUS_SUBC_BIN",
-        "THALAMUS_HARNESS_BIN",
-        "THALAMUS_SCOPE_FIXTURE_BIN",
-        "THALAMUS_OPENCODE_BIN",
-    ] {
-        command.env(
-            variable,
-            cortexkit_test_support::ckdev_binary(std::env::var_os(variable).unwrap()),
-        );
-    }
-    let output = command.output().unwrap();
-    assert!(
-        output.status.success(),
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    print!("{}", String::from_utf8_lossy(&output.stdout));
 }
 
 async fn native_fixture(
@@ -1729,7 +1636,6 @@ async fn pi_native_tools_refuse_before_empty_adapter_catalog() {
         model: "probe".into(),
         models: json!({"providers":{}}),
         retry: Some(json!({"enabled":false})),
-        mc_lane: Default::default(),
     });
     let manager = Manager::new(
         config,
@@ -1927,80 +1833,20 @@ async fn native_open_reports_and_freezes_scope_unreachable_providers() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn close_stays_resumable_without_permanent_deletion() {
-    use crate::mc_relay::{Failure, Provider, Relay, Reply, Route};
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    #[derive(Clone)]
-    struct Mc(Arc<AtomicUsize>);
-    #[async_trait]
-    impl Provider for Mc {
-        async fn open(
-            &self,
-            _: &crate::management::SessionScope,
-            _: &std::path::Path,
-            harness: &str,
-            session: &str,
-        ) -> Result<Arc<dyn Route>, Failure> {
-            assert_eq!((harness, session), ("opencode", "ses_fake"));
-            Ok(Arc::new(self.clone()))
-        }
-    }
-    #[async_trait]
-    impl Route for Mc {
-        async fn request(&self, bytes: Vec<u8>) -> Result<Reply, Failure> {
-            assert_eq!(bytes, br#"{"method":"compaction.delete","params":{"session":"ses_fake","harness":"opencode"}}"#);
-            self.0.fetch_add(1, Ordering::SeqCst);
-            Ok(Reply::Answer(br#"{"answer":"deleted"}"#.to_vec()))
-        }
-        fn close(&self) {}
-    }
     let root = Scratch(scratch::scratch("close-resumable"));
     let (_, ledger) = open(&root.0.join("ledger.db"));
-    let mut config = fake_config(&root.0, true);
-    let host_runner = root.0.join("host-runner.js");
-    fs::write(&host_runner, "").unwrap();
-    config.magic_context = MagicContextConfig {
-        enabled: true,
-        host_runner: Some(host_runner),
-        project_root: Some(root.0.clone()),
-        connection_file: Some(root.0.join("subc.json")),
-        storage_dir: Some(root.0.join("mc")),
-        config_path: Some(root.0.join("mc.json")),
-    };
-    config.mc_relay = crate::mc_relay::Config {
-        enabled: true,
-        connection_file: Some(root.0.join("subc.json")),
-    };
-    fs::write(
-        root.0.join("options.json"),
-        r#"{"bridge":true,"mc_ready":true}"#,
-    )
-    .unwrap();
-    let mc_calls = Arc::new(AtomicUsize::new(0));
-    let health = Arc::new(Health::default());
-    let mut manager = Manager::new(
-        config,
-        root.0.clone(),
-        ledger.clone(),
-        Arc::new(Core(Default::default())),
-        health.clone(),
-    )
-    .unwrap();
-    manager.bridge = Bridge::with_relay_for_tests(
-        health,
-        Relay::new(
-            Some(Arc::new(Mc(mc_calls.clone()))),
-            crate::mc_relay::GLOBAL_LIMIT,
-        ),
-    )
-    .unwrap();
-    let manager = Managed::new(manager);
-    let scope =
-        serde_json::from_value(json!({"owner":"reserved:prefrontal-core","ref":"agent","epoch":1}))
-            .unwrap();
+    let manager = Managed::new(
+        Manager::new(
+            fake_config(&root.0, true),
+            root.0.clone(),
+            ledger.clone(),
+            Arc::new(Core(Default::default())),
+            Arc::new(Health::default()),
+        )
+        .unwrap(),
+    );
     let options = OpenOptions {
         project_root: Some(&root.0),
-        scope: Some(&scope),
-        requires_magic_context: true,
         ..Default::default()
     };
     let session = manager.open_session("owner", options).await.unwrap();
@@ -2008,11 +1854,6 @@ async fn close_stays_resumable_without_permanent_deletion() {
     let history = r#"[{"info":{"id":"retained-user","sessionID":"ses_fake","role":"user"},"parts":[{"id":"text","type":"text","text":"retained history"}]}]"#;
     fs::write(path.join("history.json"), history).unwrap();
     manager.close("owner", &session.id).await.unwrap();
-    assert_eq!(
-        mc_calls.load(Ordering::SeqCst),
-        0,
-        "close deleted Magic Context state"
-    );
     assert_eq!(
         fs::read_to_string(path.join("history.json")).unwrap(),
         history
@@ -2023,28 +1864,9 @@ async fn close_stays_resumable_without_permanent_deletion() {
         .managed_sessions::<Option<delete::StoredSession>>("owner")
         .unwrap();
     assert!(!rows[0].deleting);
-    assert!(rows[0].metadata.as_ref().unwrap().mc_active);
     assert_eq!(rows[0].completed, 0);
-    assert_eq!(
-        manager
-            .open_session(
-                "owner",
-                OpenOptions {
-                    native: Some(&session.native_id),
-                    ..options
-                }
-            )
-            .await
-            .unwrap_err(),
-        Refusal::ResumeUnsupported
-    );
-    assert_eq!(mc_calls.load(Ordering::SeqCst), 0);
     assert_eq!(manager.delete("owner", &session.id).await["ok"], true);
-    assert_eq!(
-        mc_calls.load(Ordering::SeqCst),
-        1,
-        "permanent delete did not reach the same MC route"
-    );
+    assert!(!path.exists());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2139,10 +1961,7 @@ async fn deletion_refuses_unsupported_harnesses_before_effects() {
         };
         let record = delete::StoredSession {
             session: session.clone(),
-            project_root: root.0.clone(),
-            scope: None,
             lane: "unsupported".into(),
-            mc_active: false,
             path: root.0.clone(),
         };
         ledger
@@ -2299,7 +2118,7 @@ async fn read_status_reports_observed_host_exit_without_inventing_usage() {
         )
         .unwrap(),
     );
-    let session = manager.open("caller", None, false).await.unwrap();
+    let session = manager.open("caller", None).await.unwrap();
     let status = manager.status("caller", &session.id).await.unwrap();
     assert_eq!(status["state"], "idle");
     assert!(status.get("usage_total").is_none());

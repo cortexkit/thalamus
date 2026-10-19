@@ -35,16 +35,17 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --lib --bins --locked
 
 node pi-extension/thalamus/check.mjs
-node --test pi-extension/thalamus/test/unit.test.mjs
+node --test pi-extension/thalamus/test/unit.test.mjs pi-extension/thalamus/test/mc-ui.test.mjs \
+  pi-extension/mc-ui/grammar.test.mjs
 node opencode-plugin/thalamus/check.mjs
 node --test opencode-plugin/thalamus/test/unit.test.mjs \
-  opencode-plugin/thalamus/test/magic-context.test.mjs \
   opencode-plugin/thalamus/test/native-tools.test.mjs \
   opencode-plugin/thalamus/test/transport.test.mjs \
   opencode-plugin/thalamus/test/bridge-v2.test.mjs \
-  opencode-plugin/thalamus/test/native-tools-v2.test.mjs
-python3 probes/mc_import_boundary.py
-python3 -m unittest probes/test_mc_import_boundary.py
+  opencode-plugin/thalamus/test/native-tools-v2.test.mjs \
+  opencode-plugin/thalamus/test/mc-ui.test.mjs \
+  opencode-plugin/thalamus/mc-ui/grammar.test.mjs \
+  opencode-plugin/thalamus/test/shim.test.mjs
 
 THALAMUS_SUBCONSCIOUS_ROOT=<subconscious checkout> \
   cargo nextest run --workspace -E 'kind(test)' --run-ignored=all --locked
@@ -77,7 +78,6 @@ What the probes guard:
 | `probes/latch_audit.py` | A write-once slot in shipped code that it cannot classify as a verdict, a diagnostic or a publication. |
 | `probes/ignored_unit_tests.py` | An `#[ignore]`d unit test that is not on its list: such a test runs in neither `cargo test` nor the nextest slice. |
 | `probes/ckdev_test_names.py` | An integration test that launches a production-named binary instead of a `ckdev-` copy. |
-| `probes/mc_import_boundary.py` | Production bridge or harness code that imports a private Magic Context module instead of its public `host-runner` export, or an unreviewed dynamic import. |
 
 The layout check, `no_external_path_deps.py`, `latch_audit.py` and
 `ckdev_test_names.py` first prove they refuse a planted violation. Those four,

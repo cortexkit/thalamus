@@ -63,7 +63,6 @@ test("session_start admits before the first prompt and authenticates every call"
   assert.equal(admissions[0].body.plugin_version, PLUGIN_VERSION);
   assert.equal(admissions[0].body.pi_version, "1.3.0");
   assert.deepEqual(admissions[0].body.capabilities, capabilities());
-  assert.equal(admissions[0].body.capabilities.compaction_veto, false);
   for (const request of module.requests) {
     assert.equal(request.headers.authorization, `Bearer ${TOKEN}`);
     assert.equal(request.headers["content-type"], "application/json");
@@ -209,7 +208,7 @@ test("the entry registers its fences even with no launch settings", async () => 
   for (const name of ["context", "before_provider_request", "tool_call", ...OBSERVED_EVENTS]) {
     assert.equal(pi.handlers.get(name)?.length, 1, name);
   }
-  assert(!pi.handlers.has("session_before_compact"), "the compaction veto belongs to Magic Context launches only");
+  assert(!pi.handlers.has("session_before_compact"), "the extension does not intercept native compaction");
   assert(pi.commands.has("thalamus-notice"));
   assert.equal((await pi.step()).sent, false);
 });
@@ -242,16 +241,11 @@ test("refused admission sends no hook and is retried on a later step", async (t)
   assert.equal(module.paths("/bridge/v2/admit").length, 3);
 });
 
-for (const reply of [{ decision: "allow" }, { decision: "allow", magic_context: {} }, { decision: "prepare", magic_context: null }]) {
-  test(`malformed admission never admits ${JSON.stringify(reply)}`, async (t) => {
-    const { module, pi } = await setup(t, { decide: (request) => {
-      if (request.url !== "/bridge/v2/admit") return undefined;
-      return reply.magic_context === undefined ? { ...reply, magic_context: undefined } : reply;
-    } });
-    assert.equal((await pi.step()).sent, false);
-    assert.equal(module.hooks().length, 0);
-  });
-}
+test("non-allow admission never admits", async (t) => {
+  const { module, pi } = await setup(t, { decide: (request) => request.url === "/bridge/v2/admit" ? { decision: "prepare" } : undefined });
+  assert.equal((await pi.step()).sent, false);
+  assert.equal(module.hooks().length, 0);
+});
 
 test("admission and hook share one budget instead of resetting it", async (t) => {
   let clock = 0;
@@ -315,84 +309,6 @@ test("a refused notice adds nothing and surfaces a command error", async (t) => 
   }
 });
 
-test("compaction is cancelled only while Magic Context owns history", async (t) => {
-  const owned = await setup(t, { mode: "module_closed", bridgeOptions: { magicContextOwnsHistory: true } });
-  assert.deepEqual(await owned.pi.compact(), { cancelled: true }, "Pi compaction ran while Magic Context owns history");
-  assert.equal(owned.pi.handlers.get("session_before_compact").length, 1);
-  const plain = await setup(t);
-  assert(!plain.pi.handlers.has("session_before_compact"));
-  assert.deepEqual(await plain.pi.compact(), { cancelled: false });
-  const veto = await setup(t, { bridgeOptions: { magicContextOwnsHistory: true } });
-  await veto.pi.step();
-  assert.equal(veto.module.paths("/bridge/v2/admit")[0].body.capabilities.compaction_veto, true);
-});
-
-const BINDING = { enabled: true, session: SESSION, harness: "pi", project_root: "/project" };
-
-test("Magic Context preparation with the lane off reports unready and never admits", async (t) => {
-  const { module, pi } = await setup(t, { decide: (request) => {
-    if (request.url === "/bridge/v2/admit") return { decision: "prepare", magic_context: BINDING };
-    if (request.url === "/bridge/v2/magic-context/ready") return { decision: "deny" };
-    return undefined;
-  } });
-  assert.equal((await pi.step()).sent, false);
-  assert.equal(pi.providerRequests.length, 0);
-  const [ready] = module.paths("/bridge/v2/magic-context/ready");
-  assert.equal(ready.body.ready, false);
-  assert.equal(ready.body.last_failure, "magic_context_adapter_unavailable");
-  assert.equal(module.hooks().length, 0);
-});
-
-test("a supplied Magic Context lane publishes its view and its failure aborts", async (t) => {
-  let fail = false;
-  const disposed = [];
-  const lane = {
-    async prepareSystemPrompt() {}, async checkSystemPrompt() {},
-    async transform({ session, messages }) {
-      if (fail) throw new Error("PRIVATE_MC_FAILURE");
-      return { messages: [{ role: "user", content: `VIEW ${session} ${messages.length}`, timestamp: 2 }] };
-    },
-    dispose() { disposed.push(true); },
-  };
-  const { module, pi } = await setup(t, {
-    bridgeOptions: { magicContextOwnsHistory: true, loadMagicContext: async (binding) => (binding.harness === "pi" ? lane : null) },
-    decide: (request) => (request.url === "/bridge/v2/admit" ? { decision: "prepare", magic_context: BINDING } : undefined),
-  });
-  const outcome = await pi.step();
-  assert.equal(outcome.sent, true);
-  assert.deepEqual(outcome.payload.messages, [{ role: "user", content: `VIEW ${SESSION} 1`, timestamp: 2 }]);
-  assert.equal(module.paths("/bridge/v2/magic-context/ready")[0].body.ready, true);
-  fail = true;
-  assert.equal((await pi.step()).sent, false);
-  assert.equal(pi.providerRequests.length, 1);
-  await pi.emit("session_shutdown", { reason: "quit" });
-});
-
-test("a Magic Context lane is refused when the launch does not say Magic Context owns history", async (t) => {
-  let loaded = 0;
-  const { module, pi } = await setup(t, {
-    bridgeOptions: { loadMagicContext: async () => { loaded++; return { transform: async ({ messages }) => ({ messages }) }; } },
-    decide: (request) => {
-      if (request.url === "/bridge/v2/admit") return { decision: "prepare", magic_context: BINDING };
-      if (request.url === "/bridge/v2/magic-context/ready") return { decision: "deny" };
-      return undefined;
-    },
-  });
-  assert.equal((await pi.step()).sent, false);
-  assert.equal(loaded, 0, "an adapter was loaded while Pi's own compaction stays on");
-  assert.equal(module.paths("/bridge/v2/magic-context/ready")[0].body.last_failure, "magic_context_history_not_owned");
-});
-
-test("a Magic Context binding for another harness or session is refused", async (t) => {
-  for (const binding of [{ ...BINDING, harness: "opencode" }, { ...BINDING, session: "other" }, { ...BINDING, enabled: false }]) {
-    const { module, pi } = await setup(t, {
-      bridgeOptions: { loadMagicContext: async () => ({ transform: async ({ messages }) => ({ messages }) }) },
-      decide: (request) => (request.url === "/bridge/v2/admit" ? { decision: "prepare", magic_context: binding } : undefined),
-    });
-    assert.equal((await pi.step()).sent, false);
-    assert.equal(module.paths("/bridge/v2/magic-context/ready").length, 0);
-  }
-});
 
 test("the native-tool lane is off by default and a supplied lane must be ready before admission", async (t) => {
   const off = await setup(t);
@@ -491,11 +407,8 @@ test("launch settings come from the token descriptor and leave no bridge variabl
   const read = [];
   const taken = takeLaunchSettings(env, { readFd: (fd) => { read.push(fd); return TOKEN; } });
   assert.deepEqual(read, [9]);
-  assert.deepEqual(taken, { settings: { origin: "http://127.0.0.1:4555", token: TOKEN, version: "1.3.0" }, magicContextOwnsHistory: false });
+  assert.deepEqual(taken, { settings: { origin: "http://127.0.0.1:4555", token: TOKEN, version: "1.3.0" } });
   assert.deepEqual(Object.keys(env).sort(), ["PATH", "THALAMUS_PI_VERSION"]);
-  const owned = takeLaunchSettings({ THALAMUS_MAGIC_CONTEXT_HOST_RUNNER: "/mc/pi-adapter.js" }, { readFd: () => TOKEN });
-  assert.equal(owned.magicContextOwnsHistory, true);
-  assert.equal(owned.settings, undefined);
 });
 
 test("invalid launch settings are refused and still scrubbed", () => {

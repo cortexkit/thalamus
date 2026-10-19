@@ -44,7 +44,7 @@ export async function fakeModule(decide = () => ({})) {
     if (override === null || response.writableEnded) return;
     json(response, {
       protocol_version: 2, request_id: body.request_id,
-      ...(request.url === "/bridge/v2/observe" ? { accepted: true } : { decision: "allow", magic_context: null }),
+      ...(request.url === "/bridge/v2/observe" ? { accepted: true } : { decision: "allow" }),
       ...override,
     });
   });

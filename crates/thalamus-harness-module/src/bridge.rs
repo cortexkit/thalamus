@@ -1,6 +1,5 @@
 //! Authenticates plugin admission and allows model/tool steps only for the bound session.
-//! Returning Magic Context's launch binding is not permission to send. The plugin must
-//! confirm that its history adapter initialized before the runner may dispatch a prompt.
+//! A private launch admits only its bound session and forwards observations to the runner.
 use crate::{
     health::Health,
     lanes::{Lane, Runner},
@@ -14,11 +13,10 @@ use rand::RngCore;
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use thalamus_harness::contract::{NativeSessionId, SessionHandle};
-use thalamus_harness_opencode::host::MagicContextLaunch;
 use thalamus_harness_opencode::runner::Admission;
 use tokio::sync::{mpsc, oneshot};
 type ResponseBody = http_body_util::combinators::BoxBody<Bytes, std::convert::Infallible>;
@@ -34,22 +32,12 @@ struct LaunchState {
     recorded: bool,
     sequence: u64,
     sink: Option<(Runner, SessionHandle)>,
-    magic_context: Option<MagicContextLaunch>,
     native_tools: Option<Arc<crate::native_tools::Lane>>,
     scope_missing: bool,
-    mc_relay: Option<Arc<crate::mc_relay::Session>>,
+    ui_route: Option<Arc<crate::mc_ui::route::Session>>,
     ui: Option<Arc<crate::mc_ui::Session>>,
     ui_binding: Option<(crate::management::SessionScope, std::path::PathBuf, String)>,
     ui_workers: Option<Arc<crate::mc_ui::Workers>>,
-    historian_journal: Option<Arc<crate::mc_historian::Journal>>,
-    historian_host: bool,
-    historian: Option<Arc<crate::mc_historian::Session>>,
-    dreamer_journal: Option<Arc<crate::mc_dreamer::Journal>>,
-    dreamer_host: bool,
-    dreamer: Option<Arc<crate::mc_dreamer::Session>>,
-    /// Issued by `/bridge/v2/user/admit` to an enrolled session of a user-run OpenCode,
-    /// not by a launch. Such a credential may call only `user::ENDPOINTS`.
-    user: bool,
     /// The runner owns this session's history: admission tells the plugin to route
     /// model steps through its thin shim, and only then may it call the shim routes.
     runner_managed: bool,
@@ -74,15 +62,15 @@ impl thalamus_harness_pi::runner::Admission for Launch {
     }
 }
 impl Launch {
-    pub fn relay_scope(&self, relay: Arc<crate::mc_relay::Session>) {
+    pub(crate) fn ui_route(&self, route: Arc<crate::mc_ui::route::Session>) {
         let mut state = self.state.lock().expect("bridge state");
-        if let Some(old) = state.mc_relay.take() {
+        if let Some(old) = state.ui_route.take() {
             old.close();
         }
         if let Some(ui) = state.ui.take() {
             ui.close();
         }
-        state.mc_relay = Some(relay);
+        state.ui_route = Some(route);
     }
     pub(crate) async fn native_scope(&self, scope: crate::management::SessionScope) {
         let lane = self
@@ -148,8 +136,8 @@ impl Launch {
     }
     pub fn revoke(&self) {
         if let Ok(mut state) = self.state.lock() {
-            if let Some(relay) = &state.mc_relay {
-                relay.close();
+            if let Some(route) = &state.ui_route {
+                route.close();
             }
             if let Some(ui) = &state.ui {
                 ui.close();
@@ -171,13 +159,8 @@ struct State {
     launches: Mutex<BTreeMap<String, Arc<Mutex<LaunchState>>>>,
     health: Arc<Health>,
     observations: mpsc::Sender<(Runner, SessionHandle, Value)>,
-    mc_relay: Arc<crate::mc_relay::Relay>,
+    ui_routes: Arc<crate::mc_ui::route::Routes>,
     ui_workers: Option<Arc<crate::mc_ui::Workers>>,
-    historian_journal: Option<Arc<crate::mc_historian::Journal>>,
-    dreamer_journal: Option<Arc<crate::mc_dreamer::Journal>>,
-    /// Set once at start-up when the user bridge is enabled; empty means
-    /// `/bridge/v2/user/admit` refuses as disabled.
-    user: OnceLock<Arc<user::UserAdmission>>,
     shim: Arc<shim::Shim>,
 }
 pub struct Bridge {
@@ -201,79 +184,28 @@ impl Bridge {
         }
     }
     pub fn start(health: Arc<Health>) -> Result<Self, Error> {
-        Self::with_mc_relay(health, &crate::mc_relay::Config::default())
-    }
-    pub fn with_mc_relay(
-        health: Arc<Health>,
-        config: &crate::mc_relay::Config,
-    ) -> Result<Self, Error> {
-        Self::with_ui_workers(health, config, None)
+        Self::with_mc_ui(health, &crate::mc_ui::Config::default(), None)
     }
     pub fn with_mc_ui(
         health: Arc<Health>,
-        relay: &crate::mc_relay::Config,
         ui: &crate::mc_ui::Config,
         store: Option<Arc<cortexkit_store::SqliteStore>>,
     ) -> Result<Self, Error> {
-        Self::with_historian(health, relay, ui, store, None)
-    }
-    pub fn with_historian(
-        health: Arc<Health>,
-        relay: &crate::mc_relay::Config,
-        ui: &crate::mc_ui::Config,
-        store: Option<Arc<cortexkit_store::SqliteStore>>,
-        historian: Option<Arc<crate::mc_historian::Journal>>,
-    ) -> Result<Self, Error> {
-        Self::with_claimants(health, relay, ui, store, historian, None)
-    }
-    /// Magic Context's historian and dreamer claimants are each off unless their
-    /// journal is supplied.
-    pub fn with_claimants(
-        health: Arc<Health>,
-        relay: &crate::mc_relay::Config,
-        ui: &crate::mc_ui::Config,
-        store: Option<Arc<cortexkit_store::SqliteStore>>,
-        historian: Option<Arc<crate::mc_historian::Journal>>,
-        dreamer: Option<Arc<crate::mc_dreamer::Journal>>,
-    ) -> Result<Self, Error> {
-        let shim_store = store.clone();
+        let ui_routes = crate::mc_ui::route::Routes::configured(
+            &crate::mc_ui::route::Config {
+                connection_file: ui.connection_file.clone(),
+            },
+            ui.enabled,
+        )?;
         let workers = if ui.enabled {
-            if !relay.enabled {
-                return Err("mc_ui_requires_relay".into());
-            }
-            let store = store.ok_or("mc_ui_store_unavailable")?;
+            let store = store.as_ref().cloned().ok_or("mc_ui_store_unavailable")?;
             Some(crate::mc_ui::Workers::new(Arc::new(
                 crate::ledger_ui::Outbox::open(store)?,
             )))
         } else {
             None
         };
-        Self::with_workers(health, relay, workers, historian, dreamer, shim_store)
-    }
-    fn with_ui_workers(
-        health: Arc<Health>,
-        config: &crate::mc_relay::Config,
-        ui: Option<Arc<crate::mc_ui::Workers>>,
-    ) -> Result<Self, Error> {
-        Self::with_workers(health, config, ui, None, None, None)
-    }
-    fn with_workers(
-        health: Arc<Health>,
-        config: &crate::mc_relay::Config,
-        ui: Option<Arc<crate::mc_ui::Workers>>,
-        historian: Option<Arc<crate::mc_historian::Journal>>,
-        dreamer: Option<Arc<crate::mc_dreamer::Journal>>,
-        shim_store: Option<Arc<cortexkit_store::SqliteStore>>,
-    ) -> Result<Self, Error> {
-        let mc_relay = crate::mc_relay::Relay::configured(config)?;
-        Self::with_relay(health, mc_relay, ui, historian, dreamer, shim_store)
-    }
-    #[cfg(test)]
-    pub(crate) fn with_relay_for_tests(
-        health: Arc<Health>,
-        relay: Arc<crate::mc_relay::Relay>,
-    ) -> Result<Self, Error> {
-        Self::with_relay(health, relay, None, None, None, None)
+        Self::with_routes(health, ui_routes, workers, store)
     }
     /// A bridge whose shim routes store their journal in `store`.
     #[cfg(test)]
@@ -281,15 +213,24 @@ impl Bridge {
         health: Arc<Health>,
         store: Arc<cortexkit_store::SqliteStore>,
     ) -> Result<Self, Error> {
-        let relay = crate::mc_relay::Relay::configured(&crate::mc_relay::Config::default())?;
-        Self::with_relay(health, relay, None, None, None, Some(store))
+        let routes = crate::mc_ui::route::Routes::configured(
+            &crate::mc_ui::route::Config::default(),
+            false,
+        )?;
+        Self::with_routes(health, routes, None, Some(store))
     }
-    fn with_relay(
+    #[cfg(test)]
+    pub(super) fn with_ui_workers_for_tests(
         health: Arc<Health>,
-        mc_relay: Arc<crate::mc_relay::Relay>,
+        routes: Arc<crate::mc_ui::route::Routes>,
         ui: Option<Arc<crate::mc_ui::Workers>>,
-        historian: Option<Arc<crate::mc_historian::Journal>>,
-        dreamer: Option<Arc<crate::mc_dreamer::Journal>>,
+    ) -> Result<Self, Error> {
+        Self::with_routes(health, routes, ui, None)
+    }
+    fn with_routes(
+        health: Arc<Health>,
+        ui_routes: Arc<crate::mc_ui::route::Routes>,
+        ui: Option<Arc<crate::mc_ui::Workers>>,
         shim_store: Option<Arc<cortexkit_store::SqliteStore>>,
     ) -> Result<Self, Error> {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
@@ -300,11 +241,8 @@ impl Bridge {
             launches: Mutex::new(BTreeMap::new()),
             health,
             observations,
-            mc_relay,
+            ui_routes,
             ui_workers: ui,
-            historian_journal: historian,
-            dreamer_journal: dreamer,
-            user: OnceLock::new(),
             shim: Arc::new(shim::Shim::new(shim_store)),
         });
         let (stop, stopped) = oneshot::channel();
@@ -333,7 +271,7 @@ impl Bridge {
                          accepted = listener.accept(), if connections.len() < 64 => {
                              let Ok((stream, _)) = accepted else { break; };
                              let state = shared.clone();
-                              let native = state.launches.lock().ok().is_some_and(|launches| launches.values().any(|launch| launch.lock().ok().is_some_and(|s| s.native_tools.is_some() || s.mc_relay.is_some())));
+            let native = state.launches.lock().ok().is_some_and(|launches| launches.values().any(|launch| launch.lock().ok().is_some_and(|s| s.native_tools.is_some() || s.ui_route.is_some())));
                              connections.spawn(async move {
                                 let service = service_fn(move |request| exchange(state.clone(), request));
                                  let mut builder = hyper::server::conn::http1::Builder::new();
@@ -363,35 +301,25 @@ impl Bridge {
         })
     }
     pub fn launch(&self) -> Result<Launch, Error> {
-        self.launch_with_magic_context(None)
+        self.launch_with_native_tools(None)
     }
-    pub fn mc_relay_session(
+    pub(crate) fn ui_route_session(
         &self,
         scope: Option<crate::management::SessionScope>,
         root: std::path::PathBuf,
         harness: String,
-    ) -> Arc<crate::mc_relay::Session> {
-        self.state.mc_relay.session(scope, root, harness)
+    ) -> Arc<crate::mc_ui::route::Session> {
+        self.state.ui_routes.session(scope, root, harness)
     }
-    pub fn launch_with_magic_context(
+    pub fn launch_with_native_tools(
         &self,
-        magic_context: Option<MagicContextLaunch>,
-    ) -> Result<Launch, Error> {
-        self.launch_with_lanes(magic_context, None)
-    }
-    pub fn launch_with_lanes(
-        &self,
-        magic_context: Option<MagicContextLaunch>,
         native_tools: Option<Arc<crate::native_tools::Lane>>,
     ) -> Result<Launch, Error> {
         let token = secret_hex();
         let state = Arc::new(Mutex::new(LaunchState {
             active: true,
-            magic_context,
             native_tools,
             ui_workers: self.state.ui_workers.clone(),
-            historian_journal: self.state.historian_journal.clone(),
-            dreamer_journal: self.state.dreamer_journal.clone(),
             ..LaunchState::default()
         }));
         self.state
@@ -412,15 +340,8 @@ impl Bridge {
             launches.remove(&launch.token);
         }
     }
-    /// Revokes a launch whose session is closing on purpose. Its dreamer first
-    /// withdraws its dream-ownership declaration, while the MC route is still
-    /// open, so MC stops queueing dream work for a session that is going away.
-    /// The withdrawal waits at most `mc_dreamer::WITHDRAW_BUDGET`.
+    /// Revokes a launch whose session is closing on purpose.
     pub async fn close_launch(&self, launch: &Launch) {
-        let dreamer = launch.state.lock().ok().and_then(|s| s.dreamer.clone());
-        if let Some(dreamer) = dreamer {
-            dreamer.withdraw().await;
-        }
         self.revoke(launch);
     }
 }
@@ -429,6 +350,9 @@ impl Drop for Bridge {
         if let Ok(launches) = self.state.launches.lock() {
             for launch in launches.values() {
                 if let Ok(launch) = launch.lock() {
+                    if let Some(route) = &launch.ui_route {
+                        route.close();
+                    }
                     if let Some(ui) = &launch.ui {
                         ui.close();
                     }
@@ -448,12 +372,6 @@ fn secret_hex() -> String {
     let mut entropy = [0u8; 32];
     rand::rngs::OsRng.fill_bytes(&mut entropy);
     entropy.iter().map(|b| format!("{b:02x}")).collect()
-}
-/// The `magic_context` binding an admission reply carries, for module-launched sessions
-/// and enrolled user-run sessions alike.
-fn magic_context_binding(lane: Lane, session: &str, mc: &MagicContextLaunch) -> Value {
-    let (harness, profile) = lane.mc_binding();
-    json!({"enabled":true,"session":session,"harness":harness,"project_root":mc.project_root,"host_runner":mc.host_runner,"storage_dir":mc.storage_dir,"config_path":mc.config_path,"subc":{"connection_file":mc.connection_file},"serializer_profile":profile,"observation":"answer"})
 }
 fn response(status: StatusCode, body: Value) -> Response<Full<Bytes>> {
     crate::logging::refusal("bridge", &body);
@@ -477,15 +395,6 @@ fn notice_id(value: &Value) -> bool {
             && id.bytes().all(|byte| {
                 byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-')
             })
-    })
-}
-fn valid_mc_code(value: &Value) -> bool {
-    value.as_str().is_some_and(|code| {
-        !code.is_empty()
-            && code.len() <= 96
-            && code
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
     })
 }
 fn uuid(value: &Value) -> bool {
@@ -515,9 +424,6 @@ async fn dispatch(
     request: Request<&mut upload::Upload>,
 ) -> Response<ResponseBody> {
     let denied = || response(StatusCode::UNAUTHORIZED, json!({"error":"unauthorized"}));
-    if request.uri().path() == user::ADMIT {
-        return user::admit(&state, request).await.map(BodyExt::boxed);
-    }
     let token = request
         .headers()
         .get("Authorization")
@@ -527,20 +433,8 @@ async fn dispatch(
     let Some(launch) = launch else {
         return denied().map(BodyExt::boxed);
     };
-    if launch.lock().is_ok_and(|launch| launch.user)
-        && !user::ENDPOINTS.contains(&request.uri().path())
-    {
-        return response(
-            StatusCode::FORBIDDEN,
-            json!({"error":"user_bridge_endpoint_refused"}),
-        )
-        .map(BodyExt::boxed);
-    }
     if request.uri().path().starts_with("/bridge/v2/ui/") {
         return ui::exchange(&launch, request).await;
-    }
-    if request.uri().path().starts_with("/bridge/v2/mc/") {
-        return mc_exchange(&launch, request).await.map(BodyExt::boxed);
     }
     if request.method() != "POST"
         || request
@@ -581,35 +475,14 @@ async fn dispatch(
             .await
             .map(BodyExt::boxed);
     }
-    if path.starts_with("/bridge/v2/dreamer/") {
-        return dreamer::exchange(&launch, &path, value)
-            .await
-            .map(BodyExt::boxed);
-    }
-    if path == "/bridge/v2/historian/check-in" {
-        return historian::exchange(&launch, value)
-            .await
-            .map(BodyExt::boxed);
-    }
     handle(&state, &launch, &path, value).map(BodyExt::boxed)
 }
 
-mod dreamer;
-mod historian;
 pub mod shim;
 mod upload;
 
-#[path = "bridge/mc.rs"]
-mod mc;
-use mc::exchange as mc_exchange;
 #[path = "bridge/ui.rs"]
 mod ui;
-#[path = "bridge/user.rs"]
-mod user;
-#[cfg(test)]
-pub(crate) fn same_root_for_tests(enrolled: &std::path::Path, requested: &std::path::Path) -> bool {
-    user::same_root(enrolled, requested)
-}
 
 async fn native_exchange(
     launch: &Mutex<LaunchState>,
@@ -710,20 +583,7 @@ fn handle(
     }
     match path {
         "/bridge/v2/admit" => {
-            let mut capabilities = launch.lane.admission_capabilities(
-                launch.native_tools.is_some(),
-                launch.magic_context.is_some(),
-            );
-            let historian_host =
-                launch.lane == Lane::V1 && value["capabilities"]["historian_host"] == true;
-            if historian_host {
-                capabilities["historian_host"] = json!(true);
-            }
-            let dreamer_host =
-                launch.lane == Lane::V1 && value["capabilities"]["dreamer_host"] == true;
-            if dreamer_host {
-                capabilities["dreamer_host"] = json!(true);
-            }
+            let capabilities = launch.lane.capabilities(launch.native_tools.is_some());
             let version_key = if launch.lane == Lane::Pi {
                 "pi_version"
             } else {
@@ -737,66 +597,11 @@ fn handle(
                 reply["reason"] = json!("unsupported_capabilities_or_version");
             } else {
                 launch.session = Some(session.to_owned());
-                launch.historian_host = historian_host;
-                reply["historian"] = json!(
-                    historian_host
-                        && launch.magic_context.is_some()
-                        && launch.historian_journal.is_some()
-                );
-                launch.dreamer_host = dreamer_host;
-                reply["dreamer"] = json!(
-                    dreamer_host
-                        && launch.magic_context.is_some()
-                        && launch.dreamer_journal.is_some()
-                );
                 if launch.runner_managed {
                     reply["runner_managed"] = json!(true);
                 }
-                if let Some(mc) = &launch.magic_context {
-                    let binding = magic_context_binding(launch.lane, session, mc);
-                    launch.recorded = false;
-                    reply["decision"] = json!("prepare");
-                    reply["magic_context"] = binding;
-                } else {
-                    launch.recorded = true;
-                    reply["decision"] = json!("allow");
-                    reply["magic_context"] = Value::Null;
-                }
-            }
-        }
-        "/bridge/v2/magic-context/ready" => {
-            if launch.magic_context.is_none() || launch.session.as_deref() != Some(session) {
-                return invalid();
-            }
-            if value["ready"] == true && value["last_failure"].is_null() {
                 launch.recorded = true;
-                state.health.magic_context_ready(true);
                 reply["decision"] = json!("allow");
-            } else if value["ready"] == false
-                && valid_mc_code(&value["last_failure"])
-                && value["last_failure"] != "store_version_mismatch"
-            {
-                launch.recorded = false;
-                state.health.magic_context_ready(false);
-                state
-                    .health
-                    .magic_context_failure(value["last_failure"].as_str().expect("checked code"));
-                reply["decision"] = json!("deny");
-            } else if value["ready"] == false && value["last_failure"] == "store_version_mismatch" {
-                let (Some(found), Some(expected)) = (
-                    value["version_mismatch"]["found"].as_u64(),
-                    value["version_mismatch"]["expected"].as_u64(),
-                ) else {
-                    return invalid();
-                };
-                if found == expected {
-                    return invalid();
-                }
-                launch.recorded = false;
-                state.health.magic_context_store_mismatch(found, expected);
-                reply["decision"] = json!("deny");
-            } else {
-                return invalid();
             }
         }
         "/bridge/v2/hook" => {
@@ -883,31 +688,6 @@ fn handle(
                 launch.sequence = sequence;
                 state.health.observed();
                 if value["hook"] == "event" {
-                    if launch.magic_context.is_some() {
-                        let failure = &value["payload"]["magic_context"]["last_failure"];
-                        if let Some(kind) = value["payload"]["magic_context"]["kind"]
-                            .as_str()
-                            .filter(|kind| {
-                                !kind.is_empty()
-                                    && kind.len() <= 32
-                                    && kind
-                                        .bytes()
-                                        .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
-                            })
-                        {
-                            state.health.magic_context_kind(kind);
-                        }
-                        if valid_mc_code(failure) {
-                            state.health.magic_context_ready(false);
-                            state
-                                .health
-                                .magic_context_failure(failure.as_str().expect("checked failure"));
-                        } else if value["payload"].get("magic_context").is_some()
-                            && failure.is_null()
-                        {
-                            state.health.magic_context_ready(true);
-                        }
-                    }
                     if let Some((runner, session)) = &launch.sink {
                         if state
                             .observations
@@ -932,9 +712,9 @@ fn handle(
     response(StatusCode::OK, reply)
 }
 fn hook_allowed(launch: &mut LaunchState, value: &Value) -> bool {
-    // Magic Context's history decisions and AFT's tool policy will use cached session-open
-    // bindings here. Admission currently proves only that the plugin's refusal hooks loaded;
-    // it does not prove context was managed or register any provider tools.
+    // A hook report counts only after the plugin has checked in for this exact
+    // session (`launch.recorded`): that check-in is what proves the plugin's refusal
+    // hooks are loaded, so a report from any other session is ignored.
     if !launch.recorded || launch.session.as_deref() != value["session_id"].as_str() {
         return false;
     }
@@ -1023,7 +803,7 @@ mod tests {
     }
     fn admit(session: &str) -> Value {
         json!({"protocol_version":2,"request_id":"00000000-0000-4000-8000-000000000001","session_id":session,
-            "plugin_version":"0.1.0","opencode_version":"1.18.35","capabilities":{"model_send_gate":true,"tool_gate":true,"observe_hooks":["event","chat.message","tool.execute.after"],"history_transform":false,"magic_context":false,"native_tools":false}})
+            "plugin_version":"0.1.0","opencode_version":"1.18.35","capabilities":{"model_send_gate":true,"tool_gate":true,"observe_hooks":["event","chat.message","tool.execute.after"],"native_tools":false}})
     }
     fn hook(session: &str) -> Value {
         json!({"protocol_version":2,"request_id":"00000000-0000-4000-8000-000000000002","session_id":session,"hook":"experimental.chat.messages.transform","payload":{"message_ids":["msg_fake"],"message_count":1}})
@@ -1167,147 +947,6 @@ mod tests {
         );
     }
     #[tokio::test]
-    async fn magic_context_preparation_is_not_admission() {
-        let health = Arc::new(Health::default());
-        health.magic_context_configured(true, true);
-        let bridge = Bridge::start(health.clone()).unwrap();
-        let launch = bridge
-            .launch_with_magic_context(Some(MagicContextLaunch {
-                host_runner: "/scratch/host-runner.js".into(),
-                project_root: "/scratch/project".into(),
-                connection_file: "/scratch/subc.json".into(),
-                storage_dir: "/scratch/store".into(),
-                config_path: "/scratch/mc.jsonc".into(),
-            }))
-            .unwrap();
-        let prepared = post(
-            &bridge.url,
-            &launch.token,
-            "/bridge/v2/admit",
-            admit("ses_one"),
-        )
-        .await
-        .1;
-        assert_eq!(prepared["decision"], "prepare");
-        assert_eq!(prepared["magic_context"]["session"], "ses_one");
-        assert_eq!(
-            prepared["magic_context"]["subc"]["connection_file"],
-            "/scratch/subc.json"
-        );
-        assert!(
-            !launch.admitted(&NativeSessionId("ses_one".into())),
-            "MC preparation admitted an unready adapter"
-        );
-        assert_eq!(
-            post(
-                &bridge.url,
-                &launch.token,
-                "/bridge/v2/hook",
-                hook("ses_one")
-            )
-            .await
-            .1["decision"],
-            "deny"
-        );
-        let ready = |ready: bool| json!({"protocol_version":2,"request_id":"00000000-0000-4000-8000-000000000004","session_id":"ses_one","ready":ready,"last_failure":if ready { Value::Null } else { json!("magic_context_adapter_unavailable") }});
-        assert_eq!(
-            post(
-                &bridge.url,
-                &launch.token,
-                "/bridge/v2/magic-context/ready",
-                ready(false)
-            )
-            .await
-            .1["decision"],
-            "deny"
-        );
-        assert_eq!(
-            health.report().2["components"]["magic_context"]["last_failure"],
-            "magic_context_adapter_unavailable"
-        );
-        assert_eq!(
-            post(
-                &bridge.url,
-                &launch.token,
-                "/bridge/v2/magic-context/ready",
-                ready(true)
-            )
-            .await
-            .1["decision"],
-            "allow"
-        );
-        assert!(launch.admitted(&NativeSessionId("ses_one".into())));
-        assert_eq!(
-            health.report().2["components"]["magic_context"]["ready"],
-            true
-        );
-        post(
-            &bridge.url,
-            &launch.token,
-            "/bridge/v2/admit",
-            admit("ses_one"),
-        )
-        .await;
-        assert!(
-            !launch.admitted(&NativeSessionId("ses_one".into())),
-            "MC preparation admitted an unready adapter"
-        );
-    }
-    #[tokio::test]
-    async fn magic_context_schema_refusal_is_visible_without_admission() {
-        let health = Arc::new(Health::default());
-        health.storage(None);
-        health.connected(true);
-        health.magic_context_configured(true, true);
-        let bridge = Bridge::start(health.clone()).unwrap();
-        let launch = bridge
-            .launch_with_magic_context(Some(MagicContextLaunch {
-                host_runner: "/scratch/host-runner.js".into(),
-                project_root: "/scratch/project".into(),
-                connection_file: "/scratch/subc.json".into(),
-                storage_dir: "/scratch/store".into(),
-                config_path: "/scratch/mc.jsonc".into(),
-            }))
-            .unwrap();
-        post(
-            &bridge.url,
-            &launch.token,
-            "/bridge/v2/admit",
-            admit("ses_one"),
-        )
-        .await;
-        let mismatch = json!({"protocol_version":2,"request_id":"00000000-0000-4000-8000-000000000004","session_id":"ses_one","ready":false,"last_failure":"store_version_mismatch","version_mismatch":{"found":95,"expected":100}});
-        assert_eq!(
-            post(
-                &bridge.url,
-                &launch.token,
-                "/bridge/v2/magic-context/ready",
-                mismatch
-            )
-            .await
-            .1["decision"],
-            "deny"
-        );
-        assert!(!launch.admitted(&NativeSessionId("ses_one".into())));
-        let (status, reason, metrics) = health.report();
-        assert_eq!(status, subc_protocol::session::HealthStatus::Degraded);
-        assert_eq!(
-            reason.as_deref(),
-            Some("Magic Context not ready (store version mismatch)")
-        );
-        let component = &metrics["components"]["magic_context"];
-        assert_eq!(component["ready"], false);
-        assert_eq!(component["last_failure"], "store_version_mismatch");
-        assert_eq!(
-            component["version_mismatch"],
-            json!({"found":95,"expected":100})
-        );
-        assert_eq!(
-            component["reason"],
-            "Magic Context not ready (store version mismatch)"
-        );
-    }
-    #[tokio::test]
     async fn unsupported_bridge_shapes_and_loss_are_visible() {
         let health = Arc::new(Health::default());
         let bridge = Bridge::start(health.clone()).unwrap();
@@ -1352,121 +991,6 @@ mod tests {
         let (_, _, metrics) = health.report();
         assert_eq!(metrics["components"]["observation_quality"]["ready"], false);
         assert_eq!(metrics["observations"], 1);
-    }
-
-    /// An MC route that logs each request (an ownership call as `declare` or
-    /// `withdraw`) and its own closing, in order. With `hang` set it never answers
-    /// a withdrawal.
-    #[derive(Default)]
-    struct OwnershipRoute {
-        log: Mutex<Vec<String>>,
-        hang: bool,
-    }
-    #[async_trait::async_trait]
-    impl crate::mc_relay::Route for OwnershipRoute {
-        async fn request(
-            &self,
-            bytes: Vec<u8>,
-        ) -> Result<crate::mc_relay::Reply, crate::mc_relay::Failure> {
-            let request: Value = serde_json::from_slice(&bytes).unwrap();
-            let withdrawal = request["claimant"].is_null();
-            let entry = match request["method"].as_str().unwrap() {
-                "dream.ownership" if withdrawal => "withdraw",
-                "dream.ownership" => "declare",
-                other => other.trim_start_matches("dream.child."),
-            };
-            self.log.lock().unwrap().push(entry.to_owned());
-            if entry == "withdraw" && self.hang {
-                std::future::pending::<()>().await;
-            }
-            let answer = if entry == "pending" {
-                json!({"ok":true,"entries":[]})
-            } else {
-                json!({"ok":true,"v":1,"activated":true,
-                    "runner":{"kind":"host","source":"default_for_harness"},
-                    "claimant_declared":!withdrawal,"published":[],"withheld":[]})
-            };
-            Ok(crate::mc_relay::Reply::Answer(
-                serde_json::to_vec(&answer).unwrap(),
-            ))
-        }
-        fn close(&self) {
-            // Runs from destructors too, so it must not panic on a poisoned lock.
-            let mut log = self.log.lock().unwrap_or_else(|p| p.into_inner());
-            log.push("close".into());
-        }
-    }
-    struct OwnershipProvider(Arc<OwnershipRoute>);
-    #[async_trait::async_trait]
-    impl crate::mc_relay::Provider for OwnershipProvider {
-        async fn open(
-            &self,
-            _: &crate::management::SessionScope,
-            _: &std::path::Path,
-            _: &str,
-            _: &str,
-        ) -> Result<Arc<dyn crate::mc_relay::Route>, crate::mc_relay::Failure> {
-            Ok(self.0.clone())
-        }
-    }
-    /// A launch whose dreamer has declared dream ownership to the fake Magic
-    /// Context behind `route`.
-    async fn declared_launch(
-        bridge: &Bridge,
-        route: Arc<OwnershipRoute>,
-    ) -> (Launch, Arc<crate::mc_relay::Session>) {
-        let path = crate::tests::scratch::scratch("bridge-dreamer-withdraw").join("store.sqlite");
-        let (store, _) = crate::tests::open(&path);
-        let launch = bridge.launch().unwrap();
-        let relay = crate::mc_relay::Relay::new(Some(Arc::new(OwnershipProvider(route))), 32);
-        let scope = serde_json::from_value(
-            json!({"owner":{"kind":"reserved","module_id":"thalamus-harness"},"ref":"scope","epoch":1}),
-        )
-        .unwrap();
-        let mc = relay.session(Some(scope), "/project".into(), "opencode".into());
-        launch.relay_scope(mc.clone());
-        let dreamer = crate::mc_dreamer::Session::new(
-            "binding".into(),
-            "session-1".into(),
-            mc.clone(),
-            crate::mc_dreamer::Journal::open(store).unwrap(),
-        )
-        .unwrap();
-        dreamer.check_in_from("host", None).await.unwrap();
-        launch.state.lock().unwrap().dreamer = Some(dreamer);
-        (launch, mc)
-    }
-    #[tokio::test]
-    async fn closing_a_launch_withdraws_the_dreamer_before_its_route_closes() {
-        let bridge = Bridge::start(Arc::new(Health::default())).unwrap();
-        let route = Arc::new(OwnershipRoute::default());
-        let (launch, _) = declared_launch(&bridge, route.clone()).await;
-        bridge.close_launch(&launch).await;
-        let log = route.log.lock().unwrap().clone();
-        assert_eq!(log, ["declare", "pending", "withdraw", "close"]);
-    }
-    #[tokio::test(start_paused = true)]
-    async fn a_hung_mc_does_not_hold_launch_close_past_the_withdraw_budget() {
-        let bridge = Bridge::start(Arc::new(Health::default())).unwrap();
-        let route = Arc::new(OwnershipRoute {
-            hang: true,
-            ..Default::default()
-        });
-        let (launch, mc) = declared_launch(&bridge, route.clone()).await;
-        let started = tokio::time::Instant::now();
-        bridge.close_launch(&launch).await;
-        let waited = started.elapsed();
-        assert!(
-            waited <= crate::mc_dreamer::WITHDRAW_BUDGET + Duration::from_millis(100),
-            "close waited {waited:?}"
-        );
-        let log = route.log.lock().unwrap().clone();
-        assert_eq!(log, ["declare", "pending", "withdraw", "close"]);
-        assert!(!launch.admitted(&NativeSessionId("session-1".into())));
-        assert_eq!(
-            mc.diagnostics().snapshot()["last_failure"]["reason"],
-            "dreamer_withdraw_failed"
-        );
     }
 }
 
@@ -1547,54 +1071,6 @@ mod lane_tests {
             )
             .await["decision"],
             "deny"
-        );
-    }
-    fn mc_launch() -> MagicContextLaunch {
-        MagicContextLaunch {
-            host_runner: "/scratch/host-runner.js".into(),
-            project_root: "/scratch/project".into(),
-            connection_file: "/scratch/subc.json".into(),
-            storage_dir: "/scratch/store".into(),
-            config_path: "/scratch/mc.jsonc".into(),
-        }
-    }
-    async fn prepare(lane: Lane, capabilities: Value) -> Value {
-        let bridge = Bridge::start(Arc::new(Health::default())).unwrap();
-        let launch = bridge.launch_with_magic_context(Some(mc_launch())).unwrap();
-        launch.state.lock().unwrap().lane = lane;
-        let mut request = body(lane);
-        request["capabilities"] = capabilities;
-        post(&bridge.url, &launch.token, "/bridge/v2/admit", request)
-            .await
-            .1
-    }
-    #[tokio::test]
-    async fn pi_magic_context_binding_names_pi_and_requires_the_compaction_veto() {
-        let prepared = prepare(Lane::Pi, Lane::Pi.admission_capabilities(false, true)).await;
-        assert_eq!(prepared["decision"], "prepare");
-        assert_eq!(prepared["magic_context"]["harness"], "pi");
-        assert_eq!(prepared["magic_context"]["serializer_profile"], "pi");
-        assert_eq!(prepared["magic_context"]["session"], "session_one");
-        // Magic Context owns this launch's history, so a Pi bridge that would not cancel Pi's
-        // own compaction is refused before any binding is handed out.
-        let without_veto = prepare(Lane::Pi, Lane::Pi.capabilities(false)).await;
-        assert_eq!(without_veto["decision"], "deny");
-        assert!(without_veto["magic_context"].is_null());
-    }
-    #[tokio::test]
-    async fn opencode_magic_context_binding_and_capabilities_are_unchanged() {
-        for lane in [Lane::V1, Lane::V2] {
-            assert_eq!(
-                lane.admission_capabilities(false, true),
-                lane.capabilities(false)
-            );
-        }
-        let prepared = prepare(Lane::V1, Lane::V1.capabilities(false)).await;
-        assert_eq!(prepared["decision"], "prepare");
-        // The OpenCode 1 binding, byte for byte as it was before Pi had a Magic Context lane.
-        assert_eq!(
-            prepared["magic_context"].to_string(),
-            json!({"enabled":true,"session":"session_one","harness":"opencode","project_root":"/scratch/project","host_runner":"/scratch/host-runner.js","storage_dir":"/scratch/store","config_path":"/scratch/mc.jsonc","subc":{"connection_file":"/scratch/subc.json"},"serializer_profile":"opencode-aisdk","observation":"answer"}).to_string()
         );
     }
     #[tokio::test]

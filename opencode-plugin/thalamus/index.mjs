@@ -3,7 +3,7 @@ import { createUiLane } from "./mc-ui/server.mjs";
 
 // OpenCode invokes every exported function as a plugin; helpers live in other files.
 export default async function thalamus(input, options) {
-  const bridge = createBridge({ openCodeClient: input?.client, directory: input?.directory, dreamer: options?.mcDreamer === true });
+  const bridge = createBridge({ openCodeClient: input?.client, directory: input?.directory });
   await bridge.initializeNativeTools();
   if (options?.mcUi === true) {
     const ui = await createUiLane(input);

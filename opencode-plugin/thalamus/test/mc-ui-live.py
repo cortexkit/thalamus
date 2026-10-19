@@ -90,7 +90,7 @@ class Module(BaseHTTPRequestHandler):
         if self.path.endswith("admit"):
             self.server.admitted.add(body["session_id"])
         reply = dict(protocol_version=2, request_id=body["request_id"])
-        reply.update(dict(accepted=True) if self.path.endswith("observe") else dict(decision="allow", magic_context=None))
+        reply.update(dict(accepted=True) if self.path.endswith("observe") else dict(decision="allow"))
         self.reply(reply)
 
 

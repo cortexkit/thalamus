@@ -14,8 +14,6 @@ export const CAPABILITIES_V2 = Object.freeze({
   model_send_gate: true,
   tool_gate: true,
   observe_hooks: Object.freeze(["session.prompt", "tool.execute.after"]),
-  history_transform: false,
-  magic_context: false,
   native_tools: false,
 });
 
@@ -54,10 +52,6 @@ export function createBridgeV2({ env = process.env, now = () => performance.now(
     // Keep the fences registered: OpenCode 2 runs turns unfenced when a plugin
     // fails to load, so a bad launch must refuse from inside the hooks instead.
   }
-  // The launch marks Magic Context as the owner of this host's history. Until
-  // its OpenCode 2 adapter exists the bridge cannot hand compaction to it, so
-  // compaction is refused rather than summarised by the host.
-  const magicContextOwnsHistory = Boolean(env.THALAMUS_MAGIC_CONTEXT_HOST_RUNNER);
   const sessions = new Map();
   const queue = [];
   const waiters = [];
@@ -92,11 +86,7 @@ export function createBridgeV2({ env = process.env, now = () => performance.now(
           ...envelope(sessionID), plugin_version: PLUGIN_VERSION, opencode_version: settings.version,
           capabilities: nativeReady ? { ...CAPABILITIES_V2, native_tools: true } : CAPABILITIES_V2,
         }, now() + DEADLINE_MS, now);
-        if (reply.decision === "prepare") {
-          // A Magic Context binding needs an OpenCode 2 adapter this bridge does not have.
-          throw failure("magic_context_unsupported");
-        }
-        if (reply.decision !== "allow" || reply.magic_context !== null) {
+        if (reply.decision !== "allow") {
           throw failure(reply.decision === "deny" ? "denied" : "invalid_reply");
         }
         state.admitted = true;
@@ -235,18 +225,6 @@ export function createBridgeV2({ env = process.env, now = () => performance.now(
     "execute.after"(event) {
       observeSafely("tool.execute.after", () => ({ sessionID: event?.sessionID, payload: event }));
     },
-    // session.hook("compaction"): a manual compaction, or an automatic one when
-    // the launch left `compaction.auto` on. While Magic Context owns history a
-    // host summary would replace history outside Magic Context's record, so the
-    // hook throws. Otherwise it returns without setting `event.result`, which
-    // lets the host summarise with its own model.
-    async compaction() {
-      if (!magicContextOwnsHistory) return;
-      const error = failure(MODEL_SEND_REFUSED);
-      error.retryable = true;
-      error.reason = "magic_context_owns_history";
-      throw error;
-    },
   };
 
   return {
@@ -271,8 +249,8 @@ export function createBridgeV2({ env = process.env, now = () => performance.now(
   };
 }
 
-// The OpenCode 2 `setup` body. The refusing hooks (context, execute.before,
-// compaction) register first, before any network work, so a slow or failing
+// The OpenCode 2 `setup` body. The refusing hooks (context, execute.before)
+// register first, before any network work, so a slow or failing
 // native-tool discovery never leaves a window in which the host could send a
 // step without them.
 export async function setupV2(ctx, options) {
@@ -284,7 +262,6 @@ export async function setupV2(ctx, options) {
     (globalThis[Symbol.for("thalamus.bridge.opencode2")] ??= createBridgeV2()));
   await ctx.session.hook("context", bridge.hooks.context);
   await ctx.tool.hook("execute.before", bridge.hooks["execute.before"]);
-  await ctx.session.hook("compaction", bridge.hooks.compaction);
   await ctx.session.hook("prompt", bridge.hooks.prompt);
   await ctx.tool.hook("execute.after", bridge.hooks["execute.after"]);
   await bridge.initializeNativeTools(ctx.tool);

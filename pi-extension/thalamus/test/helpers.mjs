@@ -55,7 +55,7 @@ export async function fakeModule(decide = () => ({})) {
     if (request.url === "/bridge/v2/observe") defaults = { accepted: true };
     else if (request.url === "/bridge/v2/notice") {
       defaults = { decision: "allow", notice: { delivery_id: body.delivery_id, content: `NOTICE_BYTES ${body.delivery_id}` } };
-    } else defaults = { decision: "allow", magic_context: null };
+    } else defaults = { decision: "allow" };
     json(response, { protocol_version: 2, request_id: body.request_id, ...defaults, ...override });
   });
   return {
@@ -119,11 +119,8 @@ export function failingReply(mode, response, body, module) {
 // - after an abort in `context`, no provider request is built;
 // - a `before_provider_request` result other than undefined replaces the payload;
 // - a `tool_call` result with `block: true` stops the tool (a throw blocks too, per Pi's docs);
-// - `session_before_compact` returning `{cancel: true}` cancels compaction;
 // - a command handler's exception becomes an `extension_error` event.
-// `sessionManager`, `model`, `systemPrompt` and `tools` stand in for the richer host state the
-// Magic Context lane reads; the defaults are what the bridge's own fences need.
-export function fakePi({ sessionId = SESSION, leafId = "a1b2c3d4", throwIn = null, sessionManager, model: hostModel, systemPrompt = "SYSTEM", tools = [], sendSystem = false } = {}) {
+export function fakePi({ sessionId = SESSION, leafId = "a1b2c3d4", throwIn = null, sessionManager, model: hostModel, tools = [] } = {}) {
   const handlers = new Map();
   const commands = new Map();
   const sent = [];
@@ -144,7 +141,6 @@ export function fakePi({ sessionId = SESSION, leafId = "a1b2c3d4", throwIn = nul
         },
         getLeafId: () => leafId,
       },
-      getSystemPrompt: () => systemPrompt,
       get model() { return model; },
       get signal() { return controller?.signal; },
       abort() { aborts.push(kind); controller?.abort(); },
@@ -184,15 +180,9 @@ export function fakePi({ sessionId = SESSION, leafId = "a1b2c3d4", throwIn = nul
     // prepare:false. Each step runs `context`, then `before_provider_request`, then the send.
     // `fences` limits which of the two handlers run, to prove each fence on its own; with
     // `dispatch: false` the step stops before the provider request, as if the host lost it.
-    async step(messages = [{ role: "user", content: "PRIVATE_HISTORY", timestamp: 1 }], { fences = ["context", "before_provider_request"], dispatch = true, prepare = true, promptEvent, laterSystem } = {}) {
+    async step(messages = [{ role: "user", content: "PRIVATE_HISTORY", timestamp: 1 }], { fences = ["context", "before_provider_request"], dispatch = true } = {}) {
       const controller = new AbortController();
       currentController = controller;
-      if (prepare) {
-        const event = promptEvent ?? { systemPrompt };
-        const result = await run("before_agent_start", event, ctx("before_agent_start", controller));
-        systemPrompt = result?.systemPrompt ?? event.systemPrompt;
-        if (controller.signal.aborted) return { sent: false, stoppedAt: "before_agent_start" };
-      }
       let current = structuredClone(messages);
       if (fences.includes("context")) {
         const context = ctx("context", controller);
@@ -207,7 +197,7 @@ export function fakePi({ sessionId = SESSION, leafId = "a1b2c3d4", throwIn = nul
         if (controller.signal.aborted) return { sent: false, stoppedAt: "context" };
       }
       if (!dispatch) return { sent: false, stoppedAt: null };
-      let payload = { model: "probe", messages: sendSystem ? [{ role: "system", content: laterSystem ?? systemPrompt }, ...current] : current };
+      let payload = { model: "probe", messages: current };
       if (fences.includes("before_provider_request")) {
         const context = ctx("before_provider_request", controller);
         for (const handler of handlers.get("before_provider_request") ?? []) {
@@ -238,10 +228,6 @@ export function fakePi({ sessionId = SESSION, leafId = "a1b2c3d4", throwIn = nul
     },
     async emit(name, event = {}) {
       return run(name, { type: name, ...event }, ctx(name));
-    },
-    async compact() {
-      const result = await run("session_before_compact", { type: "session_before_compact", reason: "manual" }, ctx("session_before_compact"));
-      return { cancelled: result?.cancel === true };
     },
     async command(name, args) {
       const command = commands.get(name);

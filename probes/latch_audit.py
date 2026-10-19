@@ -56,6 +56,8 @@ LIVE_STATES = {
     "binding: replaced by module lifecycle, never selected by the UI caller",
     ("crates/thalamus-harness-module/src/bridge.rs", "ui_workers"): "published default-off UI "
     "worker/store handle for this launch, not a cached provider availability verdict",
+    ("crates/thalamus-harness-module/src/mc_ui/route.rs", "route"): "cached scoped UI route: "
+    "reopened after a transport failure and closed when its session is replaced or dropped",
     ("crates/thalamus-harness-module/src/mc_ui.rs", "closed"): "per-scoped-session revocation "
     "signal: permanent for that session only; a new binding gets a fresh worker",
     ("crates/thalamus-harness-module/src/mc_ui.rs", "connection"): "replaceable streaming "
@@ -85,9 +87,6 @@ LIVE_STATES = {
     ("crates/thalamus-harness-module/src/bridge/shim.rs", "system_store"): "lazily opened "
     "runner-store handle: installed only after successful migration/open; failures leave "
     "it empty so the next system request retries, not a cached availability verdict",
-    ("crates/thalamus-harness-module/src/mc_relay.rs", "route"): "cached MC route handle: "
-    "cleared on relay_unavailable and closed on revocation; a later call reopens it, "
-    "not a verdict that MC is healthy",
     ("crates/thalamus-module/src/upstream_credential/vault.rs", "roster"): "watched roster snapshot: re-listed once for the first fingerprint and each changed view; healthy watches suppress timed list refreshes; refused or unknown watches use 55 s polling, with one delayed reopen after an accepted watch ends",
     ("crates/thalamus-module/src/upstream_credential/vault.rs", "codex_roster"): "shared watched inventory snapshot: updated with the Anthropic roster on the first fingerprint and each changed view; healthy watches suppress timed list refreshes; refused or unknown watches use 55 s polling, with one delayed reopen after an accepted watch ends",
     ("crates/thalamus-module/src/upstream_credential/vault.rs", "watch_started"): "per-client lifecycle flag: set when renewal starts and retained until the client is discarded; it gates request readiness, not vault health",
@@ -103,9 +102,6 @@ LIVE_STATES = {
     "the paired launch permission is revoked at stop",
     ("crates/thalamus-harness-module/src/claude.rs", "runner"): "published session handle: "
     "installed for one child and cleared on exit or close, not a cached health verdict",
-    ("crates/thalamus-harness-module/src/bridge.rs", "user"): "published user-bridge "
-    "admission handle: set once at module start when the user bridge is configured and "
-    "holds the endpoint secret and enrollment store, not a verdict about any session",
     ("crates/thalamus-harness-module/src/claude.rs", "admission"): "published per-child "
     "admission handle: its launch permission is revoked at stop and the handle is "
     "discarded on close, never reused across launches",
@@ -314,6 +310,8 @@ CONTROL_LIVE = [
     ("crates/thalamus-harness-module/src/bridge.rs", "ui", "live"),
     ("crates/thalamus-harness-module/src/bridge.rs", "ui_binding", "live"),
     ("crates/thalamus-harness-module/src/bridge.rs", "ui_workers", "live"),
+    ("crates/thalamus-harness-module/src/bridge/shim.rs", "system_store", "live"),
+    ("crates/thalamus-harness-module/src/mc_ui/route.rs", "route", "live"),
     ("crates/thalamus-harness-module/src/mc_ui.rs", "closed", "live"),
     ("crates/thalamus-harness-module/src/mc_ui.rs", "connection", "live"),
     ("crates/other/src/ui.rs", "ui", "UNCLASSIFIED"),
@@ -325,10 +323,8 @@ CONTROL_LIVE = [
     ("crates/other/src/health.rs", "control", "UNCLASSIFIED"),
     ("crates/thalamus-harness-module/src/native_tools.rs", "route", "live"),
     ("crates/other/src/native_tools.rs", "route", "UNCLASSIFIED"),
-    ("crates/thalamus-harness-module/src/mc_relay.rs", "route", "live"),
     ("crates/thalamus-harness-module/src/agent_data/opencode.rs", "activating", "live"),
     ("crates/other/src/agent_data/opencode.rs", "activating", "UNCLASSIFIED"),
-    ("crates/other/src/mc_relay.rs", "route", "UNCLASSIFIED"),
     ("crates/thalamus-module/src/main.rs", "replay_lane", "publication"),
     ("crates/other/src/main.rs", "replay_lane", "UNCLASSIFIED"),
 ]

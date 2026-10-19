@@ -6,13 +6,11 @@
 //! module writes its own catalog at startup, which is also the only way the file
 //! stays true across a fresh install.
 //!
-//! The harness store is one SQLite file holding enrollments, the delivery ledger,
+//! The harness store is one SQLite file holding the delivery ledger,
 //! `agent-data` state and the receipt outbox: all of it portable to another
-//! machine. `user-bridge/` is declared as a deliberate exclusion rather than left
-//! unmentioned, because it holds the per-start bridge secret and session tokens,
-//! and the descriptor is where that decision is written down. `config.json` is
-//! operator-written, `logs/` and `backups/` are this machine's diagnostics, and the
-//! writer lease describes one boot; none of them belong in an off-machine snapshot.
+//! machine. `config.json` is operator-written, `logs/` and `backups/` are this
+//! machine's diagnostics, and the writer lease describes one boot; none of them
+//! belong in an off-machine snapshot.
 
 use std::path::Path;
 
@@ -29,15 +27,12 @@ pub const FILE_NAME: &str = "engram-catalog.json";
 /// against.
 ///
 /// The store is captured through the SQLite backup API, which is safe against this
-/// process's live writer. The excluded entry names a path so a rename shows up as
-/// drift instead of a silent gap in what a backup claims to hold.
+/// process's live writer. The entry names a path so a rename shows up as drift
+/// instead of a silent gap in what a backup claims to hold.
 pub const CATALOG_JSON: &str = concat!(
     r#"{"schema_version":1,"module_id":"thalamus-harness","entries":["#,
     r#"{"entry_id":"thalamus-harness/store","class":"portable","mechanism":"whole-db","#,
-    r#""path":"store.db","writer_interaction":"backup-api-live"},"#,
-    r#"{"entry_id":"thalamus-harness/user-bridge","class":"excluded","mechanism":"filetree","#,
-    r#""path":"user-bridge","reason":"per-start secret and session tokens; "#,
-    r#"must never leave this machine"}]}"#
+    r#""path":"store.db","writer_interaction":"backup-api-live"}]}"#
 );
 
 /// What [`write`] did to the data directory.
@@ -152,21 +147,18 @@ mod tests {
             concat!(
                 r#"{"schema_version":1,"module_id":"thalamus-harness","entries":["#,
                 r#"{"entry_id":"thalamus-harness/store","class":"portable","mechanism":"whole-db","#,
-                r#""path":"store.db","writer_interaction":"backup-api-live"},"#,
-                r#"{"entry_id":"thalamus-harness/user-bridge","class":"excluded","mechanism":"filetree","#,
-                r#""path":"user-bridge","reason":"per-start secret and session tokens; "#,
-                r#"must never leave this machine"}]}"#
+                r#""path":"store.db","writer_interaction":"backup-api-live"}]}"#
             )
         );
         let parsed: serde_json::Value = serde_json::from_slice(&written).unwrap();
         assert_eq!(parsed["schema_version"], 1);
         assert_eq!(parsed["module_id"], "thalamus-harness");
-        assert_eq!(parsed["entries"].as_array().unwrap().len(), 2);
+        assert_eq!(parsed["entries"].as_array().unwrap().len(), 1);
         assert_eq!(parsed["entries"][0]["entry_id"], "thalamus-harness/store");
         assert_eq!(parsed["entries"][0]["class"], "portable");
         assert_eq!(parsed["entries"][0]["mechanism"], "whole-db");
         assert_eq!(parsed["entries"][0]["path"], "store.db");
-        // Every entry carries the mechanism Engram requires, excluded ones included:
+        // Every entry carries the mechanism Engram requires:
         // a descriptor missing it is refused outright, and the fleet capture fails.
         for entry in parsed["entries"].as_array().unwrap() {
             assert!(
@@ -179,44 +171,6 @@ mod tests {
         // lease.
         for absent in ["config.json", "logs", "backups", "lease"] {
             assert!(!text.contains(absent), "{absent} must not be declared");
-        }
-    }
-
-    /// `user-bridge/` holds the per-start bridge secret and session tokens, so it may
-    /// only ever appear as a deliberate exclusion. A class that made it capturable
-    /// would put those secrets in an off-machine snapshot.
-    #[test]
-    fn user_bridge_is_declared_excluded_and_never_capturable() {
-        let parsed: serde_json::Value = serde_json::from_str(CATALOG_JSON).unwrap();
-        let entries: Vec<&serde_json::Value> = parsed["entries"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|entry| {
-                entry["path"] == "user-bridge"
-                    || entry["entry_id"] == "thalamus-harness/user-bridge"
-            })
-            .collect();
-        assert_eq!(
-            entries.len(),
-            1,
-            "user-bridge must be declared exactly once"
-        );
-        let entry = entries[0];
-        assert_eq!(
-            entry["class"], "excluded",
-            "user-bridge must be declared excluded"
-        );
-        // Engram refuses an excluded entry without a reason and a path, and both are
-        // also what makes the exclusion readable in `backup.status`.
-        assert!(entry["reason"]
-            .as_str()
-            .is_some_and(|r| r.contains("secret")));
-        assert_eq!(entry["mechanism"], "filetree");
-        for entry in parsed["entries"].as_array().unwrap() {
-            if entry["path"] == "user-bridge" {
-                assert_eq!(entry["class"], "excluded");
-            }
         }
     }
 

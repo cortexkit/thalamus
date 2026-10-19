@@ -18,16 +18,14 @@ pub(crate) struct FakeRoute {
     pub release: Semaphore,
     pub changed: Notify,
     pub opens: AtomicUsize,
+    pub scopes: Mutex<Vec<u64>>,
 }
 #[async_trait]
-impl mc_relay::Route for FakeRoute {
-    async fn request(&self, bytes: Vec<u8>) -> Result<mc_relay::Reply, mc_relay::Failure> {
-        if bytes == b"step" {
-            return Ok(mc_relay::Reply::Answer(b"step-complete".to_vec()));
-        }
+impl route::Route for FakeRoute {
+    async fn request(&self, bytes: Vec<u8>) -> Result<route::Reply, route::Failure> {
         let request: Request = serde_json::from_slice(&bytes).unwrap();
         if self.unavailable.swap(false, Ordering::SeqCst) {
-            return Err(mc_relay::Code::RelayUnavailable.into());
+            return Err(route::Code::RelayUnavailable.into());
         }
         self.requests.lock().unwrap().push(request.clone());
         if self.hold.load(Ordering::SeqCst)
@@ -47,7 +45,7 @@ impl mc_relay::Route for FakeRoute {
                 job_id: None,
                 message: "precise domain refusal".into(),
             };
-            return Ok(mc_relay::Reply::Module(serde_json::to_vec(&error).unwrap()));
+            return Ok(route::Reply::Module(serde_json::to_vec(&error).unwrap()));
         }
         loop {
             let notified = self.changed.notified();
@@ -60,9 +58,9 @@ impl mc_relay::Route for FakeRoute {
                 continue;
             }
             if mutation(request.operation) && self.ambiguous.swap(false, Ordering::SeqCst) {
-                return Err(mc_relay::Code::Deadline.into());
+                return Err(route::Code::RelayUnavailable.into());
             }
-            return Ok(mc_relay::Reply::Answer(
+            return Ok(route::Reply::Answer(
                 serde_json::to_vec(&ResponseEnvelope {
                     schema_version: Version::V1,
                     request_id: if request.params["wrong_correlation"] == true {
@@ -81,25 +79,26 @@ impl mc_relay::Route for FakeRoute {
 }
 struct Provider(Arc<FakeRoute>);
 #[async_trait]
-impl mc_relay::Provider for Provider {
+impl route::Provider for Provider {
     async fn open(
         &self,
         scope: &SessionScope,
         root: &std::path::Path,
         harness: &str,
         session: &str,
-    ) -> Result<Arc<dyn mc_relay::Route>, mc_relay::Failure> {
-        assert_eq!(scope.epoch, 7);
+    ) -> Result<Arc<dyn route::Route>, route::Failure> {
         assert_eq!(root, std::path::Path::new("/admitted/project"));
         assert_eq!(harness, "opencode");
         assert_eq!(session, "session-1");
         self.0.opens.fetch_add(1, Ordering::SeqCst);
+        self.0.scopes.lock().unwrap().push(scope.epoch);
         Ok(self.0.clone())
     }
 }
 pub(crate) struct Fixture {
     pub session: Arc<Session>,
-    pub step: Arc<mc_relay::Session>,
+    pub route: Arc<route::Session>,
+    pub routes: Arc<route::Routes>,
     pub fake: Arc<FakeRoute>,
     pub store: Arc<SqliteStore>,
     pub entered: mpsc::UnboundedReceiver<()>,
@@ -118,6 +117,7 @@ pub(crate) fn fixture() -> Fixture {
         release: Semaphore::new(0),
         changed: Notify::new(),
         opens: AtomicUsize::new(0),
+        scopes: Mutex::new(vec![]),
     });
     fake.mc.events(vec![]);
     let scope: SessionScope = serde_json::from_value(json!({"owner":{"kind":"reserved","module_id":"thalamus-harness"},"ref":"scope-1","epoch":7})).unwrap();
@@ -132,16 +132,14 @@ pub(crate) fn fixture() -> Fixture {
             lineage_generation: 1,
         },
     };
-    let relay = mc_relay::Relay::new(
-        Some(Arc::new(Provider(fake.clone()))),
-        mc_relay::GLOBAL_LIMIT,
-    );
-    let step = relay.session(Some(scope), binding.root.clone(), binding.harness.clone());
+    let routes = route::Routes::with_provider(Arc::new(Provider(fake.clone())));
+    let route = routes.session(Some(scope), binding.root.clone(), binding.harness.clone());
     let workers = Workers::new(Arc::new(Outbox::open(store.clone()).unwrap()));
-    let session = Session::new(binding, step.clone(), workers);
+    let session = Session::new(binding, route.clone(), workers);
     Fixture {
         session,
-        step,
+        route,
+        routes,
         fake,
         store,
         entered: receiver,
@@ -288,7 +286,7 @@ async fn crash_before_and_after_native_ack_replays_only_pending_events() {
         "MC was not acknowledged after durable spool"
     );
     let reopened = Workers::new(Arc::new(Outbox::open(f.store.clone()).unwrap()));
-    let session = Session::new(f.session.binding.clone(), f.step.clone(), reopened);
+    let session = Session::new(f.session.binding.clone(), f.route.clone(), reopened);
     assert_eq!(
         session.replay().await.unwrap(),
         vec![Push::Event(event.clone())],
@@ -319,7 +317,7 @@ async fn crash_before_and_after_native_ack_replays_only_pending_events() {
         .unwrap();
     let again = Session::new(
         session.binding.clone(),
-        f.step.clone(),
+        f.route.clone(),
         Workers::new(Arc::new(Outbox::open(f.store.clone()).unwrap())),
     );
     assert!(
@@ -403,7 +401,7 @@ async fn ambiguous_write_reconciles_by_original_command_id_without_resend() {
 }
 
 #[tokio::test]
-async fn saturated_disconnected_ui_never_blocks_actual_step_relay() {
+async fn saturated_ui_requests_remain_capacity_bounded() {
     let mut f = fixture();
     f.fake.hold.store(true, Ordering::SeqCst);
     let mut calls = Vec::new();
@@ -425,20 +423,6 @@ async fn saturated_disconnected_ui_never_blocks_actual_step_relay() {
             .await
             .unwrap_err(),
         RelayCode::CapacityExceeded,
-    );
-    let result = f
-        .step
-        .request(
-            "session-1",
-            "step",
-            b"step".to_vec(),
-            Instant::now() + Duration::from_secs(1),
-        )
-        .await;
-    assert_eq!(
-        result,
-        Ok(mc_relay::Reply::Answer(b"step-complete".to_vec())),
-        "UI path took a step-relay permit"
     );
     assert_eq!(
         f.fake.opens.load(Ordering::SeqCst),
@@ -516,7 +500,7 @@ async fn full_outbox_never_acknowledges_mc_or_evicts_terminal_notices() {
     let outbox = Arc::new(Outbox::open(f.store.clone()).unwrap().limits(1, MAX_BYTES));
     let session = Session::new(
         f.session.binding.clone(),
-        f.step.clone(),
+        f.route.clone(),
         Workers::new(outbox.clone()),
     );
     session
@@ -565,7 +549,7 @@ async fn unicode_outbox_budget_counts_utf8_bytes_before_acknowledging_mc() {
     let outbox = Arc::new(Outbox::open(f.store.clone()).unwrap().limits(10, budget));
     let session = Session::new(
         f.session.binding.clone(),
-        f.step.clone(),
+        f.route.clone(),
         Workers::new(outbox),
     );
     session
@@ -658,7 +642,7 @@ fn newer_ui_schema_is_refused_by_name() {
 }
 
 #[test]
-fn ui_enabled_without_relay_is_named_startup_refusal_and_defaults_off() {
+fn ui_enabled_without_absolute_route_config_is_a_named_refusal_and_defaults_off() {
     let path = scratch("mc-ui-config").join("config.json");
     std::fs::write(&path, json!({"mc_ui":{"enabled":true}}).to_string()).unwrap();
     assert_eq!(
@@ -666,7 +650,7 @@ fn ui_enabled_without_relay_is_named_startup_refusal_and_defaults_off() {
             .err()
             .unwrap()
             .to_string(),
-        "mc_ui_requires_relay"
+        "mc_ui_connection_file_must_be_absolute"
     );
     let config: crate::opencode::Config = serde_json::from_value(json!({})).unwrap();
     assert!(!config.mc_ui.enabled);

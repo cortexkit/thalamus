@@ -9,29 +9,13 @@ pub(super) struct Upload {
 
 impl Upload {
     pub(super) fn new(parts: &hyper::http::request::Parts, body: Incoming) -> Self {
-        let mc = parts.uri.path().starts_with("/bridge/v2/mc/");
-        let limit = if mc {
-            crate::mc_relay::MAX_BYTES
-        } else if parts.uri.path().starts_with("/bridge/v2/ui/") {
+        let limit = if parts.uri.path().starts_with("/bridge/v2/ui/") {
             crate::mc_ui::MAX_BYTES
         } else {
             LIMIT
         };
         let now = tokio::time::Instant::now();
-        let mut deadline = now + Duration::from_secs(1);
-        if parts.uri.path() == "/bridge/v2/mc/request" {
-            if let Some(ms) = parts
-                .headers
-                .get("x-thalamus-deadline-ms")
-                .and_then(|h| h.to_str().ok())
-                .and_then(|h| h.parse::<u64>().ok())
-            {
-                let remaining = ms.saturating_sub(crate::now().0);
-                if let Some(owner) = now.checked_add(Duration::from_millis(remaining)) {
-                    deadline = deadline.min(owner);
-                }
-            }
-        }
+        let deadline = now + Duration::from_secs(1);
         Self {
             body: Some(body),
             limit,

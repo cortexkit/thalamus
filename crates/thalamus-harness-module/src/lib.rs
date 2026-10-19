@@ -16,9 +16,6 @@ pub mod health;
 mod lanes;
 pub mod ledger_ui;
 pub mod management;
-pub mod mc_dreamer;
-pub mod mc_historian;
-pub mod mc_relay;
 pub mod mc_ui;
 pub mod native_tools;
 pub mod opencode;
@@ -26,7 +23,6 @@ pub mod opencode_rows;
 mod pi;
 pub mod runner;
 pub mod session_events;
-pub mod user_bridge;
 pub mod wire;
 
 pub const MODULE_ID: &str = "thalamus-harness";

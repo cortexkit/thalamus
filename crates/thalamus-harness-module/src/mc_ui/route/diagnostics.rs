@@ -1,3 +1,4 @@
+//! Failures crossing the UI route boundary retain a safe reason and upstream code.
 use super::Code;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -15,8 +16,6 @@ impl From<Code> for Failure {
             match code {
                 Code::RelayUnavailable => "relay_unavailable",
                 Code::SessionScopeMissing => "session_scope_missing",
-                Code::Deadline => "request_deadline",
-                Code::Aborted => "request_aborted",
             },
             code,
         )
@@ -82,7 +81,7 @@ impl Default for Diagnostics {
         Self {
             state: Mutex::new(Snapshot::default()),
             warning: Box::new(|record| {
-                tracing::warn!(target: "mc_relay", reason = record["reason"].as_str().unwrap_or("relay_unavailable"), code = record["code"].as_str(), "MC relay failure");
+                tracing::warn!(target: "mc_ui_route", reason = record["reason"].as_str().unwrap_or("route_unavailable"), code = record["code"].as_str(), "MC UI route failure");
             }),
         }
     }
@@ -106,9 +105,10 @@ impl Diagnostics {
         (self.warning)(failure.warning());
         failure.wire
     }
+    #[cfg(test)]
     pub fn snapshot(&self) -> Value {
         serde_json::to_value(self.state.lock().unwrap_or_else(|p| p.into_inner()).clone())
-            .expect("relay diagnostics")
+            .expect("UI route diagnostics")
     }
     #[cfg(test)]
     pub(super) fn with_warning(warning: impl Fn(Value) + Send + Sync + 'static) -> Self {

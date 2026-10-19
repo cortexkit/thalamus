@@ -24,19 +24,6 @@ pub enum Request {
     Interrupt { params: SessionParams },
     #[serde(rename = "harness.deliver")]
     Deliver { params: DeliveryParams },
-    #[serde(rename = "harness.user_session.enroll")]
-    UserEnroll {
-        params: crate::user_bridge::EnrollParams,
-    },
-    #[serde(rename = "harness.user_session.unenroll")]
-    UserUnenroll {
-        params: crate::user_bridge::UnenrollParams,
-    },
-    #[serde(rename = "harness.user_session.list")]
-    UserList {
-        #[serde(default)]
-        params: crate::user_bridge::ListParams,
-    },
 }
 
 /// Harnesses `harness.open` can name. OpenCode's major version is a host fact the module
@@ -81,8 +68,6 @@ pub struct OpenParams {
     pub model: Option<OpenModel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_id: Option<NativeSessionId>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub requires_magic_context: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<SessionScope>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -196,12 +181,10 @@ pub(crate) fn caller_identity(scope: &serde_json::Value, principal: &serde_json:
     serde_json::json!({"principal":principal,"scope":scope}).to_string()
 }
 
-/// Legacy lane labels and the root of an already-open session. Lane labels remain decodable
-/// for persisted replies; new authorization failures use `project_root_not_allowed`.
+/// The source of an already-open session's project root.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RootSource {
-    MagicContext,
     NativeTools,
     OpenSession,
 }
@@ -391,10 +374,6 @@ pub fn describe() -> serde_json::Value {
 
 pub fn dispatch(request: Request, ledger: &SharedLedger) -> Result<serde_json::Value, Error> {
     match request {
-        // Without a running adapter manager there is no bridge listener to admit on.
-        Request::UserEnroll { .. } | Request::UserUnenroll { .. } | Request::UserList { .. } => {
-            Ok(serde_json::json!({"ok":false,"error":"user_bridge_disabled"}))
-        }
         Request::Describe {} => Ok(describe()),
         Request::Open { params } => Ok(match params.check() {
             Err(refusal) => refusal.reply(),
@@ -501,30 +480,12 @@ pub(crate) async fn dispatch_live_scoped(
             Err(error) => Ok(serde_json::json!({"ok":false,"error":error})),
         },
         Request::Delete { params } => {
-            // Only the enrollment authority may learn whether an operator session is enrolled.
-            let users = manager.user_session(principal, crate::user_bridge::Op::List);
-            if users["sessions"].as_array().is_some_and(|sessions| {
-                sessions
-                    .iter()
-                    .any(|s| s["session"].as_str() == Some(&params.session.0))
-            }) {
-                return Ok(serde_json::json!({"ok":false,"error":"unsupported_user_session"}));
-            }
             Ok(manager.delete_as(caller, principal, &params.session).await)
         }
         Request::Interrupt { params } => match manager.interrupt(caller, &params.session).await {
             Ok(()) => Ok(serde_json::json!({"ok":true})),
             Err(error) => Ok(serde_json::json!({"ok":false,"error":error})),
         },
-        Request::UserEnroll { params } => {
-            Ok(manager.user_session(principal, crate::user_bridge::Op::Enroll(params)))
-        }
-        Request::UserUnenroll { params } => {
-            Ok(manager.user_session(principal, crate::user_bridge::Op::Unenroll(params)))
-        }
-        Request::UserList { .. } => {
-            Ok(manager.user_session(principal, crate::user_bridge::Op::List))
-        }
     }
 }
 

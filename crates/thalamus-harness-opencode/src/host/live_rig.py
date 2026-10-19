@@ -93,7 +93,7 @@ class Bridge(Quiet):
             return
         answer = {"protocol_version": 2, "request_id": body.get("request_id")}
         if self.path == "/bridge/v2/admit":
-            answer.update(decision="allow", magic_context=None)
+            answer.update(decision="allow")
         elif self.path == "/bridge/v2/hook":
             answer.update(decision="allow")
         elif self.path == "/bridge/v2/observe":

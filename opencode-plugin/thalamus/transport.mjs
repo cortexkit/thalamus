@@ -8,8 +8,6 @@ export const CAPABILITIES = Object.freeze({
   model_send_gate: true,
   tool_gate: true,
   observe_hooks: Object.freeze(["event", "chat.message", "tool.execute.after"]),
-  history_transform: false,
-  magic_context: false,
   native_tools: false,
 });
 

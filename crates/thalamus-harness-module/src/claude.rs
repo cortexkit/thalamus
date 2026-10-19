@@ -418,9 +418,6 @@ impl Manager {
         provider: Option<Arc<dyn crate::native_tools::Provider>>,
     ) -> Result<SessionHandle, Refusal> {
         self.startup().await?;
-        if options.requires_magic_context {
-            return Err(Refusal::UnsupportedPolicy);
-        }
         let project = options.project_root.ok_or(Refusal::ProjectRootNotApplied)?;
         let model = options
             .model

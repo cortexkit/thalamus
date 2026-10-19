@@ -3,7 +3,7 @@ import test from "node:test";
 import { createBridge } from "../bridge.mjs";
 import { canonical, digest, modelView } from "../shim/digest.mjs";
 import { createShim, HANDSHAKE, REFUSAL_REASON, STEP, SYSTEM } from "../shim/index.mjs";
-import { STOCK_TITLE_PROMPT } from "../mc-title.mjs";
+import { STOCK_TITLE_PROMPT } from "../opencode-title.mjs";
 import { apply, compile } from "../shim/view.mjs";
 import { envFor, httpServer, json } from "./helpers.mjs";
 
@@ -411,7 +411,7 @@ test("bridge routes a runner-managed session's model step through the shim, not 
   const module = await shimModule(t, {
     other: (request, response, body) => json(response, request.url === "/bridge/v2/observe"
       ? { protocol_version: 2, request_id: body.request_id, accepted: true }
-      : { protocol_version: 2, request_id: body.request_id, decision: "allow", magic_context: null, runner_managed: true }),
+      : { protocol_version: 2, request_id: body.request_id, decision: "allow", runner_managed: true }),
   });
   module.views.set(SESSION, { version: 1, edits: [{ op: "prepend", mid: "m1", part: 0, text: "TAG " }] });
   const b = createBridge({ env: envFor(module.url), report: () => {} });
@@ -429,7 +429,7 @@ test("bridge routes a runner-managed session's model step through the shim, not 
 
 test("bridge refuses a runner-managed step with the model-send refusal when the module is down", async (t) => {
   const service = await httpServer(async (request, response, body) => {
-    if (request.url === "/bridge/v2/admit") return json(response, { protocol_version: 2, request_id: body.request_id, decision: "allow", magic_context: null, runner_managed: true });
+    if (request.url === "/bridge/v2/admit") return json(response, { protocol_version: 2, request_id: body.request_id, decision: "allow", runner_managed: true });
     json(response, { error: "shim_unavailable" }, 503);
   });
   t.after(() => service.close());
@@ -620,7 +620,7 @@ test("bridge runner system hooks compose and enforce params while unmanaged sess
   for (const managed of [true, false]) {
     const module = await shimModule(t, { other: (request, response, body) => json(response, request.url === "/bridge/v2/observe"
       ? { protocol_version: 2, request_id: body.request_id, accepted: true }
-      : { protocol_version: 2, request_id: body.request_id, decision: "allow", magic_context: null, runner_managed: managed }) });
+      : { protocol_version: 2, request_id: body.request_id, decision: "allow", runner_managed: managed }) });
     const b = createBridge({ env: envFor(module.url), report: () => {} });
     const model = systemModel();
     const output = { system: ["Host"] };

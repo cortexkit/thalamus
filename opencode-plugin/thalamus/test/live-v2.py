@@ -29,13 +29,15 @@ from host import Events, Host, Model, ProcessGroupManager, listener_9999  # noqa
 BINARY = os.environ.get("THALAMUS_OPENCODE2_BIN")
 PLUGIN = Path(__file__).resolve().parents[1]
 TERMINAL = ("session.execution.succeeded", "session.execution.failed", "session.execution.interrupted")
-# The module validates the complete capability object at admission and denies unsupported sets.
-# This fake enables the model/tool gates and session.prompt/tool.execute.after observations,
-# while disabling history transforms, Magic Context and native tools, so the test catches a
-# bridge that claims lanes it cannot provide. The OpenCode 2 contract is recorded in
-# .cortexkit/internal-docs/investigations/harness-step3-opencode2.md section 6.
-CAPABILITIES = {"model_send_gate": True, "tool_gate": True, "observe_hooks": ["session.prompt", "tool.execute.after"],
-                "history_transform": False, "magic_context": False, "native_tools": False}
+# The module validates the complete capability object at admission. This fake enables the
+# model/tool gates and observations but disables native tools, so a plugin that advertises
+# a feature it cannot provide is refused.
+CAPABILITIES = {
+    "model_send_gate": True,
+    "tool_gate": True,
+    "observe_hooks": ["session.prompt", "tool.execute.after"],
+    "native_tools": False,
+}
 
 
 class ModuleServer(ThreadingHTTPServer):
@@ -70,7 +72,7 @@ class Module(BaseHTTPRequestHandler):
             reply["accepted"] = valid
         else:
             allow = valid and body.get("hook") not in server.deny_hooks
-            reply.update({"decision": "allow" if allow else "deny", "magic_context": None})
+            reply.update({"decision": "allow" if allow else "deny"})
         payload = json.dumps(reply).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -197,26 +199,6 @@ class LiveBridgeV2(unittest.TestCase):
         self.assertEqual(gates[0]["payload"]["tool"], "shell")
         self.assertNotIn("tool.execute.after", [o["hook"] for o in self.hooks("/bridge/v2/observe")])
         print("tool gate: shell call denied, tool result THALAMUS_TOOL_REFUSED, command not run", flush=True)
-
-    def test_manual_compaction_is_refused_while_magic_context_owns_history(self):
-        self.launch(extra_env={"THALAMUS_MAGIC_CONTEXT_HOST_RUNNER": "/nonexistent/magic-context/host-runner.js"})
-        sid, end = self.turn("PLAIN_TURN")
-        self.assertEqual(end["type"], "session.execution.succeeded", end)
-        self.assertEqual(len(Model.requests), 1)
-        start = len(self.events.rows)
-        status, _, value = self.host.request("POST", "/api/session/%s/compact" % sid, {})
-        row = self.events.wait(lambda d: d.get("type") in TERMINAL and sid in json.dumps(d), 20, start)
-        time.sleep(0.3)
-        kinds = [r["data"].get("type") for r in self.events.of(sid, start)]
-        print("compact reply", status, json.dumps(value)[:300], flush=True)
-        print("compact events", kinds, flush=True)
-        self.assertEqual(len(Model.requests), 1, "the host summarised behind Magic Context")
-        self.assertNotIn("session.compaction.ended", kinds)
-        failed = [r["data"] for r in self.events.of(sid, start) if r["data"].get("type") == "session.compaction.failed"]
-        self.assertEqual(len(failed), 1, kinds)
-        self.assertIn("THALAMUS_MODEL_SEND_REFUSED", json.dumps(failed), "compaction failed for another reason")
-        self.assertIsNotNone(row, "no terminal event for the compaction")
-        print("compaction: refused with model requests unchanged at 1", flush=True)
 
 
 if __name__ == "__main__":

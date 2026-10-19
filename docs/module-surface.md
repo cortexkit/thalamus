@@ -188,7 +188,7 @@ all zeros with `armed` above zero means no reduction was requested; all zeros wi
 |---|---|
 | `ck-thalamus-harness --subc <connection-file>` | Start the module. |
 | `ck-thalamus-harness --version`, `-V` | Print the version line and exit. |
-| `ck-thalamus-harness --migration-chains` | Print `{"harness_ledger": <version>}` and exit. |
+| `ck-thalamus-harness --migration-chains` | Print the applied store migration namespaces and versions as JSON and exit. |
 | `ck-thalamus-harness --help`, `-h` | Print usage and exit. |
 
 Exactly one command is accepted. An unknown argument is refused before the launch
@@ -200,8 +200,8 @@ in `crates/thalamus-harness-module/tests/cli.rs`.
 
 The module reads a JSON file named by `THALAMUS_HARNESS_CONFIG`. Top-level keys:
 `executable` and `plugin` (OpenCode 1), `opencode2` (`executable`, `plugin`,
-`providers`), `pi`, `claude_code`, `providers`, `magic_context` and
-`native_tools`. Without a `pi` or `claude_code` section that host has no adapter,
+`providers`), `pi`, `claude_code`, `providers`, `mc_ui` (`enabled`, optional
+`connection_file`) and `native_tools`. Without a `pi` or `claude_code` section that host has no adapter,
 and opening a session on it returns `no_adapter`. The `claude_code` section:
 
 ```json
@@ -241,5 +241,5 @@ see [agent data](agent-data.md).
 first not-ready component, and the metrics report each one separately as
 `{ready, reason}`: `store`, `lease`, `migration`, `control`, `receipt_outbox`,
 `host_readiness`, `bridge_handshake` and `observation_quality`, plus
-`magic_context` and, when configured, `native_tools`. Proven by
+`native_tools` when configured. Proven by
 `health::tests::health_separates_components_and_never_fails`.

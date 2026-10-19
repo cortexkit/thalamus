@@ -56,8 +56,6 @@ export function takeLaunchSettings(env = process.env, { readFd = readTokenFd } =
   for (const key of Object.keys(env)) {
     if (key.startsWith(BRIDGE_PREFIX)) delete env[key];
   }
-  const magicContextOwnsHistory = typeof env.THALAMUS_MAGIC_CONTEXT_HOST_RUNNER === "string" &&
-    env.THALAMUS_MAGIC_CONTEXT_HOST_RUNNER !== "";
   try {
     // Descriptors 0-2 are Pi's RPC stdio; reading or closing them would take Pi down.
     if (typeof fdText !== "string" || !/^[0-9]{1,9}$/.test(fdText) || Number(fdText) < 3) {
@@ -66,8 +64,8 @@ export function takeLaunchSettings(env = process.env, { readFd = readTokenFd } =
     const token = validToken(readFd(Number(fdText)));
     const version = env.THALAMUS_PI_VERSION;
     if (typeof version !== "string" || !version.trim()) throw failure("invalid_launch_settings");
-    return { settings: { origin: validOrigin(origin), token, version }, magicContextOwnsHistory };
+    return { settings: { origin: validOrigin(origin), token, version } };
   } catch {
-    return { settings: undefined, magicContextOwnsHistory };
+    return { settings: undefined };
   }
 }

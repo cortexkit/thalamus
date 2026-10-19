@@ -145,7 +145,6 @@ impl Manager {
                     bootstrap: Some(&params.bootstrap),
                     harness: params.harness,
                     native: params.native_id.as_ref(),
-                    requires_magic_context: params.requires_magic_context,
                     scope: params.scope.as_ref(),
                     project_root: Some(&root),
                     model: params.model.as_ref(),
@@ -232,7 +231,7 @@ impl Manager {
                 .to_owned();
                 live.launch
                     .ui_scope(Some(new.clone()), root.clone(), harness.clone());
-                live.launch.relay_scope(self.bridge.mc_relay_session(
+                live.launch.ui_route(self.bridge.ui_route_session(
                     Some(new.clone()),
                     root,
                     harness,

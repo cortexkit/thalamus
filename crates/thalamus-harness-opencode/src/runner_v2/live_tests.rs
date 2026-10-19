@@ -35,7 +35,7 @@ class Module(BaseHTTPRequestHandler):
             temporary = host.root / 'admissions.pending'
             temporary.write_text(json.dumps(sorted(admitted)))
             temporary.replace(host.root / 'admissions.json')
-            reply.update(decision='allow', magic_context=None)
+            reply.update(decision='allow')
         elif self.path == '/bridge/v2/hook':
             reply['decision'] = 'allow' if body['session_id'] in admitted else 'deny'
         elif self.path == '/bridge/v2/observe': reply['accepted'] = True

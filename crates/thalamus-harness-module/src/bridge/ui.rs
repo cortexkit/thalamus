@@ -42,7 +42,7 @@ fn admitted(launch: &Mutex<LaunchState>) -> Result<Arc<mc_ui::Session>, UiError>
         .clone()
         .ok_or_else(|| UiError::relay(RelayCode::SessionGone, "native session missing"))?;
     let route = launch
-        .mc_relay
+        .ui_route
         .clone()
         .ok_or_else(|| UiError::relay(RelayCode::ProviderUnavailable, "scoped relay missing"))?;
     let binding = Binding {
@@ -321,9 +321,9 @@ mod tests {
     #[tokio::test]
     async fn binding_bootstrap_is_authenticated_and_tracks_the_admitted_target() {
         let f = fixture();
-        let bridge = Bridge::with_ui_workers(
+        let bridge = Bridge::with_ui_workers_for_tests(
             Arc::new(Health::default()),
-            &crate::mc_relay::Config::default(),
+            f.routes.clone(),
             Some(f.session.workers.clone()),
         )
         .unwrap();
@@ -361,6 +361,7 @@ mod tests {
                 f.session.binding.harness.clone(),
             ));
         }
+        launch.ui_route(f.route.clone());
         let body = client
             .request(get(&launch.token))
             .await
@@ -396,15 +397,16 @@ mod tests {
         );
         let mut scope = f.session.binding.scope.clone();
         scope.epoch += 1;
-        {
-            let mut state = launch.state.lock().unwrap();
-            state.mc_relay = Some(f.step.clone());
-        }
         launch.ui_scope(
-            Some(scope),
+            Some(scope.clone()),
             f.session.binding.root.clone(),
             "opencode".into(),
         );
+        launch.ui_route(bridge.ui_route_session(
+            Some(scope.clone()),
+            f.session.binding.root.clone(),
+            "opencode".into(),
+        ));
         let body = client
             .request(get(&launch.token))
             .await
@@ -417,6 +419,28 @@ mod tests {
         let rebound: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(rebound["target"]["scope_epoch"], 8);
         assert_ne!(rebound["target"], binding["target"]);
+        let mut refreshed = call(
+            &f.session,
+            thalamus_harness::mc_ui::Operation::ReadStatus,
+            "rebound",
+        );
+        refreshed.request.target = serde_json::from_value(rebound["target"].clone()).unwrap();
+        refreshed.request.deadline_ms = crate::now().0 + 5000;
+        let response = Request::builder()
+            .method("POST")
+            .uri(format!("{}/bridge/v2/ui/request", bridge.url))
+            .header("Authorization", format!("Bearer {}", launch.token))
+            .header("X-Thalamus-Session", "session-1")
+            .header("Content-Type", "application/json")
+            .body(Full::new(Bytes::from(
+                serde_json::to_vec(&refreshed).unwrap(),
+            )))
+            .unwrap();
+        assert_eq!(
+            client.request(response).await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert_eq!(*f.fake.scopes.lock().unwrap(), [7, 8]);
         bridge.revoke(&launch);
     }
 
@@ -487,9 +511,9 @@ mod tests {
     #[tokio::test]
     async fn authenticated_http_ui_requires_admitted_launch_and_never_acks_on_read() {
         let f = fixture();
-        let bridge = Bridge::with_ui_workers(
+        let bridge = Bridge::with_ui_workers_for_tests(
             Arc::new(Health::default()),
-            &crate::mc_relay::Config::default(),
+            f.routes.clone(),
             Some(f.session.workers.clone()),
         )
         .unwrap();
@@ -606,9 +630,9 @@ mod tests {
     #[tokio::test]
     async fn scope_rebind_closes_old_stream_before_any_old_epoch_display() {
         let f = fixture();
-        let bridge = Bridge::with_ui_workers(
+        let bridge = Bridge::with_ui_workers_for_tests(
             Arc::new(Health::default()),
-            &crate::mc_relay::Config::default(),
+            f.routes.clone(),
             Some(f.session.workers.clone()),
         )
         .unwrap();

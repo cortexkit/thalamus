@@ -21,16 +21,9 @@ struct Readiness {
     observation: Option<String>,
     host_errors: std::collections::BTreeMap<String, String>,
     bridge_errors: std::collections::BTreeMap<String, String>,
-    magic_context_configured: bool,
-    magic_context_config_wired: bool,
-    magic_context_ready: bool,
-    magic_context_last_failure: Option<String>,
-    magic_context_versions: Option<(u64, u64)>,
-    magic_context_kind: Option<String>,
     native_tools_configured: bool,
     native_sessions: std::collections::BTreeMap<String, Value>,
     sessions: std::collections::BTreeMap<String, Value>,
-    mc_relays: std::collections::BTreeMap<String, Weak<crate::mc_relay::Diagnostics>>,
     session_events: Option<Weak<crate::session_events::Publisher>>,
 }
 
@@ -56,16 +49,9 @@ impl Default for Health {
                 observation: None,
                 host_errors: Default::default(),
                 bridge_errors: Default::default(),
-                magic_context_configured: false,
-                magic_context_config_wired: false,
-                magic_context_ready: false,
-                magic_context_last_failure: None,
-                magic_context_versions: None,
-                magic_context_kind: None,
                 native_tools_configured: false,
                 native_sessions: Default::default(),
                 sessions: Default::default(),
-                mc_relays: Default::default(),
                 session_events: None,
             }),
         }
@@ -91,18 +77,6 @@ impl Health {
         if r.sessions.remove(caller).is_some() {
             tracing::info!(target: "host", reason = "host_stop", "harness host session stopped");
         }
-        r.mc_relays.remove(caller);
-    }
-    pub fn mc_relay_for(
-        &self,
-        caller: &str,
-        diagnostics: &std::sync::Arc<crate::mc_relay::Diagnostics>,
-    ) {
-        self.readiness
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .mc_relays
-            .insert(caller.into(), std::sync::Arc::downgrade(diagnostics));
     }
     pub fn native_tools_configured(&self, configured: bool) {
         self.readiness
@@ -123,48 +97,6 @@ impl Health {
             .unwrap_or_else(|p| p.into_inner())
             .native_sessions
             .remove(caller);
-    }
-    pub fn magic_context_kind(&self, kind: &str) {
-        self.readiness
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .magic_context_kind = Some(kind.into());
-    }
-    pub fn magic_context_ready(&self, ready: bool) {
-        let mut r = self.readiness.write().unwrap_or_else(|p| p.into_inner());
-        crate::logging::transition("magic_context", r.magic_context_ready, ready);
-        r.magic_context_ready = ready;
-    }
-    pub fn magic_context_configured(&self, configured: bool, config_wired: bool) {
-        let mut r = self.readiness.write().unwrap_or_else(|p| p.into_inner());
-        r.magic_context_configured = configured;
-        r.magic_context_config_wired = configured && config_wired;
-        if configured {
-            tracing::info!(target: "health", component = "magic_context", configured, config_wired, reason = "magic_context_configured", "Magic Context configuration readiness");
-            r.magic_context_last_failure = Some(
-                if config_wired {
-                    "magic_context_adapter_seams_unavailable"
-                } else {
-                    "magic_context_config_path_unwired"
-                }
-                .into(),
-            );
-        }
-    }
-    pub fn magic_context_failure(&self, code: &str) {
-        // The plugin supplies a free-form code, which can contain launch secrets.
-        tracing::warn!(target: "health", reason = "magic_context_failure", "Magic Context readiness failed");
-        let mut r = self.readiness.write().unwrap_or_else(|p| p.into_inner());
-        r.magic_context_last_failure = Some(code.into());
-        r.magic_context_versions = None;
-    }
-    pub fn magic_context_store_mismatch(&self, found: u64, expected: u64) {
-        let mut r = self.readiness.write().unwrap_or_else(|p| p.into_inner());
-        crate::logging::transition("magic_context", r.magic_context_ready, false);
-        tracing::warn!(target: "health", reason = "store_version_mismatch", found, expected, "Magic Context store version mismatch");
-        r.magic_context_ready = false;
-        r.magic_context_last_failure = Some("store_version_mismatch".into());
-        r.magic_context_versions = Some((found, expected));
     }
     pub fn connected(&self, connected: bool) {
         let old = self.control.swap(connected, Ordering::Relaxed);
@@ -251,15 +183,6 @@ impl Health {
         let r = self.readiness.read().unwrap_or_else(|p| p.into_inner());
         let control = (!self.control.load(Ordering::Relaxed))
             .then_some("daemon control disconnected".to_string());
-        let mc_failure = (r.magic_context_configured && !r.magic_context_ready)
-            .then(|| {
-                if r.magic_context_last_failure.as_deref() == Some("store_version_mismatch") {
-                    Some("Magic Context not ready (store version mismatch)".to_string())
-                } else {
-                    r.magic_context_last_failure.clone()
-                }
-            })
-            .flatten();
         let detail = [
             &r.store,
             &r.lease,
@@ -267,7 +190,6 @@ impl Health {
             &control,
             &r.outbox,
             &r.host,
-            &mc_failure,
             &r.bridge,
             &r.observation,
         ]
@@ -287,23 +209,12 @@ impl Health {
             "control":component(&control),"receipt_outbox":component(&r.outbox),
             "host_readiness":component(&r.host),"bridge_handshake":component(&r.bridge),
             "observation_quality":component(&r.observation),
-            "magic_context":{"configured":r.magic_context_configured,"ready":r.magic_context_configured && r.magic_context_ready,"config_path_wired":r.magic_context_config_wired,"reason":mc_failure,"last_failure":r.magic_context_last_failure,"last_kind":r.magic_context_kind,"version_mismatch":r.magic_context_versions.map(|(found, expected)| json!({"found":found,"expected":expected}))}
         },"sessions":r.sessions,"observations":self.observed.load(Ordering::Relaxed)});
         if r.native_tools_configured {
             metrics["components"]["native_tools"] = json!({"configured":true,"offered":r.native_sessions.values().any(|s| s["offered"] == true),"sessions":r.native_sessions});
         }
         if let Some(publisher) = r.session_events.as_ref().and_then(Weak::upgrade) {
             metrics["components"]["session_events"] = publisher.snapshot();
-        }
-        let relays: std::collections::BTreeMap<_, _> = r
-            .mc_relays
-            .iter()
-            .filter_map(|(caller, diagnostics)| {
-                diagnostics.upgrade().map(|d| (caller, d.snapshot()))
-            })
-            .collect();
-        if !relays.is_empty() {
-            metrics["components"]["mc_relay"] = json!({"sessions":relays});
         }
         (status, detail, metrics)
     }
@@ -320,37 +231,6 @@ fn log_error_change(component: &'static str, old: &Option<String>, new: &Option<
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn magic_context_health_distinguishes_configuration_readiness_and_last_failure() {
-        let health = Health::default();
-        health.storage(None);
-        health.connected(true);
-        assert_eq!(
-            health.report().2["components"]["magic_context"]["configured"],
-            false
-        );
-        health.magic_context_configured(true, false);
-        assert_eq!(
-            health.report().1.as_deref(),
-            Some("magic_context_config_path_unwired")
-        );
-        health.magic_context_configured(true, true);
-        health.magic_context_ready(true);
-        assert_eq!(health.report().0, HealthStatus::Ok);
-        health.magic_context_failure("magic_context_step_failed");
-        health.magic_context_ready(false);
-        assert_eq!(health.report().0, HealthStatus::Degraded);
-        health.magic_context_ready(true);
-        let (_, _, metrics) = health.report();
-        assert_eq!(
-            metrics["components"]["magic_context"]["config_path_wired"],
-            true
-        );
-        assert_eq!(
-            metrics["components"]["magic_context"]["last_failure"],
-            "magic_context_step_failed"
-        );
-    }
     #[test]
     fn health_separates_components_and_never_fails() {
         let health = Health::default();

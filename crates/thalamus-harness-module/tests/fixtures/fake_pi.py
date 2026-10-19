@@ -18,7 +18,7 @@ fd = int(os.environ["THALAMUS_BRIDGE_TOKEN_FD"])
 token = os.read(fd,512).decode().strip()
 os.close(fd)
 root = Path(os.environ["HOME"]).parent
-captured = {"argv":argv,"cwd":os.getcwd(),"agent":os.environ["PI_CODING_AGENT_DIR"],"token_in_env":os.environ.get("THALAMUS_BRIDGE_TOKEN"),"mc_host_runner":os.environ.get("THALAMUS_MAGIC_CONTEXT_HOST_RUNNER")}
+captured = {"argv":argv,"cwd":os.getcwd(),"agent":os.environ["PI_CODING_AGENT_DIR"],"token_in_env":os.environ.get("THALAMUS_BRIDGE_TOKEN")}
 (root / "captured.json").write_text(json.dumps(captured))
 options = json.loads(Path(__file__).with_name("options.json").read_text())
 entries = []
@@ -30,13 +30,7 @@ def bridge(path, body):
         return json.load(response)
 
 if options.get("bridge",True):
-    admission = bridge("/bridge/v2/admit",{"plugin_version":"0.1.0","pi_version":"1.3.0","capabilities":{"model_send_gate":True,"dispatch_fence":True,"tool_gate":True,"observe_hooks":["pi.session_start","pi.message_end","pi.turn_end","pi.agent_settled","pi.tool_result","pi.session_shutdown"],"history_transform":False,"magic_context":False,"native_tools":False,"compaction_veto":bool(captured["mc_host_runner"])}})
-    # With Magic Context owning history the module hands out its binding and waits for the
-    # extension's ready report; this stand-in reports ready without loading an adapter.
-    if admission["decision"] == "prepare":
-        captured["magic_context"] = admission["magic_context"]
-        (root / "captured.json").write_text(json.dumps(captured))
-        admission = bridge("/bridge/v2/magic-context/ready",{"ready":True,"last_failure":None})
+    admission = bridge("/bridge/v2/admit",{"plugin_version":"0.1.0","pi_version":"1.3.0","capabilities":{"model_send_gate":True,"dispatch_fence":True,"tool_gate":True,"observe_hooks":["pi.session_start","pi.message_end","pi.turn_end","pi.agent_settled","pi.tool_result","pi.session_shutdown"],"native_tools":False}})
     assert admission["decision"] == "allow", admission
 
 for line in sys.stdin:

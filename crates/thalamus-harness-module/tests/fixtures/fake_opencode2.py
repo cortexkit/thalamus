@@ -87,7 +87,7 @@ class Server(BaseHTTPRequestHandler):
                 create["location"] = {"directory":os.getcwd()}
             (root / "created.json").write_text(json.dumps({"body":body,"providers":config,"header":self.headers.get("x-opencode-directory")}))
             if options.get("bridge",True):
-                reply = bridge("/bridge/v2/admit", {"plugin_version":"0.1.0","opencode_version":"2.0.26","capabilities":{"model_send_gate":True,"tool_gate":True,"observe_hooks":["session.prompt","tool.execute.after"],"history_transform":False,"magic_context":False,"native_tools":os.environ.get("THALAMUS_NATIVE_TOOLS") == "true"}})
+                reply = bridge("/bridge/v2/admit", {"plugin_version":"0.1.0","opencode_version":"2.0.26","capabilities":{"model_send_gate":True,"tool_gate":True,"observe_hooks":["session.prompt","tool.execute.after"],"native_tools":os.environ.get("THALAMUS_NATIVE_TOOLS") == "true"}})
                 assert reply["decision"] == "allow", reply
             self.reply({"data":create})
         elif self.path.endswith(("/prompt","/synthetic")):

@@ -6,7 +6,7 @@ import { failure } from "../transport.mjs";
 import { digest, wireMessage } from "./digest.mjs";
 import { shimEnvelope, shimExchange } from "./transport.mjs";
 import { apply, compile } from "./view.mjs";
-import { stockTitleSystem } from "../mc-title.mjs";
+import { stockTitleSystem } from "../opencode-title.mjs";
 
 export const HANDSHAKE = "/bridge/v3/shim/handshake";
 export const STEP = "/bridge/v3/shim/step";

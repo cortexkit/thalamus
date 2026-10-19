@@ -108,8 +108,6 @@ pub struct HostConfig {
     /// The whole private `models.json`, supplied by the harness module's configuration.
     /// The operator's own file is never read: it could name other providers and keys.
     pub models: serde_json::Value,
-    /// When Magic Context owns history, Pi's own compaction is switched off.
-    pub magic_context_owns_history: bool,
     /// Pi's `retry` settings, when configured; Pi's default applies otherwise.
     pub retry: Option<serde_json::Value>,
 }
@@ -121,11 +119,6 @@ pub struct BridgeLaunch {
     pub url: String,
     /// Delivered on an inherited pipe, never in the environment.
     pub token: String,
-    /// Magic Context's host-runner export, set only when Magic Context owns this launch's
-    /// history. The extension reads it as `THALAMUS_MAGIC_CONTEXT_HOST_RUNNER` to cancel Pi's
-    /// own compaction and to declare that at admission; the adapter itself is loaded from the
-    /// module's admission reply, not from this variable.
-    pub magic_context_host_runner: Option<PathBuf>,
 }
 
 impl fmt::Debug for BridgeLaunch {
@@ -134,7 +127,6 @@ impl fmt::Debug for BridgeLaunch {
             .field("extension", &self.extension)
             .field("url", &self.url)
             .field("token", &"[redacted]")
-            .field("magic_context_host_runner", &self.magic_context_host_runner)
             .finish()
     }
 }
@@ -619,15 +611,6 @@ fn prepare(
             "project directory is not a directory".into(),
         ));
     }
-    // A Magic Context lane with Pi's own compaction still on would let Pi summarize history
-    // behind Magic Context's record whenever the extension's cancel is not reached.
-    if let Some(path) = &bridge.magic_context_host_runner {
-        if !config.magic_context_owns_history || !path.is_absolute() {
-            return Err(HostError::InvalidLaunch(
-                "a Magic Context host runner needs an absolute path and Pi compaction off".into(),
-            ));
-        }
-    }
     bridge.extension = fs::canonicalize(&bridge.extension)?;
     if !fs::metadata(&bridge.extension)?.is_file() {
         return Err(HostError::InvalidLaunch(
@@ -701,13 +684,9 @@ fn prepare(
 }
 
 /// Pi's private settings. Steering mode `all` joins every steer queued during a tool batch
-/// into the next model request instead of spreading them over several. With Magic Context
-/// owning history, Pi must never compact on its own; otherwise Pi's default stays.
+/// into the next model request instead of spreading them over several.
 fn settings_json(config: &HostConfig) -> serde_json::Value {
     let mut settings = serde_json::json!({"steeringMode": "all"});
-    if config.magic_context_owns_history {
-        settings["compaction"] = serde_json::json!({"enabled": false});
-    }
     if let Some(retry) = &config.retry {
         settings["retry"] = retry.clone();
     }
@@ -873,13 +852,6 @@ fn spawn(prepared: Prepared, version: String) -> Result<(PiHost, PiStdio), HostE
         // Only the descriptor number: the token itself would reach every shell the model runs.
         .env(BRIDGE_TOKEN_FD_ENV, token_fd.to_string())
         .env("THALAMUS_PI_VERSION", &version)
-        .envs(
-            prepared
-                .bridge
-                .magic_context_host_runner
-                .iter()
-                .map(|path| ("THALAMUS_MAGIC_CONTEXT_HOST_RUNNER", path)),
-        )
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

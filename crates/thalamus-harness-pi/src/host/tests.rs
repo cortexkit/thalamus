@@ -51,14 +51,12 @@ impl Fixture {
                 "apiKey": "fixture-only", "models": [{"id": "probe-model"}]}}}),
             system: None,
             disabled_builtins: Vec::new(),
-            magic_context_owns_history: true,
             retry: Some(serde_json::json!({"enabled": false})),
         };
         let bridge = BridgeLaunch {
             extension,
             url: "http://127.0.0.1:9/bridge".into(),
             token: random_hex(32),
-            magic_context_host_runner: None,
         };
         Self {
             _scratch: scratch,
@@ -441,9 +439,7 @@ async fn private_agent_dir_holds_only_module_settings_and_models() {
     };
     assert_eq!(
         read("settings.json"),
-        serde_json::json!({"steeringMode": "all", "compaction": {"enabled": false},
-            "retry": {"enabled": false}}),
-        "Magic Context owns history, so Pi's compaction must be off"
+        serde_json::json!({"steeringMode": "all", "retry": {"enabled": false}}),
     );
     assert_eq!(read("models.json"), fixture.config.models);
     for dir in ["home", "tmp", "agent"] {
@@ -458,10 +454,8 @@ async fn private_agent_dir_holds_only_module_settings_and_models() {
     }
     host.shutdown().await.unwrap();
 
-    // When Magic Context does not own history and no retry is configured, the host writes
-    // no compaction or retry settings, so Pi's own defaults apply.
+    // With no retry policy the host leaves Pi's own defaults in place.
     let mut config = fixture.config.clone();
-    config.magic_context_owns_history = false;
     config.retry = None;
     assert_eq!(
         settings_json(&config),
@@ -526,52 +520,6 @@ async fn environment_is_built_from_scratch() {
         "Pi inherited or lost an environment variable"
     );
     host.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn magic_context_host_runner_reaches_the_extension_only_with_compaction_off() {
-    let fixture = Fixture::new(serde_json::json!({}));
-    let runner = fixture.root.join("mc/host-runner.js");
-    let bridge = BridgeLaunch {
-        magic_context_host_runner: Some(runner.clone()),
-        ..fixture.bridge.clone()
-    };
-    let (host, _stdio) = super::start(
-        fixture.launch("with-mc"),
-        SessionStart::Open(new_session_id()),
-        bridge.clone(),
-    )
-    .await
-    .unwrap();
-    let mut host = TestHost(host);
-    let pid = host.record().process.pid;
-    fixture.captured(pid).await;
-    let env = fixture.env_of(pid).await;
-    assert_eq!(
-        env.get("THALAMUS_MAGIC_CONTEXT_HOST_RUNNER")
-            .map(String::as_str),
-        runner.to_str()
-    );
-    host.shutdown().await.unwrap();
-    let mut compacting = fixture.launch("compacting");
-    compacting.magic_context_owns_history = false;
-    assert!(matches!(
-        super::start(compacting, SessionStart::Open(new_session_id()), bridge).await,
-        Err(HostError::InvalidLaunch(_))
-    ));
-    let relative = BridgeLaunch {
-        magic_context_host_runner: Some(PathBuf::from("mc/host-runner.js")),
-        ..fixture.bridge.clone()
-    };
-    assert!(matches!(
-        super::start(
-            fixture.launch("relative"),
-            SessionStart::Open(new_session_id()),
-            relative
-        )
-        .await,
-        Err(HostError::InvalidLaunch(_))
-    ));
 }
 
 #[tokio::test]
@@ -1432,7 +1380,6 @@ async fn live_owner(spec: OsString) {
         models: serde_json::Value::Null,
         system: None,
         disabled_builtins: Vec::new(),
-        magic_context_owns_history: true,
         retry: Some(serde_json::json!({"enabled": false})),
     };
     let config = real_pi_config(base, spec["port"].as_u64().unwrap() as u16);
@@ -1440,7 +1387,6 @@ async fn live_owner(spec: OsString) {
         extension: root.join("bridge.mjs"),
         url: "http://127.0.0.1:9/bridge".into(),
         token: random_hex(32),
-        magic_context_host_runner: None,
     };
     let id = new_session_id();
     let (host, stdio) = super::start(config, SessionStart::Open(id.clone()), bridge)

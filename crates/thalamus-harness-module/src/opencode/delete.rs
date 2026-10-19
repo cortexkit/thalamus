@@ -5,10 +5,7 @@ use thalamus_harness::ledger::delete::ManagedSession;
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct StoredSession {
     pub session: SessionHandle,
-    pub project_root: PathBuf,
-    pub scope: Option<crate::management::SessionScope>,
     pub lane: String,
-    pub mc_active: bool,
     pub path: PathBuf,
 }
 
@@ -39,7 +36,6 @@ pub(crate) struct DeleteReply {
 
 #[async_trait]
 trait Effects: Sync {
-    async fn mc(&self, stored: &StoredSession) -> Result<StepResult, &'static str>;
     async fn history(&self, stored: &StoredSession) -> Result<StepResult, &'static str>;
 }
 
@@ -68,8 +64,10 @@ async fn retire(
             Err(code)
         } else {
             let result = match (step, row.metadata.as_ref()) {
-                (1, Some(stored)) if !stored.mc_active => Ok(StepResult::NotApplicable),
-                (1, Some(stored)) => effects.mc(stored).await,
+                // Keep the first journal slot so stores written before this adapter
+                // cutover retain the same deletion progress numbers.
+                (1, Some(_)) => Ok(StepResult::NotApplicable),
+                (1, None) => Err("module_record_invalid"),
                 (2, Some(stored)) => effects.history(stored).await,
                 (3, _) => Ok(StepResult::Deleted),
                 _ => Err("module_record_invalid"),
@@ -205,21 +203,6 @@ fn authorized(owner: &str, caller: &str, principal: Option<&subc_protocol::Princ
 
 #[async_trait]
 impl Effects for Manager {
-    async fn mc(&self, stored: &StoredSession) -> Result<StepResult, &'static str> {
-        let harness = if stored.lane == "pi" {
-            "pi"
-        } else {
-            "opencode"
-        };
-        let relay = self.bridge.mc_relay_session(
-            stored.scope.clone(),
-            stored.project_root.clone(),
-            harness.into(),
-        );
-        let result = relay.delete_state(&stored.session.native_id.0).await;
-        relay.close();
-        result.map(|()| StepResult::Deleted)
-    }
     async fn history(&self, stored: &StoredSession) -> Result<StepResult, &'static str> {
         if stored.lane == "pi" {
             if stored.path.parent() != Some(self.root.join("pi-sessions").as_path()) {

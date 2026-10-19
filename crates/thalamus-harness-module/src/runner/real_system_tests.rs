@@ -124,13 +124,8 @@ async fn real_opencode1_frozen_system_and_fail_closed() {
         executable: executable.into(),
         plugin: repo.join("opencode-plugin/thalamus/index.mjs"),
         providers: json!({"model":"probe/probe","enabled_providers":["probe"],"provider":{"probe":{"npm":"@ai-sdk/openai-compatible","name":"Loopback probe","options":{"baseURL":format!("http://127.0.0.1:{port}/v1"),"apiKey":"fake"},"models":{"probe":{"name":"Probe","limit":{"context":32768,"output":1024}}}}}}),
-        magic_context: Default::default(),
         native_tools: Default::default(),
-        mc_relay: Default::default(),
         mc_ui: Default::default(),
-        mc_historian: false,
-        mc_dreamer: false,
-        user_bridge: Default::default(),
     };
     struct Core;
     #[async_trait::async_trait]

@@ -18,7 +18,7 @@ fn refusals(bridge: &Bridge, f: &crate::mc_ui::tests::Fixture) -> Vec<Refusal> {
             let mut l = launch.state.lock().unwrap();
             l.recorded = true;
             l.session = Some("session-1".into());
-            l.mc_relay = Some(f.step.clone());
+            l.ui_route = Some(f.route.clone());
             l.ui = Some(f.session.clone());
             l.ui_binding = Some((
                 f.session.binding.scope.clone(),
@@ -36,9 +36,9 @@ fn refusals(bridge: &Bridge, f: &crate::mc_ui::tests::Fixture) -> Vec<Refusal> {
                     l.ui = None;
                     l.ui_binding = None;
                 }
-                "relay-missing" => {
+                "route-missing" => {
                     l.ui = None;
-                    l.mc_relay = None;
+                    l.ui_route = None;
                 }
                 "ui-disabled" => l.ui_workers = None,
                 _ => {}
@@ -72,7 +72,6 @@ fn refusals(bridge: &Bridge, f: &crate::mc_ui::tests::Fixture) -> Vec<Refusal> {
         "/bridge/v2/hook",
         "/bridge/v2/observe",
         "/bridge/v2/notice",
-        "/bridge/v2/magic-context/ready",
         "/bridge/v2/native-tools/catalog",
         "/bridge/v2/events",
         "/bridge/v2/ack",
@@ -103,118 +102,6 @@ fn refusals(bridge: &Bridge, f: &crate::mc_ui::tests::Fixture) -> Vec<Refusal> {
             400,
         );
     }
-    let deadline = crate::now().0 + 60_000;
-    let mc = format!(
-        "Content-Type: application/octet-stream\r\nx-thalamus-session: session-1\r\nx-thalamus-request-id: 00000000-0000-4000-8000-000000000001\r\nx-thalamus-project-root: /admitted/project\r\nx-thalamus-deadline-ms: {}\r\n",
-        deadline
-    );
-    let path = "/bridge/v2/mc/request";
-    add("mc-auth", path, "POST", mc.clone(), "bad-token", 401);
-    for (name, header) in [
-        ("session", "x-thalamus-session: session-1\r\n"),
-        (
-            "id",
-            "x-thalamus-request-id: 00000000-0000-4000-8000-000000000001\r\n",
-        ),
-        ("root", "x-thalamus-project-root: /admitted/project\r\n"),
-        (
-            "deadline",
-            &format!("x-thalamus-deadline-ms: {deadline}\r\n"),
-        ),
-    ] {
-        add(
-            &format!("mc-missing-{name}"),
-            path,
-            "POST",
-            mc.replace(header, ""),
-            "",
-            200,
-        );
-    }
-    add(
-        "mc-invalid-session",
-        path,
-        "POST",
-        mc.replace("session-1", ""),
-        "",
-        200,
-    );
-    add(
-        "mc-invalid-id",
-        path,
-        "POST",
-        mc.replace("00000000-0000-4000-8000-000000000001", "invalid"),
-        "",
-        200,
-    );
-    add("mc-method", path, "GET", mc.clone(), "", 200);
-    add("mc-lock", path, "POST", mc.clone(), "poisoned", 200);
-    add("mc-inactive", path, "POST", mc.clone(), "inactive", 401);
-    add(
-        "mc-not-admitted",
-        path,
-        "POST",
-        mc.replace("session-1", "other-session"),
-        "",
-        401,
-    );
-    add(
-        "mc-no-relay",
-        path,
-        "POST",
-        mc.clone(),
-        "relay-missing",
-        200,
-    );
-    add(
-        "mc-cancel",
-        "/bridge/v2/mc/cancel",
-        "POST",
-        mc.clone(),
-        "",
-        200,
-    );
-    add(
-        "mc-cancel-ignores-request-deadline",
-        "/bridge/v2/mc/cancel",
-        "POST",
-        mc.replace(&format!("{deadline}\r\n"), "0\r\n"),
-        "",
-        200,
-    );
-    add(
-        "mc-path",
-        "/bridge/v2/mc/unknown",
-        "POST",
-        mc.clone(),
-        "",
-        200,
-    );
-    add(
-        "mc-type",
-        path,
-        "POST",
-        mc.replace("application/octet-stream", "text/plain"),
-        "",
-        200,
-    );
-    add(
-        "mc-root",
-        path,
-        "POST",
-        mc.replace("/admitted/project", "/other"),
-        "",
-        200,
-    );
-    add(
-        "mc-invalid-deadline",
-        path,
-        "POST",
-        mc.replace(&format!("{deadline}\r\n"), "invalid\r\n"),
-        "",
-        200,
-    );
-
     let ui = "X-Thalamus-Session: session-1\r\nContent-Type: application/json\r\n";
     for (name, mode, status) in [
         ("auth", "bad-token", 401),
@@ -224,7 +111,7 @@ fn refusals(bridge: &Bridge, f: &crate::mc_ui::tests::Fixture) -> Vec<Refusal> {
         ("unrecorded", "unrecorded", 400),
         ("scope", "scope-missing", 400),
         ("native", "session-missing", 400),
-        ("relay", "relay-missing", 400),
+        ("route", "route-missing", 400),
     ] {
         add(
             &format!("ui-{name}"),
@@ -384,9 +271,9 @@ async fn ordering_server(state: Arc<State>) -> (std::net::SocketAddr, tokio::tas
 #[tokio::test(start_paused = true)]
 async fn refusals_read_upload_before_response() {
     let f = crate::mc_ui::tests::fixture();
-    let bridge = Bridge::with_ui_workers(
+    let bridge = Bridge::with_ui_workers_for_tests(
         Arc::new(Health::default()),
-        &crate::mc_relay::Config::default(),
+        f.routes.clone(),
         Some(f.session.workers.clone()),
     )
     .unwrap();
@@ -431,52 +318,4 @@ async fn refusals_read_upload_before_response() {
         "refused upload clients failed: {failures:?}"
     );
     eprintln!("checked {count} concurrent refusal uploads with five-second absence checks");
-}
-
-#[tokio::test]
-async fn refused_upload_preserves_response_without_reset() {
-    let f = crate::mc_ui::tests::fixture();
-    let bridge = Bridge::start(Arc::new(Health::default())).unwrap();
-    let launch = bridge.launch().unwrap();
-    launch.relay_scope(f.step.clone());
-    let case = Refusal {
-        name: "mc-not-admitted".into(),
-        token: launch.token,
-        path: "/bridge/v2/mc/request".into(),
-        method: "POST",
-        headers: "X-Thalamus-Session: session-1\r\nX-Thalamus-Request-Id: 00000000-0000-4000-8000-000000000001\r\n".into(),
-        status: 401,
-    };
-    let address = bridge.url.strip_prefix("http://").unwrap().to_owned();
-    tokio::task::spawn_blocking(move || {
-        let body = vec![0xff; 64 * 1024];
-        for iteration in 0..200 {
-            let mut socket = std::net::TcpStream::connect(&address).unwrap();
-            socket
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
-            socket
-                .set_write_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
-            socket
-                .write_all(headers(&case, body.len()).as_bytes())
-                .unwrap();
-            socket
-                .write_all(&body)
-                .unwrap_or_else(|e| panic!("refused upload write {iteration}: {e}"));
-            let mut reply = Vec::new();
-            socket
-                .read_to_end(&mut reply)
-                .unwrap_or_else(|e| panic!("refused upload read {iteration}: {e}"));
-            assert_reply(&case, &reply);
-            let split = reply.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
-            assert_eq!(
-                serde_json::from_slice::<Value>(&reply[split + 4..]).unwrap(),
-                json!({"error":"not_admitted"})
-            );
-        }
-    })
-    .await
-    .unwrap();
-    eprintln!("checked 200 refused uploads without a reset");
 }

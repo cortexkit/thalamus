@@ -1,11 +1,12 @@
 //! Opt-in UI workers on the existing scoped Magic Context route. These workers own their
 //! capacity, deadlines and durable spool; they never acquire a step permit.
 pub(crate) mod push;
+pub(crate) mod route;
 pub use push::{Ack, Delivery, Disposition, Presentation, Push, StreamHealth};
 #[cfg(test)]
 pub(crate) mod tests;
 
-use crate::{ledger_ui::Outbox, management::SessionScope, mc_relay};
+use crate::{ledger_ui::Outbox, management::SessionScope};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -24,28 +25,28 @@ pub const GLOBAL_CAPACITY: usize = 32;
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub enabled: bool,
+    pub connection_file: Option<PathBuf>,
 }
 
-/// Provides UI access to the scoped route. Production uses the step relay's
-/// cached Session route rather than opening another route identity; tests can
-/// provide a route without daemon credentials.
+/// Provides UI access to the session's scoped provider route. Tests can supply a fake
+/// route without daemon credentials.
 #[async_trait]
-pub trait ScopedRoute: Send + Sync {
-    async fn ui_route(&self, session: &str) -> Result<Arc<dyn mc_relay::Route>, mc_relay::Code>;
-    async fn invalidate(&self, route: &Arc<dyn mc_relay::Route>);
-    /// Records a failed UI call in the session's relay diagnostics and returns its
+pub(crate) trait ScopedRoute: Send + Sync {
+    async fn ui_route(&self, session: &str) -> Result<Arc<dyn route::Route>, route::Code>;
+    async fn invalidate(&self, route: &Arc<dyn route::Route>);
+    /// Records a failed UI call in the route diagnostics and returns its
     /// wire code.
-    fn record(&self, failure: mc_relay::Failure) -> mc_relay::Code;
+    fn record(&self, failure: route::Failure) -> route::Code;
 }
 #[async_trait]
-impl ScopedRoute for mc_relay::Session {
-    async fn invalidate(&self, route: &Arc<dyn mc_relay::Route>) {
+impl ScopedRoute for route::Session {
+    async fn invalidate(&self, route: &Arc<dyn route::Route>) {
         self.invalidate(route).await;
     }
-    fn record(&self, failure: mc_relay::Failure) -> mc_relay::Code {
-        self.diagnostics().record(failure)
+    fn record(&self, failure: route::Failure) -> route::Code {
+        self.record(failure)
     }
-    async fn ui_route(&self, session: &str) -> Result<Arc<dyn mc_relay::Route>, mc_relay::Code> {
+    async fn ui_route(&self, session: &str) -> Result<Arc<dyn route::Route>, route::Code> {
         // Record why a route could not open, as the step path does, before the UI
         // reduces it to its relay code.
         let diagnostics = self.diagnostics();
@@ -92,7 +93,7 @@ impl Workers {
     }
 }
 
-pub struct Session {
+pub(crate) struct Session {
     pub binding: Binding,
     pub workers: Arc<Workers>,
     route: Arc<dyn ScopedRoute>,
@@ -104,11 +105,9 @@ pub struct Session {
 fn failure(code: RelayCode) -> UiError {
     UiError::relay(code, "UI relay request refused")
 }
-fn transport(code: mc_relay::Code, sent: bool) -> UiError {
+fn transport(code: route::Code, sent: bool) -> UiError {
     failure(match code {
-        mc_relay::Code::SessionScopeMissing => RelayCode::ScopeMissing,
-        mc_relay::Code::Aborted if !sent => RelayCode::Cancelled,
-        mc_relay::Code::Deadline if !sent => RelayCode::DeadlineBeforeSend,
+        route::Code::SessionScopeMissing => RelayCode::ScopeMissing,
         _ if sent => RelayCode::OutcomeUnknown,
         _ => RelayCode::ProviderUnavailable,
     })
@@ -128,7 +127,11 @@ fn mutation(op: Operation) -> bool {
 }
 
 impl Session {
-    pub fn new(binding: Binding, route: Arc<dyn ScopedRoute>, workers: Arc<Workers>) -> Arc<Self> {
+    pub(crate) fn new(
+        binding: Binding,
+        route: Arc<dyn ScopedRoute>,
+        workers: Arc<Workers>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             binding,
             route,
@@ -138,7 +141,7 @@ impl Session {
             closed: watch::channel(false).0,
         })
     }
-    pub fn close(&self) {
+    pub(crate) fn close(&self) {
         self.closed.send_replace(true);
     }
     pub fn validate(&self, call: &Call) -> Result<(), UiError> {
@@ -276,7 +279,7 @@ impl Session {
 
     async fn reconcile(
         &self,
-        route: &Arc<dyn mc_relay::Route>,
+        route: &Arc<dyn route::Route>,
         request: &Request,
         deadline: Instant,
     ) -> Result<ResponseEnvelope, UiError> {
@@ -305,7 +308,7 @@ impl Session {
 
     pub(crate) async fn send(
         &self,
-        route: &Arc<dyn mc_relay::Route>,
+        route: &Arc<dyn route::Route>,
         request: &Request,
         deadline: Instant,
     ) -> Result<ResponseEnvelope, UiError> {
@@ -324,13 +327,13 @@ impl Session {
             result = tokio::time::timeout_at(deadline, route.request(bytes)) => {
                 let result=result.map_err(|_|failure(RelayCode::OutcomeUnknown))?;
                 let result = result.map_err(|failure| self.route.record(failure));
-                if result==Err(mc_relay::Code::RelayUnavailable) { self.route.invalidate(route).await; }
+                if result==Err(route::Code::RelayUnavailable) { self.route.invalidate(route).await; }
                 result.map_err(|e|transport(e,true))?
             },
         };
         let (bytes, module) = match result {
-            mc_relay::Reply::Answer(b) => (b, false),
-            mc_relay::Reply::Module(b) => (b, true),
+            route::Reply::Answer(b) => (b, false),
+            route::Reply::Module(b) => (b, true),
         };
         if Instant::now() >= deadline {
             return Err(failure(RelayCode::OutcomeUnknown));

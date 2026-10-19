@@ -182,9 +182,7 @@ class Health(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
         if self.path == "/session":
             if options.get("bridge"):
-                reply = bridge("/bridge/v2/admit", {"plugin_version": "0.1.0", "opencode_version": "1.18.35", "capabilities": {"model_send_gate": True, "tool_gate": True, "observe_hooks": ["event", "chat.message", "tool.execute.after"], "history_transform": False, "magic_context": False, "native_tools": os.environ.get("THALAMUS_NATIVE_TOOLS") == "true"}})
-                if reply["decision"] == "prepare" and options.get("mc_ready"):
-                    reply = bridge("/bridge/v2/magic-context/ready", {"ready": True, "last_failure": None})
+                reply = bridge("/bridge/v2/admit", {"plugin_version": "0.1.0", "opencode_version": "1.18.35", "capabilities": {"model_send_gate": True, "tool_gate": True, "observe_hooks": ["event", "chat.message", "tool.execute.after"], "native_tools": os.environ.get("THALAMUS_NATIVE_TOOLS") == "true"}})
                 assert reply["decision"] == "allow"
             result = {"id": "ses_fake"}
         elif self.path == "/session/ses_fake/abort":

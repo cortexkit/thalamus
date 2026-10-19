@@ -115,8 +115,6 @@ class Module(BaseHTTPRequestHandler):
     calls = []
     modes = {}
     notices = {}
-    # Session id -> Magic Context binding the admission reply hands out (decision "prepare").
-    mc_bindings = {}
     lock = threading.Lock()
 
     def log_message(self, format, *args):
@@ -158,10 +156,8 @@ class Module(BaseHTTPRequestHandler):
             return self._send(200, json.dumps(dict(envelope, decision="allow", padding="x" * 1_048_577)).encode())
         if mode == "http_error":
             return self._send(500, json.dumps(dict(envelope, decision="allow")).encode())
-        if self.path == "/bridge/v2/admit" and body.get("session_id") in Module.mc_bindings:
-            reply = dict(envelope, decision="prepare", magic_context=Module.mc_bindings[body["session_id"]])
-        elif self.path == "/bridge/v2/admit":
-            reply = dict(envelope, decision="allow", magic_context=None)
+        if self.path == "/bridge/v2/admit":
+            reply = dict(envelope, decision="allow")
         elif self.path == "/bridge/v2/observe":
             reply = dict(envelope, accepted=True)
         elif self.path == "/bridge/v2/notice":
@@ -231,8 +227,8 @@ class Scratch:
             "apiKey": "probe-fake-key",
             "models": [{"id": "probe", "name": "Probe", "contextWindow": 32768, "maxTokens": 1024,
                         "input": ["text"], "reasoning": False}]}}}))
-        # As the Pi host writes it when Magic Context owns history: Pi's compaction off, retries off
-        # so a refused step ends the run instead of being re-sent.
+        # Keep automatic compaction off so scripted prompt sequences stay predictable; retries
+        # are off so a refused step ends the run instead of being re-sent.
         (self.agent / "settings.json").write_text(json.dumps({
             "defaultProvider": "probe", "defaultModel": "probe", "steeringMode": "all",
             "compaction": {"enabled": False, "keepRecentTokens": 0}, "retry": {"enabled": False}}))
@@ -355,209 +351,6 @@ def phase_module_absent(scratch, token):
         pi.stop()
 
 
-def phase_compaction_owned(scratch, url, token):
-    """With Magic Context owning history the bridge cancels a manual compaction."""
-    pi = Pi(scratch, "mc", url, token, extra_env={"THALAMUS_MAGIC_CONTEXT_HOST_RUNNER": "/absent/mc-pi-adapter.js"})
-    try:
-        pi.ready()
-        _, settled, reqs, _ = pi.turn("LIVE_BEFORE_COMPACT_BYTES")
-        check("MC_SESSION_SENDS_WHEN_ALLOWED", settled is not None and len(reqs) == 1)
-        admits = module_calls(pi.session_id, "/bridge/v2/admit")
-        check("MC_ADMISSION_DECLARES_COMPACTION_VETO", bool(admits) and admits[0]["body"]["capabilities"]["compaction_veto"] is True)
-        before = provider_requests()
-        compact = pi.rpc.send({"type": "compact"}, timeout=20)
-        time.sleep(0.3)
-        print("MANUAL_COMPACT", json.dumps({k: compact.get(k) for k in ("success", "error")}), flush=True)
-        check("COMPACTION_CANCELLED_WHILE_MC_OWNS_HISTORY", compact.get("success") is False
-              and "cancel" in str(compact.get("error", "")).lower() and provider_requests() == before)
-    finally:
-        pi.stop()
-
-
-# A recording stand-in for Magic Context's Pi adapter (`createPiBridgeAdapter` from
-# `@cortexkit/pi-magic-context/host-runner`), with every method the extension's lane calls. It
-# does NOT run Magic Context's own adapter logic: it serves the bound messages unchanged,
-# records each host fact, usage binding and marker request in records.jsonl, and, when
-# control.json says the view is applied and a cut is wanted, does what Magic Context's Pi marker
-# owner (bridge-marker-pi.ts, the only writer of Pi's compaction entries in a bridged session)
-# does: it reloads the journal through the extension's owner and appends one compaction that
-# keeps the newest user message. `phase_mc_facts`, which loads it, therefore checks the
-# extension's side (facts, material and the journal write) against what real Pi sends and
-# stores, and nothing of Magic Context's own logic.
-MC_STUB = r'''
-import { appendFileSync, readFileSync } from "node:fs";
-import { createHash } from "node:crypto";
-const file = (name) => new URL(name, import.meta.url);
-const record = (entry) => appendFileSync(file("records.jsonl"), JSON.stringify(entry) + "\n");
-const control = () => JSON.parse(readFileSync(file("control.json"), "utf8"));
-const digest = (text) => createHash("sha256").update(text).digest("hex");
-const APPLIED = { last_applied: { compaction_id: "live-view", version: 1, range: { from: 0, to: 1 } }, coverage: { ordinal: 1, end_mid: "live-covered" } };
-export async function createPiBridgeAdapter(options) {
-  if (!options.transport) throw new Error("direct ck-mc connection attempted");
-  let runs = 0;
-  let current;
-  return {
-    systemPrompt(input) {
-      const systemPrompt = input.renderSystemPrompt ? input.renderSystemPrompt() : input.systemPrompt;
-      this.prepared = systemPrompt;
-      this.hostPrompt = input.systemPrompt;
-      record({ kind: "prepared", systemPrompt });
-      return { systemPrompt, force: !input.systemPromptOptions?.sections, skipped: true };
-    },
-    checkSystemPrompt(input) {
-      const exact = input.systemBlocks.filter((text) => text === this.prepared).length;
-      const managed = this.prepared !== undefined && exact === 1;
-      const reason = managed ? undefined : this.prepared === undefined ? "system_prompt_not_prepared" :
-        exact > 1 ? "system_prompt_duplicated" : "system_prompt_modified";
-      record({ kind: "checked", systemBlocks: input.systemBlocks, managed });
-      return {
-        managed, reason,
-        expectedDigest: this.prepared === undefined ? undefined : digest(this.prepared),
-        blockDigests: input.systemBlocks.map(digest),
-      };
-    },
-    clearSystemPrompt() { this.prepared = undefined; },
-    async run(input) {
-      runs++;
-      current = { lineage_id: "live-lineage", request_id: "live-request-" + runs, delivery: "pending", ...(control().applied ? APPLIED : {}) };
-      record({ kind: "run", request_id: current.request_id, ids: input.messages.map((m) => m.id), types: input.messages.map((m) => m.type) });
-      return { kind: "ordinary", receipt: current, messages: input.messages };
-    },
-    receipt: () => current,
-    isFallbackAdmissible: () => ({ admissible: false, reason: "covered_range_changed", detail: "live stand-in" }),
-    completeRequest(id, requestId, response) { record({ kind: "complete", requestId, response }); current = { ...current, delivery: "clean" }; return current; },
-    async recordHostFact(fact) { record({ kind: "fact", fact }); return { accepted: true }; },
-    recordProviderUsage(id, usage) { record({ kind: "usage", inputTokens: usage.inputTokens, model: usage.model, ids: usage.messages.map((m) => m.id) }); },
-    advanceNativeMarker(id, receipt, inputs) {
-      record({ kind: "marker", request_id: receipt.request_id, material: inputs.material ?? null, model: inputs.model, contextWindow: inputs.contextWindow });
-      if (!control().cut) return { kind: "deferred", reason: "no-pending-target" };
-      const snapshot = options.reloadSession(id);
-      const kept = snapshot.readBranchEntries().filter((e) => e.type === "message" && e.message?.role === "user").at(-1);
-      const compactionId = snapshot.appendCompaction("LIVE_MC_SUMMARY of the covered turns", kept.id, 123, { source: "magic-context", lastCompactedOrdinal: 1 }, true);
-      record({ kind: "cut", compactionId, firstKeptEntryId: kept.id });
-      return { kind: "applied", compactionId };
-    },
-    async onSessionDeleted() {},
-    async dispose() {},
-  };
-}
-'''
-
-
-def phase_mc_facts(scratch, url, token):
-    """Host facts, request material and the native marker against what real Pi sends and stores."""
-    stub = scratch.root / "mc-stub"
-    stub.mkdir()
-    (stub / "host-runner.mjs").write_text(MC_STUB)
-    records = stub / "records.jsonl"
-    records.write_text("")
-
-    def control(applied, cut):
-        (stub / "control.json").write_text(json.dumps({"applied": applied, "cut": cut}))
-
-    def recorded(kind, since=0):
-        return [r for r in map(json.loads, records.read_text().splitlines()[since:]) if r["kind"] == kind]
-
-    def line_count():
-        return len(records.read_text().splitlines())
-
-    def sent_system(index):
-        return [m["content"] for m in provider_request(index)["body"]["messages"] if m.get("role") in ("system", "developer")]
-
-    def sent_tools(index):
-        return [{"name": t["function"]["name"], "description": t["function"].get("description", ""),
-                 "inputSchema": t["function"].get("parameters", {})} for t in provider_request(index)["body"].get("tools", [])]
-
-    session = "thalamus-live-mcfacts-%s" % secrets.token_hex(4)
-    paths = {name: str(scratch.root / "mc" / name) for name in ("store", "magic-context.jsonc", "subc.json")}
-    Module.mc_bindings[session] = {
-        "enabled": True, "session": session, "harness": "pi", "serializer_profile": "pi", "observation": "answer",
-        "project_root": str(scratch.work), "host_runner": str(stub / "host-runner.mjs"), "storage_dir": paths["store"],
-        "config_path": paths["magic-context.jsonc"], "subc": {"connection_file": paths["subc.json"]},
-    }
-    control(False, False)
-    pi = Pi(scratch, "mcfacts", url, token, session_id=session,
-            extra_env={"THALAMUS_MAGIC_CONTEXT_HOST_RUNNER": str(stub / "host-runner.mjs")})
-    try:
-        pi.ready()
-        # 1. A tool turn (two provider requests) with no applied view.
-        _, settled, reqs, _ = pi.turn("TOOL_TURN LIVE_MC_COVERED_TURN")
-        check("MC_FACTS_TURN_SERVED", settled is not None and len(reqs) == 2 and not settled.get("aborted"))
-        facts = [r["fact"] for r in recorded("fact")]
-        systems = [f for f in facts if f["kind"] == "system_prompt"]
-        responses = [f for f in facts if f["kind"] == "provider_response"]
-        print("MC_FACTS", json.dumps({"system_prompt": len(systems), "provider_response": [
-            {k: f.get(k) for k in ("requestId", "finishReason", "outcome", "usage", "contextWindow")} for f in responses]}), flush=True)
-        checked = recorded("checked")
-        prepared = recorded("prepared")
-        check("MC_SYSTEM_PREPARED_AND_CHECKED_IS_THE_SENT_SYSTEM", not systems and len(checked) == 2 and len(prepared) == 1
-              and all(c["managed"] and c["systemBlocks"] == sent_system(reqs[i]) for i, c in enumerate(checked))
-              and all(c["systemBlocks"].count(prepared[0]["systemPrompt"]) == 1 for c in checked))
-        check("MC_RESPONSE_FACT_MATCHES_PROVIDER_USAGE", len(responses) == 2
-              and [f["finishReason"] for f in responses] == ["tool_calls", "stop"]
-              and all(f["outcome"] == "success" and f["contextWindow"] == 32768 - 1024 for f in responses)
-              # The mock reports prompt_tokens 11 and completion_tokens 2 with nothing cached.
-              and all(f.get("usage") == {"input": 11, "cacheRead": 0, "cacheWrite": 0, "output": 2} for f in responses)
-              and [f["requestId"] for f in responses] == [r["request_id"] for r in recorded("run")])
-        check("MC_DELIVERY_ACKNOWLEDGED", [c["requestId"] for c in recorded("complete")] == [f["requestId"] for f in responses])
-        check("MC_USAGE_BOUND_TO_SERVED_MESSAGES", [u["inputTokens"] for u in recorded("usage")] == [11, 11])
-        check("MC_MARKER_WAITS_WITHOUT_APPLIED_VIEW", recorded("marker") == [] and recorded("cut") == []
-              and not [e for e in pi.rpc.send({"type": "get_entries"})["data"]["entries"] if e.get("type") == "compaction"])
-        check("MC_NO_TODO_FACT", all(f["kind"] != "todowrite" for f in facts))
-
-        # 2. A provider that reports no usage: the fact carries none and nothing is bound.
-        mark = line_count()
-        _, settled, reqs, _ = pi.turn("NO_USAGE LIVE_MC_ZERO_USAGE")
-        zero = [r["fact"] for r in recorded("fact", mark) if r["fact"]["kind"] == "provider_response"]
-        print("MC_ZERO_USAGE_FACT", json.dumps(zero), flush=True)
-        check("MC_ZERO_USAGE_NEVER_SENT", settled is not None and len(reqs) == 1 and len(zero) == 1
-              and "usage" not in zero[0] and zero[0]["outcome"] == "success" and recorded("usage", mark) == [])
-
-        # 3. An applied covering view: the marker gets the request's exact material and one
-        # complete compaction lands in Pi's journal.
-        control(True, True)
-        mark = line_count()
-        _, settled, reqs, _ = pi.turn("LIVE_MC_CUT_TURN")
-        markers = recorded("marker", mark)
-        cuts = recorded("cut", mark)
-        material = markers[0]["material"] if markers else None
-        print("MC_MARKER", json.dumps({"markers": len(markers), "tools": [t["name"] for t in (material or {}).get("tools", [])],
-                                       "unobserved_tools": (material or {}).get("unobserved_tools"), "cuts": cuts}), flush=True)
-        registered = {"read", "bash", "powershell", "edit", "write", "grep", "find", "ls"}
-        sent = {t["name"] for t in sent_tools(reqs[0])} if reqs else set()
-        check("MC_MATERIAL_IS_THE_SENT_REQUEST", settled is not None and len(reqs) == 1 and len(markers) == 1 and material is not None
-              and material["system"] == sent_system(reqs[0]) and material["tools"] == sent_tools(reqs[0])
-              and markers[0]["model"] == "probe/probe" and markers[0]["contextWindow"] == 32768 - 1024)
-        check("MC_UNOBSERVED_TOOLS_ARE_EXACTLY_THE_UNCOUNTABLE_SENT_ONES", material is not None and material["unobserved_tools"] == []
-              and sent < registered and not (registered - sent) & {t["name"] for t in material["tools"]})
-        compactions = [e for e in pi.rpc.send({"type": "get_entries"})["data"]["entries"] if e.get("type") == "compaction"]
-        print("MC_COMPACTION_ENTRIES", json.dumps(compactions), flush=True)
-        check("MC_MARKER_WRITES_ONE_COMPLETE_ENTRY", len(cuts) == 1 and len(compactions) == 1
-              and compactions[0].get("id") == cuts[0]["compactionId"]
-              and compactions[0].get("summary") == "LIVE_MC_SUMMARY of the covered turns"
-              and compactions[0].get("firstKeptEntryId") == cuts[0]["firstKeptEntryId"]
-              and compactions[0].get("tokensBefore") == 123 and compactions[0].get("fromHook") is True
-              and compactions[0].get("details") == {"source": "magic-context", "lastCompactedOrdinal": 1})
-
-        # 4. The next request is built from Pi's compaction: summary in, covered turns out, and
-        # the bridge binds the compaction instead of refusing the step.
-        control(False, False)
-        mark = line_count()
-        _, settled, reqs, _ = pi.turn("LIVE_MC_AFTER_CUT")
-        wire = json.dumps(provider_request(reqs[0])["body"]["messages"]) if reqs else ""
-        runs = recorded("run", mark)
-        print("MC_AFTER_CUT", json.dumps({"requests": len(reqs), "runs": runs}), flush=True)
-        check("MC_NEXT_REQUEST_CARRIES_THE_CUT", settled is not None and len(reqs) == 1 and not settled.get("aborted")
-              and "LIVE_MC_SUMMARY of the covered turns" in wire and "LIVE_MC_CUT_TURN" in wire
-              and "LIVE_MC_COVERED_TURN" not in wire and "LIVE_MC_ZERO_USAGE" not in wire
-              and len(runs) == 1 and runs[0]["types"][0] == "compaction")
-        stderr = pi.stderr_text()
-        check("MC_FACTS_NO_LANE_FAILURE_REPORTED", "THALAMUS_MODEL_SEND_REFUSED" not in stderr
-              and "THALAMUS_MC_DISPATCH_FAILED" not in stderr and token not in stderr)
-    finally:
-        pi.stop()
-
-
 def phase_main(scratch, url, token, module_server):
     pi = Pi(scratch, "main", url, token, sabotage=True)
     sid = pi.session_id
@@ -569,8 +362,7 @@ def phase_main(scratch, url, token, module_server):
         admit = module_calls(sid, "/bridge/v2/admit")[0]
         print("ADMISSION", json.dumps({k: admit["body"].get(k) for k in ("plugin_version", "pi_version", "capabilities")}), flush=True)
         check("ADMISSION_AUTHENTICATED_WITH_FD_TOKEN", admit["authorized"] and admit["body"].get("pi_version") == PI_VERSION
-              and admit["body"]["capabilities"].get("dispatch_fence") is True
-              and admit["body"]["capabilities"].get("compaction_veto") is False)
+              and admit["body"]["capabilities"].get("dispatch_fence") is True)
 
         # Allowed: one step, gated by both fences with the same step id.
         _, settled, reqs, _ = pi.turn("LIVE_PLAIN_BYTES")
@@ -700,8 +492,6 @@ def main():
         phase_module_absent(scratch, token)
         modules.append(serve(Module))
         url = "http://127.0.0.1:%d" % modules[-1].server_port
-        phase_compaction_owned(scratch, url, token)
-        phase_mc_facts(scratch, url, token)
         phase_main(scratch, url, token, modules[-1])
         print("MODEL_REQUESTS_TOTAL", provider_requests(), flush=True)
     finally:

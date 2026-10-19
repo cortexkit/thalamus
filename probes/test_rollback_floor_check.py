@@ -125,12 +125,18 @@ class RollbackFloorCheck(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertIn("harness_shim: staged 1, not in store (new chain", out)
 
-    # The chains the deployed harness build (38f67de9) reports. The runner namespace is
-    # new, so placing a build that adds it, and rolling back to 38f67de9 after it has
-    # migrated the store, must both pass.
+    # The deployed 38f67de9 harness has no runner namespace. Runner-system storage is v2 of
+    # harness_runner, so the deployed build treats it as an unknown leftover when reopening.
     DEPLOYED_HARNESS = {"harness_ledger": 5, "harness_ui": 1, "harness_user_bridge": 1}
-    # What this build applies: the deployed chains plus the delete, open and runner ones.
-    STAGED_HARNESS = {**DEPLOYED_HARNESS, "harness_delete": 1, "harness_open": 1, "harness_runner": 2}
+    # This build keeps runner-system v2 and leaves the removed user-bridge rows untouched.
+    STAGED_HARNESS = {
+        "harness_ledger": 5,
+        "harness_ui": 1,
+        "harness_delete": 1,
+        "harness_open": 1,
+        "harness_runner": 2,
+        "harness_shim": 1,
+    }
 
     def test_harness_runner_namespace_places_over_the_deployed_build(self) -> None:
         store = self.store(self.DEPLOYED_HARNESS)
@@ -139,6 +145,7 @@ class RollbackFloorCheck(unittest.TestCase):
         code, out = self.run_probe("--staged", staged, "--rollback", rollback, "--store", store)
         self.assertEqual(code, 0, out)
         self.assertIn("harness_runner: staged 2, not in store (new chain, rollback ignores it)", out)
+        self.assertIn("harness_user_bridge: store 1, not applied by staged (leftover, ignored)", out)
 
     def test_deployed_build_still_opens_a_store_the_runner_build_migrated(self) -> None:
         store = self.store(self.STAGED_HARNESS)
@@ -146,6 +153,8 @@ class RollbackFloorCheck(unittest.TestCase):
         code, out = self.run_probe("--staged", deployed, "--store", store)
         self.assertEqual(code, 0, out)
         self.assertIn("harness_runner: store 2, not applied by staged (leftover, ignored)", out)
+        self.assertIn("harness_shim: store 1, not applied by staged (leftover, ignored)", out)
+        self.assertIn("harness_user_bridge: staged 1, not in store (new chain, rollback ignores it)", out)
 
     def test_runner_v1_is_not_a_rollback_for_runner_v2(self) -> None:
         store = self.store({**self.STAGED_HARNESS, "harness_runner": 1})

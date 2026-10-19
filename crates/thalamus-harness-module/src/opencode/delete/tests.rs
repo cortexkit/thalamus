@@ -3,30 +3,24 @@ use std::sync::Mutex as StdMutex;
 
 struct Fake {
     calls: StdMutex<Vec<&'static str>>,
-    mc: Result<StepResult, &'static str>,
     history: Result<StepResult, &'static str>,
 }
 impl Default for Fake {
     fn default() -> Self {
         Self {
             calls: Default::default(),
-            mc: Ok(StepResult::Deleted),
             history: Ok(StepResult::Deleted),
         }
     }
 }
 #[async_trait]
 impl Effects for Fake {
-    async fn mc(&self, _: &StoredSession) -> Result<StepResult, &'static str> {
-        self.calls.lock().unwrap().push("mc");
-        self.mc
-    }
     async fn history(&self, _: &StoredSession) -> Result<StepResult, &'static str> {
         self.calls.lock().unwrap().push("history");
         self.history
     }
 }
-fn stored(mc_active: bool) -> StoredSession {
+fn stored() -> StoredSession {
     StoredSession {
         session: SessionHandle {
             id: SessionId("s".into()),
@@ -36,20 +30,17 @@ fn stored(mc_active: bool) -> StoredSession {
                 harness: HarnessIdentity::Pi,
             },
         },
-        project_root: "/project".into(),
-        scope: None,
         lane: "pi".into(),
-        mc_active,
         path: "/private/pi-sessions/launch-s".into(),
     }
 }
-fn setup(mc: bool) -> (tempfile::TempDir, SharedLedger) {
+fn setup() -> (tempfile::TempDir, SharedLedger) {
     let root = tempfile::tempdir().unwrap();
     let (_, ledger) = crate::tests::open(&root.path().join("ledger.db"));
     {
         let mut l = ledger.lock().unwrap();
         l.enable_session_deletion().unwrap();
-        l.remember_session("owner", &SessionId("s".into()), &Some(stored(mc)))
+        l.remember_session("owner", &SessionId("s".into()), &Some(stored()))
             .unwrap();
         l.begin_session_deletion("owner", &SessionId("s".into()))
             .unwrap();
@@ -67,31 +58,21 @@ async fn run(ledger: &SharedLedger, fake: &Fake) -> Value {
 }
 
 #[tokio::test]
-async fn ordering_stops_host_history_when_mc_fails() {
-    let (_root, ledger) = setup(true);
-    let fake = Fake {
-        mc: Err("mc_delete_failed"),
-        ..Default::default()
-    };
+async fn legacy_provider_state_step_is_not_applicable() {
+    let (_root, ledger) = setup();
+    let fake = Fake::default();
     let reply = run(&ledger, &fake).await;
-    assert_eq!(reply["ok"], false);
-    assert_eq!(
-        reply["steps"],
-        json!([
-            {"step":"mc_state","result":"failed","code":"mc_delete_failed"},
-            {"step":"host_history","result":"not_attempted"},
-            {"step":"module_record","result":"not_attempted"}
-        ])
-    );
-    assert_eq!(*fake.calls.lock().unwrap(), ["mc"]);
+    assert_eq!(reply["ok"], true);
+    assert_eq!(reply["steps"][0]["result"], "not_applicable");
+    assert_eq!(*fake.calls.lock().unwrap(), ["history"]);
 }
 
 #[tokio::test]
 async fn idempotent_repeat_survives_reopening_the_ledger() {
-    let (root, ledger) = setup(true);
+    let (root, ledger) = setup();
     let fake = Fake::default();
     assert_eq!(run(&ledger, &fake).await["ok"], true);
-    assert_eq!(*fake.calls.lock().unwrap(), ["mc", "history"]);
+    assert_eq!(*fake.calls.lock().unwrap(), ["history"]);
     drop(ledger);
     let (_, reopened) = crate::tests::open(&root.path().join("ledger.db"));
     let repeated = run(&reopened, &fake).await;
@@ -101,18 +82,18 @@ async fn idempotent_repeat_survives_reopening_the_ledger() {
         .unwrap()
         .iter()
         .all(|s| s["result"] == "already_gone"));
-    assert_eq!(*fake.calls.lock().unwrap(), ["mc", "history"]);
+    assert_eq!(*fake.calls.lock().unwrap(), ["history"]);
 }
 
 #[tokio::test]
 async fn resume_from_first_incomplete_after_history_failure() {
-    let (root, ledger) = setup(true);
+    let (root, ledger) = setup();
     let broken = Fake {
         history: Err("host_history_failed"),
         ..Default::default()
     };
     let failed = run(&ledger, &broken).await;
-    assert_eq!(failed["steps"][0]["result"], "deleted");
+    assert_eq!(failed["steps"][0]["result"], "not_applicable");
     assert_eq!(failed["steps"][1]["result"], "failed");
     assert_eq!(failed["steps"][2]["result"], "not_attempted");
     drop(ledger);
@@ -125,8 +106,8 @@ async fn resume_from_first_incomplete_after_history_failure() {
 }
 
 #[tokio::test]
-async fn inactive_mc_is_not_applicable_and_missing_history_is_already_gone() {
-    let (_root, ledger) = setup(false);
+async fn missing_host_history_is_already_gone() {
+    let (_root, ledger) = setup();
     let fake = Fake {
         history: Ok(StepResult::AlreadyGone),
         ..Default::default()
@@ -140,7 +121,7 @@ async fn inactive_mc_is_not_applicable_and_missing_history_is_already_gone() {
 
 #[tokio::test]
 async fn module_record_failure_retries_only_module_record() {
-    let (_root, ledger) = setup(true);
+    let (_root, ledger) = setup();
     {
         let mut l = ledger.lock().unwrap();
         l.finish_deletion_step("owner", &SessionId("s".into()), 1)
@@ -165,7 +146,7 @@ async fn module_record_failure_retries_only_module_record() {
 
 #[tokio::test]
 async fn close_failure_prevents_every_external_delete() {
-    let (_root, ledger) = setup(true);
+    let (_root, ledger) = setup();
     let row = ledger
         .lock()
         .unwrap()
@@ -182,7 +163,7 @@ async fn close_failure_prevents_every_external_delete() {
 #[test]
 fn private_state_removal_is_scoped_repeatable_and_includes_database_sidecars() {
     let root = tempfile::tempdir().unwrap();
-    let mut record = stored(false);
+    let mut record = stored();
     record.session.host.harness = HarnessIdentity::Opencode;
     record.session.host.id = HostId("launch-owned".into());
     record.lane = "v1".into();
@@ -226,7 +207,7 @@ fn private_state_removal_is_scoped_repeatable_and_includes_database_sidecars() {
 fn private_state_removal_refuses_a_symlink_instead_of_deleting_its_target() {
     let root = tempfile::tempdir().unwrap();
     let outside = tempfile::tempdir().unwrap();
-    let mut record = stored(false);
+    let mut record = stored();
     record.session.host.id = HostId("launch-link".into());
     record.path = root.path().join("launch-link");
     std::os::unix::fs::symlink(outside.path(), &record.path).unwrap();

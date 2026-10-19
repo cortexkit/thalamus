@@ -45,23 +45,9 @@ pub struct Config {
     #[serde(default = "empty_object")]
     pub providers: Value,
     #[serde(default)]
-    pub magic_context: MagicContextConfig,
-    #[serde(default)]
     pub native_tools: crate::native_tools::Config,
     #[serde(default)]
-    pub mc_relay: crate::mc_relay::Config,
-    #[serde(default)]
     pub mc_ui: crate::mc_ui::Config,
-    #[serde(default)]
-    pub mc_historian: bool,
-    /// Off by default. Like the historian, it takes effect only with
-    /// `magic_context` (which itself requires `mc_relay`).
-    #[serde(default)]
-    pub mc_dreamer: bool,
-    /// Off by default. Bridges enrolled sessions of an OpenCode server the user runs
-    /// himself; it requires `magic_context` and `mc_relay`.
-    #[serde(default)]
-    pub user_bridge: crate::user_bridge::Config,
 }
 
 #[derive(Clone, Deserialize)]
@@ -82,90 +68,8 @@ fn check_plugin(path: &std::path::Path) -> Result<(), Error> {
     Ok(())
 }
 
-#[derive(Clone, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct MagicContextConfig {
-    pub enabled: bool,
-    pub host_runner: Option<PathBuf>,
-    pub project_root: Option<PathBuf>,
-    pub connection_file: Option<PathBuf>,
-    pub storage_dir: Option<PathBuf>,
-    pub config_path: Option<PathBuf>,
-}
-
-impl MagicContextConfig {
-    pub(crate) fn launch(&self) -> Result<Option<host::MagicContextLaunch>, Error> {
-        if !self.enabled {
-            return Ok(None);
-        }
-        let path = |value: &Option<PathBuf>| -> Result<PathBuf, Error> {
-            let path = value.as_ref().ok_or("Magic Context launch path missing")?;
-            if !path.is_absolute() {
-                return Err("Magic Context launch paths must be absolute".into());
-            }
-            Ok(path.clone())
-        };
-        let launch = host::MagicContextLaunch {
-            host_runner: path(&self.host_runner)?,
-            project_root: path(&self.project_root)?,
-            connection_file: path(&self.connection_file)?,
-            storage_dir: path(&self.storage_dir)?,
-            config_path: path(&self.config_path)?,
-        };
-        std::fs::read(&launch.host_runner)?;
-        Ok(Some(launch))
-    }
-}
 fn empty_object() -> Value {
     json!({})
-}
-
-#[cfg(test)]
-mod relay_config_tests {
-    #[test]
-    fn mc_lane_requires_relay_before_launch_or_plugin_read() {
-        let config: super::Config = serde_json::from_value(serde_json::json!({
-            "executable":"/does-not-exist/opencode", "plugin":"/does-not-exist/plugin.mjs",
-            "magic_context":{"enabled":true}
-        }))
-        .unwrap();
-        assert_eq!(
-            config.check().unwrap_err().to_string(),
-            "mc_lane_requires_relay"
-        );
-    }
-    #[test]
-    fn pi_mc_lane_requires_relay_before_extension_read() {
-        let pi = |relay: bool| -> super::Config {
-            serde_json::from_value(serde_json::json!({
-                "pi":{"executable":"/does-not-exist/pi","node":"/does-not-exist/node",
-                    "extension":"/does-not-exist/index.mjs","agent_dir_root":"/does-not-exist/agents",
-                    "provider":"probe","model":"probe","models":{},
-                    "mc_lane":{"enabled":true,"host_runner":"/does-not-exist/host-runner.js",
-                        "connection_file":"/does-not-exist/subc.json","storage_dir":"/does-not-exist/mc",
-                        "config_path":"/does-not-exist/mc.jsonc"}},
-                "mc_relay":{"enabled":relay,"connection_file":"/does-not-exist/subc.json"}
-            }))
-            .unwrap()
-        };
-        assert_eq!(
-            pi(false).check().unwrap_err().to_string(),
-            "mc_lane_requires_relay",
-            "the Pi lane passed its check with the relay off"
-        );
-        // With the relay on, the lane passes its own check and start-up goes on to read the
-        // extension, which this configuration names but does not provide.
-        assert_ne!(
-            pi(true).check().unwrap_err().to_string(),
-            "mc_lane_requires_relay"
-        );
-        let mut relative = pi(true);
-        relative.pi.as_mut().unwrap().mc_lane.storage_dir = Some("mc".into());
-        assert_eq!(
-            relative.check().unwrap_err().to_string(),
-            "Pi mc_lane paths must be set and absolute"
-        );
-    }
 }
 
 impl Config {
@@ -184,24 +88,14 @@ impl Config {
         if self.allowed_roots.iter().any(|root| !root.is_absolute()) {
             return Err("allowed_roots must be absolute".into());
         }
-        if self.magic_context.enabled
-            && self.opencode2.is_none()
-            && !self.executable.as_os_str().is_empty()
-            && !self.mc_relay.enabled
+        if self.mc_ui.enabled
+            && !self
+                .mc_ui
+                .connection_file
+                .as_ref()
+                .is_some_and(|path| path.is_absolute())
         {
-            return Err("mc_lane_requires_relay".into());
-        }
-        if let Some(pi) = &self.pi {
-            pi.mc_lane.check(self.mc_relay.enabled)?;
-        }
-        if self.mc_ui.enabled && !self.mc_relay.enabled {
-            return Err("mc_ui_requires_relay".into());
-        }
-        if self.user_bridge.enabled && !self.magic_context.enabled {
-            return Err("user_bridge_requires_mc_lane".into());
-        }
-        if self.user_bridge.enabled && !self.mc_relay.enabled {
-            return Err("user_bridge_requires_relay".into());
+            return Err("mc_ui_connection_file_must_be_absolute".into());
         }
         if !self.providers.is_object()
             || self
@@ -227,7 +121,6 @@ impl Config {
             && self.opencode2.is_none()
             && self.pi.is_none()
             && self.claude_code.is_none()
-            && !self.user_bridge.enabled
         {
             return Err("no harness configured".into());
         }
@@ -312,7 +205,6 @@ pub struct Manager {
     callers: Mutex<BTreeMap<String, Slot>>,
     native_provider: Option<Arc<dyn crate::native_tools::Provider>>,
     claude: Option<crate::claude::Manager>,
-    user: Option<crate::user_bridge::UserBridge>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -341,7 +233,6 @@ pub struct OpenOptions<'a> {
     pub bootstrap: Option<&'a crate::management::Bootstrap>,
     pub harness: crate::management::OpenHarness,
     pub native: Option<&'a NativeSessionId>,
-    pub requires_magic_context: bool,
     pub scope: Option<&'a crate::management::SessionScope>,
     pub project_root: Option<&'a std::path::Path>,
     pub model: Option<&'a crate::management::OpenModel>,
@@ -484,19 +375,6 @@ impl Manager {
             None
         };
         health.native_tools_configured(config.native_tools.enabled);
-        let pi_lane = config.pi.as_ref().map(|pi| &pi.mc_lane);
-        health.magic_context_configured(
-            (config.magic_context.enabled
-                && config.opencode2.is_none()
-                && !config.executable.as_os_str().is_empty())
-                || pi_lane.is_some_and(|lane| lane.enabled),
-            config
-                .magic_context
-                .config_path
-                .as_ref()
-                .or(pi_lane.and_then(|lane| lane.config_path.as_ref()))
-                .is_some_and(|p| p.is_absolute()),
-        );
         let claude = config
             .claude_code
             .clone()
@@ -510,48 +388,10 @@ impl Manager {
                 )
             })
             .transpose()?;
-        let historian = if config.mc_historian && config.magic_context.enabled {
-            Some(crate::mc_historian::Journal::open(
-                store.clone().ok_or("mc_historian_store_unavailable")?,
-            )?)
-        } else {
-            None
-        };
-        let dreamer = if config.mc_dreamer && config.magic_context.enabled {
-            Some(crate::mc_dreamer::Journal::open(
-                store.clone().ok_or("mc_dreamer_store_unavailable")?,
-            )?)
-        } else {
-            None
-        };
-        let user_store = if config.user_bridge.enabled {
-            Some(store.clone().ok_or("user_bridge_store_unavailable")?)
-        } else {
-            None
-        };
-        let bridge = Bridge::with_claimants(
-            health.clone(),
-            &config.mc_relay,
-            &config.mc_ui,
-            store,
-            historian,
-            dreamer,
-        )?;
-        let user = user_store
-            .map(|store| {
-                crate::user_bridge::UserBridge::start(
-                    &config.magic_context,
-                    &root,
-                    store,
-                    &bridge,
-                    None,
-                )
-            })
-            .transpose()?;
+        let bridge = Bridge::with_mc_ui(health.clone(), &config.mc_ui, store)?;
         Ok(Self {
             open_locks: Mutex::new(BTreeMap::new()),
             session_events,
-            user,
             claude,
             config,
             root,
@@ -576,36 +416,29 @@ impl Manager {
         &self,
         caller: &str,
         native: Option<&NativeSessionId>,
-        requires_magic_context: bool,
     ) -> Result<SessionHandle, Refusal> {
-        self.open_with_scope(caller, native, requires_magic_context, None)
-            .await
+        self.open_with_scope(caller, native, None).await
     }
     pub async fn open_with_scope(
         &self,
         caller: &str,
         native: Option<&NativeSessionId>,
-        requires_magic_context: bool,
         scope: Option<&crate::management::SessionScope>,
     ) -> Result<SessionHandle, Refusal> {
         self.open_session(
             caller,
             OpenOptions {
                 native,
-                requires_magic_context,
                 scope,
                 ..OpenOptions::default()
             },
         )
         .await
     }
-    /// Legacy lane roots remain authorization boundaries when no allowed roots are listed.
+    /// Configured project roots remain authorization boundaries when no allowed roots are listed.
     fn configured_roots(&self) -> Vec<(crate::management::RootSource, &std::path::Path)> {
         use crate::management::RootSource;
         let mut roots = Vec::new();
-        if let Some(root) = &self.config.magic_context.project_root {
-            roots.push((RootSource::MagicContext, root.as_path()));
-        }
         if let Some(root) = &self.config.native_tools.project_root {
             roots.push((RootSource::NativeTools, root.as_path()));
         }
@@ -676,10 +509,7 @@ impl Manager {
                     &session.id,
                     &Some(delete::StoredSession {
                         session: session.clone(),
-                        project_root: options.project_root.unwrap_or(&self.root).to_owned(),
-                        scope: options.scope.cloned(),
                         lane: "claude_code".into(),
-                        mc_active: false,
                         path: PathBuf::new(),
                     }),
                 )
@@ -696,7 +526,6 @@ impl Manager {
             bootstrap,
             harness,
             native,
-            requires_magic_context,
             scope,
             project_root,
             model,
@@ -712,42 +541,6 @@ impl Manager {
             return Err(Refusal::NoAdapter);
         }
         let pi = harness == crate::management::OpenHarness::Pi;
-        let pi_lane = self
-            .config
-            .pi
-            .as_ref()
-            .map(|config| &config.mc_lane)
-            .filter(|lane| pi && lane.enabled);
-        if requires_magic_context
-            && if pi {
-                pi_lane.is_none()
-            } else {
-                self.config.opencode2.is_some() || !self.config.magic_context.enabled
-            }
-        {
-            return Err(Refusal::UnsupportedPolicy);
-        }
-        let magic_context = if let Some(lane) = pi_lane {
-            // Pi's Magic Context binding names the session's own project root.
-            let project = project_root.ok_or(Refusal::UnsupportedPolicy)?;
-            lane.launch(project).map_err(|_| {
-                self.health
-                    .magic_context_failure("magic_context_launch_config_invalid");
-                Refusal::UnsupportedPolicy
-            })?
-        } else if pi || self.config.opencode2.is_some() {
-            None
-        } else {
-            let mut config = self.config.magic_context.clone();
-            if let Some(root) = project_root {
-                config.project_root = Some(root.to_owned());
-            }
-            config.launch().map_err(|_| {
-                self.health
-                    .magic_context_failure("magic_context_launch_config_invalid");
-                Refusal::UnsupportedPolicy
-            })?
-        };
         let slot = self.slot(caller).await;
         let mut live = slot.lock().await;
         if let Some(claude) = &self.claude {
@@ -846,24 +639,18 @@ impl Manager {
         }
         let launch = self
             .bridge
-            .launch_with_lanes(magic_context.clone(), native_tools)
+            .launch_with_native_tools(native_tools)
             .map_err(|_| Refusal::HostUnavailable)?;
         launch.set_runner_session(runner_session_ref);
         launch.require_scope(self.config.native_tools.enabled && scope.is_none());
-        if self.config.mc_relay.enabled {
-            // The UI relay must share the step relay's exact binding, so both use one
-            // root, scope and harness.
-            let root = project_root
-                .or_else(|| magic_context.as_ref().map(|mc| mc.project_root.as_path()))
-                .unwrap_or(&self.root)
-                .to_path_buf();
+        if self.config.mc_ui.enabled {
+            let root = project_root.unwrap_or(&self.root).to_path_buf();
             let harness: String = if pi { "pi" } else { "opencode" }.into();
-            let relay = self
+            let route = self
                 .bridge
-                .mc_relay_session(scope.cloned(), root.clone(), harness.clone());
-            self.health.mc_relay_for(caller, &relay.diagnostics());
+                .ui_route_session(scope.cloned(), root.clone(), harness.clone());
             launch.ui_scope(scope.cloned(), root.clone(), harness.clone());
-            launch.relay_scope(relay);
+            launch.ui_route(route);
         }
         if pi {
             launch.select(Lane::Pi, self.ledger.clone());
@@ -895,7 +682,6 @@ impl Manager {
                 model,
                 &self.bridge.url,
                 &launch,
-                magic_context.as_ref(),
                 bootstrap,
             )
             .await
@@ -1027,15 +813,12 @@ impl Manager {
                     }
                     providers
                 },
-                magic_context: magic_context.clone(),
                 native_tools: offered,
                 mc_ui: self.config.mc_ui.enabled,
-                mc_dreamer: self.config.mc_dreamer && self.config.magic_context.enabled,
                 disabled_builtins: Vec::new(),
-                own_compaction: false,
             };
             let result = host::start_managed(host_config, bridge_config).await;
-            let mut host = match result {
+            let host = match result {
                 Ok(host) => host,
                 Err(error) => {
                     self.bridge.revoke(&launch);
@@ -1055,14 +838,6 @@ impl Manager {
                 host::HostLane::V1 => Lane::V1,
                 host::HostLane::V2 => Lane::V2,
             };
-            if lane == Lane::V2
-                && self.config.magic_context.enabled
-                && self.config.opencode2.is_none()
-            {
-                self.bridge.revoke(&launch);
-                let _ = host.shutdown().await;
-                return Err(Refusal::UnsupportedPolicy);
-            }
             launch.select(lane, self.ledger.clone());
             let endpoint = runner::ServerEndpoint {
                 base_url: host.endpoint().base_url.clone(),
@@ -1141,10 +916,7 @@ impl Manager {
             Ok(session) => {
                 let stored = delete::StoredSession {
                     session: session.clone(),
-                    project_root: project_root.unwrap_or(&self.root).to_owned(),
-                    scope: scope.cloned(),
                     lane: lane.name().into(),
-                    mc_active: magic_context.is_some(),
                     path: if lane == Lane::Pi {
                         self.root.join("pi-sessions").join(&name)
                     } else {
@@ -1263,7 +1035,7 @@ impl Manager {
                     native_unreachable,
                     last_read_status: None,
                 });
-                self.health.session_for(caller, json!({"harness":harness,"lane":lane.name(),"version":lane.version(),"turn_end_quality":turn_end_quality,"magic_context":lane == Lane::V1 && self.config.magic_context.enabled,"magic_context_reason":if lane == Lane::V1 { None } else { Some("magic_context_adapter_unavailable") },"native_tools":offered,"native_tools_reason":if pi { Some(crate::pi::NATIVE_TOOLS_UNAVAILABLE) } else { None }}));
+                self.health.session_for(caller, json!({"harness":harness,"lane":lane.name(),"version":lane.version(),"turn_end_quality":turn_end_quality,"native_tools":offered,"native_tools_reason":if pi { Some(crate::pi::NATIVE_TOOLS_UNAVAILABLE) } else { None }}));
                 Ok(session)
             }
             Err(error) => {
@@ -1528,25 +1300,7 @@ impl Manager {
                 0
             }
     }
-    /// Runs a user-session management operation. `principal` is the daemon-stamped
-    /// caller identity from the route binding, never one claimed in the request.
-    pub fn user_session(
-        &self,
-        principal: Option<&subc_protocol::Principal>,
-        op: crate::user_bridge::Op,
-    ) -> Value {
-        if !crate::user_bridge::permitted(principal) {
-            return json!({"ok":false,"error":"caller_not_permitted"});
-        }
-        match &self.user {
-            Some(user) => user.dispatch(&self.bridge, principal, op),
-            None => json!({"ok":false,"error":"user_bridge_disabled"}),
-        }
-    }
     pub async fn shutdown(&self) {
-        if let Some(user) = &self.user {
-            user.shutdown();
-        }
         if let Some(claude) = &self.claude {
             claude.shutdown().await;
         }
@@ -1558,14 +1312,6 @@ impl Manager {
                 let _ = live.host.shutdown().await;
             }
         }
-    }
-    pub async fn magic_context_admitted(&self) -> bool {
-        self.config.magic_context.enabled
-            && self
-                .sessions()
-                .await
-                .iter()
-                .any(|s| s.harness == HarnessIdentity::Opencode && s.lane == "v1")
     }
     /// Admitted sessions for `harness.describe`. Like `admitted_count`, a slot that is busy
     /// (for example mid-open) is skipped rather than making describe wait for a host.
@@ -1694,9 +1440,9 @@ pub fn describe() -> Value {
         "queue":"emulated","start_turn_idle":true,"interrupt":true,"transcript_pages":false,
         "turn_end_quality":"weak","system_notice":"emulated","ui_notice":false,
         "hooks":{"gate":["experimental.chat.messages.transform","tool.execute.before"],"observe":["event","chat.message","tool.execute.after"]},
-        "history_transform":false,"magic_context":false,"native_tools":false,
+        "native_tools":false,
         "tools":"unverified","replaces_builtins":"unverified","tool_loading":"unverified",
-        "wire_only":["history_transform"],"emulated_history":"not_used"
+        "emulated_history":"not_used"
     },"limits":{"sessions_per_caller":1,"cross_launch_resume":false,"managed_history":false}})
 }
 pub fn descriptions() -> Vec<Value> {

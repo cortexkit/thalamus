@@ -89,30 +89,14 @@ pub struct BridgeLaunch {
     pub token: String,
     /// Provider configuration is supplied by the module, never inherited from the operator.
     pub providers: serde_json::Value,
-    pub magic_context: Option<MagicContextLaunch>,
     pub native_tools: bool,
     /// Enables the Magic Context screens: the bridge's own command and action channel in the
     /// server plugin, plus a second plugin that OpenCode 1.x loads into its terminal UI to
     /// draw the sidebar and dialogs.
     pub mc_ui: bool,
-    /// Registers the Magic Context dreamer's task tool and hidden child agent in the
-    /// OpenCode 1 server plugin. The tool is hidden from every other agent.
-    pub mc_dreamer: bool,
     /// OpenCode 2 built-in plugin ids to remove, such as `opencode.tool.shell`, for built-ins a
     /// module tool replaces under another name. Must be empty on V1, which has no such switch.
     pub disabled_builtins: Vec<String>,
-    /// Set when Magic Context owns history: on V2 the host then writes `compaction.auto=false`
-    /// so OpenCode's own summarizer never compacts behind the owner's back.
-    pub own_compaction: bool,
-}
-
-#[derive(Clone, Debug, serde::Serialize)]
-pub struct MagicContextLaunch {
-    pub host_runner: PathBuf,
-    pub project_root: PathBuf,
-    pub connection_file: PathBuf,
-    pub storage_dir: PathBuf,
-    pub config_path: PathBuf,
 }
 
 #[derive(Debug)]
@@ -328,23 +312,6 @@ async fn start_managed_within(
     budget: Duration,
 ) -> Result<HostHandle, HostError> {
     let deadline = tokio::time::Instant::now() + budget;
-    if let Some(mc) = &bridge.magic_context {
-        if [
-            &mc.host_runner,
-            &mc.project_root,
-            &mc.connection_file,
-            &mc.storage_dir,
-            &mc.config_path,
-        ]
-        .iter()
-        .any(|path| !path.is_absolute())
-        {
-            return Err(HostError::Worker(
-                "Magic Context launch paths must be absolute".into(),
-            ));
-        }
-        fs::read(&mc.host_runner)?;
-    }
     let probed = probe_version(&config, deadline).await?;
     validate_bridge(&bridge, probed.lane)?;
     let plugin = fs::canonicalize(&bridge.plugin)?;
@@ -798,31 +765,21 @@ fn launch_settings(
         }
     }
     let mut options = serde_json::Map::new();
-    if lane == HostLane::V1 {
-        if launch.mc_ui {
-            options.insert("mcUi".into(), true.into());
-        }
-        if launch.mc_dreamer {
-            options.insert("mcDreamer".into(), true.into());
-        }
+    if lane == HostLane::V1 && launch.mc_ui {
+        options.insert("mcUi".into(), true.into());
     }
     settings["plugin"] = if options.is_empty() {
         serde_json::json!([file_uri(&plugin)?])
     } else {
         serde_json::json!([[file_uri(&plugin)?, options]])
     };
-    if lane == HostLane::V2 {
-        if launch.own_compaction {
-            settings["compaction"] = serde_json::json!({"auto": false});
-        }
-        if !launch.disabled_builtins.is_empty() {
-            let removals: Vec<String> = launch
-                .disabled_builtins
-                .iter()
-                .map(|id| format!("-{id}"))
-                .collect();
-            settings["plugins"] = serde_json::json!(removals);
-        }
+    if lane == HostLane::V2 && !launch.disabled_builtins.is_empty() {
+        let removals: Vec<String> = launch
+            .disabled_builtins
+            .iter()
+            .map(|id| format!("-{id}"))
+            .collect();
+        settings["plugins"] = serde_json::json!(removals);
     }
     Ok(settings)
 }
@@ -952,14 +909,12 @@ fn prepare_spawn_inner(
             .stderr(stderr)
             .process_group(0);
         // SUBC_* identifies the daemon-supervised harness module, not its OpenCode child.
-        // Remove that identity so Magic Context opens an independent direct-client route.
+        // Remove that identity so the private server has no daemon credentials.
         // Inherited OpenCode settings and provider keys must not affect this private server.
         // Replacing HOME/XDG keeps user plugins, configuration and sessions out of its state.
         for (key, _) in std::env::vars_os() {
             if key.to_string_lossy().starts_with("OPENCODE_")
                 || key.to_string_lossy().starts_with("SUBC_")
-                || key.to_string_lossy().starts_with("MAGIC_CONTEXT_")
-                || key.to_string_lossy().starts_with("THALAMUS_MAGIC_CONTEXT_")
                 || key.to_string_lossy().starts_with("THALAMUS_BRIDGE_")
                 || key == "THALAMUS_NATIVE_TOOLS"
                 || key == "THALAMUS_OPENCODE_VERSION"
@@ -1017,12 +972,6 @@ fn prepare_spawn_inner(
             }
             if launch.native_tools {
                 command.env("THALAMUS_NATIVE_TOOLS", "true");
-            }
-            if let Some(mc) = &launch.magic_context {
-                command
-                    .env("THALAMUS_MAGIC_CONTEXT_HOST_RUNNER", &mc.host_runner)
-                    .env("MAGIC_CONTEXT_STORAGE_DIR", &mc.storage_dir)
-                    .env("MAGIC_CONTEXT_CONFIG_PATH", &mc.config_path);
             }
         }
         // OpenCode cannot inherit our temporary listening socket, so release its chosen port

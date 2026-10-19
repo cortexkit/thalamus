@@ -34,7 +34,7 @@ test("the entry is a single default {id, setup} object and registers every hook"
   const host = fakeHostV2();
   // OpenCode 2 calls a value returned from setup as a cleanup function on unload.
   assert.equal(await entry.setup(host.ctx), undefined);
-  assert.deepEqual([...host.registered.session.keys()].sort(), ["compaction", "context", "prompt"]);
+  assert.deepEqual([...host.registered.session.keys()].sort(), ["context", "prompt"]);
   assert.deepEqual([...host.registered.tool.keys()].sort(), ["execute.after", "execute.before"]);
   assert.equal(host.transforms.length, 0, "no native tools without the launch flag");
 });
@@ -58,7 +58,7 @@ test("session creation admits with the frozen 2.x values before a prompt and lat
   assert.equal(admission.body.opencode_version, "2.0.26");
   assert.deepEqual(admission.body.capabilities, {
     model_send_gate: true, tool_gate: true, observe_hooks: ["session.prompt", "tool.execute.after"],
-    history_transform: false, magic_context: false, native_tools: false,
+    native_tools: false,
   });
   for (const request of module.requests) {
     assert.equal(request.headers.authorization, "Bearer private-test-token");
@@ -124,10 +124,9 @@ const failureModes = [
   } },
   { name: "admission deny", decide: (req) => req.url === "/bridge/v2/admit" ? { decision: "deny" } : {}, noHook: true },
   { name: "hook deny", decide: (req) => req.url === "/bridge/v2/hook" ? { decision: "deny" } : {} },
-  { name: "Magic Context binding on a host without its adapter", noHook: true,
-    decide: (req, _res, body) => req.url === "/bridge/v2/admit" ? { decision: "prepare", magic_context: { enabled: true, session: body.session_id, harness: "opencode" } } : {} },
+  { name: "unsupported prepare admission", noHook: true,
+    decide: (req) => req.url === "/bridge/v2/admit" ? { decision: "prepare" } : {} },
   { name: "malformed admission", decide: (req) => req.url === "/bridge/v2/admit" ? { request_id: "wrong" } : {}, noHook: true },
-  { name: "admission with a binding on allow", decide: (req) => req.url === "/bridge/v2/admit" ? { magic_context: {} } : {}, noHook: true },
   ...[{ decision: "unknown" }, { decision: true }, { request_id: "wrong" }, { protocol_version: 1 }].map((reply) => ({
     name: `malformed hook reply ${JSON.stringify(reply)}`, decide: (req) => req.url === "/bridge/v2/hook" ? reply : {},
   })),
@@ -211,19 +210,6 @@ test("every failure refuses the tool call from execute.before and leaves its inp
   }
 });
 
-test("compaction is refused while Magic Context owns history and left to the host otherwise", async (t) => {
-  const module = await moduleFor(t);
-  const owned = await plugin({ ...envV2(module.url), THALAMUS_MAGIC_CONTEXT_HOST_RUNNER: "/pin/mc/host-runner.js" }, { bootstrap: false });
-  const event = { ...contextEvent(), result: undefined };
-  await assert.rejects(owned.host.session("compaction", event), { ...modelRefusal, reason: "magic_context_owns_history" });
-  assert.equal(event.result, undefined, "a refused compaction must not supply a summary");
-  // A launch with invalid settings still knows Magic Context owns history.
-  const broken = await plugin({ THALAMUS_MAGIC_CONTEXT_HOST_RUNNER: "/pin/mc/host-runner.js" });
-  await assert.rejects(broken.host.session("compaction", { ...contextEvent() }), modelRefusal);
-  const plain = await plugin(envV2(module.url), { bootstrap: false });
-  assert.equal(await plain.host.session("compaction", { ...contextEvent() }), undefined);
-  assert.equal(module.requests.length, 0);
-});
 
 test("observations are fire-and-forget, snapshot the event and report overflow", async (t) => {
   let release;

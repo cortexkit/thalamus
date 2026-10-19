@@ -253,7 +253,7 @@ class Scratch:
             "apiKey": "probe-fake-key",
             "models": [{"id": "probe", "name": "Probe", "contextWindow": 32768, "maxTokens": 1024,
                         "input": ["text"], "reasoning": False}]}}}))
-        # Magic Context owns history in the target setup, so Pi's own compaction is off; retries
+        # Keep automatic compaction off so scripted prompt sequences stay predictable; retries
         # are off so a scripted failure ends the run instead of re-sending.
         (self.agent / "settings.json").write_text(json.dumps({
             "defaultProvider": "probe", "defaultModel": "probe",
@@ -792,14 +792,13 @@ EXPECTED_API = {
            "getActiveTools", "getAllTools"},
     "ctx": {"abort", "isIdle", "getSystemPrompt"},
     "ui": {"notify", "custom", "setStatus", "setFooter"},
-    "sessionManager": {"getSessionId", "getSessionFile", "getBranch", "getLeafId", "getEntries", "appendCompaction"},
+    "sessionManager": {"getSessionId", "getSessionFile", "getBranch", "getLeafId", "getEntries"},
 }
 
 
 def extension_surface_checks(scratch):
-    """The extension API members the bridge calls exist, and `context` messages are exactly the
-    selected branch's projection (the premise `bindEntries` in pi-extension/thalamus/magic-context.mjs
-    uses to tie each message to its journal entry)."""
+    """Verify Pi's Thalamus extension APIs exist and its context messages match, in order, the
+    messages, custom messages and branch summaries yielded by Pi's selected session branch."""
     log = scratch.ext_entries()
     surfaces = [e["api_surface"] for e in log if e["kind"] == "context" and e["ext"] == "main"]
     surfaces += [e for e in log if e["kind"] == "api_surface"]

@@ -95,18 +95,9 @@ pub(crate) fn manifest_declaring(
                     kind: ManagementOperationKind::Mutate,
                     description: None,
                 },
-                ManagementOperation {
-                    name: "harness.user_session.enroll".into(), kind: ManagementOperationKind::Mutate, description: None,
-                },
-                ManagementOperation {
-                    name: "harness.user_session.unenroll".into(), kind: ManagementOperationKind::Mutate, description: None,
-                },
-                ManagementOperation {
-                    name: "harness.user_session.list".into(), kind: ManagementOperationKind::Query, description: None,
-                },
             ],
             // The supervisor supplies THALAMUS_HARNESS_CONFIG with these module-owned launch settings.
-            config_schema: serde_json::json!({"type":"object","properties":{"allowed_roots":{"type":"array","items":{"type":"string"},"default":[]},"session_events":{"type":"boolean","default":false},"executable":{"type":"string"},"plugin":{"type":"string"},"providers":{"type":"object"},"opencode_rows":{"type":"object","properties":{"database":{"type":"string"},"server_url":{"type":"string"},"busy_timeout_ms":{"type":"integer","minimum":0}},"required":["database","server_url"],"additionalProperties":false},"native_tools":{"type":"object","properties":{"enabled":{"type":"boolean","default":false},"connection_file":{"type":"string"},"project_root":{"type":"string"}},"additionalProperties":false},"magic_context":{"type":"object","properties":{"enabled":{"type":"boolean","default":false},"host_runner":{"type":"string"},"project_root":{"type":"string"},"connection_file":{"type":"string"},"storage_dir":{"type":"string"},"config_path":{"type":"string"}},"additionalProperties":false}},"required":["executable","plugin"],"additionalProperties":false}),
+            config_schema: serde_json::json!({"type":"object","properties":{"allowed_roots":{"type":"array","items":{"type":"string"},"default":[]},"session_events":{"type":"boolean","default":false},"executable":{"type":"string"},"plugin":{"type":"string"},"providers":{"type":"object"},"opencode_rows":{"type":"object","properties":{"database":{"type":"string"},"server_url":{"type":"string"},"busy_timeout_ms":{"type":"integer","minimum":0}},"required":["database","server_url"],"additionalProperties":false},"native_tools":{"type":"object","properties":{"enabled":{"type":"boolean","default":false},"connection_file":{"type":"string"},"project_root":{"type":"string"}},"additionalProperties":false},"mc_ui":{"type":"object","properties":{"enabled":{"type":"boolean","default":false},"connection_file":{"type":"string"}},"additionalProperties":false}},"required":["executable","plugin"],"additionalProperties":false}),
             observability: vec![],
             identity_scope: vec![IdentityScope::Project, IdentityScope::Session],
             concurrency: Concurrency::ModuleManaged,
@@ -594,8 +585,6 @@ async fn serve_with_participant<R: AsyncRead + Unpin>(
                         if let Some(manager) = manager.as_ref() {
                             description["admitted_adapters"] =
                                 serde_json::json!(manager.admitted_count().await);
-                            description["adapters"][0]["capabilities"]["magic_context"] =
-                                serde_json::json!(manager.magic_context_admitted().await);
                             description["sessions"] = serde_json::json!(manager.sessions().await);
                         }
                         let (status, reason, metrics) = worker_health.report();

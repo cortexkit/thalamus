@@ -174,7 +174,7 @@ for (const invalid of [
   });
 }
 
-test("v1 entry exports only one plugin and loads with missing launch settings", async () => {
+test("v1 entry exports one plugin and captures system prompts before admission", async () => {
   const entry = await import("../index.mjs");
   assert.deepEqual(Object.keys(entry), ["default"]);
   const hooks = await thalamus({});
@@ -183,7 +183,7 @@ test("v1 entry exports only one plugin and loads with missing launch settings", 
   assert.equal(typeof hooks["experimental.chat.system.transform"], "function");
   const output = { system: ["host system"] };
   await hooks["experimental.chat.system.transform"]({ sessionID: "ses_missing" }, output);
-  assert.deepEqual(output.system, ["host system"], "disabled host-fact hook changed the prompt");
+  assert.deepEqual(output.system, ["host system"], "capturing before admission changed the host prompt");
 });
 
 for (const reply of [

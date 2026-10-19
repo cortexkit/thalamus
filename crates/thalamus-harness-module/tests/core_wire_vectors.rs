@@ -245,13 +245,8 @@ fn fake_config(root: &Path) -> Config {
         executable,
         plugin,
         providers: json!({}),
-        magic_context: Default::default(),
         native_tools: Default::default(),
-        mc_relay: Default::default(),
         mc_ui: Default::default(),
-        mc_historian: false,
-        mc_dreamer: false,
-        user_bridge: Default::default(),
     }
 }
 /// Stops the manager's private hosts even when an assertion fails first. A separate runtime
@@ -617,16 +612,9 @@ async fn open_refusal_vectors_are_the_module_reply_bytes() {
     }
     bare.stop().await;
 
-    // Magic Context's legacy root is also an allowed-root boundary. The root
-    // check runs before any host launch, so the launch paths need not exist.
+    // With no configured roots the open fails before any host is launched.
     let mut config = fake_config(&root.0);
-    config.magic_context.enabled = true;
     config.allowed_roots.clear();
-    config.magic_context.project_root = Some("/configured/project".into());
-    // The MC lane only runs through the relay, so the config must enable it. The open is
-    // refused before any launch, so the relay never connects to this file.
-    config.mc_relay.enabled = true;
-    config.mc_relay.connection_file = Some(root.0.join("unused-connection.json"));
     let shared = ledger("vectors-live");
     let live = Stopping(manager(&root.0, config, shared.clone()));
     let mut connection = Connection::start(shared, Some(live.0.clone()));
@@ -1099,7 +1087,6 @@ async fn native_scope_unreachable_reply_vectors_skip_denied_providers() {
 const DELETE: &[u8] = br#"{"method":"harness.delete","params":{"session":"session-vector"}}"#;
 const DELETE_OK: &[u8] = br#"{"result":{"ok":true,"session":"session-vector","steps":[{"result":"not_applicable","step":"mc_state"},{"result":"deleted","step":"host_history"},{"result":"deleted","step":"module_record"}]}}"#;
 const DELETE_REPEAT: &[u8] = br#"{"result":{"ok":true,"session":"session-vector","steps":[{"result":"already_gone","step":"mc_state"},{"result":"already_gone","step":"host_history"},{"result":"already_gone","step":"module_record"}]}}"#;
-const DELETE_MC_FAILED: &[u8] = br#"{"result":{"ok":false,"session":"session-vector","steps":[{"code":"mc_delete_failed","result":"failed","step":"mc_state"},{"result":"not_attempted","step":"host_history"},{"result":"not_attempted","step":"module_record"}]}}"#;
 const DELETE_UNKNOWN: &[u8] = br#"{"result":{"error":"not_admitted","ok":false}}"#;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1114,7 +1101,9 @@ async fn delete_request_and_step_replies_are_the_module_frame_bytes() {
             .unwrap(),
         DELETE
     );
-    for mc_active in [false, true] {
+    // A row written by an older build may still carry `mc_active`; it is ignored
+    // and does not make the new build call the removed provider deletion route.
+    for legacy_mc_active in [false, true] {
         let root = Scratch(scratch::scratch("delete-wire"));
         let ledger = ledger("delete-wire");
         let manager = manager(&root.0, fake_config(&root.0), ledger.clone());
@@ -1132,26 +1121,12 @@ async fn delete_request_and_step_replies_are_the_module_frame_bytes() {
         let owner = "route:3:7".to_owned();
         ledger.lock().unwrap().remember_session(&owner, &SessionId("session-vector".into()), &json!({
             "session":{"id":"session-vector","native_id":"pi-vector","host":{"id":"launch-vector","harness":"pi"}},
-            "project_root":root.0,"scope":null,"lane":"pi","mc_active":mc_active,"path":path
+            "project_root":root.0,"scope":null,"lane":"pi","mc_active":legacy_mc_active,"path":path
         })).unwrap();
         let reply = connection.send(DELETE).await;
-        assert_eq!(
-            reply,
-            if mc_active {
-                DELETE_MC_FAILED
-            } else {
-                DELETE_OK
-            }
-        );
-        assert_eq!(
-            connection.send(DELETE).await,
-            if mc_active {
-                DELETE_MC_FAILED
-            } else {
-                DELETE_REPEAT
-            }
-        );
-        assert_eq!(path.join("journal.jsonl").exists(), mc_active);
+        assert_eq!(reply, DELETE_OK);
+        assert_eq!(connection.send(DELETE).await, DELETE_REPEAT);
+        assert!(!path.join("journal.jsonl").exists());
         connection.stop().await;
     }
 }
@@ -1256,7 +1231,7 @@ async fn another_caller_cannot_read_or_status_a_session() {
     let root = Scratch(scratch::scratch("read-owner"));
     let shared = ledger("read-owner");
     let manager = manager(&root.0, fake_config(&root.0), shared);
-    let session = manager.open("read-owner", None, false).await.unwrap();
+    let session = manager.open("read-owner", None).await.unwrap();
     assert!(tokio::time::timeout(
         Duration::from_secs(10),
         manager.read("read-owner", &session.id, None, 20)

@@ -5,7 +5,7 @@ const SESSION: &str = "ses_shim";
 
 fn admit(session: &str) -> Value {
     json!({"protocol_version":2,"request_id":uuid::Uuid::new_v4().to_string(),"session_id":session,
-        "plugin_version":"0.1.0","opencode_version":"1.18.35","capabilities":{"model_send_gate":true,"tool_gate":true,"observe_hooks":["event","chat.message","tool.execute.after"],"history_transform":false,"magic_context":false,"native_tools":false}})
+        "plugin_version":"0.1.0","opencode_version":"1.18.35","capabilities":{"model_send_gate":true,"tool_gate":true,"observe_hooks":["event","chat.message","tool.execute.after"],"native_tools":false}})
 }
 
 fn envelope(session: &str) -> Value {

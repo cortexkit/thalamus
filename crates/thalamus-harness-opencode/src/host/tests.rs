@@ -710,95 +710,6 @@ async fn startup_log_is_capped_and_redacts_credentials() {
     );
 }
 
-#[tokio::test]
-async fn magic_context_launch_is_explicit_and_strips_supervised_identity() {
-    const CHILD: &str = "THALAMUS_HOST_ENV_TEST_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let output = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "host::tests::magic_context_launch_is_explicit_and_strips_supervised_identity",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .env("SUBC_MODULE_ID", "supervised-harness")
-            .env("SUBC_TEST_SECRET", "not-an-opencode-identity")
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        return;
-    }
-    let fixture = Fixture::new(serde_json::json!({}));
-    let mc = MagicContextLaunch {
-        host_runner: fixture.config.executable.with_file_name("host-runner.js"),
-        project_root: fixture.config.executable.parent().unwrap().to_path_buf(),
-        connection_file: fixture
-            .config
-            .executable
-            .with_file_name("subc-connection.json"),
-        storage_dir: fixture.config.executable.with_file_name("mc-store"),
-        config_path: fixture
-            .config
-            .executable
-            .with_file_name("magic-context.jsonc"),
-    };
-    fs::write(&mc.host_runner, "export const fixture = true;").unwrap();
-    fs::write(&mc.config_path, "{}").unwrap();
-    let plugin = fixture.config.executable.with_file_name("plugin.mjs");
-    fs::write(&plugin, "export default async () => ({});").unwrap();
-    let mut host = super::start_managed(
-        fixture.config.clone(),
-        BridgeLaunch {
-            plugin,
-            url: "http://127.0.0.1:12345".into(),
-            token: "fixture-only".into(),
-            providers: serde_json::json!({}),
-            magic_context: Some(mc.clone()),
-            native_tools: false,
-            mc_ui: false,
-            mc_dreamer: false,
-            disabled_builtins: Vec::new(),
-            system: None,
-            own_compaction: false,
-        },
-    )
-    .await
-    .unwrap();
-    let env: serde_json::Value = serde_json::from_slice(
-        &fs::read(host.record().unwrap().state_dir.join("captured.json")).unwrap(),
-    )
-    .unwrap();
-    assert!(
-        !env.as_object()
-            .unwrap()
-            .keys()
-            .any(|key| key.starts_with("SUBC_")),
-        "private OpenCode inherited supervised SUBC identity"
-    );
-    assert_eq!(
-        env["THALAMUS_MAGIC_CONTEXT_HOST_RUNNER"],
-        mc.host_runner.to_str().unwrap()
-    );
-    assert_eq!(
-        env["MAGIC_CONTEXT_STORAGE_DIR"],
-        mc.storage_dir.to_str().unwrap()
-    );
-    assert_eq!(
-        env["MAGIC_CONTEXT_CONFIG_PATH"],
-        mc.config_path.to_str().unwrap()
-    );
-    assert_ne!(
-        env["XDG_CONFIG_HOME"],
-        mc.config_path.parent().unwrap().to_str().unwrap()
-    );
-    host.shutdown().await.unwrap();
-}
-
 impl Fixture {
     /// A bridge launch in the shape each lane takes: a plugin file on V1, a directory on V2.
     fn bridge(&self, lane: HostLane) -> BridgeLaunch {
@@ -820,13 +731,10 @@ impl Fixture {
             url: "http://127.0.0.1:12345".into(),
             token: random_token(),
             providers: serde_json::json!({}),
-            magic_context: None,
             native_tools: false,
             mc_ui: false,
-            mc_dreamer: false,
             disabled_builtins: Vec::new(),
             system: None,
-            own_compaction: false,
         }
     }
 
@@ -879,7 +787,6 @@ async fn v2_launch_uses_api_info_and_pins_environment_and_config() {
     let fixture = Fixture::new(serde_json::json!({"lane": "v2", "print_password": true}));
     let mut bridge = fixture.bridge(HostLane::V2);
     bridge.disabled_builtins = vec!["opencode.tool.shell".into(), "opencode.tool.patch".into()];
-    bridge.own_compaction = true;
     let mut host = start_managed(fixture.config.clone(), bridge.clone())
         .await
         .unwrap();
@@ -916,7 +823,7 @@ async fn v2_launch_uses_api_info_and_pins_environment_and_config() {
         settings["plugin"],
         serde_json::json!([file_uri(&fs::canonicalize(&bridge.plugin).unwrap()).unwrap()])
     );
-    assert_eq!(settings["compaction"], serde_json::json!({"auto": false}));
+
     assert_eq!(
         settings["plugins"],
         serde_json::json!(["-opencode.tool.shell", "-opencode.tool.patch"])
@@ -935,8 +842,7 @@ async fn v2_launch_uses_api_info_and_pins_environment_and_config() {
 #[tokio::test]
 async fn v1_launch_writes_no_v2_switches() {
     let fixture = Fixture::new(serde_json::json!({}));
-    let mut bridge = fixture.bridge(HostLane::V1);
-    bridge.own_compaction = true;
+    let bridge = fixture.bridge(HostLane::V1);
     let mut host = start_managed(fixture.config.clone(), bridge.clone())
         .await
         .unwrap();
@@ -1241,13 +1147,10 @@ impl Rig {
             url: format!("http://127.0.0.1:{}", self.bridge),
             token: token.into(),
             providers: self.providers(),
-            magic_context: None,
             native_tools: false,
             mc_ui: false,
-            mc_dreamer: false,
             disabled_builtins: Vec::new(),
             system: None,
-            own_compaction: false,
         }
     }
 

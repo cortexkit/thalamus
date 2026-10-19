@@ -74,11 +74,6 @@ LOCAL_HOST_BINARY = {
     # THALAMUS_OMP_BIN names private OMP 18.11.1 dist/cli.js; THALAMUS_BUN_BIN names
     # Bun 1.4.2. Empty private HOME/cwd, no tools, loopback fake model; never user quota.
     "thalamus-harness-omp host::tests::real_omp_private_host",
-    # THALAMUS_OPENCODE_BIN (1.18.35), python3: private hidden historian child, fake MC and model.
-    "thalamus-harness-module opencode::tests::historian_live::real_opencode_historian_claim",
-    # THALAMUS_OPENCODE_BIN (1.18.35), python3: private hidden dreamer child confined to
-    # ctx_memory, fake MC and model.
-    "thalamus-harness-module opencode::tests::dreamer_live::real_opencode_dreamer_claim",
     # THALAMUS_CODEX_BIN: pinned codex-cli 0.144.0 with fresh HOME/CODEX_HOME/XDG;
     # loopback fake Responses provider, no operator auth or provider quota.
     "thalamus-harness-codex host::tests::real_codex_private_host",
@@ -136,20 +131,7 @@ LOCAL_HOST_BINARY = {
     # THALAMUS_PI_BIN must name the pinned 1.3.0 release executable, not its managed
     # launcher: the module uses a private agent root and probes/pi/mock_provider.py.
     "thalamus-harness-module opencode::tests::lanes::real_pi_module_session",
-    # THALAMUS_PI_BIN (the pinned 1.3.0 release executable) and node on PATH: Pi's Magic
-    # Context lane with a stand-in host-runner, a fake Magic Context behind the module's real
-    # MC relay session and probes/pi/mock_provider.py as the model. No ck-mc, SubC daemon,
-    # Magic Context store or operator ~/.pi is used.
-    "thalamus-harness-module opencode::tests::lanes::real_pi_magic_context_lane",
     "thalamus-harness-module opencode::tests::real_opencode_bridge_delivery_and_tied_history_order",
-    # THALAMUS_MC_HOST_RUNNER, THALAMUS_OPENCODE_BIN, THALAMUS_MC_BIN,
-    # THALAMUS_MC_CONTEXT_FIXTURE, THALAMUS_SUBC_BIN, THALAMUS_SUBCONSCIOUS_ROOT,
-    # THALAMUS_HARNESS_BIN and THALAMUS_SCOPE_FIXTURE_BIN supply the adapter export,
-    # binaries, store fixture and daemon source pin for the real MC relay test.
-    # It checks memory delivery and fail-closed cancellation, deadline and outage.
-    # All launched binaries pass through ckdev_binary; checksummed context-102 data
-    # is copied to scratch. No operator store, daemon or OpenCode listener is used.
-    "thalamus-harness-module opencode::tests::real_opencode_magic_context_lane",
     "thalamus-harness-module opencode::tests::real_opencode_native_tools_off_and_on_provider_envelope",
     # THALAMUS_OPENCODE2_BIN: a private OpenCode 2.0.26 (probes/opencode2/install.sh), driven
     # with probes/opencode2/host.py's scripted model on a private port and scratch root.

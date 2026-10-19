@@ -254,7 +254,8 @@ impl Adapter for Runner {
         }
     }
     async fn compact(&self, _: &SessionHandle, _: &str) -> Result<Accepted, CompactError> {
-        // Magic Context owns history on Pi; Pi's own compaction stays off and vetoed.
+        // This adapter cannot submit a native compaction through Pi, so it refuses the
+        // operation rather than rewriting the host's session history.
         Err(CompactError::CompactUnsupported)
     }
     async fn notify_ui(&self, _: &SessionHandle, _: &str) -> Result<Shown, NotifyUiError> {

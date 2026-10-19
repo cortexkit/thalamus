@@ -52,7 +52,7 @@ class Module(BaseHTTPRequestHandler):
         else:
             valid = valid and body["session_id"] in server.admitted
         reply = {"protocol_version": 2, "request_id": body["request_id"]}
-        reply.update({"accepted": valid} if self.path == "/bridge/v2/observe" else {"decision": "allow" if valid else "deny", "magic_context": None})
+        reply.update({"accepted": valid} if self.path == "/bridge/v2/observe" else {"decision": "allow" if valid else "deny"})
         self.send_response(200 if valid else 401)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
@@ -98,7 +98,7 @@ class LiveBridge(unittest.TestCase):
             self.assertNotEqual(self.module_port, 9999)
         plugin = self.root / "plugin"
         plugin.mkdir()
-        for name in ("index.mjs", "bridge.mjs", "transport.mjs", "magic-context.mjs", "native-tools.mjs"):
+        for name in ("index.mjs", "bridge.mjs", "transport.mjs", "native-tools.mjs"):
             shutil.copyfile(Path(__file__).resolve().parents[1] / name, plugin / name)
         config = {
             "$schema": "https://opencode.ai/config.json", "model": "probe/probe",
