@@ -127,6 +127,9 @@ struct Entry<'a> {
     mid: &'a str,
     role: &'a str,
     time: &'a Value,
+    written_at: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    delivered_as: Option<cortexkit_role_llm_runner::delivery_order::EntryDelivery>,
     tool_calls: Vec<ToolCallAttribution>,
     #[serde(skip_serializing_if = "Option::is_none")]
     run: Option<RunAttribution>,
@@ -179,15 +182,12 @@ impl Runner {
     }
 
     async fn rows(&self, session: &SessionRecord) -> Result<Vec<Row>, Refusal> {
-        let host = session
-            .host
-            .as_ref()
-            .ok_or_else(|| Refusal::transient("no host"))?;
-        let raw = self
-            .host
-            .rows(&session.key, &host.id)
-            .await
-            .map_err(|_| Refusal::transient("the host's history could not be read"))?;
+        let raw = session
+            .history
+            .iter()
+            .map(|s| RawValue::from_string(s.clone()))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| Refusal::transient("invalid ingested history"))?;
         Ok(parse_rows(raw))
     }
 
@@ -227,6 +227,27 @@ impl Runner {
         let session_ref = binding.session_ref();
         let head = self.store.last_cursor(&session_ref)?;
         let rows = self.rows(&session).await?;
+        let sends: Vec<SendRecord> = self.store.read(&session_ref, |tx| tx.sends())?;
+        let mut deliveries = BTreeMap::new();
+        {
+            let ledger = self
+                .ledger
+                .lock()
+                .map_err(|_| Refusal::transient("ledger unavailable"))?;
+            for send in &sends {
+                if let Some(mode) = send.ordered.as_ref().and_then(|o| o.landed_as) {
+                    if let Ok(Some(receipt)) = ledger.record(&DeliveryId(send.delivery_id.clone()))
+                    {
+                        if let Some(meta) = receipt.host_metadata {
+                            deliveries.insert(
+                                meta.message_id.0,
+                                cortexkit_role_llm_runner::delivery_order::EntryDelivery::new(mode),
+                            );
+                        }
+                    }
+                }
+            }
+        }
         let messages = self.delivered_messages(&session)?;
         let runs: Vec<RunRecord> = self.store.read(&session_ref, |tx| tx.runs())?;
         let attribution = attribute(&rows, &messages);
@@ -257,6 +278,12 @@ impl Runner {
                 mid: &row.id,
                 role: &row.role,
                 time: &row.time,
+                written_at: session
+                    .written_at
+                    .get(index)
+                    .copied()
+                    .unwrap_or(session.last_activity),
+                delivered_as: deliveries.get(&row.id).cloned(),
                 tool_calls: row
                     .tool_calls
                     .iter()
@@ -329,8 +356,7 @@ impl Runner {
             page.push_str(&format!(",\"head\":{}", Value::Object(head.to_head())));
         }
         page.push('}');
-        // The wire wraps the page as `{"result":...}`.
-        let framed = page.len() as u64 + 11 + FRAME_HEADER;
+        let framed = page.len() as u64 + FRAME_HEADER;
         if framed > FRAME_LIMIT {
             let ordinal = picked.first().map_or(0, |(i, _)| *i as u64);
             return Err(Refusal::new(
@@ -412,6 +438,7 @@ impl Runner {
             run.state.as_str()
         };
         let mut status = RunStatus::new(state);
+        status.context_ceiling = run.context_ceiling.clone();
         if let Some(reason) = &run.reason {
             status = status.with_reason(RunReason::from(reason.clone()));
         }
@@ -473,6 +500,7 @@ impl Runner {
             run.state.as_str()
         };
         let mut result = RunResult::new(&run.run_id, state);
+        result.context_ceiling = run.context_ceiling.clone();
         if let Some(reason) = &run.reason {
             result = result.with_reason(reason);
         }

@@ -834,11 +834,7 @@ async fn serve_with_participant<R: AsyncRead + Unpin>(
                         runner_jobs.spawn(async move {
                             let response = match runner.dispatch(&runner_binding, &frame.body).await
                             {
-                                Ok(text) => reply_text(
-                                    &frame,
-                                    FrameType::Response,
-                                    &format!("{{\"result\":{text}}}"),
-                                ),
+                                Ok(text) => runner_reply(&frame, &method, &text),
                                 Err(refusal) => refusal_frame(&frame, &refusal),
                             };
                             if let Ok(frame) = response {
@@ -917,6 +913,19 @@ fn reply_text(request: &Frame, ty: FrameType, text: &str) -> Result<Frame, Error
         request.header.corr,
         text.as_bytes().to_vec(),
     )?)
+}
+
+fn runner_reply(request: &Frame, method: &str, text: &str) -> Result<Frame, Error> {
+    if method == crate::runner::DELETE_EXTENSION {
+        // The extension keeps the older harness management envelope; role ops do not.
+        reply_text(
+            request,
+            FrameType::Response,
+            &format!("{{\"result\":{text}}}"),
+        )
+    } else {
+        reply_text(request, FrameType::Response, text)
+    }
 }
 
 fn refusal_frame(request: &Frame, refusal: &crate::runner::Refusal) -> Result<Frame, Error> {
@@ -1024,4 +1033,56 @@ fn control(frame: &Frame, health: &Health) -> Result<Frame, Error> {
         }
     };
     reply(frame, FrameType::Response, serde_json::to_value(response)?)
+}
+
+#[cfg(test)]
+mod runner_wire_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn role_replies_are_bare_and_harness_extension_keeps_its_envelope() {
+        let request = Frame::build(FrameType::Request, flags(), 7, 1, 99, b"{}".to_vec()).unwrap();
+        let describe = crate::runner::describe();
+        let frame = runner_reply(
+            &request,
+            cortexkit_role_llm_runner::ops::ROLE_DESCRIBE,
+            &describe.to_string(),
+        )
+        .unwrap();
+        let decoded: cortexkit_role_llm_runner::describe::RoleDescribe =
+            serde_json::from_slice(&frame.body)
+                .expect("the top-level role answer must contain majors");
+        assert_eq!(
+            decoded.majors[0].version,
+            cortexkit_role_llm_runner::PROVIDES
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&frame.body).unwrap(),
+            describe
+        );
+        for method in crate::runner::OPS
+            .iter()
+            .filter(|m| **m != cortexkit_role_llm_runner::ops::SESSION_SUBSCRIBE)
+        {
+            for text in ["{\"state\":\"active\"}", "\"ack\"", "{\"messages\":[]}"] {
+                let response = runner_reply(&request, method, text).unwrap();
+                assert_eq!(response.header.ty, FrameType::Response);
+                assert_eq!(response.body, text.as_bytes(), "{method}");
+            }
+        }
+        let extension =
+            runner_reply(&request, crate::runner::DELETE_EXTENSION, "{\"ok\":true}").unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&extension.body).unwrap(),
+            json!({"result":{"ok":true}})
+        );
+        let refusal = crate::runner::Refusal::invalid("delivery");
+        let error = refusal_frame(&request, &refusal).unwrap();
+        assert_eq!(error.header.ty, FrameType::Error);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&error.body).unwrap(),
+            json!({"code":"invalid_params","message":refusal.message,"detail":{"field":"delivery"}})
+        );
+    }
 }

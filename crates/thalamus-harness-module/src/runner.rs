@@ -11,6 +11,7 @@
 //! What it declares is exactly what [`describe`] lists. A request for anything else is
 //! refused with the contract's own code, and a refusal writes nothing.
 mod core_relay;
+mod delivery;
 mod events;
 pub mod host;
 pub mod plan;
@@ -23,6 +24,7 @@ pub(crate) mod store;
 mod system_tests;
 #[cfg(test)]
 mod tests;
+mod tool_calls;
 
 pub use core_relay::RunnerCore;
 pub use events::Subscription;
@@ -50,6 +52,9 @@ pub const DELIVERY_PREFIX: &str = "llmr:";
 /// 4 MiB transport frame for the page envelope.
 pub const MAX_BYTES_DEFAULT: u64 = 1024 * 1024;
 pub const MAX_BYTES_MAXIMUM: u64 = 3 * 1024 * 1024;
+/// A loaded host may persist an asynchronous prompt long after the confirming read
+/// timed out. Keep that uncertainty bounded without declaring the prompt never sent.
+pub const DELIVERY_RECONCILE_WAIT_MS: u64 = 120_000;
 /// The retention limits this runner states in its `role.describe` answer: the longest
 /// retention a send may ask for, and how soon after expiry deletion completes.
 pub const RETENTION_MAX_SECONDS: u64 = 365 * 24 * 60 * 60;
@@ -70,8 +75,9 @@ pub const GROUPS: &[&str] = &[
     groups::RETRACT,
     groups::STREAMING,
     groups::PLANS,
-    groups::ADOPT,
     groups::RETENTION,
+    groups::DELIVERY_ORDER,
+    groups::RUN_TOOL_CALLS,
 ];
 
 /// The role ops served, which are exactly the ops of [`GROUPS`] plus the required ones.
@@ -86,7 +92,17 @@ pub const OPS: &[&str] = &[
     ops::RUN_CANCEL,
     ops::SESSION_RETRACT,
     ops::SESSION_SUBSCRIBE,
+    ops::RUN_TOOL_CALLS,
+];
+
+/// Recognized role methods that must get a role refusal, not another management
+/// dialect's unknown-method reply. None is advertised until its group works.
+const UNSERVED_OPS: &[&str] = &[
     ops::SESSION_ADOPT,
+    ops::SESSION_RESOLVE,
+    ops::SESSION_REFRESH,
+    ops::SESSION_REFRESH_POLICY,
+    ops::SESSION_FLUSH_PREFIX,
 ];
 
 /// Whether `method` belongs to this surface rather than to the `harness.*` dialect.
@@ -94,6 +110,7 @@ pub const OPS: &[&str] = &[
 /// bound session; with a `session` param it is the older management op.
 pub fn serves(method: &str, params: Option<&Value>) -> bool {
     OPS.contains(&method)
+        || UNSERVED_OPS.contains(&method)
         || (method == DELETE_EXTENSION
             && params.is_none_or(|p| p.as_object().is_some_and(|p| !p.contains_key("session"))))
 }
@@ -240,6 +257,8 @@ pub(crate) struct SessionRecord {
     pub registrations: Vec<Registration>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_identity: Option<String>,
+    #[serde(default)]
+    pub senders: Vec<cortexkit_role_llm_runner::delivery_order::PlanSender>,
     pub baseline: Baseline,
     pub admission_send_id: String,
     /// Send members frozen at admission, which later sends must repeat or omit.
@@ -250,6 +269,10 @@ pub(crate) struct SessionRecord {
     pub last_activity: u64,
     #[serde(default)]
     pub observed_rows: u64,
+    #[serde(default)]
+    pub history: Vec<String>,
+    #[serde(default)]
+    pub written_at: Vec<u64>,
     #[serde(default)]
     pub launches: u64,
     /// Set once retention expired and the tombstone was written; the lineage serves
@@ -263,16 +286,22 @@ pub(crate) struct SessionRecord {
 pub(crate) enum SendState {
     Accepted,
     Retracted,
+    Superseded,
+    Expired,
 }
 
 /// One accepted `session.send`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct SendRecord {
     pub send_id: String,
+    #[serde(default)]
+    pub sender: Option<String>,
     pub lineage: String,
     /// Digest of each request member, so a reused `send_id` names the differing field.
     pub fields: BTreeMap<String, String>,
     pub delivery: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ordered: Option<delivery::OrderedSend>,
     pub run_id: String,
     pub delivery_id: String,
     pub state: SendState,
@@ -280,6 +309,8 @@ pub(crate) struct SendRecord {
     pub delivered: Option<Delivered>,
     pub first: bool,
     pub accepted_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconcile_deadline_ms: Option<u64>,
     /// The prompt, kept only until the host ledger holds it in a receipt, so a crash
     /// between this record and the handoff can still hand it over.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -299,6 +330,12 @@ pub(crate) struct RunRecord {
     pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_ceiling: Option<cortexkit_role_llm_runner::errors::ContextCeilingDetail>,
+    #[serde(default)]
+    pub calls: Vec<cortexkit_role_llm_runner::tool_calls::RunToolCall>,
+    #[serde(default)]
+    pub call_cursors: BTreeMap<String, usize>,
     /// The host id of the user message that started the run, once it landed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_message: Option<String>,
@@ -409,11 +446,14 @@ impl Runner {
             ops::ROLE_DESCRIBE => text(describe()),
             ops::SESSION_BASELINE => text(self.baseline(binding, &params).await?),
             ops::SESSION_SEND => text(self.send(binding, params).await?),
-            ops::SESSION_ADOPT => text(self.adopt(binding, &params).await?),
+            ops::SESSION_ADOPT if GROUPS.contains(&groups::ADOPT) => {
+                text(self.adopt(binding, &params).await?)
+            }
             ops::SESSION_RETRACT => text(self.retract(binding, &params).await?),
             ops::RUN_CANCEL => text(self.cancel(binding, &params).await?),
             ops::RUN_STATUS => text(self.run_status(binding, &params).await?),
             ops::RUN_RESULT => text(self.run_result(binding, &params).await?),
+            ops::RUN_TOOL_CALLS => text(self.tool_calls(binding, &params).await?),
             ops::SESSION_HEAD => text(self.head(binding, &params).await?),
             ops::SESSION_READ => self.read(binding, &params).await,
             DELETE_EXTENSION => text(self.delete(binding).await?),

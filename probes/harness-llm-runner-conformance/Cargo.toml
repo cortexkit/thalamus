@@ -1,0 +1,19 @@
+[package]
+name = "harness-llm-runner-conformance"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# The published conformance driver uses a newer SUBC wire generation than production.
+[workspace]
+
+[dependencies]
+thalamus-harness-module = { path = "../../crates/thalamus-harness-module", features = ["test-support"] }
+
+[dev-dependencies]
+cortexkit-role-llm-runner-conformance = "=0.7.0"
+cortexkit-role-llm-runner = "=0.3.0"
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+async-trait = "0.1"
+tempfile = "3"

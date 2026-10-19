@@ -1,0 +1,382 @@
+//! Steers race native message confirmation and the host's final model step.
+use super::*;
+use thalamus_harness::{
+    contract::DeliveryId,
+    ledger::{NotSentReason, Receipt, ReceiptState},
+};
+
+fn begin_final_step(f: &Fixture) {
+    let host = f.host.only();
+    f.host
+        .sessions
+        .lock()
+        .unwrap()
+        .get_mut(&host)
+        .unwrap()
+        .model_requests += 1;
+    let parent = f
+        .host
+        .session(|s| serde_json::from_str::<Value>(&s.rows[0]).unwrap()["info"]["id"].clone());
+    f.host.push_raw(&json!({
+        "info": {"id":"msg_final_step", "role":"assistant", "parentID":parent, "time":{"created":10}},
+        "parts": [{"id":"part_final_step", "type":"text", "text":"Hello."}]
+    }).to_string());
+}
+
+fn publish_first_delivery(f: &Fixture) {
+    let host = f.host.only();
+    let mut hosts = f.host.sessions.lock().unwrap();
+    let session = hosts.get_mut(&host).unwrap();
+    // Publish delayed native writes in their allocated message order. The runner,
+    // not this fixture, must confirm the receipt from its next history snapshot.
+    session
+        .rows
+        .splice(0..0, std::mem::take(&mut session.pending_user_rows));
+}
+
+fn finish_final_step(f: &Fixture) {
+    let host = f.host.only();
+    let mut hosts = f.host.sessions.lock().unwrap();
+    let session = hosts.get_mut(&host).unwrap();
+    let row = session
+        .rows
+        .iter_mut()
+        .find(|row| serde_json::from_str::<Value>(row).unwrap()["info"]["id"] == "msg_final_step")
+        .unwrap();
+    let mut value: Value = serde_json::from_str(row).unwrap();
+    value["info"]["time"]["completed"] = json!(11);
+    value["info"]["finish"] = json!("stop");
+    *row = value.to_string();
+    // The accepted steer still has its next model step to run.
+    assert!(session.busy);
+}
+
+#[tokio::test]
+async fn steer_during_final_step_does_not_interrupt_a_late_confirmed_run() {
+    let f = fixture();
+    *f.host.defer_next_landing.lock().unwrap() = true;
+    *f.host.defer_next_user_write.lock().unwrap() = true;
+    let params = send("Say hello.", "real-1");
+    f.call(&owner(), "session.send", params.clone())
+        .await
+        .unwrap();
+    publish_first_delivery(&f);
+    begin_final_step(&f);
+
+    // Replaying consumes host history after publication, without resending the POST.
+    let first = f.call(&owner(), "session.send", params).await.unwrap();
+    let first_run = first["run_id"].clone();
+    assert!(first_run.is_string(), "{first}");
+    let steer_params = json!({"prompt":"Also say goodbye.","send_id":"real-2","delivery":"steer"});
+    let steer = f
+        .call(&owner(), "session.send", steer_params.clone())
+        .await
+        .unwrap();
+    finish_final_step(&f);
+    f.host.answer(&f.host.only(), "Goodbye.", None);
+
+    let status = f
+        .call(&owner(), "run.status", json!({"run_id":first_run}))
+        .await
+        .unwrap();
+    assert_eq!(status["state"], "completed", "{status}");
+    assert!(status.get("reason").is_none(), "{status}");
+    assert_eq!(steer["run_id"], first_run);
+    let replay = f
+        .call(&owner(), "session.send", steer_params)
+        .await
+        .unwrap();
+    assert_eq!(replay["delivered"]["as"], "step");
+    assert_eq!(f.host.session(|s| s.interrupts), 0);
+    let result = f
+        .call(&owner(), "run.result", json!({"run_id":first_run}))
+        .await
+        .unwrap();
+    assert_eq!(result["final_message"]["text"], "Goodbye.");
+}
+
+#[tokio::test]
+async fn steer_before_first_provider_request_joins_the_unconfirmed_native_run() {
+    for defer_write in [false, true] {
+        let f = fixture();
+        *f.host.defer_next_landing.lock().unwrap() = true;
+        *f.host.defer_next_user_write.lock().unwrap() = defer_write;
+        let params = send("Say hello.", "real-1");
+        f.call(&owner(), "session.send", params.clone())
+            .await
+            .unwrap();
+        assert_eq!(f.host.session(|s| s.model_requests), 0);
+        let steer_params =
+            json!({"prompt":"Also say goodbye.","send_id":"real-2","delivery":"steer"});
+        f.call(&owner(), "session.send", steer_params.clone())
+            .await
+            .unwrap();
+        assert_eq!(f.host.session(|s| s.model_requests), 0);
+        assert_eq!(
+            f.host.session(|s| s.rows.len()),
+            if defer_write { 1 } else { 2 }
+        );
+        publish_first_delivery(&f);
+        assert_eq!(f.host.session(|s| s.rows.len()), 2);
+        f.host.answer(&f.host.only(), "Hello and goodbye.", None);
+        assert_eq!(f.host.session(|s| s.model_requests), 1);
+
+        let first = f.call(&owner(), "session.send", params).await.unwrap();
+        let status = f
+            .call(&owner(), "run.status", json!({"run_id":first["run_id"]}))
+            .await
+            .unwrap();
+        assert_eq!(status["state"], "completed", "{status}");
+        let steer = f
+            .call(&owner(), "session.send", steer_params)
+            .await
+            .unwrap();
+        assert_eq!(steer["run_id"], first["run_id"]);
+        assert_eq!(steer["delivered"]["as"], "step");
+        let runs: Vec<RunRecord> = f
+            .runner
+            .store
+            .read(&owner().session_ref(), |tx| tx.runs())
+            .unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(f.host.session(|s| s.interrupts), 0);
+    }
+}
+
+#[tokio::test]
+async fn steer_after_final_step_starts_a_new_run_without_reopening_the_completed_run() {
+    let f = fixture();
+    let first = f
+        .call(&owner(), "session.send", send("Say hello.", "real-1"))
+        .await
+        .unwrap();
+    f.host.answer(&f.host.only(), "Hello.", None);
+    // No observation or watcher has updated the runner since the host ended.
+    let steer_params = json!({"prompt":"Also say goodbye.","send_id":"real-2","delivery":"steer"});
+    let steer = f
+        .call(&owner(), "session.send", steer_params.clone())
+        .await
+        .unwrap();
+    assert!(f.host.session(|s| s.busy));
+    let status = f
+        .call(&owner(), "run.status", json!({"run_id":first["run_id"]}))
+        .await
+        .unwrap();
+    assert_eq!(status["state"], "completed", "{status}");
+    assert_ne!(steer["run_id"], first["run_id"]);
+    assert_eq!(steer["delivered"]["as"], "turn");
+    let first_result = f
+        .call(&owner(), "run.result", json!({"run_id":first["run_id"]}))
+        .await
+        .unwrap();
+    assert_eq!(first_result["final_message"]["text"], "Hello.");
+
+    f.host.answer(&f.host.only(), "Goodbye.", None);
+    let replay = f
+        .call(&owner(), "session.send", steer_params)
+        .await
+        .unwrap();
+    assert_eq!(replay["run_id"], steer["run_id"]);
+    assert_eq!(replay["state"], "finished");
+    assert_eq!(f.host.session(|s| s.interrupts), 0);
+    assert_eq!(
+        f.call(&owner(), "run.result", json!({"run_id":first["run_id"]}))
+            .await
+            .unwrap(),
+        first_result
+    );
+}
+
+fn first_send(f: &Fixture) -> SendRecord {
+    f.runner
+        .store
+        .read(&owner().session_ref(), |tx| tx.sends::<SendRecord>())
+        .unwrap()
+        .remove(0)
+}
+
+fn first_receipt(f: &Fixture) -> Receipt {
+    f.ledger
+        .lock()
+        .unwrap()
+        .record(&DeliveryId(first_send(f).delivery_id))
+        .unwrap()
+        .unwrap()
+}
+
+async fn uncertain_start() -> (Fixture, Value, String, u64) {
+    let f = fixture();
+    *f.host.defer_next_landing.lock().unwrap() = true;
+    *f.host.defer_next_user_write.lock().unwrap() = true;
+    let params = send("Say hello.", "real-1");
+    let reply = f
+        .call(&owner(), "session.send", params.clone())
+        .await
+        .unwrap();
+    assert_eq!(reply["state"], "pending", "{reply}");
+    let record = first_send(&f);
+    let deadline = record
+        .reconcile_deadline_ms
+        .expect("uncertain native handoff needs a durable deadline");
+    assert_eq!(deadline, f.clock.load(Ordering::SeqCst) + 120_000);
+    assert_eq!(first_receipt(&f).state, ReceiptState::OutcomeUnknown);
+    (f, params, record.run_id, deadline)
+}
+
+#[tokio::test]
+async fn unknown_start_is_confirmed_from_byte_identical_host_history() {
+    let f = fixture();
+    *f.host.defer_next_landing.lock().unwrap() = true;
+    let first = f
+        .call(&owner(), "session.send", send("Say hello.", "real-1"))
+        .await
+        .unwrap();
+    f.host.answer(&f.host.only(), "Hello.", None);
+    let status = f
+        .call(&owner(), "run.status", json!({"run_id":first["run_id"]}))
+        .await
+        .unwrap();
+    assert_eq!(status["state"], "completed", "{status}");
+    assert!(matches!(
+        first_receipt(&f).state,
+        ReceiptState::Landed { .. }
+    ));
+    assert_eq!(f.host.session(|s| s.model_requests), 1);
+    assert_eq!(f.host.session(|s| s.rows.len()), 2);
+}
+
+#[tokio::test]
+async fn unknown_start_with_different_host_bytes_stays_pending() {
+    let (f, params, run_id, _) = uncertain_start().await;
+    publish_first_delivery(&f);
+    let host = f.host.only();
+    {
+        let mut hosts = f.host.sessions.lock().unwrap();
+        let row = &mut hosts.get_mut(&host).unwrap().rows[0];
+        let mut value: Value = serde_json::from_str(row).unwrap();
+        value["parts"][0]["text"] = json!("different bytes");
+        *row = value.to_string();
+    }
+    let reply = f.call(&owner(), "session.send", params).await.unwrap();
+    assert_eq!(reply["state"], "pending");
+    let run: RunRecord = f
+        .runner
+        .store
+        .read(&owner().session_ref(), |tx| tx.run(&run_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(run.state, "pending");
+    assert_eq!(first_receipt(&f).state, ReceiptState::OutcomeUnknown);
+}
+
+#[tokio::test]
+async fn ended_host_without_the_start_message_is_definitively_not_sent() {
+    let (f, _, run_id, _) = uncertain_start().await;
+    let host = f.host.only();
+    f.host
+        .sessions
+        .lock()
+        .unwrap()
+        .get_mut(&host)
+        .unwrap()
+        .ended = true;
+    let status = f
+        .call(&owner(), "run.status", json!({"run_id":run_id}))
+        .await
+        .unwrap();
+    assert_eq!(status["state"], "interrupted");
+    assert_eq!(status["reason"], "not_sent");
+    assert_eq!(
+        first_receipt(&f).state,
+        ReceiptState::NotSent {
+            reason: NotSentReason::HostExitedBeforeLanding
+        }
+    );
+}
+
+#[tokio::test]
+async fn unknown_start_deadline_preserves_uncertainty_instead_of_not_sent() {
+    let (f, _, run_id, deadline) = uncertain_start().await;
+    f.clock.store(deadline - 1, Ordering::SeqCst);
+    let waiting = f
+        .call(&owner(), "run.status", json!({"run_id":run_id}))
+        .await
+        .unwrap();
+    assert_eq!(waiting["state"], "active");
+    f.clock.store(deadline, Ordering::SeqCst);
+    let status = f
+        .call(&owner(), "run.status", json!({"run_id":run_id}))
+        .await
+        .unwrap();
+    assert_eq!(status["state"], "interrupted");
+    assert_eq!(status["reason"], "outcome_unknown");
+    assert_eq!(first_receipt(&f).state, ReceiptState::OutcomeUnknown);
+}
+
+#[tokio::test]
+async fn late_landing_updates_the_native_receipt_without_reopening_the_run() {
+    let (f, params, run_id, deadline) = uncertain_start().await;
+    f.clock.store(deadline, Ordering::SeqCst);
+    let before = f
+        .call(&owner(), "run.result", json!({"run_id":run_id}))
+        .await
+        .unwrap();
+    assert_eq!(before["state"], "interrupted");
+    assert_eq!(before["reason"], "outcome_unknown");
+    let timed_out = f
+        .call(&owner(), "session.send", params.clone())
+        .await
+        .unwrap();
+    assert_eq!(timed_out["delivered"]["as"], "unknown");
+    publish_first_delivery(&f);
+    f.runner.sweep().await;
+    assert!(matches!(
+        first_receipt(&f).state,
+        ReceiptState::Landed { .. }
+    ));
+    assert_eq!(
+        f.call(&owner(), "run.result", json!({"run_id":run_id}))
+            .await
+            .unwrap(),
+        before
+    );
+    assert_eq!(
+        f.call(&owner(), "session.send", params).await.unwrap()["delivered"],
+        timed_out["delivered"]
+    );
+    let mut stream = f
+        .runner
+        .subscribe(&owner(), &json!({"from":"start"}))
+        .unwrap();
+    let events = f.runner.poll(&mut stream).unwrap();
+    let late: Vec<_> = events
+        .iter()
+        .filter(|e| e["event"] == "landed_late")
+        .collect();
+    assert_eq!(late.len(), 1);
+    assert_eq!(late[0]["send_id"], first_send(&f).send_id);
+    assert_eq!(late[0]["run_id"], run_id);
+}
+
+#[tokio::test]
+async fn restart_during_reconciliation_keeps_the_original_deadline() {
+    let (mut f, _, run_id, deadline) = uncertain_start().await;
+    f.clock.store(deadline - 60_000, Ordering::SeqCst);
+    f.restart();
+    f.runner.sweep().await;
+    assert_eq!(first_send(&f).reconcile_deadline_ms, Some(deadline));
+    f.clock.store(deadline - 1, Ordering::SeqCst);
+    assert_eq!(
+        f.call(&owner(), "run.status", json!({"run_id":run_id}))
+            .await
+            .unwrap()["state"],
+        "active"
+    );
+    f.clock.store(deadline, Ordering::SeqCst);
+    let status = f
+        .call(&owner(), "run.status", json!({"run_id":run_id}))
+        .await
+        .unwrap();
+    assert_eq!(status["state"], "interrupted");
+    assert_eq!(status["reason"], "outcome_unknown");
+}

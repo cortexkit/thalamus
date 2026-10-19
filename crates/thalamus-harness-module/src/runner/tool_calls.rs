@@ -1,0 +1,108 @@
+//! Neutral tool-call pages backed by the runner's ingested host records.
+use super::*;
+use cortexkit_role_llm_runner::tool_calls::{RunToolCall, ToolCallsPage, ToolCallsRequest};
+
+pub(super) fn calls(row: &super::read::Row, ordinal: u64) -> Vec<RunToolCall> {
+    let value: Value = serde_json::from_str(row.raw.get()).unwrap_or(Value::Null);
+    value["parts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|part| part["type"] == "tool")
+        .map(|part| {
+            let state = &part["state"];
+            let (outcome, result) = match state["status"].as_str() {
+                Some("completed") => ("succeeded", state.get("output")),
+                Some("error") => ("failed", state.get("error")),
+                // OpenCode does not expose a durable dispatch intent. An unfinished
+                // native call is unknown, not proof that a provider executed it.
+                _ => ("pending", None),
+            };
+            let mut call = RunToolCall::new(
+                part["callID"].as_str().unwrap_or_default(),
+                part["tool"].as_str().unwrap_or_default(),
+                state.get("input").cloned().unwrap_or(Value::Null),
+                outcome,
+                ordinal,
+            );
+            call.result_bytes =
+                result.map(|v| serde_json::to_vec(v).expect("stored result is JSON").len() as u64);
+            call
+        })
+        .collect()
+}
+
+impl Runner {
+    pub(super) async fn tool_calls(
+        &self,
+        binding: &Binding,
+        params: &Value,
+    ) -> Result<Value, Refusal> {
+        let request: ToolCallsRequest = decode_strict(params, &["run_id", "after", "limit"])?;
+        request.check().map_err(Refusal::invalid)?;
+        let session_ref = binding.session_ref();
+        let _guard = self.lock(&session_ref).await;
+        self.observe_locked(&session_ref).await;
+        let session = self.session(&session_ref)?.ok_or_else(|| {
+            Refusal::new(errors::UNKNOWN_RUN, "the session has no such run", None)
+        })?;
+        if let Some(at) = session.expired_at.or_else(|| self.expiry(&session)) {
+            return Err(Refusal::expired(at));
+        }
+        let mut run: RunRecord = self
+            .store
+            .read(&session_ref, |tx| tx.run(&request.run_id))?
+            .filter(|r: &RunRecord| r.lineage == session.lineage)
+            .ok_or_else(|| {
+                Refusal::new(errors::UNKNOWN_RUN, "the run is not in this lineage", None)
+            })?;
+        let start = match &request.after {
+            None => 0,
+            Some(after) => *run
+                .call_cursors
+                .get(after)
+                .ok_or_else(|| Refusal::invalid("after"))?,
+        };
+        let limit = request
+            .limit
+            .unwrap_or(super::read::DEFAULT_LIMIT)
+            .min(super::read::MAX_LIMIT) as usize;
+        let mut picked = Vec::new();
+        let mut bytes = 0;
+        for call in run.calls.iter().skip(start).take(limit) {
+            let size = serde_json::to_vec(call).expect("call is JSON").len();
+            if !picked.is_empty() && bytes + size > MAX_BYTES_DEFAULT as usize {
+                break;
+            }
+            bytes += size;
+            picked.push(call.clone());
+        }
+        let end = start + picked.len();
+        let mut page = ToolCallsPage::new(&run.run_id, picked);
+        if end < run.calls.len() {
+            let cursor = run
+                .call_cursors
+                .iter()
+                .find(|(_, offset)| **offset == end)
+                .map(|(cursor, _)| cursor.clone())
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            run.call_cursors.insert(cursor.clone(), end);
+            page.next = Some(cursor);
+        }
+        let value = serde_json::to_value(&page).expect("tool page is JSON");
+        let framed = value.to_string().len() as u64 + 21;
+        if framed > 4_194_304 {
+            let call = &page.calls[0];
+            return Err(Refusal::new(
+                errors::REPLY_TOO_LARGE,
+                "the tool call does not fit one transport frame",
+                Some(
+                    json!({"bytes": framed, "limit": 4_194_304, "subject": {"kind": "tool_call", "run_id": run.run_id, "tool_call_id": call.tool_call_id, "call_key": call.call_key}}),
+                ),
+            ));
+        }
+        self.store
+            .write(&session_ref, |tx| tx.put_run(&run.run_id, &run))?;
+        Ok(value)
+    }
+}

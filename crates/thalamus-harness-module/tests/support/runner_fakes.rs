@@ -203,10 +203,13 @@ impl Provider for ProviderHandle {
 pub struct FakeSession {
     pub native: String,
     pub rows: Vec<String>,
+    pub pending_user_rows: Vec<String>,
     pub busy: bool,
     pub ended: bool,
     pub deleted: bool,
     pub interrupts: u32,
+    /// Fake model steps explicitly begun or answered, not native prompt handoffs.
+    pub model_requests: usize,
 }
 
 /// A private host. A prompt landing at idle starts a turn that stays busy until the
@@ -222,6 +225,9 @@ pub struct FakeHost {
     /// The reply the next launch refuses with, if any.
     pub refuse: Mutex<Option<Value>>,
     pub next: Mutex<u64>,
+    pub defer_next_landing: Mutex<bool>,
+    pub defer_next_user_write: Mutex<bool>,
+    pub ceiling: Mutex<Option<cortexkit_role_llm_runner::errors::ContextCeilingDetail>>,
 }
 
 impl FakeHost {
@@ -234,6 +240,9 @@ impl FakeHost {
             launches: Mutex::default(),
             refuse: Mutex::default(),
             next: Mutex::new(0),
+            defer_next_landing: Mutex::new(false),
+            defer_next_user_write: Mutex::new(false),
+            ceiling: Mutex::new(None),
         })
     }
     fn tick(&self) -> u64 {
@@ -273,6 +282,7 @@ impl FakeHost {
         let n = self.tick();
         let mut sessions = self.sessions.lock().unwrap();
         let s = sessions.get_mut(session).unwrap();
+        s.model_requests += 1;
         let parent = last_user(&s.rows);
         let mut parts = vec![json!({"id": format!("prt_{n}a"), "type": "text", "text": text})];
         if let Some(call) = tool_call {
@@ -297,6 +307,13 @@ fn last_user(rows: &[String]) -> Value {
 
 #[async_trait]
 impl Host for FakeHost {
+    async fn context_ceiling(
+        &self,
+        _key: &str,
+        _session: &SessionId,
+    ) -> Option<cortexkit_role_llm_runner::errors::ContextCeilingDetail> {
+        self.ceiling.lock().unwrap().clone()
+    }
     async fn launch(
         &self,
         key: &str,
@@ -405,22 +422,23 @@ impl Host for FakeHost {
         ledger
             .transition(&id, ReceiptState::HandedToHost, now)
             .unwrap();
-        let landed = ledger
-            .transition(
-                &id,
-                ReceiptState::Landed {
-                    via: LandedVia::Native,
-                    evidence: LandedEvidence::HostHistory {
-                        message_id: message.clone(),
-                    },
+        let outcome = if std::mem::take(&mut *self.defer_next_landing.lock().unwrap()) {
+            ReceiptState::OutcomeUnknown
+        } else {
+            ReceiptState::Landed {
+                via: LandedVia::Native,
+                evidence: LandedEvidence::HostHistory {
+                    message_id: message.clone(),
                 },
-                now,
-            )
-            .unwrap();
-        s.rows.push(
-            json!({"info": {"id": message.0, "sessionID": s.native, "role": "user", "time": {"created": n}}, "parts": [{"id": format!("prt_{n}"), "type": "text", "text": request.text}]})
-                .to_string(),
-        );
+            }
+        };
+        let landed = ledger.transition(&id, outcome, now).unwrap();
+        let row = json!({"info": {"id": message.0, "sessionID": s.native, "role": "user", "time": {"created": n}}, "parts": [{"id": format!("prt_{n}"), "messageID":message.0, "sessionID":s.native, "type": "text", "text": request.text}]}).to_string();
+        if std::mem::take(&mut *self.defer_next_user_write.lock().unwrap()) {
+            s.pending_user_rows.push(row);
+        } else {
+            s.rows.push(row);
+        }
         s.busy = true;
         Ok(landed)
     }

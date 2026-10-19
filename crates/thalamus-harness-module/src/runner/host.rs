@@ -57,6 +57,15 @@ pub enum HostState {
 
 #[async_trait]
 pub trait Host: Send + Sync {
+    /// A runner-decided stop supplied by the views engine, never a provider overflow.
+    /// Hosts without views have no measured ceiling and must not invent one.
+    async fn context_ceiling(
+        &self,
+        _key: &str,
+        _session: &SessionId,
+    ) -> Option<cortexkit_role_llm_runner::errors::ContextCeilingDetail> {
+        None
+    }
     /// Launch (or relaunch, with `launch.native_id`) the private host. A refusal is the
     /// manager's `{"ok":false,...}` reply.
     async fn launch(

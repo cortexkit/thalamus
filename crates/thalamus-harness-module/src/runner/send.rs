@@ -209,6 +209,16 @@ impl Runner {
         send: &SendRecord,
         run: Option<&RunRecord>,
     ) -> Value {
+        if matches!(send.state, SendState::Superseded | SendState::Expired) {
+            return json!({"state": if send.state == SendState::Superseded {"superseded"} else {"expired"}});
+        }
+        if send.ordered.is_some() && send.delivery.is_empty() {
+            let mut reply = json!({"state": "pending", "submission_id": Self::submission_id(send)});
+            if send.first {
+                reply["baseline"] = json!(session.baseline);
+            }
+            return reply;
+        }
         let mut reply = match run {
             Some(run) if run.state == "pending" => {
                 SendReply::new(cortexkit_role_llm_runner::send::states::PENDING)
@@ -256,26 +266,13 @@ impl Runner {
         let session_ref = binding.session_ref();
         let _guard = self.lock(&session_ref).await;
         let object = params.as_object().cloned().unwrap_or_default();
-        let prompt = object
-            .get("prompt")
-            .and_then(Value::as_str)
-            .ok_or_else(|| Refusal::invalid("prompt"))?
-            .to_owned();
-        let send_id = object
+        let request = delivery::request(&object)?;
+        let wire_send_id = object
             .get("send_id")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| Refusal::invalid("send_id"))?
             .to_owned();
-        let delivery = match object.get("delivery") {
-            None | Some(Value::Null) => "queue".to_owned(),
-            Some(Value::String(mode))
-                if matches!(mode.as_str(), "queue" | "steer" | "interrupt") =>
-            {
-                mode.clone()
-            }
-            Some(_) => return Err(Refusal::invalid("delivery")),
-        };
         let retention = match object.get("retention") {
             None | Some(Value::Null) => None,
             Some(value) => Some(
@@ -288,13 +285,25 @@ impl Runner {
         let mut record = self.session(&session_ref)?;
         // The caller first: a stranger repeating the owner's exact send is still refused.
         match &record {
-            Some(r) if !r.owner.admits(binding) => return Err(Refusal::not_owner(Some(&r.owner))),
             None if binding.attested().is_none() => return Err(Refusal::not_owner(None)),
             _ => {}
         }
+        let (prompt, delivery, ordered) = delivery::prepare(binding, record.as_ref(), &request)?;
+        // The namespace includes the attested sender, not just the caller's key.
+        let caller = delivery::sender(binding)?;
+        let mut send_id = json!([caller, wire_send_id]).to_string();
         // Then the key: the same key and payload answer the existing state; another
         // payload under it is refused, naming the member that differs.
-        let existing: Option<SendRecord> = self.store.read(&session_ref, |tx| tx.send(&send_id))?;
+        let mut existing: Option<SendRecord> =
+            self.store.read(&session_ref, |tx| tx.send(&send_id))?;
+        if existing.is_none() && record.as_ref().is_some_and(|r| r.owner.admits(binding)) {
+            let legacy: Option<SendRecord> =
+                self.store.read(&session_ref, |tx| tx.send(&wire_send_id))?;
+            if let Some(legacy) = legacy.filter(|s| s.sender.is_none()) {
+                send_id = wire_send_id;
+                existing = Some(legacy);
+            }
+        }
         if let Some(existing) = existing {
             if let Some(field) = reused_field(&existing.fields, &fields) {
                 return Err(Refusal::new(
@@ -329,6 +338,17 @@ impl Runner {
         if let Some(name) = REFUSED_FIELDS.iter().find(|f| object.contains_key(**f)) {
             return Err(Refusal::invalid(*name));
         }
+        if let Some(session) = record.as_ref().filter(|s| s.expired_at.is_none()) {
+            if let Some(host) = &session.host {
+                if let Some(detail) = self.host.context_ceiling(&session.key, &host.id).await {
+                    return Err(Refusal::new(
+                        errors::CONTEXT_CEILING,
+                        "the context reached its ceiling",
+                        Some(json!(detail)),
+                    ));
+                }
+            }
+        }
         // A lineage past its retention is expired even before deletion finishes; a send
         // to it starts a fresh lineage and never replays the expired content.
         if let Some(session) = &record {
@@ -348,6 +368,7 @@ impl Runner {
                     delivery,
                     retention,
                     fields,
+                    ordered,
                 )
                 .await
             }
@@ -362,6 +383,7 @@ impl Runner {
                     delivery,
                     retention,
                     fields,
+                    ordered,
                 )
                 .await
             }
@@ -379,6 +401,7 @@ impl Runner {
         delivery: String,
         retention: Option<u64>,
         fields: BTreeMap<String, String>,
+        ordered: Option<delivery::OrderedSend>,
     ) -> Result<Value, Refusal> {
         if binding.identity.harness != "opencode" {
             return Err(Refusal::new(
@@ -552,12 +575,15 @@ impl Runner {
             host: Some(launched.session),
             registrations: launched.registrations,
             plan_identity,
+            senders: delivery::plan_senders(&object)?,
             baseline,
             admission_send_id: send_id.clone(),
             frozen,
             retention,
             last_activity: now,
             observed_rows: 0,
+            history: vec![],
+            written_at: vec![],
             launches: 1,
             expired_at: None,
         };
@@ -569,6 +595,7 @@ impl Runner {
             delivery,
             fields,
             true,
+            ordered,
         )
         .await
     }
@@ -585,6 +612,7 @@ impl Runner {
         delivery: String,
         retention: Option<u64>,
         fields: BTreeMap<String, String>,
+        ordered: Option<delivery::OrderedSend>,
     ) -> Result<Value, Refusal> {
         if let Some(plan) = object.get("plan").filter(|p| !p.is_null()) {
             let plan = plan.as_object().ok_or_else(|| Refusal::invalid("plan"))?;
@@ -635,6 +663,7 @@ impl Runner {
             delivery,
             fields,
             false,
+            ordered,
         )
         .await
     }
@@ -646,20 +675,69 @@ impl Runner {
     async fn accept(
         &self,
         session_ref: &str,
-        session: SessionRecord,
+        mut session: SessionRecord,
         prompt: String,
         send_id: String,
         delivery: String,
         fields: BTreeMap<String, String>,
         first: bool,
+        ordered: Option<delivery::OrderedSend>,
     ) -> Result<Value, Refusal> {
-        // Bring run states up to date so a steer joins a run that is really running.
+        // The host can finish between owner requests. Refresh its receipts and terminal
+        // rows before a legacy steer chooses whether to join or start another run.
+        if !first {
+            let retention = session.retention;
+            self.observe_locked(session_ref).await;
+            session = self
+                .session(session_ref)?
+                .ok_or_else(|| Refusal::transient("session record missing"))?;
+            session.retention = retention;
+            session.last_activity = self.now();
+        }
         let runs: Vec<RunRecord> = self.store.read(session_ref, |tx| tx.runs())?;
+        // A native POST may be in flight before its user row or first model request
+        // is visible. Steers belong to that starting run too. An accepted queue entry
+        // with no handoff is not enough evidence to join it.
+        let sends: Vec<SendRecord> = self.store.read(session_ref, |tx| tx.sends())?;
+        let starting_runs: std::collections::BTreeSet<String> = {
+            let ledger = self
+                .ledger
+                .lock()
+                .map_err(|_| Refusal::transient("ledger unavailable"))?;
+            sends
+                .iter()
+                .filter(|s| s.lineage == session.lineage)
+                .filter_map(|send| {
+                    let receipt = ledger
+                        .record(&DeliveryId(send.delivery_id.clone()))
+                        .ok()??;
+                    matches!(
+                        receipt.state,
+                        ReceiptState::HandedToHost
+                            | ReceiptState::OutcomeUnknown
+                            | ReceiptState::Landed { .. }
+                    )
+                    .then(|| send.run_id.clone())
+                })
+                .collect()
+        };
         let active = runs
             .iter()
             .rev()
             .find(|r| r.lineage == session.lineage && r.state == "active")
+            .or_else(|| {
+                runs.iter().rev().find(|r| {
+                    r.lineage == session.lineage
+                        && r.state == "pending"
+                        && starting_runs.contains(&r.run_id)
+                })
+            })
             .cloned();
+        let delivery = if ordered.is_some() {
+            String::new()
+        } else {
+            delivery
+        };
         let joins = delivery == "steer" && active.is_some();
         let run_id = match (&active, joins) {
             (Some(active), true) => active.run_id.clone(),
@@ -670,9 +748,13 @@ impl Runner {
         };
         let send = SendRecord {
             send_id: send_id.clone(),
+            sender: serde_json::from_str::<Vec<String>>(&send_id)
+                .ok()
+                .and_then(|v| v.first().cloned()),
             lineage: session.lineage.clone(),
             fields,
             delivery: delivery.clone(),
+            ordered,
             run_id: run_id.clone(),
             delivery_id: format!(
                 "{DELIVERY_PREFIX}{session_ref}:{}:{}",
@@ -683,6 +765,7 @@ impl Runner {
             delivered: None,
             first,
             accepted_at: self.now(),
+            reconcile_deadline_ms: None,
             prompt: Some(prompt.clone()),
         };
         let interrupting = delivery == "interrupt" && active.is_some();
@@ -692,13 +775,26 @@ impl Runner {
                 tx.event(json!({"event": "admitted", "lineage_id": session.lineage}));
             }
             tx.put_session(&session, now)?;
+            if let Some(order) = &send.ordered {
+                let previous: Vec<SendRecord> = tx.sends()?;
+                for mut old in previous {
+                    if old.lineage == session.lineage && old.state == SendState::Accepted && old.delivery.is_empty()
+                        && old.ordered.as_ref().is_some_and(|o| cortexkit_role_llm_runner::delivery_order::replaces(
+                            &order.sender, order.dedupe_key.as_deref(), &o.sender, o.dedupe_key.as_deref(), false)) {
+                        old.state = SendState::Superseded;
+                        old.prompt = None;
+                        tx.put_send(&old.send_id, &old)?;
+                        tx.event(json!({"event": "send_superseded", "send_id": old.send_id}));
+                    }
+                }
+            }
             tx.put_send(&send_id, &send)?;
             tx.event(json!({"event": "send_accepted", "send_id": send_id, "delivery": delivery, "run_id": run_id}));
             if joins {
                 let mut run: RunRecord = tx.run(&run_id)?.expect("active run exists");
                 run.steers.push(send_id.clone());
                 tx.put_run(&run_id, &run)?;
-            } else {
+            } else if send.ordered.is_none() {
                 tx.put_run(
                     &run_id,
                     &RunRecord {
@@ -708,6 +804,9 @@ impl Runner {
                         state: "pending".into(),
                         reason: None,
                         error: None,
+                        context_ceiling: None,
+                        calls: vec![],
+                        call_cursors: BTreeMap::new(),
                         start_message: None,
                         steers: vec![],
                         cancel_requested: false,
@@ -723,7 +822,10 @@ impl Runner {
             }
             Ok(())
         })?;
-        if let Some(request) = Self::delivery_request(&session, &send, &prompt) {
+        if let Some(request) = (send.ordered.is_none())
+            .then(|| Self::delivery_request(&session, &send, &prompt))
+            .flatten()
+        {
             // A delivery refusal is not a send refusal: the send is durable and its
             // receipt says what happened.
             let _ = self.host.deliver(&session.key, request).await;

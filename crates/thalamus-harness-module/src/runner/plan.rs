@@ -185,10 +185,14 @@ impl PlanSpec {
             "step_transform_items",
             "composition",
             "composition_digest",
+            "senders",
+            "render_tags",
         ];
         if let Some(name) = plan.keys().find(|k| !MEMBERS.contains(&k.as_str())) {
             return Err(invalid(format!("plan.{name}")));
         }
+        super::delivery::validate_senders(plan)?;
+        cortexkit_role_llm_runner::tags::check_plan(plan, super::GROUPS).map_err(invalid)?;
         let composition = plan
             .get("composition")
             .and_then(Value::as_object)

@@ -1,11 +1,17 @@
 # The harness module as an `llm-runner/v1` runner (OpenCode 1)
 
 `ck-thalamus-harness` serves the CortexKit `llm-runner/v1` role
-(`cortexkit-role-llm-runner` 0.2.6) for sessions it runs in a private OpenCode 1
+(`cortexkit-role-llm-runner` **=0.3.0**, published from commons
+`737490bbe9ee15f3c69c5781e461e6ef4e795dde`) for sessions it runs in a private OpenCode 1
 host. A consumer drives these sessions exactly as it drives any other runner: every op
 is a `{method, params}` request on a session-bound management route to
 `thalamus-harness`. The session is the route bind's `(harness, project_root, session)`.
 It is keyed by its `session_ref` (contract §14.1) and is never a request field.
+
+Every role RESPONSE body is the **bare role reply**, not `{result: reply}`. ERROR
+frames carry the bare `{code,message,detail?}` refusal. The `harness.*` management
+ops (including the runner's `harness.delete` extension), `events_get` and other
+management dialects retain their existing response envelopes.
 
 The older `harness.*` management ops still work unchanged beside this surface.
 
@@ -14,8 +20,8 @@ The older `harness.*` management ops still work unchanged beside this surface.
 | Member | Value |
 |---|---|
 | major | `llm-runner/v1`, stability `alpha` |
-| ops | `role.describe`, `session.baseline`, `session.send`, `session.read`, `session.head`, `run.result`, `run.status`, `run.cancel`, `session.retract`, `session.subscribe`, `session.adopt` |
-| capabilities | `transcript_reads`, `run_ops`, `run_status`, `run_cancel`, `queue`, `steer`, `interrupt`, `retract`, `streaming`, `plans`, `adopt`, `retention` |
+| ops | `role.describe`, `session.baseline`, `session.send`, `session.read`, `session.head`, `run.result`, `run.status`, `run.cancel`, `session.retract`, `session.subscribe`, `run.tool_calls` |
+| capabilities | `transcript_reads`, `run_ops`, `run_status`, `run_cancel`, `queue`, `steer`, `interrupt`, `retract`, `streaming`, `plans`, `retention`, `delivery_order`, `run_tool_calls` |
 | `session_capabilities_from` | `admission` |
 | `max_bytes` | default 1 MiB, maximum 3 MiB |
 | `steer_receipt` | `confirm`: a steer counts as delivered only once the host's own history shows it |
@@ -23,7 +29,7 @@ The older `harness.*` management ops still work unchanged beside this surface.
 | `extensions` | `["harness.delete"]`. This is not part of the role. On a session route, `harness.delete` with no `session` param deletes the bound session and its private host history, and only its owner may call it. |
 
 Not declared, and therefore refused: `compaction`, `session_change`,
-`structured_output`, `input_token_cap`, `model_view` and `dispatch_attribution`.
+`adopt`, `structured_output`, `input_token_cap`, `model_view`, `tags` and `dispatch_attribution`.
 Hooks (step transforms) and the `fetch-plan-optional-tools/v1` token are not declared
 either. `run.cancel` lists no `at` points, so every cancellation happens now.
 
@@ -56,9 +62,12 @@ gets `transient`.
 - **Owners.** The owners are the daemon-attested principal of the route that admitted
   the session, and the owner of that route's scope stamp. Either one is admitted on any
   route. A `direct` or unverified caller can never admit a session or become its owner.
-- **Owner-only ops.** These are `session.send`, `session.baseline`, `session.adopt`,
+- **Owner-only ops.** These are `session.baseline`, `session.adopt`,
   `session.retract`, `run.cancel` and `harness.delete`. Reads and `session.subscribe`
-  are open to any caller that can reach the route.
+  are open to any caller that can reach the route. `session.send` also admits the
+  plan's named senders, using only their daemon-attested identity; an `idle_start`
+  requires their explicit plan grant. Owner and named-sender send IDs have separate
+  namespaces. Submission IDs are opaque, not the caller's send ID.
 - **Delivery modes.** `queue` (the default) waits in the module until the running turn
   ends. `steer` joins the running turn as OpenCode's native steer, or starts a turn when
   none is running. `interrupt` records the message, aborts the running turn (that run
@@ -67,7 +76,17 @@ gets `transient`.
   forward. A message that started its own run is reported as `turn`, with its `ref` set
   to the run id. A steer that joined a running turn is reported as `step`, with its
   `ref` set to the host message id. `unknown` means the host's history can't confirm
-  the message landed, or it can never land.
+  the message landed, or it can never land. Native `OutcomeUnknown` is reconciled
+  against byte-identical host history for a durable 120-second window. While waiting,
+  the role receipt/run remain pending. Readable history proving absence after host
+  exit resolves `HostExitedBeforeLanding`/`not_sent`; timeout instead ends the run
+  `interrupted` with reason `outcome_unknown`, leaving the native receipt uncertain.
+  A late landing settles the native ledger and emits `landed_late`, without reopening
+  the run or changing the role's already-final `unknown` receipt. Before a legacy steer chooses its run, the runner
+  reconciles native receipts and completed steps so a just-ended turn stays completed
+  and the steer can start the next turn. A pending run already handed to its native
+  host can be joined before its landing confirmation or first model request; a
+  merely queued prompt with no native handoff is not joinable.
 - **Restarts.** After a module restart, the next operation relaunches the session's host
   on the same native OpenCode session.
 
@@ -98,7 +117,7 @@ Every refusal is an ERROR body `{code, message, detail?}` and writes nothing.
 | Code | When | Detail |
 |---|---|---|
 | `invalid_params` | A malformed or unknown member of a strict request (`session.read`, `session.head`, `run.result`, `run.status`, `session.baseline`, `session.adopt`, `session.retract`, `session.subscribe`) | `field` |
-| `invalid_params` | A `delivery` that is not `queue`, `steer` or `interrupt`, or a missing `prompt` or `send_id` | `field` |
+| `invalid_params` | A malformed `delivery`, an entirely impossible landing list, or missing `send_id`; prompt/template mismatches name `template` | `field` |
 | `invalid_params` | A per-send member the runner cannot honour yet: `budget`, `stop_when`, `tool_choice`, `finalize_at_tool_calls`, `finalize_text`, `generation`, `keep_warm`, `cache`, `prompt_blocks`, `one_shot`, `auth`, `on_restart`, `structured_output`, `tools`, `context_management` | `field` |
 | `invalid_params` | `model`, `system`, `agent`, `permissions` or `disabled_builtins` on a later send that differs from the value frozen at admission, or a malformed one at admission | `field` |
 | `invalid_params` | `retention` that is zero, longer than the frozen value, sent to a session admitted without one, or above the maximum | `field`, plus `max_seconds` when it is above the maximum |
@@ -120,7 +139,7 @@ Every refusal is an ERROR body `{code, message, detail?}` and writes nothing.
 | `plan_drift` | A later send's plan, or an adoption's plan, differs from the plan applied at host start | `frozen?`, `sent` |
 | `lineage_changed` | A read naming a lineage that is not the session's current one | — |
 | `unknown_mid` | `after_mid` names no message in the lineage | — |
-| `unknown_run` | `run.result` for a run the session does not have | — |
+| `unknown_run` | `run.result` or `run.tool_calls` for a run the session does not have | — |
 | `reply_too_large` | A page holding a single message that does not fit one 4 MiB frame | `bytes`, `limit`, `subject` |
 | `expired` | A read, `run.status`, `run.cancel`, `session.retract` or `session.subscribe` on a session past its retention | `expired_at_ms` |
 | `transient` | The private host could not start or be read (retryable) | — |
@@ -133,9 +152,14 @@ answers `retracted`, `already_started` or `not_pending`.
 
 Each `session.read` entry is one OpenCode message row. The runner fills the envelope:
 `ordinal` (the row's position in the host history), `mid` (the host message id),
-`role`, `time`, `tool_calls` (each with `tool_call_id` set to the part's `callID`), and
+`role`, `written_at` (Unix milliseconds), `delivered_as` for ordered sends,
+`time` (a legacy extension), `tool_calls` (each with `tool_call_id` set to the part's `callID`), and
 `run` (`run_id`, `episode`, `final`) when the runner wrote the user message the row
-answers. `message` is the host row exactly as OpenCode returned it.
+answers. `message` is the finished host row as first ingested into the runner's durable
+journal, not a fresh projection of mutable host history. Unfinished assistant rows
+are withheld, native summary rows are excluded, and a host edit/revert that changes
+stored model content starts a new lineage. `origin` is deliberately absent: 0.3.0
+defers origins and attestation.
 
 A page also carries `lineage_id`, `next_from_ordinal` when more rows follow, and
 `head`, the last durable stream event.
@@ -144,7 +168,7 @@ A page also carries `lineage_id`, `next_from_ordinal` when more rows follow, and
 
 `session.subscribe` streams durable events from the module store as STREAM_DATA frames:
 `admitted`, `send_accepted`, `delivered`, `run_started`, `run_ended`, `message`,
-`retracted` and `adopted`. Each event carries `kind: "control"` and a `cursor` of the
+`retracted`, `adopted` and `landed_late`. Each event carries `kind: "control"` and a `cursor` of the
 form `{wal_seq, sub_index}`. `from` takes `"start"`, `"live"` (the default) or a cursor;
 a cursor still resumes after a module restart. A CANCEL frame ends the stream. An open
 subscription does not poll: it reads the log when it starts, then waits on the session's
@@ -168,3 +192,288 @@ the runner and reopens the bridge's system-store handle while preserving the
 live host; a separate unit test closes and reopens SQLite. Neither proves a
 host relaunch after a full module-process restart: the existing manager still
 refuses cross-launch native-session resume.
+## 0.3.0 capability and landing matrix
+
+Only the groups marked **served** appear in `role.describe`. A refused op gets
+`invalid_params` naming `method`; unsupported send/plan members are refused naming
+the member, before any send is recorded. There is no generic fallback to `queue`.
+
+| 0.3.0 group | Status now | Boundary / refusal |
+|---|---|---|
+| `transcript_reads` | served | Journaled `session.read` and `session.head` |
+| `run_ops` | served | `run.result` and read attribution |
+| `run_status` | served | `run.status` |
+| `run_cancel` | served | Immediate `now` only; no advertised `at` metadata |
+| `dispatch_attribution` | refused | Per-call dispatch keys/providers are not exposed by the host reader |
+| `streaming` | served | Durable subscription cursors |
+| `model_view` | later | Served with the views wiring; `view: model` currently refuses naming `view` |
+| `steer` | served | Native OpenCode steer |
+| `queue` | served | Next idle turn |
+| `interrupt` | served | Durable send, cancellation, next turn |
+| `plans` | served | Frozen scoped tools/system text and named senders/templates |
+| `compaction` | later | Async Setup, advances and applied views are served with the views wiring; `plan.compaction_item` currently refused |
+| `session_change` | refused | Refresh/fold policy is not wired |
+| `retention` | served | Whole-lineage deletion, including the ingest journal and template text |
+| `retract` | served | Pending sends can be withdrawn |
+| `input_token_cap` | refused | `budget` is refused; no invented token estimate |
+| `structured_output` | refused | `structured_output` is refused |
+| `adopt` | later | Served with the host-start head plan; `session.adopt` currently refuses `invalid_params` naming `method` |
+| `tags` | later | Served with the views wiring; `plan.render_tags: true` refuses naming `plan.render_tags` |
+| `run_tool_calls` | served | Durable `run.tool_calls` pages with host arguments, outcome and stored JSON result size |
+| `delivery_order` | served | Ordered lists, pending sends, sender grants, dedupe/expiry and typed templates |
+
+| Landing mode | Status now | Meaning |
+|---|---|---|
+| string `queue` / omitted | served | Unchanged: wait for the next idle turn |
+| string `steer` | served | Unchanged: steer a running turn, otherwise start one |
+| string `interrupt` | served | Unchanged; no array equivalent |
+| array `idle_start` | served | Starts only at idle; pending while a turn runs |
+| array `steer` | served | Joins a running run; **never starts a run** on its own |
+| array `turn_system` | refused alone | OpenCode 1 cannot place turn-scoped system text; mixed lists skip it in the sender's requested order |
+| array `tool_result` | later | Requires view editing; refused alone until wired, skipped in mixed lists |
+
+There is no 0.3.0 discovery field for a runner's subset of landing modes. A list
+containing only modes OpenCode 1 can never serve is refused as `invalid_params`
+with `field: delivery` (the contract has no separate impossible-list code). A mixed
+list falls through in order to the first possible supported mode; a supported mode
+that is not possible **yet** stays durably pending. `delivered_as.mode` tells a reader
+which mode actually landed. String sends retain their existing meaning.
+
+A template send has **no `prompt` member**. The runner renders the sender's declared
+template itself and validates its JCS digest, every required/extra slot, integer
+bounds, percentages and enum membership. A tag slot cannot validate until this
+session has assigned tags; the unserved tags group assigns none. An unknown template,
+bad digest, invalid slot, prompt beside template (even empty), or missing/empty prompt
+without a template is `invalid_params` naming `template`, with no writes. Ordinary
+non-template prompts never acquire system authority. A valid template falls through
+unsupported system landing as the **same rendered text at user authority**, never as
+an empty prompt.
+
+`dedupe_key` replaces only an undelivered ordered send from the same sender; retries
+of the old send answer `superseded`. `expires_at_ms` drops undelivered sends at their
+next boundary and retries answer `expired`. Neither changes already delivered sends.
+The ordered `delivery` array, `template`, `dedupe_key` and `expires_at_ms` all
+participate in send identity.
+
+### Tool-call pages and ceiling readiness
+
+`run.tool_calls {run_id, after?, limit?}` returns calls in host part/step order. A
+repeated model call ID is not used as the call's unique position. `args` is the host's
+stored JSON input without truncation or tag rewriting. Completed/error host states
+map to `succeeded`/`failed`; an unfinished native state is an open `pending` outcome,
+not invented dispatch evidence. `result_bytes` counts the JSON encoding of the stored
+`output` or `error` value, absent when none exists. Host dispatch evidence is not
+invented: `call_key` and `dispatched_to` remain absent when unknown. The default/maximum count limits are 50/500 calls; pages stop at 1 MiB of call
+JSON. One oversized call is returned whole if it fits a 4 MiB transport frame;
+otherwise `reply_too_large` names that call. A cursor must have been issued for
+the same run. Invalid `after`/zero `limit` refuse by those field names.
+
+**Real context-ceiling enforcement is served with the views wiring**, not this host
+reader. No ceiling capability or compaction group is advertised and no window or
+byte/token heuristic is invented. `Host::context_ceiling` is the internal input seam
+for a later runner-decided stop: supplied detail refuses a new send `context_ceiling`
+without a write and ends an active run as terminal `context_ceiling`, with identical
+`{window,size,cause}` detail on result/status and no provider error. It must be fed only
+a stop the views engine already enforced before dispatch, including native
+not-executed results for pending calls, not a provider's overflow error. Provider
+failures retain the error path. This seam does not implement an async wait:
+0.3.0's future `context_ceiling_wait` is **active**, not paused, and requires a durable
+stream/head reason and status deadline while the views engine waits for a view.
+
+## Published conformance kit 0.7.0: integration handoff
+
+The kit is pinned separately in `probes/harness-llm-runner-conformance/`, following
+the independent-workspace pattern of `probes/harness-session-events-bus/`. It brings
+a newer SUBC generation and must not change production wire pins. Its executable
+`inventory` reads the published kit's `CASES`, not a hand-maintained substitute:
+
+```sh
+cargo metadata --locked --manifest-path probes/harness-llm-runner-conformance/Cargo.toml
+cargo run --locked --manifest-path probes/harness-llm-runner-conformance/Cargo.toml --example inventory
+```
+
+**No live conformance case has been run or passed here.** The following inventory is
+an adapter handoff, not a suite report. Live conformance is unverified pending the
+separate live adapter. Unit tests and the existing real-OpenCode smoke are not
+substitutes for that adapter. Some otherwise applicable cases may expose existing
+host limitations (especially dispatch evidence); do not omit a declared group's
+cases to manufacture a pass.
+
+### Required adapter interfaces
+
+Implement the kit's `LlmRunnerSubject: cortexkit_role_harness::Harness` and
+`RunnerRoute`. `session_route(handle, session, stamp)` opens a real daemon-attested,
+session-bound management route, preserving names across restart. `request` sends
+one `{method,params}` REQUEST and decodes the terminal frame; `subscribe` collects
+stream events through a quiet window. **Never call `Runner::dispatch` in-process** or
+synthesize management replies. `owner_stamp` and `stranger_stamp` must represent
+distinct actual principals. `capabilities` must exactly match discovery groups plus
+honestly implemented fixture hooks; a missing fixture hook is not a runner capability
+exemption. `send_fields` builds the frozen scoped plan and model settings.
+
+`install_script` backs `Script {turns}` with an external OpenCode-compatible model
+endpoint. Translate Text, Reasoning and ToolCall parts unchanged. Select turn N from
+the assistant-message count in history received by the model endpoint. When a
+compaction view hides old assistant messages, select instead from a count of answers
+emitted by that endpoint, stored outside the runner's state root. Preserve scripts and invocation logs outside runner
+state across kills. Report supplied `ScriptedUsage` exactly, including omitted input
+usage. Hold/release actual model requests (`hold_next_model_step`, `await_model_step`,
+`release_model_step`), and count requests received, not replies inferred from reads.
+The existing smoke's `probes/opencode/mock_provider.py` shows the host protocol but
+is not this configurable scripted adapter.
+
+Serve model-facing `conformance_echo` through a real tool-provider module admitted
+by the session's frozen fetch plan, using a tool item that names the provider module.
+Execute the script's exact arguments/result and count invocations outside
+the runner process/state root; held calls must resolve `await_tool_call` and wait for
+`release_tool_call`. Supply a native unattributable-record fixture independently of
+reads, or explicitly prove the host cannot store one (`NotSupported` fails the case).
+For delivery-order cases implement `plan_sender` and `send_fields_with_plan`, and
+truthfully return `turn_system_supported = false`. For adoption implement
+`host_plan`/`start_host_session` outside the role, not an invented role admission.
+Retention needs inspection of the runner tombstone/deletion report, native host
+history and derived stores, plus requests for every advertised op that can export or
+list stored content. Declare a controlled-clock fixture only when advancing its clock
+also completes all expiry and deletion work due at the new time. `harness.delete` is a content-free mutation, not a transcript export.
+
+`Harness::{spawn,kill_at,restart,declared_points}` must supervise the actual module
+on an empty state root. The kit requires at least one real process kill, not just a
+fault hook or log truncation. A kill cuts exactly after the named durable boundary,
+with nothing after it reaching storage. The inventory below names the fixture hooks;
+the kit's complete narrowing list is `NARROWINGS`. In particular, the kit checks only
+Setup for compaction and has no live case for send-at-ceiling refusal.
+
+### Durable crash-point placement (not installed by this change)
+
+| Exact point | Location for the adapter's hook | Constraint |
+|---|---|---|
+| `Admitted` | `runner/send.rs`, `Runner::accept`, after the first transaction containing session/admitted/send records | Admission and send currently share one transaction; a hook must not split their atomicity |
+| `SendRecorded` | `runner/send.rs`, `Runner::accept`, after the send transaction and before `Host::deliver` | Replay must hand off once; ordered sends also choose/persist their run in `Runner::observe_inner` |
+| `StepRecorded` | `runner/events.rs`, `Runner::observe_inner`, after durable finished-step ingestion | Current observation is after native execution; a true pre-dispatch cut needs host/shim support, not just a reader hook |
+| `DispatchIntent` | Native dispatch inside `native_tools.rs`, `OwnerLane::execute` / `route.request` path; runner attribution is consumed in `Runner::observe_inner` | No per-call durable intent exists in this reader; add that record atomically before dispatch, not a fake hook in polling |
+| `ToolResultRecorded` | `runner/events.rs`, `Runner::observe_inner`, after the transaction persisting ingested tool result/call page | Native execution owns the earlier result boundary; hook must prevent next model progress for a faithful crash cut |
+| `Terminal` | `runner/events.rs`, `Runner::observe_inner`, after the transaction persisting `run_ended` and terminal state | The first terminal wins across restart |
+| `RetentionTombstoned` | `runner/events.rs`, `Runner::expire`, after tombstone/content-erasure transaction and before `Host::delete` | Must actually kill the process and finish native deletion on restart |
+| `FoldRecorded` | Future views prefix-rebuild/Setup persistence, before the first model request | Not yet present; do not declare while compaction is unserved |
+| `CompactionApplied` | Future views WAL application, before the next model request | Not yet present; means fetched async view durably recorded, not removed synchronous `compaction.ready` |
+
+All paths in this table are below `crates/thalamus-harness-module/src/`. The named
+points are the exact contract spellings; there are no crash-cut hooks in this change.
+
+### Every published 0.7.0 case
+
+No entry marked unverified was executed. Not applicable names a currently unserved
+runner group/feature, not an adapter convenience. All unverified rows require the
+real external adapter described above; no passed/failed live verdict is claimed.
+
+| Case | Status | What the adapter needs / why not applicable |
+|---|---|---|
+| `read_stable_across_host_metadata_change` | unverified | Real daemon route; scripted model and conformance_echo provider; change_host_metadata that never changes modeled content |
+| `tags_on_every_read_entry` | not applicable | tags is undeclared; needs part/tag ledger, resolve and render-plan fixture |
+| `tags_never_reused_across_runs` | not applicable | tags is undeclared; needs part/tag ledger, resolve and render-plan fixture |
+| `tags_exist_whether_or_not_rendered` | not applicable | tags is undeclared; needs part/tag ledger, resolve and render-plan fixture |
+| `tags_resolve_returns_stored_content` | not applicable | tags is undeclared; needs part/tag ledger, resolve and render-plan fixture |
+| `tags_resolve_unknown_tag_refused` | not applicable | tags is undeclared; needs part/tag ledger, resolve and render-plan fixture |
+| `tags_resolve_range_refused` | not applicable | tags is undeclared; needs part/tag ledger, resolve and render-plan fixture |
+| `tags_model_written_tags_stored_verbatim` | not applicable | tags is undeclared; needs part/tag ledger, resolve and render-plan fixture |
+| `run_tool_calls_listed_in_dispatch_order` | unverified | Real daemon route; scripted model and conformance_echo provider; three ordered calls with exact args/results; provider attribution must be observed, not guessed |
+| `run_tool_calls_unknown_run_refused` | unverified | Real daemon route; scripted model and conformance_echo provider |
+| `run_tool_calls_indeterminate_until_result` | unverified | Real daemon route; scripted model and conformance_echo provider; held native tool; actual dispatch-intent/outcome evidence (not yet exposed) |
+| `run_context_ceiling_wait_is_not_a_stall` | not applicable | Ceiling waiting is served with views wiring; HoldContextCeiling is not available |
+| `delivery_order_never_starts_a_run` | unverified | Real daemon route; scripted model and conformance_echo provider; plan_sender/send_fields_with_plan; native boundary observations, turn_system_supported=false |
+| `delivery_order_first_possible_mode` | unverified | Real daemon route; scripted model and conformance_echo provider; plan_sender/send_fields_with_plan; native boundary observations, turn_system_supported=false |
+| `delivery_order_dedupe_supersedes_queued` | unverified | Real daemon route; scripted model and conformance_echo provider; plan_sender/send_fields_with_plan; native boundary observations, turn_system_supported=false |
+| `delivery_order_expired_never_delivered` | unverified | Real daemon route; scripted model and conformance_echo provider; plan_sender/send_fields_with_plan; native boundary observations, turn_system_supported=false |
+| `delivery_order_members_without_list_refused` | unverified | Real daemon route; scripted model and conformance_echo provider; plan_sender/send_fields_with_plan; native boundary observations, turn_system_supported=false |
+| `delivery_order_list_refused_without_group` | not applicable | delivery_order is declared; this case tests its absence |
+| `delivery_order_unnamed_sender_refused` | unverified | Real daemon route; scripted model and conformance_echo provider; plan_sender/send_fields_with_plan; native boundary observations, turn_system_supported=false |
+| `delivery_order_template_renders_as_system` | unverified | Real daemon route; scripted model and conformance_echo provider; plan_sender/send_fields_with_plan; native boundary observations, turn_system_supported=false |
+| `delivery_order_bad_slot_refused` | unverified | Real daemon route; scripted model and conformance_echo provider; plan_sender/send_fields_with_plan; native boundary observations, turn_system_supported=false |
+| `adopt_binds_owner_without_a_run` | not applicable | adopt is undeclared until the host-start head plan is applied; needs host_plan/start_host_session |
+| `adopt_exact_repeat_replays_reply` | not applicable | adopt is undeclared until the host-start head plan is applied; needs host_plan/start_host_session |
+| `adopt_send_id_reuse_names_plan` | not applicable | adopt is undeclared until the host-start head plan is applied; needs host_plan/start_host_session |
+| `adopt_plan_drift_refused` | not applicable | adopt is undeclared until the host-start head plan is applied; needs host_plan/start_host_session |
+| `adopt_during_active_run` | not applicable | adopt is undeclared until the host-start head plan is applied; needs host_plan/start_host_session |
+| `adopt_other_owner_refused` | not applicable | adopt is undeclared until the host-start head plan is applied; needs host_plan/start_host_session |
+| `adopt_same_owner_readopts` | not applicable | adopt is undeclared until the host-start head plan is applied; needs host_plan/start_host_session |
+| `adopt_then_owner_sends` | not applicable | adopt is undeclared until the host-start head plan is applied; needs host_plan/start_host_session |
+| `structured_output_final_text_enforced_passed` | not applicable | structured_output is undeclared; needs schema-catalog/model observations and submit_result scripts |
+| `structured_output_final_text_with_tools_refused` | not applicable | structured_output is undeclared; needs schema-catalog/model observations and submit_result scripts |
+| `structured_output_submit_tool_ends_run` | not applicable | structured_output is undeclared; needs schema-catalog/model observations and submit_result scripts |
+| `structured_output_reserved_name_refused` | not applicable | structured_output is undeclared; needs schema-catalog/model observations and submit_result scripts |
+| `structured_output_absent_without_submit` | not applicable | structured_output is undeclared; needs schema-catalog/model observations and submit_result scripts |
+| `structured_output_failed_validation_completes` | not applicable | structured_output is undeclared; needs schema-catalog/model observations and submit_result scripts |
+| `structured_output_frozen_across_restart` | not applicable | structured_output is undeclared; needs schema-catalog/model observations and submit_result scripts |
+| `structured_output_not_inherited` | not applicable | structured_output is undeclared; needs schema-catalog/model observations and submit_result scripts |
+| `structured_output_external_ref_refused` | not applicable | structured_output is undeclared; needs schema-catalog/model observations and submit_result scripts |
+| `structured_output_sibling_never_dispatched` | not applicable | structured_output is undeclared; needs schema-catalog/model observations and submit_result scripts |
+| `input_token_cap_at_limit` | not applicable | input_token_cap is undeclared; needs exact scripted usage and not-executed-result decoder |
+| `input_token_cap_crossing_tools` | not applicable | input_token_cap is undeclared; needs exact scripted usage and not-executed-result decoder |
+| `input_token_cap_restart_between_episodes` | not applicable | input_token_cap is undeclared; needs exact scripted usage and not-executed-result decoder |
+| `input_token_cap_raise_refused` | not applicable | input_token_cap is undeclared; needs exact scripted usage and not-executed-result decoder |
+| `input_token_cap_closed_members` | not applicable | input_token_cap is undeclared; needs exact scripted usage and not-executed-result decoder |
+| `input_token_cap_usage_unreported` | not applicable | input_token_cap is undeclared; needs exact scripted usage and not-executed-result decoder |
+| `run_cancel_step_boundary_finishes_tool_batch` | not applicable | run_cancel.at does not advertise step_boundary |
+| `run_cancel_unlisted_at_refused` | not applicable | run_cancel.at does not advertise step_boundary |
+| `run_cancel_step_boundary_escalates_to_now` | not applicable | run_cancel.at does not advertise step_boundary |
+| `compaction_setup_durable_once` | not applicable | compaction/model_view are undeclared; needs Setup provider, held model requests and durable view inspection |
+| `model_view_half_open_ranges_and_travel` | not applicable | compaction/model_view are undeclared; needs Setup provider, held model requests and durable view inspection |
+| `compaction_unavailable_distinct_from_refuse` | not applicable | compaction/model_view are undeclared; needs Setup provider, held model requests and durable view inspection |
+| `role_describe_shape` | unverified | Real daemon route; scripted model and conformance_echo provider |
+| `role_describe_cacheable` | unverified | Real daemon route; scripted model and conformance_echo provider |
+| `role_describe_groups_complete` | unverified | Real daemon route; scripted model and conformance_echo provider |
+| `extra_op_still_admitted` | unverified | Real daemon route; scripted model and conformance_echo provider |
+| `describe_states_max_bytes` | unverified | Real daemon route; scripted model and conformance_echo provider |
+| `baseline_owner_only` | unverified | Real daemon route; scripted model and conformance_echo provider |
+| `baseline_matches_admission_reply` | unverified | Real daemon route; scripted model and conformance_echo provider |
+| `tail_read_is_newest_page` | unverified | Real daemon route; scripted model and conformance_echo provider |
+| `range_read_stops_by_count` | unverified | Real daemon route; scripted model and conformance_echo provider |
+| `range_read_stops_by_bytes` | unverified | Real daemon route; scripted model and conformance_echo provider |
+| `oversize_message_alone_on_its_page` | unverified | Real daemon route; scripted model and conformance_echo provider |
+| `after_mid_reads_strictly_after` | unverified | Real daemon route; scripted model and conformance_echo provider |
+| `after_mid_unknown_mid_refused` | unverified | Real daemon route; scripted model and conformance_echo provider |
+| `read_other_lineage_refused` | unverified | Real daemon route; scripted model and conformance_echo provider |
+| `lineage_id_on_every_page` | unverified | Real daemon route; scripted model and conformance_echo provider |
+| `unknown_read_field_refused` | unverified | Real daemon route; scripted model and conformance_echo provider |
+| `never_written_session_empty_page` | unverified | Real daemon route; scripted model and conformance_echo provider |
+| `never_written_session_empty_head` | unverified | Real daemon route; scripted model and conformance_echo provider |
+| `head_has_no_bodies` | unverified | Real daemon route; scripted model and conformance_echo provider |
+| `run_result_completed_final_text` | unverified | Real daemon route; scripted model and conformance_echo provider |
+| `run_result_text_parts_joined_unchanged` | unverified | Real daemon route; scripted model and conformance_echo provider |
+| `run_result_completed_no_text_is_empty` | unverified | Real daemon route; scripted model and conformance_echo provider |
+| `run_attribution_per_message` | unverified | Real daemon route; scripted model and conformance_echo provider; held tool and independent native unattributable-row fixture |
+| `run_result_interrupted_not_cancelled` | unverified | Real daemon route; scripted model and conformance_echo provider; actual process kill at DispatchIntent |
+| `dispatched_to_per_call` | not applicable | dispatch_attribution is undeclared; native dispatch-intent journal and held provider required before enabling |
+| `indeterminate_until_closed` | not applicable | dispatch_attribution is undeclared; native dispatch-intent journal and held provider required before enabling |
+| `sibling_calls_distinct_call_keys` | not applicable | dispatch_attribution is undeclared; native dispatch-intent journal and held provider required before enabling |
+| `recurring_model_id_distinct_call_keys` | not applicable | dispatch_attribution is undeclared; native dispatch-intent journal and held provider required before enabling |
+| `subscribe_from_head_no_gap_no_duplicate` | unverified | Real daemon route; scripted model and conformance_echo provider |
+| `send_id_retry_same_answer` | unverified | Real daemon route; scripted model and conformance_echo provider |
+| `send_id_retry_settled_same_answer` | unverified | Real daemon route; scripted model and conformance_echo provider |
+| `send_id_retry_written_once` | unverified | Real daemon route; scripted model and conformance_echo provider |
+| `send_id_reuse_refused_naming_field` | unverified | Real daemon route; scripted model and conformance_echo provider |
+| `send_id_reuse_writes_nothing` | unverified | Real daemon route; scripted model and conformance_echo provider |
+| `delivery_change_refused` | unverified | Real daemon route; scripted model and conformance_echo provider |
+| `delivery_change_writes_nothing` | unverified | Real daemon route; scripted model and conformance_echo provider |
+| `unknown_delivery_refused` | unverified | Real daemon route; scripted model and conformance_echo provider |
+| `undeclared_delivery_refused` | not applicable | All three legacy delivery groups are declared |
+| `guaranteed_steer_never_pending_or_unknown` | not applicable | Runner advertises confirm, not guaranteed receipts |
+| `resend_steer_delivered_stable` | unverified | Real daemon route; scripted model and conformance_echo provider |
+| `crash_at_Admitted` | unverified | Real daemon route; scripted model and conformance_echo provider; actual process kill at Admitted |
+| `crash_at_SendRecorded` | unverified | Real daemon route; scripted model and conformance_echo provider; actual process kill at SendRecorded |
+| `crash_at_StepRecorded` | not applicable | dispatch_attribution is undeclared; native dispatch-intent journal and held provider required before enabling |
+| `crash_at_DispatchIntent` | not applicable | dispatch_attribution is undeclared; native dispatch-intent journal and held provider required before enabling |
+| `crash_at_ToolResultRecorded` | unverified | Real daemon route; scripted model and conformance_echo provider; actual process kill at ToolResultRecorded |
+| `crash_at_Terminal` | unverified | Real daemon route; scripted model and conformance_echo provider; actual process kill at Terminal |
+| `retention_honoured` | unverified | Real daemon route; scripted model and conformance_echo provider; inspect durable deletion/stores and every advertised export; clock or bounded real waits |
+| `retention_run_status_expired` | unverified | Real daemon route; scripted model and conformance_echo provider; inspect durable deletion/stores and every advertised export; clock or bounded real waits |
+| `retention_no_content_served` | unverified | Real daemon route; scripted model and conformance_echo provider; inspect durable deletion/stores and every advertised export; clock or bounded real waits |
+| `retention_shorten_continues_lineage` | unverified | Real daemon route; scripted model and conformance_echo provider; inspect durable deletion/stores and every advertised export; clock or bounded real waits |
+| `retention_equal_noop` | unverified | Real daemon route; scripted model and conformance_echo provider; inspect durable deletion/stores and every advertised export; clock or bounded real waits |
+| `retention_lengthen_refused` | unverified | Real daemon route; scripted model and conformance_echo provider; inspect durable deletion/stores and every advertised export; clock or bounded real waits |
+| `retention_late_opt_in_refused` | unverified | Real daemon route; scripted model and conformance_echo provider; inspect durable deletion/stores and every advertised export; clock or bounded real waits |
+| `retention_zero_refused` | unverified | Real daemon route; scripted model and conformance_echo provider; inspect durable deletion/stores and every advertised export; clock or bounded real waits |
+| `retention_above_max_refused` | unverified | Real daemon route; scripted model and conformance_echo provider; inspect durable deletion/stores and every advertised export; clock or bounded real waits |
+| `retention_without_group_refused` | not applicable | retention is declared; this case tests its absence |
+| `retention_active_run_never_expires` | unverified | Real daemon route; scripted model and conformance_echo provider; inspect durable deletion/stores and every advertised export; clock or bounded real waits |
+| `crash_at_RetentionTombstoned` | unverified | Real daemon route; scripted model and conformance_echo provider; inspect durable deletion/stores and every advertised export; clock or bounded real waits |

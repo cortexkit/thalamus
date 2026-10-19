@@ -6,15 +6,47 @@
 //! run starts, run ends and new messages, each with its stream event in the same
 //! transaction. It runs after every mutating op, before every read, and from the
 //! watcher whenever a receipt changes or a second passes with work outstanding.
-use super::read::{attribute, outcome, parse_rows};
+use super::read::{attribute, outcome, parse_rows, Row};
 use super::send::delivered_for;
 use super::*;
 use cortexkit_role_llm_runner::subscribe::{kinds, SubscribeFrom};
-use thalamus_harness::{contract::DeliveryId, ledger::ReceiptState};
+use thalamus_harness::{
+    contract::{DeliveryId, DeliveryOrigin, LandedVia},
+    ledger::{LandedEvidence, NotSentReason, Receipt, ReceiptState, Timestamp},
+};
 
 const WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 /// Events one subscription poll returns at most; the stream continues on the next poll.
 pub const SUBSCRIBE_BATCH: usize = 256;
+
+fn history_confirms(receipt: &Receipt, native_id: &str, rows: &[Row]) -> bool {
+    let Some(ids) = &receipt.host_metadata else {
+        return false;
+    };
+    rows.iter().any(|row| {
+        if row.id != ids.message_id.0 || row.role != "user" {
+            return false;
+        }
+        let value: Value = serde_json::from_str(row.raw.get()).unwrap_or(Value::Null);
+        let Some(parts) = value["parts"].as_array().filter(|p| p.len() == 1) else {
+            return false;
+        };
+        let part = &parts[0];
+        value["info"]["sessionID"] == native_id
+            && part["id"] == ids.part_id
+            && part["messageID"] == ids.message_id.0
+            && part["sessionID"] == native_id
+            && part["type"] == "text"
+            && part["text"].as_str().map(str::as_bytes) == Some(receipt.request.text.as_bytes())
+            && part
+                .get("synthetic")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                == (receipt.request.origin == DeliveryOrigin::SystemNotice)
+            && (part.get("synthetic").is_none() || part["synthetic"].is_boolean())
+            && (part.get("ignored").is_none() || part["ignored"] == false)
+    })
+}
 
 /// One open `session.subscribe`: the session it follows, the last event it served, and
 /// the session's change signal.
@@ -96,16 +128,88 @@ impl Runner {
         let mut changed_sends = Vec::new();
         let mut changed_runs = BTreeSet::new();
         let now = self.now();
+        let ceiling = self.host.context_ceiling(&session.key, &host.id).await;
+        // Even an ended host may expose its persisted history. A failed read is not
+        // an empty history and cannot prove that an uncertain POST never landed.
+        let live_rows = self
+            .host
+            .rows(&session.key, &host.id)
+            .await
+            .ok()
+            .map(parse_rows);
         for (index, send) in sends.iter_mut().enumerate() {
             if send.lineage != session.lineage || send.state != SendState::Accepted {
                 continue;
             }
-            if send
-                .delivered
-                .as_ref()
-                .is_some_and(|d| d.is_delivered() || d.r#as == "unknown")
-            {
+            if send.delivered.as_ref().is_some_and(|d| {
+                d.is_delivered() || (d.r#as == "unknown" && send.reconcile_deadline_ms.is_none())
+            }) {
                 continue;
+            }
+            if let Some(ordered) = send.ordered.as_mut().filter(|_| send.delivery.is_empty()) {
+                if ordered.expires_at_ms.is_some_and(|at| now >= at) {
+                    send.state = SendState::Expired;
+                    send.prompt = None;
+                    changed_sends.push(index);
+                    events.push(json!({"event": "send_expired", "send_id": send.send_id}));
+                    continue;
+                }
+                if ceiling.is_some() {
+                    continue;
+                }
+                let busy = state != host::HostState::Idle;
+                let Some(mode) = super::delivery::choose(ordered, busy) else {
+                    continue;
+                };
+                let active = runs
+                    .iter_mut()
+                    .rev()
+                    .find(|r| r.lineage == session.lineage && r.state == "active");
+                if mode == cortexkit_role_llm_runner::delivery_order::Mode::Steer
+                    && active.is_none()
+                {
+                    continue;
+                }
+                ordered.landed_as = Some(mode);
+                send.delivery = if mode == cortexkit_role_llm_runner::delivery_order::Mode::Steer {
+                    "steer"
+                } else {
+                    "queue"
+                }
+                .into();
+                if let Some(active) = active.filter(|_| send.delivery == "steer") {
+                    send.run_id = active.run_id.clone();
+                    active.steers.push(send.send_id.clone());
+                    changed_runs.insert(active.run_id.clone());
+                } else {
+                    runs.push(RunRecord {
+                        run_id: send.run_id.clone(),
+                        lineage: session.lineage.clone(),
+                        send_id: send.send_id.clone(),
+                        state: "pending".into(),
+                        reason: None,
+                        error: None,
+                        context_ceiling: None,
+                        calls: vec![],
+                        call_cursors: BTreeMap::new(),
+                        start_message: None,
+                        steers: vec![],
+                        cancel_requested: false,
+                        started_at: None,
+                        ended_at: None,
+                    });
+                    changed_runs.insert(send.run_id.clone());
+                }
+                // Freeze the chosen mode and run before handing anything to the host.
+                // Recovery must repeat this handoff, not choose a different boundary.
+                self.store.write(session_ref, |tx| {
+                    tx.put_send(&send.send_id, send)?;
+                    for run in runs.iter().filter(|r| changed_runs.contains(&r.run_id)) {
+                        tx.put_run(&run.run_id, run)?;
+                    }
+                    Ok(())
+                })?;
+                changed_sends.push(index);
             }
             let receipt = self
                 .ledger
@@ -124,7 +228,15 @@ impl Runner {
                     {
                         let _ = self.host.deliver(&session.key, request).await;
                     }
-                    continue;
+                    match self
+                        .ledger
+                        .lock()
+                        .map_err(|_| "ledger mutex poisoned")?
+                        .record(&DeliveryId(send.delivery_id.clone()))?
+                    {
+                        Some(receipt) => receipt,
+                        None => continue,
+                    }
                 }
             };
             if send.prompt.take().is_some() {
@@ -138,12 +250,98 @@ impl Runner {
                     .deliver(&session.key, receipt.request.clone())
                     .await;
             }
-            let receipt = self
+            let mut receipt = self
                 .ledger
                 .lock()
                 .map_err(|_| "ledger mutex poisoned")?
                 .record(&DeliveryId(send.delivery_id.clone()))?
                 .unwrap_or(receipt);
+            let mut not_sent = matches!(receipt.state, ReceiptState::NotSent { .. });
+            if !not_sent && receipt.state == ReceiptState::OutcomeUnknown {
+                let deadline = match send.reconcile_deadline_ms {
+                    Some(deadline) => deadline,
+                    None => {
+                        let deadline = now.saturating_add(DELIVERY_RECONCILE_WAIT_MS);
+                        send.reconcile_deadline_ms = Some(deadline);
+                        changed_sends.push(index);
+                        deadline
+                    }
+                };
+                let landed = live_rows
+                    .as_ref()
+                    .is_some_and(|rows| history_confirms(&receipt, &host.native_id.0, rows));
+                let absent = live_rows.as_ref().is_some_and(|rows| {
+                    receipt
+                        .host_metadata
+                        .as_ref()
+                        .is_some_and(|ids| !rows.iter().any(|row| row.id == ids.message_id.0))
+                });
+                let resolved = if landed {
+                    Some(ReceiptState::Landed {
+                        via: LandedVia::Native,
+                        evidence: LandedEvidence::HostHistory {
+                            message_id: receipt
+                                .host_metadata
+                                .as_ref()
+                                .expect("confirmed metadata")
+                                .message_id
+                                .clone(),
+                        },
+                    })
+                } else if state == host::HostState::Ended && absent {
+                    not_sent = true;
+                    Some(ReceiptState::NotSent {
+                        reason: NotSentReason::HostExitedBeforeLanding,
+                    })
+                } else {
+                    None
+                };
+                if let Some(resolved) = resolved {
+                    receipt = self
+                        .ledger
+                        .lock()
+                        .map_err(|_| "ledger mutex poisoned")?
+                        .transition(
+                            &DeliveryId(send.delivery_id.clone()),
+                            resolved,
+                            Timestamp(now),
+                        )?;
+                } else {
+                    if now >= deadline {
+                        if send.delivered.is_none() {
+                            send.delivered = Some(Delivered::new("unknown"));
+                            changed_sends.push(index);
+                            events.push(json!({"event":"delivered", "send_id":send.send_id, "as":"unknown"}));
+                        }
+                        if let Some(run) = runs.iter_mut().find(|r| {
+                            r.run_id == send.run_id
+                                && r.send_id == send.send_id
+                                && r.state == "pending"
+                        }) {
+                            run.state = "interrupted".into();
+                            run.reason = Some("outcome_unknown".into());
+                            run.ended_at = Some(now);
+                            changed_runs.insert(run.run_id.clone());
+                            session.last_activity = now;
+                            events.push(json!({"event":"run_ended", "run_id":run.run_id, "state":run.state, "reason":run.reason}));
+                        }
+                    }
+                    continue;
+                }
+            }
+            if send.reconcile_deadline_ms.take().is_some() {
+                changed_sends.push(index);
+            }
+            if matches!(receipt.state, ReceiptState::Landed { .. })
+                && send.delivered.as_ref().is_some_and(|d| d.r#as == "unknown")
+            {
+                // A final role receipt stays final, but the native ledger must still
+                // record late evidence without reopening the run that timed out.
+                events.push(
+                    json!({"event":"landed_late", "send_id":send.send_id, "run_id":send.run_id}),
+                );
+                continue;
+            }
             let starts_run = runs
                 .iter()
                 .any(|r| r.run_id == send.run_id && r.send_id == send.send_id);
@@ -173,7 +371,7 @@ impl Runner {
                             changed_runs.insert(run.run_id.clone());
                             events.push(json!({"event": "run_started", "run_id": run.run_id}));
                         }
-                        ReceiptState::NotSent { .. } | ReceiptState::OutcomeUnknown => {
+                        _ if not_sent => {
                             run.state = "interrupted".into();
                             run.reason = Some("not_sent".into());
                             run.ended_at = Some(now);
@@ -185,23 +383,71 @@ impl Runner {
                 }
             }
         }
-        let rows = if state == host::HostState::Ended {
-            None
-        } else {
-            self.host
-                .rows(&session.key, &host.id)
-                .await
-                .ok()
-                .map(parse_rows)
-        };
-        if let Some(rows) = &rows {
-            for (ordinal, row) in rows.iter().enumerate().skip(session.observed_rows as usize) {
+        if let Some(rows) = &live_rows {
+            if session.history.is_empty() {
+                session.observed_rows = 0;
+            }
+            let finished: Vec<_> = rows
+                .iter()
+                .filter(|r| !r.summary)
+                .take_while(|r| r.role != "assistant" || r.completed)
+                .collect();
+            let changed = session.history.iter().enumerate().any(|(i, stored)| {
+                let Some(row) = finished.get(i) else {
+                    return true;
+                };
+                let old: Value = serde_json::from_str(stored).unwrap_or(Value::Null);
+                let new: Value = serde_json::from_str(row.raw.get()).unwrap_or(Value::Null);
+                old["info"]["id"] != new["info"]["id"] || old["parts"] != new["parts"]
+            });
+            if changed {
+                // An edit or revert that reaches the model starts a new lineage;
+                // already returned bytes must never change under an old cursor.
+                let old = std::mem::replace(
+                    &mut session.lineage,
+                    format!("lin_{}", uuid::Uuid::new_v4()),
+                );
+                session.history.clear();
+                session.written_at.clear();
+                session.observed_rows = 0;
+                for (index, send) in sends
+                    .iter_mut()
+                    .enumerate()
+                    .filter(|(_, s)| s.lineage == old)
+                {
+                    send.lineage = session.lineage.clone();
+                    changed_sends.push(index);
+                }
+                for run in runs.iter_mut().filter(|r| r.lineage == old) {
+                    run.lineage = session.lineage.clone();
+                    run.calls.clear();
+                    run.call_cursors.clear();
+                    changed_runs.insert(run.run_id.clone());
+                }
+                events.push(json!({"event": "lineage_changed", "lineage_id": session.lineage}));
+            }
+            for (ordinal, row) in finished
+                .iter()
+                .enumerate()
+                .skip(session.observed_rows as usize)
+            {
+                session.history.push(row.raw.get().to_owned());
+                session
+                    .written_at
+                    .push(row.time["created"].as_u64().unwrap_or(now));
                 events.push(json!({"event": "message", "ordinal": ordinal, "mid": row.id, "role": row.role}));
             }
-            if rows.len() as u64 != session.observed_rows {
-                session.observed_rows = rows.len() as u64;
-            }
+            session.observed_rows = session.history.len() as u64;
         }
+        let rows = Some(parse_rows(
+            session
+                .history
+                .iter()
+                .map(|s| {
+                    serde_json::value::RawValue::from_string(s.clone()).expect("ingested JSON")
+                })
+                .collect(),
+        ));
         // Decide which active runs have ended, from the host's own rows.
         let messages = {
             let ledger = self.ledger.lock().map_err(|_| "ledger mutex poisoned")?;
@@ -216,6 +462,21 @@ impl Runner {
             messages
         };
         let attribution = rows.as_ref().map(|rows| attribute(rows, &messages));
+        if let (Some(rows), Some(attribution)) = (&rows, &attribution) {
+            for run in runs.iter_mut().filter(|r| r.lineage == session.lineage) {
+                let calls: Vec<_> = rows
+                    .iter()
+                    .zip(attribution)
+                    .enumerate()
+                    .filter(|(_, (_, a))| a.as_deref() == Some(&run.run_id))
+                    .flat_map(|(ordinal, (row, _))| super::tool_calls::calls(row, ordinal as u64))
+                    .collect();
+                if run.calls != calls {
+                    run.calls = calls;
+                    changed_runs.insert(run.run_id.clone());
+                }
+            }
+        }
         let starts: Vec<(String, usize)> = match (&rows, &attribution) {
             (Some(rows), Some(_)) => runs
                 .iter()
@@ -232,7 +493,9 @@ impl Runner {
             .iter_mut()
             .filter(|r| r.lineage == session.lineage && r.state == "active")
         {
-            let ended = if state == host::HostState::Ended {
+            let ended = if ceiling.is_some() {
+                Some(("context_ceiling".to_owned(), None))
+            } else if state == host::HostState::Ended {
                 Some((
                     if run.cancel_requested {
                         "cancelled"
@@ -272,6 +535,9 @@ impl Runner {
                     terminal
                 };
                 run.state = terminal;
+                if run.state == "context_ceiling" {
+                    run.context_ceiling = ceiling.clone();
+                }
                 run.error = error.map(|e| serde_json::to_value(e).expect("run error is JSON"));
                 run.ended_at = Some(now);
                 changed_runs.insert(run.run_id.clone());
@@ -317,6 +583,17 @@ impl Runner {
         }) {
             return None;
         }
+        let sends: Vec<SendRecord> = self.store.read(&session_ref, |tx| tx.sends()).ok()?;
+        if sends.iter().any(|s| {
+            s.lineage == session.lineage
+                && s.state == SendState::Accepted
+                && s.delivery.is_empty()
+                && s.ordered
+                    .as_ref()
+                    .is_some_and(|o| !o.expires_at_ms.is_some_and(|at| self.now() >= at))
+        }) {
+            return None;
+        }
         let at = session
             .last_activity
             .saturating_add(seconds.saturating_mul(1000));
@@ -342,13 +619,20 @@ impl Runner {
             // launch when the session was admitted (`launch.bootstrap`) is content too,
             // so it goes with the prompts.
             session.launch.bootstrap = Default::default();
+            session.history.clear();
+            session.written_at.clear();
+            session.senders.clear();
+            session.frozen.clear();
             let now = self.now();
             self.store.write(session_ref, |tx| {
                 tx.tombstone(&session.lineage, expired_at)?;
                 tx.put_session(&session, now)?;
                 let mut sends: Vec<SendRecord> = tx.sends()?;
-                for send in sends.iter_mut().filter(|s| s.prompt.is_some()) {
+                for send in &mut sends {
                     send.prompt = None;
+                    if let Some(ordered) = &mut send.ordered {
+                        ordered.dedupe_key = None;
+                    }
                     tx.put_send(&send.send_id.clone(), send)?;
                 }
                 tx.erase_content()?;
@@ -399,7 +683,7 @@ impl Runner {
                         || sends.iter().any(|s| {
                             s.lineage == session.lineage
                                 && s.state == SendState::Accepted
-                                && s.delivered.is_none()
+                                && (s.delivered.is_none() || s.reconcile_deadline_ms.is_some())
                         }))
                 })
                 .unwrap_or(false);

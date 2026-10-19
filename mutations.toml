@@ -10857,10 +10857,10 @@ expect_message = "a refused plan admission wrote"
 
 [[control]]
 id = "harness-runner-non-owner-send-accepted"
-guards = "Only the session's attested owner principals may send into an admitted session"
-file = "crates/thalamus-harness-module/src/runner/send.rs"
-old = "Some(r) if !r.owner.admits(binding) => return Err(Refusal::not_owner(Some(&r.owner))),"
-new = "Some(r) if false && !r.owner.admits(binding) => return Err(Refusal::not_owner(Some(&r.owner))), // NON-VACUITY BREAK"
+guards = "Only attested owners or explicitly plan-named senders may send into an admitted session"
+file = "crates/thalamus-harness-module/src/runner/delivery.rs"
+old = "if let Some(session) = session.filter(|s| !s.owner.admits(binding)) {"
+new = "if let Some(session) = session.filter(|_| false) { // NON-VACUITY BREAK"
 test_file = "crates/thalamus-harness-module/src/runner/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
@@ -11321,3 +11321,442 @@ test_count_pattern = "# tests {count}\n# suites"
 expect_red = ["runner title exemption is one-use, session-local and bound to unchanged content"]
 expect_message = "Missing expected exception"
 timeout_s = 60
+
+[[control]]
+id = "llm-runner030-impossible-landing-refused"
+guards = "A list containing only impossible OpenCode 1 landing modes refuses delivery instead of waiting forever."
+file = "crates/thalamus-harness-module/src/runner/delivery.rs"
+old = '.any(|m| matches!(m, Mode::Steer | Mode::IdleStart))'
+new = '.any(|_| true) /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/runner/tests_030.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::upgrade::impossible_landing_lists_are_refused_without_writes"]
+select = "expected"
+timeout_s = 120
+build_timeout_s = 1800
+
+[[control]]
+id = "llm-runner030-prompt-template-exclusive"
+guards = "Template sends omit prompt and ordinary sends carry nonempty prompt."
+file = "crates/thalamus-harness-module/src/runner/delivery.rs"
+old = 'request.check_prompt().map_err(Refusal::invalid)?;'
+new = '/* NON-VACUITY BREAK: prompt/template admission check removed */'
+test_file = "crates/thalamus-harness-module/src/runner/tests_030.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::upgrade::invalid_templates_refuse_by_name_and_write_nothing"]
+select = "expected"
+timeout_s = 120
+build_timeout_s = 1800
+
+[[control]]
+id = "llm-runner030-template-validated-by-runner"
+guards = "A template's identity, digest and every slot are checked before any fallthrough."
+file = "crates/thalamus-harness-module/src/runner/delivery.rs"
+old = 'order::render(templates, use_, |_| false).map_err(|_| Refusal::invalid("template"))?'
+new = 'order::render(templates, use_, |_| false).unwrap_or_else(|_| "unvalidated".into()) /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/runner/tests_030.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::upgrade::invalid_templates_refuse_by_name_and_write_nothing"]
+select = "expected"
+timeout_s = 120
+build_timeout_s = 1800
+
+[[control]]
+id = "llm-runner030-tag-slot-needs-assignment"
+guards = "A syntactically valid template tag must have been assigned by this session."
+file = "crates/thalamus-harness-module/src/runner/delivery.rs"
+old = 'order::render(templates, use_, |_| false)'
+new = 'order::render(templates, use_, |_| true) /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/runner/tests_030.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::upgrade::unassigned_template_tag_slots_are_refused"]
+select = "expected"
+timeout_s = 120
+build_timeout_s = 1800
+
+[[control]]
+id = "llm-runner030-ordered-members-require-list"
+guards = "Dedupe, expiry and template members cannot silently ride legacy delivery."
+file = "crates/thalamus-harness-module/src/runner/delivery.rs"
+old = '''DeliveryOrder::decode(request.delivery_order.as_deref(), &request.runner_params)
+        .map_err(Refusal::invalid)?'''
+new = '''DeliveryOrder::decode(request.delivery_order.as_deref(), &request.runner_params)
+        .ok().flatten() /* NON-VACUITY BREAK */'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_030.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::upgrade::ordered_members_require_a_list"]
+select = "expected"
+timeout_s = 120
+build_timeout_s = 1800
+
+[[control]]
+id = "llm-runner030-unnamed-sender-refused"
+guards = "Only attested owners or plan-named senders can deliver prompts."
+file = "crates/thalamus-harness-module/src/runner/delivery.rs"
+old = 'Some(""),'
+new = 'Some(&caller), /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/runner/tests_030.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::upgrade::sender_grants_and_namespaces_are_enforced"]
+select = "expected"
+timeout_s = 120
+build_timeout_s = 1800
+
+[[control]]
+id = "llm-runner030-idle-start-grant-required"
+guards = "Named senders without an idle_start grant cannot start turns."
+file = "crates/thalamus-harness-module/src/runner/delivery.rs"
+old = 'modes.as_deref().unwrap_or_default(),'
+new = '&[], /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/runner/tests_030.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::upgrade::sender_grants_and_namespaces_are_enforced"]
+select = "expected"
+timeout_s = 120
+build_timeout_s = 1800
+
+[[control]]
+id = "llm-runner030-malformed-senders-refused"
+guards = "Malformed plan senders cannot be accepted at admission."
+file = "crates/thalamus-harness-module/src/runner/delivery.rs"
+old = 'order::plan_senders(plan).map_err(Refusal::invalid)'
+new = 'Ok(order::plan_senders(plan).unwrap_or_default()) /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/runner/tests_030.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::upgrade::undeclared_tag_rendering_and_malformed_senders_are_refused"]
+select = "expected"
+timeout_s = 120
+build_timeout_s = 1800
+
+[[control]]
+id = "llm-runner030-undeclared-tag-rendering-refused"
+guards = "A runner without tags refuses a render_tags plan before launch."
+file = "crates/thalamus-harness-module/src/runner/plan.rs"
+old = 'cortexkit_role_llm_runner::tags::check_plan(plan, super::GROUPS).map_err(invalid)?;'
+new = '/* NON-VACUITY BREAK: render_tags capability check removed */'
+test_file = "crates/thalamus-harness-module/src/runner/tests_030.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::upgrade::undeclared_tag_rendering_and_malformed_senders_are_refused"]
+select = "expected"
+timeout_s = 120
+build_timeout_s = 1800
+
+[[control]]
+id = "llm-runner030-tool-cursor-issued-for-run"
+guards = "An invented tool-call cursor is refused by name, never answered from the first page."
+file = "crates/thalamus-harness-module/src/runner/tool_calls.rs"
+old = '.ok_or_else(|| Refusal::invalid("after"))?'
+new = '.unwrap_or(&0) /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/runner/tests_030.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::upgrade::tool_calls_preserve_host_args_outcomes_sizes_and_opaque_paging"]
+select = "expected"
+timeout_s = 120
+build_timeout_s = 1800
+
+[[control]]
+id = "llm-runner030-tool-limit-zero-refused"
+guards = "A zero tool-call limit refuses limit rather than returning a false empty page."
+file = "crates/thalamus-harness-module/src/runner/tool_calls.rs"
+old = 'request.check().map_err(Refusal::invalid)?;'
+new = '/* NON-VACUITY BREAK: zero limit check removed */'
+test_file = "crates/thalamus-harness-module/src/runner/tests_030.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::upgrade::tool_calls_preserve_host_args_outcomes_sizes_and_opaque_paging"]
+select = "expected"
+timeout_s = 120
+build_timeout_s = 1800
+
+[[control]]
+id = "llm-runner030-tool-frame-refusal"
+guards = "A whole tool call that exceeds one transport frame is refused, never served or truncated."
+file = "crates/thalamus-harness-module/src/runner/tool_calls.rs"
+old = 'if framed > 4_194_304 {'
+new = 'if framed > 4_194_304 && false { /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/runner/tests_030.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::upgrade::tool_call_frame_overflow_is_refused_without_truncating_args"]
+select = "expected"
+timeout_s = 120
+build_timeout_s = 1800
+
+[[control]]
+id = "llm-runner030-ceiling-send-refusal"
+guards = "An internally reported context ceiling refuses new sends with its non-provider code."
+file = "crates/thalamus-harness-module/src/runner/send.rs"
+old = 'errors::CONTEXT_CEILING,'
+new = 'errors::TRANSIENT, /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/runner/tests_030.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::upgrade::ceiling_outcome_is_terminal_non_error_and_refuses_new_sends"]
+select = "expected"
+timeout_s = 120
+build_timeout_s = 1800
+
+[[control]]
+id = "llm-runner030-ceiling-not-provider-error"
+guards = "A runner-decided ceiling ends context_ceiling, not error."
+file = "crates/thalamus-harness-module/src/runner/events.rs"
+old = 'Some(("context_ceiling".to_owned(), None))'
+new = 'Some(("error".to_owned(), None)) /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/runner/tests_030.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::upgrade::ceiling_outcome_is_terminal_non_error_and_refuses_new_sends"]
+select = "expected"
+timeout_s = 120
+build_timeout_s = 1800
+
+[[control]]
+id = "llm-runner030-read-finished-only"
+guards = "Streaming assistant messages cannot escape through stable session.read entries."
+file = "crates/thalamus-harness-module/src/runner/events.rs"
+old = '.take_while(|r| r.role != "assistant" || r.completed)'
+new = '.take_while(|_| true) /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/runner/tests_030.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::upgrade::reads_freeze_finished_entries_and_change_lineage_on_host_edits"]
+select = "expected"
+timeout_s = 120
+build_timeout_s = 1800
+
+[[control]]
+id = "llm-runner030-duplicate-delivery-refused"
+guards = "A repeated mode in an ordered delivery list is refused before writing."
+file = "crates/thalamus-harness-module/src/runner/delivery.rs"
+old = '!= modes.len()'
+new = '== usize::MAX /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/runner/tests_030.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::upgrade::impossible_landing_lists_are_refused_without_writes"]
+select = "expected"
+timeout_s = 120
+build_timeout_s = 1800
+
+[[control]]
+id = "llm-runner030-tool-unknown-run-refused"
+guards = "Tool-call pages name an unknown run rather than returning a different run or retryable failure."
+file = "crates/thalamus-harness-module/src/runner/tool_calls.rs"
+old = 'Refusal::new(errors::UNKNOWN_RUN, "the run is not in this lineage", None)'
+new = 'Refusal::new(errors::TRANSIENT, "the run is not in this lineage", None) /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/runner/tests_030.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::upgrade::tool_calls_preserve_host_args_outcomes_sizes_and_opaque_paging"]
+select = "expected"
+timeout_s = 120
+build_timeout_s = 1800
+
+[[control]]
+id = "llm-runner030-wire-reply-is-bare"
+guards = "Role RESPONSE bodies are the role reply itself, never the older harness management result envelope."
+file = "crates/thalamus-harness-module/src/wire.rs"
+old = 'reply_text(request, FrameType::Response, text)'
+new = 'reply_text(request, FrameType::Response, &format!("{{\"result\":{text}}}")) /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/wire.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["wire::runner_wire_tests::role_replies_are_bare_and_harness_extension_keeps_its_envelope"]
+select = "expected"
+timeout_s = 120
+build_timeout_s = 1800
+
+[[control]]
+id = "llm-runner030-unadvertised-adoption-refused"
+guards = "The retained adoption implementation is unreachable on role routes until host-start plan application is supported."
+file = "crates/thalamus-harness-module/src/runner.rs"
+old = 'ops::SESSION_ADOPT if GROUPS.contains(&groups::ADOPT) =>'
+new = 'ops::SESSION_ADOPT if true => /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/runner/tests_030.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::upgrade::adoption_is_undeclared_and_refused_until_the_host_start_plan_is_wired"]
+select = "expected"
+timeout_s = 120
+build_timeout_s = 1800
+
+[[control]]
+id = "llm-runner030-undeclared-method-role-refusal"
+guards = "Undeclared role methods stay in the role router and receive invalid_params naming method."
+file = "crates/thalamus-harness-module/src/runner.rs"
+old = '|| UNSERVED_OPS.contains(&method)'
+new = '|| false /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/runner/tests_030.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::upgrade::undeclared_role_methods_get_named_role_refusals"]
+select = "expected"
+timeout_s = 120
+build_timeout_s = 1800
+
+[[control]]
+id = "llm-runner-steer-live-unknown-is-not-a-terminal"
+guards = "A live host's delayed native confirmation cannot seal a pending run interrupted before its final step and steer complete."
+file = "crates/thalamus-harness-module/src/runner/events.rs"
+old = 'let mut not_sent = matches!(receipt.state, ReceiptState::NotSent { .. });'
+new = 'let mut not_sent = matches!(receipt.state, ReceiptState::NotSent { .. } | ReceiptState::OutcomeUnknown); /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/runner/tests_steer.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::steer_races::steer_during_final_step_does_not_interrupt_a_late_confirmed_run"]
+select = "expected"
+timeout_s = 120
+build_timeout_s = 1800
+
+[[control]]
+id = "llm-runner-steer-refreshes-the-ended-turn"
+guards = "A legacy steer arriving after the host's final step starts a separate run and leaves the completed run terminal."
+file = "crates/thalamus-harness-module/src/runner/send.rs"
+old = '''let retention = session.retention;
+            self.observe_locked(session_ref).await;'''
+new = '''let retention = session.retention;
+            /* NON-VACUITY BREAK: keep the stale active-run snapshot */'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_steer.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::steer_races::steer_after_final_step_starts_a_new_run_without_reopening_the_completed_run"]
+select = "expected"
+timeout_s = 120
+build_timeout_s = 1800
+
+[[control]]
+id = "llm-runner-steer-joins-the-starting-native-run"
+guards = "A steer before the first provider request joins the already persisted native prompt instead of orphaning a second pending run."
+file = "crates/thalamus-harness-module/src/runner/send.rs"
+old = '&& starting_runs.contains(&r.run_id)'
+new = '&& false /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/runner/tests_steer.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::steer_races::steer_before_first_provider_request_joins_the_unconfirmed_native_run"]
+select = "expected"
+timeout_s = 120
+build_timeout_s = 1800
+
+[[control]]
+id = "llm-runner-unknown-start-regrouped-as-not-sent"
+guards = "A plain prompt that the host stored and ran is not declared never sent when its delivery check times out."
+file = "crates/thalamus-harness-module/src/runner/events.rs"
+old = 'let mut not_sent = matches!(receipt.state, ReceiptState::NotSent { .. });'
+new = 'let mut not_sent = matches!(receipt.state, ReceiptState::NotSent { .. } | ReceiptState::OutcomeUnknown); /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/runner/tests_steer.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::steer_races::unknown_start_is_confirmed_from_byte_identical_host_history"]
+select = "expected"
+timeout_s = 120
+build_timeout_s = 1800
+
+[[control]]
+id = "llm-runner-unknown-start-requires-identical-bytes"
+guards = "A reserved message id with different stored prompt bytes is not proof of this delivery landing."
+file = "crates/thalamus-harness-module/src/runner/events.rs"
+old = '&& part["text"].as_str().map(str::as_bytes) == Some(receipt.request.text.as_bytes())'
+new = '&& true /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/runner/tests_steer.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::steer_races::unknown_start_with_different_host_bytes_stays_pending"]
+select = "expected"
+timeout_s = 120
+build_timeout_s = 1800
+
+[[control]]
+id = "llm-runner-unknown-start-timeout-is-not-non-delivery"
+guards = "Reconciliation timeout preserves outcome_unknown rather than falsely declaring not_sent."
+file = "crates/thalamus-harness-module/src/runner/events.rs"
+old = 'run.reason = Some("outcome_unknown".into());'
+new = 'run.reason = Some("not_sent".into()); /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/runner/tests_steer.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::steer_races::unknown_start_deadline_preserves_uncertainty_instead_of_not_sent"]
+select = "expected"
+timeout_s = 120
+build_timeout_s = 1800
+
+[[control]]
+id = "llm-runner-unknown-start-ended-history-is-definitive"
+guards = "An ended host with readable history proving the start absent resolves HostExitedBeforeLanding."
+file = "crates/thalamus-harness-module/src/runner/events.rs"
+old = 'else if state == host::HostState::Ended && absent {'
+new = 'else if false && state == host::HostState::Ended && absent { /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/runner/tests_steer.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::steer_races::ended_host_without_the_start_message_is_definitively_not_sent"]
+select = "expected"
+timeout_s = 120
+build_timeout_s = 1800
+
+[[control]]
+id = "llm-runner-unknown-start-late-history-resolves-the-ledger"
+guards = "A final role unknown does not prevent late host evidence resolving the native ledger."
+file = "crates/thalamus-harness-module/src/runner/events.rs"
+old = 'let resolved = if landed {'
+new = 'let resolved = if landed && send.delivered.is_none() { /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/runner/tests_steer.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::steer_races::late_landing_updates_the_native_receipt_without_reopening_the_run"]
+select = "expected"
+timeout_s = 120
+build_timeout_s = 1800
+
+[[control]]
+id = "llm-runner-unknown-start-deadline-survives-restart"
+guards = "An uncertain start resumes its original durable deadline rather than extending its wait at each observation or restart."
+file = "crates/thalamus-harness-module/src/runner/events.rs"
+old = 'Some(deadline) => deadline,'
+new = 'Some(_) => now.saturating_add(DELIVERY_RECONCILE_WAIT_MS), /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/runner/tests_steer.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::steer_races::restart_during_reconciliation_keeps_the_original_deadline"]
+select = "expected"
+timeout_s = 120
+build_timeout_s = 1800

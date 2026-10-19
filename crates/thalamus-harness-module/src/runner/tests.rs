@@ -2,6 +2,10 @@
 use crate as hm;
 #[path = "../../tests/support/runner_fakes.rs"]
 mod fakes;
+#[path = "tests_steer.rs"]
+mod steer_races;
+#[path = "tests_030.rs"]
+mod upgrade;
 
 use super::*;
 use fakes::*;
@@ -234,7 +238,6 @@ async fn only_an_attested_owner_sends_and_reads_the_baseline() {
         ("session.baseline", json!({})),
         ("session.retract", json!({"submission_id": "a"})),
         ("run.cancel", json!({"run_id": "x"})),
-        ("session.adopt", json!({"send_id": "x", "plan": {}})),
     ] {
         let Err(error) = f.call(&stranger(), method, params).await else {
             panic!("a stranger's request was accepted: {method}");
@@ -314,16 +317,24 @@ async fn a_queued_send_waits_for_the_turn_and_can_be_retracted_before_it_starts(
         .await
         .unwrap();
     assert_eq!(queued["state"], "pending");
-    assert_eq!(queued["submission_id"], "b");
+    assert!(queued["submission_id"].is_string());
     let retracted = f
-        .call(&owner(), "session.retract", json!({"submission_id": "b"}))
+        .call(
+            &owner(),
+            "session.retract",
+            json!({"submission_id": queued["submission_id"]}),
+        )
         .await
         .unwrap();
     assert_eq!(retracted, "retracted");
     assert_eq!(
-        f.call(&owner(), "session.retract", json!({"submission_id": "b"}))
-            .await
-            .unwrap(),
+        f.call(
+            &owner(),
+            "session.retract",
+            json!({"submission_id": queued["submission_id"]})
+        )
+        .await
+        .unwrap(),
         "not_pending"
     );
     let error = f
@@ -349,9 +360,13 @@ async fn a_queued_send_waits_for_the_turn_and_can_be_retracted_before_it_starts(
         json!({"as": "turn", "ref": after["run_id"]})
     );
     assert_eq!(
-        f.call(&owner(), "session.retract", json!({"submission_id": "c"}))
-            .await
-            .unwrap(),
+        f.call(
+            &owner(),
+            "session.retract",
+            json!({"submission_id": queued["submission_id"]})
+        )
+        .await
+        .unwrap(),
         "already_started"
     );
     let status = f
@@ -883,15 +898,14 @@ async fn plan_admission_refusals_write_nothing() {
 
 #[tokio::test]
 async fn adopt_binds_the_owner_to_the_applied_plan_in_contract_order() {
+    // Exercise the retained implementation directly until host-start plan application
+    // can establish an adoptable session before any owner send.
     let f = fixture();
     let plan = worker_plan();
     // No plan applied: drift with no frozen identity.
     let error = f
-        .call(
-            &owner(),
-            "session.adopt",
-            json!({"send_id": "adopt-1", "plan": plan}),
-        )
+        .runner
+        .adopt(&owner(), &json!({"send_id": "adopt-1", "plan": plan}))
         .await
         .unwrap_err();
     assert_eq!(error.code, "plan_drift");
@@ -900,11 +914,8 @@ async fn adopt_binds_the_owner_to_the_applied_plan_in_contract_order() {
     params["plan"] = plan.clone();
     f.call(&owner(), "session.send", params).await.unwrap();
     let reply = f
-        .call(
-            &owner(),
-            "session.adopt",
-            json!({"send_id": "adopt-1", "plan": plan}),
-        )
+        .runner
+        .adopt(&owner(), &json!({"send_id": "adopt-1", "plan": plan}))
         .await
         .unwrap();
     assert_eq!(reply["owner_bound"], true);
@@ -912,22 +923,16 @@ async fn adopt_binds_the_owner_to_the_applied_plan_in_contract_order() {
     assert_eq!(reply["last_ordinal"], 0);
     f.host.answer(&f.host.only(), "done", None);
     let replay = f
-        .call(
-            &owner(),
-            "session.adopt",
-            json!({"send_id": "adopt-1", "plan": plan}),
-        )
+        .runner
+        .adopt(&owner(), &json!({"send_id": "adopt-1", "plan": plan}))
         .await
         .unwrap();
     assert_eq!(replay, reply, "a replay did not answer the original reply");
     let mut other = plan.clone();
     other["tool_items"][0]["params"]["scope"] = json!("read");
     let error = f
-        .call(
-            &owner(),
-            "session.adopt",
-            json!({"send_id": "adopt-1", "plan": other}),
-        )
+        .runner
+        .adopt(&owner(), &json!({"send_id": "adopt-1", "plan": other}))
         .await
         .unwrap_err();
     assert_eq!(
@@ -935,32 +940,26 @@ async fn adopt_binds_the_owner_to_the_applied_plan_in_contract_order() {
         ("send_id_reuse", Some(json!({"field": "plan"})))
     );
     let error = f
-        .call(
-            &owner(),
-            "session.adopt",
-            json!({"send_id": "adopt-2", "plan": other}),
-        )
+        .runner
+        .adopt(&owner(), &json!({"send_id": "adopt-2", "plan": other}))
         .await
         .unwrap_err();
     assert_eq!(error.code, "plan_drift");
     let error = f
-        .call(
-            &stranger(),
-            "session.adopt",
-            json!({"send_id": "adopt-1", "plan": plan}),
-        )
+        .runner
+        .adopt(&stranger(), &json!({"send_id": "adopt-1", "plan": plan}))
         .await
         .unwrap_err();
     assert_eq!(error.code, "scope_owner_mismatch");
     assert_eq!(
-        f.call(
-            &owner(),
-            "session.adopt",
-            json!({"send_id": "adopt-3", "plan": plan, "session": "x"})
-        )
-        .await
-        .unwrap_err()
-        .detail,
+        f.runner
+            .adopt(
+                &owner(),
+                &json!({"send_id": "adopt-3", "plan": plan, "session": "x"})
+            )
+            .await
+            .unwrap_err()
+            .detail,
         Some(json!({"field": "session"}))
     );
 }

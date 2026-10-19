@@ -1,0 +1,537 @@
+use super::*;
+use cortexkit_role_llm_runner::{
+    delivery_order::{template_digest, Template},
+    errors::ContextCeilingDetail,
+};
+
+fn ordered(id: &str, modes: Value) -> Value {
+    json!({"send_id": id, "prompt": "reminder", "delivery": modes})
+}
+
+#[tokio::test]
+async fn ordered_delivery_uses_the_first_supported_boundary_and_never_starts_from_steer() {
+    let mut f = fixture();
+    let first = f
+        .call(&owner(), "session.send", send("hello", "first"))
+        .await
+        .unwrap();
+    let steer = ordered(
+        "steer",
+        json!(["tool_result", "turn_system", "steer", "idle_start"]),
+    );
+    let reply = f
+        .call(&owner(), "session.send", steer.clone())
+        .await
+        .unwrap();
+    assert_eq!(reply["run_id"], first["run_id"]);
+    assert_eq!(reply["delivered"]["as"], "step");
+    let page = f.call(&owner(), "session.read", json!({})).await.unwrap();
+    assert_eq!(
+        page["messages"][1]["delivered_as"],
+        json!({"mode": "steer"})
+    );
+    f.host.answer(&f.host.only(), "done", None);
+    f.call(&owner(), "run.status", json!({"run_id": first["run_id"]}))
+        .await
+        .unwrap();
+    let held = ordered("held", json!(["steer"]));
+    let reply = f
+        .call(&owner(), "session.send", held.clone())
+        .await
+        .unwrap();
+    assert_eq!(reply["state"], "pending");
+    let before = f.host.session(|s| s.rows.len());
+    f.restart();
+    assert_eq!(
+        f.call(&owner(), "session.send", held.clone())
+            .await
+            .unwrap()["state"],
+        "pending"
+    );
+    assert_eq!(f.host.session(|s| s.rows.len()), before);
+    f.call(&owner(), "session.send", send("next turn", "next"))
+        .await
+        .unwrap();
+    assert_eq!(
+        f.call(&owner(), "session.send", held).await.unwrap()["delivered"]["as"],
+        "step"
+    );
+    let page = f.call(&owner(), "session.read", json!({})).await.unwrap();
+    assert_eq!(
+        page["messages"].as_array().unwrap().last().unwrap()["delivered_as"]["mode"],
+        "steer"
+    );
+}
+
+#[tokio::test]
+async fn impossible_landing_lists_are_refused_without_writes() {
+    let f = fixture();
+    for modes in [
+        json!(["turn_system"]),
+        json!(["tool_result"]),
+        json!(["turn_system", "tool_result"]),
+        json!([]),
+        json!(["steer", "steer"]),
+        json!(["unknown"]),
+    ] {
+        let error = f
+            .call(&owner(), "session.send", ordered("x", modes))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "invalid_params");
+        assert_eq!(error.detail.unwrap()["field"], "delivery");
+        assert_eq!(f.sessions_written(), 0);
+    }
+}
+
+#[tokio::test]
+async fn idle_start_waits_for_idle_and_mixed_lists_land_at_user_authority() {
+    let f = fixture();
+    let first = f
+        .call(&owner(), "session.send", send("hello", "first"))
+        .await
+        .unwrap();
+    let pending = ordered("idle", json!(["turn_system", "tool_result", "idle_start"]));
+    assert_eq!(
+        f.call(&owner(), "session.send", pending.clone())
+            .await
+            .unwrap()["state"],
+        "pending"
+    );
+    assert_eq!(f.host.session(|s| s.rows.len()), 1);
+    f.host.answer(&f.host.only(), "done", None);
+    f.call(&owner(), "run.status", json!({"run_id": first["run_id"]}))
+        .await
+        .unwrap();
+    let reply = f.call(&owner(), "session.send", pending).await.unwrap();
+    assert_ne!(reply["run_id"], first["run_id"]);
+    assert_eq!(reply["delivered"]["as"], "turn");
+    let page = f.call(&owner(), "session.read", json!({})).await.unwrap();
+    assert_eq!(page["messages"][2]["role"], "user");
+    assert_eq!(
+        page["messages"][2]["delivered_as"],
+        json!({"mode": "idle_start"})
+    );
+}
+
+#[tokio::test]
+async fn ordered_members_require_a_list() {
+    let f = fixture();
+    for (field, value) in [
+        ("dedupe_key", json!("d")),
+        ("expires_at_ms", json!(100)),
+        ("template", json!({"id":"x", "digest":"x"})),
+    ] {
+        let mut params = send("hello", "first");
+        params[field] = value;
+        let error = f.call(&owner(), "session.send", params).await.unwrap_err();
+        assert_eq!(error.detail.unwrap()["field"], field);
+        assert_eq!(f.sessions_written(), 0);
+    }
+}
+
+fn template_plan() -> (Value, Value) {
+    let template = json!({"id":"reminder", "text":"{n} items, {pct}% {kind}", "slots": {
+        "n":{"type":"integer", "min":1,"max":9}, "pct":{"type":"percentage"}, "kind":{"type":"enum","values":["ready","waiting"]}
+    }});
+    let typed: Template = serde_json::from_value(template.clone()).unwrap();
+    let mut plan = worker_plan();
+    plan["senders"] =
+        json!([{"module":"magic-context", "idle_start":true, "templates":[template]}]);
+    (
+        plan,
+        json!({"id":"reminder", "digest":template_digest(&typed), "slots":{"n":3,"pct":50,"kind":"ready"}}),
+    )
+}
+
+#[tokio::test]
+async fn template_slots_are_validated_before_fallthrough_and_render_once_at_user_authority() {
+    let f = fixture();
+    let (plan, use_) = template_plan();
+    let mut first = send("hello", "first");
+    first["plan"] = plan;
+    f.call(&owner(), "session.send", first).await.unwrap();
+    let params =
+        json!({"send_id":"templated", "delivery":["turn_system", "steer"], "template":use_});
+    let reply = f
+        .call(&binding_as("magic-context"), "session.send", params.clone())
+        .await
+        .unwrap();
+    assert_eq!(reply["delivered"]["as"], "step");
+    let page = f.call(&owner(), "session.read", json!({})).await.unwrap();
+    assert_eq!(
+        page["messages"][1]["message"]["parts"][0]["text"],
+        "3 items, 50% ready"
+    );
+    assert_eq!(page["messages"][1]["role"], "user");
+    f.call(&binding_as("magic-context"), "session.send", params)
+        .await
+        .unwrap();
+    assert_eq!(f.host.session(|s| s.rows.len()), 2);
+}
+
+#[tokio::test]
+async fn invalid_templates_refuse_by_name_and_write_nothing() {
+    let f = fixture();
+    let (plan, use_) = template_plan();
+    let mut first = send("hello", "first");
+    first["plan"] = plan;
+    f.call(&owner(), "session.send", first).await.unwrap();
+    let base = json!({"send_id":"bad", "delivery":["turn_system", "steer"], "template":use_});
+    let mut bad = Vec::new();
+    for (field, value) in [
+        ("id", json!("unknown")),
+        ("digest", json!("bad")),
+        ("slots", json!({})),
+    ] {
+        let mut p = base.clone();
+        p["template"][field] = value;
+        bad.push(p);
+    }
+    for (slot, value) in [
+        ("n", json!(10)),
+        ("n", json!("3")),
+        ("pct", json!(101)),
+        ("pct", json!(1.5)),
+        ("kind", json!("injected")),
+        ("extra", json!(3)),
+    ] {
+        let mut p = base.clone();
+        p["template"]["slots"][slot] = value;
+        bad.push(p);
+    }
+    for prompt in [json!(""), json!("override")] {
+        let mut p = base.clone();
+        p["prompt"] = prompt;
+        bad.push(p);
+    }
+    bad.push(json!({"send_id":"bad", "delivery":["steer"]}));
+    bad.push(json!({"send_id":"bad", "prompt":"", "delivery":["steer"]}));
+    let before = f.sessions_written();
+    for params in bad {
+        let error = f
+            .call(&binding_as("magic-context"), "session.send", params)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "invalid_params");
+        assert_eq!(error.detail.unwrap()["field"], "template");
+        assert_eq!(f.sessions_written(), before);
+    }
+}
+
+#[tokio::test]
+async fn sender_grants_and_namespaces_are_enforced() {
+    let f = fixture();
+    let mut first = send("hello", "shared");
+    let mut plan = worker_plan();
+    plan["senders"] = json!([{"module":"magic-context"}]);
+    first["plan"] = plan;
+    f.call(&owner(), "session.send", first).await.unwrap();
+    let before = f.sessions_written();
+    let refused = f
+        .call(
+            &binding_as("aft"),
+            "session.send",
+            ordered("x", json!(["steer"])),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "scope_owner_mismatch");
+    assert_eq!(f.sessions_written(), before);
+    let refused = f
+        .call(
+            &binding_as("magic-context"),
+            "session.send",
+            ordered("x", json!(["idle_start"])),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.detail.unwrap()["field"], "delivery");
+    assert_eq!(f.sessions_written(), before);
+    let reply = f
+        .call(
+            &binding_as("magic-context"),
+            "session.send",
+            ordered("shared", json!(["steer"])),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply["delivered"]["as"], "step");
+}
+
+#[tokio::test]
+async fn ordered_dedupe_and_expiry_survive_restart() {
+    let mut f = fixture();
+    let first = f
+        .call(&owner(), "session.send", send("hello", "first"))
+        .await
+        .unwrap();
+    let mut old = ordered("old", json!(["idle_start"]));
+    old["dedupe_key"] = json!("reminder");
+    let mut new = old.clone();
+    new["send_id"] = json!("new");
+    new["expires_at_ms"] = json!(1_000_010);
+    f.call(&owner(), "session.send", old.clone()).await.unwrap();
+    f.call(&owner(), "session.send", new.clone()).await.unwrap();
+    f.restart();
+    assert_eq!(
+        f.call(&owner(), "session.send", old).await.unwrap()["state"],
+        "superseded"
+    );
+    f.clock.store(1_000_010, Ordering::SeqCst);
+    assert_eq!(
+        f.call(&owner(), "session.send", new).await.unwrap()["state"],
+        "expired"
+    );
+    f.host.answer(&f.host.only(), "done", None);
+    f.call(&owner(), "run.status", json!({"run_id":first["run_id"]}))
+        .await
+        .unwrap();
+    assert_eq!(f.host.session(|s| s.rows.len()), 2);
+}
+
+#[tokio::test]
+async fn ceiling_outcome_is_terminal_non_error_and_refuses_new_sends() {
+    let f = fixture();
+    let first = f
+        .call(&owner(), "session.send", send("hello", "first"))
+        .await
+        .unwrap();
+    *f.host.ceiling.lock().unwrap() = Some(ContextCeilingDetail::new(100, 100, "over_window"));
+    let before = f.sessions_written();
+    let refused = f
+        .call(&owner(), "session.send", send("next", "next"))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "context_ceiling");
+    assert_eq!(
+        refused.detail,
+        Some(json!({"window":100,"size":100,"cause":"over_window"}))
+    );
+    assert_eq!(f.sessions_written(), before);
+    let status = f
+        .call(&owner(), "run.status", json!({"run_id":first["run_id"]}))
+        .await
+        .unwrap();
+    let result = f
+        .call(&owner(), "run.result", json!({"run_id":first["run_id"]}))
+        .await
+        .unwrap();
+    assert_eq!(status["state"], "context_ceiling");
+    assert_eq!(result["state"], "context_ceiling");
+    assert_eq!(status["context_ceiling"], result["context_ceiling"]);
+    assert!(status.get("error").is_none());
+    assert!(result.get("error").is_none());
+    let head = f.call(&owner(), "session.head", json!({})).await.unwrap();
+    assert_eq!(head["last_run_state"]["state"], "context_ceiling");
+}
+
+#[tokio::test]
+async fn tool_calls_preserve_host_args_outcomes_sizes_and_opaque_paging() {
+    let mut f = fixture();
+    let first = f
+        .call(&owner(), "session.send", send("hello", "first"))
+        .await
+        .unwrap();
+    let parent = f
+        .host
+        .session(|s| serde_json::from_str::<Value>(&s.rows[0]).unwrap()["info"]["id"].clone());
+    let args =
+        json!({"nested":{"text":"§9§ untouched","items":[1,true,null]},"long":"x".repeat(1024)});
+    let row = json!({"info":{"id":"tools", "role":"assistant", "parentID":parent,"finish":"stop","time":{"created":7,"completed":8}},"parts":[
+        {"id":"p1","type":"tool","callID":"same","tool":"read","state":{"status":"completed","input":args,"output":"é"}},
+        {"id":"p2","type":"tool","callID":"same","tool":"write","state":{"status":"error","input":{"x":2},"error":"failed"}}
+    ]});
+    f.host.push_raw(&row.to_string());
+    let params = json!({"run_id":first["run_id"],"limit":1});
+    let page = f
+        .call(&owner(), "run.tool_calls", params.clone())
+        .await
+        .unwrap();
+    assert_eq!(page["calls"].as_array().unwrap().len(), 1);
+    assert_eq!(page["calls"][0]["args"], args);
+    assert_eq!(page["calls"][0]["name"], "read");
+    assert_eq!(page["calls"][0]["outcome"], "succeeded");
+    assert_eq!(page["calls"][0]["result_bytes"], 4);
+    assert_eq!(page["calls"][0]["ordinal"], 1);
+    f.restart();
+    let next = f
+        .call(
+            &owner(),
+            "run.tool_calls",
+            json!({"run_id":first["run_id"], "after":page["next"]}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(next["calls"][0]["tool_call_id"], "same");
+    assert_eq!(next["calls"][0]["name"], "write");
+    assert_eq!(next["calls"][0]["outcome"], "failed");
+    assert_eq!(next["calls"][0]["result_bytes"], 8);
+    assert!(next.get("next").is_none());
+    for (member, value) in [
+        ("after", json!("invented")),
+        ("limit", json!(0)),
+        ("unknown", json!(1)),
+    ] {
+        let mut p = json!({"run_id":first["run_id"]});
+        p[member] = value;
+        let error = f.call(&owner(), "run.tool_calls", p).await.unwrap_err();
+        assert_eq!(error.detail.unwrap()["field"], member);
+    }
+    assert_eq!(
+        f.call(&owner(), "run.tool_calls", json!({"run_id":"unknown"}))
+            .await
+            .unwrap_err()
+            .code,
+        "unknown_run"
+    );
+}
+
+#[tokio::test]
+async fn tool_call_frame_overflow_is_refused_without_truncating_args() {
+    let f = fixture();
+    let first = f
+        .call(&owner(), "session.send", send("hello", "first"))
+        .await
+        .unwrap();
+    let parent = f
+        .host
+        .session(|s| serde_json::from_str::<Value>(&s.rows[0]).unwrap()["info"]["id"].clone());
+    let row = json!({"info":{"id":"huge", "role":"assistant","parentID":parent,"time":{"completed":1}},"parts":[{"type":"tool","callID":"big","tool":"read","state":{"status":"completed","input":{"large":"x".repeat(4_194_304)},"output":"ok"}}]});
+    f.host.push_raw(&row.to_string());
+    let error = f
+        .call(
+            &owner(),
+            "run.tool_calls",
+            json!({"run_id":first["run_id"]}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "reply_too_large");
+    assert_eq!(error.detail.unwrap()["subject"]["kind"], "tool_call");
+}
+
+#[tokio::test]
+async fn reads_freeze_finished_entries_and_change_lineage_on_host_edits() {
+    let mut f = fixture();
+    f.call(&owner(), "session.send", send("hello", "first"))
+        .await
+        .unwrap();
+    f.host.push_raw(&json!({"info":{"id":"streaming","role":"assistant","time":{"created":9}},"parts":[{"type":"text","text":"partial"}]}).to_string());
+    let page = f.call(&owner(), "session.read", json!({})).await.unwrap();
+    assert_eq!(page["messages"].as_array().unwrap().len(), 1);
+    assert!(page["messages"][0]["written_at"].is_u64());
+    assert!(page["messages"][0].get("origin").is_none());
+    let id = f.host.only();
+    {
+        let mut hosts = f.host.sessions.lock().unwrap();
+        let s = hosts.get_mut(&id).unwrap();
+        let mut row: Value = serde_json::from_str(&s.rows[1]).unwrap();
+        row["info"]["time"]["completed"] = json!(10);
+        row["parts"][0]["text"] = json!("finished");
+        s.rows[1] = row.to_string();
+    }
+    let finished = f.call(&owner(), "session.read", json!({})).await.unwrap();
+    assert_eq!(
+        finished["messages"][1]["message"]["parts"][0]["text"],
+        "finished"
+    );
+    f.restart();
+    assert_eq!(
+        f.call(&owner(), "session.read", json!({})).await.unwrap()["messages"],
+        finished["messages"]
+    );
+    {
+        let mut hosts = f.host.sessions.lock().unwrap();
+        let s = hosts.get_mut(&id).unwrap();
+        let mut row: Value = serde_json::from_str(&s.rows[1]).unwrap();
+        row["parts"][0]["text"] = json!("edited");
+        s.rows[1] = row.to_string();
+    }
+    let error = f
+        .call(
+            &owner(),
+            "session.read",
+            json!({"lineage_id":finished["lineage_id"]}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "lineage_changed");
+}
+
+#[tokio::test]
+async fn undeclared_tag_rendering_and_malformed_senders_are_refused() {
+    let f = fixture();
+    for (member, value, field) in [
+        ("render_tags", json!(true), "plan.render_tags"),
+        ("render_tags", json!("yes"), "plan.render_tags"),
+        (
+            "senders",
+            json!([{"module":"x"},{"module":"x"}]),
+            "plan.senders",
+        ),
+    ] {
+        let mut plan = worker_plan();
+        plan[member] = value;
+        let mut p = send("hello", "first");
+        p["plan"] = plan;
+        let error = f.call(&owner(), "session.send", p).await.unwrap_err();
+        assert_eq!(error.detail.unwrap()["field"], field);
+        assert_eq!(f.sessions_written(), 0);
+    }
+}
+
+#[tokio::test]
+async fn unassigned_template_tag_slots_are_refused() {
+    let f = fixture();
+    let template = json!({"id":"tag", "text":"See {tag}", "slots":{"tag":{"type":"tag"}}});
+    let typed: Template = serde_json::from_value(template.clone()).unwrap();
+    let mut plan = worker_plan();
+    plan["senders"] = json!([{"module":"magic-context","templates":[template]}]);
+    let mut first = send("hello", "first");
+    first["plan"] = plan;
+    f.call(&owner(), "session.send", first).await.unwrap();
+    let before = f.sessions_written();
+    let error = f.call(&binding_as("magic-context"), "session.send", json!({"send_id":"tag", "delivery":["steer"], "template":{"id":"tag","digest":template_digest(&typed),"slots":{"tag":"§1§"}}})).await.unwrap_err();
+    assert_eq!(error.detail.unwrap()["field"], "template");
+    assert_eq!(f.sessions_written(), before);
+}
+
+#[tokio::test]
+async fn adoption_is_undeclared_and_refused_until_the_host_start_plan_is_wired() {
+    let f = fixture();
+    let description = describe();
+    assert!(!description["capabilities"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("adopt")));
+    assert!(!description["majors"][0]["ops"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("session.adopt")));
+    assert!(serves("session.adopt", Some(&json!({}))));
+    let before = f.sessions_written();
+    let error = f
+        .call(
+            &owner(),
+            "session.adopt",
+            json!({"send_id":"adopt", "plan":worker_plan()}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "invalid_params");
+    assert_eq!(error.detail.unwrap()["field"], "method");
+    assert_eq!(f.sessions_written(), before);
+}
+
+#[tokio::test]
+async fn undeclared_role_methods_get_named_role_refusals() {
+    let f = fixture();
+    for method in UNSERVED_OPS {
+        assert!(serves(method, Some(&json!({}))), "{method}");
+        let error = f.call(&owner(), method, json!({})).await.unwrap_err();
+        assert_eq!(error.code, "invalid_params", "{method}");
+        assert_eq!(error.detail.unwrap()["field"], "method", "{method}");
+        assert_eq!(f.sessions_written(), 0);
+    }
+}
