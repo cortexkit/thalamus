@@ -127,7 +127,8 @@ async fn ui_uses_existing_leased_store_without_creating_another_database() {
             ("harness_delete".into(), 1),
             ("harness_ledger".into(), 5),
             ("harness_open".into(), 1),
-            ("harness_ui".into(), 1)
+            ("harness_ui".into(), 1),
+            ("high_water".into(), 1)
         ],
         "UI migrations were not applied to the existing module store"
     );
@@ -1693,7 +1694,14 @@ async fn stale_recovery_plan_stops_the_host_and_removes_its_inventory() {
         .unwrap(),
     );
     let manager = managed.0.as_ref().unwrap().clone();
-    let runner = crate::runner::Runner::new(store.clone(), ledger, manager.clone(), None).unwrap();
+    let runner = crate::runner::Runner::new(
+        store.clone(),
+        crate::high_water::test_handle(&store),
+        ledger,
+        manager.clone(),
+        None,
+    )
+    .unwrap();
     let binding = crate::runner::Binding {
         identity: subc_protocol::BindIdentity::new(&root.0, "opencode", "stale"),
         principal: Some(subc_protocol::Principal::Reserved {

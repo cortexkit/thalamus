@@ -331,15 +331,17 @@ impl Owner {
     }
 }
 
-/// A durable stream position: `{wal_seq, sub_index}`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+/// A durable stream position, with an opaque restore identity after the first scrub.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Cursor {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<String>,
     pub wal_seq: u64,
     pub sub_index: u64,
 }
 impl Cursor {
-    pub fn to_head(self) -> Map<String, Value> {
+    pub fn to_head(&self) -> Map<String, Value> {
         match serde_json::to_value(self) {
             Ok(Value::Object(map)) => map,
             _ => Map::new(),
@@ -518,21 +520,30 @@ impl Runner {
     /// the watcher's sweep, which reads every outstanding send's receipt from the ledger.
     pub fn new(
         store: Arc<cortexkit_store::SqliteStore>,
+        high_water: Arc<thalamus_high_water::HighWater>,
         ledger: crate::management::SharedLedger,
         host: Arc<dyn host::Host>,
         plans: Option<Arc<dyn Provider>>,
     ) -> Result<Arc<Self>, Error> {
-        Self::with_clock(store, ledger, host, plans, Arc::new(|| crate::now().0))
+        Self::with_clock(
+            store,
+            high_water,
+            ledger,
+            host,
+            plans,
+            Arc::new(|| crate::now().0),
+        )
     }
     pub fn with_clock(
         store: Arc<cortexkit_store::SqliteStore>,
+        high_water: Arc<thalamus_high_water::HighWater>,
         ledger: crate::management::SharedLedger,
         host: Arc<dyn host::Host>,
         plans: Option<Arc<dyn Provider>>,
         clock: Clock,
     ) -> Result<Arc<Self>, Error> {
         let wake = Arc::new(tokio::sync::Notify::new());
-        let store = Store::open(store)?;
+        let store = Store::open(store)?.with_high_water(high_water);
         ledger
             .lock()
             .map_err(|_| "ledger mutex poisoned")?

@@ -609,7 +609,10 @@ impl Runner {
         let previous = self
             .store
             .read(session_ref, |tx| tx.session::<SessionRecord>())?;
-        let lineage_no = previous.as_ref().map_or(1, |p| p.lineage_no + 1);
+        let lineage_no = previous
+            .as_ref()
+            .map_or(1, |p| p.lineage_no + 1)
+            .max(self.store.lineage_floor().saturating_add(1));
         let mut compaction_item = None;
         let mut render_tags = false;
         let limits = super::run_params::parse(&object)?;
@@ -771,7 +774,7 @@ impl Runner {
                 applied_floor: 0,
                 notice_floor: 0,
             }),
-            lineage_generation: 0,
+            lineage_generation: self.store.lineage_floor(),
             host_model: launched.model,
             render_tags,
             ended_reason: None,

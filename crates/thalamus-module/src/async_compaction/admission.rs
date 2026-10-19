@@ -420,7 +420,9 @@ mod tests {
         let source = source(0, original);
         {
             let db = store(dir.path());
-            let tags = TagLedger::from_shared(db.clone()).unwrap();
+            let tags =
+                TagLedger::from_shared(db.clone(), crate::high_water::test_handle(&db.clone()))
+                    .unwrap();
             let ledger = StepLedger::from_shared(db).unwrap();
             ledger
                 .with_actor(&scope(), |actor| {
@@ -432,7 +434,8 @@ mod tests {
                 .unwrap();
         }
         let db = store(dir.path());
-        let tags = TagLedger::from_shared(db.clone()).unwrap();
+        let tags = TagLedger::from_shared(db.clone(), crate::high_water::test_handle(&db.clone()))
+            .unwrap();
         let ledger = StepLedger::from_shared(db).unwrap();
         ledger
             .with_actor(&scope(), |actor| {
@@ -448,7 +451,8 @@ mod tests {
     fn reply_tags_are_frozen_and_signed_parts_stay_exact() {
         let dir = tempfile::tempdir().unwrap();
         let db = store(dir.path());
-        let tags = TagLedger::from_shared(db.clone()).unwrap();
+        let tags = TagLedger::from_shared(db.clone(), crate::high_water::test_handle(&db.clone()))
+            .unwrap();
         let ledger = StepLedger::from_shared(db).unwrap();
         let source = source(
             0,
@@ -484,7 +488,8 @@ mod tests {
     fn tool_result_uses_first_text_carrier_and_retained_mid_keeps_tag() {
         let dir = tempfile::tempdir().unwrap();
         let db = store(dir.path());
-        let tags = TagLedger::from_shared(db.clone()).unwrap();
+        let tags = TagLedger::from_shared(db.clone(), crate::high_water::test_handle(&db.clone()))
+            .unwrap();
         let ledger = StepLedger::from_shared(db).unwrap();
         let source = source(
             0,
@@ -511,7 +516,8 @@ mod tests {
     fn changed_stored_tag_bytes_are_refused_before_replay() {
         let dir = tempfile::tempdir().unwrap();
         let db = store(dir.path());
-        let tags = TagLedger::from_shared(db.clone()).unwrap();
+        let tags = TagLedger::from_shared(db.clone(), crate::high_water::test_handle(&db.clone()))
+            .unwrap();
         let ledger = StepLedger::from_shared(db.clone()).unwrap();
         let source = source(0, r#"{"role":"user","content":"hello"}"#);
         ledger
@@ -536,7 +542,8 @@ mod tests {
     fn cited_assistant_text_keeps_provider_state_and_plain_text_gets_its_tag() {
         let dir = tempfile::tempdir().unwrap();
         let db = store(dir.path());
-        let tags = TagLedger::from_shared(db.clone()).unwrap();
+        let tags = TagLedger::from_shared(db.clone(), crate::high_water::test_handle(&db.clone()))
+            .unwrap();
         let ledger = StepLedger::from_shared(db).unwrap();
         let original = r#"{"role":"assistant","content":[{"type":"text","text":"cited \u0078","citations":[{"type":"char_location","start_char_index":0,"end_char_index":5}]},{"type":"text","text":"plain"}]}"#;
         let source = source(0, original);
@@ -576,7 +583,8 @@ mod replay_integrity_tests {
         let ledger = Arc::new(
             thalamus_core::mid::cc_step_state::StepLedger::from_shared(db.clone()).unwrap(),
         );
-        let tags = TagLedger::from_shared(db.clone()).unwrap();
+        let tags = TagLedger::from_shared(db.clone(), crate::high_water::test_handle(&db.clone()))
+            .unwrap();
         let scope = thalamus_core::mid::cc_step_state::Scope {
             project: "/tmp".into(),
             conversation_key: "s".into(),

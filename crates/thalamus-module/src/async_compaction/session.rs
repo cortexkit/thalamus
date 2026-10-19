@@ -472,12 +472,17 @@ impl Session {
         Ok(self.engine.marker_outcome(version, cut, outcome)?)
     }
 
-    pub fn open(store: Arc<SqliteStore>, reference: &str) -> Result<Self, Error> {
-        let engine = Engine::open(store.clone(), reference)?;
+    pub fn open(
+        store: Arc<SqliteStore>,
+        high_water: Arc<thalamus_high_water::HighWater>,
+        reference: &str,
+    ) -> Result<Self, Error> {
+        let engine = Engine::open(store.clone(), high_water.clone(), reference)?;
         if store.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {
             return Err(Error("async gateway schema is ahead of this binary".into()));
         }
-        let tags = TagLedger::from_shared(store.clone()).map_err(|e| Error(e.to_string()))?;
+        let tags =
+            TagLedger::from_shared(store.clone(), high_water).map_err(|e| Error(e.to_string()))?;
         Ok(Self {
             store,
             reference: reference.into(),

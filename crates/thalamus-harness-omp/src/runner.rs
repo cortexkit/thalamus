@@ -326,7 +326,7 @@ impl Runner {
                             native_id,
                         },
                         native,
-                        sequence: 0,
+                        sequence: self.ledger().adapter_sequence_floor(),
                         epoch: 0,
                         turn_open: false,
                         busy: !observed.quiescent(),

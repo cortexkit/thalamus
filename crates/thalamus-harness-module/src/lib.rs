@@ -11,6 +11,7 @@ pub mod engram_catalog;
 pub mod engram_door;
 pub mod gateway_client;
 pub mod health;
+pub mod high_water;
 mod lanes;
 pub mod ledger_ui;
 pub mod management;

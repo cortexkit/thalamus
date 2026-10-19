@@ -1,0 +1,161 @@
+//! Startup restore repair shared by the harness's adapters and runner surface.
+
+use cortexkit_store::SqliteStore;
+use rusqlite::{params, Transaction};
+use std::{path::Path, sync::Arc};
+use thalamus_harness::high_water::{exists, RECEIPT_OUTBOX, SESSION_EVENT};
+use thalamus_high_water::{HighWater, Scrub, LINEAGES};
+use thalamus_runner_core::high_water::{self as runner, LostSession, RunnerStateLost};
+
+#[cfg(test)]
+type Registered = (std::sync::Weak<SqliteStore>, std::sync::Weak<HighWater>);
+#[cfg(test)]
+static TEST_HANDLES: std::sync::Mutex<Vec<Registered>> = std::sync::Mutex::new(Vec::new());
+
+/// Counts event batches, not public WAL positions. Subscriber history can change
+/// without allocating a tag, notice, lineage or adapter-event number.
+pub const EVENT_LOG: thalamus_high_water::Family = thalamus_high_water::Family {
+    name: "runner_event_log",
+    block: 4_096,
+    unbounded: thalamus_high_water::Unbounded::WallClock,
+};
+
+pub const FAMILIES: &[thalamus_high_water::Family] = &[
+    runner::TAGS,
+    runner::NOTICES,
+    SESSION_EVENT,
+    RECEIPT_OUTBOX,
+    LINEAGES,
+    EVENT_LOG,
+];
+
+pub fn start_top_up(handle: &Arc<HighWater>) {
+    let weak = Arc::downgrade(handle);
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+        loop {
+            interval.tick().await;
+            let Some(handle) = weak.upgrade() else {
+                break;
+            };
+            let result = tokio::task::spawn_blocking(move || handle.top_up()).await;
+            if !matches!(result, Ok(Ok(_))) {
+                tracing::warn!(target: "high_water", reason="reservation_top_up_failed", "allocations will reserve synchronously");
+            }
+        }
+    });
+}
+
+fn repair(tx: &Transaction<'_>, scrub: &Scrub) -> rusqlite::Result<()> {
+    runner::repair(tx, scrub)?;
+    thalamus_harness::high_water::repair(tx, scrub)?;
+    let mut highest = 0;
+    if exists(tx, "harness_runner_session")? {
+        let mut q = tx.prepare("SELECT session_ref,record FROM harness_runner_session")?;
+        let rows = q
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (session, raw) in rows {
+            let mut value: serde_json::Value = serde_json::from_str(&raw)
+                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+            for field in ["lineage_no", "lineage_generation"] {
+                let old = value[field].as_u64().unwrap_or(0);
+                highest = highest.max(old);
+                value[field] = scrub.raise(LINEAGES.name).apply(old).into();
+            }
+            tx.execute(
+                "UPDATE harness_runner_session SET record=?2 WHERE session_ref=?1",
+                params![session, value.to_string()],
+            )?;
+            scrub.mark_affected(tx, runner::OWNER, &session)?;
+            let wal: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(wal_seq),0)+1 FROM harness_runner_event WHERE session_ref=?1",
+                [&session],
+                |r| r.get(0),
+            )?;
+            tx.execute(
+                "INSERT INTO harness_runner_event VALUES (?1,?2,0,?3)",
+                params![
+                    session,
+                    wal,
+                    serde_json::json!({"event":"store_restored","generation":scrub.generation()})
+                        .to_string()
+                ],
+            )?;
+            // Opening reserves these repaired clocks before exposing any handle or
+            // subscriber, so count this control batch in the scrub transaction too.
+            tx.execute(
+                "UPDATE high_water_clock SET value=value+1 WHERE family=?1",
+                [EVENT_LOG.name],
+            )?;
+        }
+    }
+    scrub.lift_floor(tx, LINEAGES.name, highest)?;
+    if exists(tx, "harness_compaction_state")? {
+        tx.execute("DELETE FROM harness_compaction_state", [])?;
+    }
+    Ok(())
+}
+
+pub fn open(store: Arc<SqliteStore>, path: &Path) -> Result<Arc<HighWater>, crate::Error> {
+    #[cfg(test)]
+    let registered = Arc::downgrade(&store);
+    let handle = thalamus_high_water::check(
+        &store,
+        &thalamus_high_water::Config::new(crate::MODULE_ID, path, FAMILIES),
+    )?
+    .finish(store, repair)?;
+    if handle.report().is_warning() {
+        tracing::warn!(target: "high_water", path = %path.display(), report = ?handle.report(), "store high-water repaired or anomalous");
+    }
+    #[cfg(test)]
+    {
+        // Startup already opened this handle. Fixtures must share it rather than
+        // create competing in-memory reservations for the same sidecar.
+        let mut handles = TEST_HANDLES.lock().unwrap_or_else(|p| p.into_inner());
+        handles.retain(|(s, h)| {
+            s.strong_count() > 0 && h.strong_count() > 0 && !s.ptr_eq(&registered)
+        });
+        handles.push((registered, Arc::downgrade(&handle)));
+    }
+    Ok(handle)
+}
+
+pub struct Transition<'a>(pub &'a crate::runner::Runner);
+impl RunnerStateLost for Transition<'_> {
+    type Error = crate::Error;
+    fn runner_state_lost(&mut self, lost: &LostSession) -> Result<(), Self::Error> {
+        self.0.continue_after_restore(lost)
+    }
+}
+
+#[cfg(test)]
+pub fn test_handle(store: &Arc<SqliteStore>) -> Arc<HighWater> {
+    let mut handles = TEST_HANDLES.lock().unwrap_or_else(|p| p.into_inner());
+    handles.retain(|(s, h)| s.strong_count() > 0 && h.strong_count() > 0);
+    if let Some(h) = handles
+        .iter()
+        .find(|(s, _)| s.upgrade().is_some_and(|s| Arc::ptr_eq(&s, store)))
+        .and_then(|(_, h)| h.upgrade())
+    {
+        return h;
+    }
+    let path: String = store
+        .with_read(|c| {
+            c.query_row(
+                "SELECT file FROM pragma_database_list WHERE name='main'",
+                [],
+                |r| r.get(0),
+            )
+        })
+        .unwrap();
+    let handle = thalamus_high_water::check(
+        store,
+        &thalamus_high_water::Config::new(crate::MODULE_ID, Path::new(&path), FAMILIES),
+    )
+    .unwrap()
+    .finish(store.clone(), repair)
+    .unwrap();
+    handles.push((Arc::downgrade(store), Arc::downgrade(&handle)));
+    handle
+}

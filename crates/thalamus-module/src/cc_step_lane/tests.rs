@@ -684,7 +684,23 @@ async fn ordinary_reopen_replays_stored_tag_bytes_without_lost_state_recovery() 
     let rig = rig().await;
     assert!(rig.turn(HELLO_NEXT).await.starts_with("HTTP/1.1 200"));
     let before = rig.forwarded_raw()[0].clone();
+    let path: String = rig
+        .mids
+        .shared_store()
+        .with_read(|c| {
+            c.query_row(
+                "SELECT file FROM pragma_database_list WHERE name='main'",
+                [],
+                |r| r.get(0),
+            )
+        })
+        .unwrap();
+    rig.inner.high_water.close().unwrap();
+    let high_water =
+        crate::high_water::open(rig.mids.shared_store(), std::path::Path::new(&path)).unwrap();
+    assert!(!high_water.report().scrubbed);
     let reopened = StepLane::new(StepLaneConfig {
+        high_water,
         transport: rig.mc.clone(),
         bus: Arc::new(FakeBus::default()),
         module_id: "magic-context".into(),
@@ -987,4 +1003,180 @@ async fn advance_notice_is_published_while_view_intake_waits() {
     })
     .await
     .expect("the turn's notice is published without waiting for the intake fetch");
+}
+
+#[tokio::test]
+async fn sidecar_restore_preserves_served_bytes_and_skips_tags_notices_and_lineages() {
+    use thalamus_runner_core::{NewPart, PartKind};
+    let rig = rig().await;
+    assert!(
+        !rig.inner.high_water.report().scrubbed,
+        "fresh installs are not restores"
+    );
+    assert!(rig.turn(HELLO_NEXT).await.starts_with("HTTP/1.1 200"));
+    let before = rig.forwarded_raw()[0].clone();
+    let runtime = rig.runtime().await;
+    let binding = runtime.binding.lock().unwrap().clone();
+    let sources = rig.inner.ledger.snapshot_sources(&binding.scope).unwrap();
+    let kept_mid = &sources[0].mid;
+    let kept = rig
+        .inner
+        .tags
+        .message_rows(&runtime.reference, kept_mid)
+        .unwrap();
+    assert!(!kept.is_empty());
+    let shared = rig.mids.shared_store();
+    let path: String = shared
+        .with_read(|c| {
+            c.query_row(
+                "SELECT file FROM pragma_database_list WHERE name='main'",
+                [],
+                |r| r.get(0),
+            )
+        })
+        .unwrap();
+    let backup = std::path::Path::new(&path).with_extension("older.db");
+    shared
+        .with_read(|c| c.backup(rusqlite::DatabaseName::Main, &backup, None))
+        .unwrap();
+    let lost_tag = rig
+        .inner
+        .tags
+        .assign(
+            &runtime.reference,
+            &binding.scope.lineage_id(),
+            NewPart {
+                mid: "lost",
+                part: 0,
+                kind: &PartKind::new("text").unwrap(),
+                digest: "lost",
+                content: "lost",
+            },
+        )
+        .unwrap();
+    let lost_notice = runtime
+        .session
+        .advanced(thalamus_runner_core::compaction::NoticeInput {
+            lineage: &binding.scope.lineage_id(),
+            descent: None,
+            through_ordinal: 0,
+            read_entry: &json!({"mid":"lost"}),
+            est_tokens: 1,
+            model: "model",
+            window: None,
+            last_usage: None,
+        })
+        .unwrap()
+        .seq;
+    let lost_scope = rig
+        .inner
+        .ledger
+        .fork(&binding.scope, &binding.scope.conversation_key, None)
+        .unwrap();
+    rig.inner.high_water.close().unwrap();
+    let source = rusqlite::Connection::open(&backup).unwrap();
+    let mut destination = rusqlite::Connection::open(&path).unwrap();
+    rusqlite::backup::Backup::new(&source, &mut destination)
+        .unwrap()
+        .run_to_completion(256, Duration::ZERO, None)
+        .unwrap();
+    drop(destination);
+    let handle = crate::high_water::open(shared, std::path::Path::new(&path)).unwrap();
+    assert!(handle.report().scrubbed);
+    let restored_bus = Arc::new(FakeBus::default());
+    let lane = StepLane::new(StepLaneConfig {
+        high_water: handle.clone(),
+        transport: rig.mc.clone(),
+        bus: restored_bus.clone(),
+        module_id: "magic-context".into(),
+        mids: rig.mids.clone(),
+        usage_store: UsageStore::new(),
+        commands: CommandIntegration {
+            commands: rig.inner.commands.commands.clone(),
+            wake: Arc::new(Wake),
+            response_observations: ResponseObservationStore::new(),
+        },
+        budgets: Budgets::default(),
+    })
+    .unwrap();
+    lane.recover_startup().await.unwrap();
+    let recovered = lane
+        .inner
+        .stored_runtime(&runtime.reference)
+        .unwrap()
+        .unwrap();
+    recovered
+        .session
+        .publish_pending(restored_bus.as_ref())
+        .await
+        .unwrap();
+    assert!(
+        restored_bus
+            .notices
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|notice| notice.seq > lost_notice),
+        "even the first recovery notice must not reuse an id"
+    );
+    let scope = recovered.binding.lock().unwrap().scope.clone();
+    assert!(
+        scope.epoch > lost_scope.epoch,
+        "restored lineage generation was reused"
+    );
+    assert_ne!(scope.lineage_id(), binding.scope.lineage_id());
+    assert_eq!(
+        lane.inner
+            .tags
+            .message_rows(&runtime.reference, kept_mid)
+            .unwrap(),
+        kept,
+        "surviving tag addresses changed"
+    );
+    let mut input = completion_tests::input();
+    input.body = body(HELLO_NEXT);
+    input.wire_message_count = 3;
+    let result = lane.apply(&input).await;
+    let thalamus_core::TransformOutcome::Rewritten(bytes) = &result.outcome else {
+        panic!("{:?}", result.outcome)
+    };
+    assert_eq!(
+        String::from_utf8_lossy(bytes),
+        before,
+        "a restored surviving request must replay its served bytes exactly"
+    );
+    let next_tag = lane
+        .inner
+        .tags
+        .assign(
+            &runtime.reference,
+            &scope.lineage_id(),
+            NewPart {
+                mid: "after",
+                part: 0,
+                kind: &PartKind::new("text").unwrap(),
+                digest: "after",
+                content: "after",
+            },
+        )
+        .unwrap();
+    assert!(
+        next_tag > lost_tag,
+        "restored tag reused a handed-out number"
+    );
+    let next = recovered
+        .session
+        .advanced(thalamus_runner_core::compaction::NoticeInput {
+            lineage: &scope.lineage_id(),
+            descent: None,
+            through_ordinal: 0,
+            read_entry: &json!({"mid":"after"}),
+            est_tokens: 1,
+            model: "model",
+            window: None,
+            last_usage: None,
+        })
+        .unwrap();
+    assert!(next.seq > lost_notice, "restored notice id was reused");
+    assert!(!next.to_headers().contains_key("descends_from"));
 }

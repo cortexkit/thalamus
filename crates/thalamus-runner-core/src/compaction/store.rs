@@ -15,6 +15,7 @@ use std::{
     fmt,
     sync::{Arc, Mutex},
 };
+use thalamus_high_water::HighWater;
 
 pub const NAMESPACE: &str = "runner_compaction";
 // runner_compaction_view owns immutable view bytes; state records scalar progress
@@ -37,6 +38,11 @@ pub enum Error {
     Store(StoreError),
     Tag(crate::TagError),
     Invalid(String),
+    /// The notice could not be counted on the store's high-water clock, for example
+    /// because the sidecar's next reservation could not be written. Nothing was
+    /// recorded: a sequence number from an unreserved block could be reused after a
+    /// restore.
+    HighWater(thalamus_high_water::Error),
 }
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -71,8 +77,8 @@ struct Scalar {
     pending: Option<u64>,
     marker_done: bool,
 }
-fn read_scalar(conn: &Connection, session: &str) -> rusqlite::Result<Scalar> {
-    conn.query_row("SELECT high_water,seq,provider,applied_version,pending_version,marker_done FROM runner_compaction_state WHERE session=?1",[session],|row|Ok(Scalar {high_water:number(row.get(0)?)?,seq:number(row.get(1)?)?,provider:row.get(2)?,applied:row.get::<_,Option<String>>(3)?.map(number).transpose()?,pending:row.get::<_,Option<String>>(4)?.map(number).transpose()?,marker_done:row.get(5)?})).optional().map(Option::unwrap_or_default)
+fn read_scalar(conn: &Connection, session: &str) -> rusqlite::Result<Option<Scalar>> {
+    conn.query_row("SELECT high_water,seq,provider,applied_version,pending_version,marker_done FROM runner_compaction_state WHERE session=?1",[session],|row|Ok(Scalar {high_water:number(row.get(0)?)?,seq:number(row.get(1)?)?,provider:row.get(2)?,applied:row.get::<_,Option<String>>(3)?.map(number).transpose()?,pending:row.get::<_,Option<String>>(4)?.map(number).transpose()?,marker_done:row.get(5)?})).optional()
 }
 fn write_scalar(conn: &Connection, session: &str, state: &Scalar) -> rusqlite::Result<()> {
     conn.execute("INSERT INTO runner_compaction_state VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(session) DO UPDATE SET high_water=excluded.high_water,seq=excluded.seq,provider=excluded.provider,applied_version=excluded.applied_version,pending_version=excluded.pending_version,marker_done=excluded.marker_done",params![session,state.high_water.to_string(),state.seq.to_string(),state.provider,state.applied.map(|n|n.to_string()),state.pending.map(|n|n.to_string()),state.marker_done])?;
@@ -220,6 +226,8 @@ impl Cache {
 /// immutable; appends extend it, while reverts invalidate its retained cursor.
 pub struct Engine {
     store: Arc<SqliteStore>,
+    /// Counts every notice sequence number, so a restored store never reuses one.
+    high_water: Arc<HighWater>,
     session: String,
     cache: Mutex<Cache>,
 }
@@ -360,17 +368,35 @@ impl Engine {
 
     /// Host classification is unavailable at open. The first boundary reconstructs
     /// the tagged plan with one full batched read; later boundaries visit the suffix.
-    pub fn open(store: Arc<SqliteStore>, session: &str) -> Result<Self, Error> {
+    ///
+    /// `high_water` is the store's handle from the open check, and must count
+    /// [`crate::high_water::NOTICES`]. A session the store has no state for starts its
+    /// notice sequence at the store's floor, which a scrub raises past every number a
+    /// session unknown to the restored store could have published.
+    pub fn open(
+        store: Arc<SqliteStore>,
+        high_water: Arc<HighWater>,
+        session: &str,
+    ) -> Result<Self, Error> {
         if !super::contract::notice::is_session_ref(session) {
             return Err(Error::Invalid("session_ref".into()));
         }
+        if !high_water.has_family(crate::high_water::NOTICES.name) {
+            return Err(Error::Invalid(
+                "the high-water handle does not count compaction notices".into(),
+            ));
+        }
+        let floor = high_water.floor(crate::high_water::NOTICES.name);
         if store.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {
             return Err(Error::Invalid(
                 "compaction schema is ahead of this binary".into(),
             ));
         }
         let cache = store.with_read(|conn| {
-            let scalar = read_scalar(conn, session)?;
+            let scalar = read_scalar(conn, session)?.unwrap_or_else(|| Scalar {
+                seq: floor,
+                ..Scalar::default()
+            });
             let applied = load_view(conn, session, "runner_compaction_applied")?;
             let pending = load_view(conn, session, "runner_compaction_pending")?;
             let mut decisions = Decisions::default();
@@ -412,6 +438,7 @@ impl Engine {
         })?;
         Ok(Self {
             store,
+            high_water,
             session: session.into(),
             cache: Mutex::new(cache),
         })
@@ -941,6 +968,7 @@ impl Engine {
             .seq
             .checked_add(1)
             .ok_or_else(|| Error::Invalid("notice sequence exhausted".into()))?;
+        let mut uncounted = None;
         let result=self.store.with_conn_fenced(|conn| {
             let mut notice=AdvanceNotice::new(&self.session,scalar.seq,input.lineage,input.through_ordinal,content_digest(input.read_entry),input.est_tokens,input.model);
             let noticed:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM runner_compaction_lineage WHERE session=?1 AND lineage=?2)",params![self.session,input.lineage],|r|r.get(0))?;
@@ -959,9 +987,19 @@ impl Engine {
             drop(rows);drop(query);
             for id in consumed {conn.execute("DELETE FROM runner_compaction_event WHERE id=?1",[id])?;}
             conn.execute("INSERT OR IGNORE INTO runner_compaction_lineage VALUES (?1,?2)",params![self.session,input.lineage])?;
+            // Counted before the notice row is written and before the commit; a refusal
+            // rolls the whole notice back, events included.
+            if let Err(error) = self.high_water.admit(conn, crate::high_water::NOTICES.name, 1) {
+                uncounted = Some(error);
+                return Err(rusqlite::Error::InvalidQuery);
+            }
             conn.execute("INSERT INTO runner_compaction_notice VALUES (?1,?2,?3)",params![self.session,scalar.seq.to_string(),serde_json::to_string(&notice.to_headers()).map_err(sql_json)?])?;
             write_scalar(conn,&self.session,&scalar)?;Ok(Ok(notice))
-        })??;
+        });
+        if let Some(error) = uncounted {
+            return Err(Error::HighWater(error));
+        }
+        let result = result??;
         cache.scalar = scalar;
         Ok(result)
     }

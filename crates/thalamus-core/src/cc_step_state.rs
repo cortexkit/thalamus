@@ -576,6 +576,7 @@ impl LineageState {
 /// a lineage use the same permit; main-agent and subagent permits are independent.
 pub struct StepLedger {
     store: Arc<SqliteStore>,
+    high_water: Option<Arc<thalamus_high_water::HighWater>>,
     actors: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 

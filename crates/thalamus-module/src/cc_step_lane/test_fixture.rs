@@ -196,6 +196,7 @@ async fn rig() -> Rig {
     let usage = UsageStore::new();
     let reduce_stats = Arc::new(ReduceStats::default());
     let lane = StepLane::new(StepLaneConfig {
+        high_water: crate::high_water::test_handle(&mids.shared_store()),
         transport: Arc::clone(&mc) as Arc<dyn Transport>,
         module_id: "magic-context".into(),
         mids: Arc::clone(&mids),

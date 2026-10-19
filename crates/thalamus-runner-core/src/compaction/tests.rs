@@ -37,7 +37,7 @@ pub(super) fn open(dir: &std::path::Path) -> Arc<SqliteStore> {
 pub(super) fn scratch() -> tempfile::TempDir {
     tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap()
 }
-fn transcript() -> Vec<Transcript> {
+pub(super) fn transcript() -> Vec<Transcript> {
     (0..3)
         .map(|n| Transcript {
             ordinal: n,
@@ -63,7 +63,7 @@ fn view(version: u64, ranges: Vec<ViewRange>) -> CompactionView {
         ranges,
     )
 }
-fn kept(version: u64) -> CompactionView {
+pub(super) fn kept(version: u64) -> CompactionView {
     view(version, vec![ViewRange::keep(0, 3)])
 }
 #[derive(Default)]
@@ -85,7 +85,7 @@ impl Harness for Host {
         self.role_order
     }
 }
-fn step(
+pub(super) fn step(
     engine: &Engine,
     ledger: &TagLedger,
     transcript: &[Transcript],
@@ -106,7 +106,7 @@ fn step(
         })
         .unwrap()
 }
-fn notice(engine: &Engine) -> contract::notice::AdvanceNotice {
+pub(super) fn notice(engine: &Engine) -> contract::notice::AdvanceNotice {
     engine
         .record_notice(NoticeInput {
             lineage: "lineage",
@@ -125,7 +125,7 @@ fn notice(engine: &Engine) -> contract::notice::AdvanceNotice {
 fn notice_floor_survives_reopen_and_never_reuses_pre_restore_message_ids() {
     let dir = scratch();
     let db = open(dir.path());
-    let engine = Engine::open(db.clone(), SESSION).unwrap();
+    let engine = crate::test_support::engine(db.clone(), SESSION).unwrap();
     let published: Vec<_> = (0..20).map(|_| notice(&engine).message_id()).collect();
     drop(engine);
     db.with_conn_fenced(|conn| {
@@ -136,12 +136,12 @@ fn notice_floor_survives_reopen_and_never_reuses_pre_restore_message_ids() {
         Ok(())
     })
     .unwrap();
-    let engine = Engine::open(db.clone(), SESSION).unwrap();
+    let engine = crate::test_support::engine(db.clone(), SESSION).unwrap();
     engine.reset_after_state_loss().unwrap();
     engine.raise_notice_floor(1000).unwrap();
     assert!(engine.unpublished().unwrap().is_empty());
     drop(engine);
-    let engine = Engine::open(db, SESSION).unwrap();
+    let engine = crate::test_support::engine(db, SESSION).unwrap();
     let next = notice(&engine);
     assert_eq!(next.seq, 1001);
     assert!(!published.contains(&next.message_id()));
@@ -153,8 +153,8 @@ fn notice_floor_survives_reopen_and_never_reuses_pre_restore_message_ids() {
 fn state_loss_resets_view_without_false_revert_and_reserves_tag_floor() {
     let dir = scratch();
     let db = open(dir.path());
-    let ledger = TagLedger::from_shared(db.clone()).unwrap();
-    let engine = Engine::open(db.clone(), SESSION).unwrap();
+    let ledger = crate::test_support::ledger(db.clone()).unwrap();
+    let engine = crate::test_support::engine(db.clone(), SESSION).unwrap();
     let kind = PartKind::new(PartKind::TEXT).unwrap();
     let tag = ledger
         .assign(
@@ -242,7 +242,7 @@ fn state_loss_resets_view_without_false_revert_and_reserves_tag_floor() {
     assert!(notice.events.is_empty());
     drop(engine);
     assert_eq!(ledger.high_water(SESSION).unwrap(), 1001);
-    let engine = Engine::open(db, SESSION).unwrap();
+    let engine = crate::test_support::engine(db, SESSION).unwrap();
     assert!(engine
         .unpublished()
         .unwrap()
@@ -254,8 +254,8 @@ fn state_loss_resets_view_without_false_revert_and_reserves_tag_floor() {
 fn prefix_mismatch_is_discarded_before_persistence() {
     let dir = scratch();
     let db = open(dir.path());
-    let engine = Engine::open(db.clone(), SESSION).unwrap();
-    let ledger = TagLedger::from_shared(db).unwrap();
+    let engine = crate::test_support::engine(db.clone(), SESSION).unwrap();
+    let ledger = crate::test_support::ledger(db).unwrap();
     let view = kept(1);
     let mut messages = transcript();
     messages.pop();
@@ -300,8 +300,8 @@ fn prefix_mismatch_is_discarded_before_persistence() {
 fn wal_before_render_and_reopen_repeats_acknowledgement() {
     let dir = scratch();
     let db = open(dir.path());
-    let ledger = TagLedger::from_shared(db.clone()).unwrap();
-    let engine = Engine::open(db.clone(), SESSION).unwrap();
+    let ledger = crate::test_support::ledger(db.clone()).unwrap();
+    let engine = crate::test_support::engine(db.clone(), SESSION).unwrap();
     let view = kept(1);
     engine
         .intake(
@@ -348,8 +348,8 @@ fn wal_before_render_and_reopen_repeats_acknowledgement() {
     drop(ledger);
     drop(db);
     let db = open(dir.path());
-    let ledger = TagLedger::from_shared(db.clone()).unwrap();
-    let engine = Engine::open(db, SESSION).unwrap();
+    let ledger = crate::test_support::ledger(db.clone()).unwrap();
+    let engine = crate::test_support::engine(db, SESSION).unwrap();
     assert_eq!(
         step(
             &engine,
@@ -373,8 +373,8 @@ fn wal_before_render_and_reopen_repeats_acknowledgement() {
 fn failed_persistence_never_returns_a_renderable_plan() {
     let dir = scratch();
     let db = open(dir.path());
-    let ledger = TagLedger::from_shared(db.clone()).unwrap();
-    let engine = Engine::open(db.clone(), SESSION).unwrap();
+    let ledger = crate::test_support::ledger(db.clone()).unwrap();
+    let engine = crate::test_support::engine(db.clone(), SESSION).unwrap();
     let view = kept(1);
     engine
         .intake(
@@ -405,8 +405,8 @@ fn failed_persistence_never_returns_a_renderable_plan() {
 fn discarded_applied_view_falls_back_to_initial_until_a_newer_view() {
     let dir = scratch();
     let db = open(dir.path());
-    let ledger = TagLedger::from_shared(db.clone()).unwrap();
-    let engine = Engine::open(db, SESSION).unwrap();
+    let ledger = crate::test_support::ledger(db.clone()).unwrap();
+    let engine = crate::test_support::engine(db, SESSION).unwrap();
     let view = kept(3);
     engine
         .intake(
@@ -459,8 +459,8 @@ fn discarded_applied_view_falls_back_to_initial_until_a_newer_view() {
 fn replacement_bytes_are_final_and_only_kept_text_gets_tags() {
     let dir = scratch();
     let db = open(dir.path());
-    let ledger = TagLedger::from_shared(db.clone()).unwrap();
-    let engine = Engine::open(db, SESSION).unwrap();
+    let ledger = crate::test_support::ledger(db.clone()).unwrap();
+    let engine = crate::test_support::engine(db, SESSION).unwrap();
     let transcript = transcript();
     for entry in &transcript {
         ledger
@@ -530,8 +530,8 @@ fn replacement_bytes_are_final_and_only_kept_text_gets_tags() {
 fn drop_unknown_part_tool_pair_and_role_order_are_distinct() {
     let dir = scratch();
     let db = open(dir.path());
-    let ledger = TagLedger::from_shared(db.clone()).unwrap();
-    let engine = Engine::open(db, SESSION).unwrap();
+    let ledger = crate::test_support::ledger(db.clone()).unwrap();
+    let engine = crate::test_support::engine(db, SESSION).unwrap();
     let bad = view(
         1,
         vec![ViewRange::keep_with_edits(
@@ -639,8 +639,8 @@ fn signed_reasoning_strips_completed_defers_live_and_can_refuse() {
     ] {
         let dir = scratch();
         let db = open(dir.path());
-        let ledger = TagLedger::from_shared(db.clone()).unwrap();
-        let engine = Engine::open(db, SESSION).unwrap();
+        let ledger = crate::test_support::ledger(db.clone()).unwrap();
+        let engine = crate::test_support::engine(db, SESSION).unwrap();
         let mut transcript = transcript();
         transcript[2].parts[0].bytes = "signed".into();
         transcript[2].completed_turn = completed;
@@ -678,8 +678,8 @@ fn signed_reasoning_strips_completed_defers_live_and_can_refuse() {
 fn server_binding_keeps_completed_signed_bytes_across_reopen() {
     let dir = scratch();
     let db = open(dir.path());
-    let ledger = TagLedger::from_shared(db.clone()).unwrap();
-    let engine = Engine::open(db.clone(), SESSION).unwrap();
+    let ledger = crate::test_support::ledger(db.clone()).unwrap();
+    let engine = crate::test_support::engine(db.clone(), SESSION).unwrap();
     let mut transcript = transcript();
     transcript[2].parts[0].bytes = "signed".into();
     let v = view(
@@ -704,7 +704,7 @@ fn server_binding_keeps_completed_signed_bytes_across_reopen() {
         .iter()
         .any(|e| e.token().contains("strip_signed_reasoning")));
     drop(engine);
-    let engine = Engine::open(db, SESSION).unwrap();
+    let engine = crate::test_support::engine(db, SESSION).unwrap();
     assert_eq!(
         step(&engine, &ledger, &transcript, &Host::default(), policy),
         first
@@ -716,8 +716,8 @@ fn server_binding_keeps_completed_signed_bytes_across_reopen() {
 fn server_binding_defers_current_signed_loop_until_user_boundary() {
     let dir = scratch();
     let db = open(dir.path());
-    let ledger = TagLedger::from_shared(db.clone()).unwrap();
-    let engine = Engine::open(db, SESSION).unwrap();
+    let ledger = crate::test_support::ledger(db.clone()).unwrap();
+    let engine = crate::test_support::engine(db, SESSION).unwrap();
     let mut transcript = transcript();
     transcript[2].parts[0].bytes = "signed".into();
     transcript[2].completed_turn = false;
@@ -751,8 +751,8 @@ fn server_binding_defers_current_signed_loop_until_user_boundary() {
 fn server_binding_ceiling_overrides_current_signed_loop_deferral() {
     let dir = scratch();
     let db = open(dir.path());
-    let ledger = TagLedger::from_shared(db.clone()).unwrap();
-    let engine = Engine::open(db, SESSION).unwrap();
+    let ledger = crate::test_support::ledger(db.clone()).unwrap();
+    let engine = crate::test_support::engine(db, SESSION).unwrap();
     let mut transcript = transcript();
     transcript[2].parts[0].bytes = "signed".into();
     transcript[2].completed_turn = false;
@@ -796,8 +796,8 @@ fn server_binding_ceiling_overrides_current_signed_loop_deferral() {
 fn durable_events_split_without_loss_and_marker_outcomes_follow_the_cut() {
     let dir = scratch();
     let db = open(dir.path());
-    let ledger = TagLedger::from_shared(db.clone()).unwrap();
-    let engine = Engine::open(db, SESSION).unwrap();
+    let ledger = crate::test_support::ledger(db.clone()).unwrap();
+    let engine = crate::test_support::engine(db, SESSION).unwrap();
     for n in 0..40 {
         engine
             .queue_event(
@@ -871,7 +871,7 @@ fn durable_events_split_without_loss_and_marker_outcomes_follow_the_cut() {
 fn schema_ahead_refuses_without_changing_the_store() {
     let dir = scratch();
     let db = open(dir.path());
-    let _engine = Engine::open(db.clone(), SESSION).unwrap();
+    let _engine = crate::test_support::engine(db.clone(), SESSION).unwrap();
     assert_eq!(MIGRATIONS.len(), 1);
     assert_eq!(NAMESPACE, "runner_compaction");
     db.migrate(
@@ -885,7 +885,7 @@ fn schema_ahead_refuses_without_changing_the_store() {
         ],
     )
     .unwrap();
-    assert!(Engine::open(db, SESSION).is_err());
+    assert!(crate::test_support::engine(db, SESSION).is_err());
 }
 
 #[derive(Default)]
@@ -1031,8 +1031,8 @@ fn ceiling_waits_uses_absolute_deadline_and_chooses_terminal_causes() {
 fn an_applied_view_tags_new_tail_parts_without_changing_its_version() {
     let dir = scratch();
     let db = open(dir.path());
-    let ledger = TagLedger::from_shared(db.clone()).unwrap();
-    let engine = Engine::open(db, SESSION).unwrap();
+    let ledger = crate::test_support::ledger(db.clone()).unwrap();
+    let engine = crate::test_support::engine(db, SESSION).unwrap();
     let v = kept(1);
     let mut transcript = transcript();
     engine
@@ -1094,8 +1094,8 @@ pub(super) fn replay_plan(
 ) -> Vec<serde_json::Value> {
     let dir = scratch();
     let db = open(dir.path());
-    let ledger = TagLedger::from_shared(db.clone()).unwrap();
-    let engine = Engine::open(db, SESSION).unwrap();
+    let ledger = crate::test_support::ledger(db.clone()).unwrap();
+    let engine = crate::test_support::engine(db, SESSION).unwrap();
     let transcript: Vec<_> = rows
         .iter()
         .map(|m| Transcript {
@@ -1199,8 +1199,8 @@ pub(super) fn replay_plan(
 fn assistant_tags_are_provider_specific_and_frozen_at_first_render() {
     let dir = scratch();
     let db = open(dir.path());
-    let ledger = TagLedger::from_shared(db.clone()).unwrap();
-    let engine = Engine::open(db.clone(), SESSION).unwrap();
+    let ledger = crate::test_support::ledger(db.clone()).unwrap();
+    let engine = crate::test_support::engine(db.clone(), SESSION).unwrap();
     let mut transcript = transcript();
     transcript[1].role = "assistant".into();
     transcript[1].parts.extend([
@@ -1305,7 +1305,7 @@ fn descent_is_emitted_only_on_the_lineages_first_durable_notice() {
     use super::notice::{Descent, ReadEntry};
     let dir = scratch();
     let db = open(dir.path());
-    let engine = Engine::open(db.clone(), SESSION).unwrap();
+    let engine = crate::test_support::engine(db.clone(), SESSION).unwrap();
     let old = vec![
         ReadEntry {
             ordinal: 0,
@@ -1355,7 +1355,7 @@ fn descent_is_emitted_only_on_the_lineages_first_durable_notice() {
     drop(engine);
     drop(db);
     let db = open(dir.path());
-    let engine = Engine::open(db, SESSION).unwrap();
+    let engine = crate::test_support::engine(db, SESSION).unwrap();
     assert_eq!(engine.unpublished().unwrap()[0], first);
     let second = engine.record_notice(input()).unwrap();
     assert_eq!(second.descends_from, None);
@@ -1366,8 +1366,8 @@ fn descent_is_emitted_only_on_the_lineages_first_durable_notice() {
 fn initial_render_freezes_assistant_choices_before_the_first_view() {
     let dir = scratch();
     let db = open(dir.path());
-    let ledger = TagLedger::from_shared(db.clone()).unwrap();
-    let engine = Engine::open(db, SESSION).unwrap();
+    let ledger = crate::test_support::ledger(db.clone()).unwrap();
+    let engine = crate::test_support::engine(db, SESSION).unwrap();
     let mut transcript = transcript();
     transcript[1].role = "assistant".into();
     ledger
@@ -1422,8 +1422,8 @@ fn initial_render_freezes_assistant_choices_before_the_first_view() {
 fn marker_notice_is_recorded_before_discard_removes_its_acknowledgement() {
     let dir = scratch();
     let db = open(dir.path());
-    let ledger = TagLedger::from_shared(db.clone()).unwrap();
-    let engine = Engine::open(db, SESSION).unwrap();
+    let ledger = crate::test_support::ledger(db.clone()).unwrap();
+    let engine = crate::test_support::engine(db, SESSION).unwrap();
     let v = view(
         1,
         vec![ViewRange::replace(0, 1, "[]"), ViewRange::keep(1, 3)],
@@ -1469,8 +1469,8 @@ fn marker_notice_is_recorded_before_discard_removes_its_acknowledgement() {
 fn initial_boundaries_do_not_read_tags_until_render_and_provider_changes_rebuild() {
     let dir = scratch();
     let db = open(dir.path());
-    let ledger = TagLedger::from_shared(db.clone()).unwrap();
-    let engine = Engine::open(db, SESSION).unwrap();
+    let ledger = crate::test_support::ledger(db.clone()).unwrap();
+    let engine = crate::test_support::engine(db, SESSION).unwrap();
     let mut transcript = transcript();
     transcript[1].role = "assistant".into();
     for entry in &transcript {

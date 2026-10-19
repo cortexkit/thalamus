@@ -32,7 +32,12 @@ fn fixture() -> (tempfile::TempDir, Fake, Session) {
         .unwrap(),
     );
     store.with_conn_fenced(|conn| conn.execute_batch("CREATE TABLE usage_facts(unused TEXT); CREATE TABLE usage_boot_state(unused TEXT);")).unwrap();
-    let session = Session::open(store.clone(), REFERENCE).unwrap();
+    let session = Session::open(
+        store.clone(),
+        crate::high_water::test_handle(&store.clone()),
+        REFERENCE,
+    )
+    .unwrap();
     let view = CompactionView::new(
         REFERENCE,
         1,
@@ -159,7 +164,12 @@ async fn setup_records_once_and_replays_after_reopen() {
         .await
         .unwrap();
     drop(session);
-    let session = Session::open(fake.store.clone(), REFERENCE).unwrap();
+    let session = Session::open(
+        fake.store.clone(),
+        crate::high_water::test_handle(&fake.store.clone()),
+        REFERENCE,
+    )
+    .unwrap();
     assert_eq!(
         session
             .setup(&fake, &request(), Duration::from_secs(1))
@@ -208,7 +218,12 @@ async fn notices_are_durable_before_publish_and_replay_identical_after_lost_ack(
     fake.fail_publish.store(true, Ordering::Relaxed);
     assert!(session.publish_pending(&fake).await.is_err());
     drop(session);
-    let session = Session::open(fake.store.clone(), REFERENCE).unwrap();
+    let session = Session::open(
+        fake.store.clone(),
+        crate::high_water::test_handle(&fake.store.clone()),
+        REFERENCE,
+    )
+    .unwrap();
     assert_eq!(session.engine.unpublished().unwrap(), vec![notice]);
     fake.fail_publish.store(false, Ordering::Relaxed);
     assert_eq!(session.publish_pending(&fake).await.unwrap(), 1);
@@ -310,7 +325,12 @@ async fn overflow_is_durable_and_rides_only_without_changing_notice_bytes() {
         )
         .unwrap());
     drop(session);
-    let session = Session::open(fake.store.clone(), REFERENCE).unwrap();
+    let session = Session::open(
+        fake.store.clone(),
+        crate::high_water::test_handle(&fake.store.clone()),
+        REFERENCE,
+    )
+    .unwrap();
     assert_eq!(
         session.pending_overflow().unwrap().unwrap().view_version,
         Some(7)

@@ -140,8 +140,17 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let (store, _) = crate::tests::open(&root.path().join("store.db"));
         let session = "a".repeat(32);
-        let engine = Engine::open(store.clone(), &session).unwrap();
-        let ledger = thalamus_runner_core::TagLedger::from_shared(store.clone()).unwrap();
+        let engine = Engine::open(
+            store.clone().clone(),
+            crate::high_water::test_handle(&store.clone()),
+            &session,
+        )
+        .unwrap();
+        let ledger = thalamus_runner_core::TagLedger::from_shared(
+            store.clone(),
+            crate::high_water::test_handle(&store),
+        )
+        .unwrap();
         let transcript = opencode::transcript(&[(
             0,
             json!({"info":{"id":"m0","role":"user"},"parts":[{"type":"text","text":"hello"}]}),
@@ -178,7 +187,12 @@ mod tests {
                 .unwrap();
             assert!(matches!(boundary, Boundary::View { version: 2, .. }));
         }
-        let reopened = Engine::open(store, &session).unwrap();
+        let reopened = Engine::open(
+            store.clone(),
+            crate::high_water::test_handle(&store),
+            &session,
+        )
+        .unwrap();
         let boundary = reopened
             .step(Step {
                 lineage: "l1",
@@ -199,7 +213,12 @@ mod tests {
     async fn missing_session_drops_without_fetch_and_transport_failure_leaves_event_unacked() {
         let root = tempfile::tempdir().unwrap();
         let (store, _) = crate::tests::open(&root.path().join("store.db"));
-        let engine = Engine::open(store.clone(), &"a".repeat(32)).unwrap();
+        let engine = Engine::open(
+            store.clone().clone(),
+            crate::high_water::test_handle(&store.clone()),
+            &"a".repeat(32),
+        )
+        .unwrap();
         let fake = Arc::new(Fake {
             answer: json!({"answer":"future"}),
             calls: AtomicUsize::new(0),
@@ -233,7 +252,12 @@ mod tests {
     async fn unknown_version_refusal_and_rejected_digest_are_acked_without_storing() {
         let root = tempfile::tempdir().unwrap();
         let (store, _) = crate::tests::open(&root.path().join("store.db"));
-        let engine = Engine::open(store.clone(), &"a".repeat(32)).unwrap();
+        let engine = Engine::open(
+            store.clone().clone(),
+            crate::high_water::test_handle(&store.clone()),
+            &"a".repeat(32),
+        )
+        .unwrap();
         let mut bad = view(1);
         bad.digest = "0".repeat(64);
         for answer in [

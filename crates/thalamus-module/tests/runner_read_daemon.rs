@@ -209,7 +209,23 @@ async fn gateway_provider_reads_session_over_real_daemon() {
         ledger
             .with_actor(&scope, |actor| actor.admit(source.clone()).map(|_| ()))
             .unwrap();
-        let tags = TagLedger::from_shared(mids.shared_store()).unwrap();
+        let shared = mids.shared_store();
+        let high_water = thalamus_high_water::check(
+            &shared,
+            &thalamus_high_water::Config::new(
+                "thalamus",
+                &path,
+                &[
+                    thalamus_runner_core::high_water::TAGS,
+                    thalamus_runner_core::high_water::NOTICES,
+                    thalamus_high_water::LINEAGES,
+                ],
+            ),
+        )
+        .unwrap()
+        .finish(shared.clone(), thalamus_runner_core::high_water::repair)
+        .unwrap();
+        let tags = TagLedger::from_shared(shared, high_water).unwrap();
         let session =
             cortexkit_role_llm_runner::session_ref("claude-code", &seed_root, "daemon-session");
         tags.assign(

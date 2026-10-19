@@ -55,8 +55,10 @@ fn setup() -> Setup {
     let provider = FakeProvider::with_modules(&["aft", "prefrontal-core", "magic-context"]);
     let host = FakeHost::new(ledger.clone(), Some(provider.clone()));
     let clock = Arc::new(AtomicU64::new(1_000_000));
+    let high_water = ledger.lock().unwrap().high_water().unwrap();
     let runner = Runner::with_clock(
         store,
+        high_water,
         ledger,
         host.clone(),
         Some(Arc::new(ProviderHandle(provider.clone()))),

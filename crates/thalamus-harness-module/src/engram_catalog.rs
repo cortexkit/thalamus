@@ -22,9 +22,8 @@ pub const FILE_NAME: &str = "engram-catalog.json";
 /// Pinned rather than serialized at runtime: a fixed byte string is what makes the
 /// startup write comparable to the file already on disk, so a restart of an
 /// unchanged module does no work and no diff appears. Keys follow the descriptor
-/// schema's order (which requires `mechanism` on every entry, excluded ones
-/// included) and there is no trailing newline, so `write` has one form to compare
-/// against.
+/// schema's order and there is no trailing newline, so `write` has one form to compare
+/// against. Excluded files omit `mechanism`, as Engram's catalog contract permits.
 ///
 /// The store is captured through the SQLite backup API, which is safe against this
 /// process's live writer. The entry names a path so a rename shows up as drift
@@ -32,7 +31,8 @@ pub const FILE_NAME: &str = "engram-catalog.json";
 pub const CATALOG_JSON: &str = concat!(
     r#"{"schema_version":1,"module_id":"thalamus-harness","entries":["#,
     r#"{"entry_id":"thalamus-harness/store","class":"portable","mechanism":"whole-db","#,
-    r#""path":"store.db","writer_interaction":"backup-api-live"}]}"#
+    r#""path":"store.db","writer_interaction":"backup-api-live"},"#,
+    r#"{"entry_id":"thalamus-harness/store-high-water","class":"excluded","path":"store.high-water","reason":"rewind detector; must describe the live store, never a restored one"}]}"#
 );
 
 /// What [`write`] did to the data directory.
@@ -147,20 +147,33 @@ mod tests {
             concat!(
                 r#"{"schema_version":1,"module_id":"thalamus-harness","entries":["#,
                 r#"{"entry_id":"thalamus-harness/store","class":"portable","mechanism":"whole-db","#,
-                r#""path":"store.db","writer_interaction":"backup-api-live"}]}"#
+                r#""path":"store.db","writer_interaction":"backup-api-live"},"#,
+                r#"{"entry_id":"thalamus-harness/store-high-water","class":"excluded","path":"store.high-water","reason":"rewind detector; must describe the live store, never a restored one"}]}"#
             )
         );
         let parsed: serde_json::Value = serde_json::from_slice(&written).unwrap();
         assert_eq!(parsed["schema_version"], 1);
         assert_eq!(parsed["module_id"], "thalamus-harness");
-        assert_eq!(parsed["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(parsed["entries"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            parsed["entries"][1]["entry_id"],
+            "thalamus-harness/store-high-water"
+        );
+        assert_eq!(parsed["entries"][1]["class"], "excluded");
+        assert_eq!(parsed["entries"][1]["path"], "store.high-water");
+        assert!(parsed["entries"][1].get("mechanism").is_none());
         assert_eq!(parsed["entries"][0]["entry_id"], "thalamus-harness/store");
         assert_eq!(parsed["entries"][0]["class"], "portable");
         assert_eq!(parsed["entries"][0]["mechanism"], "whole-db");
         assert_eq!(parsed["entries"][0]["path"], "store.db");
-        // Every entry carries the mechanism Engram requires:
-        // a descriptor missing it is refused outright, and the fleet capture fails.
-        for entry in parsed["entries"].as_array().unwrap() {
+        // Portable entries need a capture mechanism. Excluded entries deliberately
+        // omit one because Engram must never capture or install their bytes.
+        for entry in parsed["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["class"] == "portable")
+        {
             assert!(
                 entry["mechanism"].is_string(),
                 "entry without a mechanism: {entry}"

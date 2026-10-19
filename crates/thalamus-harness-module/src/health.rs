@@ -15,6 +15,7 @@ const LEASE_CHECK_DEADLINE: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]
 struct Readiness {
+    high_water: Option<Value>,
     store: Option<String>,
     /// Why the startup write of the backup catalog failed. Reported beside the other
     /// components but deliberately kept out of the aggregate verdict: a module that
@@ -50,6 +51,7 @@ impl Default for Health {
             control: AtomicBool::new(false),
             observed: AtomicU64::new(0),
             readiness: RwLock::new(Readiness {
+                high_water: None,
                 store: Some("store not opened".into()),
                 catalog: None,
                 lease: Some("writer lease not acquired".into()),
@@ -73,6 +75,12 @@ impl Default for Health {
 impl Health {
     pub(crate) fn runner(&self, runner: &Arc<crate::runner::Runner>) {
         *self.runner.write().unwrap_or_else(|p| p.into_inner()) = Arc::downgrade(runner);
+    }
+    pub fn high_water(&self, metrics: Value) {
+        self.readiness
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .high_water = Some(metrics);
     }
     pub fn session_events(&self, publisher: &std::sync::Arc<crate::session_events::Publisher>) {
         self.readiness
@@ -240,6 +248,7 @@ impl Health {
         let mut metrics = json!({"reason":detail,"components":{
             "store":component(&r.store),"lease":component(&r.lease),"migration":component(&r.migration),
             "engram_catalog":component(&r.catalog),
+            "high_water":r.high_water,
             "control":component(&control),
             "host_readiness":component(&r.host),"bridge_handshake":component(&r.bridge),
             "observation_quality":component(&r.observation),

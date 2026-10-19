@@ -232,6 +232,25 @@ class RollbackFloorCheck(unittest.TestCase):
         self.assertEqual(code, 0, out)
         for namespace in additions:
             self.assertIn(f"{namespace}: store {additions[namespace]}, not applied by staged (leftover", out)
+    def test_high_water_namespace_is_a_new_chain_rollback_ignores(self) -> None:
+        # The first build with the restore-rewind check adds its own namespace beside the
+        # runner chains it protects. A rollback that predates it ignores the namespace,
+        # and the check's own build still opens a store a rollback kept writing to.
+        before = {"runner_tags": 1, "runner_compaction": 1}
+        store = self.store(before)
+        staged = self.binary("staged-high-water", {**before, "high_water": 1})
+        rollback = self.binary("rollback-runner", before)
+        code, out = self.run_probe("--staged", staged, "--rollback", rollback, "--store", store)
+        self.assertEqual(code, 0, out)
+        self.assertIn("high_water: staged 1, not in store (new chain", out)
+        with sqlite3.connect(store) as conn:
+            conn.execute("INSERT INTO cortexkit_schema_version VALUES ('high_water', 1)")
+        code, out = self.run_probe("--staged", rollback, "--store", store)
+        self.assertEqual(code, 0, out)
+        self.assertIn("high_water: store 1, not applied by staged (leftover", out)
+        code, out = self.run_probe("--staged", staged, "--store", store)
+        self.assertEqual(code, 0, out)
+        self.assertIn("high_water: staged 1 = store 1", out)
 
     def test_a_rollback_that_reaches_the_new_version_makes_it_safe(self) -> None:
         store = self.store(self.PRODUCTION)

@@ -1494,9 +1494,23 @@ async fn recover_state_loss_locked(
         .session
         .reset_engine_after_loss(floors.notice_seq)
         .map_err(|e| e.to_string())?;
-    lane.tags
-        .reset_after_state_loss(&runtime.reference, floors.tags)
-        .map_err(|e| e.to_string())?;
+    let preserve = lane
+        .high_water
+        .affected(crate::high_water::PRESERVE)
+        .map_err(|e| e.to_string())?
+        .iter()
+        .any(|a| a.subject == runtime.reference);
+    if preserve {
+        // A whole-store restore retained these exact part bytes and their addresses.
+        // Reissuing their tags would change prompts already sent to the provider.
+        lane.tags
+            .retain_after_restore(&runtime.reference, &next.lineage_id(), floors.tags)
+            .map_err(|e| e.to_string())?;
+    } else {
+        lane.tags
+            .reset_after_state_loss(&runtime.reference, floors.tags)
+            .map_err(|e| e.to_string())?;
+    }
     let at = now_ms() as i64;
     for source in &sources {
         admission::admit(

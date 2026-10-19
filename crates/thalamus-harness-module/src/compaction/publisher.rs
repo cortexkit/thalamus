@@ -57,7 +57,12 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let (store, _) = crate::tests::open(&root.path().join("store.db"));
         let session = "a".repeat(32);
-        let engine = Engine::open(Arc::clone(&store), &session).unwrap();
+        let engine = Engine::open(
+            Arc::clone(&store).clone(),
+            crate::high_water::test_handle(&Arc::clone(&store)),
+            &session,
+        )
+        .unwrap();
         let bus = Recorder {
             engine: &engine,
             seen: Mutex::new(Vec::new()),
@@ -89,7 +94,12 @@ mod tests {
         );
         drop(bus);
         drop(engine);
-        let reopened = Engine::open(store, &session).unwrap();
+        let reopened = Engine::open(
+            store.clone(),
+            crate::high_water::test_handle(&store),
+            &session,
+        )
+        .unwrap();
         let bus = Recorder {
             engine: &reopened,
             seen: Mutex::new(Vec::new()),

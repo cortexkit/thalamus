@@ -16,6 +16,8 @@ pub use store::{Boundary, Engine, Error, NoticeInput};
 #[cfg(test)]
 mod performance;
 #[cfg(test)]
+mod restore_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod vectors;

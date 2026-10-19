@@ -6,7 +6,7 @@
 //! hand-written one describes the machine someone typed it on rather than the
 //! machines the module runs on. So the module writes its own catalog at startup.
 //!
-//! Only `store.db` is named. The decision log, request captures, the durable
+//! Only `store.db` is captured; `store.high-water` is explicitly excluded. The decision log, request captures, the durable
 //! failure-state file and the log segments stay off backups on purpose: they are
 //! diagnostics for this machine, containing conversations and paths, and an
 //! immutable off-machine snapshot would outlive any promise about them.
@@ -22,12 +22,14 @@ pub const FILE_NAME: &str = "engram-catalog.json";
 /// the startup write comparable to the file already on disk, so a restart of an
 /// unchanged module does no work and no diff appears. Keys follow the descriptor
 /// schema's order and there is no trailing newline, so `write` has one form to
-/// compare against. The single entry is the SQLite store, captured through the
-/// backup API, which is safe against this gateway's live writer.
+/// compare against. The portable entry is the SQLite store, captured through the
+/// backup API, which is safe against this gateway's live writer. The sidecar must
+/// remain excluded: restoring it with the database would hide a rewind.
 pub const CATALOG_JSON: &str = concat!(
     r#"{"schema_version":1,"module_id":"thalamus","entries":["#,
     r#"{"entry_id":"thalamus/store","class":"portable","mechanism":"whole-db","#,
-    r#""path":"store.db","writer_interaction":"backup-api-live"}]}"#
+    r#""path":"store.db","writer_interaction":"backup-api-live"},"#,
+    r#"{"entry_id":"thalamus/store-high-water","class":"excluded","path":"store.high-water","reason":"rewind detector; must describe the live store, never a restored one"}]}"#
 );
 
 /// What [`write`] did to the data directory.
@@ -123,7 +125,8 @@ mod tests {
             concat!(
                 r#"{"schema_version":1,"module_id":"thalamus","entries":["#,
                 r#"{"entry_id":"thalamus/store","class":"portable","mechanism":"whole-db","#,
-                r#""path":"store.db","writer_interaction":"backup-api-live"}]}"#
+                r#""path":"store.db","writer_interaction":"backup-api-live"},"#,
+                r#"{"entry_id":"thalamus/store-high-water","class":"excluded","path":"store.high-water","reason":"rewind detector; must describe the live store, never a restored one"}]}"#
             )
         );
         // The pinned string also has to be the document Engram is promised: one
@@ -131,7 +134,14 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_slice(&written).unwrap();
         assert_eq!(parsed["schema_version"], 1);
         assert_eq!(parsed["module_id"], "thalamus");
-        assert_eq!(parsed["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(parsed["entries"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            parsed["entries"][1]["entry_id"],
+            "thalamus/store-high-water"
+        );
+        assert_eq!(parsed["entries"][1]["class"], "excluded");
+        assert_eq!(parsed["entries"][1]["path"], "store.high-water");
+        assert!(parsed["entries"][1].get("mechanism").is_none());
         assert_eq!(parsed["entries"][0]["entry_id"], "thalamus/store");
         assert_eq!(parsed["entries"][0]["class"], "portable");
         assert_eq!(parsed["entries"][0]["mechanism"], "whole-db");

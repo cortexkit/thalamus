@@ -251,6 +251,7 @@ pub struct Ledger {
     pub(crate) store: Arc<SqliteStore>,
     default_hold_limit: HoldLimit,
     listener: Option<ReceiptListener>,
+    high_water: Option<Arc<thalamus_high_water::HighWater>>,
 }
 impl Ledger {
     /// Attach to the caller's store and record migration versions in `cortexkit_schema_version`,
@@ -268,7 +269,25 @@ impl Ledger {
             store,
             default_hold_limit,
             listener: None,
+            high_water: None,
         })
+    }
+
+    /// Install the module's checked reservations before a sweep or adapter can write.
+    pub fn with_high_water(mut self, handle: Arc<thalamus_high_water::HighWater>) -> Self {
+        self.high_water = Some(handle);
+        self
+    }
+
+    pub fn high_water(&self) -> Option<Arc<thalamus_high_water::HighWater>> {
+        self.high_water.clone()
+    }
+
+    /// A session absent from a restored checkpoint table must not restart at zero.
+    pub fn adapter_sequence_floor(&self) -> u64 {
+        self.high_water
+            .as_ref()
+            .map_or(0, |h| h.floor(crate::high_water::SESSION_EVENT.name))
     }
 
     /// Call `listener` with every receipt change this ledger commits, after the commit,
@@ -467,6 +486,15 @@ impl Ledger {
     ) -> Result<()> {
         self.fenced(|tx| {
             crate::agent_data::writable(tx, session)?;
+            if let Some(handle) = &self.high_water {
+                let value = serde_json::to_value(checkpoint)?;
+                if let Some(next) = value.get("sequence").and_then(serde_json::Value::as_u64) {
+                    let old: u64 = tx.query_row("SELECT COALESCE(json_extract(checkpoint,'$.sequence'),0) FROM harness_adapter_checkpoint WHERE adapter=?1 AND session=?2", params![adapter,session.0], |r| r.get(0)).optional()?.unwrap_or(handle.floor(crate::high_water::SESSION_EVENT.name));
+                    let count = next.checked_sub(old).ok_or(rusqlite::Error::InvalidQuery)?;
+                    handle.admit(tx, crate::high_water::SESSION_EVENT.name, count)
+                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+                }
+            }
             tx.execute("INSERT INTO harness_adapter_checkpoint VALUES (?1, ?2, ?3) ON CONFLICT(adapter, session) DO UPDATE SET checkpoint = excluded.checkpoint", params![adapter, session.0, serde_json::to_string(checkpoint)?])?;
             Ok(())
         })

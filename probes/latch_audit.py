@@ -285,7 +285,7 @@ def classify(path, body, name):
         return "live", LIVE_STATES[(path, name)]
     if name.startswith("last_"):
         return "diagnostic", "most-recent semantics: the next occurrence replaces it"
-    if name.endswith("_stats") or name in {"storage", "store_guard", "command_store"}:
+    if name.endswith("_stats") or name in {"storage", "store_guard", "command_store", "high_water"}:
         return "publication", "holds a handle created once, not a verdict about health"
     if (path, name) == ("crates/thalamus-module/src/main.rs", "runner_read"):
         return "publication", "publishes the shared transcript-store reader after boot; availability is checked by each read"

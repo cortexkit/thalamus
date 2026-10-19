@@ -1,0 +1,33 @@
+[package]
+name = "thalamus-high-water"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Detect and repair a store restored from an older copy, so never-reused numbers stay unused."
+
+[dependencies]
+# The clocks live in the module's leased store and are raised inside the caller's own
+# transaction, so this uses the same cortexkit-store and bundled rusqlite as every
+# other table in that store. No thalamus crate is a dependency: both the harness module
+# and the gateway open their stores through this crate.
+cortexkit-store = { workspace = true }
+rusqlite = { workspace = true }
+# Scrub epochs must remain fresh when both the sidecar and clock history are
+# lost. OsRng uses the operating system's entropy source, never a time-seeded PRNG.
+rand = { workspace = true }
+# The sidecar file is JSON with a SHA-256 digest over its canonical bytes, so a torn or
+# hand-edited file is recognised rather than trusted.
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+
+# The boot identity on macOS is the `kern.bootsessionuuid` sysctl, which has no safe
+# standard-library wrapper.
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = { workspace = true }
+
+[dev-dependencies]
+# The restore tests copy a live store with SQLite's online backup API, the way Engram
+# captures `store.db`.
+rusqlite = { workspace = true, features = ["backup"] }
+tempfile = { workspace = true }

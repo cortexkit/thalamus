@@ -450,7 +450,7 @@ impl Runner {
         }
         let mut checkpoint = saved.unwrap_or(Checkpoint {
             handle: handle.clone(),
-            sequence: 0,
+            sequence: self.sequence_floor(),
             active_turn: None,
             interrupting: None,
             locator: None,

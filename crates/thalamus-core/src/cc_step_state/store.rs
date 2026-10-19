@@ -34,8 +34,15 @@ impl StepLedger {
         }
         Ok(Self {
             store,
+            high_water: None,
             actors: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Count history-line generations on the module's checked store reservations.
+    pub fn with_high_water(mut self, handle: Arc<thalamus_high_water::HighWater>) -> Self {
+        self.high_water = Some(handle);
+        self
     }
 
     fn permit(&self, scope: &Scope) -> Arc<tokio::sync::Mutex<()>> {
@@ -118,8 +125,20 @@ impl StepLedger {
                 }
                 let head = Head {
                     project: project.to_string(),
-                    fork: 0,
+                    fork: self.high_water.as_ref().map_or(0, |h| {
+                        let floor = h.floor(thalamus_high_water::LINEAGES.name);
+                        if floor == 0 {
+                            0
+                        } else {
+                            floor.saturating_add(1)
+                        }
+                    }),
                 };
+                if let Some(high_water) = &self.high_water {
+                    high_water
+                        .admit(conn, thalamus_high_water::LINEAGES.name, 1)
+                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+                }
                 save_head(conn, conversation_key, &head)?;
                 Ok(Ok(head))
             })?
@@ -144,7 +163,7 @@ impl StepLedger {
     /// The floor must exceed every generation allocated before the restore, not
     /// merely those present in SQLite. Ordinary fork commits must report their
     /// generation to that clock in the same transaction before this API is safe
-    /// to call after rollback. No clock or restore detection is implemented here.
+    /// to call after rollback. The gateway installs that clock with `with_high_water`.
     pub fn fork_after_state_loss(
         &self,
         from: &Scope,
@@ -182,7 +201,11 @@ impl StepLedger {
                     let Some(fork) = head.fork.checked_add(1) else {
                         return Ok(Err(Refusal::ExhaustedOrdinal));
                     };
-                    fork.max(generation_floor.unwrap_or(0))
+                    fork.max(generation_floor.unwrap_or(0)).max(
+                        self.high_water
+                            .as_ref()
+                            .map_or(0, |h| h.floor(thalamus_high_water::LINEAGES.name)),
+                    )
                 } else if let Some(existing) = load_head(conn, conversation_key)? {
                     return Ok(if existing.project == from.project {
                         Ok(Scope {
@@ -194,13 +217,24 @@ impl StepLedger {
                         Err(Refusal::ScopeMismatch)
                     });
                 } else {
-                    0
+                    self.high_water
+                        .as_ref()
+                        .map_or(0, |h| h.floor(thalamus_high_water::LINEAGES.name))
                 };
                 let child = Scope {
                     project: head.project.clone(),
                     conversation_key: conversation_key.to_owned(),
                     epoch: fork,
                 };
+                if let Some(high_water) = &self.high_water {
+                    high_water
+                        .admit(
+                            conn,
+                            thalamus_high_water::LINEAGES.name,
+                            fork.saturating_sub(head.fork),
+                        )
+                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+                }
                 let context = retained_provider_context
                     .unwrap_or_else(|| ProviderContext::fresh(&child.lineage_id()));
                 if let Some(descent) = &context.descends_from {

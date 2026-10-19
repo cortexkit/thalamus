@@ -165,11 +165,15 @@ pub(crate) struct RunnerRead {
 }
 
 impl RunnerRead {
-    pub(crate) fn from_mids(mids: &MidStore) -> Result<Self, String> {
+    pub(crate) fn from_mids(
+        mids: &MidStore,
+        high_water: Arc<thalamus_high_water::HighWater>,
+    ) -> Result<Self, String> {
         let store = mids.shared_store();
         thalamus_core::mid::cc_step_state::StepLedger::from_shared(Arc::clone(&store))
             .map_err(|e| e.to_string())?;
-        let tags = TagLedger::from_shared(Arc::clone(&store)).map_err(|e| e.to_string())?;
+        let tags =
+            TagLedger::from_shared(Arc::clone(&store), high_water).map_err(|e| e.to_string())?;
         Ok(Self {
             reminders: crate::reminders::Reminders::open(store.clone())?,
             store,

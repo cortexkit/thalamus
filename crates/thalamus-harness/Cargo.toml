@@ -9,6 +9,7 @@ description = "Pure harness adapter contract, liveness merge, and durable delive
 test-support = []
 
 [dependencies]
+thalamus-high-water = { path = "../thalamus-high-water" }
 async-trait = { workspace = true }
 bytes = { workspace = true }
 http-body-util = { workspace = true }

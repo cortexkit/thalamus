@@ -358,12 +358,45 @@ A plan's `compaction_item` (`{provider, preset?, params?}`) names the session's
 `session.subscribe` streams durable events from the module store as STREAM_DATA frames:
 `admitted`, `send_accepted`, `delivered`, `run_started`, `run_ended`, `message`,
 `retracted`, `adopted` and `landed_late`. Each event carries `kind: "control"` and a `cursor` of the
-form `{wal_seq, sub_index}`. `from` takes `"start"`, `"live"` (the default) or a cursor;
-a cursor still resumes after a module restart. A CANCEL frame ends the stream. An open
+form `{wal_seq, sub_index, epoch?}`. Before any scrub, the epoch is absent and old
+heads remain valid across ordinary restarts. Every scrub creates a fresh OS-random
+128-bit epoch, encoded as a hexadecimal string and committed in the durable scrub
+row. Normal restarts reuse that token. The random token does not derive from the
+clock or restored diagnostic generation. After a scrub, a cursor with an absent or different
+epoch is refused as
+`invalid_params` naming `from`, like other invalid `session.subscribe.from` positions
+(the subscription contract is `llm-runner/v1` §7: an unknown attach point is
+refused naming `from`; `invalid_params` is the malformed-request code in §12.1). The caller must use `"start"` or a fresh read's `head`;
+no position is guessed in the restored stream. `from` otherwise takes `"start"`,
+`"live"` (the default) or a cursor. A CANCEL frame ends the stream. An open
 subscription does not poll: it reads the log when it starts, then waits on the session's
 change signal, which the writer raises after each commit that appends events.
 
 ## Storage and rollback
+
+The harness registers a `runner_event_log` clock in the independent `high_water`
+namespace. Each non-empty event batch increments it in the same transaction that
+appends its WAL rows, with 4,096-number reservations and no extra transaction or
+sidecar I/O while the block has room. When an older database copy replaces the live
+file by rename, this detects the shorter event stream even when every other counter
+is unchanged; an identical latest copy does not scrub.
+The WAL positions themselves are fenced by the opaque epoch, not by diagnostic
+`generation` numbers.
+
+**Restore guarantee and unbounded-loss exception.** With a usable sidecar, exact or
+reserved-block recovery moves counters beyond the values the store could have handed
+out. If an older store is restored and its sidecar is also lost, the true high water
+is unknown: the million-tag jump and wall-clock sequence floors are **best-effort**,
+not a proof of numeric non-reuse. Losing more than one million tags since the backup
+can exhaust that cushion. A clock floor is safe only when it exceeds every unseen
+sequence; an earlier floor, subsequent bursts, same-millisecond recovery, backward
+time or inter-machine skew can violate that condition. A lifetime-average event rate
+does not establish that bound. Fresh sessions absent from the backup have the same
+limitation. The warning, fresh no-descent lineage and provider resynchronization are
+mitigations, not a guarantee that the model forgot old numeric tags. Absolute recovery
+without this evidence would require another non-restored fence or refusal to mint;
+that policy is not implemented. The random subscriber epoch still rejects old stream
+heads after every scrub, independently of these numeric fallback limits.
 
 Runner records live in a store namespace of their own, `harness_runner` (version 2),
 which `--migration-chains` reports. Compaction adds three new chains, each at version

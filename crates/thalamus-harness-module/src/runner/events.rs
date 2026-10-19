@@ -1471,7 +1471,7 @@ impl Runner {
                 let cursor: Cursor = serde_json::from_value(Value::Object(head))
                     .map_err(|_| Refusal::invalid("from"))?;
                 // A position this stream never reached is not one to continue from.
-                if last.is_none_or(|last| cursor > last) {
+                if cursor.epoch != self.store.epoch() || last.is_none_or(|last| cursor > last) {
                     return Err(Refusal::invalid("from"));
                 }
                 Some(cursor)
@@ -1517,13 +1517,13 @@ impl Runner {
     pub fn poll(&self, subscription: &mut Subscription) -> Result<Vec<Value>, Error> {
         let events = self.store.events_after(
             &subscription.session_ref,
-            subscription.after,
+            subscription.after.clone(),
             SUBSCRIBE_BATCH,
         )?;
         Ok(events
             .into_iter()
             .map(|(cursor, mut event)| {
-                subscription.after = Some(cursor);
+                subscription.after = Some(cursor.clone());
                 if let Some(object) = event.as_object_mut() {
                     object.insert("kind".into(), json!(kinds::CONTROL));
                     object.insert("cursor".into(), Value::Object(cursor.to_head()));

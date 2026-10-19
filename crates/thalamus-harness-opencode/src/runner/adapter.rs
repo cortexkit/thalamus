@@ -71,7 +71,12 @@ impl Runner {
             }
             Checkpoint {
                 handle: handle.clone(),
-                sequence: 0,
+                sequence: self
+                    .inner
+                    .ledger
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .adapter_sequence_floor(),
                 generation: 0,
                 ingress: 0,
                 epoch: u64::from(status == SessionStatus::Busy),

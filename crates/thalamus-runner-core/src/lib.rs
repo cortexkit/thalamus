@@ -21,13 +21,20 @@
 //!   A compaction notification's side table carries only [`WireTagRow`], `{part, tag}`,
 //!   one per part.
 //!
+//! - [`high_water`] keeps tag numbers and notice sequence numbers unused after the
+//!   store is restored from an older copy: both are counted on the store's high-water
+//!   clock as they are handed out, and the open check's scrub repairs a rewound store.
+//!
 //! The crate depends on neither subc nor Magic Context.
 
 pub mod compaction;
+pub mod high_water;
 mod kind;
 mod ledger;
 mod tag;
 
+#[cfg(test)]
+pub(crate) mod test_support;
 #[cfg(test)]
 mod vector_tests;
 

@@ -1761,6 +1761,7 @@ dependencies = [
  "sha2",
  "subtle",
  "tempfile",
+ "thalamus-high-water",
  "tokio",
  "tokio-stream",
  "tracing",
@@ -1785,6 +1786,7 @@ dependencies = [
  "sha2",
  "subtle",
  "tempfile",
+ "thalamus-high-water",
  "tokio",
  "tokio-stream",
 ]
@@ -1869,6 +1871,7 @@ dependencies = [
  "thalamus-harness-claude",
  "thalamus-harness-opencode",
  "thalamus-harness-pi",
+ "thalamus-high-water",
  "thalamus-runner-core",
  "tokio",
  "tracing",
@@ -1931,6 +1934,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "thalamus-high-water"
+version = "0.1.0"
+dependencies = [
+ "cortexkit-store",
+ "libc",
+ "rand 0.8.7",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
 name = "thalamus-module"
 version = "0.1.0"
 dependencies = [
@@ -1971,6 +1988,7 @@ dependencies = [
  "tempfile",
  "thalamus-core",
  "thalamus-harness-module",
+ "thalamus-high-water",
  "thalamus-runner-core",
  "thalamus-test-procinfo",
  "tokio",
@@ -1990,6 +2008,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+ "thalamus-high-water",
 ]
 
 [[package]]

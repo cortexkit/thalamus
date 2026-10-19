@@ -134,7 +134,14 @@ async fn real_opencode1_frozen_system_and_fail_closed() {
         )
         .unwrap(),
     );
-    let mut runner = Runner::new(store.clone(), ledger.clone(), manager.clone(), None).unwrap();
+    let mut runner = Runner::new(
+        store.clone().clone(),
+        crate::high_water::test_handle(&store.clone()),
+        ledger.clone(),
+        manager.clone(),
+        None,
+    )
+    .unwrap();
     let mut binding = owner();
     binding.identity = BindIdentity::new(&project, "opencode", "system-proof");
     turn(&runner, &binding, "first", true).await;
@@ -213,7 +220,14 @@ async fn real_opencode1_frozen_system_and_fail_closed() {
     );
     drop(runner);
     manager.reopen_runner_system_store();
-    runner = Runner::new(store.clone(), ledger, manager.clone(), None).unwrap();
+    runner = Runner::new(
+        store.clone().clone(),
+        crate::high_water::test_handle(&store.clone()),
+        ledger,
+        manager.clone(),
+        None,
+    )
+    .unwrap();
     turn(&runner, &binding, "third", false).await;
     let third = http(
         &format!("http://127.0.0.1:{port}/"),
@@ -394,7 +408,16 @@ async fn real_opencode1_run_limits_reach_the_provider_request() {
         )
         .unwrap(),
     );
-    let runner = Arc::new(Runner::new(store.clone(), ledger, manager.clone(), None).unwrap());
+    let runner = Arc::new(
+        Runner::new(
+            store.clone().clone(),
+            crate::high_water::test_handle(&store.clone()),
+            ledger,
+            manager.clone(),
+            None,
+        )
+        .unwrap(),
+    );
     // The module installs the runner's step hook with its compaction service. These
     // sessions have no compaction provider, so the hook here answers the run limits from
     // the runner and sends the history unchanged.

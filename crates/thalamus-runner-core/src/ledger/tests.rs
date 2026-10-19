@@ -19,7 +19,7 @@ fn descriptor(dir: &Path) -> StorageDescriptor {
 /// opening again is what a restarted runner does.
 fn open(dir: &Path) -> TagLedger {
     let store = Arc::new(cortexkit_store::open_sqlite(&descriptor(dir)).unwrap());
-    TagLedger::from_shared(store).unwrap()
+    crate::test_support::ledger(store).unwrap()
 }
 
 fn kind(kind: &str) -> PartKind {
@@ -453,9 +453,9 @@ fn rows_keep_kind_and_digest_and_go_on_the_wire_as_part_and_tag() {
 fn the_ledger_uses_its_own_migration_namespace() {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(cortexkit_store::open_sqlite(&descriptor(dir.path())).unwrap());
-    TagLedger::from_shared(store.clone()).unwrap();
+    crate::test_support::ledger(store.clone()).unwrap();
     // A second attach applies nothing and still opens.
-    TagLedger::from_shared(store.clone()).unwrap();
+    crate::test_support::ledger(store.clone()).unwrap();
     let outcome = store.migrate(NAMESPACE, MIGRATIONS).unwrap();
     assert_eq!((outcome.applied, outcome.recorded), (0, 1));
     // A store whose runner_tags chain is ahead of this binary is refused.
@@ -472,7 +472,7 @@ fn the_ledger_uses_its_own_migration_namespace() {
         )
         .unwrap();
     assert!(matches!(
-        TagLedger::from_shared(store),
+        crate::test_support::ledger(store),
         Err(TagError::Store(StoreError::Migration(_)))
     ));
 }

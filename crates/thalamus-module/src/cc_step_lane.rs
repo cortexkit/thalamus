@@ -89,6 +89,7 @@ pub(crate) struct RuntimeSession {
     pub bus_gate: tokio::sync::Mutex<()>,
 }
 pub(crate) struct LaneInner {
+    high_water: Arc<thalamus_high_water::HighWater>,
     transport: Arc<dyn Transport>,
     module_id: String,
     bus: Arc<dyn Bus>,
@@ -114,6 +115,7 @@ pub struct StepLane {
     inner: Arc<LaneInner>,
 }
 pub struct StepLaneConfig {
+    pub high_water: Arc<thalamus_high_water::HighWater>,
     pub transport: Arc<dyn Transport>,
     pub bus: Arc<dyn Bus>,
     pub module_id: String,
@@ -124,6 +126,34 @@ pub struct StepLaneConfig {
 }
 
 impl LaneInner {
+    pub(crate) fn begin_sidecar_recovery(
+        &self,
+        lost: &thalamus_runner_core::high_water::LostSession,
+    ) -> Result<(), String> {
+        let Some(runtime) = self.stored_runtime(&lost.session)? else {
+            return Ok(());
+        };
+        let binding = runtime
+            .binding
+            .lock()
+            .map_err(|_| "session binding poisoned")?
+            .clone();
+        runtime
+            .session
+            .begin_state_loss(
+                &binding.scope,
+                async_compaction::RecoveryFloors {
+                    tags: lost.tag_floor,
+                    lineage_generation: self
+                        .high_water
+                        .floor(thalamus_high_water::LINEAGES.name)
+                        .max(binding.scope.epoch)
+                        .saturating_add(1),
+                    notice_seq: lost.notice_seq_floor,
+                },
+            )
+            .map_err(|e| e.to_string())
+    }
     fn runtime(&self, reference: &str, binding: Binding) -> Result<Arc<RuntimeSession>, String> {
         let mut sessions = self
             .sessions
@@ -143,7 +173,8 @@ impl LaneInner {
             return Err("compaction_provider_changed: start a new native session".into());
         }
         let session = Arc::new(
-            Session::open(self.mids.shared_store(), reference).map_err(|e| e.to_string())?,
+            Session::open(self.mids.shared_store(), self.high_water.clone(), reference)
+                .map_err(|e| e.to_string())?,
         );
         let provider = Arc::new(RoleClient::new(
             self.transport.clone(),
@@ -212,12 +243,31 @@ impl StepLane {
         Ok((binding.session, bytes))
     }
     pub async fn recover_startup(&self) -> Result<(), String> {
+        thalamus_runner_core::high_water::settle_lost_sessions(
+            &self.inner.mids.shared_store(),
+            &self.inner.high_water,
+            &mut crate::high_water::Transition(&self.inner),
+        )
+        .map_err(|e| e.to_string())?;
         let bindings =
             Session::bindings(&self.inner.mids.shared_store()).map_err(|e| e.to_string())?;
         for (reference, binding) in bindings {
             let runtime = self.inner.runtime(&reference, binding)?;
             let _turn = runtime.turn.lock().await;
             turn::recover_state_loss(&self.inner, &runtime).await?;
+            for affected in self
+                .inner
+                .high_water
+                .affected(crate::high_water::PRESERVE)
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .filter(|a| a.subject == reference)
+            {
+                self.inner
+                    .high_water
+                    .settle(crate::high_water::PRESERVE, &affected)
+                    .map_err(|e| e.to_string())?;
+            }
         }
         Ok(())
     }
@@ -243,11 +293,17 @@ impl StepLane {
             .attach_persistence(shared.clone())
             .map_err(|error| error.to_string())?;
         let inner = Arc::new(LaneInner {
+            high_water: config.high_water.clone(),
             transport: config.transport,
             module_id: config.module_id,
             bus: config.bus,
-            ledger: Arc::new(StepLedger::from_shared(shared.clone()).map_err(|e| e.to_string())?),
-            tags: TagLedger::from_shared(shared.clone()).map_err(|e| e.to_string())?,
+            ledger: Arc::new(
+                StepLedger::from_shared(shared.clone())
+                    .map_err(|e| e.to_string())?
+                    .with_high_water(config.high_water.clone()),
+            ),
+            tags: TagLedger::from_shared(shared.clone(), config.high_water)
+                .map_err(|e| e.to_string())?,
             provider_contexts: ProviderContexts::from_shared(shared.clone())
                 .map_err(|e| e.to_string())?,
             journal: CutJournal::from_shared(shared)?,
@@ -263,6 +319,12 @@ impl StepLane {
             message_cache: Mutex::default(),
             notice_wake: Arc::default(),
         });
+        thalamus_runner_core::high_water::settle_lost_sessions(
+            &inner.mids.shared_store(),
+            &inner.high_water,
+            &mut crate::high_water::Transition(&inner),
+        )
+        .map_err(|e| e.to_string())?;
         tokio::spawn(bus_publisher(
             Arc::downgrade(&inner),
             inner.notice_wake.clone(),

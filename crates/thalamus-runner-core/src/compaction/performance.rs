@@ -161,9 +161,9 @@ fn step_write_bound_is_constant_for_one_new_message() {
     for count in [16, 4096] {
         let dir = scratch();
         let db = open(dir.path());
-        let ledger = TagLedger::from_shared(db.clone()).unwrap();
+        let ledger = crate::test_support::ledger(db.clone()).unwrap();
         seed(&db, count);
-        let engine = Engine::open(db.clone(), SESSION).unwrap();
+        let engine = crate::test_support::engine(db.clone(), SESSION).unwrap();
         let mut transcript: Vec<_> = (0..count as u64).map(entry).collect();
         let view = view(count, count / 2);
         engine
@@ -226,9 +226,9 @@ fn step_write_bound_is_constant_for_one_new_message() {
 fn reopened_plan_is_byte_identical_and_uses_one_full_batch() {
     let dir = scratch();
     let db = open(dir.path());
-    let ledger = TagLedger::from_shared(db.clone()).unwrap();
+    let ledger = crate::test_support::ledger(db.clone()).unwrap();
     seed(&db, 128);
-    let engine = Engine::open(db.clone(), SESSION).unwrap();
+    let engine = crate::test_support::engine(db.clone(), SESSION).unwrap();
     let mut transcript: Vec<_> = (0..128).map(entry).collect();
     transcript[100].parts[1].bytes = "signed".into();
     db.with_conn_fenced(|conn| {conn.execute("UPDATE runner_tag_part SET kind='reasoning',content='signed',digest=?1 WHERE session_id=?2 AND mid=?3 AND part=1",params![crate::part_digest("signed"),SESSION,format!("{:x}",100)])?;Ok(())}).unwrap();
@@ -250,8 +250,8 @@ fn reopened_plan_is_byte_identical_and_uses_one_full_batch() {
     drop(ledger);
     drop(db);
     let db = open(dir.path());
-    let ledger = TagLedger::from_shared(db.clone()).unwrap();
-    let engine = Engine::open(db, SESSION).unwrap();
+    let ledger = crate::test_support::ledger(db.clone()).unwrap();
+    let engine = crate::test_support::engine(db, SESSION).unwrap();
     let Boundary::View { plan: after, .. } = step(&engine, &ledger, &transcript) else {
         panic!()
     };
@@ -270,10 +270,10 @@ fn long_session_boundary_benchmark() {
     assert_eq!(mode, "release", "run this benchmark with --release");
     let dir = scratch();
     let db: Arc<SqliteStore> = open(dir.path());
-    let ledger = TagLedger::from_shared(db.clone()).unwrap();
+    let ledger = crate::test_support::ledger(db.clone()).unwrap();
     seed(&db, 175_000);
     let mut transcript: Vec<_> = (0..175_000).map(entry).collect();
-    let engine = Engine::open(db.clone(), SESSION).unwrap();
+    let engine = crate::test_support::engine(db.clone(), SESSION).unwrap();
     let view = view(175_000, 50_000);
     view.check().unwrap();
     let encoded = serde_json::to_vec(&view).unwrap();
@@ -334,7 +334,7 @@ fn long_session_boundary_benchmark() {
     drop(initial_snapshot);
     drop(engine);
     let start = Instant::now();
-    let engine = Engine::open(db.clone(), SESSION).unwrap();
+    let engine = crate::test_support::engine(db.clone(), SESSION).unwrap();
     let open_ms = start.elapsed().as_secs_f64() * 1000.;
     let start = Instant::now();
     let _first = step(&engine, &ledger, &transcript);

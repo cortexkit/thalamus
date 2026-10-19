@@ -68,6 +68,7 @@ mod command_client;
 mod engram_catalog;
 #[cfg(test)]
 mod gateway_tests;
+mod high_water;
 mod reminders;
 mod runner_read;
 // Credential clients install only with explicit opt-in. The daemon must identify
@@ -358,6 +359,14 @@ fn migration_chains_json() -> String {
         reminders::MIGRATIONS
             .last()
             .expect("reminder migrations")
+            .version
+            .into(),
+    );
+    chains.insert(
+        thalamus_high_water::NAMESPACE.into(),
+        thalamus_high_water::MIGRATIONS
+            .last()
+            .expect("high-water migrations")
             .version
             .into(),
     );
@@ -687,6 +696,7 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
         attach_check: Mutex::new(None),
         storage: Mutex::new(None),
         store_guard: Mutex::new(None),
+        high_water: Mutex::new(None),
         runner_read: Mutex::new(None),
         mid_latency_stats: Mutex::new(None),
         transform_stats: Mutex::new(None),
@@ -734,6 +744,11 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
     .await;
     drop(tx);
     stop_data_plane_tasks(proxy_task, sweep_task);
+    if let Some(handle) = status.high_water.lock().ok().and_then(|h| h.clone()) {
+        handle
+            .close()
+            .map_err(|e| ModuleError::Message(e.to_string()))?;
+    }
 
     let writer_result = writer
         .await
@@ -764,6 +779,7 @@ struct BootStores {
     report: StoreBootReport,
     mids: Option<Arc<MidStore>>,
     commands: Option<Arc<DeferredCommandStore>>,
+    high_water: Option<Arc<thalamus_high_water::HighWater>>,
 }
 
 /// A read-only snapshot source for `proxy.status`.
@@ -934,6 +950,7 @@ struct StatusView {
     storage: Mutex<Option<StoreBootReport>>,
     /// Holds the lease-owning store for the module lifetime, even without a transform.
     store_guard: Mutex<Option<Arc<MidStore>>>,
+    high_water: Mutex<Option<Arc<thalamus_high_water::HighWater>>>,
     runner_read: Mutex<Option<Arc<runner_read::RunnerRead>>>,
     /// Shared rolling resolve timings from the MID sidecar, filled when the store boots.
     mid_latency_stats: Mutex<Option<MidLatencyStats>>,
@@ -1196,6 +1213,7 @@ impl StatusView {
                 "last_failure_at_ms": current_boot_last_failure_at_ms,
                 "last_ok_at_ms": current_boot_last_ok_at_ms,
             },
+            "high_water": self.high_water.lock().ok().and_then(|h| h.as_ref().map(|h| h.report().metrics())),
             "storage": storage.map(|r| json!({
                 "ok": r.ok,
                 "store_path": r.store_path,
@@ -1346,6 +1364,7 @@ where
         report: boot,
         mids: mid_store,
         commands: command_store,
+        high_water,
     } = boot_mid_store(&ack, config);
     if !boot.ok {
         if let Some(error) = &boot.error {
@@ -1363,8 +1382,12 @@ where
     if let Ok(mut slot) = status.store_guard.lock() {
         *slot = mid_store.clone();
     }
-    if let Some(mids) = &mid_store {
-        match runner_read::RunnerRead::from_mids(mids) {
+    *status.high_water.lock().unwrap_or_else(|p| p.into_inner()) = high_water.clone();
+    if let Some(handle) = &high_water {
+        high_water::start_top_up(handle);
+    }
+    if let (Some(mids), Some(handle)) = (&mid_store, &high_water) {
+        match runner_read::RunnerRead::from_mids(mids, handle.clone()) {
             Ok(runner) => {
                 *status
                     .runner_read
@@ -1382,14 +1405,18 @@ where
     }
     // Owned by this single module loop, so shutdown also cancels a deferred probe.
     let mut _attach_recheck = AttachRecheckTask(None);
-    if let (Some(mids), Some(commands), Some(target)) =
-        (mid_store, command_store, config.transform_target.as_deref())
-    {
+    if let (Some(mids), Some(commands), Some(target), Some(handle)) = (
+        mid_store,
+        command_store,
+        config.transform_target.as_deref(),
+        high_water,
+    ) {
         let usage_for_transform = usage_store.as_ref().cloned().unwrap_or_default();
         match install_pipeline(
             config,
             target,
             mids,
+            handle,
             usage_for_transform,
             PipelineCommandState {
                 commands,
@@ -1475,6 +1502,7 @@ fn boot_mid_store(ack: &ModuleHelloAckBody, config: &ModuleConfig) -> BootStores
                 },
                 mids: None,
                 commands: None,
+                high_water: None,
             };
         }
     };
@@ -1494,7 +1522,24 @@ fn boot_mid_store(ack: &ModuleHelloAckBody, config: &ModuleConfig) -> BootStores
                 },
                 mids: None,
                 commands: None,
+                high_water: None,
             };
+        }
+    };
+    let high_water = match high_water::open(mids.shared_store(), Path::new(&store_path)) {
+        Ok(handle) => handle,
+        Err(error) => {
+            return BootStores {
+                report: StoreBootReport {
+                    ok: false,
+                    store_path,
+                    descriptor_source: source,
+                    error: Some(format!("open high-water sidecar: {error}")),
+                },
+                mids: None,
+                commands: None,
+                high_water: None,
+            }
         }
     };
     let commands = match DeferredCommandStore::from_shared(mids.shared_store()) {
@@ -1509,6 +1554,7 @@ fn boot_mid_store(ack: &ModuleHelloAckBody, config: &ModuleConfig) -> BootStores
                 },
                 mids: None,
                 commands: None,
+                high_water: None,
             };
         }
     };
@@ -1522,6 +1568,7 @@ fn boot_mid_store(ack: &ModuleHelloAckBody, config: &ModuleConfig) -> BootStores
             },
             mids: None,
             commands: None,
+            high_water: None,
         };
     }
     BootStores {
@@ -1533,6 +1580,7 @@ fn boot_mid_store(ack: &ModuleHelloAckBody, config: &ModuleConfig) -> BootStores
         },
         mids: Some(mids),
         commands: Some(commands),
+        high_water: Some(high_water),
     }
 }
 
@@ -1577,6 +1625,7 @@ async fn install_pipeline(
     config: &ModuleConfig,
     target: &str,
     mids: Arc<MidStore>,
+    high_water: Arc<thalamus_high_water::HighWater>,
     usage_store: UsageStore,
     command_state: PipelineCommandState,
     launch_nonce: Option<&subc_os::LaunchNonce>,
@@ -1636,6 +1685,7 @@ async fn install_pipeline(
         }
     };
     let mut lane = StepLane::new(cc_step_lane::StepLaneConfig {
+        high_water,
         transport: consumer.clone() as Arc<dyn async_compaction::provider::Transport>,
         bus,
         module_id: target.into(),
@@ -2878,6 +2928,7 @@ mod tests {
             attach_check: Mutex::new(None),
             storage: Mutex::new(storage),
             store_guard: Mutex::new(None),
+            high_water: Mutex::new(None),
             runner_read: Mutex::new(None),
             mid_latency_stats: Mutex::new(None),
             transform_stats: Mutex::new(None),
@@ -3278,8 +3329,12 @@ mod tests {
         let printed: serde_json::Value = serde_json::from_str(&migration_chains_json()).unwrap();
         let object = printed.as_object().expect("a JSON object");
         let expected = thalamus_core::migration_chains();
-        assert_eq!(object.len(), expected.len() + 2);
+        assert_eq!(object.len(), expected.len() + 3);
         assert_eq!(object[reminders::NAMESPACE], 1);
+        assert_eq!(
+            object[thalamus_high_water::NAMESPACE],
+            thalamus_high_water::MIGRATIONS.last().unwrap().version
+        );
         assert_eq!(
             object[thalamus_runner_core::NAMESPACE],
             thalamus_runner_core::MIGRATIONS.last().unwrap().version

@@ -24,6 +24,7 @@ use tokio::sync::watch;
 #[derive(Clone)]
 pub(crate) struct Store {
     db: Arc<SqliteStore>,
+    high_water: Option<Arc<thalamus_high_water::HighWater>>,
     /// Per session: a counter bumped after each committed write that appended events.
     signals: Arc<Mutex<HashMap<String, watch::Sender<u64>>>>,
     /// How many times the event log was read, so tests can prove an idle subscription
@@ -37,6 +38,7 @@ pub(crate) struct Tx<'a> {
     tx: &'a Transaction<'a>,
     session_ref: &'a str,
     events: Vec<Value>,
+    high_water: Option<&'a thalamus_high_water::HighWater>,
 }
 
 fn encode<T: Serialize>(value: &T) -> rusqlite::Result<String> {
@@ -80,6 +82,23 @@ impl Tx<'_> {
             .transpose()
     }
     pub fn put_session<T: Serialize>(&self, record: &T, now: u64) -> rusqlite::Result<()> {
+        if let Some(handle) = self.high_water {
+            let next = serde_json::to_value(record)
+                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+            let old = self.session::<Value>()?.unwrap_or(Value::Null);
+            let count = ["lineage_no", "lineage_generation"]
+                .into_iter()
+                .map(|field| {
+                    next[field]
+                        .as_u64()
+                        .unwrap_or(0)
+                        .saturating_sub(old[field].as_u64().unwrap_or(0))
+                })
+                .sum();
+            handle
+                .admit(self.tx, thalamus_high_water::LINEAGES.name, count)
+                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        }
         self.tx.execute(
             "INSERT INTO harness_runner_session(session_ref,record,updated_at) VALUES (?1,?2,?3)
              ON CONFLICT(session_ref) DO UPDATE SET record=excluded.record, updated_at=excluded.updated_at",
@@ -206,6 +225,11 @@ impl Tx<'_> {
         if self.events.is_empty() {
             return Ok(false);
         }
+        if let Some(handle) = self.high_water {
+            handle
+                .admit(self.tx, crate::high_water::EVENT_LOG.name, 1)
+                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        }
         let wal_seq: i64 = self.tx.query_row(
             "SELECT COALESCE(MAX(wal_seq),0)+1 FROM harness_runner_event WHERE session_ref=?1",
             [self.session_ref],
@@ -322,11 +346,26 @@ impl Store {
         thalamus_harness::ledger::llm_runner::enable(&store)?;
         Ok(Self {
             db: store,
+            high_water: None,
             signals: Arc::default(),
             event_reads: Arc::default(),
             #[cfg(test)]
             write_transactions: Arc::default(),
         })
+    }
+    pub fn with_high_water(mut self, handle: Arc<thalamus_high_water::HighWater>) -> Self {
+        self.high_water = Some(handle);
+        self
+    }
+    pub fn epoch(&self) -> Option<String> {
+        self.high_water
+            .as_ref()
+            .and_then(|h| h.report().last_scrub_epoch.clone())
+    }
+    pub fn lineage_floor(&self) -> u64 {
+        self.high_water
+            .as_ref()
+            .map_or(0, |h| h.floor(thalamus_high_water::LINEAGES.name))
     }
     fn sender(&self, session_ref: &str) -> watch::Sender<u64> {
         self.signals
@@ -363,6 +402,7 @@ impl Store {
                 tx,
                 session_ref,
                 events: Vec::new(),
+                high_water: self.high_water.as_deref(),
             };
             let value = f(&mut handle)?;
             let appended = handle.flush()?;
@@ -396,6 +436,7 @@ impl Store {
                 tx: &tx,
                 session_ref,
                 events: Vec::new(),
+                high_water: None,
             })
         })?)
     }
@@ -404,7 +445,7 @@ impl Store {
             c.query_row(
                 "SELECT wal_seq, sub_index FROM harness_runner_event WHERE session_ref=?1 ORDER BY wal_seq DESC, sub_index DESC LIMIT 1",
                 [session_ref],
-                |r| Ok(Cursor { wal_seq: r.get::<_, i64>(0)? as u64, sub_index: r.get::<_, i64>(1)? as u64 }),
+                |r| Ok(Cursor { epoch: self.epoch(), wal_seq: r.get::<_, i64>(0)? as u64, sub_index: r.get::<_, i64>(1)? as u64 }),
             )
             .optional()
         })?)
@@ -427,6 +468,7 @@ impl Store {
                 .query_map(params![session_ref, wal, sub, limit as i64], |r| {
                     Ok((
                         Cursor {
+                            epoch: self.epoch(),
                             wal_seq: r.get::<_, i64>(0)? as u64,
                             sub_index: r.get::<_, i64>(1)? as u64,
                         },

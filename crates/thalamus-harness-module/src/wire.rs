@@ -101,33 +101,47 @@ pub(crate) fn manifest_declaring(
         .provenance(Some(cli::provenance(nonce)))
         .build()
 }
-/// Host compaction providers for runner sessions: provider routes, advance notices
-/// and `view_ready` intake on the module's bus connection, and the shim's step hook.
+/// Host compaction only after every restored runner session has a fresh history line.
 fn start_compaction(
     runner: &Arc<crate::runner::Runner>,
     manager: &Arc<crate::opencode::Manager>,
     store: &Arc<cortexkit_store::SqliteStore>,
+    high_water: Arc<thalamus_high_water::HighWater>,
     bus: Arc<crate::session_events::live::LiveBus>,
     connection_file: std::path::PathBuf,
-) {
+) -> Result<(), Error> {
     let routes = crate::compaction::client::SubcRoutes::new(connection_file);
-    match crate::compaction::service::Compaction::open(
+    let compaction = crate::compaction::service::Compaction::open(
         store.clone(),
+        high_water.clone(),
         Arc::new(routes),
         bus.clone(),
         Arc::new(|| crate::now().0),
-    ) {
-        Ok(compaction) => {
-            runner.set_compaction(compaction);
-            runner.spawn_view_consumer(bus);
-            manager.set_step_hook(Arc::new(crate::runner::compaction::Steps(Arc::downgrade(
-                runner,
-            ))));
-        }
-        Err(error) => {
-            tracing::error!(target: "compaction", reason = "compaction_store_unavailable", error = %error, "compaction providers are not hosted");
-        }
-    }
+    )?;
+    restore_runner_sessions(runner, store, &high_water, compaction)?;
+    runner.spawn_view_consumer(bus);
+    manager.set_step_hook(Arc::new(crate::runner::compaction::Steps(Arc::downgrade(
+        runner,
+    ))));
+    Ok(())
+}
+
+/// Move repaired sessions onto fresh lineage ids before a watcher, recovery worker
+/// or request handler can restart native hosts. Reusing a pre-restore lineage would
+/// claim continuity for runner state that the restored store has lost.
+pub(crate) fn restore_runner_sessions(
+    runner: &Arc<crate::runner::Runner>,
+    store: &SqliteStore,
+    high_water: &thalamus_high_water::HighWater,
+    compaction: Arc<crate::compaction::service::Compaction>,
+) -> Result<(), Error> {
+    runner.set_compaction(compaction);
+    thalamus_runner_core::high_water::settle_lost_sessions(
+        store,
+        high_water,
+        &mut crate::high_water::Transition(runner),
+    )?;
+    Ok(())
 }
 
 fn flags() -> Flags {
@@ -187,7 +201,12 @@ pub fn open_ledger(
         _ => return Err("harness ledger requires sqlite storage".into()),
     };
     let store = Arc::new(cortexkit_store::open_sqlite(&descriptor)?);
-    let mut ledger = Ledger::open(store.clone(), HoldLimit(60_000))?;
+    let path = match &descriptor.backend {
+        cortexkit_store_types::StorageBackend::Sqlite { path } => PathBuf::from(path),
+        _ => unreachable!(),
+    };
+    let handle = crate::high_water::open(store.clone(), &path)?;
+    let mut ledger = Ledger::open(store.clone(), HoldLimit(60_000))?.with_high_water(handle);
     ledger.restart_sweep(crate::now()).inspect_err(|_| {
         tracing::error!(target: "ledger", reason = "restart_sweep_failed", "ledger write failed");
     })?;
@@ -287,6 +306,13 @@ async fn run_inner(
     let boot = tokio::task::spawn_blocking(move || open_ledger(&ack)).await?;
     let (ledger, manager, door, participant, runner) = match boot {
         Ok((store, ledger, root)) => {
+            let high_water = ledger
+                .lock()
+                .map_err(|_| "ledger mutex poisoned")?
+                .high_water()
+                .ok_or("high-water check missing")?;
+            health.high_water(high_water.report().metrics());
+            crate::high_water::start_top_up(&high_water);
             health.storage(None);
             health.watch_lease(&store);
             // Declare this module's backup catalog before anything is served: Engram
@@ -321,34 +347,37 @@ async fn run_inner(
                 connection_file_path.clone(),
                 root.clone(),
             ));
-            if let Some(events) = manager
-                .as_ref()
-                .and_then(|manager| manager.session_events.as_ref())
-            {
-                events.start_with_bus(bus.clone());
-                observe(events.clone());
-            }
             let runner = match (&manager, opencode1) {
                 (Some(manager), Some(native_tools)) => {
                     let plans = crate::native_tools::SubcProvider::from_config(&native_tools)
                         .ok()
                         .flatten();
-                    crate::runner::Runner::new(
+                    let runner = crate::runner::Runner::new(
                         store.clone(),
+                        high_water.clone(),
                         ledger.clone(),
                         manager.clone(),
                         plans,
-                    )
-                    .inspect_err(|_| {
-                        tracing::error!(target: "runner", reason = "runner_store_unavailable", "llm-runner surface disabled");
-                    })
-                    .ok()
-                    .inspect(|runner| {
-                        start_compaction(runner, manager, &store, bus.clone(), connection_file_path.clone())
-                    })
+                    )?;
+                    start_compaction(
+                        &runner,
+                        manager,
+                        &store,
+                        high_water.clone(),
+                        bus.clone(),
+                        connection_file_path.clone(),
+                    )?;
+                    Some(runner)
                 }
                 _ => None,
             };
+            if let Some(events) = manager
+                .as_ref()
+                .and_then(|manager| manager.session_events.as_ref())
+            {
+                events.start_with_bus(bus);
+                observe(events.clone());
+            }
             (Some(ledger), manager, door, participant, runner)
         }
         Err(e) => {
@@ -386,12 +415,11 @@ async fn run_inner(
     writer_task.abort();
     if let Some(ledger) = ledger {
         tokio::task::spawn_blocking(move || -> Result<(), Error> {
-            ledger
-                .lock()
-                .map_err(|_| "ledger mutex poisoned")?
-                .restart_sweep(crate::now()).inspect_err(|_| {
-                    tracing::error!(target: "ledger", reason = "shutdown_sweep_failed", "ledger write failed");
-                })?;
+            let mut ledger = ledger.lock().map_err(|_| "ledger mutex poisoned")?;
+            ledger.restart_sweep(crate::now()).inspect_err(|_| {
+                tracing::error!(target: "ledger", reason = "shutdown_sweep_failed", "ledger write failed");
+            })?;
+            if let Some(handle) = ledger.high_water() { handle.close()?; }
             Ok(())
         })
         .await??;

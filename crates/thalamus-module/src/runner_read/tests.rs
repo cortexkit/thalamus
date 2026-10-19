@@ -40,7 +40,9 @@ impl Fixture {
             },
         };
         let mids = MidStore::open(&descriptor).unwrap();
-        let runner = RunnerRead::from_mids(&mids).unwrap();
+        let runner =
+            RunnerRead::from_mids(&mids, crate::high_water::test_handle(&mids.shared_store()))
+                .unwrap();
         let ledger = StepLedger::from_shared(mids.shared_store()).unwrap();
         let scope = ledger.current_scope("/project", "session").unwrap();
         Self {
@@ -374,7 +376,9 @@ fn first_admitted_bytes_survive_later_readmission_and_restart() {
             },
         };
         let mids = MidStore::open(&descriptor).unwrap();
-        let runner = RunnerRead::from_mids(&mids).unwrap();
+        let runner =
+            RunnerRead::from_mids(&mids, crate::high_water::test_handle(&mids.shared_store()))
+                .unwrap();
         assert_eq!(
             runner
                 .dispatch(&provider(), br#"{"method":"session.read"}"#)
@@ -500,8 +504,11 @@ fn tags_resolve_stored_content_unicode_ranges_and_only_current_admissions() {
 }
 
 fn admitted_by_async_gateway(fixture: &Fixture) -> SourceMessage {
-    let writer =
-        thalamus_runner_core::TagLedger::from_shared(fixture.runner.store.clone()).unwrap();
+    let writer = thalamus_runner_core::TagLedger::from_shared(
+        fixture.runner.store.clone(),
+        crate::high_water::test_handle(&fixture.runner.store),
+    )
+    .unwrap();
     let raw = br#"{ "role":"user", "content":[{"type":"text","text":"stored \ud83d\ude00 text","cache_control":{"type":"ephemeral"}}], "extra":1e-7 }"#;
     let ingest = IngestMessage::from_raw(serde_json::from_slice(raw).unwrap()).unwrap();
     let source = SourceMessage::native(0, ingest.raw().get().as_bytes().to_vec(), raw.to_vec());
@@ -561,6 +568,7 @@ fn admission_notice_digest_matches_the_read_entry_message_only() {
     let message = crate::cc_step_lane::notice_message(&source).unwrap();
     let session = crate::async_compaction::Session::open(
         fixture.runner.store.clone(),
+        crate::high_water::test_handle(&fixture.runner.store),
         &session_ref("/project", "session", None),
     )
     .unwrap();
@@ -1063,7 +1071,8 @@ fn symlinked_project_root_names_one_session_for_admission_and_provider_reads() {
         },
     };
     let mids = MidStore::open(&descriptor).unwrap();
-    let runner = RunnerRead::from_mids(&mids).unwrap();
+    let runner =
+        RunnerRead::from_mids(&mids, crate::high_water::test_handle(&mids.shared_store())).unwrap();
     let ledger = StepLedger::from_shared(mids.shared_store()).unwrap();
     let key = thalamus_core::conversation_key::conversation_key("linked-session", None, 0);
     let scope = ledger.current_scope(&admitted_root, &key).unwrap();
@@ -1159,9 +1168,11 @@ fn plugin_native_reminder_is_read_byte_exact_after_restart_and_fork() {
             .as_bytes(),
         rows[0].text.as_bytes()
     );
-    let restarted =
-        RunnerRead::from_mids(&MidStore::from_shared(fixture.runner.store.clone()).unwrap())
-            .unwrap();
+    let restarted = RunnerRead::from_mids(
+        &MidStore::from_shared(fixture.runner.store.clone()).unwrap(),
+        crate::high_water::test_handle(&fixture.runner.store),
+    )
+    .unwrap();
     let restarted_page: Value = serde_json::from_slice(
         &restarted
             .dispatch(&provider(), br#"{"method":"session.read","params":{}}"#)

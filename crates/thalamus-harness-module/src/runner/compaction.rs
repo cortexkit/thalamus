@@ -352,6 +352,37 @@ impl Runner {
         self.move_lineage(session_ref, session, lineage_id(session_ref, generation))
     }
 
+    /// Restore repair differs from missing/corrupt tag state: surviving parts still
+    /// have the exact addresses already rendered, and must not be re-tagged.
+    pub(crate) fn continue_after_restore(
+        &self,
+        lost: &thalamus_runner_core::high_water::LostSession,
+    ) -> Result<(), Error> {
+        let Some(mut session) = self.session(&lost.session).map_err(|e| e.message)? else {
+            return Ok(());
+        };
+        let generation = session
+            .lineage_generation
+            .max(self.store.lineage_floor())
+            .saturating_add(1);
+        let lineage = lineage_id(&lost.session, generation);
+        let compaction = self
+            .compaction()
+            .ok_or("compaction service missing at restore barrier")?;
+        compaction
+            .ledger()
+            .retain_after_restore(&lost.session, &lineage, lost.tag_floor)?;
+        if let Some(record) = &mut session.compaction {
+            record.setup = None;
+            record.tag_floor = record.tag_floor.max(lost.tag_floor);
+            record.notice_floor = record.notice_floor.max(lost.notice_seq_floor);
+            record.applied_floor = 0;
+        }
+        session.lineage_generation = generation;
+        self.move_lineage(&lost.session, &mut session, lineage)?;
+        Ok(())
+    }
+
     /// Move the session to a new lineage id, keeping its stored entries: the host's
     /// history did not change, only the runner's records of it were lost.
     fn move_lineage(

@@ -16,9 +16,16 @@ sha2 = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
 cortexkit-role-compaction-provider = "=0.3.1"
 cortexkit-role-llm-runner = "=0.3.4"
+# Tag numbers and notice sequence numbers are counted on the store's high-water clock
+# inside the transaction that hands them out, so a restored older store never hands
+# one out again.
+thalamus-high-water = { path = "../thalamus-high-water" }
 
 [dev-dependencies]
 # raw_value lets the shared admission-tag vector test find each target string's
 # exact byte offsets in the source message, as the gateway's splice does.
 serde_json = { workspace = true, features = ["raw_value"] }
 tempfile = { workspace = true }
+# The restore tests copy the live store with SQLite's online backup API, the way Engram
+# captures it.
+rusqlite = { workspace = true, features = ["backup"] }

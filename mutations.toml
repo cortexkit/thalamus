@@ -9942,3 +9942,525 @@ package = "thalamus-harness-pi"
 target = "--lib"
 select = "expected"
 expect_red = ["rpc::tests::truncated_eof_is_protocol_failure_and_closes_stdin"]
+# The store high-water sidecar: each row breaks one check that keeps a never-reused number
+# unused after the store is restored from an older copy.
+
+[[control]]
+id = "high-water-exact-deficit-after-clean-stop"
+guards = "A clock below the value a clean stop recorded is an exact loss of the difference, and the scrub moves every counter past it."
+file = "crates/thalamus-high-water/src/classify.rs"
+old = '''    if clock < closed {'''
+new = '''    if false { // NON-VACUITY BREAK: a clock below its clean-stop value loses nothing'''
+test_file = "crates/thalamus-high-water/src/tests.rs"
+runner = "cargo"
+package = "thalamus-high-water"
+target = "--lib"
+select = "expected"
+expect_red = ["tests::a_copy_renamed_over_a_stopped_store_loses_exactly_what_was_handed_out", "tests::a_store_older_than_the_check_installed_under_a_sidecar_is_bounded_by_it", "tests::a_store_rewritten_in_place_after_a_clean_stop_loses_exactly_what_was_handed_out"]
+
+[[control]]
+id = "high-water-exact-deficit-restore-runner"
+guards = "A restored copy's tags and notice numbers continue above everything the module handed out before the restore."
+file = "crates/thalamus-high-water/src/classify.rs"
+old = '''    if clock < closed {'''
+new = '''    if false { // NON-VACUITY BREAK: a clock below its clean-stop value loses nothing'''
+test_file = "crates/thalamus-runner-core/src/compaction/restore_tests.rs"
+runner = "cargo"
+package = "thalamus-runner-core"
+target = "--lib"
+select = "expected"
+expect_red = ["compaction::restore_tests::a_backup_renamed_over_a_running_store_keeps_every_number_unused", "compaction::restore_tests::a_backup_restored_over_a_stopped_store_keeps_every_number_unused"]
+
+[[control]]
+id = "high-water-bounded-deficit-after-crash"
+guards = "After a crash that may have lost commits, every counter moves past the reservation's end."
+file = "crates/thalamus-high-water/src/classify.rs"
+old = '''    if clock < reserved_end {'''
+new = '''    if false { // NON-VACUITY BREAK: an open sidecar's reservation bounds nothing'''
+test_file = "crates/thalamus-high-water/src/tests.rs"
+runner = "cargo"
+package = "thalamus-high-water"
+target = "--lib"
+select = "expected"
+expect_red = ["tests::a_clock_below_the_reservation_on_the_same_file_counts_as_replaced", "tests::a_crash_and_a_reboot_take_the_bound_of_the_reservation", "tests::an_in_place_copy_from_an_earlier_run_is_caught_by_the_generation", "tests::kill_dash_nine_then_an_older_copy_jumps_at_most_one_block"]
+
+[[control]]
+id = "high-water-file-identity"
+guards = "A different store.db file than the one the sidecar describes counts as replaced."
+file = "crates/thalamus-high-water/src/classify.rs"
+old = '''    let replaced = sidecar.store_file != seen.store_file || earlier_run;'''
+new = '''    let replaced = earlier_run; // NON-VACUITY BREAK: the file's identity is ignored'''
+test_file = "crates/thalamus-high-water/src/tests.rs"
+runner = "cargo"
+package = "thalamus-high-water"
+target = "--lib"
+select = "expected"
+expect_red = ["tests::a_copy_of_the_latest_state_is_reported_and_not_scrubbed", "tests::a_copy_renamed_over_a_stopped_store_loses_exactly_what_was_handed_out"]
+
+[[control]]
+id = "high-water-earlier-run-generation"
+guards = "A store whose marker generation is below the sidecar's came from an earlier run, even in the same file."
+file = "crates/thalamus-high-water/src/classify.rs"
+old = '''        .is_some_and(|marker| marker.generation < sidecar.generation);'''
+new = '''        .is_some_and(|_| false); // NON-VACUITY BREAK: the generation is ignored'''
+test_file = "crates/thalamus-high-water/src/tests.rs"
+runner = "cargo"
+package = "thalamus-high-water"
+target = "--lib"
+select = "expected"
+expect_red = ["tests::an_in_place_copy_from_an_earlier_run_is_caught_by_the_generation"]
+
+[[control]]
+id = "high-water-marker-without-sidecar-is-unbounded"
+guards = "A store that has lived with a sidecar and is opened without a usable one takes the unbounded scrub."
+file = "crates/thalamus-high-water/src/classify.rs"
+old = '''            Some(_) => (Case::SidecarLost, Deficit::Unbounded),'''
+new = '''            Some(_) => (Case::FirstRun, Deficit::Exact(0)), // NON-VACUITY BREAK: a lost sidecar looks like a first run'''
+test_file = "crates/thalamus-high-water/src/tests.rs"
+runner = "cargo"
+package = "thalamus-high-water"
+target = "--lib"
+select = "expected"
+expect_red = ["tests::a_deleted_sidecar_beside_a_marked_store_takes_the_unbounded_scrub", "tests::a_torn_or_edited_sidecar_is_not_trusted", "tests::an_affected_subject_stays_listed_until_settled_for_its_own_scrub", "tests::another_stores_or_another_modules_sidecar_is_not_trusted"]
+
+[[control]]
+id = "high-water-clock-below-reservation"
+guards = "A clock below the latest reservation on the same file means the file changed under the sidecar."
+file = "crates/thalamus-high-water/src/classify.rs"
+old = '''        (true, false, false) if below_reservation => Case::ReplacedAfterCrash,'''
+new = '''        (true, false, false) if below_reservation && false => Case::ReplacedAfterCrash, // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-high-water/src/tests.rs"
+runner = "cargo"
+package = "thalamus-high-water"
+target = "--lib"
+select = "expected"
+expect_red = ["tests::a_clock_below_the_reservation_on_the_same_file_counts_as_replaced"]
+
+[[control]]
+id = "high-water-boot-identity"
+guards = "An unclean stop followed by a reboot is bounded by the reservation, since the drive may have lost commits."
+file = "crates/thalamus-high-water/src/classify.rs"
+old = '''    let same_boot = seen.boot.is_some_and(|boot| boot == sidecar.boot);'''
+new = '''    let same_boot = true; // NON-VACUITY BREAK: every boot looks like the same one'''
+test_file = "crates/thalamus-high-water/src/tests.rs"
+runner = "cargo"
+package = "thalamus-high-water"
+target = "--lib"
+select = "expected"
+expect_red = ["tests::a_crash_and_a_reboot_take_the_bound_of_the_reservation"]
+
+[[control]]
+id = "high-water-reserve-before-commit"
+guards = "No number is committed beyond the sidecar's durable reservation."
+file = "crates/thalamus-high-water/src/handle.rs"
+old = '''        if value_u64 > reserved_end {'''
+new = '''        if false { // NON-VACUITY BREAK: numbers pass the reservation unreserved'''
+test_file = "crates/thalamus-high-water/src/tests.rs"
+runner = "cargo"
+package = "thalamus-high-water"
+target = "--lib"
+select = "expected"
+expect_red = ["tests::a_clock_below_the_reservation_on_the_same_file_counts_as_replaced", "tests::a_crash_and_a_reboot_take_the_bound_of_the_reservation", "tests::a_failing_sidecar_write_at_a_block_boundary_fails_the_allocation_and_commits_nothing", "tests::a_reservation_is_durable_before_the_number_is_committed", "tests::kill_dash_nine_then_an_older_copy_jumps_at_most_one_block"]
+
+[[control]]
+id = "high-water-failed-reservation-refuses"
+guards = "A failed sidecar write at a block boundary fails the allocation and commits nothing."
+file = "crates/thalamus-high-water/src/handle.rs"
+old = '''            self.write(&next)?;
+            inner.body = next;
+        }
+        drop(inner);'''
+new = '''            let _ = self.write(&next); // NON-VACUITY BREAK: a failed reservation is ignored
+            inner.body = next;
+        }
+        drop(inner);'''
+test_file = "crates/thalamus-high-water/src/tests.rs"
+runner = "cargo"
+package = "thalamus-high-water"
+target = "--lib"
+select = "expected"
+expect_red = ["tests::a_failing_sidecar_write_at_a_block_boundary_fails_the_allocation_and_commits_nothing"]
+
+[[control]]
+id = "high-water-failed-reservation-refuses-runner"
+guards = "A failed sidecar write refuses the tag and the notice, and the store keeps neither."
+file = "crates/thalamus-high-water/src/handle.rs"
+old = '''            self.write(&next)?;
+            inner.body = next;
+        }
+        drop(inner);'''
+new = '''            let _ = self.write(&next); // NON-VACUITY BREAK: a failed reservation is ignored
+            inner.body = next;
+        }
+        drop(inner);'''
+test_file = "crates/thalamus-runner-core/src/compaction/restore_tests.rs"
+runner = "cargo"
+package = "thalamus-runner-core"
+target = "--lib"
+select = "expected"
+expect_red = ["compaction::restore_tests::a_failing_sidecar_write_refuses_the_tag_and_the_notice_and_commits_nothing"]
+
+[[control]]
+id = "high-water-closed-handle-refuses"
+guards = "After the clean-stop record nothing more is handed out through the handle."
+file = "crates/thalamus-high-water/src/handle.rs"
+old = '''        if inner.closed {
+            return Err(Error::Closed);'''
+new = '''        if inner.closed && false { // NON-VACUITY BREAK
+            return Err(Error::Closed);'''
+test_file = "crates/thalamus-high-water/src/tests.rs"
+runner = "cargo"
+package = "thalamus-high-water"
+target = "--lib"
+select = "expected"
+expect_red = ["tests::clean_restart_finds_nothing_and_raises_the_generation"]
+
+[[control]]
+id = "high-water-other-store-sidecar-untrusted"
+guards = "A sidecar written for another store is not trusted."
+file = "crates/thalamus-high-water/src/handle.rs"
+old = '''                .is_none_or(|marker| marker.store_uuid == body.store_uuid) =>'''
+new = '''                .is_none_or(|_| true) => // NON-VACUITY BREAK: any store's sidecar is trusted'''
+test_file = "crates/thalamus-high-water/src/tests.rs"
+runner = "cargo"
+package = "thalamus-high-water"
+target = "--lib"
+select = "expected"
+expect_red = ["tests::another_stores_or_another_modules_sidecar_is_not_trusted"]
+
+[[control]]
+id = "high-water-digest-verified"
+guards = "A torn or edited sidecar is not trusted."
+file = "crates/thalamus-high-water/src/sidecar.rs"
+old = '''    if body.digest() != digest {'''
+new = '''    if false && digest.is_empty() { // NON-VACUITY BREAK: the digest is not checked'''
+test_file = "crates/thalamus-high-water/src/tests.rs"
+runner = "cargo"
+package = "thalamus-high-water"
+target = "--lib"
+select = "expected"
+expect_red = ["tests::a_torn_or_edited_sidecar_is_not_trusted"]
+
+[[control]]
+id = "runner-tags-start-at-floor"
+guards = "A tag session the restored store does not know starts above every number it could have handed out."
+file = "crates/thalamus-runner-core/src/ledger.rs"
+old = '''            params![session, self.high_water.floor(crate::high_water::TAGS.name)],
+        )?;
+        let (high_water, next_ordinal)'''
+new = '''            params![session, 0_u64], // NON-VACUITY BREAK
+        )?;
+        let (high_water, next_ordinal)'''
+test_file = "crates/thalamus-runner-core/src/compaction/restore_tests.rs"
+runner = "cargo"
+package = "thalamus-runner-core"
+target = "--lib"
+select = "expected"
+expect_red = ["compaction::restore_tests::a_backup_renamed_over_a_running_store_keeps_every_number_unused", "compaction::restore_tests::a_backup_restored_over_a_stopped_store_keeps_every_number_unused", "compaction::restore_tests::an_unbounded_scrub_jumps_tags_by_a_million_and_notices_to_the_wall_clock"]
+
+[[control]]
+id = "runner-tags-counted"
+guards = "Every tag handed out is counted on the store's high-water clock in its own transaction."
+file = "crates/thalamus-runner-core/src/ledger.rs"
+old = '''.admit(tx, crate::high_water::TAGS.name, 1)'''
+new = '''.admit(tx, crate::high_water::TAGS.name, 0) /* NON-VACUITY BREAK */'''
+test_file = "crates/thalamus-runner-core/src/compaction/restore_tests.rs"
+runner = "cargo"
+package = "thalamus-runner-core"
+target = "--lib"
+select = "expected"
+expect_red = ["compaction::restore_tests::a_backup_renamed_over_a_running_store_keeps_every_number_unused", "compaction::restore_tests::a_backup_restored_over_a_stopped_store_keeps_every_number_unused", "compaction::restore_tests::a_failing_sidecar_write_refuses_the_tag_and_the_notice_and_commits_nothing"]
+
+[[control]]
+id = "runner-notices-start-at-floor"
+guards = "A compaction session the restored store does not know starts its notice sequence above every number it could have published."
+file = "crates/thalamus-runner-core/src/compaction/store.rs"
+old = '''                seq: floor,'''
+new = '''                seq: floor * 0, // NON-VACUITY BREAK: new sessions start at 0'''
+test_file = "crates/thalamus-runner-core/src/compaction/restore_tests.rs"
+runner = "cargo"
+package = "thalamus-runner-core"
+target = "--lib"
+select = "expected"
+expect_red = ["compaction::restore_tests::a_backup_renamed_over_a_running_store_keeps_every_number_unused", "compaction::restore_tests::a_backup_restored_over_a_stopped_store_keeps_every_number_unused", "compaction::restore_tests::an_unbounded_scrub_jumps_tags_by_a_million_and_notices_to_the_wall_clock"]
+
+[[control]]
+id = "runner-notices-counted"
+guards = "Every notice sequence number is counted on the store's high-water clock in its own transaction."
+file = "crates/thalamus-runner-core/src/compaction/store.rs"
+old = '''self.high_water.admit(conn, crate::high_water::NOTICES.name, 1)'''
+new = '''self.high_water.admit(conn, crate::high_water::NOTICES.name, 0) /* NON-VACUITY BREAK */'''
+test_file = "crates/thalamus-runner-core/src/compaction/restore_tests.rs"
+runner = "cargo"
+package = "thalamus-runner-core"
+target = "--lib"
+select = "expected"
+expect_red = ["compaction::restore_tests::a_backup_renamed_over_a_running_store_keeps_every_number_unused", "compaction::restore_tests::a_backup_restored_over_a_stopped_store_keeps_every_number_unused", "compaction::restore_tests::a_failing_sidecar_write_refuses_the_tag_and_the_notice_and_commits_nothing"]
+
+[[control]]
+id = "runner-scrub-raises-tags"
+guards = "The scrub moves every tag session past the numbers it could have handed out."
+file = "crates/thalamus-runner-core/src/high_water.rs"
+old = '''                    params![session, sql_value(tags.apply(high_water))],'''
+new = '''                    params![session, sql_value(high_water)], // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-runner-core/src/compaction/restore_tests.rs"
+runner = "cargo"
+package = "thalamus-runner-core"
+target = "--lib"
+select = "expected"
+expect_red = ["compaction::restore_tests::a_backup_renamed_over_a_running_store_keeps_every_number_unused", "compaction::restore_tests::a_backup_restored_over_a_stopped_store_keeps_every_number_unused", "compaction::restore_tests::an_unbounded_scrub_jumps_tags_by_a_million_and_notices_to_the_wall_clock"]
+
+[[control]]
+id = "runner-scrub-raises-notice-seq"
+guards = "The scrub moves every notice sequence past the numbers it could have published."
+file = "crates/thalamus-runner-core/src/high_water.rs"
+old = '''                    notices.apply(seq).to_string()'''
+new = '''                    seq.to_string() /* NON-VACUITY BREAK */'''
+test_file = "crates/thalamus-runner-core/src/compaction/restore_tests.rs"
+runner = "cargo"
+package = "thalamus-runner-core"
+target = "--lib"
+select = "expected"
+expect_red = ["compaction::restore_tests::a_backup_renamed_over_a_running_store_keeps_every_number_unused", "compaction::restore_tests::a_backup_restored_over_a_stopped_store_keeps_every_number_unused", "compaction::restore_tests::an_unbounded_scrub_jumps_tags_by_a_million_and_notices_to_the_wall_clock"]
+
+[[control]]
+id = "runner-scrub-discards-applied-view"
+guards = "The scrub discards the applied view, which the model may already have seen past. Deleting either the applied pointer or the stored views alone discards it, so the break keeps both."
+file = "crates/thalamus-runner-core/src/high_water.rs"
+old = '''            "runner_compaction_applied",
+            "runner_compaction_pending",
+            "runner_compaction_view",'''
+new = '''            // NON-VACUITY BREAK: the applied view and its bytes survive
+            "runner_compaction_pending",'''
+test_file = "crates/thalamus-runner-core/src/compaction/restore_tests.rs"
+runner = "cargo"
+package = "thalamus-runner-core"
+target = "--lib"
+select = "expected"
+expect_red = ["compaction::restore_tests::a_backup_renamed_over_a_running_store_keeps_every_number_unused", "compaction::restore_tests::a_backup_restored_over_a_stopped_store_keeps_every_number_unused"]
+
+[[control]]
+id = "runner-scrub-drops-restored-notices"
+guards = "The scrub drops restored unpublished notices instead of re-sending them."
+file = "crates/thalamus-runner-core/src/high_water.rs"
+old = '''            "runner_compaction_notice",'''
+new = '''            // NON-VACUITY BREAK: restored notices survive'''
+test_file = "crates/thalamus-runner-core/src/compaction/restore_tests.rs"
+runner = "cargo"
+package = "thalamus-runner-core"
+target = "--lib"
+select = "expected"
+expect_red = ["compaction::restore_tests::a_backup_renamed_over_a_running_store_keeps_every_number_unused", "compaction::restore_tests::a_backup_restored_over_a_stopped_store_keeps_every_number_unused"]
+
+[[control]]
+id = "runner-scrub-lists-lost-sessions"
+guards = "Every session the scrub repaired is listed for the module's runner-state-lost transition."
+file = "crates/thalamus-runner-core/src/high_water.rs"
+old = '''        scrub.mark_affected(tx, OWNER, session)?;'''
+new = '''        let _ = (OWNER, session); // NON-VACUITY BREAK: nothing is listed'''
+test_file = "crates/thalamus-runner-core/src/compaction/restore_tests.rs"
+runner = "cargo"
+package = "thalamus-runner-core"
+target = "--lib"
+select = "expected"
+expect_red = ["compaction::restore_tests::a_backup_renamed_over_a_running_store_keeps_every_number_unused", "compaction::restore_tests::a_backup_restored_over_a_stopped_store_keeps_every_number_unused"]
+
+[[control]]
+id = "gateway-high-water-restored-tag-clock"
+guards = "Gateway admission tags never reuse a number after an older-store restore."
+file = "crates/thalamus-runner-core/src/ledger.rs"
+old = '.admit(tx, crate::high_water::TAGS.name, 1)'
+new = '.admit(tx, crate::high_water::TAGS.name, 0) /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::sidecar_restore_preserves_served_bytes_and_skips_tags_notices_and_lineages"]
+select = "expected"
+
+[[control]]
+id = "gateway-high-water-restored-notice-clock"
+guards = "Gateway notice ids exceed every id published after the backup."
+file = "crates/thalamus-runner-core/src/compaction/store.rs"
+old = 'self.high_water.admit(conn, crate::high_water::NOTICES.name, 1)'
+new = 'self.high_water.admit(conn, crate::high_water::NOTICES.name, 0) /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::sidecar_restore_preserves_served_bytes_and_skips_tags_notices_and_lineages"]
+select = "expected"
+
+[[control]]
+id = "gateway-high-water-restored-lineage-clock"
+guards = "Gateway forks count generation growth before commit, so no history-line identity repeats after restore."
+file = "crates/thalamus-core/src/cc_step_state/store.rs"
+old = 'fork.saturating_sub(head.fork),'
+new = '0, /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::sidecar_restore_preserves_served_bytes_and_skips_tags_notices_and_lineages"]
+select = "expected"
+
+[[control]]
+id = "gateway-high-water-preserves-surviving-tags"
+guards = "A whole-store restore preserves surviving tag addresses and the exact bytes already served to Claude Code."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = '    if preserve {'
+new = '    if false && preserve { // NON-VACUITY BREAK'
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::sidecar_restore_preserves_served_bytes_and_skips_tags_notices_and_lineages"]
+select = "expected"
+
+[[control]]
+id = "harness-high-water-restored-tag-clock"
+guards = "Harness tags allocated after the backup are never reassigned after restoring it."
+file = "crates/thalamus-runner-core/src/ledger.rs"
+old = '.admit(tx, crate::high_water::TAGS.name, 1)'
+new = '.admit(tx, crate::high_water::TAGS.name, 0) /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/runner/tests_compaction.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::compaction_tests::sidecar_restore_preserves_tags_and_advances_every_counter_and_epoch"]
+select = "expected"
+
+[[control]]
+id = "harness-high-water-restored-notice-clock"
+guards = "Harness compaction notice ids exceed every id published after the backup."
+file = "crates/thalamus-runner-core/src/compaction/store.rs"
+old = 'self.high_water.admit(conn, crate::high_water::NOTICES.name, 1)'
+new = 'self.high_water.admit(conn, crate::high_water::NOTICES.name, 0) /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/runner/tests_compaction.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::compaction_tests::sidecar_restore_preserves_tags_and_advances_every_counter_and_epoch"]
+select = "expected"
+
+[[control]]
+id = "harness-high-water-restored-lineage-clock"
+guards = "Harness history-line generation growth is reserved and counted with the session write."
+file = "crates/thalamus-harness-module/src/runner/store.rs"
+old = '.admit(self.tx, thalamus_high_water::LINEAGES.name, count)'
+new = '.admit(self.tx, thalamus_high_water::LINEAGES.name, std::cmp::min(count, 0_u64)) /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/runner/tests_compaction.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::compaction_tests::sidecar_restore_preserves_tags_and_advances_every_counter_and_epoch"]
+select = "expected"
+
+[[control]]
+id = "harness-high-water-restored-session-event-clock"
+guards = "Adapter checkpoints count sequence growth with the save, so restore cannot reuse an event id."
+file = "crates/thalamus-harness/src/ledger.rs"
+old = 'handle.admit(tx, crate::high_water::SESSION_EVENT.name, count)'
+new = 'handle.admit(tx, crate::high_water::SESSION_EVENT.name, 0) /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/runner/tests_compaction.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::compaction_tests::sidecar_restore_preserves_tags_and_advances_every_counter_and_epoch"]
+select = "expected"
+
+[[control]]
+id = "harness-high-water-preserves-surviving-tags"
+guards = "Restore repair keeps surviving part tags; genuinely missing tag state retains the full-reset path."
+file = "crates/thalamus-harness-module/src/runner/compaction.rs"
+old = '.retain_after_restore(&lost.session, &lineage, lost.tag_floor)?;'
+new = '.reset_after_state_loss(&lost.session, lost.tag_floor)?; // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-module/src/runner/tests_compaction.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::compaction_tests::sidecar_restore_preserves_tags_and_advances_every_counter_and_epoch"]
+select = "expected"
+
+[[control]]
+id = "harness-high-water-stale-stream-epoch"
+guards = "A cursor from before a rewind is an unknown attach point, never a guessed restored-stream position."
+file = "crates/thalamus-harness-module/src/runner/events.rs"
+old = 'cursor.epoch != self.store.epoch() || last.is_none_or(|last| cursor > last)'
+new = 'false || last.is_none_or(|last| cursor > last) /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/runner/tests_compaction.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::compaction_tests::sidecar_restore_preserves_tags_and_advances_every_counter_and_epoch"]
+select = "expected"
+[[control]]
+id = "high-water-stream-epoch-survives-repeated-sidecar-loss"
+guards = "Every scrub mints a fresh opaque epoch even when the same restored backup repeats generation and clock history."
+file = "crates/thalamus-high-water/src/handle.rs"
+old = 'Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())'
+new = 'Ok("0".repeat(32)) // NON-VACUITY BREAK: every scrub repeats its token'
+test_file = "crates/thalamus-harness-module/src/runner/tests_compaction.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::compaction_tests::repeated_sidecar_loss_restores_never_validate_an_earlier_scrub_head"]
+select = "expected"
+
+[[control]]
+id = "high-water-failed-close-permanently-seals"
+guards = "A closed value visible after rename cannot be followed by allocations, even when directory sync failed."
+file = "crates/thalamus-high-water/src/handle.rs"
+old = 'inner.closed = true;'
+new = 'inner.closed |= false; // NON-VACUITY BREAK: failed close leaves admission open'
+test_file = "crates/thalamus-high-water/src/tests.rs"
+runner = "cargo"
+package = "thalamus-high-water"
+target = "--lib"
+expect_red = ["tests::a_failed_directory_sync_after_close_rename_still_seals_the_handle"]
+select = "expected"
+
+[[control]]
+id = "high-water-counts-every-writer-replacement"
+guards = "The write metric counts two real replacements in one transaction rather than one changed-inode turn."
+file = "crates/thalamus-high-water/src/sidecar.rs"
+old = 'writer.replacements.fetch_add(1, Ordering::Relaxed);'
+new = 'writer.replacements.fetch_add(0, Ordering::Relaxed); // NON-VACUITY BREAK'
+test_file = "crates/thalamus-high-water/src/tests.rs"
+runner = "cargo"
+package = "thalamus-high-water"
+target = "--lib"
+expect_red = ["tests::a_transaction_crossing_two_families_counts_both_replacements"]
+select = "expected"
+
+[[control]]
+id = "harness-high-water-event-log-batches-counted"
+guards = "An older event stream must trigger a scrub even when all other registered allocation clocks agree."
+file = "crates/thalamus-harness-module/src/runner/store.rs"
+old = '.admit(self.tx, crate::high_water::EVENT_LOG.name, 1)'
+new = '.admit(self.tx, crate::high_water::EVENT_LOG.name, 0) /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/runner/tests_compaction.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::compaction_tests::an_event_only_older_copy_replacement_invalidates_saved_heads"]
+select = "expected"
+
+[[control]]
+id = "harness-high-water-restore-before-startup-relaunch"
+guards = "Restored runner sessions settle their repaired floors and fresh no-descent history line before restart recovery can relaunch a host."
+file = "crates/thalamus-harness-module/src/wire.rs"
+old = '''    thalamus_runner_core::high_water::settle_lost_sessions(
+        store,
+        high_water,
+        &mut crate::high_water::Transition(runner),
+    )?;'''
+new = '''    let _ = (store, high_water); // NON-VACUITY BREAK: restart recovery keeps the restored old lineage'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_compaction.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::compaction_tests::restored_sessions_scrub_and_change_lineage_before_startup_relaunch"]
+select = "expected"
+timeout_s = 900
+build_timeout_s = 1800

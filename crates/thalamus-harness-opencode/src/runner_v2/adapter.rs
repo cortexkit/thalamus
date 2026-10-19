@@ -65,7 +65,7 @@ impl Runner {
             let history = self.read_history(&handle, None).await?;
             Checkpoint {
                 handle: handle.clone(),
-                sequence: 0,
+                sequence: self.ledger().adapter_sequence_floor(),
                 generation: 0,
                 ingress: 0,
                 epoch: 0,

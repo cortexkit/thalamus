@@ -63,7 +63,8 @@ fn runner_on(
 ) -> Arc<Runner> {
     let tick = clock.clone();
     Runner::with_clock(
-        store.clone(),
+        store.clone().clone(),
+        crate::high_water::test_handle(&store.clone()),
         ledger.clone(),
         host.clone(),
         Some(Arc::new(ProviderHandle(provider.clone()))),
@@ -1084,7 +1085,14 @@ async fn real_opencode1_llm_runner_session() {
         )
         .unwrap(),
     );
-    let runner = Runner::new(store, ledger, manager.clone(), None).unwrap();
+    let runner = Runner::new(
+        store.clone(),
+        crate::high_water::test_handle(&store),
+        ledger,
+        manager.clone(),
+        None,
+    )
+    .unwrap();
     let _watcher = runner.spawn_watcher();
     let project = root.join("project");
     std::fs::create_dir_all(&project).unwrap();
@@ -1248,7 +1256,14 @@ async fn the_send_model_variant_reaches_every_opencode_prompt() {
         )
         .unwrap(),
     );
-    let runner = Runner::new(store, ledger, manager.clone(), None).unwrap();
+    let runner = Runner::new(
+        store.clone(),
+        crate::high_water::test_handle(&store),
+        ledger,
+        manager.clone(),
+        None,
+    )
+    .unwrap();
     let mut binding = owner();
     binding.identity = BindIdentity::new(&project, "opencode", "variant-session");
     let model = json!({"provider": "anthropic", "model": "claude-opus-5", "variant": "max"});

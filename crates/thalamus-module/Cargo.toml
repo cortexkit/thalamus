@@ -22,6 +22,7 @@ split-spike = []
 codex-conformance = []
 
 [dependencies]
+thalamus-high-water = { path = "../thalamus-high-water" }
 thalamus-core = { path = "../thalamus-core" }
 thalamus-runner-core = { path = "../thalamus-runner-core" }
 cortexkit-store = { workspace = true }
@@ -57,6 +58,7 @@ tokio = { workspace = true }
 async-trait = { workspace = true }
 
 [dev-dependencies]
+rusqlite = { workspace = true, features = ["backup"] }
 tempfile = { workspace = true }
 cortexkit-chatgpt-policy = { version = "=0.1.0", features = ["test-vectors"] }
 thalamus-harness-module = { path = "../thalamus-harness-module" }

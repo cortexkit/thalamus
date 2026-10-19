@@ -160,6 +160,8 @@ pub struct ForkOutcome {
 #[derive(Debug)]
 pub enum TagError {
     Store(StoreError),
+    /// The ledger must share the checked store's tag reservation before allocating.
+    TagsNotCounted,
     /// An id was empty.
     EmptyField {
         field: &'static str,
@@ -228,6 +230,7 @@ impl fmt::Display for TagError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Store(error) => write!(f, "runner tag store: {error}"),
+            Self::TagsNotCounted => write!(f, "runner_tags family is not registered"),
             Self::EmptyField { field } => write!(f, "{field} is empty"),
             Self::DigestChanged {
                 mid,
@@ -398,6 +401,7 @@ fn read_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TagRow> {
 #[derive(Clone)]
 pub struct TagLedger {
     store: Arc<SqliteStore>,
+    high_water: Arc<thalamus_high_water::HighWater>,
     #[cfg(test)]
     read_queries: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -408,7 +412,13 @@ impl TagLedger {
     /// Refuses a store whose recorded chain is ahead of this binary: a newer layout
     /// could track numbers in a way this build would not honour, and handing out a
     /// number twice would give two parts one address.
-    pub fn from_shared(store: Arc<SqliteStore>) -> Result<Self, TagError> {
+    pub fn from_shared(
+        store: Arc<SqliteStore>,
+        high_water: Arc<thalamus_high_water::HighWater>,
+    ) -> Result<Self, TagError> {
+        if !high_water.has_family(crate::high_water::TAGS.name) {
+            return Err(TagError::TagsNotCounted);
+        }
         let outcome = store.migrate(NAMESPACE, MIGRATIONS)?;
         if outcome.store_ahead() {
             return Err(TagError::Store(StoreError::Migration(format!(
@@ -418,6 +428,7 @@ impl TagLedger {
         }
         Ok(Self {
             store,
+            high_water,
             #[cfg(test)]
             read_queries: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         })
@@ -435,7 +446,7 @@ impl TagLedger {
         require("mid", part.mid)?;
         require("digest", part.digest)?;
         self.store
-            .with_conn_fenced(|conn| Self::assign_on(conn, session, lineage, part, false, false))?
+            .with_conn_fenced(|conn| self.assign_on(conn, session, lineage, part, false, false))?
     }
 
     /// Assign inside the source ledger's existing fenced transaction on the same
@@ -453,10 +464,11 @@ impl TagLedger {
         require("lineage", lineage)?;
         require("mid", part.mid)?;
         require("digest", part.digest)?;
-        Self::assign_on(conn, session, lineage, part, true, existing_only)
+        self.assign_on(conn, session, lineage, part, true, existing_only)
             .map_err(|e| TagError::Store(StoreError::Backend(e.to_string())))?
     }
     fn assign_on(
+        &self,
         tx: &Connection,
         session: &str,
         lineage: &str,
@@ -518,8 +530,8 @@ impl TagLedger {
         }
         tx.execute(
             "INSERT OR IGNORE INTO runner_tag_session (session_id, high_water, next_ordinal) \
-                 VALUES (?1, 0, 1)",
-            params![session],
+                  VALUES (?1, ?2, 1)",
+            params![session, self.high_water.floor(crate::high_water::TAGS.name)],
         )?;
         let (high_water, next_ordinal): (i64, i64) = tx.query_row(
             "SELECT high_water, next_ordinal FROM runner_tag_session WHERE session_id = ?1",
@@ -542,6 +554,9 @@ impl TagLedger {
                 session: session.to_string(),
             }));
         };
+        self.high_water
+            .admit(tx, crate::high_water::TAGS.name, 1)
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
         tx.execute(
             "INSERT INTO runner_tag_part (session_id, mid, part, tag, kind, digest, content) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -823,6 +838,25 @@ impl TagLedger {
         Ok(())
     }
 
+    /// A whole-store restore retains byte-identical parts. Move their ownership to
+    /// the fresh history line without changing addresses the model already saw.
+    pub fn retain_after_restore(
+        &self,
+        session: &str,
+        lineage: &str,
+        floor: u64,
+    ) -> Result<(), TagError> {
+        self.raise_floor(session, floor)?;
+        self.store.with_conn_fenced(|tx| {
+            tx.execute(
+                "UPDATE runner_tag_message SET lineage=?2 WHERE session_id=?1",
+                params![session, lineage],
+            )?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
     /// Raise the session's high-water mark to at least `floor`, so the next number it
     /// hands out is above every number it may have used before its records were lost.
     pub fn raise_floor(&self, session: &str, floor: u64) -> Result<u64, TagError> {
@@ -833,8 +867,8 @@ impl TagLedger {
         let high: i64 = self.store.with_conn_fenced(|tx| {
             tx.execute(
                 "INSERT OR IGNORE INTO runner_tag_session (session_id, high_water, next_ordinal) \
-                 VALUES (?1, 0, 1)",
-                params![session],
+                  VALUES (?1, ?2, 1)",
+                params![session, self.high_water.floor(crate::high_water::TAGS.name)],
             )?;
             tx.execute(
                 "UPDATE runner_tag_session SET high_water=MAX(high_water, ?2) WHERE session_id=?1",

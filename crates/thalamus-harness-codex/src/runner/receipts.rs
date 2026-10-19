@@ -9,6 +9,9 @@ const CHECKPOINT_KEY: &str = "codex-v1";
 pub(super) const CLIENT_ID_ENCODING: &str = "codex-client-user-message-id-v1";
 
 impl Runner {
+    pub(super) fn sequence_floor(&self) -> u64 {
+        self.ledger().adapter_sequence_floor()
+    }
     fn ledger(&self) -> MutexGuard<'_, Ledger> {
         lock(&self.inner.ledger)
     }

@@ -124,7 +124,8 @@ pub(super) struct Hosted {
 fn attach(f: &Fixture, mc: &Arc<Mc>, bus: &Arc<Bus>) {
     let tick = f.clock.clone();
     let compaction = Compaction::open(
-        f.store.clone(),
+        f.store.clone().clone(),
+        crate::high_water::test_handle(&f.store.clone()),
         Arc::new(McRoutes(mc.clone())),
         bus.clone(),
         Arc::new(move || tick.load(Ordering::SeqCst)),
@@ -1257,4 +1258,732 @@ async fn render_tags_without_a_provider_prefixes_tagged_text_and_skips_provider_
     );
     // Its tag still exists and resolves.
     assert!(page["messages"][2]["tags"][0]["tag"].is_string());
+}
+
+#[tokio::test]
+async fn sidecar_restore_preserves_tags_and_advances_every_counter_and_epoch() {
+    use thalamus_harness::ledger::{HoldLimit, Ledger};
+    use thalamus_harness::SessionId;
+    use thalamus_runner_core::{NewPart, PartKind};
+    let mut h = hosted();
+    let handle = crate::high_water::test_handle(&h.f.store);
+    assert!(!handle.report().scrubbed, "fresh installs are not restores");
+    h.admit().await;
+    let before = h.read().await;
+    let reference = h.session_ref();
+    let kept_mid = before["messages"][0]["mid"].as_str().unwrap();
+    let kept_tags = h
+        .compaction()
+        .ledger()
+        .message_rows(&reference, kept_mid)
+        .unwrap();
+    assert!(!kept_tags.is_empty());
+    let mut checkpoints = Ledger::open(h.f.store.clone(), HoldLimit(60_000))
+        .unwrap()
+        .with_high_water(handle.clone());
+    let adapter_session = SessionId("adapter-session".into());
+    checkpoints
+        .save_adapter_checkpoint("opencode", &adapter_session, &json!({"sequence":10}))
+        .unwrap();
+    let path = h.f._dir.path().join("store.db");
+    let backup = h.f._dir.path().join("older.db");
+    h.f.store
+        .with_read(|c| c.backup(rusqlite::DatabaseName::Main, &backup, None))
+        .unwrap();
+    let old_cursor = h.f.runner.store.last_cursor(&reference).unwrap().unwrap();
+    let lineage = before["lineage_id"].as_str().unwrap();
+    let compaction = h.compaction();
+    let lost_tag = compaction
+        .ledger()
+        .assign(
+            &reference,
+            lineage,
+            NewPart {
+                mid: "lost",
+                part: 0,
+                kind: &PartKind::new("text").unwrap(),
+                digest: "lost",
+                content: "lost",
+            },
+        )
+        .unwrap();
+    let engine = compaction.engine(&reference).unwrap();
+    let lost_notice = engine
+        .record_notice(thalamus_runner_core::compaction::NoticeInput {
+            lineage,
+            descent: None,
+            through_ordinal: 0,
+            read_entry: &json!({"mid":"lost"}),
+            est_tokens: 1,
+            model: "model",
+            window: None,
+            last_usage: None,
+        })
+        .unwrap()
+        .seq;
+    let lost_generation =
+        h.f.runner
+            .store
+            .write(&reference, |tx| {
+                let mut s = tx.session::<SessionRecord>()?.unwrap();
+                s.lineage_generation += 1;
+                tx.put_session(&s, 1)?;
+                Ok(s.lineage_generation)
+            })
+            .unwrap();
+    checkpoints
+        .save_adapter_checkpoint("opencode", &adapter_session, &json!({"sequence":11}))
+        .unwrap();
+    handle.close().unwrap();
+    let source = rusqlite::Connection::open(&backup).unwrap();
+    let mut destination = rusqlite::Connection::open(&path).unwrap();
+    rusqlite::backup::Backup::new(&source, &mut destination)
+        .unwrap()
+        .run_to_completion(256, std::time::Duration::ZERO, None)
+        .unwrap();
+    drop(destination);
+    let repaired = crate::high_water::open(h.f.store.clone(), &path).unwrap();
+    assert!(repaired.report().scrubbed);
+    let runner = Runner::with_clock(
+        h.f.store.clone(),
+        repaired.clone(),
+        h.f.ledger.clone(),
+        h.f.host.clone(),
+        Some(Arc::new(ProviderHandle(h.f.provider.clone()))),
+        Arc::new(|| 1_000_000),
+    )
+    .unwrap();
+    let compaction = Compaction::open(
+        h.f.store.clone(),
+        repaired.clone(),
+        Arc::new(McRoutes(h.mc.clone())),
+        h.bus.clone(),
+        Arc::new(|| 1_000_000),
+    )
+    .unwrap();
+    runner.set_compaction(compaction.clone());
+    thalamus_runner_core::high_water::settle_lost_sessions(
+        &h.f.store,
+        &repaired,
+        &mut crate::high_water::Transition(&runner),
+    )
+    .unwrap();
+    let notice_count = h.bus.notices.lock().unwrap().len();
+    h.f.runner = runner;
+    let after = h.read().await;
+    assert!(
+        h.bus
+            .notices
+            .lock()
+            .unwrap()
+            .iter()
+            .skip(notice_count)
+            .all(|notice| notice.seq > lost_notice),
+        "even the first recovery notice must not reuse an id"
+    );
+    assert_eq!(
+        after["messages"], before["messages"],
+        "surviving entries and tags must replay exactly"
+    );
+    assert_eq!(
+        compaction
+            .ledger()
+            .message_rows(&reference, kept_mid)
+            .unwrap(),
+        kept_tags
+    );
+    let session = h.f.runner.session(&reference).unwrap().unwrap();
+    assert!(session.lineage_generation > lost_generation);
+    assert_ne!(session.lineage, lineage);
+    let new_tag = compaction
+        .ledger()
+        .assign(
+            &reference,
+            &session.lineage,
+            NewPart {
+                mid: "after",
+                part: 0,
+                kind: &PartKind::new("text").unwrap(),
+                digest: "after",
+                content: "after",
+            },
+        )
+        .unwrap();
+    assert!(
+        new_tag > lost_tag,
+        "restored tags reused a handed-out number"
+    );
+    let next_notice = compaction
+        .engine(&reference)
+        .unwrap()
+        .record_notice(thalamus_runner_core::compaction::NoticeInput {
+            lineage: &session.lineage,
+            descent: None,
+            through_ordinal: 0,
+            read_entry: &json!({"mid":"after"}),
+            est_tokens: 1,
+            model: "model",
+            window: None,
+            last_usage: None,
+        })
+        .unwrap();
+    assert!(
+        next_notice.seq > lost_notice,
+        "restored notice id was reused"
+    );
+    assert!(next_notice.descends_from.is_none());
+    let mut checkpoints = Ledger::open(h.f.store.clone(), HoldLimit(60_000))
+        .unwrap()
+        .with_high_water(repaired.clone());
+    let saved: Value = checkpoints
+        .adapter_checkpoint("opencode", &adapter_session)
+        .unwrap()
+        .unwrap();
+    assert!(saved["sequence"].as_u64().unwrap() >= 11);
+    checkpoints
+        .save_adapter_checkpoint(
+            "opencode",
+            &adapter_session,
+            &json!({"sequence":saved["sequence"].as_u64().unwrap()+1}),
+        )
+        .unwrap();
+    let stale =
+        h.f.runner
+            .subscribe(&owner(), &json!({"from":old_cursor.to_head()}))
+            .await
+            .err()
+            .unwrap();
+    assert_eq!(stale.code, errors::INVALID_PARAMS);
+    assert_eq!(stale.detail.unwrap()["field"], "from");
+    let mut forged = h.f.runner.store.last_cursor(&reference).unwrap().unwrap();
+    forged.epoch = Some("forged-epoch".into());
+    assert_eq!(
+        h.f.runner
+            .subscribe(&owner(), &json!({"from":forged.to_head()}))
+            .await
+            .err()
+            .unwrap()
+            .code,
+        errors::INVALID_PARAMS
+    );
+}
+
+#[tokio::test]
+async fn a_clean_sidecar_reopen_replays_harness_entries_without_scrubbing() {
+    let mut h = hosted();
+    h.admit().await;
+    let before = h.read().await;
+    let handle = crate::high_water::test_handle(&h.f.store);
+    handle.close().unwrap();
+    let reopened =
+        crate::high_water::open(h.f.store.clone(), &h.f._dir.path().join("store.db")).unwrap();
+    assert!(!reopened.report().scrubbed);
+    let runner = Runner::with_clock(
+        h.f.store.clone(),
+        reopened.clone(),
+        h.f.ledger.clone(),
+        h.f.host.clone(),
+        Some(Arc::new(ProviderHandle(h.f.provider.clone()))),
+        Arc::new(|| 1_000_000),
+    )
+    .unwrap();
+    let compaction = Compaction::open(
+        h.f.store.clone(),
+        reopened.clone(),
+        Arc::new(McRoutes(h.mc.clone())),
+        h.bus.clone(),
+        Arc::new(|| 1_000_000),
+    )
+    .unwrap();
+    runner.set_compaction(compaction);
+    thalamus_runner_core::high_water::settle_lost_sessions(
+        &h.f.store,
+        &reopened,
+        &mut crate::high_water::Transition(&runner),
+    )
+    .unwrap();
+    h.f.runner = runner;
+    assert_eq!(h.read().await, before);
+}
+#[tokio::test]
+async fn repeated_sidecar_loss_restores_never_validate_an_earlier_scrub_head() {
+    let h = hosted();
+    h.admit().await;
+    h.read().await;
+    let reference = h.session_ref();
+    let initial = h.f.runner.store.last_cursor(&reference).unwrap().unwrap();
+    assert!(initial.epoch.is_none());
+    assert!(h
+        .f
+        .runner
+        .subscribe(&owner(), &json!({"from":initial.to_head()}))
+        .await
+        .is_ok());
+    let path = h.f._dir.path().join("store.db");
+    let backup = h.f._dir.path().join("marked-before-scrub.db");
+    h.f.store
+        .with_read(|c| c.backup(rusqlite::DatabaseName::Main, &backup, None))
+        .unwrap();
+    let mut handle = crate::high_water::test_handle(&h.f.store);
+    let mut previous: Option<(Cursor, u64)> = None;
+    for restore in 0..2 {
+        handle.close().unwrap();
+        std::fs::remove_file(h.f._dir.path().join("store.high-water")).unwrap();
+        let source = rusqlite::Connection::open(&backup).unwrap();
+        let mut destination = rusqlite::Connection::open(&path).unwrap();
+        rusqlite::backup::Backup::new(&source, &mut destination)
+            .unwrap()
+            .run_to_completion(256, std::time::Duration::ZERO, None)
+            .unwrap();
+        drop(destination);
+        handle = crate::high_water::open(h.f.store.clone(), &path).unwrap();
+        assert!(handle.report().scrubbed);
+        let runner = Runner::with_clock(
+            h.f.store.clone(),
+            handle.clone(),
+            h.f.ledger.clone(),
+            h.f.host.clone(),
+            Some(Arc::new(ProviderHandle(h.f.provider.clone()))),
+            Arc::new(|| 1_000_000),
+        )
+        .unwrap();
+        for event in 0..8 {
+            runner
+                .store
+                .write(&reference, |tx| {
+                    tx.event(json!({"event":"restored-content","restore":restore,"value":event}));
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let head = runner.store.last_cursor(&reference).unwrap().unwrap();
+        assert_eq!(head.epoch, handle.report().last_scrub_epoch);
+        assert_eq!(head.epoch.as_ref().unwrap().len(), 32);
+        if let Some((old, generation)) = &previous {
+            assert_eq!(
+                handle.report().generation,
+                *generation,
+                "the same backup rewinds diagnostic generation too"
+            );
+            assert_eq!(
+                head.wal_seq, old.wal_seq,
+                "the old position is reachable again with different event bytes"
+            );
+            assert_ne!(head.epoch, old.epoch);
+            let refusal = runner
+                .subscribe(&owner(), &json!({"from":old.to_head()}))
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(refusal.code, errors::INVALID_PARAMS);
+            assert_eq!(refusal.detail.unwrap()["field"], "from");
+        }
+        let absent = runner
+            .subscribe(&owner(), &json!({"from":initial.to_head()}))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(absent.detail.unwrap()["field"], "from");
+        assert!(runner
+            .subscribe(&owner(), &json!({"from":head.to_head()}))
+            .await
+            .is_ok());
+        previous = Some((head, handle.report().generation));
+    }
+    let (head, generation) = previous.unwrap();
+    handle.close().unwrap();
+    let reopened = crate::high_water::open(h.f.store.clone(), &path).unwrap();
+    assert!(!reopened.report().scrubbed);
+    assert!(reopened.report().generation > generation);
+    assert_eq!(
+        reopened.report().last_scrub_epoch,
+        head.epoch,
+        "normal restart must reuse the durable token"
+    );
+    let runner = Runner::with_clock(
+        h.f.store.clone(),
+        reopened,
+        h.f.ledger.clone(),
+        h.f.host.clone(),
+        Some(Arc::new(ProviderHandle(h.f.provider.clone()))),
+        Arc::new(|| 1_000_000),
+    )
+    .unwrap();
+    assert!(runner
+        .subscribe(&owner(), &json!({"from":head.to_head()}))
+        .await
+        .is_ok());
+}
+
+async fn check_runner_event_only_replacement(older: bool) {
+    use thalamus_high_water::Deficit;
+    fn clocks(store: &cortexkit_store::SqliteStore) -> BTreeMap<String, u64> {
+        store
+            .with_read(|conn| {
+                let mut q = conn.prepare("SELECT family,value FROM high_water_clock")?;
+                let rows = q.query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?))
+                })?;
+                rows.collect()
+            })
+            .unwrap()
+    }
+    let template = {
+        let h = hosted();
+        h.admit().await;
+        h.read().await;
+        h.f.runner.session(&h.session_ref()).unwrap().unwrap()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.db");
+    let backup = dir.path().join("copy.db");
+    let reference = owner().session_ref().unwrap();
+    let old_head = {
+        let (store, ledger) = crate::tests::open(&path);
+        let handle = ledger.lock().unwrap().high_water().unwrap();
+        assert!(Arc::ptr_eq(
+            &handle,
+            &crate::high_water::test_handle(&store)
+        ));
+        let host = FakeHost::new(ledger.clone(), None);
+        let runner = Runner::with_clock(
+            store.clone(),
+            handle.clone(),
+            ledger,
+            host,
+            None,
+            Arc::new(|| 1_000_000),
+        )
+        .unwrap();
+        runner
+            .store
+            .write(&reference, |tx| {
+                tx.put_session(&template, 1)?;
+                tx.event(json!({"event":"seed"}));
+                Ok(())
+            })
+            .unwrap();
+        let before = clocks(&store);
+        if older {
+            store
+                .with_read(|conn| conn.backup(rusqlite::DatabaseName::Main, &backup, None))
+                .unwrap();
+        }
+        for event in 0..8 {
+            runner
+                .store
+                .write(&reference, |tx| {
+                    tx.event(json!({"event":"missing-after-restore","value":event}));
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let after = clocks(&store);
+        for (family, value) in &before {
+            if family != crate::high_water::EVENT_LOG.name {
+                assert_eq!(after[family], *value, "only event history changed");
+            }
+        }
+        let head = runner.store.last_cursor(&reference).unwrap().unwrap();
+        handle.close().unwrap();
+        head
+    };
+    if !older {
+        std::fs::copy(&path, &backup).unwrap();
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            std::fs::read(&backup).unwrap(),
+            "the latest copy must be byte-identical before reopening"
+        );
+    }
+    std::fs::rename(&backup, &path).unwrap();
+    let (store, ledger) = crate::tests::open(&path);
+    let handle = ledger.lock().unwrap().high_water().unwrap();
+    assert_eq!(
+        handle.report().scrubbed,
+        older,
+        "a changed event stream must trigger detection even with all other clocks equal"
+    );
+    for family in &handle.report().families {
+        assert_eq!(
+            family.deficit,
+            Deficit::Exact(
+                if older && family.family == crate::high_water::EVENT_LOG.name {
+                    8
+                } else {
+                    0
+                }
+            )
+        );
+    }
+    let host = FakeHost::new(ledger.clone(), None);
+    let runner = Runner::with_clock(
+        store,
+        handle.clone(),
+        ledger,
+        host,
+        None,
+        Arc::new(|| 1_000_000),
+    )
+    .unwrap();
+    if older {
+        while runner
+            .store
+            .last_cursor(&reference)
+            .unwrap()
+            .unwrap()
+            .wal_seq
+            < old_head.wal_seq
+        {
+            runner
+                .store
+                .write(&reference, |tx| {
+                    tx.event(json!({"event":"different-restored-history"}));
+                    Ok(())
+                })
+                .unwrap();
+        }
+        assert!(handle.report().last_scrub_epoch.is_some());
+        let refusal = runner
+            .subscribe(&owner(), &json!({"from":old_head.to_head()}))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(refusal.code, errors::INVALID_PARAMS);
+        assert_eq!(refusal.detail.unwrap()["field"], "from");
+    } else {
+        assert!(handle.report().last_scrub_epoch.is_none());
+        assert!(runner
+            .subscribe(&owner(), &json!({"from":old_head.to_head()}))
+            .await
+            .is_ok());
+    }
+}
+
+#[tokio::test]
+async fn an_event_only_older_copy_replacement_invalidates_saved_heads() {
+    check_runner_event_only_replacement(true).await;
+}
+
+#[tokio::test]
+async fn a_byte_identical_latest_copy_replacement_keeps_saved_heads_valid() {
+    check_runner_event_only_replacement(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn restored_sessions_scrub_and_change_lineage_before_startup_relaunch() {
+    use thalamus_runner_core::{NewPart, PartKind};
+    let h = hosted();
+    h.admit().await;
+    h.read().await;
+    let reference = h.session_ref();
+    let original = h.f.runner.session(&reference).unwrap().unwrap();
+    let path = h.f._dir.path().join("store.db");
+    let backup = h.f._dir.path().join("older-recoverable.db");
+    h.f.store
+        .with_read(|conn| conn.backup(rusqlite::DatabaseName::Main, &backup, None))
+        .unwrap();
+    let (lost_tag, lost_notice) = {
+        let compaction = h.compaction();
+        let tag = compaction
+            .ledger()
+            .assign(
+                &reference,
+                &original.lineage,
+                NewPart {
+                    mid: "future-only",
+                    part: 0,
+                    kind: &PartKind::new("text").unwrap(),
+                    digest: "future-only",
+                    content: "future-only",
+                },
+            )
+            .unwrap();
+        let notice = compaction
+            .engine(&reference)
+            .unwrap()
+            .record_notice(thalamus_runner_core::compaction::NoticeInput {
+                lineage: &original.lineage,
+                descent: None,
+                through_ordinal: 0,
+                read_entry: &json!({"mid":"future-only"}),
+                est_tokens: 1,
+                model: "model",
+                window: None,
+                last_usage: None,
+            })
+            .unwrap()
+            .seq;
+        (tag, notice)
+    };
+    h.f.runner
+        .store
+        .write(&reference, |tx| {
+            tx.event(json!({"event":"future-only"}));
+            Ok(())
+        })
+        .unwrap();
+    let old_handle = h.f.ledger.lock().unwrap().high_water().unwrap();
+    old_handle.close().unwrap();
+    let native_sessions = std::mem::take(&mut *h.f.host.sessions.lock().unwrap());
+    let next = *h.f.host.next.lock().unwrap();
+    let Hosted {
+        f:
+            Fixture {
+                _dir: dir,
+                runner: old_runner,
+                host: old_host,
+                provider,
+                clock,
+                store: old_store,
+                ledger: old_ledger,
+            },
+        mc,
+        bus: _,
+    } = h;
+    drop(old_runner);
+    drop(old_store);
+    drop(old_ledger);
+    drop(old_host);
+    drop(old_handle);
+    std::fs::rename(&backup, &path).unwrap();
+    let (store, ledger) = crate::tests::open(&path);
+    let high_water = ledger.lock().unwrap().high_water().unwrap();
+    assert!(high_water.report().scrubbed);
+    assert!(high_water.report().last_scrub_epoch.is_some());
+    let host = FakeHost::new(ledger.clone(), Some(provider.clone()));
+    *host.sessions.lock().unwrap() = native_sessions;
+    *host.next.lock().unwrap() = next;
+    *host.relaunch_delay.lock().unwrap() = std::time::Duration::from_secs(10);
+    let tick = clock.clone();
+    let runner = Runner::with_clock(
+        store.clone(),
+        high_water.clone(),
+        ledger.clone(),
+        host.clone(),
+        Some(Arc::new(ProviderHandle(provider))),
+        Arc::new(move || tick.load(Ordering::SeqCst)),
+    )
+    .unwrap();
+    let bus = Arc::new(Bus::default());
+    mc.calls.lock().unwrap().clear();
+    let tick = clock.clone();
+    let compaction = Compaction::open(
+        store.clone(),
+        high_water.clone(),
+        Arc::new(McRoutes(mc.clone())),
+        bus.clone(),
+        Arc::new(move || tick.load(Ordering::SeqCst)),
+    )
+    .unwrap();
+    crate::wire::restore_runner_sessions(&runner, &store, &high_water, compaction.clone()).unwrap();
+    let restored = runner.session(&reference).unwrap().unwrap();
+    assert_ne!(
+        restored.lineage, original.lineage,
+        "restore settlement must precede host recovery"
+    );
+    assert!(restored.lineage_generation > original.lineage_generation);
+    assert!(compaction.ledger().high_water(&reference).unwrap() >= lost_tag.number());
+    assert!(compaction.engine(&reference).unwrap().seq() >= lost_notice);
+    assert!(high_water
+        .affected(thalamus_runner_core::high_water::OWNER)
+        .unwrap()
+        .is_empty());
+    assert!(host.launches.lock().unwrap().is_empty());
+    let (mut module, mut daemon) = tokio::io::duplex(16_384);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    let serving_runner = runner.clone();
+    let serving_ledger = ledger.clone();
+    let control = tokio::spawn(async move {
+        crate::wire::serve_with_runner(
+            &mut module,
+            &tx,
+            Some(serving_ledger),
+            Arc::new(crate::health::Health::default()),
+            None,
+            Some(serving_runner),
+        )
+        .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        while host.relaunching.load(Ordering::SeqCst) == 0 {
+            host.relaunch_started.notified().await;
+        }
+    })
+    .await
+    .expect("startup did not begin recovery");
+    let launching = runner.session(&reference).unwrap().unwrap();
+    assert_eq!(
+        launching.lineage, restored.lineage,
+        "the first host I/O must already use the repaired history line"
+    );
+    assert!(compaction.ledger().high_water(&reference).unwrap() >= lost_tag.number());
+    assert!(compaction.engine(&reference).unwrap().seq() >= lost_notice);
+    use subc_protocol::FrameType;
+    let health_request = subc_protocol::Frame::build_with_version(
+        2,
+        FrameType::Request,
+        subc_protocol::Flags::new(false, subc_protocol::Priority::Passive, false),
+        0,
+        0,
+        7,
+        serde_json::to_vec(&json!({"op":"health.check"})).unwrap(),
+    )
+    .unwrap();
+    subc_transport::write_frame(&mut daemon, &health_request)
+        .await
+        .unwrap();
+    assert_eq!(
+        tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .header
+            .corr,
+        7
+    );
+    tokio::time::advance(std::time::Duration::from_secs(10)).await;
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let changed = runner.recovery_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let status = runner.recovery_status();
+            if status["running"] == false && status["pending"].as_array().unwrap().is_empty() {
+                break;
+            }
+            changed.await;
+        }
+    })
+    .await
+    .expect("restored session recovery did not finish");
+    let recovered = runner.session(&reference).unwrap().unwrap();
+    assert_eq!(recovered.lineage, restored.lineage);
+    assert_eq!(
+        host.launches.lock().unwrap()[0].native_id.as_ref(),
+        Some(&original.host.as_ref().unwrap().native_id)
+    );
+    assert_eq!(recovered.launches, original.launches + 1);
+    {
+        let notices = bus.notices.lock().unwrap();
+        assert!(
+            !notices.is_empty(),
+            "recovery must publish the new history line"
+        );
+        assert!(notices
+            .iter()
+            .all(|notice| notice.lineage_id == recovered.lineage
+                && notice.seq > lost_notice
+                && !notice.to_headers().contains_key("descends_from")));
+    }
+    assert!(mc
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|call| call["method"] == "compaction.setup")
+        .all(|call| call["params"]["lineage_id"] == recovered.lineage));
+    drop(daemon);
+    assert!(control.await.unwrap().is_ok());
+    drop(dir);
 }

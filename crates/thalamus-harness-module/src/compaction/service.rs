@@ -258,6 +258,7 @@ impl Lineage<'_> {
 }
 
 pub struct Compaction {
+    high_water: Arc<thalamus_high_water::HighWater>,
     store: Arc<SqliteStore>,
     ledger: TagLedger,
     engines: Mutex<HashMap<String, Arc<Engine>>>,
@@ -328,6 +329,7 @@ fn rendered_version(edits: &[ShimEdit]) -> u64 {
 impl Compaction {
     pub fn open(
         store: Arc<SqliteStore>,
+        high_water: Arc<thalamus_high_water::HighWater>,
         routes: Arc<dyn Routes>,
         bus: Arc<dyn publisher::Bus>,
         clock: crate::runner::Clock,
@@ -336,7 +338,8 @@ impl Compaction {
             return Err("harness_compaction_schema_ahead".into());
         }
         Ok(Arc::new(Self {
-            ledger: TagLedger::from_shared(store.clone())?,
+            ledger: TagLedger::from_shared(store.clone(), high_water.clone())?,
+            high_water,
             store,
             engines: Mutex::new(HashMap::new()),
             routes,
@@ -359,7 +362,10 @@ impl Compaction {
         if let Some(engine) = engines.get(session_ref) {
             return Ok(engine.clone());
         }
-        let engine = Arc::new(Engine::open(self.store.clone(), session_ref).map_err(store_error)?);
+        let engine = Arc::new(
+            Engine::open(self.store.clone(), self.high_water.clone(), session_ref)
+                .map_err(store_error)?,
+        );
         engines.insert(session_ref.to_owned(), engine.clone());
         Ok(engine)
     }
@@ -807,7 +813,8 @@ impl Compaction {
             .remove(session_ref);
         let engine = match engine {
             Some(engine) => Arc::try_unwrap(engine).map_err(|_| "compaction engine busy")?,
-            None => Engine::open(self.store.clone(), session_ref).map_err(store_error)?,
+            None => Engine::open(self.store.clone(), self.high_water.clone(), session_ref)
+                .map_err(store_error)?,
         };
         engine.erase().map_err(store_error)?;
         self.ledger.erase_session(session_ref)?;

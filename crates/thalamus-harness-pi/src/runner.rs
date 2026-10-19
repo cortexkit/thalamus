@@ -488,7 +488,7 @@ impl Runner {
             }
             None => Checkpoint {
                 handle: handle.clone(),
-                sequence: 0,
+                sequence: self.ledger().adapter_sequence_floor(),
                 epoch: 0,
                 turn_open: false,
                 turn_start_cursor: None,
