@@ -10524,3 +10524,79 @@ target = "--lib"
 expect_red = ["instance_map::tests::tool_use_recorded_under_another_instance_is_unknown"]
 expect_message = "one launch was answered with another launch's conversation"
 select = "expected"
+
+[[control]]
+id = "llm-runner-crash-dir-is-not-production"
+guards = "A normal build, without the test-only runner-crash-hooks feature, must ignore THALAMUS_RUNNER_CRASH_DIR even when it names an armed owner-only directory. The mutant compiles a reaction to that variable into the normal send path, standing in for a crash hook leaking out of its feature gate; the no-effect test must fail."
+file = "crates/thalamus-harness-module/src/runner/send.rs"
+old = '''        #[cfg(feature = "runner-crash-hooks")]
+        {
+            if first {'''
+new = '''        if std::env::var_os("THALAMUS_RUNNER_CRASH_DIR").is_some() {
+            return Err(Refusal::transient("crash hook in a normal build")); // NON-VACUITY BREAK
+        }
+        #[cfg(feature = "runner-crash-hooks")]
+        {
+            if first {'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_crash.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::crash_points::crash_dir_env_has_no_effect_without_the_crash_hook_feature"]
+select = "expected"
+timeout_s = 180
+build_timeout_s = 1800
+
+[[control]]
+id = "llm-runner-crash-hook-code-absent-from-normal-binary"
+guards = "The shipped module binary contains no crash hook code: the name of the hooks' only entry, THALAMUS_RUNNER_CRASH_DIR, must not appear in a binary built without runner-crash-hooks. The mutant reads the variable on the normal send path; the binary scan must fail."
+file = "crates/thalamus-harness-module/src/runner/send.rs"
+old = '''        #[cfg(feature = "runner-crash-hooks")]
+        {
+            if first {'''
+new = '''        let _ = std::env::var_os("THALAMUS_RUNNER_CRASH_DIR"); // NON-VACUITY BREAK
+        #[cfg(feature = "runner-crash-hooks")]
+        {
+            if first {'''
+test_file = "crates/thalamus-harness-module/tests/runner_crash_hooks.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--test runner_crash_hooks"
+expect_red = ["the_module_binary_holds_crash_hook_code_only_with_its_feature"]
+select = "expected"
+timeout_s = 120
+build_timeout_s = 1800
+
+[[control]]
+id = "llm-runner-send-recorded-cut-precedes-host-handoff"
+guards = "The SendRecorded crash point stops the runner after the send's transaction and before the host receives the prompt. Moving the hook after the handoff must fail the durable-cut test, which finds the delivery in the receipt ledger."
+file = "crates/thalamus-harness-module/src/runner/send.rs"
+old = '''            super::crash_hook::reached(cortexkit_role_llm_runner::points::SEND_RECORDED);
+        }
+        if let Some(request) = (send.ordered.is_none())
+            .then(|| Self::delivery_request(&session, &send, &prompt))
+            .flatten()
+        {
+            // A delivery refusal is not a send refusal: the send is durable and its
+            // receipt says what happened.
+            let _ = self.host.deliver(&session.key, request).await;
+        }'''
+new = '''        }
+        if let Some(request) = (send.ordered.is_none())
+            .then(|| Self::delivery_request(&session, &send, &prompt))
+            .flatten()
+        {
+            // A delivery refusal is not a send refusal: the send is durable and its
+            // receipt says what happened.
+            let _ = self.host.deliver(&session.key, request).await;
+        }
+        super::crash_hook::reached(cortexkit_role_llm_runner::points::SEND_RECORDED); // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_crash.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+features = ["runner-crash-hooks"]
+expect_red = ["runner::tests::crash_points::an_armed_point_stops_the_runner_right_after_its_durable_write"]
+select = "expected"
+timeout_s = 180
+build_timeout_s = 1800

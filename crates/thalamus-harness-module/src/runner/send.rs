@@ -822,6 +822,15 @@ impl Runner {
             }
             Ok(())
         })?;
+        // Both points sit after the one transaction that holds the session, its send and
+        // its run, and before the host sees the prompt.
+        #[cfg(feature = "runner-crash-hooks")]
+        {
+            if first {
+                super::crash_hook::reached(cortexkit_role_llm_runner::points::ADMITTED);
+            }
+            super::crash_hook::reached(cortexkit_role_llm_runner::points::SEND_RECORDED);
+        }
         if let Some(request) = (send.ordered.is_none())
             .then(|| Self::delivery_request(&session, &send, &prompt))
             .flatten()

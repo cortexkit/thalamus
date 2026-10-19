@@ -7,6 +7,10 @@ description = "Independent supervised harness control and durable callback proce
 
 [features]
 test-support = []
+# Test-only: compiles the runner's named crash points (src/runner/crash_hook.rs), which
+# the llm-runner conformance probe arms through THALAMUS_RUNNER_CRASH_DIR. Shipped
+# builds never enable it, and without it nothing reads that variable.
+runner-crash-hooks = []
 
 [[bin]]
 name = "ck-thalamus-harness"

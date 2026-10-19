@@ -124,6 +124,15 @@ impl Runner {
         };
         let mut sends: Vec<SendRecord> = self.store.read(session_ref, |tx| tx.sends())?;
         let mut runs: Vec<RunRecord> = self.store.read(session_ref, |tx| tx.runs())?;
+        #[cfg(feature = "runner-crash-hooks")]
+        let closed_calls = |runs: &[RunRecord]| {
+            runs.iter()
+                .flat_map(|r| &r.calls)
+                .filter(|c| c.outcome != "pending")
+                .count()
+        };
+        #[cfg(feature = "runner-crash-hooks")]
+        let closed_before = closed_calls(&runs);
         let mut events = Vec::new();
         let mut changed_sends = Vec::new();
         let mut changed_runs = BTreeSet::new();
@@ -556,6 +565,8 @@ impl Runner {
                 return Ok(());
             }
         }
+        #[cfg(feature = "runner-crash-hooks")]
+        let terminal_written = events.iter().any(|e| e["event"] == "run_ended");
         self.store.write(session_ref, |tx| {
             tx.put_session(&session, now)?;
             for index in &changed_sends {
@@ -569,6 +580,18 @@ impl Runner {
             }
             Ok(())
         })?;
+        // This transaction is where ingested host rows become durable: a tool call's
+        // result (on its finished row) and a run's terminal state. The runner observes
+        // the host, so one transaction can carry both when the host finished quickly.
+        #[cfg(feature = "runner-crash-hooks")]
+        {
+            if closed_calls(&runs) > closed_before {
+                super::crash_hook::reached(cortexkit_role_llm_runner::points::TOOL_RESULT_RECORDED);
+            }
+            if terminal_written {
+                super::crash_hook::reached(cortexkit_role_llm_runner::points::TERMINAL);
+            }
+        }
         Ok(())
     }
 
@@ -638,6 +661,10 @@ impl Runner {
                 tx.erase_content()?;
                 Ok(())
             })?;
+            // The tombstone and the content erasure are durable; the host's own copy
+            // is not yet deleted.
+            #[cfg(feature = "runner-crash-hooks")]
+            super::crash_hook::reached(cortexkit_role_llm_runner::points::RETENTION_TOMBSTONED);
         }
         if self
             .store

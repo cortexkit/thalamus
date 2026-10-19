@@ -650,6 +650,7 @@ dependencies = [
  "subc-transport",
  "tempfile",
  "thalamus-harness-module",
+ "thalamus-harness-opencode",
  "tiny_http",
  "tokio",
  "tracing",

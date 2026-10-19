@@ -11,6 +11,9 @@
 //! What it declares is exactly what [`describe`] lists. A request for anything else is
 //! refused with the contract's own code, and a refusal writes nothing.
 mod core_relay;
+// Test-only crash points for the conformance kit; see the module's doc.
+#[cfg(feature = "runner-crash-hooks")]
+mod crash_hook;
 mod delivery;
 mod events;
 pub mod host;

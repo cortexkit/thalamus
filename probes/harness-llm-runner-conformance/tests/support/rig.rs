@@ -15,6 +15,25 @@ use std::{
     time::Duration,
 };
 
+/// The supervised modules that authenticate management routes: the session owner, a
+/// stranger the runner must refuse, and the module a plan names as a sender.
+const SCOPE_OWNERS: [&str; 3] = [
+    "conformance-owner",
+    "conformance-stranger",
+    "conformance-sender",
+];
+
+fn stamp(id: &str) -> RouteStamp {
+    RouteStamp {
+        principal: format!("reserved:{id}"),
+        scope: Some(ScopeStamp {
+            owner: format!("reserved:{id}"),
+            scope_ref: "conformance".into(),
+            scope_epoch: 1,
+        }),
+    }
+}
+
 fn error(e: impl std::fmt::Display) -> HarnessError {
     HarnessError::new(e.to_string())
 }
@@ -42,7 +61,41 @@ impl Drop for Instance {
             libc::kill(-(daemon.id() as i32), libc::SIGKILL);
         }
         let _ = daemon.wait();
+        // OpenCode servers run in their own process groups and outlive a killed
+        // harness. Reap them with the harness's own inventory sweep, which only
+        // terminates identity-matching servers whose owning harness is gone.
+        let data = self.root.join("data");
+        let _ = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            for inventory in host_inventories(&data, 8) {
+                let _ = runtime.block_on(thalamus_harness_opencode::host::sweep(inventory));
+            }
+        })
+        .join();
     }
+}
+
+/// Every OpenCode host inventory (`hosts/`) under the instance's data directory.
+fn host_inventories(dir: &Path, depth: usize) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        if entry.file_name() == "hosts" {
+            found.push(path);
+        } else if depth > 0 {
+            found.extend(host_inventories(&path, depth - 1));
+        }
+    }
+    found
 }
 pub struct Subject {
     pub model: model::Model,
@@ -113,9 +166,9 @@ impl Subject {
     fn model(&self, session: &str) -> String {
         model::model_id(&mut self.model.shared.0.lock().unwrap(), session)
     }
-    fn plan(&self, alternate: bool) -> Value {
+    fn plan(&self) -> Value {
         let composition = json!({"providers":[{"provider":"conformance-tools","tools":[{"name":"conformance_echo","capabilities":[]}]}],"step_transform_items":[]});
-        json!({"tool_items":[{"provider":"conformance-tools","preset":if alternate {"alternate"} else {"conformance"},"params":{}}],"system_text_items":[],"step_transform_items":[],"composition_digest":cortexkit_role_tool_provider::catalog::composition_digest(&composition).unwrap(),"composition":composition})
+        json!({"tool_items":[{"provider":"conformance-tools","preset":"conformance","params":{}}],"system_text_items":[],"step_transform_items":[],"composition_digest":cortexkit_role_tool_provider::catalog::composition_digest(&composition).unwrap(),"composition":composition})
     }
     async fn launch(&self, root: &Path) -> Result<Instance, HarnessError> {
         private_dir(root)?;
@@ -152,13 +205,26 @@ impl Subject {
         let owner_env = |id: &str| json!({"CONFORMANCE_IDENTITY":root.join(format!("{id}.json"))});
         json_file(
             &root.join("config/cortexkit/subc.jsonc"),
-            &json!({"version":1,"scope_authority_owners":["conformance-owner","conformance-stranger"],"storage":{"backend":"sqlite","data_home":root.join("data")},"modules":{
+            &json!({"version":1,"scope_authority_owners":SCOPE_OWNERS,"storage":{"backend":"sqlite","data_home":root.join("data")},"modules":{
                 "conformance-owner":{"program":self.provider,"reserved":true,"args":[],"env":owner_env("conformance-owner")},
                 "conformance-stranger":{"program":self.provider,"reserved":true,"args":[],"env":owner_env("conformance-stranger")},
+                "conformance-sender":{"program":self.provider,"reserved":true,"args":[],"env":owner_env("conformance-sender")},
                 "conformance-tools":{"program":self.provider,"reserved":true,"args":[],"env":{"CONFORMANCE_MODEL_ADDRESS":self.model.address,"CONFORMANCE_WIRE_LOG":root.join("provider-wire.jsonl")}},
                 "thalamus-harness":{"program":self.harness,"reserved":true,"args":[],"env":{"THALAMUS_HARNESS_CONFIG":harness_config,"THALAMUS_RUNNER_CRASH_DIR":root.join("crash")}}
             }}),
         )?;
+        // A restart reuses the root: files the previous daemon and its scope owners
+        // published must not be mistaken for the new processes' answers.
+        for stale in ["runtime/subc-connection.json"]
+            .into_iter()
+            .map(String::from)
+            .chain(SCOPE_OWNERS.iter().map(|id| format!("{id}.json")))
+        {
+            match std::fs::remove_file(root.join(stale)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(error(e)),
+                _ => {}
+            }
+        }
         let mut command = Command::new(&self.daemon);
         command
             .env_clear()
@@ -185,8 +251,9 @@ impl Subject {
             daemon: Mutex::new(command.spawn().map_err(error)?),
         };
         wait_file(&root.join("runtime/subc-connection.json")).await?;
-        wait_file(&root.join("conformance-owner.json")).await?;
-        wait_file(&root.join("conformance-stranger.json")).await?;
+        for id in SCOPE_OWNERS {
+            wait_file(&root.join(format!("{id}.json"))).await?;
+        }
         Ok(instance)
     }
     async fn bound(
@@ -199,7 +266,7 @@ impl Subject {
             .principal
             .strip_prefix("reserved:")
             .ok_or_else(|| error("unsupported fixture principal"))?;
-        if !["conformance-owner", "conformance-stranger"].contains(&id) {
+        if !SCOPE_OWNERS.contains(&id) {
             return Err(error("unknown fixture principal"));
         }
         let consumer: Value = serde_json::from_slice(
@@ -217,7 +284,26 @@ impl Harness for Subject {
     type Handle = Instance;
     type Route = route::Route;
     fn declared_points(&self) -> Vec<PointDeclaration> {
-        Vec::new()
+        use cortexkit_role_llm_runner::points::*;
+        // The runner's crash hooks (compiled with its `runner-crash-hooks` feature)
+        // sit at these points. StepRecorded and DispatchIntent have none: OpenCode
+        // runs the model step and the tool dispatch itself, and the runner only sees
+        // them afterwards in host history. FoldRecorded and CompactionApplied belong
+        // to compaction, which the runner does not serve.
+        [
+            (ADMITTED, "after the transaction holding the new session, its send and run"),
+            (SEND_RECORDED, "after the send's transaction, before the host receives the prompt"),
+            (TOOL_RESULT_RECORDED, "after the transaction ingesting a finished host row that closes a tool call; OpenCode may already be past it"),
+            (TERMINAL, "after the transaction recording the run's terminal state"),
+            (RETENTION_TOMBSTONED, "after the tombstone and content erasure, before the host copy is deleted"),
+        ]
+        .into_iter()
+        .map(|(point, note)| PointDeclaration {
+            point: KillPoint::new(point),
+            mechanisms: vec![cortexkit_role_harness::KillMechanism::FaultHookThenProcessKill],
+            note: format!("SQLite state; the runner stops itself {note}, then the rig sends SIGKILL"),
+        })
+        .collect()
     }
     async fn spawn(&self, root: &Path) -> Result<Instance, HarnessError> {
         self.launch(root).await
@@ -230,8 +316,12 @@ impl Harness for Subject {
         self.bound(handle, "management", stamp).await
     }
     async fn restart(&self, root: &Path) -> Result<Instance, HarnessError> {
-        let _ = std::fs::remove_file(root.join("crash/arm"));
-        let _ = std::fs::remove_file(root.join("crash/reached"));
+        for name in ["arm", "reached", "reached.pending"] {
+            match std::fs::remove_file(root.join("crash").join(name)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(error(e)),
+                _ => {}
+            }
+        }
         self.launch(root).await
     }
     async fn kill_at(
@@ -265,43 +355,38 @@ impl Harness for Subject {
 #[async_trait::async_trait]
 impl LlmRunnerSubject for Subject {
     fn capabilities(&self) -> BTreeSet<Capability> {
-        use Capability::*;
-        [
-            TranscriptReads,
-            RunOps,
-            RunStatus,
-            RunCancel,
-            Retract,
-            Streaming,
-            Queue,
-            Steer,
-            Interrupt,
-            Adopt,
-            Retention,
-            HoldToolCalls,
-        ]
-        .into_iter()
-        .collect()
+        let mut declared = advertised(thalamus_harness_module::runner::GROUPS);
+        // The one fixture capability the rig implements: the provider holds a call
+        // with `hold: true` until the case releases it.
+        declared.insert(Capability::HoldToolCalls);
+        declared
     }
     fn owner_stamp(&self) -> RouteStamp {
-        RouteStamp {
-            principal: "reserved:conformance-owner".into(),
-            scope: Some(ScopeStamp {
-                owner: "reserved:conformance-owner".into(),
-                scope_ref: "conformance".into(),
-                scope_epoch: 1,
-            }),
-        }
+        stamp("conformance-owner")
     }
     fn stranger_stamp(&self) -> RouteStamp {
-        RouteStamp {
-            principal: "reserved:conformance-stranger".into(),
-            scope: Some(ScopeStamp {
-                owner: "reserved:conformance-stranger".into(),
-                scope_ref: "conformance".into(),
-                scope_epoch: 1,
-            }),
+        stamp("conformance-stranger")
+    }
+    fn plan_sender(&self) -> Option<cortexkit_role_llm_runner_conformance::PlanSenderIdentity> {
+        Some(
+            cortexkit_role_llm_runner_conformance::PlanSenderIdentity::new(
+                stamp("conformance-sender"),
+                "conformance-sender",
+            ),
+        )
+    }
+    fn send_fields_with_plan(
+        &self,
+        session: &str,
+        first: bool,
+        members: &Map<String, Value>,
+    ) -> Option<Map<String, Value>> {
+        let mut fields = self.send_fields(session, true);
+        let plan = fields.get_mut("plan")?.as_object_mut()?;
+        for (name, value) in members {
+            plan.insert(name.clone(), value.clone());
         }
+        Some(if first { fields } else { Map::new() })
     }
     async fn session_route(
         &self,
@@ -313,13 +398,10 @@ impl LlmRunnerSubject for Subject {
     }
     fn send_fields(&self, session: &str, first: bool) -> Map<String, Value> {
         if first {
-            json!({"model":{"provider":"conformance","model":self.model(session)},"plan":self.plan(false)}).as_object().unwrap().clone()
+            json!({"model":{"provider":"conformance","model":self.model(session)},"plan":self.plan()}).as_object().unwrap().clone()
         } else {
             Map::new()
         }
-    }
-    fn host_plan(&self, _session: &str, alternate: bool) -> Option<Map<String, Value>> {
-        self.plan(alternate).as_object().cloned()
     }
     fn tool_provider_module(&self) -> String {
         "conformance-tools".into()
@@ -379,5 +461,43 @@ impl LlmRunnerSubject for Subject {
     }
     async fn pause(&self) {
         tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// The kit's capabilities for the groups the runner advertises in `role.describe`.
+/// A group the kit has no capability for (`plans`) declares nothing.
+fn advertised(groups: &[&str]) -> BTreeSet<Capability> {
+    Capability::GROUPS
+        .iter()
+        .copied()
+        .filter(|capability| capability.group().is_some_and(|g| groups.contains(&g)))
+        .collect()
+}
+
+#[test]
+fn declared_groups_are_exactly_the_runner_advertised_ones() {
+    let groups = thalamus_harness_module::runner::GROUPS;
+    let declared: BTreeSet<&str> = advertised(groups)
+        .into_iter()
+        .filter_map(Capability::group)
+        .collect();
+    let unmatched: Vec<&str> = groups
+        .iter()
+        .copied()
+        .filter(|g| !declared.contains(g))
+        .collect();
+    assert_eq!(
+        unmatched,
+        ["plans"],
+        "advertised groups the kit cannot name"
+    );
+    assert_eq!(declared.len(), groups.len() - 1);
+    // Unadvertised groups stay undeclared, so their cases skip by name.
+    for absent in [
+        Capability::Adopt,
+        Capability::Compaction,
+        Capability::ModelView,
+    ] {
+        assert!(!advertised(groups).contains(&absent));
     }
 }

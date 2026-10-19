@@ -1,5 +1,7 @@
 //! Per-op tests of the `llm-runner/v1` surface against an in-memory private host.
 use crate as hm;
+#[path = "tests_crash.rs"]
+mod crash_points;
 #[path = "../../tests/support/runner_fakes.rs"]
 mod fakes;
 #[path = "tests_steer.rs"]
