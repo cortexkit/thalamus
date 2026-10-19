@@ -50,6 +50,9 @@ struct LaunchState {
     /// Issued by `/bridge/v2/user/admit` to an enrolled session of a user-run OpenCode,
     /// not by a launch. Such a credential may call only `user::ENDPOINTS`.
     user: bool,
+    /// The runner owns this session's history: admission tells the plugin to route
+    /// model steps through its thin shim, and only then may it call the shim routes.
+    runner_managed: bool,
 }
 #[derive(Clone)]
 pub struct Launch {
@@ -113,6 +116,13 @@ impl Launch {
             state.ledger = Some(ledger);
         }
     }
+    /// Marks the launch's session as runner-managed (off by default). Set it before
+    /// the plugin admits the session, since only the admission reply carries it.
+    pub fn set_runner_managed(&self, managed: bool) {
+        if let Ok(mut state) = self.state.lock() {
+            state.runner_managed = managed;
+        }
+    }
     pub fn require_scope(&self, missing: bool) {
         if let Ok(mut state) = self.state.lock() {
             state.scope_missing = missing;
@@ -161,6 +171,7 @@ struct State {
     /// Set once at start-up when the user bridge is enabled; empty means
     /// `/bridge/v2/user/admit` refuses as disabled.
     user: OnceLock<Arc<user::UserAdmission>>,
+    shim: Arc<shim::Shim>,
 }
 pub struct Bridge {
     pub url: String,
@@ -205,6 +216,7 @@ impl Bridge {
         historian: Option<Arc<crate::mc_historian::Journal>>,
         dreamer: Option<Arc<crate::mc_dreamer::Journal>>,
     ) -> Result<Self, Error> {
+        let shim_store = store.clone();
         let workers = if ui.enabled {
             if !relay.enabled {
                 return Err("mc_ui_requires_relay".into());
@@ -216,14 +228,14 @@ impl Bridge {
         } else {
             None
         };
-        Self::with_workers(health, relay, workers, historian, dreamer)
+        Self::with_workers(health, relay, workers, historian, dreamer, shim_store)
     }
     fn with_ui_workers(
         health: Arc<Health>,
         config: &crate::mc_relay::Config,
         ui: Option<Arc<crate::mc_ui::Workers>>,
     ) -> Result<Self, Error> {
-        Self::with_workers(health, config, ui, None, None)
+        Self::with_workers(health, config, ui, None, None, None)
     }
     fn with_workers(
         health: Arc<Health>,
@@ -231,16 +243,26 @@ impl Bridge {
         ui: Option<Arc<crate::mc_ui::Workers>>,
         historian: Option<Arc<crate::mc_historian::Journal>>,
         dreamer: Option<Arc<crate::mc_dreamer::Journal>>,
+        shim_store: Option<Arc<cortexkit_store::SqliteStore>>,
     ) -> Result<Self, Error> {
         let mc_relay = crate::mc_relay::Relay::configured(config)?;
-        Self::with_relay(health, mc_relay, ui, historian, dreamer)
+        Self::with_relay(health, mc_relay, ui, historian, dreamer, shim_store)
     }
     #[cfg(test)]
     pub(crate) fn with_relay_for_tests(
         health: Arc<Health>,
         relay: Arc<crate::mc_relay::Relay>,
     ) -> Result<Self, Error> {
-        Self::with_relay(health, relay, None, None, None)
+        Self::with_relay(health, relay, None, None, None, None)
+    }
+    /// A bridge whose shim routes store their journal in `store`.
+    #[cfg(test)]
+    pub(crate) fn with_shim_store_for_tests(
+        health: Arc<Health>,
+        store: Arc<cortexkit_store::SqliteStore>,
+    ) -> Result<Self, Error> {
+        let relay = crate::mc_relay::Relay::configured(&crate::mc_relay::Config::default())?;
+        Self::with_relay(health, relay, None, None, None, Some(store))
     }
     fn with_relay(
         health: Arc<Health>,
@@ -248,6 +270,7 @@ impl Bridge {
         ui: Option<Arc<crate::mc_ui::Workers>>,
         historian: Option<Arc<crate::mc_historian::Journal>>,
         dreamer: Option<Arc<crate::mc_dreamer::Journal>>,
+        shim_store: Option<Arc<cortexkit_store::SqliteStore>>,
     ) -> Result<Self, Error> {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
         listener.set_nonblocking(true)?;
@@ -262,6 +285,7 @@ impl Bridge {
             historian_journal: historian,
             dreamer_journal: dreamer,
             user: OnceLock::new(),
+            shim: Arc::new(shim::Shim::new(shim_store)),
         });
         let (stop, stopped) = oneshot::channel();
         let shared = state.clone();
@@ -356,6 +380,11 @@ impl Bridge {
             .map_err(|_| "bridge registry poisoned")?
             .insert(token.clone(), state.clone());
         Ok(Launch { state, token })
+    }
+    /// Replaces the source of the views the shim's step replies carry; the identity
+    /// view until a source is set.
+    pub fn set_view_source(&self, views: Arc<dyn shim::ViewSource>) {
+        self.state.shim.set_views(views);
     }
     pub fn revoke(&self, launch: &Launch) {
         launch.revoke();
@@ -522,6 +551,11 @@ async fn dispatch(
                 .map(BodyExt::boxed)
         }
     };
+    if path.starts_with("/bridge/v3/shim/") {
+        return shim::exchange(&state.shim, &launch, &path, value)
+            .await
+            .map(BodyExt::boxed);
+    }
     if path.starts_with("/bridge/v2/native-tools/") {
         return native_exchange(&launch, &path, value)
             .await
@@ -542,6 +576,7 @@ async fn dispatch(
 
 mod dreamer;
 mod historian;
+pub mod shim;
 mod upload;
 
 #[path = "bridge/mc.rs"]
@@ -694,6 +729,9 @@ fn handle(
                         && launch.magic_context.is_some()
                         && launch.dreamer_journal.is_some()
                 );
+                if launch.runner_managed {
+                    reply["runner_managed"] = json!(true);
+                }
                 if let Some(mc) = &launch.magic_context {
                     let binding = magic_context_binding(launch.lane, session, mc);
                     launch.recorded = false;

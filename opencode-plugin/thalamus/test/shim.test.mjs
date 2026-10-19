@@ -1,0 +1,483 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { createBridge } from "../bridge.mjs";
+import { canonical, digest, modelView } from "../shim/digest.mjs";
+import { createShim, HANDSHAKE, REFUSAL_REASON, STEP } from "../shim/index.mjs";
+import { apply, compile } from "../shim/view.mjs";
+import { envFor, httpServer, json } from "./helpers.mjs";
+
+const SESSION = "ses_shim";
+const refusal = { message: "THALAMUS_MODEL_SEND_REFUSED", code: "THALAMUS_MODEL_SEND_REFUSED", retryable: true, reason: REFUSAL_REASON };
+
+// A fresh message object, as OpenCode builds anew on every call.
+function msg(id, { role = "user", text = `text of ${id}`, completed = true, parts } = {}) {
+  const info = { id, sessionID: SESSION, role, time: { created: 1 } };
+  if (role === "assistant" && completed) info.time.completed = 2;
+  return { info, parts: parts ?? [{ type: "text", text }, { type: "reasoning", text: `thinking ${id}` }] };
+}
+
+function history(ids, options = {}) {
+  return ids.map((id) => msg(id, options[id]));
+}
+
+// A stand-in for the module's shim routes with the same contract as the Rust
+// endpoints: a durable message list and cursor per session, and a settable view.
+async function shimModule(t, { maxBody = 1_048_576, other } = {}) {
+  const sessions = new Map();
+  const requests = [];
+  const views = new Map();
+  let fault = null;
+  const stateOf = (id) => {
+    if (!sessions.has(id)) sessions.set(id, { messages: [], cursor: { last_mid: null, last_digest: null } });
+    return sessions.get(id);
+  };
+  const service = await httpServer(async (request, response, body) => {
+    requests.push({ path: request.url, body, bytes: Number(request.headers["content-length"]) });
+    if (other && !request.url.startsWith("/bridge/v3/")) return other(request, response, body);
+    if (fault) return fault(request, response, body);
+    const state = stateOf(body.session_id);
+    const view = views.get(body.session_id) ?? { version: 0, edits: [] };
+    const reply = { protocol_version: 3, request_id: body.request_id };
+    if (request.url === HANDSHAKE) {
+      return json(response, { ...reply, cursor: { ...state.cursor, view_version: view.version }, max_body_bytes: maxBody });
+    }
+    assert.equal(request.url, STEP);
+    assert.ok(request.headers["content-length"] <= maxBody, "page exceeded the module's body cap");
+    if (body.reset) {
+      state.messages = [];
+      state.cursor = { last_mid: null, last_digest: null };
+    } else if (body.base.last_mid !== state.cursor.last_mid || body.base.last_digest !== state.cursor.last_digest) {
+      return json(response, { ...reply, accepted: false, reason: "cursor_mismatch", cursor: { ...state.cursor, view_version: view.version } });
+    }
+    for (const entry of body.messages) {
+      assert.equal(entry.digest, digest(entry.message), "plugin sent a digest that does not match its message");
+      state.messages.push(entry.id);
+      state.cursor = { last_mid: entry.id, last_digest: entry.digest };
+    }
+    const out = { ...reply, accepted: true, cursor: { ...state.cursor, view_version: view.version } };
+    if (body.final) out.view = body.view_version === view.version ? { view_version: view.version } : { view_version: view.version, edits: view.edits };
+    return json(response, out);
+  });
+  t.after(() => service.close());
+  return {
+    ...service, requests, sessions, views,
+    settings: { origin: service.url, token: "private-test-token" },
+    steps: () => requests.filter((r) => r.path === STEP),
+    handshakes: () => requests.filter((r) => r.path === HANDSHAKE),
+    setFault(handler) { fault = handler; },
+  };
+}
+
+test("canonical form is sorted-key compact JSON with JSON.stringify's value rules", () => {
+  assert.equal(
+    canonical({ b: [1, undefined, "\u2028"], a: { d: 1.5e21, c: undefined, e: null } }),
+    '{"a":{"d":1.5e+21,"e":null},"b":[1,null,"\u2028"]}',
+  );
+});
+
+// Pinned vectors: a user message and an assistant message from OpenCode 1.18.35's
+// message schema, with the canonical model view each digest covers.
+const USER_VECTOR = {
+  parts: [
+    { id: "prt_1", type: "text", text: "héllo \u2028 \"q\"", synthetic: true, time: { start: 1, end: 2 } },
+    { id: "prt_2", type: "tool", tool: "bash", callID: "call_1", state: { status: "completed", input: { command: "ls" }, output: "ok", title: "ls", metadata: { exit: 0 }, time: { start: 1, end: 2, compacted: 5 } } },
+    { id: "prt_3", type: "step-finish", tokens: { input: 1 } },
+  ],
+  info: { id: "msg_vec", sessionID: "ses_vec", role: "user", time: { created: 1700000000000 }, agent: "build", model: { providerID: "anthropic", modelID: "claude", variant: "high" }, summary: { diffs: [] } },
+  extra: "not part of the digest",
+};
+const ASSISTANT_VECTOR = {
+  info: { id: "msg_a", sessionID: "ses_vec", role: "assistant", parentID: "msg_vec", providerID: "anthropic", modelID: "claude", agent: "build", mode: "build", path: { cwd: "/w", root: "/w" }, cost: 0.5, tokens: { input: 1, output: 2, reasoning: 0, cache: { read: 0, write: 0 } }, finish: "stop", time: { created: 1, completed: 2 } },
+  parts: [
+    { id: "p0", type: "step-start" },
+    { id: "p1", type: "reasoning", text: "think", metadata: { anthropic: { signature: "sig" } }, time: { start: 1, end: 2 } },
+    { id: "p2", type: "tool", tool: "read", callID: "c1", metadata: { providerExecuted: false }, state: { status: "error", input: { path: "a" }, error: "Tool execution aborted", metadata: { interrupted: true, output: "partial" }, time: { start: 1, end: 2 } } },
+    { id: "p3", type: "file", mime: "image/png", url: "data:image/png;base64,AA", filename: "a.png", source: { x: 1 } },
+  ],
+};
+
+test("digest is SHA-256 over the canonical model view, pinned by vectors", () => {
+  assert.equal(
+    canonical(modelView(USER_VECTOR)),
+    '{"info":{"agent":"build","id":"msg_vec","model":{"modelID":"claude","providerID":"anthropic","variant":"high"},"role":"user"},' +
+      '"parts":[{"text":"héllo \u2028 \\"q\\"","type":"text"},{"callID":"call_1","state":{"compacted":true,"input":{"command":"ls"},"output":"ok","status":"completed"},"tool":"bash","type":"tool"},{"type":"step-finish"}]}',
+  );
+  assert.equal(digest(USER_VECTOR), "bb2bfd1c99dced6a9ece0e335298f3c1030900220f83d13c93f9b4bfdef320c4");
+  assert.equal(
+    canonical(modelView(ASSISTANT_VECTOR)),
+    '{"info":{"agent":"build","error":null,"id":"msg_a","modelID":"claude","providerID":"anthropic","role":"assistant"},' +
+      '"parts":[{"type":"step-start"},{"metadata":{"anthropic":{"signature":"sig"}},"text":"think","type":"reasoning"},' +
+      '{"callID":"c1","metadata":{"providerExecuted":false},"state":{"error":"Tool execution aborted","input":{"path":"a"},"interrupted":{"output":"partial"},"status":"error"},"tool":"read","type":"tool"},' +
+      '{"filename":"a.png","mime":"image/png","type":"file","url":"data:image/png;base64,AA"}]}',
+  );
+  assert.equal(digest(ASSISTANT_VECTOR), "77649864ed96d1df13542155ec0756c7a18f4994cace91a9ddfe5fd9febc85f6");
+  // Same content in another key order and as other objects: the same digest.
+  assert.equal(digest(JSON.parse(JSON.stringify({ info: { ...USER_VECTOR.info }, parts: USER_VECTOR.parts }))), digest(USER_VECTOR));
+});
+
+test("digest ignores bookkeeping OpenCode writes after completion and covers what the model sees", () => {
+  const changed = (edit) => {
+    const copy = structuredClone(ASSISTANT_VECTOR);
+    edit(copy);
+    return digest(copy) !== digest(ASSISTANT_VECTOR);
+  };
+  for (const [name, edit] of [
+    ["tokens", (m) => { m.info.tokens.output = 99; }],
+    ["cost", (m) => { m.info.cost = 9; }],
+    ["finish", (m) => { m.info.finish = "tool-calls"; }],
+    ["completion time", (m) => { m.info.time.completed = 99; }],
+    ["structured output", (m) => { m.info.structured = { a: 1 }; }],
+    ["part time", (m) => { m.parts[1].time.end = 99; }],
+    ["part id", (m) => { m.parts[1].id = "other"; }],
+  ]) assert.equal(changed(edit), false, `${name} changed the digest`);
+  for (const [name, edit] of [
+    ["reasoning text", (m) => { m.parts[1].text = "other"; }],
+    ["signature", (m) => { m.parts[1].metadata.anthropic.signature = "other"; }],
+    ["error", (m) => { m.info.error = { name: "ContentFilterError", data: {} }; }],
+    ["model", (m) => { m.info.modelID = "other"; }],
+    ["a removed part", (m) => { m.parts.pop(); }],
+    ["an added invisible part", (m) => { m.parts.push({ id: "p9", type: "patch", hash: "h", files: [] }); }],
+  ]) assert.equal(changed(edit), true, `${name} did not change the digest`);
+  // Prune (session/compaction.ts) marks a completed tool output compacted; the
+  // provider then sees a placeholder instead of the output.
+  const pruned = structuredClone(USER_VECTOR);
+  pruned.parts[1].state.time.compacted = undefined;
+  assert.notEqual(digest(pruned), digest(USER_VECTOR));
+  const summarized = structuredClone(USER_VECTOR);
+  summarized.info.summary = { diffs: [{ file: "a", additions: 1, deletions: 0 }] };
+  assert.equal(digest(summarized), digest(USER_VECTOR));
+});
+
+test("a summary written to the cursor's user message does not force a resync", async (t) => {
+  const module = await shimModule(t);
+  const shim = createShim();
+  // Step 1 of a turn: the new user message is the cursor.
+  await shim.step(module.settings, SESSION, history(["m1", "a1", "m2"], { a1: { role: "assistant" } }));
+  assert.equal(module.sessions.get(SESSION).cursor.last_mid, "m2");
+  // OpenCode's session summary then adds diffs to that user message.
+  const next = history(["m1", "a1", "m2", "a2"], { a1: { role: "assistant" }, a2: { role: "assistant" } });
+  next[2].info.summary = { diffs: [] };
+  await shim.step(module.settings, SESSION, next);
+  const step = module.steps().at(-1).body;
+  assert.equal(step.reset, false, "the summary forced a full resync");
+  assert.deepEqual(step.messages.map((m) => m.id), ["a2"]);
+  // A changed text part in the cursor message (now a2) still does.
+  const edited = history(["m1", "a1", "m2", "a2", "m3"], { a1: { role: "assistant" }, a2: { role: "assistant" } });
+  edited[3].parts[0].text = "edited by the host";
+  await shim.step(module.settings, SESSION, edited);
+  assert.equal(module.steps().at(-1).body.reset, true, "a changed text part did not force a resync");
+});
+
+test("cursor is found and only the new messages are sent", async (t) => {
+  const module = await shimModule(t);
+  const shim = createShim();
+  await shim.step(module.settings, SESSION, history(["m1", "m2", "m3"]));
+  assert.equal(module.handshakes().length, 1);
+  assert.equal(module.steps()[0].body.reset, true);
+  await shim.step(module.settings, SESSION, history(["m1", "m2", "m3", "m4"]));
+  const second = module.steps()[1].body;
+  assert.equal(second.reset, false, "a valid cursor was ignored");
+  assert.deepEqual(second.messages.map((m) => m.id), ["m4"], "a full array was sent although the cursor was valid");
+  assert.deepEqual(second.base, { last_mid: "m3", last_digest: digest(msg("m3")) });
+  assert.equal(module.handshakes().length, 1, "the cursor was asked for again on a later step");
+  assert.deepEqual(module.sessions.get(SESSION).messages, ["m1", "m2", "m3", "m4"]);
+});
+
+test("a restarted plugin asks the module for its cursor and sends only the delta", async (t) => {
+  const module = await shimModule(t);
+  await createShim().step(module.settings, SESSION, history(["m1", "m2"]));
+  const restarted = createShim();
+  await restarted.step(module.settings, SESSION, history(["m1", "m2", "m3"]));
+  assert.equal(module.handshakes().length, 2);
+  assert.deepEqual(module.steps().at(-1).body.messages.map((m) => m.id), ["m3"]);
+});
+
+test("a missing cursor id means a full resync", async (t) => {
+  const module = await shimModule(t);
+  const shim = createShim();
+  await shim.step(module.settings, SESSION, history(["m1", "m2", "m3"]));
+  // An undo removed m3 and the user wrote m4 instead.
+  await shim.step(module.settings, SESSION, history(["m1", "m2", "m4"]));
+  const resync = module.steps().at(-1).body;
+  assert.equal(resync.reset, true);
+  assert.deepEqual(resync.base, { last_mid: null, last_digest: null });
+  assert.deepEqual(resync.messages.map((m) => m.id), ["m1", "m2", "m4"]);
+  assert.deepEqual(module.sessions.get(SESSION).messages, ["m1", "m2", "m4"]);
+});
+
+test("a changed digest at the cursor means a full resync", async (t) => {
+  const module = await shimModule(t);
+  const shim = createShim();
+  await shim.step(module.settings, SESSION, history(["m1", "m2"]));
+  await shim.step(module.settings, SESSION, history(["m1", "m2", "m3"], { m2: { text: "edited by the host" } }));
+  const resync = module.steps().at(-1).body;
+  assert.equal(resync.reset, true);
+  assert.deepEqual(resync.messages.map((m) => m.id), ["m1", "m2", "m3"]);
+});
+
+test("the cursor survives the array's start moving past a compaction marker", async (t) => {
+  const module = await shimModule(t);
+  const shim = createShim();
+  await shim.step(module.settings, SESSION, history(["m1", "m2", "m3", "m4"]));
+  // OpenCode now starts the array at the compaction marker m3: m1 and m2 are gone
+  // from the front, so positions have shifted but m4 is still the cursor.
+  await shim.step(module.settings, SESSION, history(["m3", "m4", "m5"]));
+  const delta = module.steps().at(-1).body;
+  assert.equal(delta.reset, false);
+  assert.deepEqual(delta.messages.map((m) => m.id), ["m5"]);
+  assert.deepEqual(module.sessions.get(SESSION).messages, ["m1", "m2", "m3", "m4", "m5"]);
+});
+
+test("the in-progress assistant message is always sent and never acknowledged", async (t) => {
+  const module = await shimModule(t);
+  const shim = createShim();
+  const options = { a1: { role: "assistant", completed: false } };
+  await shim.step(module.settings, SESSION, history(["m1", "a1"], options));
+  await shim.step(module.settings, SESSION, history(["m1", "a1"], options));
+  for (const step of module.steps()) {
+    assert.deepEqual(step.body.pending.map((m) => m.info.id), ["a1"]);
+  }
+  assert.deepEqual(module.steps()[1].body.messages, []);
+  assert.equal(module.sessions.get(SESSION).cursor.last_mid, "m1");
+  await shim.step(module.settings, SESSION, history(["m1", "a1", "m2"]));
+  const done = module.steps().at(-1).body;
+  assert.deepEqual(done.messages.map((m) => m.id), ["a1", "m2"]);
+  assert.deepEqual(done.pending, []);
+});
+
+test("a full resync is paged under the module's body cap", async (t) => {
+  const maxBody = 16_384;
+  const module = await shimModule(t, { maxBody });
+  const shim = createShim();
+  const ids = Array.from({ length: 300 }, (_, i) => `m${i}`);
+  await shim.step(module.settings, SESSION, history(ids));
+  const pages = module.steps();
+  assert.ok(pages.length > 1, "resync was not paged");
+  assert.ok(pages.every((p) => p.bytes <= maxBody));
+  assert.equal(pages[0].body.reset, true);
+  assert.ok(pages.slice(1).every((p) => p.body.reset === false));
+  assert.deepEqual(pages.map((p) => p.body.final), [...pages.slice(1).map(() => false), true]);
+  assert.deepEqual(module.sessions.get(SESSION).messages, ids);
+});
+
+test("a cursor mismatch makes one fresh handshake and then succeeds", async (t) => {
+  const module = await shimModule(t);
+  const shim = createShim();
+  await shim.step(module.settings, SESSION, history(["m1", "m2"]));
+  // Another writer advanced the module past what this plugin last saw.
+  const other = createShim();
+  await other.step(module.settings, SESSION, history(["m1", "m2", "m3"]));
+  await shim.step(module.settings, SESSION, history(["m1", "m2", "m3", "m4"]));
+  assert.deepEqual(module.steps().at(-1).body.messages.map((m) => m.id), ["m4"]);
+  assert.deepEqual(module.sessions.get(SESSION).messages, ["m1", "m2", "m3", "m4"]);
+});
+
+const EDITS = [
+  { op: "replace", from_mid: "m1", through_mid: "m2", messages: [{ info: { id: "summary", sessionID: SESSION, role: "user" }, parts: [{ type: "text", text: "summary of m1-m2" }] }] },
+  { op: "prepend", mid: "m3", part: 0, text: "§3§ ", field: "text" },
+  { op: "append", mid: "m3", part: 0, text: " [end]", field: "text" },
+  { op: "replace_text", mid: "m4", part: 0, text: "[placeholder]", field: "text" },
+  { op: "remove_part", mid: "m4", part: 1 },
+  { op: "prepend", mid: "m5", part: 0, text: "§5§ ", field: "output" },
+  { op: "drop", from_mid: "m6", through_mid: "m6" },
+];
+
+function toolMessage(id) {
+  return { info: { id, sessionID: SESSION, role: "assistant", time: { created: 1, completed: 2 } }, parts: [{ type: "tool", tool: "bash", state: { status: "completed", output: "listing" } }] };
+}
+
+const ids = ["m1", "m2", "m3", "m4", "m5", "m6", "m7"];
+const fresh = () => ids.map((id) => (id === "m5" ? toolMessage(id) : msg(id)));
+
+test("view edits apply by id and part index and re-apply byte-identically", async (t) => {
+  const module = await shimModule(t);
+  module.views.set(SESSION, { version: 7, edits: EDITS });
+  const shim = createShim();
+  const first = fresh();
+  await shim.step(module.settings, SESSION, first);
+  const bytes = JSON.stringify(first);
+  assert.deepEqual(first.map((m) => m.info.id), ["summary", "m3", "m4", "m5", "m7"]);
+  assert.equal(first[1].parts[0].text, "§3§ text of m3 [end]");
+  assert.deepEqual(first[2].parts, [{ type: "text", text: "[placeholder]" }]);
+  assert.equal(first[3].parts[0].state.output, "§5§ listing");
+  // OpenCode's later processing may change the objects it was handed.
+  first[0].parts.push({ type: "text", text: "host addition" });
+  first[0].info.id = "changed";
+  for (let call = 0; call < 3; call++) {
+    const again = fresh();
+    await shim.step(module.settings, SESSION, again);
+    assert.equal(JSON.stringify(again), bytes, `re-apply ${call} was not byte-identical`);
+  }
+  // Only the first step carried the edits; later steps re-applied the cache.
+  const views = module.steps().map((s) => s.body.view_version);
+  assert.deepEqual(views, [null, 7, 7, 7]);
+});
+
+test("a new view version replaces the cached edits", async (t) => {
+  const module = await shimModule(t);
+  module.views.set(SESSION, { version: 1, edits: [{ op: "drop", from_mid: "m1", through_mid: "m1" }] });
+  const shim = createShim();
+  const one = history(["m1", "m2"]);
+  await shim.step(module.settings, SESSION, one);
+  assert.deepEqual(one.map((m) => m.info.id), ["m2"]);
+  module.views.set(SESSION, { version: 2, edits: [{ op: "drop", from_mid: "m2", through_mid: "m2" }] });
+  const two = history(["m1", "m2"]);
+  await shim.step(module.settings, SESSION, two);
+  assert.deepEqual(two.map((m) => m.info.id), ["m1"]);
+  assert.equal(shim.cached(SESSION).version, 2);
+});
+
+test("an unreachable module refuses the step and applies neither the raw array nor a stale view", async (t) => {
+  const module = await shimModule(t);
+  module.views.set(SESSION, { version: 1, edits: [{ op: "prepend", mid: "m1", part: 0, text: "TAG " }] });
+  const reports = [];
+  const shim = createShim({ report: (entry) => reports.push(entry), budgetMs: 2_000 });
+  await shim.step(module.settings, SESSION, history(["m1"]));
+  assert.ok(shim.cached(SESSION), "the view was not cached");
+  await module.close();
+  const raw = history(["m1", "m2"]);
+  const snapshot = JSON.stringify(raw);
+  await assert.rejects(shim.step(module.settings, SESSION, raw), refusal);
+  assert.equal(JSON.stringify(raw), snapshot, "a stale view was applied while the module was down");
+  assert.equal(reports.at(-1).code, "THALAMUS_SHIM_REFUSED");
+});
+
+for (const [name, fault] of [
+  ["a non-200 status", (_req, res) => json(res, { error: "shim_unavailable" }, 503)],
+  ["a reply without a view", (_req, res, body) => json(res, body.final === undefined
+    ? { protocol_version: 3, request_id: body.request_id, cursor: { last_mid: null, last_digest: null, view_version: 0 }, max_body_bytes: 1_048_576 }
+    : { protocol_version: 3, request_id: body.request_id, accepted: true, cursor: { last_mid: "m1", last_digest: digest(msg("m1")), view_version: 0 } })],
+  ["a cursor that is not the last message sent", (_req, res, body) => json(res, body.final === undefined
+    ? { protocol_version: 3, request_id: body.request_id, cursor: { last_mid: null, last_digest: null, view_version: 0 }, max_body_bytes: 1_048_576 }
+    : { protocol_version: 3, request_id: body.request_id, accepted: true, cursor: { last_mid: "m0", last_digest: digest(msg("m0")), view_version: 0 }, view: { view_version: 0, edits: [] } })],
+  ["a malformed edit", (_req, res, body) => json(res, body.final === undefined
+    ? { protocol_version: 3, request_id: body.request_id, cursor: { last_mid: null, last_digest: null, view_version: 0 }, max_body_bytes: 1_048_576 }
+    : { protocol_version: 3, request_id: body.request_id, accepted: true, cursor: { last_mid: "m1", last_digest: digest(msg("m1")), view_version: 3 }, view: { view_version: 3, edits: [{ op: "explode", mid: "m1" }] } })],
+  ["a wrong request id", (_req, res) => json(res, { protocol_version: 3, request_id: "00000000-0000-4000-8000-000000000000" })],
+]) {
+  test(`${name} refuses the step without changing the messages`, async (t) => {
+    const module = await shimModule(t);
+    module.setFault(fault);
+    const raw = history(["m1"]);
+    const snapshot = JSON.stringify(raw);
+    await assert.rejects(createShim().step(module.settings, SESSION, raw), refusal);
+    assert.equal(JSON.stringify(raw), snapshot);
+  });
+}
+
+test("session idle and deletion drop the cached cursor and view", async (t) => {
+  const module = await shimModule(t);
+  const shim = createShim();
+  for (const event of [
+    { type: "session.idle", properties: { sessionID: SESSION } },
+    { type: "session.status", properties: { sessionID: SESSION, status: { type: "idle" } } },
+    { type: "session.deleted", properties: { info: { id: SESSION } } },
+  ]) {
+    await shim.step(module.settings, SESSION, history(["m1"]));
+    assert.ok(shim.cached(SESSION));
+    shim.event(event, SESSION);
+    assert.equal(shim.cached(SESSION), null, `${event.type} kept the cache`);
+  }
+  shim.event({ type: "session.status", properties: { sessionID: SESSION, status: { type: "busy" } } }, SESSION);
+  assert.equal(module.handshakes().length, 3, "each step after a drop asks for the cursor again");
+});
+
+test("view application handles shifted starts, absent targets and overlaps deterministically", () => {
+  const view = compile(1, [
+    { op: "drop", from_mid: "gone", through_mid: "m2" },
+    { op: "drop", from_mid: "m4", through_mid: "absent" },
+    { op: "drop", from_mid: "m4", through_mid: "m5" },
+    { op: "drop", from_mid: "m5", through_mid: "m5" },
+    { op: "prepend", mid: "absent", part: 0, text: "x" },
+    { op: "prepend", mid: "m3", part: 9, text: "x" },
+  ]);
+  const messages = history(["m1", "m2", "m3", "m4", "m5", "m6"]);
+  apply(messages, view);
+  assert.deepEqual(messages.map((m) => m.info.id), ["m3", "m6"]);
+  assert.equal(messages[0].parts[0].text, "text of m3");
+  assert.throws(() => compile(1, [{ op: "prepend", mid: "m1", part: -1, text: "x" }]), { code: "invalid_view" });
+  assert.throws(() => compile(-1, []), { code: "invalid_view" });
+});
+
+test("bridge routes a runner-managed session's model step through the shim, not the hook check", async (t) => {
+  // The same server answers the v2 admission, with the runner flag, and any v2 call.
+  const module = await shimModule(t, {
+    other: (request, response, body) => json(response, request.url === "/bridge/v2/observe"
+      ? { protocol_version: 2, request_id: body.request_id, accepted: true }
+      : { protocol_version: 2, request_id: body.request_id, decision: "allow", magic_context: null, runner_managed: true }),
+  });
+  module.views.set(SESSION, { version: 1, edits: [{ op: "prepend", mid: "m1", part: 0, text: "TAG " }] });
+  const b = createBridge({ env: envFor(module.url), report: () => {} });
+  const output = { messages: history(["m1"]) };
+  await b.hooks["experimental.chat.messages.transform"]({}, output);
+  assert.equal(output.messages[0].parts[0].text, "TAG text of m1");
+  assert.equal(module.requests.filter((r) => r.path === "/bridge/v2/hook").length, 0, "the full id list went to the hook check");
+  await b.hooks["experimental.chat.messages.transform"]({}, { messages: history(["m1", "m2"]) });
+  assert.deepEqual(module.steps().at(-1).body.messages.map((m) => m.id), ["m2"]);
+  b.hooks.event({ event: { type: "session.deleted", properties: { info: { id: SESSION } } } });
+  await b.hooks["experimental.chat.messages.transform"]({}, { messages: history(["m1", "m2"]) });
+  assert.equal(module.handshakes().length, 2, "deletion did not drop the shim's session state");
+  await b.idle();
+});
+
+test("bridge refuses a runner-managed step with the model-send refusal when the module is down", async (t) => {
+  const service = await httpServer(async (request, response, body) => {
+    if (request.url === "/bridge/v2/admit") return json(response, { protocol_version: 2, request_id: body.request_id, decision: "allow", magic_context: null, runner_managed: true });
+    json(response, { error: "shim_unavailable" }, 503);
+  });
+  t.after(() => service.close());
+  const b = createBridge({ env: envFor(service.url), report: () => {} });
+  const output = { messages: history(["m1"]) };
+  const snapshot = JSON.stringify(output);
+  await assert.rejects(b.hooks["experimental.chat.messages.transform"]({}, output), refusal);
+  assert.equal(JSON.stringify(output), snapshot);
+});
+
+// Opt-in measurement (THALAMUS_SHIM_MEASURE=1): a 175,000-message session. Reports
+// the bytes each step sends after the first full resync, and the time to apply a
+// 50,000-edit cached view to a fresh copy of the array, as OpenCode passes it.
+test("measure: 175,000-message session, delta bytes per step and 50,000-edit apply time", { skip: !process.env.THALAMUS_SHIM_MEASURE, timeout: 600_000 }, async (t) => {
+  const count = 175_000;
+  const module = await shimModule(t);
+  const edits = [{ op: "replace", from_mid: "m0", through_mid: "m9999", messages: [{ info: { id: "summary", sessionID: SESSION, role: "user" }, parts: [{ type: "text", text: "summary" }] }] }];
+  for (let i = 10_000; edits.length < 50_000; i += 3) {
+    const kind = edits.length % 10;
+    if (kind < 8) edits.push({ op: "prepend", mid: `m${i}`, part: 0, text: `§${i}§ `, field: "text" });
+    else if (kind === 8) edits.push({ op: "remove_part", mid: `m${i}`, part: 1 });
+    else edits.push({ op: "replace_text", mid: `m${i}`, part: 0, text: "[dropped]", field: "text" });
+  }
+  module.views.set(SESSION, { version: 1, edits });
+  const shim = createShim({ budgetMs: 600_000 });
+  const ids = Array.from({ length: count }, (_, i) => `m${i}`);
+  const build = (n) => ids.slice(0, n).map((id) => msg(id));
+  let started = performance.now();
+  await shim.step(module.settings, SESSION, build(count - 2));
+  const resyncMs = performance.now() - started;
+  const resync = module.steps();
+  const resyncBytes = resync.reduce((sum, r) => sum + r.bytes, 0);
+  const perStep = [];
+  for (const n of [count - 1, count]) {
+    const before = module.requests.length;
+    const messages = build(n);
+    await shim.step(module.settings, SESSION, messages);
+    const sent = module.requests.slice(before);
+    assert.deepEqual(sent.map((r) => r.path), [STEP]);
+    assert.deepEqual(sent[0].body.messages.map((m) => m.id), [`m${n - 1}`]);
+    perStep.push(sent[0].bytes);
+  }
+  assert.deepEqual(module.sessions.get(SESSION).messages.length, count);
+  const view = shim.cached(SESSION);
+  const samples = [];
+  for (let i = 0; i < 25; i++) {
+    const messages = build(count);
+    started = performance.now();
+    apply(messages, view);
+    samples.push(performance.now() - started);
+    assert.equal(messages.length, count - 10_000 + 1);
+  }
+  samples.sort((a, b) => a - b);
+  const one = JSON.stringify(msg("m1")).length;
+  t.diagnostic(`node ${process.version}; message ~${one} B; full resync of ${count - 2}: ${resync.length} pages, ${resyncBytes} B, ${resyncMs.toFixed(0)} ms`);
+  t.diagnostic(`bytes per step after resync (one new message each): ${perStep.join(", ")}`);
+  t.diagnostic(`apply of ${view.size} cached edits to ${count} messages: median ${samples[12].toFixed(2)} ms, p90 ${samples[22].toFixed(2)} ms, max ${samples[24].toFixed(2)} ms`);
+});

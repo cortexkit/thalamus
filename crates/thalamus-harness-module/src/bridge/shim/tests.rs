@@ -1,0 +1,457 @@
+use super::*;
+use crate::bridge::tests::post;
+
+const SESSION: &str = "ses_shim";
+
+fn admit(session: &str) -> Value {
+    json!({"protocol_version":2,"request_id":uuid::Uuid::new_v4().to_string(),"session_id":session,
+        "plugin_version":"0.1.0","opencode_version":"1.18.35","capabilities":{"model_send_gate":true,"tool_gate":true,"observe_hooks":["event","chat.message","tool.execute.after"],"history_transform":false,"magic_context":false,"native_tools":false}})
+}
+
+fn envelope(session: &str) -> Value {
+    json!({"protocol_version":3,"request_id":uuid::Uuid::new_v4().to_string(),"session_id":session})
+}
+
+fn message(id: &str) -> Value {
+    json!({"id":id,"digest":format!("{:064x}", id.len() as u64 * 7919 + id.bytes().map(u64::from).sum::<u64>()),
+        "message":{"info":{"id":id,"sessionID":SESSION,"role":"user"},"parts":[{"type":"text","text":format!("text of {id}")}]}})
+}
+
+fn step(base: Value, reset: bool, messages: Vec<Value>, view_version: Value) -> Value {
+    let mut body = envelope(SESSION);
+    body["base"] = base;
+    body["reset"] = json!(reset);
+    body["messages"] = json!(messages);
+    body["pending"] = json!([]);
+    body["final"] = json!(true);
+    body["view_version"] = view_version;
+    body
+}
+
+fn none() -> Value {
+    json!({"last_mid":null,"last_digest":null})
+}
+
+fn after(cursor: &Value) -> Value {
+    json!({"last_mid":cursor["last_mid"],"last_digest":cursor["last_digest"]})
+}
+
+/// A bridge with a fresh journal and one admitted runner-managed session.
+async fn managed(name: &str) -> (Bridge, Launch, Arc<SqliteStore>) {
+    let path = crate::tests::scratch::scratch(name).join("store.sqlite");
+    let (store, _) = crate::tests::open(&path);
+    let bridge =
+        Bridge::with_shim_store_for_tests(Arc::new(Health::default()), store.clone()).unwrap();
+    let launch = bridge.launch().unwrap();
+    launch.set_runner_managed(true);
+    let (status, reply) = post(
+        &bridge.url,
+        &launch.token,
+        "/bridge/v2/admit",
+        admit(SESSION),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(reply["decision"], "allow");
+    assert_eq!(
+        reply["runner_managed"], true,
+        "admission did not report runner management"
+    );
+    (bridge, launch, store)
+}
+
+#[tokio::test]
+async fn admission_reports_runner_management_only_when_set() {
+    let bridge = Bridge::start(Arc::new(Health::default())).unwrap();
+    let launch = bridge.launch().unwrap();
+    let (_, reply) = post(
+        &bridge.url,
+        &launch.token,
+        "/bridge/v2/admit",
+        admit(SESSION),
+    )
+    .await;
+    assert_eq!(reply["decision"], "allow");
+    assert!(
+        reply.get("runner_managed").is_none(),
+        "unmanaged admission carried the flag"
+    );
+}
+
+#[tokio::test]
+async fn shim_routes_are_fenced_to_the_bound_runner_managed_session() {
+    let path = crate::tests::scratch::scratch("shim-fence").join("store.sqlite");
+    let (store, _) = crate::tests::open(&path);
+    let bridge = Bridge::with_shim_store_for_tests(Arc::new(Health::default()), store).unwrap();
+    let launch = bridge.launch().unwrap();
+    // Admitted, but not runner-managed.
+    post(
+        &bridge.url,
+        &launch.token,
+        "/bridge/v2/admit",
+        admit(SESSION),
+    )
+    .await;
+    for route in [HANDSHAKE, STEP] {
+        let body = if route == HANDSHAKE {
+            envelope(SESSION)
+        } else {
+            step(none(), true, vec![message("m1")], Value::Null)
+        };
+        assert_eq!(
+            post(&bridge.url, &launch.token, route, body).await.0,
+            StatusCode::UNAUTHORIZED,
+            "unmanaged session reached {route}"
+        );
+    }
+    launch.set_runner_managed(true);
+    assert_eq!(
+        post(&bridge.url, &launch.token, HANDSHAKE, envelope(SESSION))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        post(&bridge.url, &launch.token, HANDSHAKE, envelope("ses_other"))
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED,
+        "another session used the credential"
+    );
+    assert_eq!(
+        post(&bridge.url, "wrong-token", HANDSHAKE, envelope(SESSION))
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED,
+        "wrong credential accepted"
+    );
+    bridge.revoke(&launch);
+    assert_eq!(
+        post(&bridge.url, &launch.token, HANDSHAKE, envelope(SESSION))
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED,
+        "revoked launch accepted"
+    );
+}
+
+#[tokio::test]
+async fn a_refused_large_upload_still_gets_its_reply() {
+    // The refusal is decided before the body is read; the bridge drains the upload
+    // so the client sees the 401 instead of a reset connection.
+    let path = crate::tests::scratch::scratch("shim-drain").join("store.sqlite");
+    let (store, _) = crate::tests::open(&path);
+    let bridge = Bridge::with_shim_store_for_tests(Arc::new(Health::default()), store).unwrap();
+    let mut body = step(none(), true, vec![message("m1")], Value::Null);
+    body["pending"] = json!([{"padding":"x".repeat(900_000)}]);
+    assert_eq!(
+        post(&bridge.url, "wrong-token", STEP, body).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn step_appends_after_the_cursor_and_handshake_reports_it() {
+    let (bridge, launch, store) = managed("shim-append").await;
+    let (status, reply) = post(&bridge.url, &launch.token, HANDSHAKE, envelope(SESSION)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        reply["cursor"],
+        json!({"last_mid":null,"last_digest":null,"view_version":0})
+    );
+    assert_eq!(reply["max_body_bytes"], MAX_BODY_BYTES);
+
+    let (status, first) = post(
+        &bridge.url,
+        &launch.token,
+        STEP,
+        step(
+            none(),
+            true,
+            vec![message("m1"), message("m2")],
+            Value::Null,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["accepted"], true);
+    assert_eq!(first["cursor"]["last_mid"], "m2");
+    assert_eq!(first["cursor"]["last_digest"], message("m2")["digest"]);
+    assert_eq!(first["view"], json!({"view_version":0,"edits":[]}));
+
+    let (_, second) = post(
+        &bridge.url,
+        &launch.token,
+        STEP,
+        step(
+            after(&first["cursor"]),
+            false,
+            vec![message("m3")],
+            json!(0),
+        ),
+    )
+    .await;
+    assert_eq!(second["accepted"], true);
+    assert_eq!(second["cursor"]["last_mid"], "m3");
+    // The plugin already holds version 0, so its edits are not resent.
+    assert_eq!(second["view"], json!({"view_version":0}));
+
+    let (_, shake) = post(&bridge.url, &launch.token, HANDSHAKE, envelope(SESSION)).await;
+    assert_eq!(shake["cursor"], second["cursor"]);
+    let journal = Journal::open(store).unwrap();
+    let mids: Vec<_> = journal
+        .history(SESSION)
+        .unwrap()
+        .into_iter()
+        .map(|(mid, _)| mid)
+        .collect();
+    assert_eq!(mids, ["m1", "m2", "m3"]);
+
+    // A reset discards the stored history before the new first page.
+    let (_, reset) = post(
+        &bridge.url,
+        &launch.token,
+        STEP,
+        step(none(), true, vec![message("n1")], json!(0)),
+    )
+    .await;
+    assert_eq!(reset["cursor"]["last_mid"], "n1");
+    let mids: Vec<_> = journal
+        .history(SESSION)
+        .unwrap()
+        .into_iter()
+        .map(|(mid, _)| mid)
+        .collect();
+    assert_eq!(mids, ["n1"]);
+}
+
+#[tokio::test]
+async fn a_stale_base_is_refused_without_writing() {
+    let (bridge, launch, store) = managed("shim-stale").await;
+    let (_, first) = post(
+        &bridge.url,
+        &launch.token,
+        STEP,
+        step(
+            none(),
+            true,
+            vec![message("m1"), message("m2")],
+            Value::Null,
+        ),
+    )
+    .await;
+    let stale = json!({"last_mid":"m1","last_digest":message("m1")["digest"]});
+    let (status, reply) = post(
+        &bridge.url,
+        &launch.token,
+        STEP,
+        step(stale, false, vec![message("m3")], Value::Null),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(reply["accepted"], false);
+    assert_eq!(reply["reason"], "cursor_mismatch");
+    assert_eq!(reply["cursor"], first["cursor"]);
+    assert!(
+        reply.get("view").is_none(),
+        "a refused step returned a view"
+    );
+    assert_eq!(
+        Journal::open(store)
+            .unwrap()
+            .history(SESSION)
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn failed_ingest_does_not_advance_cursor() {
+    let (bridge, launch, store) = managed("shim-durable").await;
+    let (_, first) = post(
+        &bridge.url,
+        &launch.token,
+        STEP,
+        step(none(), true, vec![message("m1")], Value::Null),
+    )
+    .await;
+    // A repeated message id violates the journal's uniqueness, so this page cannot commit.
+    let (status, _) = post(
+        &bridge.url,
+        &launch.token,
+        STEP,
+        step(
+            after(&first["cursor"]),
+            false,
+            vec![message("m2"), message("m2")],
+            Value::Null,
+        ),
+    )
+    .await;
+    let (_, shake) = post(&bridge.url, &launch.token, HANDSHAKE, envelope(SESSION)).await;
+    assert_eq!(
+        shake["cursor"], first["cursor"],
+        "cursor advanced past an ingest that did not commit"
+    );
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let journal = Journal::open(store).unwrap();
+    assert_eq!(
+        journal.cursor(SESSION).unwrap().mid.as_deref(),
+        Some("m1"),
+        "cursor advanced past an ingest that did not commit"
+    );
+    assert_eq!(journal.history(SESSION).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn the_cursor_survives_a_module_restart() {
+    let (bridge, launch, store) = managed("shim-restart").await;
+    let (_, first) = post(
+        &bridge.url,
+        &launch.token,
+        STEP,
+        step(
+            none(),
+            true,
+            vec![message("m1"), message("m2")],
+            Value::Null,
+        ),
+    )
+    .await;
+    drop(bridge);
+    let bridge = Bridge::with_shim_store_for_tests(Arc::new(Health::default()), store).unwrap();
+    let launch = bridge.launch().unwrap();
+    launch.set_runner_managed(true);
+    post(
+        &bridge.url,
+        &launch.token,
+        "/bridge/v2/admit",
+        admit(SESSION),
+    )
+    .await;
+    let (_, shake) = post(&bridge.url, &launch.token, HANDSHAKE, envelope(SESSION)).await;
+    assert_eq!(shake["cursor"], first["cursor"]);
+}
+
+#[tokio::test]
+async fn step_returns_the_view_source_edits_until_the_plugin_holds_that_version() {
+    let (bridge, launch, _) = managed("shim-view").await;
+    let views = Arc::new(FixedViews::default());
+    bridge.set_view_source(views.clone());
+    let edits = vec![
+        Edit::Drop {
+            from_mid: "m1".into(),
+            through_mid: "m2".into(),
+        },
+        Edit::Prepend {
+            mid: "m3".into(),
+            part: 0,
+            text: "§1§ ".into(),
+            field: Field::Text,
+        },
+        Edit::RemovePart {
+            mid: "m3".into(),
+            part: 1,
+        },
+    ];
+    views.set(SESSION, 4, edits.clone());
+    let (_, reply) = post(
+        &bridge.url,
+        &launch.token,
+        STEP,
+        step(none(), true, vec![message("m1")], json!(3)),
+    )
+    .await;
+    assert_eq!(reply["view"]["view_version"], 4);
+    assert_eq!(
+        reply["view"]["edits"],
+        serde_json::to_value(&edits).unwrap()
+    );
+    assert_eq!(reply["cursor"]["view_version"], 4);
+    assert_eq!(
+        reply["view"]["edits"][1],
+        json!({"op":"prepend","mid":"m3","part":0,"text":"§1§ ","field":"text"})
+    );
+    let (_, again) = post(
+        &bridge.url,
+        &launch.token,
+        STEP,
+        step(after(&reply["cursor"]), false, vec![], json!(4)),
+    )
+    .await;
+    assert_eq!(again["view"], json!({"view_version":4}));
+    let mut paged = step(after(&reply["cursor"]), false, vec![], json!(3));
+    paged["final"] = json!(false);
+    let (_, page) = post(&bridge.url, &launch.token, STEP, paged).await;
+    assert!(
+        page.get("view").is_none(),
+        "a non-final page carried a view"
+    );
+}
+
+#[tokio::test]
+async fn malformed_steps_are_refused() {
+    let (bridge, launch, _) = managed("shim-invalid").await;
+    let mut bad_digest = message("m1");
+    bad_digest["digest"] = json!("ABC");
+    let mut wrong_id = message("m1");
+    wrong_id["message"]["info"]["id"] = json!("m9");
+    let based = json!({"last_mid":"m1","last_digest":message("m1")["digest"]});
+    let mut no_final = step(none(), true, vec![], Value::Null);
+    no_final.as_object_mut().unwrap().remove("final");
+    let mut v2 = envelope(SESSION);
+    v2["protocol_version"] = json!(2);
+    for (name, route, body) in [
+        (
+            "bad digest",
+            STEP,
+            step(none(), true, vec![bad_digest], Value::Null),
+        ),
+        (
+            "id mismatch",
+            STEP,
+            step(none(), true, vec![wrong_id], Value::Null),
+        ),
+        (
+            "reset with a base",
+            STEP,
+            step(based, true, vec![message("m2")], Value::Null),
+        ),
+        (
+            "half a base",
+            STEP,
+            step(
+                json!({"last_mid":"m1","last_digest":null}),
+                false,
+                vec![],
+                Value::Null,
+            ),
+        ),
+        ("missing final", STEP, no_final),
+        ("v2 envelope", HANDSHAKE, v2),
+    ] {
+        assert_eq!(
+            post(&bridge.url, &launch.token, route, body).await.0,
+            StatusCode::BAD_REQUEST,
+            "{name} accepted"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_bridge_without_a_store_refuses_the_shim() {
+    let bridge = Bridge::start(Arc::new(Health::default())).unwrap();
+    let launch = bridge.launch().unwrap();
+    launch.set_runner_managed(true);
+    post(
+        &bridge.url,
+        &launch.token,
+        "/bridge/v2/admit",
+        admit(SESSION),
+    )
+    .await;
+    let (status, reply) = post(&bridge.url, &launch.token, HANDSHAKE, envelope(SESSION)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(reply["error"], "shim_unavailable");
+}

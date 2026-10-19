@@ -6,6 +6,7 @@ import { MC_CONSUMES_UNOBSERVED_TOOLS } from "./mc-marker.mjs";
 import { nativeTools } from "./native-tools.mjs";
 import { createHistorianExecutor, createHistorianHost, historianConfig } from "./historian.mjs";
 import { createDreamerLane } from "./dreamer.mjs";
+import { createShim } from "./shim/index.mjs";
 import {
   CAPABILITIES, DEADLINE_MS, PLUGIN_VERSION, PROTOCOL_VERSION,
   encode, exchange, failure, settingsFromEnv, within,
@@ -59,6 +60,7 @@ export function createBridge({ env = process.env, openCodeClient, directory, dre
   const historianInstance = randomUUID();
   const material = createMaterialTracker();
   const dreamer = createDreamerLane({ enabled: dreamerEnabled, client: openCodeClient, directory });
+  const shim = createShim({ now, report });
   const factTasks = new Set();
   function hostFact(sessionID, operation) {
     const task = Promise.resolve().then(async () => {
@@ -190,6 +192,8 @@ export function createBridge({ env = process.env, openCodeClient, directory, dre
             ...envelope(sessionID), plugin_version: PLUGIN_VERSION,
              opencode_version: settings.version, capabilities: { ...CAPABILITIES, ...(nativeReady ? { native_tools: true } : {}), ...(historian.capable ? { historian_host: true } : {}), ...(dreamer.capable ? { dreamer_host: true } : {}) },
           }, now() + DEADLINE_MS, now);
+          // The runner owns this session's history: model steps go through the shim.
+          state.runnerManaged = reply.runner_managed === true;
         }
         if (reply.decision === "prepare") {
           state.managed = true;
@@ -253,7 +257,11 @@ export function createBridge({ env = process.env, openCodeClient, directory, dre
       // In user mode (a user-started OpenCode server, see user-bridge.mjs) the
       // module serves only Magic Context's relay, so there is no per-hook
       // /bridge/v2/hook dispatch check to ask.
-      if (!user) {
+      // A runner-managed model step skips this check: the shim's step route is the
+      // same session-fenced check, and sending every message id here would cost
+      // bytes in proportion to the whole history on every step.
+      const shimStep = hook === "experimental.chat.messages.transform" && sessions.get(sessionID)?.runnerManaged;
+      if (!user && !shimStep) {
         const reply = await exchange(settings, "/bridge/v2/hook", {
           ...envelope(sessionID), hook, payload,
         }, deadline, now);
@@ -338,6 +346,7 @@ export function createBridge({ env = process.env, openCodeClient, directory, dre
       // to delete. A child with its own MC binding must use that binding instead.
       if (historian.children.has(sessionID) || event?.properties?.info?.title?.startsWith("thalamus-historian:")) return;
       if (dreamer.owns(sessionID, event)) return;
+      shim.event(event, sessionID);
       if (event?.type === "session.created") startAdmission(sessionID);
       if (event?.type === "session.created" || event?.type === "session.updated") material.info(event.properties?.info);
       const state = sessions.get(sessionID);
@@ -426,6 +435,7 @@ export function createBridge({ env = process.env, openCodeClient, directory, dre
         // The module receives only dispatch IDs/counts; Magic Context's adapter transforms history.
         return { sessionID, payload: { message_ids: messageIDs, message_count: messages.length } };
       }, async (sessionID, state) => {
+        if (state.runnerManaged) return shim.step(settings, sessionID, output.messages);
         if (!state.lane) return;
         const window = [...output.messages];
         try {

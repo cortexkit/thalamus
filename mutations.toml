@@ -10744,3 +10744,73 @@ package = "thalamus-runner-core"
 target = "--lib"
 select = "expected"
 expect_red = ["tag::tests::model_written_tags_are_stripped"]
+
+[[control]]
+id = "opencode-shim-delta-after-valid-cursor"
+guards = "With a valid cursor in the array, the thin shim sends only the messages after it, never the whole history"
+file = "opencode-plugin/thalamus/shim/index.mjs"
+old = '''      return digest(completed[index]) === cursor.last_digest ? { start: index + 1, reset: false } : { start: 0, reset: true };'''
+new = '''      return { start: 0, reset: true }; // NON-VACUITY BREAK: resend everything'''
+test_file = "opencode-plugin/thalamus/test/shim.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/shim.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["cursor is found and only the new messages are sent"]
+expect_message = "a valid cursor was ignored"
+
+[[control]]
+id = "opencode-shim-no-stale-view-when-module-down"
+guards = "When the module cannot answer, the thin shim refuses the send instead of applying its cached view"
+file = "opencode-plugin/thalamus/shim/index.mjs"
+old = '''      // Forget the cursor: after any failure, the session's next model step starts
+      // with a handshake instead of trusting the cursor this plugin last saw.
+      state.cursor = null;'''
+new = '''      state.cursor = null;
+      if (state.view) { apply(messages, state.view); return; } // NON-VACUITY BREAK: stale view'''
+test_file = "opencode-plugin/thalamus/test/shim.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/shim.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["an unreachable module refuses the step and applies neither the raw array nor a stale view"]
+expect_message = "Missing expected rejection"
+
+[[control]]
+id = "opencode-shim-reapply-is-byte-identical"
+guards = "Re-applying a cached view gives byte-identical messages even after the host changed the previous step's objects"
+file = "opencode-plugin/thalamus/shim/view.mjs"
+old = '''      const replacement = span.messages === null ? [] : structuredClone(span.messages);'''
+new = '''      const replacement = span.messages === null ? [] : span.messages; // NON-VACUITY BREAK: shared replacement objects'''
+test_file = "opencode-plugin/thalamus/test/shim.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/shim.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["view edits apply by id and part index and re-apply byte-identically"]
+expect_message = "was not byte-identical"
+
+[[control]]
+id = "harness-shim-cursor-after-durable-ingest"
+guards = "The shim cursor moves only in the transaction that makes its messages durable"
+file = "crates/thalamus-harness-module/src/bridge/shim.rs"
+old = '''        let committed = self.store.with_conn_fenced(|tx| {'''
+new = '''        if let Some(last) = messages.last() { let early = Cursor { seq: 0, mid: Some(last.mid.clone()), digest: Some(last.digest.clone()) }; self.store.with_conn(|conn| write_cursor(conn, session, &early))?; } // NON-VACUITY BREAK: cursor before ingest
+        let committed = self.store.with_conn_fenced(|tx| {'''
+test_file = "crates/thalamus-harness-module/src/bridge/shim/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["bridge::shim::tests::failed_ingest_does_not_advance_cursor"]
+expect_message = "cursor advanced past an ingest that did not commit"
+
+[[control]]
+id = "opencode-shim-digest-is-model-view"
+guards = "The shim's message digest covers only model-visible content, so OpenCode's post-completion summary on the cursor message does not force a full resync"
+file = "opencode-plugin/thalamus/shim/digest.mjs"
+old = '''  return createHash("sha256").update(canonical(modelView(message)), "utf8").digest("hex");'''
+new = '''  return createHash("sha256").update(canonical(wireMessage(message)), "utf8").digest("hex"); // NON-VACUITY BREAK: digest the whole message'''
+test_file = "opencode-plugin/thalamus/test/shim.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/shim.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["a summary written to the cursor's user message does not force a resync"]
+expect_message = "the summary forced a full resync"

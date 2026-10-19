@@ -111,6 +111,20 @@ class RollbackFloorCheck(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertIn("harness_open", out)
 
+    def test_harness_shim_namespace_is_a_new_chain_rollback_ignores(self) -> None:
+        # The first build with the shim journal meets a store that has never held it.
+        store = self.store({"harness_ledger": 5, "harness_delete": 1, "harness_open": 1})
+        staged = self.binary(
+            "staged-harness",
+            {"harness_ledger": 5, "harness_delete": 1, "harness_open": 1, "harness_shim": 1},
+        )
+        rollback = self.binary(
+            "rollback-harness", {"harness_ledger": 5, "harness_delete": 1, "harness_open": 1}
+        )
+        code, out = self.run_probe("--staged", staged, "--rollback", rollback, "--store", store)
+        self.assertEqual(code, 0, out)
+        self.assertIn("harness_shim: staged 1, not in store (new chain", out)
+
     def test_old_rollback_falls_back_to_the_store_and_still_refuses(self) -> None:
         store = self.store(self.PRODUCTION)
         staged = self.binary("staged", {"mid": 5, "deferred_commands": 2, "descent_edges": 1})
