@@ -1,5 +1,12 @@
 use super::*;
 use std::io::BufRead;
+
+/// Launch deadline for a scripted (fake) Codex host. These tests check what a launch
+/// refuses, not how fast a host starts. On a heavily loaded machine running the whole
+/// workspace's tests in parallel, merely starting the Python fake has taken over 3
+/// seconds, so a short deadline failed them for the wrong reason. A passing launch
+/// returns as soon as the handshake completes, so a long deadline costs nothing.
+const SCRIPTED_LAUNCH_DEADLINE: Duration = Duration::from_secs(30);
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -387,7 +394,7 @@ for line in sys.stdin:
             &binary,
             config,
             &InstanceToken::generate(),
-            Duration::from_secs(3),
+            SCRIPTED_LAUNCH_DEADLINE,
         );
         let refused = launched.is_err();
         drop(launched);
@@ -450,7 +457,7 @@ for line in sys.stdin:
         &binary,
         config,
         &InstanceToken::generate(),
-        Duration::from_secs(3),
+        SCRIPTED_LAUNCH_DEADLINE,
     )
     .unwrap()
 }
