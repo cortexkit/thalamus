@@ -384,6 +384,21 @@ impl Store {
     ) -> Result<T, Error> {
         self.write(session_ref, f)
     }
+    /// Read a consistent snapshot without reserving a write lock or publishing events.
+    pub fn snapshot<T>(
+        &self,
+        session_ref: &str,
+        f: impl FnOnce(&Tx<'_>) -> rusqlite::Result<T>,
+    ) -> Result<T, Error> {
+        Ok(self.db.with_conn(|connection| {
+            let tx = connection.unchecked_transaction()?;
+            f(&Tx {
+                tx: &tx,
+                session_ref,
+                events: Vec::new(),
+            })
+        })?)
+    }
     pub fn last_cursor(&self, session_ref: &str) -> Result<Option<Cursor>, Error> {
         Ok(self.db.with_conn(|c| {
             c.query_row(

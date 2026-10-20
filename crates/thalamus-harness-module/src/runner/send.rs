@@ -195,6 +195,139 @@ fn launch_refusal(reply: Value, offered: &[(String, Vec<String>)]) -> Refusal {
 }
 
 impl Runner {
+    fn existing_send(
+        &self,
+        binding: &Binding,
+        session: Option<&SessionRecord>,
+        wire_send_id: &str,
+    ) -> Result<Option<SendRecord>, Refusal> {
+        let session_ref = binding.session_ref()?;
+        let caller = delivery::sender(binding)?;
+        let send_id = json!([caller, wire_send_id]).to_string();
+        Ok(self.store.snapshot(&session_ref, |tx| {
+            let send: Option<SendRecord> = tx.send(&send_id)?;
+            if send.is_some() || !session.is_some_and(|s| s.owner.admits(binding)) {
+                return Ok(send);
+            }
+            // Records written before sender namespaces belong only to the owner.
+            let legacy: Option<SendRecord> = tx.send(wire_send_id)?;
+            Ok(legacy.filter(|s| s.sender.is_none()))
+        })?)
+    }
+
+    fn check_retracted(send: &SendRecord) -> Result<(), Refusal> {
+        if send.state == SendState::Retracted {
+            return Err(Refusal::new(
+                errors::SEND_RETRACTED,
+                "this send was retracted",
+                None,
+            ));
+        }
+        Ok(())
+    }
+
+    fn recorded_reply(&self, session_ref: &str, send_id: &str) -> Result<Value, Refusal> {
+        let (session, send, run) = self.store.snapshot(session_ref, |tx| {
+            let send: Option<SendRecord> = tx.send(send_id)?;
+            let run = match &send {
+                Some(send) => tx.run(&send.run_id)?,
+                None => None,
+            };
+            Ok((tx.session::<SessionRecord>()?, send, run))
+        })?;
+        let send = send.ok_or_else(|| {
+            Refusal::new(errors::UNKNOWN_SEND, "this send_id is not recorded", None)
+        })?;
+        Self::check_retracted(&send)?;
+        let session = session.ok_or_else(|| Refusal::transient("session record missing"))?;
+        Ok(self.reply_for(&session, &send, run.as_ref()))
+    }
+
+    pub(super) async fn send_status(
+        &self,
+        binding: &Binding,
+        params: &Value,
+    ) -> Result<Value, Refusal> {
+        let request: cortexkit_role_llm_runner::send_status::SendStatusRequest =
+            decode_strict(params, &["send_id"])?;
+        if request.send_id.is_empty() {
+            return Err(Refusal::invalid("send_id"));
+        }
+        let session_ref = binding.session_ref()?;
+        let _guard = self.lock(&session_ref).await;
+        let session = self.store.snapshot(&session_ref, |tx| tx.session())?;
+        let send = self
+            .existing_send(binding, session.as_ref(), &request.send_id)?
+            .ok_or_else(|| {
+                Refusal::new(errors::UNKNOWN_SEND, "this send_id is not recorded", None)
+            })?;
+        // Status reads the records currently stored; unlike observation, it does not
+        // deliver queued work or update retention.
+        self.recorded_reply(&session_ref, &send.send_id)
+    }
+
+    /// Confirm only native steers present in the model step that is being committed.
+    /// A readable host row alone is not a step receipt: OpenCode writes it even while
+    /// an earlier tool call is still held.
+    pub(super) async fn confirm_ordered_steers(
+        &self,
+        session_ref: &str,
+        message_ids: &[String],
+    ) -> Result<(), Error> {
+        let _guard = self.lock(session_ref).await;
+        let (session, sends) = self.store.snapshot(session_ref, |tx| {
+            Ok((tx.session::<SessionRecord>()?, tx.sends::<SendRecord>()?))
+        })?;
+        let Some(session) = session.filter(|s| s.expired_at.is_none()) else {
+            return Ok(());
+        };
+        let visible: std::collections::BTreeSet<&str> =
+            message_ids.iter().map(String::as_str).collect();
+        let mut changed = Vec::new();
+        for mut send in sends {
+            if send.lineage != session.lineage
+                || send.state != SendState::Accepted
+                || send.ordered.is_none()
+                || send.delivery != "steer"
+                || send
+                    .delivered
+                    .as_ref()
+                    .is_some_and(|d| d.r#as != delivered_as::PENDING)
+            {
+                continue;
+            }
+            let receipt = self
+                .ledger
+                .lock()
+                .map_err(|_| "ledger mutex poisoned")?
+                .record(&DeliveryId(send.delivery_id.clone()))?;
+            let Some(receipt) = receipt.filter(|r| matches!(r.state, ReceiptState::Landed { .. }))
+            else {
+                continue;
+            };
+            let Some(metadata) = receipt.host_metadata else {
+                continue;
+            };
+            if !visible.contains(metadata.message_id.0.as_str()) {
+                continue;
+            }
+            send.delivered =
+                Some(Delivered::new(delivered_as::STEP).with_ref(metadata.message_id.0));
+            send.reconcile_deadline_ms = None;
+            changed.push(send);
+        }
+        if !changed.is_empty() {
+            self.store.write(session_ref, |tx| {
+                for send in &changed {
+                    tx.put_send(&send.send_id, send)?;
+                    tx.event(json!({"event":"delivered", "send_id":send.send_id, "as":"step", "ref":send.delivered.as_ref().and_then(|d| d.r#ref.as_ref())}));
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
     pub(super) fn submission_id(send: &SendRecord) -> String {
         send.send_id.clone()
     }
@@ -210,7 +343,15 @@ impl Runner {
         if matches!(send.state, SendState::Superseded | SendState::Expired) {
             return json!({"state": if send.state == SendState::Superseded {"superseded"} else {"expired"}});
         }
-        if send.ordered.is_some() && send.delivery.is_empty() {
+        // An ordered steer can be handed to the host while a tool is still running,
+        // before the next step delivers it (§9.7). Selection is not confirmation:
+        // keep its submission pending until the receipt becomes final (§9).
+        let awaiting_ordered_steer = send.delivery == "steer"
+            && send
+                .delivered
+                .as_ref()
+                .is_none_or(|d| d.r#as == delivered_as::PENDING);
+        if send.ordered.is_some() && (send.delivery.is_empty() || awaiting_ordered_steer) {
             let mut reply = json!({"state": "pending", "submission_id": Self::submission_id(send)});
             if send.first {
                 reply["baseline"] = json!(session.baseline);
@@ -243,6 +384,11 @@ impl Runner {
         };
         if let Some(delivered) = &send.delivered {
             reply = reply.with_delivered(delivered.clone());
+            if delivered.is_delivered() || delivered.r#as == delivered_as::UNKNOWN {
+                // Use the run_id stored on the send even if retention removed the run
+                // row or the run has not advanced past pending yet.
+                reply = reply.with_run_id(&send.run_id);
+            }
         }
         if send.first {
             reply = reply.with_baseline(session.baseline.clone());
@@ -317,19 +463,10 @@ impl Runner {
         let (prompt, delivery, ordered) = delivery::prepare(binding, record.as_ref(), &request)?;
         // The namespace includes the attested sender, not just the caller's key.
         let caller = delivery::sender(binding)?;
-        let mut send_id = json!([caller, wire_send_id]).to_string();
+        let send_id = json!([caller, wire_send_id]).to_string();
         // Then the key: the same key and payload answer the existing state; another
         // payload under it is refused, naming the member that differs.
-        let mut existing: Option<SendRecord> =
-            self.store.read(&session_ref, |tx| tx.send(&send_id))?;
-        if existing.is_none() && record.as_ref().is_some_and(|r| r.owner.admits(binding)) {
-            let legacy: Option<SendRecord> =
-                self.store.read(&session_ref, |tx| tx.send(&wire_send_id))?;
-            if let Some(legacy) = legacy.filter(|s| s.sender.is_none()) {
-                send_id = wire_send_id;
-                existing = Some(legacy);
-            }
-        }
+        let existing = self.existing_send(binding, record.as_ref(), &wire_send_id)?;
         if let Some(existing) = existing {
             if let Some(field) = reused_field(&existing.fields, &fields) {
                 return Err(Refusal::new(
@@ -338,28 +475,12 @@ impl Runner {
                     Some(json!({ "field": field })),
                 ));
             }
-            if existing.state == SendState::Retracted {
-                return Err(Refusal::new(
-                    errors::SEND_RETRACTED,
-                    "this send was retracted",
-                    None,
-                ));
-            }
+            Self::check_retracted(&existing)?;
             if record.is_none() {
                 return Err(Refusal::transient("session record missing"));
             }
             self.observe_locked(&session_ref).await;
-            let (session, send, run) = self.store.read(&session_ref, |tx| {
-                let send: Option<SendRecord> = tx.send(&send_id)?;
-                let run = match &send {
-                    Some(s) => tx.run(&s.run_id)?,
-                    None => None,
-                };
-                Ok((tx.session::<SessionRecord>()?, send, run))
-            })?;
-            let session = session.ok_or_else(|| Refusal::transient("session record missing"))?;
-            let send = send.unwrap_or(existing);
-            return Ok(self.reply_for(&session, &send, run.as_ref()));
+            return self.recorded_reply(&session_ref, &existing.send_id);
         }
         if let Some(name) = REFUSED_FIELDS.iter().find(|f| object.contains_key(**f)) {
             return Err(Refusal::invalid(*name));

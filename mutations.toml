@@ -8913,3 +8913,102 @@ expect_red = ["command_client::tests::another_wrapup_refusal_still_reports_as_a_
 select = "expected"
 timeout_s = 600
 build_timeout_s = 1800
+
+[[control]]
+id = "harness-runner-send-status-read-only"
+guards = "Polling a send never writes a record or event, advances retention, or dispatches ready work."
+file = "crates/thalamus-harness-module/src/runner/send.rs"
+old = "self.recorded_reply(&session_ref, &send.send_id)"
+new = '''self.store.write(&session_ref, |tx| { tx.event(json!({"event":"polled"})); Ok(()) })?; // NON-VACUITY BREAK
+        self.recorded_reply(&session_ref, &send.send_id)'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_send_status.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::send_status::send_status_writes_and_dispatches_nothing_even_when_work_is_ready"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "harness-runner-joined-run-id-durable"
+guards = "A queued steer persists the run it joined so polling and retries retain that destination across restart."
+file = "crates/thalamus-harness-module/src/runner/send.rs"
+old = "tx.put_send(&send.send_id, send)?;"
+new = '''let mut forgotten = send.clone();
+                    forgotten.run_id = "lost".into(); // NON-VACUITY BREAK
+                    tx.put_send(&forgotten.send_id, &forgotten)?;'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_send_status.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::send_status::send_status_and_resend_keep_the_joined_run_after_restart"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "harness-runner-send-status-unknown-send-terminal"
+guards = "An unrecorded send_id is refused unknown_send, never answered as work still pending."
+file = "crates/thalamus-harness-module/src/runner/send.rs"
+old = '''let send = self
+            .existing_send(binding, session.as_ref(), &request.send_id)?
+            .ok_or_else(|| {
+                Refusal::new(errors::UNKNOWN_SEND, "this send_id is not recorded", None)
+            })?;'''
+new = '''let Some(send) = self.existing_send(binding, session.as_ref(), &request.send_id)? else {
+            return Ok(json!({"state":"pending"})); // NON-VACUITY BREAK
+        };'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_send_status.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::send_status::send_status_unknown_send_is_terminal_and_requests_are_strict"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "harness-runner-unconfirmed-ordered-steer-stays-pending"
+guards = "An ordered steer accepted while a tool runs remains pending with its submission_id until the next step confirms delivery."
+file = "crates/thalamus-harness-module/src/runner/send.rs"
+old = 'let awaiting_ordered_steer = send.delivery == "steer"'
+new = 'let awaiting_ordered_steer = send.delivery == "unrecognized" /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/runner/tests_send_status.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::send_status::ordered_steer_waiting_on_a_tool_is_pending_until_the_next_step_and_survives_restart"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "harness-runner-host-history-is-not-a-steer-step"
+guards = "A native host row written while a tool is held is not a final ordered-steer receipt before a model step carries it."
+file = "crates/thalamus-harness-module/src/runner/events.rs"
+old = "if send.ordered.is_some()"
+new = "if false && send.ordered.is_some() /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/runner/tests_send_status.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::send_status::ordered_steer_host_row_while_a_tool_is_held_is_not_a_model_step_receipt"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "harness-runner-steer-receipt-requires-step-input"
+guards = "A committed model step confirms only steers actually present in its input, not every readable native row."
+file = "crates/thalamus-harness-module/src/runner/send.rs"
+old = "if !visible.contains(metadata.message_id.0.as_str()) {"
+new = "if false && !visible.contains(metadata.message_id.0.as_str()) { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-module/src/runner/tests_send_status.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::send_status::ordered_steer_host_row_while_a_tool_is_held_is_not_a_model_step_receipt"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800

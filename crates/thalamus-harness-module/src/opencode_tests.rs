@@ -1591,7 +1591,7 @@ async fn read_status_reports_observed_host_exit_without_inventing_usage() {
 struct NoLimitsHook;
 #[async_trait::async_trait]
 impl crate::bridge::shim::StepHook for NoLimitsHook {
-    async fn step(&self, _: &str) -> Result<crate::bridge::shim::View, &'static str> {
+    async fn step(&self, _: &str, _: &[String]) -> Result<crate::bridge::shim::View, &'static str> {
         Ok((0, Arc::new(vec![])))
     }
     fn limits(&self, _: &str, _: Option<u64>, _: Option<u64>) {}
@@ -1605,7 +1605,7 @@ impl crate::bridge::shim::StepHook for NoLimitsHook {
 struct LimitsHook;
 #[async_trait::async_trait]
 impl crate::bridge::shim::StepHook for LimitsHook {
-    async fn step(&self, _: &str) -> Result<crate::bridge::shim::View, &'static str> {
+    async fn step(&self, _: &str, _: &[String]) -> Result<crate::bridge::shim::View, &'static str> {
         Ok((0, Arc::new(vec![])))
     }
     fn enforces_run_limits(&self) -> bool {

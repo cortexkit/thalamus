@@ -184,6 +184,16 @@ async fn with_no_tool_result_coming_a_tool_result_send_falls_through() {
         )
         .await
         .unwrap();
+    assert_eq!(steered["state"], "pending");
+    assert!(matches!(h.step().await, StepOutcome::Send(_)));
+    let steered =
+        h.f.call(
+            &owner(),
+            "session.send",
+            ordered("steered", json!(["tool_result", "steer", "idle_start"])),
+        )
+        .await
+        .unwrap();
     assert_eq!(steered["run_id"], first["run_id"]);
     assert_eq!(steered["delivered"]["as"], "step");
     let page = h.read().await;

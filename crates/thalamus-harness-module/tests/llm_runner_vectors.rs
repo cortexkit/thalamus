@@ -226,12 +226,12 @@ fn role_describe_reply_is_pinned() {
         hm::runner::describe(),
         json!({
             "majors": [{"version": "llm-runner/v1", "ops": [
-                "role.describe", "session.baseline", "session.send", "session.read", "session.head",
+                "role.describe", "session.baseline", "session.send", "send.status", "session.read", "session.head",
                 "run.result", "run.status", "run.cancel", "session.retract", "session.subscribe", "run.tool_calls",
                 "session.resolve"
             ], "stability": "alpha"}],
             "implementation_version": env!("CARGO_PKG_VERSION"),
-            "capabilities": ["transcript_reads", "run_ops", "run_status", "run_cancel", "queue", "steer", "interrupt", "retract", "streaming", "plans", "retention", "delivery_order", "run_tool_calls", "run_usage", "tags", "compaction"],
+            "capabilities": ["transcript_reads", "run_ops", "run_status", "run_cancel", "queue", "steer", "interrupt", "retract", "streaming", "plans", "retention", "delivery_order", "send_status", "run_tool_calls", "run_usage", "tags", "compaction"],
             "session_capabilities_from": "admission",
             "max_bytes": {"default": 1048576, "maximum": 3145728},
             "steer_receipt": "confirm",

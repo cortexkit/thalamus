@@ -153,7 +153,8 @@ pub trait StepHook: Send + Sync {
     fn enforces_run_limits(&self) -> bool {
         false
     }
-    async fn step(&self, session_ref: &str) -> Result<View, &'static str>;
+    /// IDs of every input message in this model request, including unfinished trailing messages.
+    async fn step(&self, session_ref: &str, message_ids: &[String]) -> Result<View, &'static str>;
     /// The model's context window and output limit, as OpenCode's system hook saw them.
     fn limits(&self, session_ref: &str, window: Option<u64>, output: Option<u64>);
     /// How long the shim may wait for one model step, ceiling hold included.
@@ -283,6 +284,20 @@ impl Journal {
         base: (Option<&str>, Option<&str>),
         messages: &[Ingest],
     ) -> Result<Ingested, Error> {
+        Ok(self.ingest_step(session, reset, base, messages, false)?.0)
+    }
+
+    /// Capture the journaled, finished-message IDs in the same transaction as the
+    /// ingest result. The STEP handler adds IDs from its pending-message payload;
+    /// a later upload cannot change this request's captured prefix.
+    fn ingest_step(
+        &self,
+        session: &str,
+        reset: bool,
+        base: (Option<&str>, Option<&str>),
+        messages: &[Ingest],
+        last: bool,
+    ) -> Result<(Ingested, Vec<String>), Error> {
         let committed = self.store.with_conn_fenced(|tx| {
             let mut cursor = read_cursor(tx, session)?;
             if reset {
@@ -290,7 +305,7 @@ impl Journal {
                 tx.execute("DELETE FROM harness_shim_cursor WHERE session=?1", [session])?;
                 cursor = Cursor::default();
             } else if (cursor.mid.as_deref(), cursor.digest.as_deref()) != base {
-                return Ok(Ingested::Mismatch(cursor));
+                return Ok((Ingested::Mismatch(cursor), Vec::new()));
             }
             let mut insert = tx.prepare_cached(
                 "INSERT INTO harness_shim_message(session,seq,mid,digest,body) VALUES (?1,?2,?3,?4,?5)",
@@ -310,7 +325,14 @@ impl Journal {
             if !messages.is_empty() {
                 write_cursor(tx, session, &cursor)?;
             }
-            Ok(Ingested::Advanced(cursor))
+            let message_ids = if last {
+                let mut query = tx.prepare("SELECT mid FROM harness_shim_message WHERE session=?1 ORDER BY seq")?;
+                let rows = query.query_map([session], |row| row.get(0))?;
+                rows.collect::<rusqlite::Result<Vec<String>>>()?
+            } else {
+                Vec::new()
+            };
+            Ok((Ingested::Advanced(cursor), message_ids))
         })?;
         Ok(committed)
     }
@@ -555,13 +577,26 @@ pub(super) async fn exchange(
             }
             let key = session.clone();
             let ingested = tokio::task::spawn_blocking(move || {
-                journal.ingest(&key, reset, (mid.as_deref(), hash.as_deref()), &entries)
+                journal.ingest_step(
+                    &key,
+                    reset,
+                    (mid.as_deref(), hash.as_deref()),
+                    &entries,
+                    last,
+                )
             })
             .await;
-            let Ok(Ok(ingested)) = ingested else {
+            let Ok(Ok((ingested, mut message_ids))) = ingested else {
                 return unavailable();
             };
             let mut limits = StepLimits::default();
+            message_ids.extend(
+                value["pending"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|m| m["info"]["id"].as_str().map(str::to_owned)),
+            );
             let step = match (shim.steps(), session_ref.as_deref()) {
                 (Some(steps), Some(session_ref)) if last => {
                     if matches!(ingested, Ingested::Mismatch(_)) {
@@ -570,7 +605,7 @@ pub(super) async fn exchange(
                         let stepped = match steps.run_limits(session_ref).await {
                             Ok(found) => {
                                 limits = found;
-                                steps.step(session_ref).await
+                                steps.step(session_ref, &message_ids).await
                             }
                             Err(reason) => Err(reason),
                         };

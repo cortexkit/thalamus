@@ -23,6 +23,9 @@ async fn ordered_delivery_uses_the_first_supported_boundary_and_never_starts_fro
         .call(&owner(), "session.send", steer.clone())
         .await
         .unwrap();
+    assert_eq!(reply["state"], "pending");
+    f.confirm_step().await;
+    let reply = f.call(&owner(), "session.send", steer).await.unwrap();
     assert_eq!(reply["run_id"], first["run_id"]);
     assert_eq!(reply["delivered"]["as"], "step");
     let page = f.call(&owner(), "session.read", json!({})).await.unwrap();
@@ -52,6 +55,7 @@ async fn ordered_delivery_uses_the_first_supported_boundary_and_never_starts_fro
     f.call(&owner(), "session.send", send("next turn", "next"))
         .await
         .unwrap();
+    f.confirm_step().await;
     assert_eq!(
         f.call(&owner(), "session.send", held).await.unwrap()["delivered"]["as"],
         "step"
@@ -167,6 +171,12 @@ async fn template_slots_are_validated_before_fallthrough_and_render_once_at_user
         .call(&binding_as("magic-context"), "session.send", params.clone())
         .await
         .unwrap();
+    assert_eq!(reply["state"], "pending");
+    f.confirm_step().await;
+    let reply = f
+        .call(&binding_as("magic-context"), "session.send", params.clone())
+        .await
+        .unwrap();
     assert_eq!(reply["delivered"]["as"], "step");
     let page = f.call(&owner(), "session.read", json!({})).await.unwrap();
     assert_eq!(
@@ -258,6 +268,16 @@ async fn sender_grants_and_namespaces_are_enforced() {
         .unwrap_err();
     assert_eq!(refused.detail.unwrap()["field"], "delivery");
     assert_eq!(f.sessions_written(), before);
+    let reply = f
+        .call(
+            &binding_as("magic-context"),
+            "session.send",
+            ordered("shared", json!(["steer"])),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply["state"], "pending");
+    f.confirm_step().await;
     let reply = f
         .call(
             &binding_as("magic-context"),

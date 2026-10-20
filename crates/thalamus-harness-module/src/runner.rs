@@ -125,6 +125,7 @@ pub const GROUPS: &[&str] = &[
     groups::PLANS,
     groups::RETENTION,
     groups::DELIVERY_ORDER,
+    groups::SEND_STATUS,
     groups::RUN_TOOL_CALLS,
     groups::RUN_USAGE,
     groups::TAGS,
@@ -136,6 +137,7 @@ pub const OPS: &[&str] = &[
     ops::ROLE_DESCRIBE,
     ops::SESSION_BASELINE,
     ops::SESSION_SEND,
+    ops::SEND_STATUS,
     ops::SESSION_READ,
     ops::SESSION_HEAD,
     ops::RUN_RESULT,
@@ -583,6 +585,7 @@ impl Runner {
             ops::ROLE_DESCRIBE => text(describe_with(self.host.run_limit_support())),
             ops::SESSION_BASELINE => text(self.baseline(binding, &params).await?),
             ops::SESSION_SEND => text(self.send(binding, params).await?),
+            ops::SEND_STATUS => text(self.send_status(binding, &params).await?),
             ops::SESSION_ADOPT if GROUPS.contains(&groups::ADOPT) => {
                 text(self.adopt(binding, &params).await?)
             }

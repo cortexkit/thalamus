@@ -8,6 +8,8 @@ mod crash_points;
 mod fakes;
 #[path = "tests_run_limits.rs"]
 mod run_limits;
+#[path = "tests_send_status.rs"]
+mod send_status;
 #[path = "tests_steer.rs"]
 mod steer_races;
 #[path = "tests_tool_result.rs"]
@@ -69,6 +71,30 @@ fn runner_on(
 }
 
 impl Fixture {
+    pub fn step_message_ids(&self) -> Vec<String> {
+        self.host.session(|s| {
+            s.rows
+                .iter()
+                .filter_map(|row| {
+                    serde_json::from_str::<Value>(row).ok()?["info"]["id"]
+                        .as_str()
+                        .map(str::to_owned)
+                })
+                .collect()
+        })
+    }
+
+    /// Confirm ordered steers against the fake host's current input message IDs.
+    pub async fn confirm_step(&self) {
+        self.runner
+            .observe_locked(&owner().session_ref().unwrap())
+            .await;
+        self.runner
+            .confirm_ordered_steers(&owner().session_ref().unwrap(), &self.step_message_ids())
+            .await
+            .unwrap();
+    }
+
     /// The same store, ledger and host under a new runner, as after a module restart.
     pub fn restart(&mut self) {
         self.runner = runner_on(

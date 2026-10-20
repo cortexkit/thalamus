@@ -455,7 +455,7 @@ impl Runner {
     /// The model-step boundary for a runner-managed shim step. The session lock is
     /// held only to bring the transcript up to date; a ceiling hold waits without it,
     /// so reads and status calls continue during the hold.
-    pub async fn compaction_step(&self, session_ref: &str) -> StepOutcome {
+    pub async fn compaction_step(&self, session_ref: &str, message_ids: &[String]) -> StepOutcome {
         // OpenCode records nothing for a model step the shim refused, so its run would
         // stay active. The refusal is recorded with the run the step belongs to, for the
         // next observation to end that run and no other. The inner step records
@@ -470,6 +470,12 @@ impl Runner {
                 Ok(rendered) => StepOutcome::Send(rendered),
                 Err(reason) => StepOutcome::Unavailable(reason),
             };
+        }
+        if matches!(outcome, StepOutcome::Send(_)) {
+            if let Err(error) = self.confirm_ordered_steers(session_ref, message_ids).await {
+                tracing::warn!(target: "runner", reason = "steer_step_unrecorded", error = %error, "model step refused");
+                outcome = StepOutcome::Unavailable("steer_step_unrecorded");
+            }
         }
         if let (Some(compaction), Some(run_id)) = (self.compaction(), run_id) {
             let refused = match &outcome {
@@ -834,9 +840,13 @@ impl crate::bridge::shim::StepHook for Steps {
     fn enforces_run_limits(&self) -> bool {
         self.0.strong_count() > 0
     }
-    async fn step(&self, session_ref: &str) -> Result<crate::bridge::shim::View, &'static str> {
+    async fn step(
+        &self,
+        session_ref: &str,
+        message_ids: &[String],
+    ) -> Result<crate::bridge::shim::View, &'static str> {
         let runner = self.0.upgrade().ok_or("runner_gone")?;
-        match runner.compaction_step(session_ref).await {
+        match runner.compaction_step(session_ref, message_ids).await {
             StepOutcome::Send(rendered) => Ok((rendered.version, Arc::new(rendered.edits))),
             StepOutcome::Ceiling(_) => Err("context_ceiling"),
             StepOutcome::Unavailable(reason) => Err(reason),

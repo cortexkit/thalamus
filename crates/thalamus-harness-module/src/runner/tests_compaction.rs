@@ -207,7 +207,10 @@ impl Hosted {
         }
     }
     pub async fn step(&self) -> StepOutcome {
-        self.f.runner.compaction_step(&self.session_ref()).await
+        self.f
+            .runner
+            .compaction_step(&self.session_ref(), &self.f.step_message_ids())
+            .await
     }
 }
 

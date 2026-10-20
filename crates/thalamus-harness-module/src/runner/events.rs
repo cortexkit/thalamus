@@ -521,6 +521,24 @@ impl Runner {
                 );
                 continue;
             }
+            // OpenCode can write a steer's user row while a tool call is held.
+            // A native HostHistory receipt proves the user-row write, not that a later
+            // model step included it. The llm-runner contract (§9.7) waits for that step.
+            // Ordered steers receive their final receipt from the shim's step input.
+            if send.ordered.is_some()
+                && send.delivery == "steer"
+                && matches!(receipt.state, ReceiptState::Landed { .. })
+            {
+                if runs.iter().any(|r| r.run_id == send.run_id && r.terminal()) {
+                    // The native row exists, but its run ended without a committed
+                    // model step carrying it. Keep the delivery result final as `unknown`.
+                    send.delivered = Some(Delivered::new("unknown"));
+                    changed_sends.push(index);
+                    events
+                        .push(json!({"event":"delivered", "send_id":send.send_id, "as":"unknown"}));
+                }
+                continue;
+            }
             let starts_run = runs
                 .iter()
                 .any(|r| r.run_id == send.run_id && r.send_id == send.send_id);

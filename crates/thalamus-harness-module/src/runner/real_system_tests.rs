@@ -411,7 +411,11 @@ async fn real_opencode1_run_limits_reach_the_provider_request() {
                 .step_limits(session_ref)
                 .await
         }
-        async fn step(&self, _: &str) -> Result<crate::bridge::shim::View, &'static str> {
+        async fn step(
+            &self,
+            _: &str,
+            _: &[String],
+        ) -> Result<crate::bridge::shim::View, &'static str> {
             Ok((0, Arc::new(vec![])))
         }
         fn enforces_run_limits(&self) -> bool {

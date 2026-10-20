@@ -482,6 +482,7 @@ struct ScriptedSteps {
     /// How long each step waits before answering, as a ride or ceiling hold would.
     delay: Mutex<Option<std::time::Duration>>,
     calls: Mutex<Vec<String>>,
+    message_ids: Mutex<Vec<Vec<String>>>,
     limits: Mutex<Vec<Limits>>,
     /// What `run_limits` returns for every model step this fake is asked about: the
     /// output-token cap and whether the step is the run's last allowed one. Unset means
@@ -496,8 +497,9 @@ impl StepHook for ScriptedSteps {
             .unwrap()
             .unwrap_or(Ok(StepLimits::default()))
     }
-    async fn step(&self, session_ref: &str) -> Result<View, &'static str> {
+    async fn step(&self, session_ref: &str, message_ids: &[String]) -> Result<View, &'static str> {
         self.calls.lock().unwrap().push(session_ref.to_owned());
+        self.message_ids.lock().unwrap().push(message_ids.to_vec());
         let delay = *self.delay.lock().unwrap();
         if let Some(delay) = delay {
             tokio::time::sleep(delay).await;
@@ -655,4 +657,43 @@ async fn a_runner_step_held_past_two_seconds_still_gets_its_reply() {
     .await;
     assert_eq!(status, StatusCode::OK, "{reply}");
     assert_eq!(reply["view"]["view_version"], 1);
+}
+
+#[tokio::test]
+async fn runner_step_input_ids_span_uploaded_pages_and_pending_messages_but_not_reset_history() {
+    let (bridge, launch, _) = managed("shim-step-input-ids").await;
+    launch.set_runner_session(Some("runner-ref"));
+    let steps = Arc::new(ScriptedSteps::default());
+    *steps.answer.lock().unwrap() = Some(Ok((0, Arc::new(vec![]))));
+    bridge.set_step_hook(steps.clone());
+    let mut first = step(none(), true, vec![message("m1")], Value::Null);
+    first["final"] = json!(false);
+    let (status, uploaded) = post(&bridge.url, &launch.token, STEP, first).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(steps.message_ids.lock().unwrap().is_empty());
+    let mut final_page = step(
+        after(&uploaded["cursor"]),
+        false,
+        vec![message("m2")],
+        Value::Null,
+    );
+    final_page["pending"] = json!([{"info":{"id":"pending-native"}, "parts":[]}]);
+    let (status, _) = post(&bridge.url, &launch.token, STEP, final_page).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        steps.message_ids.lock().unwrap().as_slice(),
+        [vec![
+            "m1".to_owned(),
+            "m2".to_owned(),
+            "pending-native".to_owned()
+        ]]
+    );
+    let mut reset = step(none(), true, vec![message("replacement")], Value::Null);
+    reset["pending"] = json!([{"info":{"id":"pending-after-reset"}, "parts":[]}]);
+    let (status, _) = post(&bridge.url, &launch.token, STEP, reset).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        steps.message_ids.lock().unwrap()[1],
+        vec!["replacement".to_owned(), "pending-after-reset".to_owned()]
+    );
 }
