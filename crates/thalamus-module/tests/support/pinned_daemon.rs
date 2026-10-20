@@ -48,6 +48,15 @@ pub fn subconscious_root() -> PathBuf {
 }
 
 pub fn build_ck_subc() -> PathBuf {
+    // Private native proofs can use an explicitly supplied build of the pinned
+    // daemon without writing into its source checkout or rebuilding its cache.
+    if let Some(binary) = std::env::var_os("THALAMUS_SUBCONSCIOUS_BIN") {
+        let binary = PathBuf::from(binary)
+            .canonicalize()
+            .expect("prebuilt daemon path");
+        assert!(binary.is_file(), "prebuilt daemon is not a file");
+        return binary;
+    }
     let root = subconscious_root();
     // Ask cargo where it put the binary rather than assuming `target/debug` under the
     // crate root. That assumption is wrong whenever a target directory is configured

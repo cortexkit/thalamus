@@ -256,6 +256,7 @@ async fn gateway_provider_reads_session_over_real_daemon() {
         ))
         .stderr(Stdio::inherit())
         .kill_on_drop(true);
+    common::isolate_child_homes(command.as_std_mut(), &rig);
     common::set_test_child_umask(command.as_std_mut());
     let mut daemon = Daemon(command.spawn().unwrap(), rig.clone());
     let deadline = tokio::time::Instant::now() + Duration::from_secs(90);

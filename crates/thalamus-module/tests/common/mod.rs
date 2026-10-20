@@ -21,6 +21,51 @@ use tokio::{
 };
 
 pub const MODULE_ID: &str = "thalamus";
+
+/// The test daemon and every module it launches inherit these homes. Set both
+/// explicitly so an optional cache, log or credential path cannot fall back to the
+/// operator's HOME.
+pub fn isolate_child_homes(command: &mut std::process::Command, rig: &Path) {
+    let home = rig.join("home");
+    let data = rig.join("data");
+    create_private_dir_all(&home).unwrap();
+    create_private_dir_all(&data).unwrap();
+    command.env("HOME", &home).env("XDG_DATA_HOME", &data);
+}
+
+#[cfg(test)]
+mod private_home_tests {
+    use super::*;
+
+    #[test]
+    fn child_home_and_data_destinations_stay_inside_the_rig() {
+        let rig = tempfile::tempdir().unwrap();
+        let scratch = std::env::temp_dir();
+        let operator = PathBuf::from(std::env::var_os("HOME").expect("HOME"));
+        let mut child = std::process::Command::new("not-launched");
+        isolate_child_homes(&mut child, rig.path());
+        for name in ["HOME", "XDG_DATA_HOME"] {
+            let configured = child
+                .get_envs()
+                .find(|(key, _)| *key == name)
+                .and_then(|(_, value)| value)
+                .expect("private child home");
+            let configured = Path::new(configured);
+            assert!(configured.starts_with(rig.path()));
+            assert!(
+                configured.starts_with(&scratch),
+                "child home outside scratch"
+            );
+            // A build runner may give the job a private HOME that holds its temp
+            // directory; only there may scratch, and so the child, sit under HOME.
+            assert!(
+                !configured.starts_with(&operator) || scratch.starts_with(&operator),
+                "child writes would escape into operator HOME"
+            );
+            std::fs::write(configured.join("private-marker"), "private").unwrap();
+        }
+    }
+}
 pub const SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 /// Upper bound on a freshly built daemon publishing its connection file.
 ///

@@ -594,6 +594,7 @@ async fn daemon_rig(program: Option<PathBuf>, extra_env: serde_json::Value) -> D
         .stdout(std::fs::File::create(path.join("daemon.stdout")).unwrap())
         .stderr(std::fs::File::create(path.join("daemon.stderr")).unwrap())
         .kill_on_drop(true);
+    common::isolate_child_homes(command.as_std_mut(), &path);
     common::set_test_child_umask(command.as_std_mut());
     let child = command.spawn().unwrap();
     let group = child.id().unwrap();

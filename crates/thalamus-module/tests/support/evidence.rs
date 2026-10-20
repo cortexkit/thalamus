@@ -8,10 +8,10 @@ static RUN: AtomicU64 = AtomicU64::new(0);
 
 /// The directory every run of this harness is created in. Everything under it belongs
 /// to this harness, which is what lets the startup sweep tell its own leftover daemons
-/// from anyone else's.
+/// from anyone else's. It sits under the system temp directory, never the operator's
+/// HOME, so a test run cannot write into the operator's application data.
 pub fn runs_root() -> PathBuf {
-    PathBuf::from(std::env::var_os("HOME").expect("HOME is required for durable test evidence"))
-        .join(".local/share/cortexkit/thalamus/verification/real-daemon")
+    std::env::temp_dir().join("thalamus-tests/real-daemon")
 }
 
 /// Create a fresh directory for one daemon run and keep it after the test, including
@@ -39,4 +39,35 @@ pub fn new_run_owned_by(label: &str, owner: u32) -> PathBuf {
     ));
     crate::common::create_private_dir_all(&root).expect("test evidence directory must be new");
     root
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn evidence_stays_in_private_scratch_not_operator_home() {
+        let home = PathBuf::from(std::env::var_os("HOME").expect("HOME"));
+        let scratch = std::env::temp_dir();
+        // A build runner may give the job a private HOME that holds its temp
+        // directory; only there may the scratch evidence root sit under HOME.
+        let home_holds_scratch = scratch.starts_with(&home);
+        let root = runs_root();
+        // Check the actual destination before creating it, so a regression cannot
+        // write into the operator's application data while testing the guard.
+        assert!(
+            root.starts_with(&scratch),
+            "test evidence would land outside private scratch: {}",
+            root.display()
+        );
+        assert!(
+            !root.starts_with(&home) || home_holds_scratch,
+            "test evidence would land under the operator HOME: {}",
+            root.display()
+        );
+        let run = new_run("scratch-location-proof");
+        assert!(run.starts_with(&root));
+        assert!(!run.starts_with(&home) || home_holds_scratch);
+        std::fs::write(run.join("evidence-marker"), "private").unwrap();
+    }
 }

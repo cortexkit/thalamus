@@ -289,6 +289,7 @@ async fn start_real_daemon_running(
         .env("SUBC_PORT", "0")
         .stdout(log)
         .stderr(Stdio::inherit());
+    common::isolate_child_homes(child.as_std_mut(), &rig);
     common::set_test_child_umask(child.as_std_mut());
     let child = child
         .kill_on_drop(true)

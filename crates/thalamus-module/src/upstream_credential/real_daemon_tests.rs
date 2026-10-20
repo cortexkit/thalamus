@@ -641,6 +641,7 @@ fn start_credential_daemon_with_codex(
         .env("SUBC_PORT", "0")
         .stdout(log.try_clone().unwrap())
         .stderr(log);
+    common::isolate_child_homes(&mut command, &rig);
     common::set_test_child_umask(&mut command);
     let child = command.spawn().unwrap();
     let group = child.id();
