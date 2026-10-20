@@ -142,6 +142,7 @@ struct FakeBus {
     notices: Mutex<Vec<AdvanceNotice>>,
     incoming: Mutex<VecDeque<Delivery>>,
     acks: Mutex<Vec<String>>,
+    receive_delay: Mutex<Option<Duration>>,
 }
 #[async_trait]
 impl Bus for FakeBus {
@@ -150,6 +151,11 @@ impl Bus for FakeBus {
         Ok(())
     }
     async fn receive(&self) -> Result<Option<Delivery>, String> {
+        // A real fetch waits for a message before returning empty.
+        let delay = *self.receive_delay.lock().unwrap();
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
         Ok(self.incoming.lock().unwrap().pop_front())
     }
     async fn ack(&self, receipt: &str) -> Result<(), String> {
@@ -936,4 +942,31 @@ async fn status_reports_the_last_setup_refusal_by_its_typed_codes() {
     assert!(rig.turn(HELLO).await.starts_with("HTTP/1.1 200"));
     let status = super::status::snapshot(&rig.mids, &rig.inner.step_stats).unwrap();
     assert!(status["last_setup_refusal"].is_null(), "{status}");
+}
+
+/// A provider reads the transcript only after an advance notice, and the model
+/// may call ctx_reduce on a tag it was just shown, so a turn's notice must go out
+/// at once, not after a view_ready fetch that is waiting for a message.
+#[tokio::test]
+async fn advance_notice_is_published_while_view_intake_waits() {
+    let rig = rig().await;
+    *rig.bus.receive_delay.lock().unwrap() = Some(Duration::from_secs(3));
+    assert!(rig.turn(HELLO).await.starts_with("HTTP/1.1 200"));
+    let published = || rig.bus.notices.lock().unwrap().len();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while published() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the first notice is published");
+    let before = published();
+    assert!(rig.turn(HELLO_NEXT).await.starts_with("HTTP/1.1 200"));
+    tokio::time::timeout(Duration::from_millis(200), async {
+        while published() == before {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the turn's notice is published without waiting for the intake fetch");
 }

@@ -417,6 +417,7 @@ impl Announce<'_> {
                 last_usage: None,
             })
             .map_err(|e| e.to_string())?;
+        self.lane.notice_wake.notify_one();
         self.lane.step_stats.view_events(&notice.events);
         Ok(())
     }

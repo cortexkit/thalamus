@@ -204,12 +204,18 @@ impl Bus for LiveBus {
         result
     }
     async fn receive(&self) -> Result<Option<Delivery>, String> {
-        let mut slot = self.connection.lock().await;
-        self.maintain(&mut slot).await?;
-        let connection = slot.as_ref().ok_or("bus_connect")?;
-        let account =
-            AccountNames::derive(&connection.credential.acct).map_err(|_| "bus_account")?;
-        let context = async_nats::jetstream::new(connection.nats.client());
+        // Hold the connection slot only to read the client. A fetch waits up to a
+        // second for a message, and a publish needs the same slot; holding it
+        // across the fetch would delay every advance notice behind the wait.
+        let (account, client) = {
+            let mut slot = self.connection.lock().await;
+            self.maintain(&mut slot).await?;
+            let connection = slot.as_ref().ok_or("bus_connect")?;
+            let account =
+                AccountNames::derive(&connection.credential.acct).map_err(|_| "bus_account")?;
+            (account, connection.nats.client())
+        };
+        let context = async_nats::jetstream::new(client);
         tracing::debug!(stream=%account.streams().event, durable=DURABLE, "binding provisioned compaction consumer");
         // Bind the durable by name only. A module credential may read its own
         // consumer (`$JS.API.CONSUMER.INFO.<stream>.<durable>`) but not the stream's

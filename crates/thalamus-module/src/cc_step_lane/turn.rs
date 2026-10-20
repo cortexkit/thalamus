@@ -597,6 +597,7 @@ fn advance(
         window: Some(input.geometry.usable_hard),
         last_usage: None,
     })?;
+    lane.notice_wake.notify_one();
     lane.step_stats.view_events(&notice.events);
     Ok(())
 }
@@ -1436,7 +1437,10 @@ async fn recover_branch_locked(lane: &LaneInner, runtime: &RuntimeSession) -> Re
         .binding
         .lock()
         .map_err(|_| "session binding poisoned")? = binding;
-    runtime.session.finish_branch().map_err(|e| e.to_string())
+    runtime.session.finish_branch().map_err(|e| e.to_string())?;
+    // Notices held back while the branch was pending can go out now.
+    lane.notice_wake.notify_one();
+    Ok(())
 }
 async fn recover_state_loss_locked(
     lane: &LaneInner,
@@ -1565,5 +1569,7 @@ async fn recover_state_loss_locked(
         .session
         .finish_state_loss(floors)
         .map_err(|e| e.to_string())?;
+    // Notices held back while recovery was pending can go out now.
+    lane.notice_wake.notify_one();
     Ok(())
 }

@@ -106,6 +106,8 @@ pub(crate) struct LaneInner {
     ttl_stats: Arc<TtlStats>,
     step_stats: Arc<StepStats>,
     message_cache: Mutex<message_cache::MessageCache>,
+    /// Woken when a turn records an advance notice, so the publisher sends it now.
+    notice_wake: Arc<tokio::sync::Notify>,
 }
 #[derive(Clone)]
 pub struct StepLane {
@@ -255,8 +257,13 @@ impl StepLane {
             ttl_stats: Arc::default(),
             step_stats: Arc::default(),
             message_cache: Mutex::default(),
+            notice_wake: Arc::default(),
         });
-        tokio::spawn(bus_worker(Arc::downgrade(&inner)));
+        tokio::spawn(bus_publisher(
+            Arc::downgrade(&inner),
+            inner.notice_wake.clone(),
+        ));
+        tokio::spawn(bus_intake(Arc::downgrade(&inner)));
         Ok(Self { inner })
     }
     pub fn with_descent(
@@ -371,8 +378,11 @@ impl BusHealth {
     }
 }
 
-async fn bus_worker(weak: Weak<LaneInner>) {
-    let mut intake = BusHealth::default();
+/// Publish recorded advance notices as soon as a turn records one. A provider
+/// reads the transcript only after a notice, and the model may call a tool on a
+/// tag it was just shown, so the notice must not wait behind a view_ready fetch.
+/// A failed publish is retried on a one-second period, from the durable outbox.
+async fn bus_publisher(weak: Weak<LaneInner>, wake: Arc<tokio::sync::Notify>) {
     let mut publish = BusHealth::default();
     loop {
         let Some(lane) = weak.upgrade() else {
@@ -403,6 +413,21 @@ async fn bus_worker(weak: Weak<LaneInner>) {
                 Err(error) => publish.failed("advance_notice_publish", &error.to_string()),
             }
         }
+        drop(lane);
+        tokio::select! {
+            _ = wake.notified() => {}
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+        }
+    }
+}
+
+/// Fetch view_ready deliveries from the provisioned durable and intake them.
+async fn bus_intake(weak: Weak<LaneInner>) {
+    let mut intake = BusHealth::default();
+    loop {
+        let Some(lane) = weak.upgrade() else {
+            return;
+        };
         let delivery = match lane.bus.receive().await {
             Ok(delivery) => {
                 intake.ok("view_ready_intake");
