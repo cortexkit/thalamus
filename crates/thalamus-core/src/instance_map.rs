@@ -54,16 +54,18 @@ pub const TOOL_USE_RECORD_CAP: usize = 100_000;
 /// longer value is never recorded, so asking about one is answered at once.
 pub const MAX_TOOL_USE_ID_LEN: usize = 256;
 
-/// A resolved instance entry: the conversation key and lineage epoch that the
-/// instance's PARENT traffic binds under, plus its latest parent refresh time.
+/// A resolved instance entry: the native session the instance's PARENT traffic runs
+/// under (Claude Code's session id, the same string Setup establishes), the lineage
+/// epoch it was published at, and its latest parent refresh time. The session is never
+/// a lineage key: a `/clear` moves the lineage epoch, not the native session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstanceEntry {
-    pub conversation_key: String,
+    pub session: String,
     pub epoch: u64,
     pub last_traffic_ms: i64,
 }
 
-/// A cloneable handle to the instance-token → conversation-key map.
+/// A cloneable handle to the instance-token → native-session map.
 #[derive(Debug, Clone, Default)]
 pub struct InstanceMap {
     inner: Arc<Mutex<HashMap<String, InstanceEntry>>>,
@@ -384,17 +386,11 @@ impl InstanceMap {
     }
 
     /// Upsert the mapping for a PARENT request: `instance_token` now resolves to
-    /// `conversation_key` (the parent's current-epoch key), refreshing the traffic
-    /// timestamp. A lower lineage epoch is ignored so a late pre-clear publisher
-    /// cannot regress a token to an abandoned key. Called ONLY for parent
-    /// (agent-id-absent) requests, so a subagent never overwrites the parent's entry.
-    pub fn upsert_parent(
-        &self,
-        instance_token: &str,
-        conversation_key: &str,
-        epoch: u64,
-        now_ms: i64,
-    ) {
+    /// `session` (the parent's native session), refreshing the traffic timestamp. A
+    /// lower lineage epoch is ignored so a late pre-clear publisher cannot regress the
+    /// entry. Called ONLY for parent (agent-id-absent) requests, so a subagent never
+    /// overwrites the parent's entry.
+    pub fn upsert_parent(&self, instance_token: &str, session: &str, epoch: u64, now_ms: i64) {
         // MidStore's resolve-publish mutex is the outer lock. This map lock is a
         // leaf acquired only after the connection mutex is released: local
         // compare/insert/cap work only, with no await, callback, or MidStore call.
@@ -408,7 +404,7 @@ impl InstanceMap {
         entries.insert(
             instance_token.to_string(),
             InstanceEntry {
-                conversation_key: conversation_key.to_string(),
+                session: session.to_string(),
                 epoch,
                 last_traffic_ms: now_ms,
             },
@@ -511,7 +507,7 @@ mod tests {
         assert!(map.inner.is_poisoned(), "the lock was not left poisoned");
 
         assert_eq!(
-            map.resolve("token").map(|e| e.conversation_key),
+            map.resolve("token").map(|e| e.session),
             Some("session".to_string()),
             "the mapping became unresolvable, which callers read as an unknown instance"
         );
@@ -538,7 +534,7 @@ mod tests {
         assert_eq!(
             m.resolve("tok-1"),
             Some(InstanceEntry {
-                conversation_key: "sid".to_string(),
+                session: "sid".to_string(),
                 epoch: 0,
                 last_traffic_ms: 1000,
             })
@@ -548,14 +544,14 @@ mod tests {
     }
 
     #[test]
-    fn parent_refresh_updates_key_and_timestamp() {
-        // A /clear bumps the epoch → the parent's next request upserts the NEW key,
-        // and session.resolve then returns the current lineage, not the stale one.
+    fn parent_refresh_updates_epoch_and_timestamp() {
+        // A /clear bumps the lineage epoch; the parent's next request refreshes the
+        // entry, which still names the same native session.
         let m = InstanceMap::new();
         m.upsert_parent("tok-1", "sid", 0, 1000);
-        m.upsert_parent("tok-1", "sid\u{241f}1783420000000", 1, 2000);
+        m.upsert_parent("tok-1", "sid", 1, 2000);
         let e = m.resolve("tok-1").unwrap();
-        assert_eq!(e.conversation_key, "sid\u{241f}1783420000000");
+        assert_eq!(e.session, "sid");
         assert_eq!(e.epoch, 1);
         assert_eq!(e.last_traffic_ms, 2000);
     }
@@ -563,11 +559,11 @@ mod tests {
     #[test]
     fn late_older_epoch_cannot_regress_a_cleared_lineage() {
         let map = InstanceMap::new();
-        map.upsert_parent("tok", "session\u{241f}new", 1, 200);
-        map.upsert_parent("tok", "session", 0, 300);
+        map.upsert_parent("tok", "session", 1, 200);
+        map.upsert_parent("tok", "stale-session", 0, 300);
 
         let entry = map.resolve("tok").unwrap();
-        assert_eq!(entry.conversation_key, "session\u{241f}new");
+        assert_eq!(entry.session, "session");
         assert_eq!(entry.epoch, 1);
         assert_eq!(entry.last_traffic_ms, 200);
     }
@@ -576,10 +572,10 @@ mod tests {
     fn genuinely_higher_clear_epoch_updates_the_mapping() {
         let map = InstanceMap::new();
         map.upsert_parent("tok", "session", 0, 100);
-        map.upsert_parent("tok", "session\u{241f}new", 2, 200);
+        map.upsert_parent("tok", "session", 2, 200);
 
         let entry = map.resolve("tok").unwrap();
-        assert_eq!(entry.conversation_key, "session\u{241f}new");
+        assert_eq!(entry.session, "session");
         assert_eq!(entry.epoch, 2);
         assert_eq!(entry.last_traffic_ms, 200);
     }

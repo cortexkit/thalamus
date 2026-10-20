@@ -8814,3 +8814,18 @@ expect_red = ["attach_check::tests::tool_provider_admission_requires_the_compact
 select = "expected"
 timeout_s = 600
 build_timeout_s = 1800
+
+[[control]]
+id = "instance-resolve-names-the-native-session"
+guards = "The legacy session.resolve answers the parent's native session; a lineage epoch change (a /clear) never renames it to the epoch-suffixed conversation key."
+file = "crates/thalamus-core/src/mid/store.rs"
+old = 'map.upsert_parent(token, session_id, resolved.epoch, now_ms);'
+new = 'map.upsert_parent(token, &resolved.conversation_key, resolved.epoch, now_ms); /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-core/src/mid/store.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["mid::store::tests::resumed_old_request_re_resolves_before_atomic_instance_publish"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800

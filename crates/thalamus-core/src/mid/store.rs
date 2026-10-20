@@ -521,8 +521,10 @@ impl MidStore {
             if let Some((map, token)) = instance_publish {
                 // `with_conn_fenced` committed before returning above. Publish only its
                 // committed result while the outer resolve lock still excludes later
-                // resolve/commit/publish sequences.
-                map.upsert_parent(token, &resolved.conversation_key, resolved.epoch, now_ms);
+                // resolve/commit/publish sequences. The published name is the parent's
+                // native session, which a lineage epoch never renames; the epoch only
+                // orders publications.
+                map.upsert_parent(token, session_id, resolved.epoch, now_ms);
             }
         }
         drop(resolve_guard);
@@ -1381,7 +1383,7 @@ mod tests {
         let claimed = commands.claim("cmd", 12).unwrap().unwrap();
         assert_eq!(claimed.scope_key, resolved.conversation_key);
         let published = instances.resolve("token").unwrap();
-        assert_eq!(published.conversation_key, resolved.conversation_key);
+        assert_eq!(published.session, "session");
         assert_eq!(published.epoch, resolved.epoch);
         assert_eq!(claimed.project_root, "/tmp");
         assert_eq!(claimed.harness, "claude-code");
@@ -1451,12 +1453,7 @@ mod tests {
 
         // Reproduce the old completion-order bug directly: a delayed stale publish
         // runs after the newer publish. The live-entry monotonic belt rejects it.
-        instances.upsert_parent(
-            "token",
-            &stale_snapshot.conversation_key,
-            stale_snapshot.epoch,
-            201,
-        );
+        instances.upsert_parent("token", "session", stale_snapshot.epoch, 201);
         assert_eq!(instances.resolve("token").unwrap().epoch, newer.epoch);
 
         // Even after primary-map eviction removes that belt, the resumed operation
@@ -1477,7 +1474,10 @@ mod tests {
         assert!(resumed.epoch >= newer.epoch);
         assert!(resumed.epoch > stale_snapshot.epoch);
         assert_eq!(published.epoch, resumed.epoch);
-        assert_eq!(published.conversation_key, resumed.conversation_key);
+        assert_eq!(
+            published.session, "session",
+            "a lineage switch does not rename the native session"
+        );
     }
 
     #[test]

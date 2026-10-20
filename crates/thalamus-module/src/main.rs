@@ -114,7 +114,8 @@ const INSTANCE_IDLE_TTL_MS: i64 = 30 * 60 * 1000;
 /// The `session.resolve` management op. Without `tool_use_id`: `{ instance_token } →
 /// { session_id, last_traffic_ms } | { session_id: null }`, resolving a per-launch
 /// instance token (carried on CC traffic as `x-ck-instance`) to the human's active PARENT
-/// conversation key, so magic-context's `ctx_*` tool handlers can scope to the live
+/// native session (Claude Code's session id, the one Setup establishes; a `/clear`
+/// never renames it), so magic-context's `ctx_*` tool handlers can scope to the live
 /// conversation. With `tool_use_id`: `{ session } | { unresolved: true, reason }`,
 /// naming the conversation (head or subagent) whose response asked for that tool call.
 /// Exact-match, read-only.
@@ -2471,7 +2472,7 @@ fn resolve_session(
 
     Ok(match resolved {
         Some(entry) => json!({
-            "session_id": entry.conversation_key,
+            "session_id": entry.session,
             "last_traffic_ms": entry.last_traffic_ms,
         }),
         // Unknown token (or no instance map at all) → explicit null, never a guess.
@@ -3998,14 +3999,15 @@ mod tests {
     }
 
     #[test]
-    fn session_resolve_returns_parent_key_for_known_token() {
+    fn session_resolve_returns_parent_session_for_known_token() {
         let map = InstanceMap::new();
-        // A parent request under instance "tok-1" resolved to conversation key "sid".
-        map.upsert_parent("tok-1", "sid\u{241f}1783420000000", 1, 4242);
+        // A parent request under instance "tok-1" ran as native session "sid", at
+        // lineage epoch 1 (after a clear).
+        map.upsert_parent("tok-1", "sid", 1, 4242);
         let status = status_with_instances(Some(map));
 
         let out = resolve_session(&status, &json!({ "instance_token": "tok-1" })).unwrap();
-        assert_eq!(out["session_id"], "sid\u{241f}1783420000000");
+        assert_eq!(out["session_id"], "sid");
         assert_eq!(out["last_traffic_ms"], 4242);
     }
 
