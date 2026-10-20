@@ -46,8 +46,30 @@ impl Transport for FakeMc {
                 detail: None,
             }));
         }
-        let p = &op["params"];
-        let value = match op["method"].as_str().unwrap() {
+        // Each role keeps its own envelope: tool-provider ops are named requests,
+        // `{name, arguments}`, and compaction-provider ops are `{method, params}`.
+        // A provider routes on the member its role defines, so an op in the other
+        // role's envelope is a request it does not recognize.
+        let (name, p) = match (op.get("name"), op.get("method")) {
+            (Some(name), None) => {
+                let name = name.as_str().unwrap();
+                assert_eq!(
+                    name, "tool.catalog",
+                    "only tool-provider ops are named requests"
+                );
+                (name, &op["arguments"])
+            }
+            (None, Some(method)) => {
+                let method = method.as_str().unwrap();
+                assert_ne!(
+                    method, "tool.catalog",
+                    "tool.catalog must be a named request"
+                );
+                (method, &op["params"])
+            }
+            _ => panic!("unrecognized request shape: {op}"),
+        };
+        let value = match name {
             "role.describe" => {
                 json!({"majors":[{"version":"compaction-provider/v1","ops":["role.describe","compaction.setup","view.get","compaction.ride"]}],"implementation_version":"fake-async","capabilities":[],"serializer_profiles":["anthropic-messages"]})
             }
@@ -55,6 +77,18 @@ impl Transport for FakeMc {
                 use cortexkit_role_tool_provider::catalog::{
                     composition_digest, system_text_digest,
                 };
+                // Absent means the default preset, and a text item must name the
+                // tool item's preset, as Magic Context requires.
+                let preset = p["preset"].as_str().unwrap_or("head");
+                if let Some(text) = p["system_text"]["preset"].as_str() {
+                    if text != preset {
+                        return Err(CallError::Module(subc_protocol::ErrorBody {
+                            code: "invalid_request".into(),
+                            message: "system_text.preset differs from the tool item's".into(),
+                            detail: None,
+                        }));
+                    }
+                }
                 let mut answer = json!({"generation":"1","catalog_digest":"catalog","tools":[{"name":"context_read","input_schema":{"type":"object"},"schema_digest":"a".repeat(64),"semantics":1,"capabilities":[]}]});
                 if p.get("system_text").is_some() {
                     let digest = composition_digest(&p["composition"]).unwrap();
@@ -178,7 +212,7 @@ async fn setup_and_guidance_are_frozen_and_tags_replay_exactly() {
     assert_eq!(
         calls
             .iter()
-            .filter(|op| op["method"] == "tool.catalog")
+            .filter(|op| op["name"] == "tool.catalog")
             .count(),
         2
     );
@@ -466,17 +500,27 @@ async fn worker_guidance_uses_native_model_and_plain_catalog_names() {
     let calls = rig.mc.calls.lock().unwrap();
     let request = calls
         .iter()
-        .find(|op| op["method"] == "tool.catalog" && op["params"].get("system_text").is_some())
+        .find(|op| op["name"] == "tool.catalog" && op["arguments"].get("system_text").is_some())
         .unwrap();
-    assert_eq!(request["params"]["system_text"]["preset"], "worker");
+    assert_eq!(request["arguments"]["system_text"]["preset"], "worker");
+    assert_eq!(request["arguments"]["preset"], "worker");
     assert_eq!(
-        request["params"]["system_text"]["params"],
+        request["arguments"]["system_text"]["params"],
         json!({"model":"claude-sonnet-5"})
     );
     assert_eq!(
-        request["params"]["composition"]["providers"][0]["tools"][0]["name"],
+        request["arguments"]["composition"]["providers"][0]["tools"][0]["name"],
         "context_read"
     );
+    assert_eq!(
+        request["arguments"]["composition"]["compaction"],
+        json!({"provider": rig.inner.module_id})
+    );
+    let preflight = calls
+        .iter()
+        .find(|op| op["name"] == "tool.catalog" && op["arguments"].get("system_text").is_none())
+        .unwrap();
+    assert_eq!(preflight["arguments"]["preset"], "worker");
     let setup = calls
         .iter()
         .find(|op| op["method"] == "compaction.setup")

@@ -325,8 +325,17 @@ impl Session {
         if let Some(json) = stored.filter(|_| !refresh) {
             return serde_json::from_str(&json).map_err(|e| Error(e.to_string()));
         }
+        // One preset for both fetches and for both items of the second. A provider
+        // serves each preset its own tools, so a preflight under another preset lists
+        // tools the composed request does not serve, and a text item whose preset
+        // differs from the tool item's (absent means the provider's default) is refused.
+        let preset = if worker {
+            WORKER_GUIDANCE_PRESET
+        } else {
+            HEAD_GUIDANCE_PRESET
+        };
         let offered = provider
-            .catalog(&CatalogRequest::new(serde_json::Map::new()).with_preset(HEAD_GUIDANCE_PRESET))
+            .catalog(&CatalogRequest::new(serde_json::Map::new()).with_preset(preset))
             .await
             .map_err(|e| Error(format!("guidance_unavailable: {e}")))?;
         let mut names: Vec<String> = offered.tools.iter().map(|t| t.name.clone()).collect();
@@ -341,18 +350,18 @@ impl Session {
             .iter()
             .map(|t| serde_json::json!({"name":t.name,"capabilities":t.capabilities}))
             .collect();
-        let composition: serde_json::Map<String,serde_json::Value> = serde_json::from_value(serde_json::json!({"providers":[{"provider":module,"tools":tools}],"step_transform_items":[]})).map_err(|e| Error(e.to_string()))?;
+        // The provider this gateway sets up compaction with is the session's
+        // compaction provider, and the composition says so: a provider serves its
+        // compacting tools (such as ctx_reduce) and text only to a composition that
+        // names it under `compaction`.
+        let composition: serde_json::Map<String,serde_json::Value> = serde_json::from_value(serde_json::json!({"compaction":{"provider":module},"providers":[{"provider":module,"tools":tools}],"step_transform_items":[]})).map_err(|e| Error(e.to_string()))?;
         let expected = composition_digest(&serde_json::Value::Object(composition.clone()))
             .map_err(|e| Error(e.to_string()))?;
         let request = CatalogRequest::new(serde_json::Map::new())
+            .with_preset(preset)
             .with_composition(composition.clone())
             .with_system_text(SystemTextItem {
-                preset: if worker {
-                    WORKER_GUIDANCE_PRESET
-                } else {
-                    HEAD_GUIDANCE_PRESET
-                }
-                .into(),
+                preset: preset.into(),
                 params: serde_json::from_value(if worker {
                     serde_json::json!({"model":model})
                 } else {

@@ -679,7 +679,18 @@ impl ModuleHandler for MockTransform {
                 .unwrap(),
             );
         }
-        if let Some(method) = req.get("method").and_then(|method| method.as_str()) {
+        // Role ops keep their role's envelope: `tool.catalog` is a named request,
+        // `{name, arguments}`, and compaction-provider ops are `{method, params}`.
+        if req["name"] == cortexkit_role_tool_provider::ops::TOOL_CATALOG {
+            if let Some(answer) = self.role_answer("tool.catalog", &req["arguments"]) {
+                return HandlerOutcome::Response(serde_json::to_vec(&answer).unwrap());
+            }
+        }
+        if let Some(method) = req
+            .get("method")
+            .and_then(|method| method.as_str())
+            .filter(|method| *method != cortexkit_role_tool_provider::ops::TOOL_CATALOG)
+        {
             if let Some(answer) = self.role_answer(method, &req["params"]) {
                 return HandlerOutcome::Response(serde_json::to_vec(&answer).unwrap());
             }

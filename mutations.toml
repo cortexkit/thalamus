@@ -8707,3 +8707,66 @@ expect_red = ["runner_read::tests::admission_tags_are_read_and_resolved_from_the
 select = "expected"
 timeout_s = 600
 build_timeout_s = 1800
+
+[[control]]
+id = "cc-async-catalog-is-a-named-request"
+guards = "tool.catalog goes to the provider as a tool-provider named request {name, arguments}; as {method, params} Magic Context answers unrecognized_request_shape and every turn is refused."
+file = "crates/thalamus-module/src/async_compaction/provider.rs"
+old = '''            "name": cortexkit_role_tool_provider::ops::TOOL_CATALOG,
+            "arguments": request,'''
+new = '''            "method": cortexkit_role_tool_provider::ops::TOOL_CATALOG, /* NON-VACUITY BREAK */
+            "params": request,'''
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::worker_guidance_uses_native_model_and_plain_catalog_names"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-async-catalog-text-and-tools-share-a-preset"
+guards = "The composed catalog request names the same preset for its tool item as for its text item; an absent tool preset defaults to head and a worker's request is refused."
+file = "crates/thalamus-module/src/async_compaction/session.rs"
+old = '''            .with_preset(preset)
+            .with_composition(composition.clone())'''
+new = '''            .with_composition(composition.clone()) /* NON-VACUITY BREAK */'''
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::worker_guidance_uses_native_model_and_plain_catalog_names"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-async-catalog-preflight-uses-the-session-preset"
+guards = "A worker's preflight asks for the worker preset, so the composition lists the tools the composed request serves."
+file = "crates/thalamus-module/src/async_compaction/session.rs"
+old = '.catalog(&CatalogRequest::new(serde_json::Map::new()).with_preset(preset))'
+new = '.catalog(&CatalogRequest::new(serde_json::Map::new()).with_preset(HEAD_GUIDANCE_PRESET)) /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::worker_guidance_uses_native_model_and_plain_catalog_names"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-async-composition-declares-compaction"
+guards = "The catalog composition names the compaction provider, so the provider serves its compacting tools and text."
+file = "crates/thalamus-module/src/async_compaction/session.rs"
+old = '"compaction":{"provider":module},'
+new = '/* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::worker_guidance_uses_native_model_and_plain_catalog_names"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800

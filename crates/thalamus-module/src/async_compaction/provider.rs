@@ -63,6 +63,7 @@ impl RoleClient {
             bind: BindIdentity::new(project, "runner", session),
         }
     }
+    /// A compaction-provider op: `{method, params}` (`OpRequest`).
     async fn raw<T: Serialize>(
         &self,
         method: &str,
@@ -71,6 +72,9 @@ impl RoleClient {
     ) -> Result<Vec<u8>, String> {
         let body = serde_json::to_vec(&contract::OpRequest::new(method, params))
             .map_err(|_| "compaction_encode")?;
+        self.send(method, body, budget).await
+    }
+    async fn send(&self, method: &str, body: Vec<u8>, budget: Duration) -> Result<Vec<u8>, String> {
         if body.len() > MAX_ROLE_BODY_BYTES {
             return Err("compaction_request_too_large".into());
         }
@@ -100,6 +104,7 @@ impl RoleClient {
         let wire = match reply {
             Ok(wire) => wire,
             Err(CallError::Module(error)) if error.code == "invalid_params" => {
+                log_refusal(method, &error);
                 if error
                     .detail
                     .as_ref()
@@ -110,8 +115,14 @@ impl RoleClient {
                 }
                 return Err(format!("invalid_params: {}", error.message));
             }
-            Err(CallError::Module(error)) => return Err(error.code),
-            Err(_) => return Err("compaction_unavailable".into()),
+            Err(CallError::Module(error)) => {
+                log_refusal(method, &error);
+                return Err(error.code);
+            }
+            Err(error) => {
+                tracing::warn!(method, %error, "compaction provider call failed");
+                return Err("compaction_unavailable".into());
+            }
         };
         if wire.len() > MAX_ROLE_BODY_BYTES {
             return Err("compaction_reply_too_large".into());
@@ -127,12 +138,31 @@ impl RoleClient {
         serde_json::from_slice(&self.raw(method, params, budget).await?)
             .map_err(|_| "compaction_invalid_reply".into())
     }
+    /// `tool.catalog` belongs to the tool-provider role, whose ops are named
+    /// requests on the tool route, `{name, arguments}`, exactly like a tool call.
+    /// Sent as `{method, params}`, a provider that follows that contract finds no
+    /// op it knows and refuses the request as an unrecognized shape.
     pub async fn catalog(
         &self,
         request: &cortexkit_role_tool_provider::catalog::CatalogRequest,
     ) -> Result<cortexkit_role_tool_provider::catalog::CatalogAnswer, String> {
-        self.rpc("tool.catalog", request, Duration::from_secs(5))
-            .await
+        let body = serde_json::to_vec(&serde_json::json!({
+            "name": cortexkit_role_tool_provider::ops::TOOL_CATALOG,
+            "arguments": request,
+        }))
+        .map_err(|_| "compaction_encode")?;
+        // A catalog request holds presets, params, the composition (provider and
+        // tool names) and the text item's settings, never conversation content, so
+        // its exact bytes can be logged to diagnose a provider's answer.
+        tracing::debug!(request = %String::from_utf8_lossy(&body), "tool.catalog request");
+        let wire = self
+            .send(
+                cortexkit_role_tool_provider::ops::TOOL_CATALOG,
+                body,
+                Duration::from_secs(5),
+            )
+            .await?;
+        serde_json::from_slice(&wire).map_err(|_| "compaction_invalid_reply".into())
     }
 }
 #[async_trait]
@@ -167,8 +197,23 @@ impl RideCall for RoleClient {
             Duration::from_millis(request.deadline_ms),
         )
         .await
-        .map_err(|_| ())
+        .map_err(|reason| {
+            tracing::warn!(%reason, "compaction ride failed");
+        })
     }
+}
+
+/// A provider's refusal reaches the turn as its code (plus the message for
+/// `invalid_params`). The full message and detail, which say what the provider
+/// could not read, go to the log so the refusal can be traced to its request.
+fn log_refusal(method: &str, error: &subc_protocol::ErrorBody) {
+    tracing::warn!(
+        method,
+        code = %error.code,
+        message = %error.message,
+        detail = ?error.detail,
+        "compaction provider refused the request"
+    );
 }
 
 #[cfg(test)]

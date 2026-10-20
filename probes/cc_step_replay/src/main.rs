@@ -90,7 +90,8 @@ async fn main() {
                 epoch: epoch as u32,
             };
             let request = if args[1] == "guidance" {
-                json!({"method":"tool.catalog", "params":{"preset":"head","params":{}}})
+                // tool.catalog is a tool-provider op: a named request, like a tool call.
+                json!({"name":"tool.catalog", "arguments":{"preset":"head","params":{}}})
             } else {
                 json!({"method":"role.describe"})
             };

@@ -12,8 +12,23 @@ struct Provider(PathBuf);
 impl ModuleHandler for Provider {
     async fn handle(&self, _: RequestCtx, bytes: Vec<u8>) -> HandlerOutcome {
         let op: Value = serde_json::from_slice(&bytes).unwrap();
-        let p = &op["params"];
-        let answer = match op["method"].as_str().unwrap_or("") {
+        // Each role keeps its envelope, as a provider following both contracts
+        // routes them: tool-provider ops are named requests `{name, arguments}`,
+        // compaction-provider ops are `{method, params}`. A `tool.catalog` sent as
+        // a method is refused here the way Magic Context refuses it.
+        let (name, p) = match (op.get("name"), op.get("method")) {
+            (Some(name), None) if name == "tool.catalog" => ("tool.catalog", &op["arguments"]),
+            (None, Some(method)) if method != "tool.catalog" => {
+                (method.as_str().unwrap_or(""), &op["params"])
+            }
+            _ => {
+                return HandlerOutcome::Error {
+                    code: "unrecognized_request_shape".into(),
+                    message: format!("no op in this role's envelope: {op}"),
+                }
+            }
+        };
+        let answer = match name {
             "role.describe" => {
                 json!({"majors":[{"version":"compaction-provider/v1","ops":contract::REQUIRED_OPS}],"implementation_version":"fake-0.3.1","capabilities":[],"serializer_profiles":["anthropic-messages"]})
             }
