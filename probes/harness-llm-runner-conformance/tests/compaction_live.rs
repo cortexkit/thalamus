@@ -14,6 +14,8 @@
 #[path = "support/crash.rs"]
 #[allow(dead_code)]
 mod crash;
+#[path = "support/mc_historian.rs"]
+mod mc_historian;
 #[path = "support/mc_model.rs"]
 mod mc_model;
 #[path = "support/mc_rig.rs"]

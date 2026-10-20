@@ -5,6 +5,10 @@
 //! carried, so the probe can check what the model actually saw (a provider's
 //! replacement text, or that no request was larger than the window). On request it
 //! answers the next call with a provider's "prompt too long" refusal instead.
+//!
+//! A request whose last user message is Magic Context's historian prompt is answered
+//! with the scripted historian's compartment (`mc_historian`), so Magic Context can
+//! fold the session without a real historian model.
 use serde_json::{json, Value};
 use std::{
     sync::{
@@ -24,6 +28,11 @@ pub struct Seen {
     pub input_tokens: u64,
     /// Whether the model refused it as too long.
     pub overflowed: bool,
+    /// The request's `model` member: which configured model OpenCode called.
+    pub model: String,
+    /// The chunk, when the request was Magic Context's historian prompt and the
+    /// model answered it with the scripted compartment.
+    pub historian: Option<super::mc_historian::Chunk>,
 }
 
 #[derive(Default)]
@@ -103,6 +112,26 @@ fn reply_text(message_count: usize) -> String {
     format!("Acknowledged; I read {message_count} messages.")
 }
 
+/// The text of the request's last user message: a plain string, or its text parts
+/// joined, as OpenCode's openai-compatible provider sends either.
+fn last_user_text(messages: &Value) -> String {
+    let Some(message) = messages
+        .as_array()
+        .and_then(|all| all.iter().rev().find(|m| m["role"] == "user"))
+    else {
+        return String::new();
+    };
+    match &message["content"] {
+        Value::String(text) => text.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|p| p["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
 fn serve(mut request: tiny_http::Request, shared: Shared) {
     let mut bytes = Vec::new();
     let _ = request.as_reader().read_to_end(&mut bytes);
@@ -111,6 +140,8 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
     let message_count = messages.as_array().map_or(0, Vec::len);
     let serialized = messages.to_string();
     let input_tokens = tokens(serialized.len());
+    let prompt = last_user_text(&messages);
+    let historian = super::mc_historian::parse(&prompt);
     let (status, payload, content_type) = {
         let mut state = shared.lock().unwrap();
         let over_window = state.window.is_some_and(|window| input_tokens > window);
@@ -127,6 +158,8 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
             message_count,
             input_tokens,
             overflowed: refusal.is_some(),
+            model: body["model"].as_str().unwrap_or_default().to_owned(),
+            historian: historian.filter(|_| refusal.is_none()),
         });
         match refusal {
             Some(text) => (
@@ -135,7 +168,8 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
                 "application/json",
             ),
             None => {
-                let text = reply_text(message_count);
+                let text = super::mc_historian::response(&prompt)
+                    .unwrap_or_else(|| reply_text(message_count));
                 let output_tokens = tokens(text.len());
                 let mut payload = String::new();
                 for chunk in [
@@ -185,5 +219,52 @@ fn usage_is_four_bytes_per_token_and_an_over_window_request_is_refused() {
     assert_eq!(
         seen.iter().map(|s| s.overflowed).collect::<Vec<_>>(),
         [false, true, true]
+    );
+}
+
+#[test]
+fn a_historian_prompt_is_answered_with_the_scripted_compartment() {
+    use std::io::{Read, Write};
+    let model = Model::start(100_000);
+    let post = |body: Value| {
+        let mut stream = std::net::TcpStream::connect(&model.address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let body = body.to_string();
+        write!(stream, "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        response
+    };
+    let prompt = include_str!("historian_pairs/pair-3.prompt.txt");
+    let expected = include_str!("historian_pairs/pair-3.response.xml");
+    // OpenCode sends the user message as text parts; the system prompt is ignored.
+    let answer = post(json!({"model": "historian", "stream": true, "messages": [
+        {"role": "system", "content": "# Historian"},
+        {"role": "user", "content": [{"type": "text", "text": prompt}]},
+    ]}));
+    let streamed = answer
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter_map(|c| {
+            c["choices"][0]["delta"]["content"]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .collect::<String>();
+    assert_eq!(streamed, expected);
+    // An ordinary turn still gets the acknowledgement.
+    let ordinary = post(json!({"model": "fake", "stream": true, "messages": [
+        {"role": "user", "content": "hello"},
+    ]}));
+    assert!(ordinary.contains("Acknowledged; I read 1 messages."));
+    let seen = model.seen();
+    assert_eq!(
+        seen.iter()
+            .map(|s| (s.model.as_str(), s.historian.map(|c| (c.start, c.end))))
+            .collect::<Vec<_>>(),
+        [("historian", Some((9, 13))), ("fake", None)]
     );
 }
