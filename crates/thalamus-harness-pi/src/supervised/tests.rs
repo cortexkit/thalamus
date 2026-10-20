@@ -219,9 +219,23 @@ async fn binding_precedes_external_actions_and_private_launch_is_isolated() {
         "_",
         "LC_CTYPE",
     ];
+    // The fake host runs under /usr/bin/python3. On macOS that is the Command Line Tools
+    // shim, which adds these keys to its own environment before the fake records it; the
+    // launch never sets them, so they say nothing about what the module passed.
+    let interpreter_added: &[&str] = if cfg!(target_os = "macos") {
+        &[
+            "CPATH",
+            "LIBRARY_PATH",
+            "MANPATH",
+            "SDKROOT",
+            "__CF_USER_TEXT_ENCODING",
+        ]
+    } else {
+        &[]
+    };
     for key in env.keys() {
         assert!(
-            allowed.contains(&key.as_str()),
+            allowed.contains(&key.as_str()) || interpreter_added.contains(&key.as_str()),
             "inherited environment: {key}"
         );
     }
