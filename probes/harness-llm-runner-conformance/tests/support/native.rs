@@ -12,6 +12,7 @@ pub fn session(root: &Path, name: &str) -> Result<Value, HarnessError> {
         identity: subc_protocol::BindIdentity::new(root.join("project"), "opencode", name),
         principal: None,
         stamp: None,
+        role_versions: None,
     };
     let conn = Connection::open_with_flags(
         root.join("data/cortexkit/thalamus-harness/store.db"),
@@ -21,7 +22,7 @@ pub fn session(root: &Path, name: &str) -> Result<Value, HarnessError> {
     let record: String = conn
         .query_row(
             "SELECT record FROM harness_runner_session WHERE session_ref=?1",
-            [binding.session_ref()],
+            [binding.session_ref().map_err(|r| error(r.message))?],
             |r| r.get(0),
         )
         .map_err(error)?;

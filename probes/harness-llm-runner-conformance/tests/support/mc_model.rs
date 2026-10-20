@@ -1,0 +1,189 @@
+//! A loopback OpenAI-compatible model for the live compaction probe. It answers every
+//! chat request with a short scripted reply, streamed the way OpenCode's
+//! openai-compatible provider reads it, and reports usage the way a real provider
+//! would: about four bytes of request per input token. It records what each request
+//! carried, so the probe can check what the model actually saw (a provider's
+//! replacement text, or that no request was larger than the window). On request it
+//! answers the next call with a provider's "prompt too long" refusal instead.
+use serde_json::{json, Value};
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
+};
+
+/// One request the model received.
+#[derive(Clone, Debug)]
+pub struct Seen {
+    /// The request's `messages` array, serialized: what the model was asked to read.
+    pub messages: String,
+    pub message_count: usize,
+    /// The input tokens the model reported for it.
+    pub input_tokens: u64,
+    /// Whether the model refused it as too long.
+    pub overflowed: bool,
+}
+
+#[derive(Default)]
+pub struct State {
+    pub seen: Vec<Seen>,
+    /// When set, the next request is refused with this provider text and HTTP 400.
+    pub overflow_next: Option<String>,
+    /// The context window the model enforces, in its own token measure. A request
+    /// above it is refused as too long, as a real provider would.
+    pub window: Option<u64>,
+}
+
+pub type Shared = Arc<Mutex<State>>;
+
+/// About four bytes per token, rounded up, as providers' tokenizers average on
+/// English text.
+pub fn tokens(bytes: usize) -> u64 {
+    (bytes as u64).div_ceil(4)
+}
+
+pub struct Model {
+    pub address: String,
+    pub shared: Shared,
+    server: Arc<tiny_http::Server>,
+    stopped: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Model {
+    pub fn start(window: u64) -> Self {
+        let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
+        let address = server.server_addr().to_ip().unwrap().to_string();
+        // Port 9999 belongs to the operator's own OpenCode server.
+        assert_ne!(address.rsplit(':').next().unwrap(), "9999");
+        let shared: Shared = Arc::new(Mutex::new(State {
+            window: Some(window),
+            ..State::default()
+        }));
+        let (copy, state) = (server.clone(), shared.clone());
+        let stopped = Arc::new(AtomicBool::new(false));
+        let done = stopped.clone();
+        let thread = std::thread::spawn(move || {
+            while !done.load(Ordering::SeqCst) {
+                if let Ok(Some(request)) = copy.recv_timeout(Duration::from_millis(100)) {
+                    let state = state.clone();
+                    std::thread::spawn(move || serve(request, state));
+                }
+            }
+        });
+        Self {
+            address,
+            shared,
+            server,
+            stopped,
+            thread: Some(thread),
+        }
+    }
+
+    pub fn seen(&self) -> Vec<Seen> {
+        self.shared.lock().unwrap().seen.clone()
+    }
+}
+
+impl Drop for Model {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        self.server.unblock();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// The reply text for a request: a short acknowledgement naming how many messages
+/// the model read, so replies differ turn to turn.
+fn reply_text(message_count: usize) -> String {
+    format!("Acknowledged; I read {message_count} messages.")
+}
+
+fn serve(mut request: tiny_http::Request, shared: Shared) {
+    let mut bytes = Vec::new();
+    let _ = request.as_reader().read_to_end(&mut bytes);
+    let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    let messages = body["messages"].clone();
+    let message_count = messages.as_array().map_or(0, Vec::len);
+    let serialized = messages.to_string();
+    let input_tokens = tokens(serialized.len());
+    let (status, payload, content_type) = {
+        let mut state = shared.lock().unwrap();
+        let over_window = state.window.is_some_and(|window| input_tokens > window);
+        let refusal = state.overflow_next.take().or_else(|| {
+            over_window.then(|| {
+                format!(
+                    "This model's maximum context length is {} tokens. However, your messages resulted in {input_tokens} tokens.",
+                    state.window.unwrap()
+                )
+            })
+        });
+        state.seen.push(Seen {
+            messages: serialized,
+            message_count,
+            input_tokens,
+            overflowed: refusal.is_some(),
+        });
+        match refusal {
+            Some(text) => (
+                400,
+                json!({"error":{"message":text,"type":"invalid_request_error","code":"context_length_exceeded"}}).to_string(),
+                "application/json",
+            ),
+            None => {
+                let text = reply_text(message_count);
+                let output_tokens = tokens(text.len());
+                let mut payload = String::new();
+                for chunk in [
+                    json!({"id":"mc-live","object":"chat.completion.chunk","created":1,"choices":[{"index":0,"delta":{"role":"assistant","content":text},"finish_reason":null}]}),
+                    json!({"id":"mc-live","object":"chat.completion.chunk","created":1,"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":input_tokens,"completion_tokens":output_tokens,"total_tokens":input_tokens + output_tokens,"prompt_tokens_details":{"cached_tokens":0}}}),
+                ] {
+                    payload.push_str(&format!("data: {chunk}\n\n"));
+                }
+                payload.push_str("data: [DONE]\n\n");
+                (200, payload, "text/event-stream")
+            }
+        }
+    };
+    let response = tiny_http::Response::from_string(payload)
+        .with_status_code(status)
+        .with_header(tiny_http::Header::from_bytes("Content-Type", content_type).unwrap());
+    let _ = request.respond(response);
+}
+
+#[test]
+fn usage_is_four_bytes_per_token_and_an_over_window_request_is_refused() {
+    use std::io::{Read, Write};
+    let model = Model::start(100);
+    let post = |messages: Value| {
+        let mut stream = std::net::TcpStream::connect(&model.address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let body = json!({"model":"fake","messages":messages,"stream":true}).to_string();
+        write!(stream, "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        response
+    };
+    let small = json!([{"role":"user","content":"hello"}]);
+    let answer = post(small.clone());
+    assert!(answer.contains("Acknowledged; I read 1 messages."));
+    assert!(answer.contains(&format!(
+        "\"prompt_tokens\":{}",
+        tokens(small.to_string().len())
+    )));
+    let large = json!([{"role":"user","content":"x".repeat(800)}]);
+    assert!(post(large).contains("maximum context length is 100 tokens"));
+    model.shared.lock().unwrap().overflow_next = Some("prompt is too long".into());
+    assert!(post(small).contains("prompt is too long"));
+    let seen = model.seen();
+    assert_eq!(
+        seen.iter().map(|s| s.overflowed).collect::<Vec<_>>(),
+        [false, true, true]
+    );
+}

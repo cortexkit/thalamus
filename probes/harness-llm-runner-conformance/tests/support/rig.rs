@@ -501,11 +501,9 @@ fn declared_groups_are_exactly_the_runner_advertised_ones() {
     );
     assert_eq!(declared.len(), groups.len() - 1);
     // Unadvertised groups stay undeclared, so their cases skip by name.
-    for absent in [
-        Capability::Adopt,
-        Capability::Compaction,
-        Capability::ModelView,
-    ] {
+    for absent in [Capability::Adopt, Capability::ModelView] {
         assert!(!advertised(groups).contains(&absent));
     }
+    // The runner hosts a compaction provider, so the compaction group is declared.
+    assert!(advertised(groups).contains(&Capability::Compaction));
 }

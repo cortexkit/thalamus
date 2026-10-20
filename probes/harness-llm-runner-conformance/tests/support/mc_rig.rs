@@ -1,0 +1,702 @@
+//! The live compaction probe's private stack: a private NATS bus and ck-bus
+//! (`cortexkit-bus-testkit`), a private daemon, Magic Context's test build, the
+//! harness module under test with real OpenCode 1.18.35, and the scope owner that
+//! authenticates the session's management route. Everything lives under one private
+//! run folder with its own HOME and XDG homes; nothing reads the operator's daemon,
+//! bus, OpenCode server (port 9999), configuration or data.
+//!
+//! Every supervised program is staged through `ckdev_binary`. The daemon runs in its
+//! own process group; module processes are recorded while the daemon lives, and
+//! every recorded group, the daemon's group and the harness's OpenCode servers are
+//! stopped on every exit path (`Drop`), including a failed assertion.
+use super::crash::private_dir;
+use cortexkit_bus_testkit::{trust, BusOptions, BusServer, Module};
+use cortexkit_test_support::ckdev_binary;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    os::unix::process::CommandExt,
+    path::{Path, PathBuf},
+    process::{Child, Command},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+/// Magic Context's staged async test build and the context store fixture beside it.
+/// Each is checked before use; the fixture is only ever copied, never opened in place.
+pub const MC_SHA256: &str = "08f6e159013320d531c8784ee3d2d45b8bfa34c658352e6ccc5db3406120a64c";
+pub const MC_FIXTURE_SHA256: &str =
+    "f058171fe81bd7767abbca0f796f05e6f4c4f41a9c3e4f66d851a6d4a925e04b";
+/// The subconscious revision of the daemon and ck-bus that Magic Context's build was staged against.
+pub const SUBC_REVISION: &str = "481b9d4a8189ae42f4c691fb29bd9d3b464955eb";
+pub const OWNER: &str = "conformance-owner";
+pub const SCOPE_REF: &str = "conformance";
+
+pub fn sha256_file(path: &Path) -> String {
+    format!("{:x}", Sha256::digest(std::fs::read(path).unwrap()))
+}
+
+fn required(name: &str) -> PathBuf {
+    PathBuf::from(
+        std::env::var_os(name).unwrap_or_else(|| panic!("set {name}; see this probe's README")),
+    )
+}
+
+/// The programs and fixture one run uses, each checked.
+#[derive(Clone, Debug)]
+pub struct Inputs {
+    pub daemon: PathBuf,
+    pub ck_bus: PathBuf,
+    pub mc: PathBuf,
+    pub fixture: PathBuf,
+    pub opencode: PathBuf,
+    pub harness: PathBuf,
+    pub owner: PathBuf,
+    pub plugin: PathBuf,
+}
+
+impl Inputs {
+    pub fn from_env(opencode: PathBuf) -> Self {
+        let mc = required("CK_MC_BIN");
+        let fixture = required("CK_MC_CONTEXT_FIXTURE");
+        assert_eq!(
+            sha256_file(&mc),
+            MC_SHA256,
+            "unexpected Magic Context build"
+        );
+        assert_eq!(
+            sha256_file(&fixture),
+            MC_FIXTURE_SHA256,
+            "unexpected Magic Context store fixture"
+        );
+        let version_home = tempfile::tempdir().unwrap();
+        let version = Command::new(&opencode)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", version_home.path())
+            .arg("--version")
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(version.stdout).unwrap().trim(),
+            "1.18.35",
+            "the probe runs OpenCode 1.18.35 only"
+        );
+        let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .unwrap();
+        let daemon = required("CK_SUBC_BIN");
+        // The daemon and ck-bus must be the build Magic Context was staged against: the
+        // checkout the daemon binary was built in names its revision.
+        let checkout = daemon
+            .ancestors()
+            .find(|dir| dir.join(".git").exists())
+            .expect("CK_SUBC_BIN must be a build inside a subconscious checkout");
+        let revision = Command::new("git")
+            .arg("-C")
+            .arg(checkout)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&revision.stdout).trim(),
+            SUBC_REVISION,
+            "the daemon is not the subconscious build Magic Context was staged against"
+        );
+        Self {
+            daemon,
+            ck_bus: required("CK_BUS_BIN"),
+            mc,
+            fixture,
+            opencode,
+            harness: PathBuf::from(env!("CARGO_BIN_EXE_ck-thalamus-harness")),
+            owner: PathBuf::from(env!("CARGO_BIN_EXE_conformance-provider")),
+            plugin: repo.join("opencode-plugin/thalamus/index.mjs"),
+        }
+    }
+}
+
+/// One bus message the observer saw.
+#[derive(Clone, Debug)]
+pub struct BusEvent {
+    pub subject: String,
+    pub headers: BTreeMap<String, String>,
+    pub payload: Vec<u8>,
+}
+
+pub struct Rig {
+    pub root: PathBuf,
+    pub bus: BusServer,
+    daemon: Mutex<Option<Child>>,
+    signer: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Process ids of modules the daemon spawned, recorded while it lives, so their
+    /// groups are stopped even if they outlive it.
+    modules: Mutex<BTreeSet<i32>>,
+    pub events: Arc<Mutex<Vec<BusEvent>>>,
+    observer: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    client: Mutex<Option<async_nats::Client>>,
+    pub account: Mutex<Option<String>>,
+    inputs: Inputs,
+    window: u64,
+    output: u64,
+    model_address: String,
+}
+
+fn write_json(path: &Path, value: &Value) {
+    std::fs::write(path, serde_json::to_vec_pretty(value).unwrap()).unwrap();
+}
+
+fn append(path: &Path) -> std::fs::File {
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap()
+}
+
+async fn wait_file(path: &Path, limit: Duration) -> bool {
+    tokio::time::timeout(limit, async {
+        while !path.exists() {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
+/// `(module_id, pid)` of every module the daemon has running, from the child
+/// records it keeps for its own orphan sweep.
+fn children(root: &Path) -> Vec<(String, i32)> {
+    let Ok(bytes) = std::fs::read(root.join("data/cortexkit/run/live-children.json")) else {
+        return Vec::new();
+    };
+    let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    value["children"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|child| {
+            let pid = child["pid"].as_i64()? as i32;
+            // A recorded process that is gone no longer counts.
+            let module = child["module_id"].as_str()?.to_owned();
+            (unsafe { libc::kill(pid, 0) } == 0).then_some((module, pid))
+        })
+        .collect()
+}
+
+impl Rig {
+    pub async fn start(
+        inputs: Inputs,
+        root: &Path,
+        model_address: &str,
+        window: u64,
+        output: u64,
+    ) -> Arc<Self> {
+        private_dir(root).unwrap();
+        for name in [
+            "home",
+            "config",
+            "config/cortexkit",
+            "runtime",
+            "data",
+            "data/cortexkit",
+            "data/cortexkit/magic-context",
+            "cache",
+            "state",
+            "project",
+        ] {
+            private_dir(&root.join(name)).unwrap();
+        }
+        let initialized = Command::new("git")
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", root.join("home"))
+            .args(["-c", "init.templateDir=", "init", "--quiet"])
+            .arg(root.join("project"))
+            .status()
+            .unwrap();
+        assert!(
+            initialized.success(),
+            "could not isolate the scratch project"
+        );
+        // Magic Context opens a copy of the fixture; the original is never opened.
+        let store = root.join("data/cortexkit/magic-context/context.db");
+        std::fs::copy(&inputs.fixture, &store).unwrap();
+        assert_eq!(sha256_file(&store), MC_FIXTURE_SHA256);
+        let bus = BusServer::start(BusOptions::default())
+            .await
+            .expect("private NATS bus (needs nats-server >= 2.10)");
+        let rig = Arc::new(Self {
+            root: root.into(),
+            bus,
+            daemon: Mutex::new(None),
+            signer: Mutex::new(None),
+            modules: Mutex::new(BTreeSet::new()),
+            events: Arc::new(Mutex::new(Vec::new())),
+            observer: Mutex::new(None),
+            client: Mutex::new(None),
+            account: Mutex::new(None),
+            inputs,
+            window,
+            output,
+            model_address: model_address.into(),
+        });
+        rig.launch().await;
+        rig
+    }
+
+    pub fn project(&self) -> PathBuf {
+        self.root.join("project")
+    }
+
+    pub fn connection_file(&self) -> PathBuf {
+        self.root.join("runtime/subc-connection.json")
+    }
+
+    fn config(&self) -> Value {
+        let root = &self.root;
+        let harness_config = root.join("harness.json");
+        write_json(
+            &harness_config,
+            &json!({
+                "allowed_roots": [self.project()],
+                "executable": self.inputs.opencode,
+                "plugin": self.inputs.plugin,
+                "providers": {"enabled_providers": ["fake"], "provider": {"fake": {
+                    "npm": "@ai-sdk/openai-compatible", "name": "Loopback",
+                    "options": {"baseURL": format!("http://{}/v1", self.model_address), "apiKey": "unused"},
+                    "models": {"fake": {"name": "Fake", "limit": {"context": self.window, "output": self.output}}}
+                }}},
+                "native_tools": {"enabled": true, "connection_file": self.connection_file(), "project_root": self.project()}
+            }),
+        );
+        let mut harness = Module::new("thalamus-harness", &self.inputs.harness);
+        harness.reserved = true;
+        harness.env.insert(
+            "THALAMUS_HARNESS_CONFIG".into(),
+            harness_config.display().to_string(),
+        );
+        harness.env.insert("CK_LOG".into(), "debug".into());
+        let mut mc = Module::new("magic-context", &self.inputs.mc);
+        mc.reserved = true;
+        mc.env.insert(
+            "MAGIC_CONTEXT_STORAGE_DIR".into(),
+            root.join("data/cortexkit/magic-context")
+                .display()
+                .to_string(),
+        );
+        let mut owner = Module::new(OWNER, &self.inputs.owner);
+        owner.reserved = true;
+        owner.env.insert(
+            "CONFORMANCE_IDENTITY".into(),
+            root.join(format!("{OWNER}.json")).display().to_string(),
+        );
+        let text = cortexkit_bus_testkit::subc_config(
+            &self.inputs.ck_bus,
+            &self.bus.ckbus_env(),
+            &[harness, mc, owner],
+        )
+        .unwrap();
+        let mut config: Value = serde_json::from_str(&text).unwrap();
+        config["scope_authority_owners"] = json!([OWNER]);
+        config["storage"] = json!({"backend": "sqlite", "data_home": root.join("data")});
+        config
+    }
+
+    /// Start (or, on the same root, restart) the daemon and wait for the session
+    /// owner's identity.
+    async fn launch(&self) {
+        let root = &self.root;
+        for stale in [
+            "runtime/subc-connection.json".to_string(),
+            format!("{OWNER}.json"),
+        ] {
+            let _ = std::fs::remove_file(root.join(stale));
+        }
+        let machine = root.join("data/cortexkit/machine-id");
+        if !machine.exists() {
+            cortexkit_bus_testkit::write_machine_id(
+                &root.join("data"),
+                &cortexkit_bus_testkit::new_machine_id(),
+            )
+            .unwrap();
+        }
+        write_json(&root.join("config/cortexkit/subc.jsonc"), &self.config());
+        let mut command = Command::new(ckdev_binary(&self.inputs.daemon));
+        command
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", root.join("home"))
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .env("XDG_DATA_HOME", root.join("data"))
+            .env("XDG_RUNTIME_DIR", root.join("runtime"))
+            .env("XDG_CACHE_HOME", root.join("cache"))
+            .env("XDG_STATE_HOME", root.join("state"))
+            .env("SUBC_PORT", "0")
+            .env("SUBC_CGROUP_PLACEMENT", "disabled")
+            .current_dir(root)
+            .process_group(0)
+            .stdout(append(&root.join("daemon.log")))
+            .stderr(append(&root.join("daemon.stderr")));
+        unsafe {
+            command.pre_exec(|| {
+                libc::umask(0o077);
+                Ok(())
+            });
+        }
+        *self.daemon.lock().unwrap() = Some(command.spawn().unwrap());
+        assert!(
+            wait_file(&self.connection_file(), Duration::from_secs(60)).await,
+            "daemon connection file never appeared"
+        );
+        // The throwaway claustrum signer ck-bus asks to sign module credentials.
+        let signer = self.bus.trust.signer.clone();
+        let connection = self.connection_file();
+        *self.signer.lock().unwrap() = Some(tokio::spawn(async move {
+            let _ = subc_client_rs::serve_with(&connection, signer.manifest(), signer).await;
+        }));
+        assert!(
+            wait_file(&root.join(format!("{OWNER}.json")), Duration::from_secs(60)).await,
+            "the scope owner never registered"
+        );
+        self.record_modules();
+    }
+
+    /// Record the daemon's current module processes.
+    pub fn record_modules(&self) {
+        let mut modules = self.modules.lock().unwrap_or_else(|p| p.into_inner());
+        for (_, pid) in children(&self.root) {
+            modules.insert(pid);
+        }
+    }
+
+    /// The running process of the module `id`.
+    pub fn module_pid(&self, id: &str) -> Option<i32> {
+        children(&self.root)
+            .into_iter()
+            .find(|(module, _)| module == id)
+            .map(|(_, pid)| pid)
+    }
+
+    /// Kill the harness module and wait for the daemon to start it again. Returns
+    /// the old and new process ids.
+    pub async fn restart_harness(&self) -> (i32, i32) {
+        self.record_modules();
+        let old = self
+            .module_pid("thalamus-harness")
+            .expect("harness module is running");
+        unsafe {
+            libc::kill(old, libc::SIGKILL);
+        }
+        let new = tokio::time::timeout(Duration::from_secs(90), async {
+            loop {
+                if let Some(pid) = self.module_pid("thalamus-harness").filter(|p| *p != old) {
+                    return pid;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("the daemon did not restart the harness module");
+        self.record_modules();
+        (old, new)
+    }
+
+    /// The owner's daemon-issued consumer identity.
+    pub fn owner_identity(&self) -> Value {
+        serde_json::from_slice(&std::fs::read(self.root.join(format!("{OWNER}.json"))).unwrap())
+            .unwrap()
+    }
+
+    /// A session-bound management route to the harness under the owner's scope.
+    pub async fn route(&self, session: &str) -> super::route::Route {
+        let request = json!({"op":"route.open","target":{"kind":"management_surface","module_id":"thalamus-harness"},"identity":{"project_root":self.project(),"harness":"opencode","session":session},"consumer_identity":self.owner_identity(),"scope":{"owner":{"kind":"reserved","module_id":OWNER},"ref":SCOPE_REF,"scope_epoch":1}});
+        super::route::Route::open(&self.connection_file(), request)
+            .await
+            .expect("owner route")
+    }
+
+    /// Subscribe a private observer to every event on the account, using a credential
+    /// ck-bus issues to the owner and a user key minted by the throwaway trust chain.
+    pub async fn observe(&self) {
+        use futures_util::StreamExt;
+        let identity = self.owner_identity();
+        let consumer = subc_client_rs::SubcConsumer::connect(
+            &self.connection_file(),
+            subc_client_rs::ConsumerOptions::default(),
+        )
+        .await
+        .unwrap();
+        let options = subc_client_rs::CallOptions {
+            consumer_identity: Some(subc_client_rs::ConsumerIdentity {
+                module_id: OWNER.into(),
+                launch_nonce: identity["launch_nonce"].as_str().unwrap().into(),
+            }),
+            timeout: Duration::from_secs(5),
+            ..Default::default()
+        };
+        let bind =
+            subc_protocol_observer::BindIdentity::new(self.root.clone(), "mc-live", "observer");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        let credential = loop {
+            let reply = consumer
+                .call(
+                    subc_protocol_observer::RouteTarget::ManagementSurface {
+                        module_id: "ckbus".into(),
+                    },
+                    bind.clone(),
+                    json!({"method":"ckbus.credential","params":{}})
+                        .to_string()
+                        .into_bytes(),
+                    options.clone(),
+                )
+                .await;
+            if let Ok(bytes) = reply {
+                let value: Value = serde_json::from_slice(&bytes).unwrap();
+                if value["result"]["jwt"].is_string() {
+                    break value["result"].clone();
+                }
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "observer credential never issued"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        let key = nkeys::KeyPair::new_user();
+        let jwt = self.bus.trust.user_jwt(
+            &trust::box_root_id(),
+            credential["account_public"].as_str().unwrap(),
+            &key,
+            trust::unix_now() - 60,
+        );
+        let client = async_nats::ConnectOptions::with_jwt(jwt, move |nonce| {
+            let signature = key.sign(&nonce);
+            async move { signature.map_err(async_nats::AuthError::new) }
+        })
+        .connect(&self.bus.url)
+        .await
+        .unwrap();
+        let account = credential["acct"].as_str().unwrap().to_owned();
+        let mut subscription = client
+            .subscribe(format!("ck.{account}.event.>"))
+            .await
+            .unwrap();
+        client.flush().await.unwrap();
+        *self.account.lock().unwrap() = Some(account);
+        *self.client.lock().unwrap() = Some(client.clone());
+        let events = self.events.clone();
+        *self.observer.lock().unwrap() = Some(tokio::spawn(async move {
+            let _client = client;
+            while let Some(message) = subscription.next().await {
+                let headers = message
+                    .headers
+                    .as_ref()
+                    .map(|headers| {
+                        headers
+                            .iter()
+                            .map(|(name, values)| {
+                                (
+                                    name.to_string(),
+                                    values.first().map(|v| v.to_string()).unwrap_or_default(),
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                events.lock().unwrap().push(BusEvent {
+                    subject: message.subject.to_string(),
+                    headers,
+                    payload: message.payload.to_vec(),
+                });
+            }
+        }));
+        consumer.close().await;
+    }
+
+    /// The durable consumers on the account's EVENT stream, with their filters.
+    pub async fn consumers(&self) -> Result<Vec<(String, Vec<String>)>, String> {
+        use futures_util::StreamExt;
+        let client = self.client.lock().unwrap().clone().ok_or("no observer")?;
+        let account = self.account.lock().unwrap().clone().ok_or("no account")?;
+        let context = async_nats::jetstream::new(client);
+        let name = context
+            .stream_by_subject(format!(
+                "ck.{account}.event.thalamus-harness.compaction.advanced.v1"
+            ))
+            .await
+            .map_err(|e| e.to_string())?;
+        let stream = context.get_stream(&name).await.map_err(|e| e.to_string())?;
+        let mut consumers = stream.consumers();
+        let mut out = Vec::new();
+        while let Some(info) = consumers.next().await {
+            let info = info.map_err(|e| e.to_string())?;
+            let mut filters = info.config.filter_subjects.clone();
+            if !info.config.filter_subject.is_empty() {
+                filters.push(info.config.filter_subject.clone());
+            }
+            out.push((
+                info.name.clone(),
+                filters
+                    .into_iter()
+                    .map(|f| f.replace(&account, "<acct>"))
+                    .collect(),
+            ));
+        }
+        Ok(out)
+    }
+
+    /// The bus events whose subject ends with `suffix`.
+    pub fn events_ending(&self, suffix: &str) -> Vec<BusEvent> {
+        self.events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.subject.ends_with(suffix))
+            .cloned()
+            .collect()
+    }
+
+    /// Every SQLite file under the run's data home that holds `table`.
+    pub fn stores_with(&self, table: &str) -> Vec<PathBuf> {
+        fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    walk(&path, out);
+                } else if path
+                    .extension()
+                    .is_some_and(|e| e == "db" || e == "sqlite" || e == "sqlite3")
+                {
+                    out.push(path);
+                }
+            }
+        }
+        let mut files = Vec::new();
+        walk(&self.root.join("data"), &mut files);
+        files
+            .into_iter()
+            .filter(|path| {
+                rusqlite::Connection::open_with_flags(
+                    path,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )
+                .and_then(|conn| {
+                    conn.query_row(
+                        "SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                        [table],
+                        |row| row.get::<_, i64>(0),
+                    )
+                })
+                .is_ok_and(|n| n > 0)
+            })
+            .collect()
+    }
+
+    /// Run a read-only query against the harness module's store.
+    pub fn query(&self, sql: &str) -> Vec<Vec<Value>> {
+        let store = self
+            .stores_with("harness_compaction_state")
+            .into_iter()
+            .next()
+            .expect("the harness store");
+        let conn = rusqlite::Connection::open_with_flags(
+            store,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let mut statement = conn.prepare(sql).unwrap();
+        let columns = statement.column_count();
+        statement
+            .query_map([], |row| {
+                Ok((0..columns)
+                    .map(|i| match row.get_ref(i).unwrap() {
+                        rusqlite::types::ValueRef::Null => Value::Null,
+                        rusqlite::types::ValueRef::Integer(n) => json!(n),
+                        rusqlite::types::ValueRef::Real(n) => json!(n),
+                        rusqlite::types::ValueRef::Text(t) => {
+                            json!(String::from_utf8_lossy(t))
+                        }
+                        rusqlite::types::ValueRef::Blob(b) => json!(b.len()),
+                    })
+                    .collect())
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    /// Stop everything this rig started: the observer, the signer, the daemon's
+    /// process group, every module group recorded, and the harness's OpenCode servers.
+    pub fn stop(&self) {
+        self.record_modules();
+        if let Some(observer) = self
+            .observer
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            observer.abort();
+        }
+        if let Some(signer) = self.signer.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            signer.abort();
+        }
+        if let Some(mut daemon) = self.daemon.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            unsafe {
+                libc::kill(-(daemon.id() as i32), libc::SIGKILL);
+            }
+            let _ = daemon.wait();
+        }
+        for pid in std::mem::take(&mut *self.modules.lock().unwrap_or_else(|p| p.into_inner())) {
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+        // OpenCode servers run in their own process groups and outlive a killed
+        // harness. The harness's own inventory sweep stops only identity-matching
+        // servers whose owner is gone.
+        let data = self.root.join("data");
+        let _ = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            for inventory in host_inventories(&data, 8) {
+                let _ = runtime.block_on(thalamus_harness_opencode::host::sweep(inventory));
+            }
+        })
+        .join();
+    }
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn host_inventories(dir: &Path, depth: usize) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        if entry.file_name() == "hosts" {
+            found.push(path);
+        } else if depth > 0 {
+            found.extend(host_inventories(&path, depth - 1));
+        }
+    }
+    found
+}

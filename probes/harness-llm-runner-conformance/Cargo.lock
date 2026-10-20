@@ -216,6 +216,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "cortexkit-bus-testkit"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c7e29abbac3b0154dd443e2389950664b71ddbc6cf0db1176477421fc22aaeac"
+dependencies = [
+ "async-trait",
+ "base64",
+ "cortexkit-test-support",
+ "nkeys",
+ "serde_json",
+ "sha2",
+ "subc-client-rs 0.29.3",
+ "subc-control 0.31.0",
+ "subc-os",
+ "subc-protocol 0.32.4",
+ "subc-transport 0.13.0",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "cortexkit-bus-trait"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -249,6 +270,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "cortexkit-paths"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "57e7ea934b88f1cd195c79fdeb56bda1a4595252a444eba543689fda561ea7a4"
+
+[[package]]
 name = "cortexkit-role-agent-data"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -260,9 +287,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-compaction-provider"
-version = "0.3.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0a25e585ee8d0bbbe93fa93d47a79b3663150af2d78a8f85095857d2a10613a6"
+checksum = "dcb7ef8317fc81cf4b18cdabd204b83ad6aed21282ecd21fd60cac4c58c39cd1"
 dependencies = [
  "cortexkit-role-llm-runner",
  "serde",
@@ -294,9 +321,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-llm-runner-conformance"
-version = "0.7.0"
+version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "be301c937b2f1f47e2c7ad3373cbaf8910c4c335649a4b6cf313b494b3abf335"
+checksum = "a1928eb5904b9d01c3d2c044ea4219525ea33c1fb99bb51f9741f1678be2678a"
 dependencies = [
  "async-trait",
  "cortexkit-role-compaction-provider",
@@ -636,18 +663,25 @@ dependencies = [
 name = "harness-llm-runner-conformance"
 version = "0.1.0"
 dependencies = [
+ "async-nats",
  "async-trait",
+ "cortexkit-bus-testkit",
  "cortexkit-role-harness",
  "cortexkit-role-llm-runner",
  "cortexkit-role-llm-runner-conformance",
  "cortexkit-role-tool-provider",
  "cortexkit-test-support",
+ "futures-util",
  "libc",
+ "nkeys",
  "rusqlite",
  "serde_json",
+ "sha2",
+ "subc-client-rs 0.29.3",
  "subc-os",
  "subc-protocol 0.31.0",
- "subc-transport",
+ "subc-protocol 0.32.4",
+ "subc-transport 0.12.0",
  "tempfile",
  "thalamus-harness-module",
  "thalamus-harness-opencode",
@@ -1551,10 +1585,29 @@ dependencies = [
  "async-trait",
  "serde",
  "serde_json",
- "subc-control",
+ "subc-control 0.30.0",
  "subc-os",
  "subc-protocol 0.31.0",
- "subc-transport",
+ "subc-transport 0.12.0",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
+name = "subc-client-rs"
+version = "0.29.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4d8244d45a29719b2bb9d6f9f22831efdeb0e285e629388382c9083a93d78ce2"
+dependencies = [
+ "async-trait",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subc-control 0.31.0",
+ "subc-os",
+ "subc-protocol 0.32.4",
+ "subc-transport 0.13.0",
  "tokio",
  "tokio-util",
  "tracing",
@@ -1569,6 +1622,17 @@ dependencies = [
  "serde",
  "serde_json",
  "subc-protocol 0.31.0",
+]
+
+[[package]]
+name = "subc-control"
+version = "0.31.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b2b017b243c6247349195d24385b70b627f81136e1b95ca371b592138d4348fe"
+dependencies = [
+ "serde",
+ "serde_json",
+ "subc-protocol 0.32.4",
 ]
 
 [[package]]
@@ -1616,6 +1680,24 @@ dependencies = [
  "sha2",
  "subc-os",
  "subc-protocol 0.31.0",
+ "subtle",
+ "tokio",
+]
+
+[[package]]
+name = "subc-transport"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "98020b7d99b519f36d47c12ba9c73eb488c4de65b2bf49d2a91589694d5f26d7"
+dependencies = [
+ "getrandom 0.2.17",
+ "hmac",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subc-os",
+ "subc-protocol 0.32.4",
  "subtle",
  "tokio",
 ]
@@ -1725,6 +1807,7 @@ dependencies = [
  "cortexkit-bus-naming",
  "cortexkit-bus-nats",
  "cortexkit-log",
+ "cortexkit-paths",
  "cortexkit-role-agent-data",
  "cortexkit-role-llm-runner",
  "cortexkit-role-tool-provider",
@@ -1740,14 +1823,15 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "subc-client-rs",
+ "subc-client-rs 0.28.0",
  "subc-os",
  "subc-protocol 0.31.0",
- "subc-transport",
+ "subc-transport 0.12.0",
  "thalamus-harness",
  "thalamus-harness-claude",
  "thalamus-harness-opencode",
  "thalamus-harness-pi",
+ "thalamus-runner-core",
  "tokio",
  "tracing",
  "uuid",
@@ -1785,6 +1869,19 @@ dependencies = [
  "thalamus-harness",
  "tokio",
  "tokio-stream",
+]
+
+[[package]]
+name = "thalamus-runner-core"
+version = "0.1.0"
+dependencies = [
+ "cortexkit-role-compaction-provider",
+ "cortexkit-role-llm-runner",
+ "cortexkit-store",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]

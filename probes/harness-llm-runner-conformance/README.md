@@ -1,14 +1,14 @@
 # Harness llm-runner private-daemon conformance
 
 `real_runner_conformance` is an opt-in Mac integration test of the published
-`cortexkit-role-llm-runner-conformance = 0.7.0` kit against the real
+`cortexkit-role-llm-runner-conformance = 0.7.1` kit against the real
 `ck-thalamus-harness` process and stock OpenCode **1.18.35**. It is not a CI job.
 The kit is a dev-dependency of this separate workspace, with its own lockfile;
 its SUBC 0.32 / runner 0.3 contracts do not change the production workspace pins.
 The module is consumed by path with its opt-in `test-support` and
 `runner-crash-hooks` features. The binary uses the module's actual `src/main.rs`,
 not a replacement wire server. The kit and runner contract are pinned exactly
-(`=0.7.0`, `=0.3.0`); adding them to the root workspace would bring SUBC 0.32 beside
+(`=0.7.1`, `=0.3.0`; 0.7.1 gives sibling tool calls distinct ids); adding them to the root workspace would bring SUBC 0.32 beside
 production's 0.31 graph and break the production lock/daemon invariant checked by
 `probes/pin_reachability.py`.
 
@@ -71,9 +71,10 @@ The kit's group capabilities are derived from `thalamus_harness_module::runner::
 the list the runner's `role.describe` advertises, so the rig can never declare a group
 the runner does not serve. `plans` has no kit capability and declares nothing. The
 rig adds one fixture capability, `hold_tool_calls`, which the tool provider
-implements. Everything the runner does not advertise stays undeclared and its cases
-skip by name: `adopt`, `compaction`, `model_view`, `structured_output`,
-`input_token_cap`, `dispatch_attribution`, `tags`, `run_cancel.at: step_boundary`.
+implements. The runner now hosts a compaction provider, so `compaction` and `tags`
+are advertised and declared. Everything the runner does not advertise stays undeclared
+and its cases skip by name: `adopt`, `model_view`, `structured_output`,
+`input_token_cap`, `dispatch_attribution`, `run_cancel.at: step_boundary`.
 Fixture capabilities the rig does not implement also stay undeclared:
 `hold_context_ceiling`, `host_metadata_change` and `advance_retention_clock`.
 `turn_system_supported` is false: OpenCode 1 has no turn-scoped system message.
@@ -190,6 +191,47 @@ native binary on Intel Macs. Missing prerequisites fail; they never produce an
 early-return pass. The live test fails when any kit case fails or no named real kill
 occurred. A failed run keeps its private scratch root (daemon, module and OpenCode
 logs, stores) under `.scratch/run-*` and prints its path.
+
+## Live compaction run (Magic Context)
+
+`live_compaction_with_magic_context` (`tests/compaction_live.rs`, opt-in, Mac only) runs
+Magic Context's asynchronous compaction against the runner end to end: a private NATS
+bus and ck-bus from `cortexkit-bus-testkit`, a private daemon, Magic Context's staged
+test build, the harness module from this workspace and real OpenCode 1.18.35. The model
+is a loopback fake (`tests/support/mc_model.rs`) that reports about four bytes of request
+per input token and refuses a request above its window as a provider would. Everything
+runs under `.scratch/mc-live-*` with its own HOME and XDG homes; the daemon runs in its
+own process group, every module process the daemon records is stopped on every exit
+path, and the harness's OpenCode servers are swept with its own inventory. Port 9999 and
+the operator's OpenCode data are never touched.
+
+It drives Setup, several tagged turns with advance notices, one provider overflow, a
+view applied at a step boundary, a ceiling wait pushed past the window, and, in a second
+session, a harness restart with notices recorded while the bus was stopped, then reports
+each point of the live attach checklist as passed, failed or not exercised into
+`MC_LIVE_EVIDENCE` (subjects, headers, sizes and the probe's own text only).
+
+Inputs (each is checked: Magic Context's build and fixture by SHA-256, the daemon by the
+revision of the checkout it was built in, OpenCode by `--version`):
+
+```sh
+S=~/Work/Projects/CortexKit-scratch
+export CK_SUBC_BIN=$S/subconscious-481b9d4a/target/debug/ck-subc
+export CK_BUS_BIN=$S/subconscious-481b9d4a/target/debug/ck-bus
+export CK_MC_BIN=$S/mc-async-67e09b9a/ckdev-mc
+export CK_MC_CONTEXT_FIXTURE=$S/mc-async-67e09b9a/context-v102.db   # copied, never opened
+export THALAMUS_OPENCODE_BINS=$S/opencode-stock-1.18.35/opencode:$HOME/.opencode/bin/opencode
+export MC_LIVE_EVIDENCE=<durable folder outside target/>
+export TMPDIR=<private folder>   # the test's own temporary files
+export PATH=/opt/homebrew/bin:$PATH   # nats-server >= 2.10
+cargo test --locked --manifest-path probes/harness-llm-runner-conformance/Cargo.toml \
+  --test compaction_live -j 4 -- --ignored --nocapture
+```
+
+Known limits of the run: the fake model emits no signed reasoning and no cache TTL;
+Magic Context's historian and dreamer children are not configured, so its views keep
+every message and add its head; a harness restart cannot continue the session, because
+the manager refuses to reopen a native session in a new host (`resume_unsupported`).
 
 ## Status and checks
 

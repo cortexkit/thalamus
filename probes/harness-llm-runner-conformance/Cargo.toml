@@ -26,7 +26,7 @@ tracing = "0.1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
 
 [dev-dependencies]
-cortexkit-role-llm-runner-conformance = "=0.7.0"
+cortexkit-role-llm-runner-conformance = "=0.7.1"
 cortexkit-role-llm-runner = "=0.3.0"
 cortexkit-role-harness = "=0.1.0"
 thalamus-harness-opencode = { path = "../../crates/thalamus-harness-opencode" }
@@ -36,3 +36,12 @@ libc = "0.2"
 tempfile = "3"
 tiny_http = "0.12"
 rusqlite = { version = "0.32", features = ["bundled"] }
+# The live compaction probe's private bus and its observer.
+cortexkit-bus-testkit = "=0.1.1"
+subc-client-rs = "=0.29.3"
+# The wire types the observer's client speaks (the module itself speaks 0.31).
+subc-protocol-observer = { package = "subc-protocol", version = "=0.32.4" }
+async-nats = "=0.50.0"
+nkeys = "=0.4.5"
+futures-util = "0.3"
+sha2 = "0.10"
