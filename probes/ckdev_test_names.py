@@ -39,6 +39,9 @@ CARGO_BINARY_STAGING = re.compile(
 HARNESS_BINARY_CALLERS = {
     Path("crates/thalamus-harness-module/tests/cli.rs"),
     Path("crates/thalamus-harness-module/tests/real_daemon_e2e.rs"),
+    # Reads the staged binary's bytes to prove test-only code is compiled out; it
+    # never runs the binary.
+    Path("crates/thalamus-harness-module/tests/runner_crash_hooks.rs"),
 }
 HARNESS_BINARY_STAGING = re.compile(
     r'\s*(?:let\s+\w+\s*=\s*)?ckdev_binary\(env!\("CARGO_BIN_EXE_ck-thalamus-harness"\)\);?\s*'
