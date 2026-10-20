@@ -220,12 +220,15 @@ recorded, since a 0.3.1 view's replacements name no CompactionMessage. A build
 without the feature contains none of this code (`tests/runner_crash_hooks.rs`).
 
 Run on 2026-10-20 with daemon 481b9d4a and stock OpenCode 1.18.35, kit 0.8.1 and
-runner contract 0.3.2 (110 cases): **57 PASS, 3 FAIL, 43 SKIP, 7 N/A**. All seven tags
-cases, `compaction_unavailable_distinct_from_refuse`, the three `run_tool_calls` cases
-and `run_usage_counts_reported_steps` pass. The three failures are `crash_at_Admitted`,
-`crash_at_SendRecorded` and `delivery_order_first_possible_mode`, for the causes in the
-table under Status and checks below. The previous run (kit 0.7.1, 109 cases) was 54
-PASS, 5 FAIL, 43 SKIP, 7 N/A.
+runner contract 0.3.2 (110 cases): **58 PASS, 2 FAIL, 43 SKIP, 7 N/A**. All seven tags
+cases, `compaction_unavailable_distinct_from_refuse`, the three `run_tool_calls` cases,
+`run_usage_counts_reported_steps` and `delivery_order_first_possible_mode` pass: a send
+naming `tool_result` first now goes out appended to the next tool result OpenCode sends
+(`crates/thalamus-harness-module/src/runner/tool_result.rs`). The two failures are
+`crash_at_Admitted` and `crash_at_SendRecorded`, for the cause in the table under
+Status and checks below. The run before it, on the same kit, was 57 PASS, 3 FAIL,
+43 SKIP, 7 N/A; the one before that (kit 0.7.1, 109 cases) was 54 PASS, 5 FAIL,
+43 SKIP, 7 N/A.
 
 ## Live compaction run (Magic Context)
 
@@ -276,14 +279,13 @@ preflight passes (two model requests, one echo invocation, scripted result in th
 second request). Of 109 cases: **46 PASS, 5 FAIL, 50 SKIP, 8 N/A**. Four named real
 kills were recorded (`Admitted`, `SendRecorded`, `ToolResultRecorded`, `Terminal`, each
 `fault_hook_then_process_kill`), each followed by a same-root restart. The suite
-**fails** on the cases below (the table lists the three that still fail as of the
+**fails** on the cases below (the table lists the two that still fail as of the
 kit 0.8.1 run above); every one is a runner or host behaviour, not a rig
 defect:
 
 | Case | Kit output | Cause |
 |---|---|---|
 | `crash_at_Admitted`, `crash_at_SendRecorded` | the run did not end within 400 polls | After the restart the module refuses to reopen the OpenCode session (`harness_launch` refused with `resume_unsupported`), so the accepted-but-never-delivered send is never handed over and its run stays `pending` |
-| `delivery_order_first_possible_mode` | the send naming tool_result first records delivery steer | OpenCode 1 cannot land a prompt as a tool result; the runner falls through to steer |
 
 The 50 skips name what is missing: groups the runner does not advertise (adopt,
 structured_output, input_token_cap, tags, dispatch_attribution and compaction-related

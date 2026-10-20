@@ -339,7 +339,7 @@ the member, before any send is recorded. There is no generic fallback to `queue`
 | array `idle_start` | served | Starts only at idle; pending while a turn runs |
 | array `steer` | served | Joins a running run; **never starts a run** on its own |
 | array `turn_system` | refused alone | OpenCode 1 cannot place turn-scoped system text; mixed lists skip it in the sender's requested order |
-| array `tool_result` | later | Requires view editing; refused alone until wired, skipped in mixed lists |
+| array `tool_result` | served | Held while a tool call runs, then appended to that call's result the first time OpenCode sends it, through the shim's `append` view edit on the tool part's `state.output`; replayed from its durable record on every later step. With no tool result coming it falls through to the list's next mode |
 
 There is no 0.3.0 discovery field for a runner's subset of landing modes. A list
 containing only modes OpenCode 1 can never serve is refused as `invalid_params`
