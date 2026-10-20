@@ -1,111 +1,140 @@
-//! Publication write-ahead and Channel-2 delivery for one wire turn.
-//!
-//! The observer travels with the forward plan. Before dispatch it records the exact
-//! final byte digest and reconstruction recipe as the lineage's intent; after headers it
-//! records the dispatch, and only a 2xx status turns a served notice into a receipt
-//! that the next status reports to Magic Context. It owns the lineage actor, so
-//! dropping it after headers is what lets the next turn or the compaction hook proceed.
-
-use cortexkit_role_compaction_provider::notice::PublishedView;
+//! Record the exact final send before dispatch. Error diagnostics retain only
+//! the session/view fence, not the lineage permit, while a rejected body is read.
+use super::RuntimeSession;
+use sha2::{Digest, Sha256};
+use std::sync::Arc;
 use thalamus_core::{
-    mid::cc_step_state::{HeldActor, NoticeAck, PublicationIntent, ViewGeneration},
-    transform::DispatchObserver,
+    mid::cc_step_state::{HeldActor, PublicationIntent, ViewGeneration},
+    transform::{DispatchObserver, ErrorBodyObserver},
 };
 
-use crate::step_contract::adapters::Channel2Ack;
-
 pub(super) struct TurnPublication {
-    pub held: HeldActor,
+    held: HeldActor,
+    _gate: tokio::sync::OwnedMutexGuard<()>,
+    runtime: Arc<RuntimeSession>,
+    version: Option<u64>,
+    request_id: String,
+    input_digest: String,
+    source_mids: Vec<String>,
+    generation: ViewGeneration,
+    main: bool,
+}
+pub(super) struct SendMetadata {
+    pub version: Option<u64>,
     pub request_id: String,
-    pub input_digest: String,
-    pub view: ViewGeneration,
-    pub published_view: PublishedView,
     pub source_mids: Vec<String>,
-    pub provider_generation: String,
-    /// The notice written into this request, if any.
-    pub notice: Option<String>,
+    pub main: bool,
 }
-
-fn sha256(bytes: &[u8]) -> String {
-    cortexkit_role_compaction_provider::view::sha256(bytes)
+impl TurnPublication {
+    pub fn new(
+        held: HeldActor,
+        gate: tokio::sync::OwnedMutexGuard<()>,
+        runtime: Arc<RuntimeSession>,
+        input: &[u8],
+        send: SendMetadata,
+    ) -> Result<Self, String> {
+        let SendMetadata {
+            version,
+            request_id,
+            source_mids,
+            main,
+        } = send;
+        let generation = if let Some(version) = version {
+            ViewGeneration {
+                compaction_id: format!("async:{}", runtime.reference),
+                version,
+            }
+        } else {
+            let Some(crate::async_compaction::contract::setup::SetupAnswer::Ready {
+                initial, ..
+            }) = runtime
+                .session
+                .recorded_setup()
+                .map_err(|e| e.to_string())?
+            else {
+                return Err("compaction_unavailable: no recorded Setup".into());
+            };
+            ViewGeneration {
+                compaction_id: initial.compaction_id,
+                version: initial.version,
+            }
+        };
+        Ok(Self {
+            held,
+            _gate: gate,
+            runtime,
+            version,
+            request_id,
+            input_digest: format!("{:x}", Sha256::digest(input)),
+            source_mids,
+            generation,
+            main,
+        })
+    }
 }
-
 impl DispatchObserver for TurnPublication {
     fn before_dispatch(&self, final_body: &[u8]) -> Result<(), String> {
         let _profile = super::profile::publication(final_body.len());
-        #[cfg(test)]
-        super::benchmark::sample_wal();
-        let actor = self.held.actor();
-        let result = actor
+        self.held
+            .actor()
             .prepare_publication(PublicationIntent {
                 request_id: self.request_id.clone(),
                 input_digest: self.input_digest.clone(),
-                view: self.view.clone(),
+                view: self.generation.clone(),
                 source_mids: self.source_mids.clone(),
-                final_messages_digest: sha256(final_body),
+                final_messages_digest: format!("{:x}", Sha256::digest(final_body)),
                 envelope: final_body.to_vec(),
             })
             .map(|_| ())
-            .map_err(|error| error.to_string());
-        #[cfg(test)]
-        super::benchmark::sample_wal();
-        result
+            .map_err(|e| e.to_string())
     }
-
     fn after_headers(&self, status: u16) {
         let actor = self.held.actor();
         let Ok(Some(publication)) = actor.publication(&self.request_id) else {
-            tracing::warn!(target: "transform", "step publication missing after dispatch");
+            tracing::warn!("publication missing after provider headers");
             return;
         };
-        // Any response header means the bytes reached the provider, whatever it said.
         if let Err(error) = actor.record_dispatched(&self.request_id, &publication.envelope_digest)
         {
-            tracing::warn!(target: "transform", "recording step dispatch failed: {error}");
+            tracing::warn!(%error,"recording provider dispatch failed");
             return;
         }
-        #[cfg(test)]
-        super::benchmark::sample_wal();
-        if let Some(directive_id) = self.notice.as_deref() {
-            let dispatched = match actor.publication(&self.request_id) {
-                Ok(Some(publication)) => publication,
-                _ => return,
-            };
-            // `after_headers` returns nothing for a non-2xx status, so a 529 or any
-            // other refusal leaves the notice pending and it is served again.
-            if let Some(ack) = Channel2Ack::after_headers(
-                directive_id,
-                &self.provider_generation,
-                &actor.lineage_id(),
-                &format!("{}-dispatch", self.request_id),
-                self.published_view.clone(),
-                &dispatched,
-                status,
-            ) {
-                let recorded = serde_json::to_string(&ack.receipt)
-                    .map_err(|error| error.to_string())
-                    .and_then(|receipt_json| {
-                        actor
-                            .update_lane(|lane| {
-                                lane.notice_ack = Some(NoticeAck {
-                                    delivered_id: ack.delivered_id.clone(),
-                                    receipt_json,
-                                });
-                                Ok(())
-                            })
-                            .map_err(|error| error.to_string())
-                    });
-                if let Err(error) = recorded {
-                    tracing::warn!(target: "transform", "recording notice delivery failed: {error}");
-                }
+        if self.main && (200..300).contains(&status) {
+            if let Err(error) = actor.update_lane(|state| {
+                state.last_rendered_view = Some(self.generation.clone());
+                Ok(())
+            }) {
+                tracing::warn!(%error,"recording rendered view failed");
             }
         }
-        // Retain this request's recovery recipe and collect byte chunks no saved
-        // request needs, so completed requests do not accumulate their own copies.
         if let Err(error) = actor.retire_publications_except(&self.request_id) {
-            tracing::warn!(target: "transform", "retiring step publications failed: {error}");
+            tracing::warn!(%error,"retiring provider publications failed");
         }
-        #[cfg(test)]
-        super::benchmark::sample_wal();
+    }
+    fn error_body_observer(&self) -> Option<Arc<dyn ErrorBodyObserver>> {
+        self.main.then(|| {
+            Arc::new(OverflowObserver {
+                runtime: self.runtime.clone(),
+                version: self.version,
+            }) as Arc<dyn ErrorBodyObserver>
+        })
+    }
+    fn records_usage(&self) -> bool {
+        self.main
+    }
+}
+struct OverflowObserver {
+    runtime: Arc<RuntimeSession>,
+    version: Option<u64>,
+}
+impl ErrorBodyObserver for OverflowObserver {
+    fn observe(&self, status: u16, _headers: &[(String, String)], body: &[u8]) {
+        if let Err(error) = self
+            .runtime
+            .session
+            .record_overflow(status, body, self.version)
+        {
+            tracing::warn!(reason=%error,"recording context overflow failed");
+        }
     }
 }

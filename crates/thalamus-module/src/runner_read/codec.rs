@@ -37,6 +37,15 @@ impl MessageSource for cortexkit_store::SqliteStore {
     }
 }
 
+impl MessageSource for thalamus_core::mid::cc_step_state::SourceMessage {
+    fn message_body(&self, _: &str, ordinal: u64) -> Result<Cow<'_, RawValue>, Refusal> {
+        if ordinal != self.ordinal {
+            return Err(Refusal::new(errors::UNKNOWN_MID));
+        }
+        raw_body(&self.provenance).map(Cow::Owned)
+    }
+}
+
 struct LoadedMessage<'a> {
     lineage: &'a str,
     ordinal: u64,

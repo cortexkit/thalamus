@@ -160,6 +160,10 @@ pub const MIGRATIONS: &[Migration] = &[
         statements: "ALTER TABLE cc_step_source ADD COLUMN admitted_at_ms INTEGER;
         ALTER TABLE cc_step_lineage ADD COLUMN updated_at_ms INTEGER;",
     },
+    Migration {
+        version: 8,
+        statements: "ALTER TABLE cc_step_completion ADD COLUMN updates_served INTEGER NOT NULL DEFAULT 1 CHECK (updates_served IN (0,1));",
+    },
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -481,6 +485,8 @@ pub struct WireSnapshot {
 /// shares the lineage's transaction and actor.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LaneState {
+    #[serde(default)]
+    pub last_rendered_view: Option<ViewGeneration>,
     /// The last ordinal Magic Context received in an answered status.
     pub cursor: Option<u64>,
     pub applied: Option<AppliedView>,

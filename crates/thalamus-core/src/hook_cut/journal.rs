@@ -35,9 +35,9 @@ pub struct CutJournal {
 }
 
 impl CutJournal {
-    /// Carry only the proof of a native host prefix into a recovery lineage. The
-    /// model view is not restored: callers still render Setup until a new view
-    /// applies. Both actors must contain the same immutable source snapshot.
+    /// Carry only the proof of a native host prefix into a recovery lineage.
+    /// Model-view state is not restored. The covered prefix and every witnessed
+    /// kept source must still have the same MID and immutable message bytes.
     pub fn copy_native_witness(
         &self,
         from: &LineageActor<'_>,
@@ -45,17 +45,41 @@ impl CutJournal {
     ) -> Result<(), String> {
         if from.scope().project != to.scope().project
             || from.scope().conversation_key != to.scope().conversation_key
-            || from.sources().map_err(|e| e.to_string())?
-                != to.sources().map_err(|e| e.to_string())?
+        {
+            return Err("native recovery scope mismatch".into());
+        }
+        let Some(mut record) = self.load(from)? else {
+            return Ok(());
+        };
+        let old = from.sources().map_err(|e| e.to_string())?;
+        let new = to.sources().map_err(|e| e.to_string())?;
+        let required = record
+            .kept
+            .last()
+            .and_then(|s| s.ordinal.checked_add(1))
+            .unwrap_or(record.range.to)
+            .max(record.range.to);
+        let required = usize::try_from(required).map_err(|_| "native recovery range overflow")?;
+        if record.range.from != 0
+            || old.len() < required
+            || new.len() < required
+            || old[..required]
+                .iter()
+                .zip(&new)
+                .any(|(a, b)| a.mid != b.mid || a.ordinal != b.ordinal || a.ingest != b.ingest)
         {
             return Err("native recovery source mismatch".into());
         }
-        if let Some(record) = self.load(from)? {
-            contract::check_bytes(&record.reply.view, record.wire.as_bytes())?;
-            contract::check_bytes(&record.head_ref, record.head.as_bytes())?;
-            self.save(to, &record)?;
+        for kept in &mut record.kept {
+            *kept = new
+                .get(kept.ordinal as usize)
+                .filter(|s| s.mid == kept.mid)
+                .ok_or("native recovery kept source missing")?
+                .clone();
         }
-        Ok(())
+        contract::check_bytes(&record.reply.view, record.wire.as_bytes())?;
+        contract::check_bytes(&record.head_ref, record.head.as_bytes())?;
+        self.save(to, &record)
     }
     pub fn from_shared(store: Arc<SqliteStore>) -> Result<Self, String> {
         let outcome = store
@@ -112,6 +136,21 @@ impl CutJournal {
         actor: &LineageActor<'_>,
         observed: &[Vec<u8>],
     ) -> Result<(Option<InstalledView>, Vec<SourceMessage>), String> {
+        self.recover_inner(actor, observed, true)
+    }
+    pub fn recognize(
+        &self,
+        actor: &LineageActor<'_>,
+        observed: &[Vec<u8>],
+    ) -> Result<(Option<InstalledView>, Vec<SourceMessage>), String> {
+        self.recover_inner(actor, observed, false)
+    }
+    fn recover_inner(
+        &self,
+        actor: &LineageActor<'_>,
+        observed: &[Vec<u8>],
+        record_observation: bool,
+    ) -> Result<(Option<InstalledView>, Vec<SourceMessage>), String> {
         let record = self.load(actor)?;
         let sources = actor.sources().map_err(|e| format!("source ledger: {e}"))?;
         let Some(mut record) = record else {
@@ -154,7 +193,7 @@ impl CutJournal {
         {
             return Err("retained source ledger mismatch".into());
         }
-        if !record.applied {
+        if !record.applied && record_observation {
             record.applied = true;
             self.save(actor, &record)?;
         }

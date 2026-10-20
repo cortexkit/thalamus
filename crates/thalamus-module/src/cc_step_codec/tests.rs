@@ -302,24 +302,9 @@ fn golden_native_roundtrip_is_byte_exact() {
     assert_eq!(ingest.len(), 4);
     assert_eq!(ingest[0].content_form(), ContentForm::Scalar);
     assert_eq!(ingest[1].content_form(), ContentForm::Blocks);
-    let submitted: Vec<_> = ingest
+    let returned: Vec<_> = ingest
         .iter()
-        .enumerate()
-        .map(|(i, message)| message.step_message(format!("ccm-{i}"), i as u64))
-        .collect();
-    let reply: Vec<StepMessage> =
-        serde_json::from_slice(&serde_json::to_vec(&submitted).unwrap()).unwrap();
-    for (i, message) in reply.iter().enumerate() {
-        assert_eq!(message.ordinal, i as u64);
-        assert_eq!(message.mid, format!("ccm-{i}"));
-        assert_eq!(
-            message.message.get().as_bytes(),
-            original[i].get().as_bytes()
-        );
-    }
-    let returned: Vec<_> = reply
-        .iter()
-        .map(|entry| IngestMessage::from_raw(&entry.message).unwrap())
+        .map(|entry| IngestMessage::from_final(entry.raw()).unwrap())
         .collect();
     let output = render(&[], &returned, cache(4)).unwrap();
     assert!(output.anchors.is_empty());

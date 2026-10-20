@@ -12,7 +12,7 @@ use crate::cc_step_codec::{CodecError, IngestMessage};
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ENTRIES: usize = 4096;
 
-pub(super) struct ParsedMessage {
+pub struct ParsedMessage {
     pub value: Value,
     pub content_fp: String,
 }
@@ -48,12 +48,21 @@ impl<T> ByteCache<T> {
 }
 
 #[derive(Default)]
-pub(super) struct MessageCache {
+pub struct MessageCache {
     ingest: ByteCache<IngestMessage>,
     parsed: ByteCache<Arc<ParsedMessage>>,
+    finals: ByteCache<IngestMessage>,
 }
 
 impl MessageCache {
+    pub fn final_message(&mut self, raw: &RawValue) -> Result<IngestMessage, CodecError> {
+        if let Some(message) = self.finals.entries.get(raw.get().as_bytes()) {
+            return Ok(message.clone());
+        }
+        let message = IngestMessage::from_final(raw)?;
+        self.finals.insert(raw.get().as_bytes(), message.clone());
+        Ok(message)
+    }
     pub fn ingest(&mut self, raw: &RawValue) -> Result<IngestMessage, CodecError> {
         if let Some(message) = self.ingest.entries.get(raw.get().as_bytes()) {
             return Ok(message.clone());

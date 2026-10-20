@@ -1,6 +1,6 @@
 //! Track outgoing cache facts and report prefix rebuild opportunities to Magic Context.
 
-use cortexkit_role_compaction_provider::status::PrefixRebuild;
+use crate::async_compaction::contract::ride::RideCause;
 use serde_json::Value;
 use thalamus_core::{
     lineage_cohort::{OutgoingCache, OutgoingCacheRecorder},
@@ -13,17 +13,16 @@ pub(in crate::cc_step_lane) fn rebuilding(
     lineage: &str,
     model: &str,
     now_ms: i64,
-) -> Option<PrefixRebuild> {
+) -> Option<RideCause> {
     let request = request?;
     let previous = request.previous_outgoing()?;
     if previous.lineage_id != lineage {
         return None;
     }
-    // compaction.step lists reasons but gives no precedence. Prefer model_switch,
-    // then manifest_change, then expired_cache. No exact tools/system change signal
-    // exists here, so omit manifest_change. There is no operator flush to report.
+    // A model switch is a rewrite opportunity even with a warm cache. TTL
+    // expiry is reported only from a marker lifetime actually sent by this gateway.
     let reason = if previous.model != model {
-        "model_switch"
+        RideCause::ModelChange
     } else {
         // Anthropic refreshes caches while serving a request. Measuring from its clean
         // completion, not its start, can only delay expiry. The cohort withholds this
@@ -34,11 +33,9 @@ pub(in crate::cc_step_lane) fn rebuilding(
         if gap <= ttl {
             return None;
         }
-        "expired_cache"
+        RideCause::TtlExpired
     };
-    Some(PrefixRebuild {
-        reason: reason.into(),
-    })
+    Some(reason)
 }
 
 /// Wrap the existing dispatch observer without changing who records completion:
@@ -82,6 +79,20 @@ impl DispatchObserver for CacheDispatch {
         if let Some(inner) = &self.inner {
             inner.0.after_headers(status);
         }
+    }
+
+    fn records_usage(&self) -> bool {
+        self.inner
+            .as_ref()
+            .is_none_or(|inner| inner.0.records_usage())
+    }
+
+    fn error_body_observer(
+        &self,
+    ) -> Option<std::sync::Arc<dyn thalamus_core::transform::ErrorBodyObserver>> {
+        self.inner
+            .as_ref()
+            .and_then(|inner| inner.0.error_body_observer())
     }
 
     fn take_completion(&mut self) -> Option<thalamus_core::transform::CompletionHandle> {

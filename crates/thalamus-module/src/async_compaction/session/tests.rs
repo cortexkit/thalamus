@@ -316,7 +316,10 @@ async fn overflow_is_durable_and_rides_only_without_changing_notice_bytes() {
     before_headers.insert("seq".into(), "2".into());
     assert_eq!(before_headers, after.to_headers());
     let mut machine = session
-        .ceiling_machine(&RequestBudget::admitted_at(tokio::time::Instant::now()))
+        .ceiling_machine(
+            &RequestBudget::admitted_at(tokio::time::Instant::now()),
+            None,
+        )
         .unwrap();
     let Action::Ride(ride) = session
         .begin_ceiling(&mut machine, &Clock, 50, 100, Some(8))
@@ -360,7 +363,7 @@ async fn ceiling_policy_is_clipped_to_remaining_request_allowance() {
         .await
         .unwrap();
     let budget = RequestBudget::admitted_at(tokio::time::Instant::now() - Duration::from_secs(200));
-    let mut machine = session.ceiling_machine(&budget).unwrap();
+    let mut machine = session.ceiling_machine(&budget, None).unwrap();
     let action = session
         .begin_ceiling(&mut machine, &Clock, 95, 100, None)
         .unwrap();
@@ -398,5 +401,5 @@ fn async_namespace_removes_only_the_unused_usage_tables() {
             )
         })
         .unwrap();
-    assert_eq!(version, 1);
+    assert_eq!(version, MIGRATIONS.last().unwrap().version);
 }

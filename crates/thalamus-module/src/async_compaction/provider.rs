@@ -41,6 +41,8 @@ impl Transport for SubcConsumer {
     }
 }
 
+const MAX_ROLE_BODY_BYTES: usize = 4_194_304 - 21;
+
 pub struct RoleClient {
     transport: Arc<dyn Transport>,
     target: RouteTarget,
@@ -69,14 +71,23 @@ impl RoleClient {
     ) -> Result<Vec<u8>, String> {
         let body = serde_json::to_vec(&contract::OpRequest::new(method, params))
             .map_err(|_| "compaction_encode")?;
-        if body.len() > contract::view::MAX_VIEW_BYTES {
+        if body.len() > MAX_ROLE_BODY_BYTES {
             return Err("compaction_request_too_large".into());
         }
         let options = CallOptions {
             timeout: budget,
+            role_versions: Some(
+                [
+                    ("compaction-provider".into(), "v1".into()),
+                    ("tool-provider".into(), "v1".into()),
+                ]
+                .into_iter()
+                .collect(),
+            ),
             ..CallOptions::default()
         };
-        let wait = thalamus_core::decision_log::timing::wait(method, false);
+        let wait = thalamus_core::decision_log::timing::wait(method, method == "compaction.setup");
+        let profile = crate::cc_step_lane::profile::phase(crate::cc_step_lane::profile::MC_WAIT);
         let reply = tokio::time::timeout(
             budget,
             self.transport
@@ -85,6 +96,7 @@ impl RoleClient {
         .await
         .map_err(|_| "compaction_deadline")?;
         drop(wait);
+        drop(profile);
         let wire = match reply {
             Ok(wire) => wire,
             Err(CallError::Module(error)) if error.code == "invalid_params" => {
@@ -101,7 +113,7 @@ impl RoleClient {
             Err(CallError::Module(error)) => return Err(error.code),
             Err(_) => return Err("compaction_unavailable".into()),
         };
-        if wire.len() > contract::view::MAX_VIEW_BYTES {
+        if wire.len() > MAX_ROLE_BODY_BYTES {
             return Err("compaction_reply_too_large".into());
         }
         Ok(wire)
@@ -115,17 +127,22 @@ impl RoleClient {
         serde_json::from_slice(&self.raw(method, params, budget).await?)
             .map_err(|_| "compaction_invalid_reply".into())
     }
-    pub async fn catalog(&self) -> Result<Value, String> {
-        self.rpc(
-            "tool.catalog",
-            &serde_json::json!({}),
-            Duration::from_secs(5),
-        )
-        .await
+    pub async fn catalog(
+        &self,
+        request: &cortexkit_role_tool_provider::catalog::CatalogRequest,
+    ) -> Result<cortexkit_role_tool_provider::catalog::CatalogAnswer, String> {
+        self.rpc("tool.catalog", request, Duration::from_secs(5))
+            .await
     }
 }
 #[async_trait]
 impl Provider for RoleClient {
+    async fn catalog(
+        &self,
+        request: &cortexkit_role_tool_provider::catalog::CatalogRequest,
+    ) -> Result<cortexkit_role_tool_provider::catalog::CatalogAnswer, String> {
+        RoleClient::catalog(self, request).await
+    }
     async fn describe(&self) -> Result<Value, String> {
         self.rpc(
             "role.describe",

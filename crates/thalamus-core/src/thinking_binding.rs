@@ -100,7 +100,7 @@ fn prefix_bound_thinking_family(model: &str) -> Option<&'static str> {
 /// API refuses it with `between_tools` on Sonnet 5.5 and with `disabled` on Haiku 5.5.
 /// For Fable 5.1 and Opus 5.5, the API only documents `adaptive` and `enabled`.
 /// Unknown or absent types must therefore leave the request unchanged.
-fn may_set_thinking_binding(model: &str, thinking_type: Option<&str>) -> bool {
+pub fn accepts_thinking_binding(model: &str, thinking_type: Option<&str>) -> bool {
     matches!(
         (prefix_bound_thinking_family(model), thinking_type),
         (Some("sonnet" | "haiku"), Some("adaptive"))
@@ -131,7 +131,7 @@ pub fn plan_thinking_binding_control(body: &[u8], anthropic_beta: &[&str]) -> Bi
     let Some(thinking) = value.get("thinking") else {
         return BindingControl::NotApplicable;
     };
-    if !may_set_thinking_binding(
+    if !accepts_thinking_binding(
         model,
         thinking.get("type").and_then(serde_json::Value::as_str),
     ) {

@@ -51,10 +51,12 @@ pub mod response_observation;
 pub mod row_version;
 pub mod steer_ledger;
 pub mod thinking_binding;
+mod token_estimate;
 pub mod tool_surface;
 pub mod transcript_read;
 pub mod transform;
 pub mod turn_phase;
+pub use token_estimate::{counted_request_bytes, EstimateBasis, RequestEstimate};
 pub mod upstream_credential;
 pub mod usage_store;
 

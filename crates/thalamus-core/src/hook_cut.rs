@@ -22,7 +22,7 @@ mod journal;
 #[path = "hook_cut_step_tests.rs"]
 mod tests;
 
-pub use contract::{Endpoint, FrozenView, StepAnswer, ViewRef};
+pub use contract::{Endpoint, FrozenView, Range, StepAnswer, ViewRef};
 pub use journal::{CutJournal, CutRecord, InstalledView};
 
 pub const PROTOCOL_VERSION: u64 = 2;
@@ -158,6 +158,169 @@ pub struct CompactionCutService {
     pub journal: CutJournal,
     pub source: Arc<dyn CompactionSource>,
     pub timeout: Duration,
+}
+
+/// An already-applied asynchronous view's whole-prefix replacement. No provider
+/// RPC is performed here: this operation only aligns the host's native history.
+pub struct PreparedCut {
+    pub request_id: String,
+    pub compaction_id: String,
+    pub version: u64,
+    pub range: Range,
+    pub head: String,
+}
+
+impl CutJournal {
+    pub fn cut_prepared(
+        &self,
+        actor: &LineageActor<'_>,
+        snapshot: &Snapshot,
+        request: &CutRequest,
+        cut: PreparedCut,
+    ) -> CutResponse {
+        match issue_prepared(self, actor, snapshot, request, cut) {
+            Ok(reply) => CutResponse::Replacement { replacement: reply },
+            Err(reason) => CutResponse::decline(reason),
+        }
+    }
+}
+fn issue_prepared(
+    journal: &CutJournal,
+    actor: &LineageActor<'_>,
+    snapshot: &Snapshot,
+    request: &CutRequest,
+    cut: PreparedCut,
+) -> Result<ReplacementReply, String> {
+    if request.protocol_version != PROTOCOL_VERSION
+        || !matches!(request.trigger.as_str(), "auto" | "manual" | "plugin")
+    {
+        return Err("unsupported protocol or trigger".into());
+    }
+    if snapshot.lineage_id != actor.lineage_id()
+        || snapshot.session_id != request.session_id
+        || snapshot.agent_id != request.agent_id
+        || cut.request_id.is_empty()
+        || cut.version == 0
+        || cut.range.from != 0
+        || cut.range.to == 0
+    {
+        return Err("native cut binding or range mismatch".into());
+    }
+    let sources = actor.sources().map_err(|e| e.to_string())?;
+    if snapshot.messages.last().map(|s| s.ordinal) != sources.last().map(|s| s.ordinal) {
+        return Err("stale native snapshot frontier".into());
+    }
+    let mut mids = HashSet::new();
+    for source in &snapshot.messages {
+        if !mids.insert(&source.mid) || !sources.contains(source) {
+            return Err("snapshot lacks immutable source provenance".into());
+        }
+    }
+    if snapshot
+        .messages
+        .windows(2)
+        .any(|p| p[0].ordinal >= p[1].ordinal)
+    {
+        return Err("snapshot source order changed".into());
+    }
+    let through = cut.range.to.checked_sub(1).ok_or("empty cut")?;
+    if actor
+        .service()
+        .map_err(|e| e.to_string())?
+        .served_through_ordinal
+        .is_none_or(|bound| through > bound)
+    {
+        return Err("native cut exceeds clean served watermark".into());
+    }
+    let source = sources
+        .iter()
+        .find(|s| s.ordinal == through)
+        .ok_or("unknown native cut ordinal")?;
+    let parts = native(&source.ingest)?.parts;
+    let endpoint = Endpoint {
+        message_id: source.mid.clone(),
+        part_index: parts.checked_sub(1).ok_or("empty endpoint message")? as u64,
+    };
+    let fingerprint =
+        digest(&serde_json::to_vec(&(snapshot, &request.messages)).map_err(|e| e.to_string())?);
+    let previous = journal.load(actor)?;
+    if !snapshot.prefix.is_empty() {
+        let installed = previous
+            .as_ref()
+            .filter(|r| r.applied)
+            .ok_or("unproven synthetic prefix")?;
+        let prefix = format!(
+            "[{}]",
+            snapshot
+                .prefix
+                .iter()
+                .map(|bytes| std::str::from_utf8(bytes).map_err(|e| e.to_string()))
+                .collect::<Result<Vec<_>, _>>()?
+                .join(",")
+        );
+        if host_text(&prefix)? != installed.reply.messages {
+            return Err("synthetic prefix changed".into());
+        }
+    } else if previous.as_ref().is_some_and(|r| r.applied) {
+        return Err("installed synthetic prefix missing".into());
+    }
+    if let Some(previous) = &previous {
+        if !previous.applied {
+            if previous.snapshot_digest == fingerprint {
+                return Ok(previous.reply.clone());
+            }
+            return Err("issued native cut not yet reconciled".into());
+        }
+        if previous.reply.view.version >= cut.version {
+            return Err("native cut already installed or stale".into());
+        }
+    }
+    let index = exact_index(snapshot, &request.messages, &endpoint)?;
+    let messages = host_text(&cut.head)?;
+    let hash = digest(cut.head.as_bytes());
+    let view = ViewRef {
+        view_id: format!("async:{}:{}:{hash}", cut.compaction_id, cut.version),
+        version: cut.version,
+        byte_length: cut.head.len() as u64,
+        sha256: hash,
+    };
+    let reply = ReplacementReply {
+        protocol_version: PROTOCOL_VERSION,
+        receipt: format!(
+            "cc-cut-{}",
+            digest(
+                &serde_json::to_vec(&(&snapshot.lineage_id, &fingerprint, &view))
+                    .map_err(|e| e.to_string())?
+            )
+        ),
+        view: view.clone(),
+        endpoint,
+        index,
+        kept_handles: request.messages[index..]
+            .iter()
+            .map(|m| m.handle.clone())
+            .collect(),
+        messages,
+    };
+    let kept_start = index
+        .checked_sub(snapshot.prefix.len())
+        .ok_or("native prefix index mismatch")?;
+    journal.issue(
+        actor,
+        CutRecord {
+            request_id: cut.request_id,
+            snapshot_digest: fingerprint,
+            reply: reply.clone(),
+            wire: cut.head.clone(),
+            head: cut.head,
+            head_ref: view,
+            range: cut.range,
+            compaction_id: cut.compaction_id,
+            kept: snapshot.messages[kept_start..].to_vec(),
+            applied: false,
+        },
+    )?;
+    Ok(reply)
 }
 
 impl CompactionCutService {

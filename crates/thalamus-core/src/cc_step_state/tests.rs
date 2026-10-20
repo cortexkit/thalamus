@@ -1005,7 +1005,7 @@ fn new_namespace_keeps_rollback_migration_chains_unchanged() {
         before,
         vec![
             ("cc_hook_cut_step", 1),
-            ("cc_step_state", 7),
+            ("cc_step_state", 8),
             ("deferred_commands", 2),
             ("descent_edges", 1),
             ("hook_cut", 1),
@@ -1040,7 +1040,7 @@ fn new_namespace_keeps_rollback_migration_chains_unchanged() {
         assert!(!outcome.store_ahead());
     }
     let new_outcome = db.migrate(NAMESPACE, MIGRATIONS).unwrap();
-    assert_eq!(new_outcome.recorded, 7);
+    assert_eq!(new_outcome.recorded, 8);
     assert_ne!(NAMESPACE, "mid");
 }
 

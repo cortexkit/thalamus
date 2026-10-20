@@ -20,12 +20,19 @@ use thalamus_runner_core::{
 };
 
 pub const NAMESPACE: &str = "cc_async_compaction";
-const MIGRATIONS: &[Migration] = &[Migration { version: 1, statements: "
+pub const MIGRATIONS: &[Migration] = &[Migration { version: 1, statements: "
 CREATE TABLE cc_async_compaction_setup(session_ref TEXT PRIMARY KEY, answer BLOB NOT NULL);
 CREATE TABLE cc_async_compaction_delivery(session_ref TEXT NOT NULL, receipt TEXT NOT NULL, outcome TEXT NOT NULL, PRIMARY KEY(session_ref,receipt)) WITHOUT ROWID;
 CREATE TABLE cc_async_compaction_overflow(session_ref TEXT PRIMARY KEY, view_version TEXT, overflow TEXT NOT NULL);
 DROP TABLE IF EXISTS usage_facts;
 DROP TABLE IF EXISTS usage_boot_state;
+" }, Migration { version: 2, statements: "
+CREATE TABLE cc_async_compaction_binding(session_ref TEXT PRIMARY KEY, binding TEXT NOT NULL);
+CREATE TABLE cc_async_compaction_guidance(session_ref TEXT NOT NULL, model TEXT NOT NULL, frozen TEXT NOT NULL, PRIMARY KEY(session_ref,model)) WITHOUT ROWID;
+CREATE TABLE cc_async_compaction_context(session_ref TEXT PRIMARY KEY, model TEXT NOT NULL, surface TEXT NOT NULL, events TEXT NOT NULL);
+CREATE TABLE cc_async_compaction_loss(session_ref TEXT PRIMARY KEY, original_scope TEXT NOT NULL, floors TEXT NOT NULL);
+CREATE TABLE cc_async_compaction_generation(session_ref TEXT PRIMARY KEY, generation_floor TEXT NOT NULL);
+CREATE TABLE cc_async_compaction_branch(session_ref TEXT PRIMARY KEY, original_scope TEXT NOT NULL, target_scope TEXT);
 " }];
 
 #[derive(Debug)]
@@ -49,6 +56,12 @@ impl From<cortexkit_store::StoreError> for Error {
 
 #[async_trait]
 pub trait Provider: Send + Sync {
+    async fn catalog(
+        &self,
+        _request: &cortexkit_role_tool_provider::catalog::CatalogRequest,
+    ) -> Result<cortexkit_role_tool_provider::catalog::CatalogAnswer, String> {
+        Err("guidance_unavailable".into())
+    }
     async fn describe(&self) -> Result<serde_json::Value, String>;
     async fn setup(&self, request: &SetupRequest, budget: Duration) -> Result<Vec<u8>, String>;
     async fn view_get(&self, request: &ViewGetRequest) -> Result<ViewGetAnswer, String>;
@@ -69,7 +82,355 @@ pub struct OverflowRecord {
     pub view_version: Option<u64>,
     pub overflow: contract::ride::Overflow,
 }
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Binding {
+    pub project: String,
+    pub session: String,
+    pub session_id: String,
+    pub agent_id: Option<String>,
+    pub provider: String,
+    pub scope: thalamus_core::mid::cc_step_state::Scope,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Guidance {
+    pub text: String,
+    pub digest: String,
+    pub tools: Vec<String>,
+    pub composition: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct RecoveryFloors {
+    pub tags: u64,
+    pub lineage_generation: u64,
+    pub notice_seq: u64,
+}
+
+// Head and worker guidance are distinct catalog items. A worker needs the
+// conversation's model to select its tool surface, not a provider default.
+pub const HEAD_GUIDANCE_PRESET: &str = "head";
+pub const WORKER_GUIDANCE_PRESET: &str = "worker";
+
 impl Session {
+    pub fn main_model(&self) -> Result<Option<String>, Error> {
+        Ok(self.store.with_read(|conn| {
+            conn.query_row(
+                "SELECT model FROM cc_async_compaction_context WHERE session_ref=?1",
+                [&self.reference],
+                |r| r.get(0),
+            )
+            .optional()
+        })?)
+    }
+    pub fn pending_branch(
+        &self,
+    ) -> Result<
+        Option<(
+            thalamus_core::mid::cc_step_state::Scope,
+            Option<thalamus_core::mid::cc_step_state::Scope>,
+        )>,
+        Error,
+    > {
+        let row:Option<(String,Option<String>)>=self.store.with_read(|conn|conn.query_row("SELECT original_scope,target_scope FROM cc_async_compaction_branch WHERE session_ref=?1",[&self.reference],|r|Ok((r.get(0)?,r.get(1)?))).optional())?;
+        row.map(|(old, new)| {
+            Ok((
+                serde_json::from_str(&old).map_err(|e| Error(e.to_string()))?,
+                new.map(|s| serde_json::from_str(&s).map_err(|e| Error(e.to_string())))
+                    .transpose()?,
+            ))
+        })
+        .transpose()
+    }
+    pub fn begin_branch(
+        &self,
+        scope: &thalamus_core::mid::cc_step_state::Scope,
+    ) -> Result<(), Error> {
+        let scope = serde_json::to_string(scope).map_err(|e| Error(e.to_string()))?;
+        self.store.with_conn_fenced(|conn| {
+            conn.execute(
+                "INSERT OR IGNORE INTO cc_async_compaction_branch VALUES (?1,?2,NULL)",
+                params![self.reference, scope],
+            )?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+    pub fn target_branch(
+        &self,
+        scope: &thalamus_core::mid::cc_step_state::Scope,
+    ) -> Result<(), Error> {
+        let scope = serde_json::to_string(scope).map_err(|e| Error(e.to_string()))?;
+        self.store.with_conn_fenced(|conn| {
+            conn.execute(
+                "UPDATE cc_async_compaction_branch SET target_scope=?2 WHERE session_ref=?1",
+                params![self.reference, scope],
+            )?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+    pub fn finish_branch(&self) -> Result<(), Error> {
+        self.store.with_conn_fenced(|conn| {
+            conn.execute(
+                "DELETE FROM cc_async_compaction_branch WHERE session_ref=?1",
+                [&self.reference],
+            )?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+    pub fn recovery_generation_floor(&self) -> Result<u64, Error> {
+        let value: Option<String> = self.store.with_read(|conn| {
+            conn.query_row(
+                "SELECT generation_floor FROM cc_async_compaction_generation WHERE session_ref=?1",
+                [&self.reference],
+                |r| r.get(0),
+            )
+            .optional()
+        })?;
+        value
+            .map(|v| {
+                v.parse()
+                    .map_err(|_| Error("invalid recovery generation floor".into()))
+            })
+            .transpose()
+            .map(|v| v.unwrap_or(0))
+    }
+    pub fn pending_state_loss(
+        &self,
+    ) -> Result<Option<(thalamus_core::mid::cc_step_state::Scope, RecoveryFloors)>, Error> {
+        let row: Option<(String, String)> = self.store.with_read(|conn| {
+            conn.query_row(
+                "SELECT original_scope,floors FROM cc_async_compaction_loss WHERE session_ref=?1",
+                [&self.reference],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+        })?;
+        row.map(|(scope, floors)| {
+            Ok((
+                serde_json::from_str(&scope).map_err(|e| Error(e.to_string()))?,
+                serde_json::from_str(&floors).map_err(|e| Error(e.to_string()))?,
+            ))
+        })
+        .transpose()
+    }
+    pub fn begin_state_loss(
+        &self,
+        scope: &thalamus_core::mid::cc_step_state::Scope,
+        mut floors: RecoveryFloors,
+    ) -> Result<(), Error> {
+        if floors.tags >= i64::MAX as u64 || floors.notice_seq == u64::MAX {
+            return Err(Error("recovery counter space exhausted".into()));
+        }
+        let original = if let Some((old, previous)) = self.pending_state_loss()? {
+            floors.tags = floors.tags.max(previous.tags);
+            floors.lineage_generation = floors.lineage_generation.max(previous.lineage_generation);
+            floors.notice_seq = floors.notice_seq.max(previous.notice_seq);
+            old
+        } else {
+            scope.clone()
+        };
+        let scope = serde_json::to_string(&original).map_err(|e| Error(e.to_string()))?;
+        let floors = serde_json::to_string(&floors).map_err(|e| Error(e.to_string()))?;
+        self.store.with_conn_fenced(|conn| {conn.execute("INSERT INTO cc_async_compaction_loss VALUES (?1,?2,?3) ON CONFLICT(session_ref) DO UPDATE SET floors=excluded.floors",params![self.reference,scope,floors])?;Ok(())})?;
+        Ok(())
+    }
+    pub fn reset_engine_after_loss(&self, notice_floor: u64) -> Result<(), Error> {
+        self.engine.reset_after_state_loss()?;
+        self.engine.raise_notice_floor(notice_floor)?;
+        Ok(())
+    }
+    pub fn reset_engine_for_branch(&self) -> Result<(), Error> {
+        Ok(self.engine.reset_after_state_loss()?)
+    }
+    pub fn finish_state_loss(&self, floors: RecoveryFloors) -> Result<(), Error> {
+        self.store.with_conn_fenced(|conn|{
+            conn.execute("DELETE FROM cc_async_compaction_branch WHERE session_ref=?1",[&self.reference])?;
+            conn.execute("INSERT INTO cc_async_compaction_generation VALUES (?1,?2) ON CONFLICT(session_ref) DO UPDATE SET generation_floor=excluded.generation_floor",params![self.reference,floors.lineage_generation.to_string()])?;
+            conn.execute("DELETE FROM cc_async_compaction_overflow WHERE session_ref=?1",[&self.reference])?;
+            conn.execute("UPDATE cc_async_compaction_context SET events='[]' WHERE session_ref=?1",[&self.reference])?;
+            conn.execute("DELETE FROM cc_async_compaction_loss WHERE session_ref=?1",[&self.reference])?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+    pub fn applied_view(&self) -> Option<Arc<CompactionView>> {
+        self.engine.applied_view()
+    }
+    pub fn pending_version(&self) -> Option<u64> {
+        self.engine.pending_version()
+    }
+    pub fn marker_due(&self) -> Option<(u64, contract::view::ViewCut)> {
+        self.engine.marker_due()
+    }
+    pub fn has_pending_marker(&self) -> Result<bool, Error> {
+        Ok(self.engine.has_pending_marker()?)
+    }
+    pub fn current_plan(&self) -> Result<Plan, Error> {
+        match self.engine.applied_view() {
+            Some(view) => Ok(thalamus_runner_core::compaction::plan::preferred_plan(
+                &view,
+            )),
+            None => self.initial_plan(),
+        }
+    }
+    pub fn bindings(store: &SqliteStore) -> Result<Vec<(String, Binding)>, Error> {
+        let rows: Vec<(String, String)> = store.with_read(|conn| {
+            let mut query =
+                conn.prepare("SELECT session_ref,binding FROM cc_async_compaction_binding")?;
+            let rows = query.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect()
+        })?;
+        rows.into_iter()
+            .map(|(reference, json)| {
+                Ok((
+                    reference,
+                    serde_json::from_str(&json).map_err(|e| Error(e.to_string()))?,
+                ))
+            })
+            .collect()
+    }
+
+    pub fn bind(&self, binding: &Binding) -> Result<(), Error> {
+        let json = serde_json::to_string(binding).map_err(|e| Error(e.to_string()))?;
+        self.store.with_conn_fenced(|conn| {
+            conn.execute("INSERT INTO cc_async_compaction_binding VALUES (?1,?2) ON CONFLICT(session_ref) DO UPDATE SET binding=excluded.binding", params![self.reference,json])?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    pub async fn guidance(
+        &self,
+        provider: &impl Provider,
+        module: &str,
+        model: &str,
+        worker: bool,
+        refresh: bool,
+    ) -> Result<Guidance, Error> {
+        use cortexkit_role_tool_provider::catalog::{
+            composition_digest, system_text_digest, CatalogRequest, SystemTextItem,
+        };
+        let stored: Option<String> = self.store.with_read(|conn| {
+            conn.query_row(
+                "SELECT frozen FROM cc_async_compaction_guidance WHERE session_ref=?1 AND model=?2",
+                params![self.reference, model],
+                |r| r.get(0),
+            )
+            .optional()
+        })?;
+        if let Some(json) = stored.filter(|_| !refresh) {
+            return serde_json::from_str(&json).map_err(|e| Error(e.to_string()));
+        }
+        let offered = provider
+            .catalog(&CatalogRequest::new(serde_json::Map::new()).with_preset(HEAD_GUIDANCE_PRESET))
+            .await
+            .map_err(|e| Error(format!("guidance_unavailable: {e}")))?;
+        let mut names: Vec<String> = offered.tools.iter().map(|t| t.name.clone()).collect();
+        names.sort();
+        if names.windows(2).any(|p| p[0] == p[1]) {
+            return Err(Error(
+                "guidance_unavailable: duplicate canonical tool".into(),
+            ));
+        }
+        let tools: Vec<_> = offered
+            .tools
+            .iter()
+            .map(|t| serde_json::json!({"name":t.name,"capabilities":t.capabilities}))
+            .collect();
+        let composition: serde_json::Map<String,serde_json::Value> = serde_json::from_value(serde_json::json!({"providers":[{"provider":module,"tools":tools}],"step_transform_items":[]})).map_err(|e| Error(e.to_string()))?;
+        let expected = composition_digest(&serde_json::Value::Object(composition.clone()))
+            .map_err(|e| Error(e.to_string()))?;
+        let request = CatalogRequest::new(serde_json::Map::new())
+            .with_composition(composition.clone())
+            .with_system_text(SystemTextItem {
+                preset: if worker {
+                    WORKER_GUIDANCE_PRESET
+                } else {
+                    HEAD_GUIDANCE_PRESET
+                }
+                .into(),
+                params: serde_json::from_value(if worker {
+                    serde_json::json!({"model":model})
+                } else {
+                    serde_json::json!({})
+                })
+                .map_err(|e| Error(e.to_string()))?,
+            });
+        let answer = provider
+            .catalog(&request)
+            .await
+            .map_err(|e| Error(format!("guidance_unavailable: {e}")))?;
+        let text = answer
+            .system_text
+            .ok_or_else(|| Error("guidance_unavailable: missing system_text".into()))?;
+        let bytes = text
+            .text
+            .ok_or_else(|| Error("guidance_unavailable: refused system_text".into()))?;
+        if text.item_digest != system_text_digest(&bytes)
+            || text.tool_names.as_ref() != Some(&names)
+            || answer
+                .composition_digest
+                .as_ref()
+                .is_some_and(|digest| digest != &expected)
+            || text
+                .composition_digest
+                .as_ref()
+                .is_some_and(|digest| digest != &expected)
+        {
+            return Err(Error(
+                "guidance_unavailable: catalog text/tool/digest mismatch".into(),
+            ));
+        }
+        let guidance = Guidance {
+            text: bytes,
+            digest: text.item_digest,
+            tools: names,
+            composition,
+        };
+        let json = serde_json::to_string(&guidance).map_err(|e| Error(e.to_string()))?;
+        self.store.with_conn_fenced(|conn| {
+            conn.execute("INSERT INTO cc_async_compaction_guidance VALUES (?1,?2,?3) ON CONFLICT(session_ref,model) DO UPDATE SET frozen=excluded.frozen",params![self.reference,model,json])?;
+            Ok(())
+        })?;
+        Ok(guidance)
+    }
+
+    pub fn request_context(
+        &self,
+        model: &str,
+        surface: &str,
+    ) -> Result<Vec<contract::ride::RideCause>, Error> {
+        let mut causes = Vec::new();
+        self.store.with_conn_fenced(|conn| {
+            let previous: Option<(String,String,String)> = conn.query_row("SELECT model,surface,events FROM cc_async_compaction_context WHERE session_ref=?1", [&self.reference], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+            let mut events: Vec<String> = previous.as_ref().map(|p| serde_json::from_str(&p.2)).transpose().map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?.unwrap_or_default();
+            if let Some((old,old_surface,_)) = previous {
+                if old != model { causes.push(contract::ride::RideCause::ModelChange); if !events.iter().any(|e| e == "model_change") {events.push("model_change".into());} }
+                if old_surface != surface { causes.push(contract::ride::RideCause::SurfaceChange); if !events.iter().any(|e| e == "surface_change") {events.push("surface_change".into());} }
+            }
+            let events = serde_json::to_string(&events).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+            conn.execute("INSERT INTO cc_async_compaction_context VALUES (?1,?2,?3,?4) ON CONFLICT(session_ref) DO UPDATE SET model=excluded.model,surface=excluded.surface,events=excluded.events", params![self.reference,model,surface,events])?;
+            Ok(())
+        })?;
+        Ok(causes)
+    }
+
+    pub fn queue_event(&self, event: contract::notice::Event, sent_ttl: bool) -> Result<(), Error> {
+        Ok(self.engine.queue_event(event, sent_ttl)?)
+    }
+    pub fn marker_outcome(
+        &self,
+        version: u64,
+        cut: &str,
+        outcome: contract::notice::MarkerOutcome,
+    ) -> Result<(), Error> {
+        Ok(self.engine.marker_outcome(version, cut, outcome)?)
+    }
+
     pub fn open(store: Arc<SqliteStore>, reference: &str) -> Result<Self, Error> {
         let engine = Engine::open(store.clone(), reference)?;
         if store.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {
@@ -205,10 +566,36 @@ impl Session {
     /// record_notice commits sequence, headers and consumed events before a bus
     /// implementation can observe the claim check. Publish failures retain it.
     pub fn advanced(&self, input: NoticeInput<'_>) -> Result<AdvanceNotice, Error> {
-        Ok(self.engine.record_notice(input)?)
+        let pending: Option<String> = self.store.with_read(|conn| {
+            conn.query_row(
+                "SELECT events FROM cc_async_compaction_context WHERE session_ref=?1",
+                [&self.reference],
+                |r| r.get(0),
+            )
+            .optional()
+        })?;
+        if let Some(pending) = pending {
+            let events: Vec<String> =
+                serde_json::from_str(&pending).map_err(|e| Error(e.to_string()))?;
+            for event in events {
+                self.engine.queue_event(
+                    contract::notice::Event::parse(&event).map_err(|e| Error(e.name()))?,
+                    false,
+                )?;
+            }
+        }
+        let notice = self.engine.record_notice(input)?;
+        self.store.with_conn_fenced(|conn| {
+            conn.execute(
+                "UPDATE cc_async_compaction_context SET events='[]' WHERE session_ref=?1",
+                [&self.reference],
+            )?;
+            Ok(())
+        })?;
+        Ok(notice)
     }
 
-    pub async fn publish_pending(&self, bus: &impl Bus) -> Result<usize, Error> {
+    pub async fn publish_pending(&self, bus: &(impl Bus + ?Sized)) -> Result<usize, Error> {
         let pending = self.engine.unpublished()?;
         let mut count = 0;
         for notice in pending {
@@ -240,7 +627,7 @@ impl Session {
         &self,
         delivery: &Delivery,
         provider: &impl Provider,
-        bus: &impl Bus,
+        bus: &(impl Bus + ?Sized),
         lineage: &str,
         transcript: &[Transcript],
     ) -> Result<(), Error> {
@@ -277,6 +664,7 @@ impl Session {
     pub fn ceiling_machine(
         &self,
         budget: &RequestBudget,
+        sent_ttl_ms: Option<u64>,
     ) -> Result<thalamus_runner_core::compaction::rides::Machine, Error> {
         let Some(SetupAnswer::Ready { mut ceiling, .. }) = self.recorded_setup()? else {
             return Err(Error("compaction_unavailable: setup not recorded".into()));
@@ -286,7 +674,7 @@ impl Session {
                 .pause_ms(policy.wait_ms)
                 .ok_or_else(|| Error("context_ceiling: request deadline exhausted".into()))?;
         }
-        thalamus_runner_core::compaction::rides::Machine::new(&self.reference, ceiling, None)
+        thalamus_runner_core::compaction::rides::Machine::new(&self.reference, ceiling, sent_ttl_ms)
             .map_err(Error)
     }
 

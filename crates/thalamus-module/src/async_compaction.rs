@@ -4,15 +4,62 @@
 //! served-byte replay and Anthropic binding controls. This adapter deliberately
 //! disables engine tag rendering; a view never allocates or re-renders a tag.
 
+pub mod admission;
 pub mod bus;
 pub mod deadline;
+pub mod model;
 pub mod provider;
 mod session;
 
-pub use session::{Error, Provider, Session, NAMESPACE};
+pub use session::{
+    Binding, Error, Guidance, Provider, RecoveryFloors, Session, MIGRATIONS, NAMESPACE,
+};
 pub use thalamus_runner_core::compaction::contract;
 
 pub const SERIALIZER_PROFILE: &str = "anthropic-messages";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeTrigger {
+    Auto,
+    Manual,
+    Plugin,
+}
+impl NativeTrigger {
+    pub fn parse(value: &str) -> Result<Self, Error> {
+        match value {
+            "auto" => Ok(Self::Auto),
+            "manual" => Ok(Self::Manual),
+            "plugin" => Ok(Self::Plugin),
+            _ => Err(Error("unsupported native compaction trigger".into())),
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApplyCause {
+    Request,
+    Ceiling,
+    NativeCompact { trigger: NativeTrigger },
+}
+impl ApplyCause {
+    pub fn lifts_signed_deferral(self) -> bool {
+        self != Self::Request
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Request => "request",
+            Self::Ceiling => "ceiling",
+            Self::NativeCompact {
+                trigger: NativeTrigger::Auto,
+            } => "native_compact_auto",
+            Self::NativeCompact {
+                trigger: NativeTrigger::Manual,
+            } => "native_compact_manual",
+            Self::NativeCompact {
+                trigger: NativeTrigger::Plugin,
+            } => "native_compact_plugin",
+        }
+    }
+}
 
 /// Check the compaction provider's operations and message encoding before Setup.
 /// Requiring the Anthropic schema prevents replacements in another harness's JSON
@@ -27,6 +74,20 @@ pub fn check_describe(value: &serde_json::Value) -> Result<(), Error> {
                 .join(","),
         )
     })?;
+    let describe: contract::describe::RoleDescribe = serde_json::from_value(value.clone())
+        .map_err(|_| Error("compaction_unavailable: malformed role.describe".into()))?;
+    let unmet: Vec<_> = describe
+        .runner_groups
+        .iter()
+        .filter(|group| !["compaction", "transcript_reads", "tags"].contains(&group.as_str()))
+        .cloned()
+        .collect();
+    if !unmet.is_empty() {
+        return Err(Error(format!(
+            "compaction_unavailable: unmet_runner_groups: {}",
+            unmet.join(",")
+        )));
+    }
     if !value["serializer_profiles"]
         .as_array()
         .is_some_and(|profiles| {

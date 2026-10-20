@@ -1,38 +1,6 @@
 # Each control injects an independent regression; never apply these edits to production.
 
 [[control]]
-id = "cc-step-post-assistant-required-for-tool-pairing"
-guards = "A completed assistant message must reach the provider before its tool results, including when it has no text."
-file = "crates/thalamus-module/src/cc_step_lane/render.rs"
-old = 'if texts.is_empty() && role != "assistant" {'
-new = 'if role == "assistant" || texts.is_empty() { /* NON-VACUITY BREAK */'
-test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::post_assistant_pairs_tool_results_and_replays_edits"]
-select = "expected"
-timeout_s = 600
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-step-post-assistant-precedes-post-tool"
-guards = "Each assistant message's post_assistant runs before its post_tool results, in source order."
-file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-old = "for source in sources.iter().filter(|s| s.ordinal >= applied.range_to) {"
-new = '''let mut reordered: Vec<_> = sources.iter().filter(|s| s.ordinal >= applied.range_to).collect();
-reordered.sort_by_key(|source| serde_json::from_slice::<serde_json::Value>(&source.ingest).unwrap()["role"] == "assistant"); /* NON-VACUITY BREAK */
-for source in reordered {'''
-test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::post_assistant_order_is_per_message"]
-select = "expected"
-timeout_s = 600
-build_timeout_s = 1800
-
-[[control]]
 id = "cc-step-ingest-cache-exact-wire-key"
 guards = "Cached ingest validation is reusable only for the exact original message bytes."
 file = "crates/thalamus-module/src/cc_step_lane/message_cache.rs"
@@ -79,21 +47,6 @@ runner = "cargo"
 package = "thalamus-module"
 target = "--bin ck-thalamus"
 expect_red = ["cc_step_codec::tests::cached_projection_matches_full_array_decode_and_invalidates_changed_input"]
-select = "expected"
-timeout_s = 600
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-step-tool-index-latest-valid-name"
-guards = "A per-snapshot tool-name index has the same newest-valid-name semantics as a reverse scan."
-file = "crates/thalamus-module/src/cc_step_lane/tool_names.rs"
-old = "for source in sources.iter().rev() {"
-new = "for source in sources.iter() /* NON-VACUITY BREAK */ {"
-test_file = "crates/thalamus-module/src/cc_step_lane/tool_names.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tool_names::tests::index_matches_reverse_scan_and_changed_history"]
 select = "expected"
 timeout_s = 600
 build_timeout_s = 1800
@@ -218,114 +171,6 @@ expect_message = "a fifth provider marker escaped"
 # Only its expect_red test should fail; every sibling test must still pass.
 
 [[control]]
-id = "cc-step-channel2-requires-2xx-headers"
-guards = "A provider 5xx response leaves Channel-2 pending instead of acknowledging delivery."
-file = "crates/thalamus-module/src/step_contract/adapters.rs"
-old = 'if !(200..300).contains(&status) {'
-new = '''// NON-VACUITY BREAK: treat server failures as successful notice dispatch.
-        if !(200..300).contains(&status) && !(500..600).contains(&status) {'''
-test_file = "crates/thalamus-module/src/step_contract/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["step_contract::tests::channel2_5xx_never_acknowledges"]
-only = false
-timeout_s = 180
-build_timeout_s = 600
-
-[control.select]
-filter = "step_contract::tests"
-
-[[control]]
-id = "cc-step-unmeasured-fill-is-absent"
-guards = "An unmeasured step status refuses any fill before transport."
-file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-old = "status.mid_turn = Some(input.mid_turn);"
-new = '''status.fill = Some(compaction::geometry::Fill { input_tokens: 0, basis: "measured".into(), observed_request_id: None }); // NON-VACUITY BREAK
-        status.mid_turn = Some(input.mid_turn);'''
-test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::a_turn_is_ingested_hooked_and_transformed"]
-only = false
-timeout_s = 300
-build_timeout_s = 1800
-
-[control.select]
-filter = "cc_step_lane"
-
-[[control]]
-id = "cc-step-measured-fill-is-omitted"
-guards = "Measured usage stays in the gateway estimate and never crosses the Magic Context wire boundary."
-file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-old = "status.mid_turn = Some(input.mid_turn);"
-new = '''if let Some(usage) = usage {
-            status.fill = Some(compaction::geometry::Fill {
-                input_tokens: usage.current_total_input_tokens,
-                basis: "measured".into(),
-                observed_request_id: None,
-            });
-        }
-        status.mid_turn = Some(input.mid_turn); // NON-VACUITY BREAK'''
-test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::measured_usage_is_not_sent_as_fill"]
-only = false
-timeout_s = 300
-build_timeout_s = 1800
-
-[control.select]
-filter = "cc_step_lane"
-
-[[control]]
-id = "cc-step-view-page-must-echo-digest"
-guards = "Every replacement page echoes the frozen digest, even when its raw bytes would pass the final hash."
-file = "crates/thalamus-module/src/step_contract/views.rs"
-old = 'if echoed != *view {'
-new = '''// NON-VACUITY BREAK: accept a page whose whole-view digest echo differs.
-                    if echoed.view_id != view.view_id || echoed.version != view.version || echoed.byte_length != view.byte_length {'''
-test_file = "crates/thalamus-module/src/step_contract/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["step_contract::tests::wrong_page_digest_is_refused"]
-only = false
-timeout_s = 180
-build_timeout_s = 600
-
-[control.select]
-filter = "step_contract::tests"
-
-[[control]]
-id = "cc-step-unknown-error-cannot-forward"
-guards = "An unknown ERROR remains retryable refusal, never a successful raw diagnostic reply."
-file = "crates/thalamus-module/src/step_contract/errors.rs"
-old = '''        _ => Err(Failure::Refused {
-            code: code.into(),
-            message: message.into(),
-            retryable: true,
-        }),'''
-new = '''// NON-VACUITY BREAK: forward an unknown ERROR diagnostic as a successful reply.
-        _ => Ok(message.as_bytes().to_vec()),'''
-test_file = "crates/thalamus-module/src/step_contract/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["step_contract::tests::unknown_error_is_retryable_but_never_forwarded"]
-only = false
-timeout_s = 180
-build_timeout_s = 600
-
-[control.select]
-filter = "step_contract::tests"
-
-# Native hook-cut controls run the complete hook suite so a targeted red result
-# must retain its unrelated green cases. The mod proof uses the real Claude host.
-
-[[control]]
 id = "cc-hook-cut-never-snaps-partial-endpoint"
 guards = "An exact partial-message endpoint declines instead of snapping to a whole-message edge."
 file = "crates/thalamus-core/src/hook_cut.rs"
@@ -406,66 +251,6 @@ expect_message = "NotApplicable"
 # listener and a fake Magic Context, so a targeted red keeps its siblings green.
 
 [[control]]
-id = "cc-step-lane-mc-error-never-forwards-raw"
-guards = "An undocumented Magic Context error refuses the turn with zero upstream bytes instead of forwarding the client's request."
-file = "crates/thalamus-module/src/cc_step_lane.rs"
-old = 'TransformOutcome::RawOnlyFence(format!("{stage}: {code}: {message}"))'
-new = '{ let _ = (code, message); TransformOutcome::Passthrough } /* NON-VACUITY BREAK */'
-test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::an_unknown_mc_error_is_refused_with_zero_upstream_bytes"]
-only = false
-timeout_s = 300
-build_timeout_s = 1800
-
-[control.select]
-filter = "cc_step_lane"
-
-[[control]]
-id = "cc-step-lane-notice-ack-requires-2xx"
-guards = "A notice served on a request the provider answered non-2xx stays pending; only a 2xx produces the receipt the next status reports."
-file = "crates/thalamus-module/src/cc_step_lane/delivery.rs"
-old = '''                status,
-'''
-new = '''                { let _ = status; 200 }, /* NON-VACUITY BREAK */
-'''
-test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::channel2_is_acknowledged_only_after_a_2xx"]
-only = false
-timeout_s = 300
-build_timeout_s = 1800
-
-[control.select]
-filter = "cc_step_lane"
-
-[[control]]
-# Re-asking MC for a frozen message allocates new tags: later messages' tags shift,
-# so both tests that pin tag numbers across turns go red together.
-id = "cc-step-lane-frozen-answer-is-not-recomputed"
-guards = "A message whose hook answer is frozen is never hooked again; later requests replay the frozen bytes."
-file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-old = '''let existing = steps.get(source.mid.as_str()).copied();
-        if existing.is_some_and(|step| step.answer.is_some()) {'''
-new = '''let existing = steps.get(source.mid.as_str()).copied();
-        if existing.is_some_and(|step| step.answer.is_some()) && false /* NON-VACUITY BREAK */ {'''
-test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::a_frozen_answer_is_replayed_byte_identically", "cc_step_lane::tests::a_compaction_replacement_is_applied_through_the_hook"]
-only = false
-timeout_s = 300
-build_timeout_s = 1800
-
-[control.select]
-filter = "cc_step_lane"
-
-[[control]]
 id = "cc-step-lane-managed-summary-refused"
 guards = "A managed conversation's native summary request is refused with the hook code and never reaches the provider."
 file = "crates/thalamus-core/src/proxy.rs"
@@ -502,150 +287,6 @@ build_timeout_s = 1800
 filter = "hook_cut::tests"
 
 [[control]]
-id = "cc-step-lane-unanswered-step-serves-last-view"
-guards = "When Magic Context does not answer a step, an append past the last view's range is served from that view instead of refused."
-file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-old = '''Err(Stop(outcome, LastView::Admissible)) => {
-            drop(client);'''
-new = '''Err(Stop(outcome, LastView::Admissible)) if false /* NON-VACUITY BREAK */ => {
-            drop(client);'''
-test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::an_unanswered_step_serves_the_last_view_for_an_append"]
-only = false
-timeout_s = 300
-build_timeout_s = 1800
-
-[control.select]
-filter = "cc_step_lane"
-
-[[control]]
-id = "cc-step-lane-side-request-never-forks"
-guards = "A side request (prior array with its last message replaced) is served against the existing lineage without forking or re-bootstrapping it."
-file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-old = '''    let side_request =
-        known.len() >= 2 &&'''
-new = '''    let side_request = false /* NON-VACUITY BREAK */ &&
-        known.len() >= 2 &&'''
-test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::a_side_request_is_served_without_forking_the_lineage"]
-only = false
-timeout_s = 300
-build_timeout_s = 1800
-
-[control.select]
-filter = "cc_step_lane"
-
-[[control]]
-id = "cc-replay-bundle-bypass-is-not-production"
-guards = "A normal build refuses an unadvertised bundle; only the debug replay feature can bypass absence."
-file = "crates/thalamus-module/src/attach_check.rs"
-old = '#[cfg(feature = "replay-harness")]'
-new = '// NON-VACUITY BREAK: compile the replay bypass into normal builds.'
-test_file = "crates/thalamus-module/src/attach_check.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["attach_check::tests::unadvertised_step_bundle_refuses_without_replay_feature"]
-only = false
-timeout_s = 600
-build_timeout_s = 1800
-
-[control.select]
-filter = "attach_check::tests"
-
-[[control]]
-id = "cc-step-transient-serves-last-view"
-guards = "A transient MC error can serve a managed last view for an append without a raw retry."
-file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-old = '"transient"'
-new = '"transient_disabled" /* NON-VACUITY BREAK: refuse a transient outage. */'
-test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::transient_and_provider_busy_serve_the_last_view_for_an_append"]
-only = false
-timeout_s = 600
-build_timeout_s = 1800
-
-[control.select]
-filter = "cc_step_lane::tests"
-
-[[control]]
-id = "cc-step-status-page-byte-boundary"
-guards = "Encoded status pages count every byte, never cross the exclusive cap, and never split a message."
-file = "crates/thalamus-module/src/step_contract.rs"
-old = 'overhead + payload + if more { br#","more":true"#.len() } else { 0 }'
-new = '''overhead + payload - 1 + if more { br#","more":true"#.len() } else { 0 } // NON-VACUITY BREAK'''
-test_file = "crates/thalamus-module/src/step_contract/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["step_contract::tests::status_page_size_is_exact_at_the_byte_boundary"]
-only = false
-timeout_s = 180
-build_timeout_s = 600
-
-[control.select]
-filter = "step_contract::tests"
-
-# An empty range removes no source messages, so it has no coverage endpoint.
-# With no replacement messages it leaves the transcript unchanged (an identity).
-# Most peer fixtures return this identity from setup; requiring raw_view breaks
-# their setup too. Select the named regression instead of the whole shared suite.
-
-[[control]]
-id = "cc-step-empty-identity-does-not-require-raw-view"
-guards = "An empty identity answer serves source bytes unchanged and remains a versioned, replayable view."
-file = "crates/thalamus-module/src/step_contract/views.rs"
-old = 'if !compaction.range.is_empty() || coverage.is_some() {'
-new = 'if compaction.raw_view.is_none() || !compaction.range.is_empty() || coverage.is_some() { // NON-VACUITY BREAK'
-test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::identity_serves_source_bytes_and_tracks_version_through_replay_and_fold"]
-timeout_s = 300
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-step-nonempty-unfrozen-insertion-refused"
-guards = "A non-empty insertion without a frozen raw view is rejected structurally, never published."
-file = "crates/thalamus-module/src/step_contract/views.rs"
-old = 'if !compaction.replacement.is_empty() {'
-new = 'if false /* NON-VACUITY BREAK */ && !compaction.replacement.is_empty() {'
-test_file = "crates/thalamus-module/src/step_contract/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["step_contract::tests::nonempty_unfrozen_insertion_is_structural"]
-timeout_s = 300
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-step-cache-marker-form-is-not-source-identity"
-guards = "Moving a cache marker from a one-text-block message to a later message keeps source MIDs and lineage while forwarding the current scalar form."
-file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-old = 'if super::source::same_source(&source.ingest, bytes) {'
-new = 'if &source.ingest == bytes /* NON-VACUITY BREAK: treat the cache wrapper as identity. */ {'
-test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::cache_marker_system_form_flip_keeps_source_lineage_and_current_wire_form"]
-select = "expected"
-timeout_s = 300
-build_timeout_s = 1800
-
-[[control]]
 id = "cc-step-broca-legacy-marker-targets-stay-message-indexed"
 guards = "Legacy Broca marker targets index the ranked candidate list by message_index and keep the last cacheable CK block."
 file = "crates/thalamus-module/src/ck_map.rs"
@@ -676,66 +317,6 @@ timeout_s = 300
 build_timeout_s = 1800
 
 [[control]]
-id = "cc-step-retained-prefix-sends-descent"
-guards = "A lineage replacing later source history declares only its byte-identically retained prefix to the provider's applied lineage."
-file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-old = 'status.descends_from = provider_descent(&context);'
-new = 'status.descends_from = None; /* NON-VACUITY BREAK */'
-test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::retained_prefix_fork_sends_ancestry_to_the_applied_provider_lineage"]
-select = "expected"
-timeout_s = 300
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-step-setup-descent-requires-provider-declaration"
-guards = "Setup inherits a retained prefix only when role.describe explicitly enables setup_descends_from; step ancestry remains independent."
-file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-old = 'if plan.setup_descends_from {'
-new = 'if true /* NON-VACUITY BREAK: send setup ancestry without provider support. */ {'
-test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::setup_descent_is_omitted_when_declared_false"]
-select = "expected"
-timeout_s = 300
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-step-retained-prefix-hooks-send-descent"
-guards = "Every hook on a retained-prefix fork declares the same ancestry as its step before the provider judges inherited tool results."
-file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-old = 'call.descends_from = descent.clone();'
-new = 'call.descends_from = None; /* NON-VACUITY BREAK */'
-test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::retained_prefix_fork_hooks_declare_the_steps_descent"]
-select = "expected"
-timeout_s = 300
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-step-no-prefix-needs-fresh-provider-session"
-guards = "A source-ledger fork with no retained prefix is a fresh provider conversation, even when MID classification kept the same key."
-file = "crates/thalamus-core/src/cc_step_state/store.rs"
-old = 'ProviderContext::fresh(&child.lineage_id())'
-new = 'ProviderContext::fresh(&from.lineage_id()) /* NON-VACUITY BREAK */'
-test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::identity_repin_without_retained_source_gets_a_fresh_provider_session"]
-select = "expected"
-timeout_s = 300
-build_timeout_s = 1800
-
-[[control]]
 id = "cc-step-rebuild-checks-envelope-digest"
 guards = "A rebuilt publication must match the original byte digest before recovery or dispatch."
 file = "crates/thalamus-core/src/cc_step_state/store.rs"
@@ -752,24 +333,6 @@ build_timeout_s = 1800
 
 [control.select]
 filter = "mid::cc_step_state::tests"
-
-[[control]]
-id = "cc-step-decision-row-keeps-mc-timing"
-guards = "Every step-lane decision row carries request-local monotonic MC wait accounting."
-file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-old = "thalamus_core::decision_log::timing::activate();"
-new = "// NON-VACUITY BREAK: omit step timing from the decision row."
-test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::concurrent_decision_rows_keep_mc_waits_request_local_and_sum_pages"]
-only = false
-timeout_s = 300
-build_timeout_s = 1800
-
-[control.select]
-filter = "cc_step_lane"
 
 [[control]]
 id = "cc-step-assets-collected-after-last-recipe"
@@ -919,19 +482,6 @@ expect_red = ["proxy::tests::a_configured_gateway_with_nothing_installed_refuses
 expect_message = "a turn must be refused"
 
 [[control]]
-id = "peer-refusal-code-is-exact"
-guards = "Only the exact protected_tool_results_over_limit code is a terminal peer refusal"
-file = "crates/thalamus-module/src/step_contract/errors.rs"
-old = 'code == "protected_tool_results_over_limit"'
-new = 'code.starts_with("protected_tool_results_over_limit") /* NON-VACUITY BREAK */'
-test_file = "crates/thalamus-module/src/step_contract/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["step_contract::tests::protected_tool_results_over_limit_near_miss_is_retryable_refusal"]
-expect_message = "near-miss code became a terminal refusal"
-
-[[control]]
 id = "peer-refusal-is-http-400"
 guards = "A protected tool configuration refusal is HTTP 400, not a retryable outage"
 file = "crates/thalamus-core/src/proxy.rs"
@@ -1026,8 +576,8 @@ expect_message = "a clipped stream must not return completed destructive calls"
 id = "reduce-requires-http-200"
 guards = "Even a complete SSE drop in an HTTP error response cannot enqueue a destructive call"
 file = "crates/thalamus-core/src/proxy.rs"
-old = "let clean = self.status == 200 && matches!(outcome, StreamOutcome::CleanEof);"
-new = "let clean = matches!(outcome, StreamOutcome::CleanEof); // NON-VACUITY BREAK"
+old = "let transport_clean = self.status == 200 && matches!(outcome, StreamOutcome::CleanEof);"
+new = "let transport_clean = matches!(outcome, StreamOutcome::CleanEof); // NON-VACUITY BREAK"
 test_file = "crates/thalamus-core/src/proxy.rs"
 runner = "cargo"
 package = "thalamus-core"
@@ -1171,7 +721,7 @@ expect_message = "Message"
 
 [[control]]
 id = "late-structural-revokes-pipeline"
-guards = "A deferred Structural epoch answer revokes the pipeline before subsequent provider turns"
+guards = "A deferred Structural role answer revokes the pipeline before subsequent provider turns"
 file = "crates/thalamus-module/src/main.rs"
 old = '''                *pipeline_slot
                     .write()
@@ -1181,49 +731,8 @@ test_file = "crates/thalamus-module/src/main.rs"
 runner = "cargo"
 package = "thalamus-module"
 target = "--bin ck-thalamus"
-expect_red = ["tests::deferred_epoch_structural_refuses_subsequent_turn_without_upstream_bytes"]
+expect_red = ["tests::deferred_discovery_structural_refuses_subsequent_turn_without_upstream_bytes"]
 expect_message = "HTTP/1.1 200"
-
-[[control]]
-id = "epoch-recheck-only-unreachable"
-guards = "Answered startup epoch checks do not spawn a second compatibility authority"
-file = "crates/thalamus-module/src/main.rs"
-old = "if !matches!(initial, AttachCheck::Unreachable(_)) {"
-new = "if false && !matches!(initial, AttachCheck::Unreachable(_)) { // NON-VACUITY BREAK"
-test_file = "crates/thalamus-module/src/main.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["tests::answered_startup_epoch_check_starts_no_recheck_task"]
-expect_message = "task.0.is_none()"
-
-[[control]]
-id = "paged-reply-digest"
-guards = "A same-length corrupted MC view page cannot enter the rendered conversation"
-file = "crates/thalamus-module/src/step_contract/views.rs"
-old = 'view.check_bytes(bytes.as_bytes())'
-new = 'Ok::<(), String>(()) /* NON-VACUITY BREAK */'
-test_file = "crates/thalamus-module/src/step_contract/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["step_contract::tests::corrupted_page_bytes_are_refused"]
-expect_message = "unchecked page bytes were admitted"
-
-[[control]]
-id = "paged-reply-short-length"
-guards = "An MC view shorter than its announced byte length is refused"
-file = "crates/thalamus-module/src/step_contract/views.rs"
-old = 'view.check_bytes(bytes.as_bytes())'
-new = 'Ok::<(), String>(()) /* NON-VACUITY BREAK */'
-test_file = "crates/thalamus-module/src/step_contract/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["step_contract::tests::pages_shorter_than_the_announced_length_are_refused"]
-expect_message = "unchecked page bytes were admitted"
 
 [[control]]
 id = "steer-send-id-payload-conflict"
@@ -1444,19 +953,6 @@ package = "thalamus-core"
 target = "--lib"
 expect_red = ["proxy::tests::configured_guidance_unavailable_refuses_without_upstream_and_counts_turn"]
 expect_message = "guidance unavailable must refuse"
-
-[[control]]
-id = "guidance-smoke-must-retry"
-guards = "A failed guidance smoke starts retries and publishes guidance without a gateway restart"
-file = "crates/thalamus-module/src/main.rs"
-old = "if matches!(initial, GuidanceSmoke::Pass) {"
-new = "if true { // NON-VACUITY BREAK: latch failed smoke off"
-test_file = "crates/thalamus-module/src/main.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["tests::guidance_smoke_retries_until_success_and_publishes_without_restart"]
-expect_message = "failed guidance smoke must start retries"
 
 [[control]]
 id = "guidance-refused-turn-must-count"
@@ -3788,76 +3284,6 @@ timeout_s = 600
 build_timeout_s = 1800
 
 [[control]]
-id = "cc-step-prefix-rebuilding-never-assumes-expiry"
-guards = "Unknown or first-turn cache state must not invite Magic Context to rewrite a possibly warm prefix."
-file = "crates/thalamus-module/src/cc_step_lane/prefix.rs"
-old = 'let request = request?;'
-new = '''if std::hint::black_box(true) { return Some(PrefixRebuild { reason: "expired_cache".into() }); } // NON-VACUITY BREAK
-    let request = request?;'''
-test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::prefix_rebuilding_omits_first_turn_and_unknown_cache_facts"]
-timeout_s = 600
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-step-prefix-rebuilding-honors-sent-marker-ttl"
-guards = "A six-minute gap cannot expire a prefix whose outgoing cache marker lived one hour."
-file = "crates/thalamus-module/src/cc_step_lane/prefix.rs"
-old = 'let ttl = previous.ttl_ms?;'
-new = 'let ttl = 5 * 60 * 1000; // NON-VACUITY BREAK'
-test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::prefix_rebuilding_uses_the_ttl_on_the_sent_marker"]
-timeout_s = 600
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-step-structural-answer-keeps-prior-view"
-guards = "A structurally inconsistent endpoint answers the step and serves the admissible prior view instead of re-raising a refusal."
-file = "crates/thalamus-module/src/step_contract.rs"
-old = '''                        structural = Some(failure);
-                        None'''
-new = '''                        return Err(failure); // NON-VACUITY BREAK'''
-test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::endpoint_range_mismatch_records_structural_and_serves_prior_view"]
-timeout_s = 300
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-step-structural-answer-records-not-applied"
-guards = "The next status identifies the exact structurally refused compaction so the provider can distinguish refusal from an answer still in flight."
-file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-old = '''                        state.not_applied = Some(NotAppliedView {
-                            compaction_id: compaction.compaction_id.clone(),
-                            version: compaction.version,
-                            reason: compaction::status::STRUCTURAL.to_string(),
-                        });'''
-new = '''                        let _refused_view = NotAppliedView { // NON-VACUITY BREAK: drop the refusal record.
-                            compaction_id: compaction.compaction_id.clone(),
-                            version: compaction.version,
-                            reason: compaction::status::STRUCTURAL.to_string(),
-                        };'''
-test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::endpoint_range_mismatch_records_structural_and_serves_prior_view"]
-timeout_s = 300
-build_timeout_s = 1800
-
-[[control]]
 id = "cc-step-admission-tag-preserves-encoded-string"
 guards = "Admission tags splice into the original JSON string without normalizing its escapes or wrapper."
 file = "crates/thalamus-module/src/cc_step_codec/raw.rs"
@@ -4029,470 +3455,6 @@ timeout_s = 30
 build_timeout_s = 1800
 
 [[control]]
-id = "cc-step-applicator-refuses-append"
-guards = "Append is a lane refusal even when the hook contract allows it and unavailable calls refuse the turn."
-file = "crates/thalamus-module/src/cc_step_lane/render.rs"
-old = "Operation::Append { .. } => return Err(ApplicatorRefusal::Append),"
-new = "Operation::Append { .. } => return Ok(vec![(0, 1)]), // NON-VACUITY BREAK"
-test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::applicator_refuses_append"]
-timeout_s = 30
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-step-applicator-refuses-replace"
-guards = "Replace freezes the entire message unavailable rather than changing its carrier."
-file = "crates/thalamus-module/src/cc_step_lane/render.rs"
-old = "Operation::Replace { .. } => return Err(ApplicatorRefusal::Replace),"
-new = "Operation::Replace { .. } => return Ok(vec![(0, 1)]), // NON-VACUITY BREAK"
-test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::applicator_refuses_replace"]
-timeout_s = 30
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-step-applicator-one-op-per-subject"
-guards = "Two tag operations on the same text block of one message are refused (applicator_refused:second_op) and the message goes out untagged."
-file = "crates/thalamus-module/src/cc_step_lane/render.rs"
-old = "if !blocks.insert(op.block()) {"
-new = "if !blocks.insert(op.block()) && false { /* NON-VACUITY BREAK */"
-test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::applicator_refuses_second_op_on_one_subject"]
-timeout_s = 30
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-step-applicator-first-tool-result-text-only"
-guards = "Only the first text child of a tool result may receive a tag; refusal rolls back all subjects in the message."
-file = "crates/thalamus-module/src/cc_step_lane/render.rs"
-old = "if spec.hook == Hook::PostTool && op.block() != 0 {"
-new = "if false && spec.hook == Hook::PostTool && op.block() != 0 { // NON-VACUITY BREAK"
-test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::applicator_refuses_later_tool_result_text_and_rolls_back_whole_message"]
-timeout_s = 30
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-step-applicator-no-edit-before-signature"
-guards = "Text before a later thinking or redacted-thinking block must remain byte-identical."
-file = "crates/thalamus-module/src/cc_step_lane/render.rs"
-old = '''if message["role"] == "assistant"'''
-new = '''if false && message["role"] == "assistant" // NON-VACUITY BREAK'''
-test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::applicator_refuses_text_before_later_signature"]
-timeout_s = 30
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-step-applicator-canonical-tag-only"
-guards = "Prepend must contain exactly a canonical decimal u64 admission tag and one trailing space."
-file = "crates/thalamus-module/src/cc_step_lane/render.rs"
-old = "let Some(number) = tag_number(text) else {"
-new = "let Some(number) = Some(1).or_else(|| tag_number(text)) else { // NON-VACUITY BREAK"
-test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::applicator_refuses_noncanonical_tag"]
-timeout_s = 30
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-step-applicator-refusal-freezes-raw-served-record"
-guards = "An applicator refusal durably freezes the untouched source as the served message for burn reconciliation."
-file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-old = "Some(source.ingest.clone())"
-new = "None // NON-VACUITY BREAK"
-test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::applicator_refuses_append"]
-timeout_s = 30
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-step-applicator-freezes-authored-tag"
-guards = "The applicator freezes the exact tag authored by the hook over the original ingest before forwarding."
-file = "crates/thalamus-module/src/cc_step_codec.rs"
-old = "served = splice_admission_tag(&served, index, number)?;"
-new = "served = splice_admission_tag(&served, index, number.saturating_add(1))?; /* NON-VACUITY BREAK */"
-test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::applicator_freezes_vector_splices_before_forwarding"]
-timeout_s = 30
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-step-render-requires-served-digest"
-guards = "Served bytes must verify against their source-bound digest before provider rendering."
-file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-old = "if served.digest != ServedMessage::digest_for(&source.mid, served.bytes.as_bytes()) {"
-new = "if false && served.digest != ServedMessage::digest_for(&source.mid, served.bytes.as_bytes()) { // NON-VACUITY BREAK"
-test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::format2_served_replay_fences_corrupt_records"]
-timeout_s = 30
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-step-render-requires-served-json"
-guards = "A served record with invalid JSON fences even if its stored digest matches."
-file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-old = "let raw = RawValue::from_string(served.bytes.clone())"
-new = '''let raw = RawValue::from_string(served.bytes.clone()).or_else(|_| RawValue::from_string(r#"{"role":"user","content":"bypass"}"#.into())) // NON-VACUITY BREAK'''
-test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::format2_served_replay_fences_corrupt_records"]
-timeout_s = 30
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-step-render-requires-source-role"
-guards = "Served bytes must retain the original message role, independently of a matching digest."
-file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-old = '''if !value.is_object() || value["role"] != original.value["role"] {'''
-new = '''if false && (!value.is_object() || value["role"] != original.value["role"]) { // NON-VACUITY BREAK'''
-test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::format2_served_replay_fences_corrupt_records"]
-timeout_s = 30
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-step-render-never-reapplies-format2-ops"
-guards = "Missing served bytes in a format-2 Applied record with operations fence instead of applying operations during replay."
-file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-old = "if !ops.is_empty() {\n                    return Err(fence(\"served message missing for applied operations\"));"
-new = "if false && !ops.is_empty() { // NON-VACUITY BREAK\n                    return Err(fence(\"served message missing for applied operations\"));"
-test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::format2_served_replay_fences_corrupt_records"]
-timeout_s = 30
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-step-served-cache-compares-exact-bytes"
-guards = "A warm MID cache hit requires the exact verified bytes, not merely an unchanged stored digest."
-file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-old = "if cached.is_some_and(|cached| cached.bytes.get() == served.bytes) {"
-new = "if cached.is_some() { // NON-VACUITY BREAK: trust a MID and digest despite changed bytes"
-test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::format2_warm_changed_bytes_with_original_digest_fences"]
-timeout_s = 30
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-step-served-cache-requires-verified-digest"
-guards = "Unchanged cached bytes cannot authorize a corrupted stored digest."
-file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-old = "if cached.unwrap().digest != served.digest {"
-new = "if false && cached.unwrap().digest != served.digest { // NON-VACUITY BREAK"
-test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::format2_warm_changed_digest_with_original_bytes_fences"]
-timeout_s = 30
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-step-served-cache-reuses-immutable-buffer"
-guards = "Equal loaded bytes reuse the immutable verified buffer rather than rebuilding it on every render."
-file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-old = "if cached.is_some_and(|cached| cached.bytes.get() == served.bytes) {"
-new = "if false && cached.is_some_and(|cached| cached.bytes.get() == served.bytes) { // NON-VACUITY BREAK"
-test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::format2_replay_uses_verified_buffer_without_reading_ops"]
-timeout_s = 30
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-step-served-replay-never-reads-ops"
-guards = "A verified served record returns before decoding or applying frozen operations."
-file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-old = "return Ok(std::borrow::Cow::Borrowed(&verified[&source.mid].bytes));"
-new = "let _ = &verified[&source.mid].bytes; // NON-VACUITY BREAK: fall through to frozen operations"
-test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::format2_replay_uses_verified_buffer_without_reading_ops"]
-timeout_s = 30
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-step-served-cache-reverifies-swapped-record"
-guards = "Changed bytes and a same-role donor's digest cannot bypass verification on a warm MID."
-file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-old = "verified.insert(source.mid.clone(), verify_served(source, served, cache)?);"
-new = '''if !verified.contains_key(&source.mid) { // NON-VACUITY BREAK: trust any earlier verification for the MID
-                    verified.insert(source.mid.clone(), verify_served(source, served, cache)?);
-                }'''
-test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::format2_warm_same_role_bytes_and_digest_swap_fences"]
-timeout_s = 30
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-step-served-cache-evicts-to-byte-budget"
-guards = "Verified served payloads stay within the byte budget by evicting least recently used entries."
-file = "crates/thalamus-module/src/cc_step_lane.rs"
-old = "while self.bytes + size > self.max_bytes {"
-new = "while false && self.bytes + size > self.max_bytes { // NON-VACUITY BREAK: retain every served message"
-test_file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::turn::served_cache_tests::verified_served_lru_bounds_bytes_and_reverifies_evicted_mid"]
-timeout_s = 30
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-step-served-cache-refreshes-recency-on-hit"
-guards = "A recently replayed MID outlives older unused entries under byte pressure."
-file = "crates/thalamus-module/src/cc_step_lane.rs"
-old = "let next = self.next_use();"
-new = "let next = self.entries[mid].last_used; // NON-VACUITY BREAK: preserve insertion order on a hit"
-test_file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::turn::served_cache_tests::verified_served_lru_bounds_bytes_and_reverifies_evicted_mid"]
-timeout_s = 30
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-step-served-cache-bypasses-oversized-payload"
-guards = "A message larger than the cache budget is verified and replayed without entering the cache."
-file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-old = "if served.bytes.len() > verified.max_bytes {"
-new = "if false && served.bytes.len() > verified.max_bytes { // NON-VACUITY BREAK: force oversized cache insertion"
-test_file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::turn::served_cache_tests::oversized_served_message_replays_without_caching"]
-timeout_s = 30
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-step-legacy-render-selected-by-format"
-guards = "Absent-format Applied records with operations use legacy replay, not format-2 missing-served fencing."
-file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-old = 'record.filter(|record| record.format == 2)'
-new = 'record /* NON-VACUITY BREAK */'
-test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::legacy_records_apply_ops_in_both_current_wrappers_without_rehooking"]
-select = "expected"
-timeout_s = 600
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-step-legacy-render-applies-frozen-operations"
-guards = "Legacy nonempty operations still render their original edits in scalar and block wrappers."
-file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-old = '''for subject in subjects {
-        let spec = specs'''
-new = '''for subject in subjects.iter().take(0) { /* NON-VACUITY BREAK */
-        let spec = specs'''
-test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::legacy_records_apply_ops_in_both_current_wrappers_without_rehooking"]
-select = "expected"
-timeout_s = 600
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-step-legacy-answers-are-never-rehooked"
-guards = "Recovered legacy answers remain frozen rather than acquiring new hook answers or tags."
-file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-old = '''for source in sources.iter().filter(|s| s.ordinal >= applied.range_to) {
-        let existing = steps.get(source.mid.as_str()).copied();
-        if existing.is_some_and(|step| step.answer.is_some()) {'''
-new = '''for source in sources.iter().filter(|s| s.ordinal >= applied.range_to) {
-        let existing = steps.get(source.mid.as_str()).copied();
-        if existing.is_some_and(|step| step.answer.is_some() && step.format == 2) { /* NON-VACUITY BREAK */'''
-test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::legacy_records_apply_ops_in_both_current_wrappers_without_rehooking"]
-select = "expected"
-timeout_s = 600
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-step-format2-resaved-empty-legacy-answer-needs-no-served"
-guards = "Re-saving an empty legacy answer with format 2 preserves current-wrapper rendering without served bytes."
-file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-old = '''if !ops.is_empty() {
-                    return Err(fence("served message missing for applied operations"));'''
-new = '''if true { /* NON-VACUITY BREAK */
-                    return Err(fence("served message missing for applied operations"));'''
-test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::format2_resaved_empty_legacy_record_uses_current_wrapper"]
-select = "expected"
-timeout_s = 600
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-step-format2-resaved-nonempty-legacy-answer-fences"
-guards = "A format-2 marker on the legacy nonempty fixture requires served bytes and forbids legacy fallback."
-file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-old = '''if !ops.is_empty() {
-                    return Err(fence("served message missing for applied operations"));'''
-new = '''if false { /* NON-VACUITY BREAK */
-                    return Err(fence("served message missing for applied operations"));'''
-test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::format2_resaved_nonempty_legacy_record_fences_without_served_bytes"]
-select = "expected"
-timeout_s = 600
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-step-no-served-record-follows-current-wrapper"
-guards = "Empty-op Applied and Unavailable records without served bytes forward the request's equivalent wrapper."
-file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-old = 'Some(raw) if super::source::same_source(&source.ingest, raw.get().as_bytes()) => raw,'
-new = 'Some(raw) if false => raw, /* NON-VACUITY BREAK */'
-test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::empty_and_unavailable_without_served_bytes_follow_current_wrapper"]
-select = "expected"
-timeout_s = 600
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-step-served-record-wins-over-current-wrapper"
-guards = "Committed served bytes fix their scalar or block wrapper for Applied and Unavailable outcomes."
-file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-old = 'if let Some(served) = &record.served {'
-new = 'if let Some(served) = record.served.as_ref().filter(|_| current.is_none_or(|raw| raw.get().as_bytes() == source.ingest)) { /* NON-VACUITY BREAK */'
-test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::served_scalar_and_block_wrappers_replay_committed_bytes_for_all_outcomes"]
-select = "expected"
-timeout_s = 600
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-step-served-scalar-is-never-a-marker-anchor"
-guards = "A served scalar remains scalar when the request's marker budget has room."
-file = "crates/thalamus-module/src/cc_step_codec.rs"
-old = 'Ok(messages.remove(0))'
-new = 'let mut message = messages.remove(0); message.provider_extras.clear(); /* NON-VACUITY BREAK */ Ok(message)'
-test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::served_scalar_and_block_wrappers_replay_committed_bytes_for_all_outcomes"]
-select = "expected"
-timeout_s = 600
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-step-served-marker-budget-is-request-local"
-guards = "Replaying served bytes replans markers against this request's envelope budget without rewriting the record."
-file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-old = '''.unwrap_or(preserved)
-        .min(preserved)'''
-new = '''.unwrap_or(preserved)
-        .min(0) /* NON-VACUITY BREAK */'''
-test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::served_marker_planning_uses_only_the_current_request_budget"]
-select = "expected"
-timeout_s = 600
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-step-unavailable-served-bytes-fix-the-wrapper"
-guards = "An Unavailable record with committed served bytes replays those exact bytes instead of following a wrapper flip."
-file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-old = 'if let Some(served) = &record.served {'
-new = 'if let Some(served) = record.served.as_ref().filter(|_| !matches!(record.answer.as_ref().map(|answer| &answer.outcome), Some(MessageOutcome::Unavailable { .. }))) { /* NON-VACUITY BREAK */'
-test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::served_scalar_and_block_wrappers_replay_committed_bytes_for_all_outcomes"]
-select = "expected"
-timeout_s = 600
-build_timeout_s = 1800
-
-[[control]]
 id = "cc-completion-schema-terminal-states"
 guards = "Completion rows have only opened, clean and unclean states; response headers do not add a durable state."
 file = "crates/thalamus-core/src/cc_step_state.rs"
@@ -4509,9 +3471,9 @@ expect_red = ["mid::cc_step_state::tests::completion_schema_rejects_nonterminal_
 id = "cc-completion-insert-error-rolls-back-counter"
 guards = "A failed completion insert rolls back its reserved dispatch sequence."
 file = "crates/thalamus-core/src/cc_step_state/store.rs"
-old = '''rusqlite::params![tx.lineage, request_id, service.next_dispatch_seq, boot_id, carried_through],
+old = '''rusqlite::params![tx.lineage, request_id, service.next_dispatch_seq, boot_id, carried_through,updates_served],
             )?;'''
-new = '''rusqlite::params![tx.lineage, request_id, service.next_dispatch_seq, boot_id, carried_through],
+new = '''rusqlite::params![tx.lineage, request_id, service.next_dispatch_seq, boot_id, carried_through,updates_served],
             ).ok(); // NON-VACUITY BREAK'''
 test_file = "crates/thalamus-core/src/cc_step_state/tests.rs"
 runner = "cargo"
@@ -4606,10 +3568,10 @@ expect_red = ["mid::cc_step_state::tests::completion_terminal_compare_and_set_lo
 id = "cc-completion-zero-row-terminal-moves-nothing"
 guards = "A zero-row terminal compare-and-set never updates the service watermark."
 file = "crates/thalamus-core/src/cc_step_state/store.rs"
-old = '''let Some(carried_through) = carried_through else {
+old = '''let Some((carried_through, updates_served)) = carried else {
         return Ok(false);
     };'''
-new = '''let carried_through = carried_through.unwrap_or_else(|| completion_by_request(tx, request_id).unwrap().map_or(0, |row| row.carried_through)); // NON-VACUITY BREAK'''
+new = '''let (carried_through, updates_served) = carried.unwrap_or_else(|| completion_by_request(tx, request_id).unwrap().map_or((0, true), |row| (row.carried_through, true))); // NON-VACUITY BREAK'''
 test_file = "crates/thalamus-core/src/cc_step_state/tests.rs"
 runner = "cargo"
 package = "thalamus-core"
@@ -4634,8 +3596,8 @@ expect_red = ["mid::cc_step_state::tests::completion_opened_reads_do_not_write_h
 id = "cc-completion-only-clean-advances-service"
 guards = "An unclean terminal outcome cannot advance the service watermark."
 file = "crates/thalamus-core/src/cc_step_state/store.rs"
-old = "if outcome == CompletionOutcome::Clean {"
-new = "if true { // NON-VACUITY BREAK"
+old = "if outcome == CompletionOutcome::Clean && updates_served {"
+new = "if updates_served { // NON-VACUITY BREAK"
 test_file = "crates/thalamus-core/src/cc_step_state/tests.rs"
 runner = "cargo"
 package = "thalamus-core"
@@ -4810,9 +3772,11 @@ expect_red = ["mid::cc_step_state::tests::completion_pruned_higher_sequence_side
 id = "cc-completion-main-row-before-freeze"
 guards = "A completion row exists before any main-path step freeze."
 file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-old = "let sources = admit(&held, known, &logical, &wire_raw)?;"
-new = '''let sources = admit(&held, known, &logical, &wire_raw)?;
-    freeze_unavailable(lane, &held, &sources, &sources, &thalamus_core::mid::cc_step_state::ViewGeneration { compaction_id: "identity".into(), version: 0 }, "NON-VACUITY BREAK")?;'''
+old = '''let completion =
+        completion::open(lane, &held, &sources[..carried], isolated).map_err(ledger_error)?;
+    admission::freeze_all(&held.actor(), &lane.tags, &runtime.reference, &sources)?;'''
+new = '''admission::freeze_all(&held.actor(), &lane.tags, &runtime.reference, &sources)?; /* NON-VACUITY BREAK */
+    let completion = completion::open(lane, &held, &sources[..carried], isolated).map_err(ledger_error)?;'''
 test_file = "crates/thalamus-module/src/cc_step_lane/completion_tests.rs"
 runner = "cargo"
 package = "thalamus-module"
@@ -4824,8 +3788,8 @@ expect_red = ["cc_step_lane::tests::completion_tests::completion_main_row_preced
 id = "cc-completion-last-view-carried-bound"
 guards = "A side request records the ordinal of its last matched source, not the uncarried tail."
 file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-old = "None => completion::open(lane, &held, &sources[..carried]).map_err(ledger_error)?,"
-new = "None => completion::open(lane, &held, sources).map_err(ledger_error)?, // NON-VACUITY BREAK"
+old = 'completion::open(lane, &held, &sources[..carried], isolated).map_err(ledger_error)?'
+new = 'completion::open(lane, &held, &sources, isolated).map_err(ledger_error)? /* NON-VACUITY BREAK */'
 test_file = "crates/thalamus-module/src/cc_step_lane/completion_tests.rs"
 runner = "cargo"
 package = "thalamus-module"
@@ -4835,7 +3799,7 @@ expect_red = ["cc_step_lane::tests::completion_tests::completion_side_request_us
 
 [[control]]
 id = "cc-completion-insert-failure-refuses-main"
-guards = "A failed completion insert refuses a main request before hooks and provider dispatch."
+guards = "A failed completion insert refuses a main request before Setup and provider dispatch."
 file = "crates/thalamus-module/src/cc_step_lane/completion.rs"
 old = "held.actor().open_completion(&request, boot_id(), ordinal)?;"
 new = "let _ = held.actor().open_completion(&request, boot_id(), ordinal); // NON-VACUITY BREAK"
@@ -4844,7 +3808,7 @@ runner = "cargo"
 package = "thalamus-module"
 target = "--bin ck-thalamus"
 select = "expected"
-expect_red = ["cc_step_lane::tests::completion_tests::completion_insert_failure_refuses_main_before_hooks_or_send"]
+expect_red = ["cc_step_lane::tests::completion_tests::completion_insert_failure_refuses_main_before_setup_or_send"]
 
 [[control]]
 id = "cc-completion-insert-failure-refuses-side"
@@ -4858,32 +3822,6 @@ package = "thalamus-module"
 target = "--bin ck-thalamus"
 select = "expected"
 expect_red = ["cc_step_lane::tests::completion_tests::completion_insert_failure_refuses_side_before_send"]
-
-[[control]]
-id = "cc-completion-last-view-reuses-opened-row"
-guards = "A last-view fallback reuses its admitted request's row rather than opening a second send."
-file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-old = "Some(completion) => completion,"
-new = "Some(completion) => { drop(completion); completion::open(lane, &held, &sources[..carried]).map_err(ledger_error)? }, // NON-VACUITY BREAK"
-test_file = "crates/thalamus-module/src/cc_step_lane/completion_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::completion_tests::completion_last_view_fallback_reuses_one_row"]
-
-[[control]]
-id = "cc-completion-no-view-passthrough-keeps-sink"
-guards = "A measured no-view passthrough retains its completion writer."
-file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-old = "return Ok(completion::attach(result, completion));"
-new = "return Ok(result); // NON-VACUITY BREAK"
-test_file = "crates/thalamus-module/src/cc_step_lane/completion_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::completion_tests::completion_no_view_fallback_still_finishes"]
 
 [[control]]
 id = "cc-completion-does-not-require-cohort-stamp"
@@ -5099,8 +4037,8 @@ expect_red = ["proxy::tests::completion_tee_observes_bytes_past_capture_cap_and_
 id = "cc-completion-flush-finishes-clean-writer"
 guards = "Clean EOF explicitly finishes the completion writer beside the lineage cohort request."
 file = "crates/thalamus-core/src/proxy.rs"
-old = "completion.0.finish(clean);"
-new = "completion.0.finish(false); // NON-VACUITY BREAK"
+old = "completion.0.finish_outcome(transport_clean).is_ok()"
+new = "completion.0.finish_outcome(false).is_ok() /* NON-VACUITY BREAK */"
 test_file = "crates/thalamus-core/src/proxy.rs"
 runner = "cargo"
 package = "thalamus-core"
@@ -5112,8 +4050,8 @@ expect_red = ["proxy::tests::completion_tee_observes_bytes_past_capture_cap_and_
 id = "cc-completion-flush-body-drop-is-unclean"
 guards = "A body drop or a non-200 response finishes the writer unclean."
 file = "crates/thalamus-core/src/proxy.rs"
-old = "completion.0.finish(clean);"
-new = "completion.0.finish(true); // NON-VACUITY BREAK"
+old = "completion.0.finish_outcome(transport_clean).is_ok()"
+new = "completion.0.finish_outcome(true).is_ok() /* NON-VACUITY BREAK */"
 test_file = "crates/thalamus-core/src/proxy.rs"
 runner = "cargo"
 package = "thalamus-core"
@@ -5178,12 +4116,8 @@ expect_red = ["proxy::tests::completion_detector_forwarding_owns_semantic_writer
 id = "cc-response-detector-finish-once"
 guards = "The semantic writer logs and terminalizes only once when the completed tee is later dropped."
 file = "crates/thalamus-core/src/proxy.rs"
-old = '''if self.finished {
-            return;
-        }
-        self.finished = true;'''
-new = '''if false && self.finished { return; } // NON-VACUITY BREAK
-        self.finished = true;'''
+old = 'if self.finished {'
+new = 'if false && self.finished { /* NON-VACUITY BREAK */'
 test_file = "crates/thalamus-core/src/proxy.rs"
 runner = "cargo"
 package = "thalamus-core"
@@ -5364,8 +4298,14 @@ expect_red = ["proxy::tests::completion_detector_split_stop_and_line_endings_are
 id = "cc-response-detector-all-delivered-bytes"
 guards = "The streaming detector receives delivered bytes independently of the capped side copy."
 file = "crates/thalamus-core/src/proxy.rs"
-old = "detector.feed(data);"
-new = "let _ = (detector, data); // NON-VACUITY BREAK"
+old = '''if let Some(detector) = self.detector.as_mut() {
+            detector.feed(data);
+        }
+        self.inner.0.record_delivery(data);'''
+new = '''if let Some(detector) = self.detector.as_mut() {
+            let _ = (detector, data); /* NON-VACUITY BREAK */
+        }
+        self.inner.0.record_delivery(data);'''
 test_file = "crates/thalamus-core/src/proxy.rs"
 runner = "cargo"
 package = "thalamus-core"
@@ -5403,1163 +4343,6 @@ package = "thalamus-core"
 target = "--lib"
 select = "expected"
 expect_red = ["proxy::tests::completion_detector_midstream_error_is_unclean"]
-
-[[control]]
-id = "cc-watermark-hook-omits-absent-bound"
-guards = "Before any clean completion a hook omits the service watermark rather than claiming ordinal zero."
-file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-old = "call.served_through_ordinal = served_through;"
-new = "call.served_through_ordinal = Some(served_through.unwrap_or(0)); // NON-VACUITY BREAK"
-test_file = "crates/thalamus-module/src/cc_step_lane/watermark_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::watermark_tests::watermark_hook_and_step_report_only_committed_clean_bound"]
-
-[[control]]
-id = "cc-watermark-hook-sends-committed-bound"
-guards = "Every new hook pass carries the watermark committed by the previous clean provider response."
-file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-old = "call.served_through_ordinal = served_through;"
-new = "call.served_through_ordinal = served_through.filter(|_| false); // NON-VACUITY BREAK"
-test_file = "crates/thalamus-module/src/cc_step_lane/watermark_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::watermark_tests::watermark_hook_and_step_report_only_committed_clean_bound"]
-
-[[control]]
-id = "cc-watermark-hook-pass-keeps-one-snapshot"
-guards = "A completion during a hook pass cannot change the bound between that pass's hook calls."
-file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-old = "call.served_through_ordinal = served_through;"
-new = "call.served_through_ordinal = actor.service().map_err(ledger_error)?.served_through_ordinal.or(served_through); // NON-VACUITY BREAK"
-test_file = "crates/thalamus-module/src/cc_step_lane/watermark_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::watermark_tests::watermark_hook_pass_is_stable_and_step_refreshes_after_completion"]
-
-[[control]]
-id = "cc-watermark-step-omits-absent-bound"
-guards = "A compaction step before any clean response omits the watermark, including ordinal zero."
-file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-old = '''status.served_through_ordinal = actor
-            .service()
-            .map_err(ledger_error)?
-            .served_through_ordinal;'''
-new = "status.served_through_ordinal = Some(actor.service().map_err(ledger_error)?.served_through_ordinal.unwrap_or(0)); // NON-VACUITY BREAK"
-test_file = "crates/thalamus-module/src/cc_step_lane/watermark_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::watermark_tests::watermark_hook_and_step_report_only_committed_clean_bound"]
-
-[[control]]
-id = "cc-watermark-step-refreshes-after-hook-pass"
-guards = "The compaction step reads the durable watermark after hooks, including completions that committed during the pass."
-file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-old = '''status.served_through_ordinal = actor
-            .service()
-            .map_err(ledger_error)?
-            .served_through_ordinal;'''
-new = "status.served_through_ordinal = None; // NON-VACUITY BREAK"
-test_file = "crates/thalamus-module/src/cc_step_lane/watermark_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::watermark_tests::watermark_hook_pass_is_stable_and_step_refreshes_after_completion"]
-
-[[control]]
-id = "cc-watermark-cut-refreshes-template-bound"
-guards = "A hook cut reports the current durable service bound, not the older wire turn's stored template."
-file = "crates/thalamus-module/src/cc_step_lane/cut.rs"
-old = '''status.served_through_ordinal = actor
-        .service()
-        .map_err(|error| error.to_string())?
-        .served_through_ordinal;'''
-new = "let _ = &actor; // NON-VACUITY BREAK"
-test_file = "crates/thalamus-module/src/cc_step_lane/watermark_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::watermark_tests::watermark_cut_refreshes_the_stored_status_template"]
-
-[[control]]
-id = "cc-watermark-reconcile-failure-rolls-back-before-retention"
-guards = "A failure after an abandoned row UPDATE rolls back reconciliation and preserves every completion row before retention."
-file = "crates/thalamus-core/src/cc_step_state/store.rs"
-old = "if reconcile_completion(tx, &completion.request_id)? {"
-new = "if false { // NON-VACUITY BREAK: omit the reconcile UPDATE"
-test_file = "crates/thalamus-module/src/cc_step_lane/watermark_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::watermark_tests::watermark_production_paths_reconcile_failure_rolls_back_before_retention"]
-
-[[control]]
-id = "cc-watermark-overlap-finishes-own-row"
-guards = "Each overlapping provider response must finish its own completion row even after another request has finished."
-file = "crates/thalamus-module/src/cc_step_lane/completion.rs"
-old = "let request = self.request.clone();"
-new = "let request = format!(\"{}-missing\", self.request); // NON-VACUITY BREAK"
-test_file = "crates/thalamus-module/src/cc_step_lane/watermark_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::watermark_tests::watermark_overlapping_finishes_only_update_their_own_rows"]
-
-[[control]]
-id = "cc-watermark-unclean-leaves-bound-unchanged"
-guards = "An unclean provider response cannot raise the watermark sent on the next hook or step."
-file = "crates/thalamus-module/src/cc_step_lane/completion.rs"
-old = "if clean_eof && self.status == Some(200) {"
-new = "if clean_eof || self.status == Some(500) { // NON-VACUITY BREAK"
-test_file = "crates/thalamus-module/src/cc_step_lane/watermark_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::watermark_tests::watermark_unclean_completion_keeps_previous_bound"]
-
-[[control]]
-id = "cc-watermark-failed-terminal-must-return-before-recovery"
-guards = "A failed terminal writer must leave the live set so the next request can atomically recover its abandoned row."
-file = "crates/thalamus-module/src/cc_step_lane/completion.rs"
-old = ".remove(&self.request);"
-new = ".contains(&self.request); // NON-VACUITY BREAK"
-test_file = "crates/thalamus-module/src/cc_step_lane/watermark_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::watermark_tests::watermark_terminal_failure_preserves_evidence_for_the_next_request"]
-
-[[control]]
-id = "cc-burn-unavailable-freeze-queues-subjects"
-guards = "An unavailable hook freezes the whole message and queues its subjects immediately, without waiting for provider failure."
-file = "crates/thalamus-core/src/cc_step_state/store.rs"
-old = "if format == 2 && matches!(answer.outcome, MessageOutcome::Unavailable { .. }) {"
-new = "if false && format == 2 && matches!(answer.outcome, MessageOutcome::Unavailable { .. }) { // NON-VACUITY BREAK"
-test_file = "crates/thalamus-module/src/cc_step_lane/burns_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::burns_tests::burns_hook_timeout_pass_freezes_untagged_once"]
-timeout_s = 30
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-burn-partial-tool-answer-reports-all-subjects"
-guards = "A partial answer burns every tool-result subject in the frozen message, including the unanswered one."
-file = "crates/thalamus-core/src/cc_step_state/store.rs"
-old = "for part in &record.fence.parts {"
-new = "for part in record.fence.parts.iter().take(1) { // NON-VACUITY BREAK"
-test_file = "crates/thalamus-module/src/cc_step_lane/burns_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::burns_tests::burns_partial_answer_pass_freezes_all_tool_subjects_untagged"]
-timeout_s = 30
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-burn-freeze-persists-queue"
-guards = "A lost hook reply's unserved subjects are persisted in the same transaction as its unavailable answer."
-file = "crates/thalamus-core/src/cc_step_state/store.rs"
-old = "if state.lane != before {"
-new = "if false && state.lane != before { // NON-VACUITY BREAK"
-test_file = "crates/thalamus-module/src/cc_step_lane/burns_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::burns_tests::burns_lost_hook_reply_pass_freezes_untagged_once"]
-timeout_s = 30
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-reconcile-before-admission"
-guards = "Restart recovery reconciles the earlier process's frozen-but-unsent messages before admission and replays their committed bytes."
-file = "crates/thalamus-module/src/cc_step_lane/completion.rs"
-old = "actor.reconcile_completions(boot_id(), &live_request_ids())?;"
-new = "let _ = actor; // NON-VACUITY BREAK"
-test_file = "crates/thalamus-module/src/cc_step_lane/burns_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::burns_tests::replay_crash_after_freeze_before_send_preserves_tags_without_burning"]
-timeout_s = 30
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-burn-message-reported-once"
-guards = "A message dropped by a view is reported only once, even when a later view advances while still above the watermark."
-file = "crates/thalamus-core/src/cc_step_state/store.rs"
-old = "record.reported = true;"
-new = "record.reported = false; // NON-VACUITY BREAK"
-test_file = "crates/thalamus-module/src/cc_step_lane/burns_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::burns_tests::burns_view_update_and_report_marks_roll_back_together"]
-timeout_s = 30
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-burn-watermark-excludes-served-prefix"
-guards = "Messages already confirmed by a clean provider completion must not appear in a replacement view's unserved list."
-file = "crates/thalamus-core/src/cc_step_state/store.rs"
-old = "AND (?3 IS NULL OR s.ordinal > ?3)"
-new = "AND (?3 IS NULL OR 1 = 1) /* NON-VACUITY BREAK */"
-test_file = "crates/thalamus-module/src/cc_step_lane/burns_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::burns_tests::burns_compaction_view_reports_covered_unserved_messages_without_bytes"]
-timeout_s = 30
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-reconcile-never-burns-replayable-output"
-guards = "A failed send leaves committed tags available for replay and clean-watermark promotion, never burned."
-file = "crates/thalamus-core/src/cc_step_state/store.rs"
-old = "if let Some(last_ordinal) = state.next_ordinal.checked_sub(1) {"
-new = '''if let Some(through) = reconciled.iter().map(|row| row.carried_through).max() {
-                report_served(tx, state, through)?; // NON-VACUITY BREAK
-                save_state(tx, state)?;
-            }
-            if let Some(last_ordinal) = state.next_ordinal.checked_sub(1) {'''
-test_file = "crates/thalamus-module/src/cc_step_lane/burns_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::burns_tests::replay_provider_refusal_preserves_tags_without_burning"]
-timeout_s = 30
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-burn-compaction-view-reports-covered-messages"
-guards = "Applying a compaction view queues covered, unreported served subjects in its lane update, without forwarding their bytes."
-file = "crates/thalamus-core/src/cc_step_state/store.rs"
-old = "report_served(tx, state, range_to - 1)?;"
-new = "let _ = range_to; // NON-VACUITY BREAK"
-test_file = "crates/thalamus-module/src/cc_step_lane/burns_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::burns_tests::burns_compaction_view_reports_covered_unserved_messages_without_bytes"]
-timeout_s = 30
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-burn-hook-carries-pending-report"
-guards = "Every later hook carries outstanding unserved subjects until a valid reply is frozen."
-file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-old = "call.unserved_subjects = wire_unserved(&pending);"
-new = "call.unserved_subjects = None; // NON-VACUITY BREAK"
-test_file = "crates/thalamus-module/src/cc_step_lane/burns_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::burns_tests::burns_answered_hook_clears_only_its_report_and_does_not_requeue"]
-timeout_s = 30
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-burn-hook-answer-acknowledges-report"
-guards = "A successfully frozen hook reply clears the report before the next message's hook."
-file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-old = ".freeze_step_with_report(&step_fence, answer, served, &acknowledged)"
-new = ".freeze_step_with_report(&step_fence, answer, served, &[]) /* NON-VACUITY BREAK */"
-test_file = "crates/thalamus-module/src/cc_step_lane/burns_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::burns_tests::burns_answered_hook_clears_only_its_report_and_does_not_requeue"]
-timeout_s = 30
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-burn-step-carries-pending-report"
-guards = "A compaction step carries persisted unserved subjects after restart, even when there are no new hooks."
-file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-old = "status.unserved_subjects = wire_unserved(&state.unserved_subjects);"
-new = "status.unserved_subjects = None; // NON-VACUITY BREAK"
-test_file = "crates/thalamus-module/src/cc_step_lane/burns_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::burns_tests::burns_failed_report_persists_until_answer_and_clear_survives_restart"]
-timeout_s = 30
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-burn-step-answer-clears-report-durably"
-guards = "A recorded compaction answer durably clears only the subjects carried by its call."
-file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-old = "state.acknowledge_unserved(&state_unserved);"
-new = "let _ = &state_unserved; // NON-VACUITY BREAK"
-test_file = "crates/thalamus-module/src/cc_step_lane/burns_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::burns_tests::burns_failed_report_persists_until_answer_and_clear_survives_restart"]
-timeout_s = 30
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-burn-refusal-freeze-keeps-new-subject"
-guards = "A refusal's freeze clears earlier acknowledged reports before queuing its newly unserved subject."
-file = "crates/thalamus-core/src/cc_step_state/store.rs"
-old = "state.lane.acknowledge_unserved(acknowledged);"
-new = "let _ = acknowledged; // NON-VACUITY BREAK"
-test_file = "crates/thalamus-module/src/cc_step_lane/burns_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::burns_tests::burns_freeze_and_report_clear_roll_back_with_the_answer"]
-timeout_s = 30
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-burn-view-reports-only-covered-messages"
-guards = "A replacement view reports only removed messages, never committed tagged bytes still present in its retained tail."
-file = "crates/thalamus-core/src/cc_step_state/store.rs"
-old = "s.ordinal <= ?2"
-new = "(?2 IS NOT NULL) /* NON-VACUITY BREAK */"
-test_file = "crates/thalamus-module/src/cc_step_lane/burns_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::burns_tests::burns_compaction_view_reports_covered_unserved_messages_without_bytes"]
-timeout_s = 30
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-step-freshness-new-admission"
-guards = "An old MID is never newly offered as an assistant reply."
-file = "crates/thalamus-module/src/cc_step_lane/freshness.rs"
-old = "if newly_admitted.contains(&source.mid) {"
-new = "if !newly_admitted.contains(&source.mid) || newly_admitted.contains(&source.mid) { /* NON-VACUITY BREAK */"
-test_file = "crates/thalamus-module/src/cc_step_lane/freshness_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::freshness_tests::freshness_mid_must_be_newly_admitted"]
-select = "expected"
-timeout_s = 600
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-step-freshness-newest-assistant"
-guards = "Only the newest assistant message can be offered."
-file = "crates/thalamus-module/src/cc_step_lane/freshness.rs"
-old = "[mid] if Some(*mid) == newest => Some(*mid),"
-new = "[mid] if Some(*mid) == newest || newest.is_some() => Some(*mid), /* NON-VACUITY BREAK */"
-test_file = "crates/thalamus-module/src/cc_step_lane/freshness_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::freshness_tests::freshness_mid_must_be_newest_assistant"]
-select = "expected"
-timeout_s = 600
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-step-freshness-single-assistant"
-guards = "Batch admission of multiple assistants offers none of them."
-file = "crates/thalamus-module/src/cc_step_lane/freshness.rs"
-old = "[mid] if Some(*mid) == newest => Some(*mid),"
-new = "[.., mid] if Some(*mid) == newest => Some(*mid), /* NON-VACUITY BREAK */"
-test_file = "crates/thalamus-module/src/cc_step_lane/freshness_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::freshness_tests::freshness_batch_assistants_are_not_offered"]
-select = "expected"
-timeout_s = 600
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-step-freshness-unclean-producer"
-guards = "An unclean producing request supplies no freshness evidence."
-file = "crates/thalamus-module/src/cc_step_lane/freshness.rs"
-old = "row.state == CompletionState::Clean && !live.contains(&row.request_id)"
-new = "row.state != CompletionState::Opened && !live.contains(&row.request_id) /* NON-VACUITY BREAK */"
-test_file = "crates/thalamus-module/src/cc_step_lane/freshness_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::freshness_tests::freshness_unclean_producer_is_not_offered"]
-select = "expected"
-timeout_s = 600
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-step-freshness-inflight-producer"
-guards = "An opened producing row with a live sink cannot authorize an assistant hook."
-file = "crates/thalamus-module/src/cc_step_lane/freshness.rs"
-old = "row.state == CompletionState::Clean && !live.contains(&row.request_id)"
-new = "row.state != CompletionState::Unclean /* NON-VACUITY BREAK */"
-test_file = "crates/thalamus-module/src/cc_step_lane/freshness_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::freshness_tests::freshness_inflight_producer_is_not_offered"]
-select = "expected"
-timeout_s = 600
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-step-freshness-no-inflight-fallback"
-guards = "The newest unresolved attempt blocks fallback to an older clean completion at that bound."
-file = "crates/thalamus-module/src/cc_step_lane/freshness.rs"
-old = ".max_by_key(|row| row.dispatch_seq);"
-new = ".filter(|row| row.state == CompletionState::Clean).max_by_key(|row| row.dispatch_seq); /* NON-VACUITY BREAK */"
-test_file = "crates/thalamus-module/src/cc_step_lane/freshness_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::freshness_tests::freshness_inflight_newer_attempt_blocks_older_clean"]
-select = "expected"
-timeout_s = 600
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-step-freshness-live-terminal"
-guards = "A durable clean row is not evidence until its completion writer leaves the live set."
-file = "crates/thalamus-module/src/cc_step_lane/freshness.rs"
-old = "row.state == CompletionState::Clean && !live.contains(&row.request_id)"
-new = "row.state == CompletionState::Clean /* NON-VACUITY BREAK */"
-test_file = "crates/thalamus-module/src/cc_step_lane/freshness_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::freshness_tests::freshness_live_terminal_row_is_not_evidence"]
-select = "expected"
-timeout_s = 600
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-step-freshness-live-preheader"
-guards = "A live writer cannot expose an older clean row, even after committing a pre-header failure."
-file = "crates/thalamus-module/src/cc_step_lane/freshness.rs"
-old = ".filter(|row| !row.failed_before_headers || live.contains(&row.request_id))"
-new = ".filter(|row| !row.failed_before_headers) /* NON-VACUITY BREAK */"
-test_file = "crates/thalamus-module/src/cc_step_lane/freshness_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::freshness_tests::freshness_live_preheader_row_blocks_fallback"]
-select = "expected"
-timeout_s = 600
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-step-freshness-earlier-boot"
-guards = "An unfinished request from another boot is not a clean producer."
-file = "crates/thalamus-module/src/cc_step_lane/freshness.rs"
-old = "row.state == CompletionState::Clean && !live.contains(&row.request_id)"
-new = "row.state != CompletionState::Opened && !live.contains(&row.request_id) /* NON-VACUITY BREAK */"
-test_file = "crates/thalamus-module/src/cc_step_lane/freshness_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::freshness_tests::freshness_earlier_boot_unfinished_is_not_offered"]
-select = "expected"
-timeout_s = 600
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-step-freshness-bootstrap"
-guards = "Bootstrap without any matching completion is not fresh."
-file = "crates/thalamus-module/src/cc_step_lane/freshness.rs"
-old = "Ok(latest\n        .is_some_and"
-new = "Ok(latest.is_none() || latest /* NON-VACUITY BREAK */\n        .is_some_and"
-test_file = "crates/thalamus-module/src/cc_step_lane/freshness_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::freshness_tests::freshness_bootstrap_without_matching_row_is_not_offered"]
-select = "expected"
-timeout_s = 600
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-step-freshness-child-bootstrap"
-guards = "A child lineage with no producing completion does not get a bootstrap exception."
-file = "crates/thalamus-module/src/cc_step_lane/freshness.rs"
-old = "Ok(latest\n        .is_some_and"
-new = "Ok(latest.is_none() || latest /* NON-VACUITY BREAK */\n        .is_some_and"
-test_file = "crates/thalamus-module/src/cc_step_lane/freshness_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::freshness_tests::freshness_child_bootstrap_does_not_inherit_evidence"]
-select = "expected"
-timeout_s = 600
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-step-freshness-exact-producing-bound"
-guards = "A clean side request through an earlier ordinal cannot stand in for the actual producer."
-file = "crates/thalamus-module/src/cc_step_lane/freshness.rs"
-old = ".filter(|row| row.carried_through == bound)"
-new = ".filter(|row| row.carried_through <= bound) /* NON-VACUITY BREAK */"
-test_file = "crates/thalamus-module/src/cc_step_lane/freshness_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::freshness_tests::freshness_clean_side_request_cannot_stand_in_for_unclean_producer"]
-select = "expected"
-timeout_s = 600
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-step-freshness-latest-nonpreheader"
-guards = "A pre-header failure cannot erase an intervening unclean completion at the same bound."
-file = "crates/thalamus-module/src/cc_step_lane/freshness.rs"
-old = ".max_by_key(|row| row.dispatch_seq);"
-new = ".min_by_key(|row| row.dispatch_seq); /* NON-VACUITY BREAK */"
-test_file = "crates/thalamus-module/src/cc_step_lane/freshness_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::freshness_tests::freshness_preheader_failure_does_not_hide_unclean_attempt"]
-select = "expected"
-timeout_s = 600
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-step-freshness-skip-preheader-failure"
-guards = "A completed pre-header failure cannot hide the preceding clean producer."
-file = "crates/thalamus-module/src/cc_step_lane/freshness.rs"
-old = ".filter(|row| !row.failed_before_headers || live.contains(&row.request_id))"
-new = ".filter(|row| !row.failed_before_headers || row.failed_before_headers || live.contains(&row.request_id)) /* NON-VACUITY BREAK */"
-test_file = "crates/thalamus-module/src/cc_step_lane/freshness_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::freshness_tests::freshness_clean_before_preheader_failure_is_offered"]
-select = "expected"
-timeout_s = 600
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-step-freshness-without-stamp"
-guards = "Freshness evidence and admission do not require optional request timing metadata."
-file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-old = "&sources.newly_admitted,"
-new = "&if input.request_stamp.is_some() { sources.newly_admitted.clone() } else { Default::default() }, /* NON-VACUITY BREAK */"
-test_file = "crates/thalamus-module/src/cc_step_lane/freshness_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::freshness_tests::freshness_without_request_stamp_is_offered"]
-select = "expected"
-timeout_s = 600
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-step-freshness-resume-fence"
-guards = "A hook interrupted by a restart is resumed with exactly the subjects it had already offered, so its answer can still be recorded after the restart."
-file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-old = '''step.fence
-                .parts
-                .iter()'''
-new = '''step.fence
-                .parts
-                .iter().take(0) /* NON-VACUITY BREAK */'''
-test_file = "crates/thalamus-module/src/cc_step_lane/freshness_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::freshness_tests::freshness_restart_resumes_exact_fence_parts_and_freezes"]
-select = "expected"
-timeout_s = 600
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-descent-copies-answered-records"
-guards = "A retained answered step is present in the child before admission."
-file = "crates/thalamus-core/src/cc_step_state/store.rs"
-old = "if record.answer.is_some() {"
-new = "if record.answer.is_some() && false { /* NON-VACUITY BREAK */"
-test_file = "crates/thalamus-module/src/cc_step_lane/descent_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::descent_tests::fork_copies_only_answered_retained_state_and_bounded_watermark"]
-select = "expected"
-timeout_s = 600
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-descent-excludes-unanswered-records"
-guards = "An unanswered parent fence is not inherited by the child."
-file = "crates/thalamus-core/src/cc_step_state/store.rs"
-old = "if record.answer.is_some() {"
-new = "if true { /* NON-VACUITY BREAK */"
-test_file = "crates/thalamus-module/src/cc_step_lane/descent_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::descent_tests::fork_copies_only_answered_retained_state_and_bounded_watermark"]
-select = "expected"
-timeout_s = 600
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-descent-preserves-record-payload"
-guards = "Descent copies the stored record payload unchanged, including legacy format absence and opaque fields."
-file = "crates/thalamus-core/src/cc_step_state/store.rs"
-old = '''record.fence.request_id,
-                        encoded'''
-new = '''record.fence.request_id,
-                        serde_json::to_string(&record).unwrap() /* NON-VACUITY BREAK */'''
-test_file = "crates/thalamus-module/src/cc_step_lane/descent_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::descent_tests::fork_copies_only_answered_retained_state_and_bounded_watermark"]
-select = "expected"
-timeout_s = 600
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-descent-inclusive-boundary"
-guards = "The record at through_ordinal is retained, not just earlier records."
-file = "crates/thalamus-core/src/cc_step_state/store.rs"
-old = "WHERE s.lineage_id = ?1 AND ?2 >= s.ordinal ORDER BY s.ordinal"
-new = "WHERE s.lineage_id = ?1 AND s.ordinal < ?2 ORDER BY s.ordinal /* NON-VACUITY BREAK */"
-test_file = "crates/thalamus-module/src/cc_step_lane/descent_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::descent_tests::fork_copies_only_answered_retained_state_and_bounded_watermark"]
-select = "expected"
-timeout_s = 600
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-descent-excludes-divergent-tail"
-guards = "Answered records after through_ordinal do not enter the child."
-file = "crates/thalamus-core/src/cc_step_state/store.rs"
-old = "WHERE s.lineage_id = ?1 AND ?2 >= s.ordinal ORDER BY s.ordinal"
-new = "WHERE s.lineage_id = ?1 AND s.ordinal <= ?2 + 1000 ORDER BY s.ordinal /* NON-VACUITY BREAK */"
-test_file = "crates/thalamus-module/src/cc_step_lane/descent_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::descent_tests::fork_copies_only_answered_retained_state_and_bounded_watermark"]
-select = "expected"
-timeout_s = 600
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-descent-clamps-parent-watermark"
-guards = "A parent's watermark beyond the retained prefix is clamped at through_ordinal."
-file = "crates/thalamus-core/src/cc_step_state/store.rs"
-old = ".map(|ordinal| ordinal.min(through_ordinal));"
-new = ".map(|ordinal| ordinal); /* NON-VACUITY BREAK */"
-test_file = "crates/thalamus-module/src/cc_step_lane/descent_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::descent_tests::fork_copies_only_answered_retained_state_and_bounded_watermark"]
-select = "expected"
-timeout_s = 600
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-descent-preserves-lower-watermark"
-guards = "Descent cannot advance a parent's lower watermark to the retained boundary."
-file = "crates/thalamus-core/src/cc_step_state/store.rs"
-old = ".map(|ordinal| ordinal.min(through_ordinal));"
-new = ".map(|_ordinal| through_ordinal); /* NON-VACUITY BREAK */"
-test_file = "crates/thalamus-module/src/cc_step_lane/descent_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::descent_tests::fork_copies_only_answered_retained_state_and_bounded_watermark"]
-select = "expected"
-timeout_s = 600
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-descent-preserves-absent-watermark"
-guards = "No clean parent evidence means no child watermark, rather than ordinal zero."
-file = "crates/thalamus-core/src/cc_step_state/store.rs"
-old = ".map(|ordinal| ordinal.min(through_ordinal));"
-new = ".map(|ordinal| ordinal.min(through_ordinal)).or(Some(0)); /* NON-VACUITY BREAK */"
-test_file = "crates/thalamus-module/src/cc_step_lane/descent_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::descent_tests::fork_copies_only_answered_retained_state_and_bounded_watermark"]
-select = "expected"
-timeout_s = 600
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-descent-copies-retained-unserved-subjects"
-guards = "Pending unserved subjects for retained messages survive descent."
-file = "crates/thalamus-core/src/cc_step_state/store.rs"
-old = ".filter(|subject| retained_mids.contains(&subject.subject_mid))"
-new = ".filter(|_subject| false) /* NON-VACUITY BREAK */"
-test_file = "crates/thalamus-module/src/cc_step_lane/descent_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::descent_tests::fork_copies_only_answered_retained_state_and_bounded_watermark"]
-select = "expected"
-timeout_s = 600
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-descent-excludes-tail-unserved-subjects"
-guards = "Unserved subjects outside the retained prefix do not enter the child."
-file = "crates/thalamus-core/src/cc_step_state/store.rs"
-old = ".filter(|subject| retained_mids.contains(&subject.subject_mid))"
-new = ".filter(|_subject| true) /* NON-VACUITY BREAK */"
-test_file = "crates/thalamus-module/src/cc_step_lane/descent_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::descent_tests::fork_copies_only_answered_retained_state_and_bounded_watermark"]
-select = "expected"
-timeout_s = 600
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-descent-context-durable-before-admission"
-guards = "A fork committed before admission retains the parent's provider session and descent boundary after restart."
-file = "crates/thalamus-core/src/cc_step_state/store.rs"
-old = "ProviderContexts::get_or_insert_on(conn, &child.lineage_id(), &context)?;"
-new = "let _ = &context; /* NON-VACUITY BREAK */"
-test_file = "crates/thalamus-module/src/cc_step_lane/descent_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::descent_tests::fork_commit_before_admission_survives_restart_with_provider_context"]
-select = "expected"
-timeout_s = 600
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-descent-context-failure-rolls-back"
-guards = "A provider-context storage failure cannot commit the child's head or inherited records."
-file = "crates/thalamus-core/src/cc_step_state/store.rs"
-old = "ProviderContexts::get_or_insert_on(conn, &child.lineage_id(), &context)?;"
-new = "let _ = ProviderContexts::get_or_insert_on(conn, &child.lineage_id(), &context); /* NON-VACUITY BREAK */"
-test_file = "crates/thalamus-module/src/cc_step_lane/descent_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::descent_tests::fork_storage_failure_rolls_back_head_records_and_context"]
-select = "expected"
-timeout_s = 600
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-descent-context-first-assignment-wins"
-guards = "Forking and post-admission attachment cannot replace an already assigned child provider context."
-file = "crates/thalamus-core/src/mid/provider_context.rs"
-old = "INSERT OR IGNORE INTO cc_step_provider_context (lineage_id, context_json)"
-new = "INSERT OR REPLACE INTO cc_step_provider_context (lineage_id, context_json) /* NON-VACUITY BREAK */"
-test_file = "crates/thalamus-module/src/cc_step_lane/descent_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::descent_tests::fork_provider_context_first_assignment_wins"]
-select = "expected"
-timeout_s = 600
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-descent-does-not-inherit-completion-rows"
-guards = "Parent completion rows never become child freshness evidence."
-file = "crates/thalamus-core/src/cc_step_state/store.rs"
-old = "save_state(&child_tx, &state)?;"
-new = '''save_state(&child_tx, &state)?;
-    conn.execute("INSERT INTO cc_step_completion SELECT ?1, request_id, dispatch_seq, boot_id, carried_through, state, failed_before_headers, reconciled FROM cc_step_completion WHERE lineage_id = ?2", rusqlite::params![child_tx.lineage, parent_tx.lineage])?; /* NON-VACUITY BREAK */'''
-test_file = "crates/thalamus-module/src/cc_step_lane/descent_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::descent_tests::fork_copies_only_answered_retained_state_and_bounded_watermark"]
-select = "expected"
-timeout_s = 600
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-descent-classifier-repin-inherits-served-replay"
-guards = "A classifier re-pin retains tagged bytes and MIDs without re-hooking or decoding saved operations."
-file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-old = '''let scope = lane
-            .ledger
-            .fork(held.scope(), key, provider_parent.clone())'''
-new = '''let scope = lane
-            .ledger
-            .current_scope(project, key) /* NON-VACUITY BREAK */'''
-test_file = "crates/thalamus-module/src/cc_step_lane/descent_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::descent_tests::tagged_replay_survives_retry_restart_descent_and_wrapper_flip"]
-select = "expected"
-timeout_s = 600
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-descent-crash-wrapper-uses-parent-ingest"
-guards = "After a fork commits before child admission, a wrapper flip still uses the parent's original MID and served bytes without a hook."
-file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-old = "held.actor().retained_sources().map_err(ledger_error)?"
-new = "Vec::new() /* NON-VACUITY BREAK */"
-test_file = "crates/thalamus-module/src/cc_step_lane/descent_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::descent_tests::fork_commit_before_admission_survives_restart_with_provider_context"]
-select = "expected"
-timeout_s = 600
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-guidance-durable-read-before-fetch"
-guards = "Restarted guidance resolution returns the stored pair without fetching a new generation."
-file = "crates/thalamus-module/src/guidance_client.rs"
-old = "if let Some(stored) = durable.load(session_id, variant)? {"
-new = "if let Some(stored) = None::<Frozen> { // NON-VACUITY BREAK"
-test_file = "crates/thalamus-module/src/guidance_client.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["guidance_client::tests::durable_guidance_restart_replays_exact_pair_without_fetch"]
-
-[[control]]
-id = "cc-guidance-freeze-persists-pair"
-guards = "A first freezing resolve durably stores its hash and exact block before caching them."
-file = "crates/thalamus-module/src/guidance_client.rs"
-old = "let stored = Arc::new(durable.get_or_insert(session_id, variant, &serve)?);"
-new = "let stored = serve; // NON-VACUITY BREAK"
-test_file = "crates/thalamus-module/src/guidance_client.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["guidance_client::tests::durable_guidance_restart_replays_exact_pair_without_fetch"]
-
-[[control]]
-id = "cc-guidance-transient-never-durable"
-guards = "Transient guidance failures leave the durable key and memory cache absent."
-file = "crates/thalamus-module/src/guidance_client.rs"
-old = "FetchOutcome::Transient => (Arc::new(Frozen::none()), false),"
-new = "FetchOutcome::Transient => (Arc::new(Frozen::none()), true), // NON-VACUITY BREAK"
-test_file = "crates/thalamus-module/src/guidance_client.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["guidance_client::tests::durable_guidance_transient_stores_nothing_and_generation_is_first_assignment"]
-
-[[control]]
-id = "cc-guidance-stored-generation-immutable"
-guards = "Publishing a guidance generation cannot overwrite a previously frozen key."
-file = "crates/thalamus-core/src/guidance.rs"
-old = "INSERT OR IGNORE INTO cc_guidance_freeze"
-new = "INSERT OR REPLACE INTO cc_guidance_freeze /* NON-VACUITY BREAK */"
-test_file = "crates/thalamus-module/src/guidance_client.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["guidance_client::tests::durable_guidance_transient_stores_nothing_and_generation_is_first_assignment"]
-
-[[control]]
-id = "cc-guidance-refuses-store-ahead"
-guards = "An unknown guidance schema prevents installing a reader for an older format."
-file = "crates/thalamus-core/src/guidance.rs"
-old = "if migration.store_ahead() {"
-new = "if false && migration.store_ahead() { // NON-VACUITY BREAK"
-test_file = "crates/thalamus-module/src/guidance_client.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["guidance_client::tests::durable_guidance_refuses_store_ahead_schema"]
-
-[[control]]
-id = "cc-guidance-durable-variants-independent"
-guards = "Full and no-reduce guidance freeze under distinct durable keys for the same session."
-file = "crates/thalamus-core/src/guidance.rs"
-old = 'GuidanceVariant::Full => "full",'
-new = 'GuidanceVariant::Full => "no_reduce", // NON-VACUITY BREAK'
-test_file = "crates/thalamus-module/src/guidance_client.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["guidance_client::concurrency_tests::variants_freeze_independently_for_one_session"]
-
-[[control]]
-id = "cc-tagged-hook-cut-recovers-before-admission"
-guards = "A restarted installed hook head restores original source history and replays its tagged kept tail."
-file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-old = "if installed.is_some() {\n        logical.extend("
-new = "if false && installed.is_some() { // NON-VACUITY BREAK\n        logical.extend("
-test_file = "crates/thalamus-module/src/cc_step_lane/guidance_hookcut_status_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::guidance_hookcut_status_tests::tagged_hook_cut_recovers_original_tail_after_restart"]
-
-[[control]]
-id = "cc-hook-cut-kept-tail-is-original-ingest"
-guards = "Tagged served bytes in a kept tail are not proof that the hook head was installed."
-file = "crates/thalamus-core/src/hook_cut/journal.rs"
-old = ".all(|(m, bytes)| &m.ingest == bytes)"
-new = ".all(|(_m, _bytes)| true /* NON-VACUITY BREAK */)"
-test_file = "crates/thalamus-module/src/cc_step_lane/guidance_hookcut_status_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::guidance_hookcut_status_tests::tagged_served_tail_is_not_an_installed_hook_head"]
-
-[[control]]
-id = "cc-served-wire-keeps-own-source-identity"
-guards = "A wire message equal to tagged served bytes never aliases the original source MID through same_source."
-file = "crates/thalamus-module/src/cc_step_lane/source.rs"
-old = "    left == right\n"
-new = '''    left == right || String::from_utf8_lossy(right).replace("§1§ ", "").as_bytes() == left // NON-VACUITY BREAK
-'''
-test_file = "crates/thalamus-module/src/cc_step_lane/guidance_hookcut_status_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::guidance_hookcut_status_tests::served_wire_message_admits_its_own_identity_not_original_mid"]
-
-[[control]]
-id = "cc-single-provider-declare-compaction-owner"
-guards = "transform.declare and compaction.setup both name Magic Context as the compaction provider, which is what turns its admission tagging on."
-file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-old = ".with_composition(magic_context_composition(&lane.module_id))"
-new = ".with_composition(Map::new()) /* NON-VACUITY BREAK */"
-test_file = "crates/thalamus-module/src/cc_step_lane/guidance_hookcut_status_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::guidance_hookcut_status_tests::declare_and_setup_name_magic_context_as_compaction_owner"]
-
-[[control]]
-id = "cc-status-lineage-service-watermark"
-guards = "proxy.status reads each lineage's durable served-through watermark."
-file = "crates/thalamus-module/src/cc_step_lane/status.rs"
-old = 'entry["served_through_ordinal"] = json!(watermark);'
-new = 'entry["served_through_ordinal"] = json!(null); let _ = watermark; // NON-VACUITY BREAK'
-test_file = "crates/thalamus-module/src/cc_step_lane/guidance_hookcut_status_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::guidance_hookcut_status_tests::proxy_status_reads_tagged_refusal_and_unserved_lineage_counts"]
-
-[[control]]
-id = "cc-status-lineage-unserved-subjects"
-guards = "proxy.status exposes the actual persisted unserved-subject queue length."
-file = "crates/thalamus-module/src/cc_step_lane/status.rs"
-old = "COALESCE(json_array_length(json_extract(state_json, '$.lane.unserved_subjects')), 0)"
-new = "0 /* NON-VACUITY BREAK */"
-test_file = "crates/thalamus-module/src/cc_step_lane/guidance_hookcut_status_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::guidance_hookcut_status_tests::proxy_status_reads_tagged_refusal_and_unserved_lineage_counts"]
-
-[[control]]
-id = "cc-status-lineage-unavailable-messages"
-guards = "proxy.status counts whole messages frozen Unavailable, not tagged Applied messages."
-file = "crates/thalamus-module/src/cc_step_lane/status.rs"
-old = "COUNT(*) AS unavailable"
-new = "0 AS unavailable /* NON-VACUITY BREAK */"
-test_file = "crates/thalamus-module/src/cc_step_lane/guidance_hookcut_status_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::guidance_hookcut_status_tests::proxy_status_reads_tagged_refusal_and_unserved_lineage_counts"]
-
-[[control]]
-id = "cc-status-lineage-applicator-refusal-reasons"
-guards = "proxy.status groups applicator refusals by their frozen reason."
-file = "crates/thalamus-module/src/cc_step_lane/status.rs"
-old = 'if reason.starts_with("applicator_refused:") {'
-new = 'if false && reason.starts_with("applicator_refused:") { // NON-VACUITY BREAK'
-test_file = "crates/thalamus-module/src/cc_step_lane/guidance_hookcut_status_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::guidance_hookcut_status_tests::proxy_status_reads_tagged_refusal_and_unserved_lineage_counts"]
-
-[[control]]
-id = "cc-completion-propagates-detector-reason"
-guards = "The durable observer receives the detector's exact outcome instead of a lossy clean boolean."
-file = "crates/thalamus-core/src/proxy.rs"
-old = "self.inner.0.finish_with(result);"
-new = "self.inner.0.finish(result.is_ok()); // NON-VACUITY BREAK"
-test_file = "crates/thalamus-module/src/cc_step_lane/guidance_hookcut_status_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::guidance_hookcut_status_tests::completion_detector_reasons_are_counted_per_lineage"]
-
-[[control]]
-id = "cc-completion-sink-counts-detector-reason"
-guards = "The module completion sink counts the proxy's reason under the ledger lineage id."
-file = "crates/thalamus-module/src/cc_step_lane/completion.rs"
-old = "self.stats.record(&self.scope.lineage_id(), outcome);"
-new = "self.stats.record(&self.scope.lineage_id(), Ok(())); // NON-VACUITY BREAK"
-test_file = "crates/thalamus-module/src/cc_step_lane/guidance_hookcut_status_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::guidance_hookcut_status_tests::completion_detector_reasons_are_counted_per_lineage"]
-
-[[control]]
-id = "cc-status-completion-observed-denominator"
-guards = "Per-reason completion counts include an observed-completion denominator, including clean outcomes."
-file = "crates/thalamus-module/src/cc_step_lane/status.rs"
-old = "counts.completions_observed = counts.completions_observed.saturating_add(1);"
-new = "counts.completions_observed = counts.completions_observed.saturating_add(0); // NON-VACUITY BREAK"
-test_file = "crates/thalamus-module/src/cc_step_lane/guidance_hookcut_status_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::guidance_hookcut_status_tests::completion_detector_reasons_are_counted_per_lineage"]
-
-[[control]]
-id = "cc-status-completion-reason-counts-visible"
-guards = "proxy.status exposes the boot-local reasons counted by the completion sink."
-file = "crates/thalamus-module/src/cc_step_lane/status.rs"
-old = 'entry["unclean_completions_by_reason"] = json!(counts.unclean_completions_by_reason);'
-new = 'entry["unclean_completions_by_reason"] = json!({}); // NON-VACUITY BREAK'
-test_file = "crates/thalamus-module/src/cc_step_lane/guidance_hookcut_status_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::guidance_hookcut_status_tests::completion_detector_reasons_are_counted_per_lineage"]
-
-[[control]]
-id = "cc-status-completion-lineage-idle-retention"
-guards = "Boot-local completion counters expire after the lineage cohort's idle retention period."
-file = "crates/thalamus-module/src/cc_step_lane/status.rs"
-old = "now_ms.saturating_sub(counts.last_touch_ms) < LINEAGE_COHORT_IDLE_TTL_MS"
-new = "true || now_ms.saturating_sub(counts.last_touch_ms) < LINEAGE_COHORT_IDLE_TTL_MS // NON-VACUITY BREAK"
-test_file = "crates/thalamus-module/src/cc_step_lane/status.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::status::tests::completion_counts_expire_and_are_bounded"]
-
-[[control]]
-id = "cc-status-completion-lineage-cap"
-guards = "A busy gateway cannot retain unbounded per-lineage completion counters within the idle TTL."
-file = "crates/thalamus-module/src/cc_step_lane/status.rs"
-old = "map.remove(&oldest);"
-new = "map.get(&oldest); // NON-VACUITY BREAK"
-test_file = "crates/thalamus-module/src/cc_step_lane/status.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::status::tests::completion_counts_expire_and_are_bounded"]
-
-[[control]]
-id = "cc-status-large-served-record-aggregation"
-guards = "SQL aggregation counts every Unavailable record in a reason group beside a large served payload."
-file = "crates/thalamus-module/src/cc_step_lane/status.rs"
-old = "COUNT(*) AS unavailable"
-new = "1 AS unavailable /* NON-VACUITY BREAK */"
-test_file = "crates/thalamus-module/src/cc_step_lane/guidance_hookcut_status_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::guidance_hookcut_status_tests::proxy_status_aggregates_large_served_records"]
-
-[[control]]
-id = "cc-status-served-verification-cache-entries"
-guards = "proxy.status reads the live served-verification cache entry count under the cache lock."
-file = "crates/thalamus-module/src/cc_step_lane/status.rs"
-old = '"entries": cache.entries.len(),'
-new = '"entries": 0 * cache.entries.len(), // NON-VACUITY BREAK'
-test_file = "crates/thalamus-module/src/cc_step_lane/guidance_hookcut_status_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::guidance_hookcut_status_tests::proxy_status_reads_live_served_verification_cache_gauges"]
-
-[[control]]
-id = "cc-status-served-verification-cache-bytes"
-guards = "proxy.status reads the served-verification cache's retained bytes rather than reporting zero."
-file = "crates/thalamus-module/src/cc_step_lane/status.rs"
-old = '"retained_bytes": cache.bytes,'
-new = '"retained_bytes": 0 * cache.bytes, // NON-VACUITY BREAK'
-test_file = "crates/thalamus-module/src/cc_step_lane/guidance_hookcut_status_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::guidance_hookcut_status_tests::proxy_status_reads_live_served_verification_cache_gauges"]
-
-[[control]]
-id = "cc-status-served-verification-cache-budget"
-guards = "proxy.status exposes the served-verification cache's actual byte budget."
-file = "crates/thalamus-module/src/cc_step_lane/status.rs"
-old = '"budget_bytes": cache.max_bytes,'
-new = '"budget_bytes": 0 * cache.max_bytes, // NON-VACUITY BREAK'
-test_file = "crates/thalamus-module/src/cc_step_lane/guidance_hookcut_status_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::guidance_hookcut_status_tests::proxy_status_reads_live_served_verification_cache_gauges"]
 
 [[control]]
 id = "cc-step-splice-requires-scalar-index-zero"
@@ -6701,23 +4484,6 @@ expect_red = ["test_measurements.ReleaseMeasurements.test_latency_targets_use_de
 timeout_s = 30
 
 [[control]]
-id = "cc-step-timing-hook-kind-waits"
-guards = "Each hook kind's measured transport wait is attributed to its own decision field."
-file = "crates/thalamus-core/src/decision_log/timing.rs"
-old = """row.transform_hook_pre_user_wait_us = hook_waits[0];
-                row.transform_hook_post_assistant_wait_us = hook_waits[1];
-                row.transform_hook_post_tool_wait_us = hook_waits[2];"""
-new = """row.transform_hook_pre_user_wait_us = hook_waits[2]; // NON-VACUITY BREAK
-                row.transform_hook_post_assistant_wait_us = hook_waits[1];
-                row.transform_hook_post_tool_wait_us = hook_waits[0];"""
-test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::per_hook_kind_waits_are_recorded_separately"]
-
-[[control]]
 id = "cc-replay-expect-tagging-rejects-zero-tags"
 guards = "An expected-tagging run cannot pass when no tagged parts were observed."
 file = "probes/cc_step_replay/replay.py"
@@ -6729,63 +4495,6 @@ command = ["python3", "-c", "import sys,tempfile,unittest;cache=tempfile.Tempora
 test_count_pattern = "Ran {count} test"
 expect_red = ["test_replay.AdmissionTagging.test_enabled_without_tagged_parts_fails"]
 timeout_s = 30
-
-[[control]]
-id = "cc-replay-hook-tee-is-not-production"
-guards = "A no-feature build never records hooks, even with THALAMUS_HOOK_TEE set. The recorder stub stands in for compiling the feature-only tee."
-file = "crates/thalamus-module/src/step_contract.rs"
-old = 'drop(profile);'
-new = '''drop(profile);
-        if method == "transform.hook" {
-            if let Some(path) = std::env::var_os("THALAMUS_HOOK_TEE") {
-                std::fs::write(path, b"NON-VACUITY BREAK: recorder stub\n").unwrap();
-            }
-        }'''
-test_file = "crates/thalamus-module/src/step_contract/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["step_contract::tests::hook_tee_env_has_no_effect_without_replay_feature"]
-only = false
-timeout_s = 600
-build_timeout_s = 1800
-
-[control.select]
-filter = "step_contract::tests"
-
-[[control]]
-id = "cc-replay-mc-status-is-not-production"
-guards = "A no-feature build must answer unknown_method. The recognizer stub stands in for removing the cfg gate, without compiling feature-only forwarding helpers."
-file = "crates/thalamus-module/src/main.rs"
-old = '''#[cfg(feature = "replay-harness")]
-        "replay.mc_session_status" => {'''
-new = '''"replay.mc_session_status" => return send_route_error(writer, ver, channel, epoch, corr, "lineage_unknown", "step lane is not installed").await, /* NON-VACUITY BREAK */
-        #[cfg(feature = "replay-harness")]
-        "replay.mc_session_status_mutant_unused" => {'''
-test_file = "crates/thalamus-module/src/main.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["tests::replay_mc_session_status_is_unknown_without_replay_feature"]
-select = "expected"
-timeout_s = 600
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-replay-mc-status-uses-provider-not-native-session"
-guards = "The status read must use the cached provider session, never the native Claude Code session ID."
-file = "crates/thalamus-module/src/step_contract.rs"
-old = '"method": "session.status", "v": 1, "session_id": self.session,'
-new = '"method": "session.status", "v": 1, "session_id": "step-session", /* NON-VACUITY BREAK */'
-test_file = "crates/thalamus-module/src/cc_step_lane/replay_status_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-features = ["replay-harness"]
-expect_red = ["cc_step_lane::tests::replay_status_tests::replay_status_uses_attested_lineage_client_and_verbatim_reply"]
-select = "expected"
-timeout_s = 600
-build_timeout_s = 1800
 
 [[control]]
 id = "cc-replay-latency-excludes-replay-harness"
@@ -6840,66 +4549,6 @@ expect_red = ["test_replay.HookFailureReports.test_unavailable_reasons_are_group
 timeout_s = 30
 
 [[control]]
-id = "cc-step-bulk-assistant-hooks-ignore-freshness"
-guards = "Every newly ingested assistant message gets a post_assistant hook before its tool results' hooks, even when none of those replies may be tagged."
-file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-old = ".filter(|spec| subscription_for(&plan, spec).is_some())"
-new = ".filter(|spec| subscription_for(&plan, spec).is_some()).filter(|spec| spec.hook != transform::subscription::Hook::PostAssistant || fresh_for_tag) /* NON-VACUITY BREAK */"
-test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::first_managed_turn_offers_every_assistant_before_tool_results"]
-select = "expected"
-timeout_s = 600
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-step-non-fresh-assistant-ops-refused"
-guards = "Operations on a non-fresh assistant freeze its original bytes and report the subject unserved."
-file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-old = "&& !fresh_for_tag"
-new = "&& !fresh_for_tag && false /* NON-VACUITY BREAK */"
-test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::applicator_refuses_non_fresh_assistant_and_reports_unserved"]
-select = "expected"
-timeout_s = 600
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-step-multi-block-repeated-index-refused"
-guards = "A subject may tag distinct text blocks, but repeating an index refuses the entire message."
-file = "crates/thalamus-module/src/cc_step_lane/render.rs"
-old = "if !blocks.insert(op.block()) {"
-new = "if !blocks.insert(op.block()) && false { /* NON-VACUITY BREAK */"
-test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::applicator_refuses_second_op_on_one_subject"]
-select = "expected"
-timeout_s = 600
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-step-fork-reused-mid-keeps-parent-answer"
-guards = "A fork reusing an answered parent MID inherits its frozen served bytes at admission and never hooks it again."
-file = "crates/thalamus-core/src/cc_step_state/store.rs"
-old = "inherit_reused(tx, state, &source)?;"
-new = "/* NON-VACUITY BREAK: skip reused-MID answer inheritance */"
-test_file = "crates/thalamus-module/src/cc_step_lane/descent_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::descent_tests::fork_reused_tail_keeps_tagged_bytes_without_hooks_after_restart"]
-select = "expected"
-timeout_s = 600
-build_timeout_s = 1800
-
-[[control]]
 id = "cc-replay-served-bytes-compared-per-provider-session"
 guards = "The replay compares a message's tagged bytes only within one Magic Context conversation (the provider session id the gateway sends with every step). A fork that keeps none of the old history starts a new conversation, where Magic Context tags reused messages afresh, so that is not a change; different bytes for one message inside one conversation still fail the run."
 file = "probes/cc_step_replay/replay.py"
@@ -6911,38 +4560,6 @@ command = ["python3", "-c", "import sys,tempfile,unittest;cache=tempfile.Tempora
 test_count_pattern = "Ran {count} test"
 expect_red = ["test_replay.ServedReplayKeys.test_tagged_bytes_are_compared_within_one_provider_session_only"]
 timeout_s = 30
-
-[[control]]
-id = "cc-burn-compaction-preserves-exact-served-reemissions"
-guards = "When Magic Context's history view replaces a range of messages but repeats one of them byte for byte with its tags, that message's tags still reach the provider, so the gateway must not report them to Magic Context as never sent."
-file = "crates/thalamus-core/src/cc_step_state/store.rs"
-old = "if step.served.is_some() && !step.reported && !reemitted {"
-new = "if step.served.is_some() && !step.reported { let _ = reemitted; // NON-VACUITY BREAK"
-test_file = "crates/thalamus-module/src/cc_step_lane/burns_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["cc_step_lane::tests::burns_tests::burns_head_insertion_reemits_tagged_message_without_burning"]
-timeout_s = 30
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-replay-tee-records-compaction-steps"
-guards = "The MC tee records non-hook calls, including each compaction.step, in the same sequence."
-file = "crates/thalamus-module/src/step_contract/hook_tee.rs"
-old = "let envelope: serde_json::Value = serde_json::from_slice(request)?;"
-new = '''let envelope: serde_json::Value = serde_json::from_slice(request)?;
-        if envelope["method"] != "transform.hook" { return Ok(false); } // NON-VACUITY BREAK'''
-test_file = "crates/thalamus-module/src/step_contract/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-features = ["replay-harness"]
-expect_red = ["step_contract::tests::tee_records_compaction_steps_and_every_rpc_in_one_sequence"]
-select = "expected"
-timeout_s = 600
-build_timeout_s = 1800
 
 [[control]]
 id = "cc-replay-live-fixture-scrubs-email"
@@ -6995,52 +4612,6 @@ command = ["python3", "-c", "import sys,tempfile,unittest;cache=tempfile.Tempora
 test_count_pattern = "Ran {count} test"
 expect_red = ["test_g8.PayloadTests.test_payload_invariant_rejects_tampered_bytes_and_metadata"]
 timeout_s = 30
-
-[[control]]
-id = "cc-replay-hook-fault-is-not-production"
-guards = "A normal build, without the test-only replay-harness feature, must ignore THALAMUS_REPLAY_HOOK_FAULT. The mutant compiles a copy of that fault switch into the normal build, standing in for the switch leaking out of the feature gate; the no-effect test must fail."
-file = "crates/thalamus-module/src/step_contract.rs"
-old = '''drop(profile);
-        let reply_was_late = Instant::now() >= deadline;'''
-new = '''drop(profile);
-        if method == "transform.hook" && std::env::var_os("THALAMUS_REPLAY_HOOK_FAULT").is_some() {
-            return Err(Failure::local("replay_hook_crash")); // NON-VACUITY BREAK: production fault stub
-        }
-        let reply_was_late = Instant::now() >= deadline;'''
-test_file = "crates/thalamus-module/src/cc_step_lane/replay_retry_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::replay_retry_tests::hook_fault_env_has_no_effect_without_replay_feature"]
-only = false
-timeout_s = 600
-build_timeout_s = 1800
-
-[control.select]
-filter = "cc_step_lane::tests::replay_retry_tests"
-
-[[control]]
-id = "cc-replay-hook-retry-resumes-saved-fence"
-guards = "When a hook's answer is lost before it is saved, the next request must resend the same hook call (the record the gateway saved before calling, with the same message parts and request id), even after an intervening request ran a compaction step. Building a fresh call instead must fail the retry test."
-file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-old = '''// A fence begun before a restart is resumed unchanged, so Magic Context returns
-        // its committed answer instead of allocating tags again.
-        let step_fence = match existing {'''
-new = '''// A fence begun before a restart is resumed unchanged, so Magic Context returns
-        // its committed answer instead of allocating tags again.
-        let step_fence = match existing.filter(|_| false /* NON-VACUITY BREAK: always offer fresh */) {'''
-test_file = "crates/thalamus-module/src/cc_step_lane/replay_retry_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-features = ["replay-harness"]
-expect_red = ["cc_step_lane::tests::replay_retry_tests::lost_hook_resumes_identically_after_truncated_step"]
-only = false
-timeout_s = 600
-build_timeout_s = 1800
-
-[control.select]
-filter = "cc_step_lane::tests::replay_retry_tests"
 
 [[control]]
 id = "cc-replay-forced-retry-selects-extended-tail"
@@ -7377,71 +4948,6 @@ test_count_pattern = "# tests {count}\n# suites"
 expect_red = ["Pi binding accepts another spelling of the admitted project directory"]
 
 [[control]]
-id = "cc-step-reduce-uses-facade-not-append"
-guards = "Step-lane reductions use ctx_reduce, never the full-array tag table."
-file = "crates/thalamus-module/src/step_contract/reduce.rs"
-old = '"name": "ctx_reduce", "arguments": { "drop": call.drop_ranges_raw }'
-new = '"method": "agent_drops.append", "v": 1, "session_id": serde_json::to_value(&self.bind).unwrap()["session"], "command_id": call.tool_use_id, "drop": call.drop_ranges_raw /* NON-VACUITY BREAK */'
-test_file = "crates/thalamus-module/src/cc_step_lane/reduce_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::reduce_tests::step_drop_uses_same_route_and_exact_string_across_lineage_switch"]
-
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-step-reduce-reuses-native-route"
-guards = "A reduction reuses its response's admitted step channel even after a lineage switch."
-file = "crates/thalamus-module/src/step_contract/reduce.rs"
-old = 'self.bind.clone(),'
-new = 'subc_protocol::BindIdentity::new("/separate-root", "claude-code", "separate-reduce"), /* NON-VACUITY BREAK */'
-test_file = "crates/thalamus-module/src/cc_step_lane/reduce_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::reduce_tests::step_drop_uses_same_route_and_exact_string_across_lineage_switch"]
-select = "expected"
-timeout_s = 600
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-step-reduce-preserves-drop-string"
-guards = "The model's drop string reaches the facade byte-identically without local canonicalization."
-file = "crates/thalamus-module/src/step_contract/reduce.rs"
-old = '"name": "ctx_reduce", "arguments": { "drop": call.drop_ranges_raw }'
-new = '"name": "ctx_reduce", "arguments": { "drop": call.drop_ranges_raw.trim() } /* NON-VACUITY BREAK */'
-test_file = "crates/thalamus-module/src/cc_step_lane/reduce_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::reduce_tests::step_drop_uses_same_route_and_exact_string_across_lineage_switch"]
-select = "expected"
-timeout_s = 600
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-step-reduce-releases-client-before-delivery"
-guards = "An in-flight reduction must release the serving StepClient mutex so the same lineage's next turn can complete its step."
-file = "crates/thalamus-module/src/cc_step_lane/reduce_delivery.rs"
-old = '''let route = {
-                                let client = client.lock().await;
-                                client.reduce_route()
-                            };'''
-new = '''let (route, _retained_client) = {
-                                let client = client.lock().await;
-                                (client.reduce_route(), client)
-                            }; /* NON-VACUITY BREAK */'''
-test_file = "crates/thalamus-module/src/cc_step_lane/reduce_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::reduce_tests::step_drop_in_flight_does_not_block_next_turn"]
-select = "expected"
-timeout_s = 600
-build_timeout_s = 1800
-
-[[control]]
 id = "cc-live-drop-marker-presence"
 guards = "The live drop probe checks the actual forwarded body and cannot claim absence while the marker remains present."
 file = "probes/claude-code/drop_check.py"
@@ -7611,24 +5117,6 @@ target = "--lib"
 select = "expected"
 expect_red = ["opencode_rows::tests::changed_parts_are_not_keyed_only_by_id"]
 expect_message = "assertion `left == right` failed"
-
-[[control]]
-id = "cc-step-lineage-not-head-module-error-is-exact"
-guards = "Only the exact lineage_not_head module error is non-retryable; its near-miss remains retryable."
-file = "crates/thalamus-module/src/step_contract/errors.rs"
-old = '''
-                "invalid_params"
-                    | "lineage_not_head"
-'''
-new = '''
-                "invalid_params"
-'''
-test_file = "crates/thalamus-module/src/step_contract/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-select = "expected"
-expect_red = ["step_contract::tests::lineage_not_head_module_error_is_exact_and_non_retryable"]
 
 [[control]]
 id = "opencode-rows-deletions-have-tombstones"
@@ -8478,23 +5966,6 @@ package = "thalamus-harness"
 target = "--test session_events_v1"
 expect_red = ["mapper_copies_each_host_exit_reason"]
 select = "expected"
-
-[[control]]
-id = "cc-step-lane-steps-on-current-head"
-guards = "After a request moves the conversation to a new key and forks, the lane steps on that fork, never on the lineage the conversation's first request used, so Magic Context never sees a parent step after its fork has stepped."
-file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-old = '''drop(held);
-        held = lane.ledger.hold(scope).await'''
-new = '''let first = thalamus_core::mid::cc_step_state::Scope { epoch: 0, ..held.scope().clone() }; let _ = scope; /* NON-VACUITY BREAK: step on the first lineage, not the new head */ drop(held);
-        held = lane.ledger.hold(first).await'''
-test_file = "crates/thalamus-module/src/cc_step_lane/descent_tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::descent_tests::steps_and_hooks_name_the_head_lineage_through_a_branch_and_return", "cc_step_lane::tests::descent_tests::side_requests_between_forked_turns_neither_step_nor_move_the_head"]
-select = "expected"
-timeout_s = 600
-build_timeout_s = 1800
 
 [[control]]
 id = "harness-module-engram-catalog-write-failure-aborts-startup"
@@ -10991,21 +8462,6 @@ timeout_s = 600
 build_timeout_s = 1800
 
 [[control]]
-id = "llm-runner030-undeclared-tag-rendering-refused"
-guards = "A runner without tags refuses a render_tags plan before launch."
-file = "crates/thalamus-harness-module/src/runner/plan.rs"
-old = 'cortexkit_role_llm_runner::tags::check_plan(plan, super::GROUPS).map_err(invalid)?;'
-new = '/* NON-VACUITY BREAK: render_tags capability check removed */'
-test_file = "crates/thalamus-harness-module/src/runner/tests_030.rs"
-runner = "cargo"
-package = "thalamus-harness-module"
-target = "--lib"
-expect_red = ["runner::tests::upgrade::undeclared_tag_rendering_and_malformed_senders_are_refused"]
-select = "expected"
-timeout_s = 120
-build_timeout_s = 1800
-
-[[control]]
 id = "cc-async-notice-record-before-publish"
 guards = "A bus publish cannot observe an advance notice before its durable outbox record."
 file = "crates/thalamus-module/src/async_compaction/session.rs"
@@ -11041,8 +8497,8 @@ build_timeout_s = 1800
 id = "cc-async-ceiling-http-budget"
 guards = "A ceiling ride fits inside Claude Code's remaining first-byte allowance."
 file = "crates/thalamus-module/src/async_compaction/deadline.rs"
-old = 'let wait = requested_ms.min(300_000).min(cap);'
-new = 'let wait = requested_ms.min(300_000); let _ = cap; /* NON-VACUITY BREAK */'
+old = '.map(|remaining| requested_ms.min(300_000).min(remaining))'
+new = '.map(|_remaining| requested_ms.min(300_000)) /* NON-VACUITY BREAK */'
 test_file = "crates/thalamus-module/src/async_compaction/session/tests.rs"
 runner = "cargo"
 package = "thalamus-module"
@@ -11103,6 +8559,151 @@ runner = "cargo"
 package = "thalamus-runner-core"
 target = "--lib"
 expect_red = ["compaction::tests::server_binding_ceiling_overrides_current_signed_loop_deferral"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "discovery-recheck-only-unreachable"
+guards = "Answered startup role checks do not spawn a second compatibility authority"
+file = "crates/thalamus-module/src/main.rs"
+old = "if !matches!(initial, AttachCheck::Unreachable(_)) {"
+new = "if false && !matches!(initial, AttachCheck::Unreachable(_)) { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-module/src/main.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["tests::answered_startup_discovery_check_starts_no_recheck_task"]
+expect_message = "task.0.is_none()"
+
+[[control]]
+id = "cc-replay-runner-status-is-not-production"
+guards = "A no-feature build must answer unknown_method. The recognizer stub stands in for removing the cfg gate, without compiling feature-only forwarding helpers."
+file = "crates/thalamus-module/src/main.rs"
+old = '''#[cfg(feature = "replay-harness")]
+        "replay.session_status" => {'''
+new = '''"replay.session_status" => return send_route_error(writer, ver, channel, epoch, corr, "lineage_unknown", "step lane is not installed").await, /* NON-VACUITY BREAK */
+        #[cfg(feature = "replay-harness")]
+        "replay.session_status_mutant_unused" => {'''
+test_file = "crates/thalamus-module/src/main.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["tests::replay_runner_session_status_is_unknown_without_replay_feature"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-async-no-fit-never-forwards-raw"
+guards = "An expired ceiling with no fitting view refuses instead of forwarding the native request."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = '''advance(lane, runtime, input, &sources, &lineage, estimate, None)?;
+                return Err(unavailable(format!(
+                    "context_ceiling: {cause}: size={size}, window={window}"
+                )));'''
+new = '''advance(lane, runtime, input, &sources, &lineage, estimate, None)?;
+                let _ = (window, size, cause);
+                return Ok(super::refusal(TransformOutcome::Rewritten(input.body.clone()), Some(key), None)); /* NON-VACUITY BREAK */'''
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::no_fitting_view_refuses_instead_of_raw_forwarding"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-async-stored-tag-bytes-are-bound-to-mid"
+guards = "Changing stored tag bytes cannot survive served-ledger replay."
+file = "crates/thalamus-module/src/async_compaction/admission.rs"
+old = 'if served.digest'
+new = 'if false && served.digest /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-module/src/async_compaction/admission.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["async_compaction::admission::tests::changed_stored_tag_bytes_are_refused_before_replay"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-async-base64-is-not-prompt-text"
+guards = "Cold and measured estimates exclude base64 image/document payloads on the same byte basis."
+file = "crates/thalamus-core/src/token_estimate.rs"
+old = 'body.len().saturating_sub(payload) as u64'
+new = 'let _ = payload; body.len() as u64 /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-core/src/token_estimate.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["token_estimate::tests::megabyte_screenshot_payload_does_not_inflate_cold_estimate", "token_estimate::tests::measured_text_then_screenshot_uses_the_same_counted_byte_basis"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-async-frozen-bytes-not-just-a-rehashed-digest"
+guards = "A self-consistent swapped payload cannot change an admitted tag."
+file = "crates/thalamus-module/src/async_compaction/admission.rs"
+old = 'served.bytes.as_bytes() != expected.get().as_bytes()'
+new = 'served.bytes.as_bytes() == expected.get().as_bytes() /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-module/src/async_compaction/admission.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["async_compaction::admission::replay_integrity_tests::rehashed_tag_bytes_cannot_replace_a_frozen_admission"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-async-cited-assistant-text-is-never-tagged"
+guards = "An assistant text block carrying citations keeps its exact text: admission and the engine harness both leave it untagged."
+file = "crates/thalamus-module/src/cc_step_codec.rs"
+old = '["citations", "signature", "phase", "encrypted_content"]'
+new = '["signature", "phase", "encrypted_content"] /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-module/src/async_compaction/admission.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["async_compaction::admission::tests::cited_assistant_text_keeps_provider_state_and_plain_text_gets_its_tag", "async_compaction::model::provider_state_tests::native_harness_classifies_provider_state_from_each_text_block"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "gateway-runner-read-tags-only-from-admission-ledger"
+guards = "Admission tags are visible before any frozen SubjectOutcome exists; reads cannot take tags from legacy served rows."
+file = "crates/thalamus-module/src/runner_read/codec.rs"
+old = '''let rows = self
+            .tags
+            .message_rows(session, &source.mid)
+            .map_err(Refusal::unavailable)?;
+        let numbered: BTreeMap<_, _> = rows
+            .into_iter()
+            .map(|row| (row.part as usize, row.tag.to_string()))
+            .collect();'''
+new = '''let _ = session; /* NON-VACUITY BREAK: use frozen SubjectOutcome tags instead of the admission ledger */
+        let legacy = self.store.with_read(|conn| conn.query_row(
+            "SELECT record_json FROM cc_step_record WHERE lineage_id=?1 AND source_mid=?2 LIMIT 1",
+            rusqlite::params![lineage, source.mid], |row| row.get::<_, String>(0),
+        ).optional()).map_err(Refusal::unavailable)?;
+        let numbered: BTreeMap<usize, String> = match legacy {
+            Some(raw) => serde_json::from_str::<Value>(&raw).map_err(Refusal::unavailable)?["answer"]["outcome"]["Applied"]
+                .as_array().into_iter().flatten().filter_map(|subject| Some((
+                    subject["part"].as_str()?.parse().ok()?,
+                    subject["tags"].get(0)?.as_str()?.to_owned(),
+                ))).collect(),
+            None => BTreeMap::new(),
+        };'''
+test_file = "crates/thalamus-module/src/runner_read/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["runner_read::tests::admission_tags_are_read_and_resolved_from_the_same_ledger"]
 select = "expected"
 timeout_s = 600
 build_timeout_s = 1800

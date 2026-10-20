@@ -33,7 +33,7 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
     time::Duration,
@@ -168,8 +168,6 @@ async fn spawn_mock_upstream_with_sse(
 /// input=100 + cache_read=35000 + cache_creation=120 → total_input 35220.
 const MOCK_SSE: &[u8] = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-e2e\",\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":35000,\"cache_creation_input_tokens\":120,\"output_tokens\":5}}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":9}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
 
-const REDUCE_SSE: &[u8] = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"cache_read_input_tokens\":100,\"cache_creation_input_tokens\":0,\"output_tokens\":5}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_reduce_e2e\",\"name\":\"mcp__subc__magic-context_ctx_reduce\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"drop\\\":\\\"3-5,9\\\"}\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
-
 async fn mock_respond(
     req: Request<Incoming>,
     rec: Arc<Mutex<Option<Vec<u8>>>>,
@@ -240,10 +238,6 @@ async fn start_real_daemon_running(
     common::create_private_dir_all(&config_dir).unwrap();
     common::create_private_dir_all(&runtime_dir).unwrap();
     common::create_private_dir_all(&data_home).unwrap();
-    // The operator-selected step bundle: the same one `step_bundle()` returns and the
-    // mock Magic Context advertises, so the attach-time comparison finds them equal.
-    let bundle_path = rig.join("cc-step-bundle.json");
-    std::fs::write(&bundle_path, serde_json::to_vec(&step_bundle()).unwrap()).unwrap();
 
     // A top-level storage section makes the daemon resolve a MANAGED sqlite
     // descriptor to <data_home>/cortexkit/<module_id>/store.db and deliver it in
@@ -266,7 +260,6 @@ async fn start_real_daemon_running(
                     "AIPROXY_STATE_DIR": rig.join("state"),
                     "AIPROXY_UPSTREAM_HTTP": format!("127.0.0.1:{upstream_port}"),
                     "AIPROXY_TRANSFORM_TARGET": transform_target.unwrap_or(""),
-                    "AIPROXY_CC_STEP_BUNDLE": bundle_path,
                 }
             }
         }
@@ -628,26 +621,12 @@ async fn real_daemon_unknown_method_returns_error_frame() {
 // to a mock transform module, forwards its output, and degrades correctly when
 // the transform goes down.
 
-/// A mock Magic Context speaking the Claude Code step roles (`role.describe`,
-/// `transform.declare`, `compaction.setup`, `transform.hook`, `compaction.step`) with
-/// the capability bundle from the role crates' published test vector ([`step_bundle`]).
-/// Once a lineage has two messages, every step FOLDS ordinal 0 into one synthetic
-/// `SUMMARY` message (sent as exact raw replacement bytes with their digest) and keeps
-/// the rest as the surviving tail. Hooks answer `pass`, so tail bytes are unchanged.
-/// An `unavailable` flag flips every role call to an outage Error frame.
+/// Async compaction provider: Setup supplies an insertion and fits the short
+/// fixture history without hot-path RPCs. Outages still refuse new sessions.
 struct MockTransform {
     unavailable: Arc<AtomicBool>,
-    /// Startup status probes that mimic Magic Context opening its store after boot.
-    status_failures_remaining: Arc<AtomicU64>,
-    /// Script retryable guidance failures independently of the epoch probe.
-    guidance_failures_remaining: Arc<AtomicU64>,
-    /// Each status's optional input-token `fill` value in call order, so tests can verify
-    /// that measured usage never crosses the Magic Context wire boundary.
-    usage_seen: UsageCapture,
     reduce_seen: ReduceCapture,
     transform_seen: TransformCapture,
-    /// Each lineage's ordinal-0 status message, so a later page can still fold it.
-    first_messages: Arc<Mutex<std::collections::HashMap<String, serde_json::Value>>>,
 }
 
 #[async_trait]
@@ -701,107 +680,8 @@ impl ModuleHandler for MockTransform {
         }
         if let Some(method) = req.get("method").and_then(|method| method.as_str()) {
             if let Some(answer) = self.role_answer(method, &req["params"]) {
-                if method == "compaction.step" {
-                    self.transform_seen.lock().unwrap().last_mut().unwrap()["_route"] = serde_json::json!({
-                        "channel": ctx.route_handle().channel, "epoch": ctx.route_handle().epoch,
-                    });
-                }
                 return HandlerOutcome::Response(serde_json::to_vec(&answer).unwrap());
             }
-        }
-        // Dispatch on the op kind. The proxy makes three kinds of call on this route:
-        // an attach-time `status` (epoch compatibility read), a `guidance.get` (per
-        // variant, for the freeze + deploy-gate smoke), and the `transform` itself.
-        match req.get("kind").and_then(|k| k.as_str()) {
-            Some("status") => {
-                if thalamus_core::atomic_try_update(
-                    &self.status_failures_remaining,
-                    Ordering::SeqCst,
-                    Ordering::SeqCst,
-                    |n| n.checked_sub(1),
-                )
-                .is_ok()
-                {
-                    return HandlerOutcome::Error {
-                        code: "store_opening".into(),
-                        message: "storage open is still in flight (retryable)".into(),
-                    };
-                }
-                // Report the complete epoch vocabulary matching this build's attach pins.
-                //
-                // thalamus-module is a binary with no library target, so these cannot be
-                // imported from the constants they mirror: they are hand-copied and must be
-                // updated in the same change. The drive below asserts the resulting
-                // attach_epoch_check is `ok`, which is what makes that mirroring checkable
-                // rather than a claim -- a value skew is deliberately non-disabling, so
-                // without that assertion a stale literal here changes nothing observable.
-                return HandlerOutcome::Response(
-                    serde_json::to_vec(&serde_json::json!({
-                                    "ok": true,
-                                    "store_open": true,
-                                    "initialized": true,
-                                    "row_version": 1,
-                                    "epochs": {
-                    "profile_epoch": 3,
-                    "tagger_epoch": 4,
-                    "memory_render_epoch": 3,
-                                        "compartment_render_epoch": 2,
-                                    },
-                                }))
-                    .unwrap(),
-                );
-            }
-            Some("guidance.get") => {
-                if thalamus_core::atomic_try_update(
-                    &self.guidance_failures_remaining,
-                    Ordering::SeqCst,
-                    Ordering::SeqCst,
-                    |n| n.checked_sub(1),
-                )
-                .is_ok()
-                {
-                    return HandlerOutcome::Error {
-                        code: "store_opening".into(),
-                        message: "storage open is still in flight (retryable)".into(),
-                    };
-                }
-                // Return distinct content per variant so the guidance smoke passes: the
-                // variants must differ, and the `no_reduce` response must contain neither
-                // `ctx_reduce` nor the section-sign (`§`) marker.
-                let variant = req
-                    .get("variant")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("full");
-                let expected_tool_present = variant == "full";
-                if req.get("serializer_profile").and_then(|v| v.as_str())
-                    != Some("claude-code-anthropic")
-                    || req.get("tool_present").and_then(|v| v.as_bool())
-                        != Some(expected_tool_present)
-                {
-                    return HandlerOutcome::Error {
-                        code: "bad_request".to_string(),
-                        message: "guidance variant contradicts request-local surface".to_string(),
-                    };
-                }
-                let (text, hash) = if variant == "no_reduce" {
-                    ("REDUCE-LESS GUIDANCE\n[date: 2026-07-10]", "b".repeat(64))
-                } else {
-                    (
-                        "FULL GUIDANCE ctx_reduce\n[date: 2026-07-10]",
-                        "a".repeat(64),
-                    )
-                };
-                return HandlerOutcome::Response(
-                    serde_json::to_vec(&serde_json::json!({
-                        "ok": true,
-                        "bytes": text,
-                        "hash": "f".repeat(64),
-                        "content_hash": hash,
-                    }))
-                    .unwrap(),
-                );
-            }
-            _ => {}
         }
         HandlerOutcome::Error {
             code: "unknown_method".into(),
@@ -810,142 +690,31 @@ impl ModuleHandler for MockTransform {
     }
 }
 
-/// The published Claude Code capability bundle the gateway is configured with.
-fn step_bundle() -> serde_json::Value {
-    let transform: serde_json::Value =
-        serde_json::from_str(include_str!("../src/step_contract/vectors/transform.json")).unwrap();
-    transform["bundle"].clone()
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    format!("{:x}", Sha256::digest(bytes))
-}
-
-/// A frozen raw view in the published shape, serving `bytes` for its range.
-fn raw_view(
-    lineage: &serde_json::Value,
-    view_id: &str,
-    version: u64,
-    endpoint: serde_json::Value,
-    bytes: &str,
-) -> serde_json::Value {
-    let bundle = step_bundle();
-    serde_json::json!({
-        "view_id": view_id,
-        "version": version,
-        "byte_length": bytes.len(),
-        "sha256": sha256_hex(bytes.as_bytes()),
-        "profile": bundle["profile"],
-        "profile_generation": bundle["profile_generation"],
-        "provider_generation": bundle["provider_generation"],
-        "lineage_id": lineage,
-        "endpoint": endpoint,
-        "payload": { "kind": "inline", "bytes": bytes },
-    })
-}
-
 impl MockTransform {
-    /// Answer one step-role call, or `None` for an operation that is not a step role.
+    /// Setup records a synthetic head; later fitting requests need no provider RPC.
     fn role_answer(&self, method: &str, params: &serde_json::Value) -> Option<serde_json::Value> {
-        let answer = match method {
+        use cortexkit_role_tool_provider::catalog::{composition_digest, system_text_digest};
+        Some(match method {
             "role.describe" => {
-                let transform: serde_json::Value = serde_json::from_str(include_str!(
-                    "../src/step_contract/vectors/transform.json"
-                ))
-                .unwrap();
-                let mut describe = transform["describe_base"].clone();
-                describe["majors"]
-                    .as_array_mut()
-                    .unwrap()
-                    .push(serde_json::json!({
-                        "version": "compaction-provider/v1",
-                        "ops": ["role.describe", "compaction.setup", "compaction.step"],
-                        "stability": "alpha",
-                    }));
-                describe["claude_code"] = step_bundle();
-                describe
+                serde_json::json!({"majors":[{"version":"compaction-provider/v1","ops":["role.describe","compaction.setup","compaction.ride","view.get"]}],"implementation_version":"async-mock","capabilities":[],"serializer_profiles":["anthropic-messages"]})
             }
-            "transform.declare" => serde_json::json!({
-                "claude_code": step_bundle(),
-                "subscriptions": [
-                    {"hook": "pre_user", "ops": ["prepend", "append", "replace"],
-                     "budget_ms": 1500, "on_unavailable": "pass"},
-                    {"hook": "post_assistant", "ops": ["prepend", "append", "replace"],
-                     "budget_ms": 1500, "on_unavailable": "pass"},
-                ],
-            }),
-            "compaction.setup" => serde_json::json!({
-                "answer": "ready",
-                "request_id": params["request_id"],
-                "initial": cortexkit_role_compaction_provider::answer::CompactionMessage::new(
-                    "setup", 1,
-                    cortexkit_role_compaction_provider::answer::Range::new(0, 0),
-                    vec![],
-                ),
-            }),
-            "transform.hook" => serde_json::json!({"answer": "pass"}),
-            "compaction.step" => {
-                self.usage_seen
-                    .lock()
-                    .unwrap()
-                    .push(params.get("fill").cloned());
+            "tool.catalog" => {
+                let mut answer =
+                    serde_json::json!({"generation":"1","catalog_digest":"mock","tools":[]});
+                if params.get("system_text").is_some() {
+                    let text = "Async context guidance.";
+                    let digest = composition_digest(&params["composition"]).unwrap();
+                    answer["composition_digest"] = digest.clone().into();
+                    answer["system_text"] = serde_json::json!({"text":text,"item_digest":system_text_digest(text),"preflight_digest":"mock","composition_digest":digest,"tool_names":[]});
+                }
+                answer
+            }
+            "compaction.setup" => {
                 self.transform_seen.lock().unwrap().push(params.clone());
-                self.fold(params)
+                serde_json::json!({"answer":"ready","request_id":params["request_id"],"serializer_profile":"anthropic-messages","initial":{"compaction_id":"setup","version":1,"range":{"from":0,"to":0},"replacement":[{"role":"user","content":[{"type":"text","text":"SUMMARY"}]}]}})
             }
+            "compaction.ride" => serde_json::json!({"answer":"nothing"}),
             _ => return None,
-        };
-        Some(answer)
-    }
-
-    /// Fold ordinal 0 once the lineage holds two messages; otherwise answer noop.
-    fn fold(&self, status: &serde_json::Value) -> serde_json::Value {
-        let request_id = &status["request_id"];
-        let newest = status["newest"]["ordinal"].as_u64();
-        let first = status["messages"]
-            .as_array()
-            .and_then(|messages| messages.iter().find(|m| m["ordinal"] == 0))
-            .cloned()
-            .or_else(|| {
-                self.first_messages
-                    .lock()
-                    .unwrap()
-                    .get(status["lineage_id"].as_str().unwrap_or_default())
-                    .cloned()
-            });
-        if let Some(first) = first.as_ref() {
-            self.first_messages.lock().unwrap().insert(
-                status["lineage_id"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_string(),
-                first.clone(),
-            );
-        }
-        let (Some(newest), Some(first)) = (newest, first) else {
-            return serde_json::json!({"answer": "noop", "request_id": request_id});
-        };
-        if newest < 1 {
-            return serde_json::json!({"answer": "noop", "request_id": request_id});
-        }
-        let native: serde_json::Value =
-            serde_json::from_str(first["raw_message"].as_str().unwrap()).unwrap();
-        let parts = native["content"].as_array().map_or(1, Vec::len) as u64;
-        let mid = first["mid"].clone();
-        let endpoint = serde_json::json!({"message_id": mid, "part_index": parts - 1});
-        let version = status["last_applied"]["version"].as_u64().unwrap_or(1) + 1;
-        let bytes = r#"[{"role":"user","content":[{"type":"text","text":"SUMMARY"}]}]"#;
-        serde_json::json!({
-            "answer": "compaction_message",
-            "request_id": request_id,
-            "compaction": {
-                "compaction_id": format!("fold-{version}"),
-                "version": version,
-                "range": {"from": 0, "to": 1},
-                "replacement": [{"role": "user", "content": [{"type": "text", "text": "SUMMARY"}]}],
-                "raw_view": raw_view(&status["lineage_id"], &format!("fold-view-{version}"), version, endpoint.clone(), bytes),
-            },
-            "coverage": {"end_mid": mid, "ordinal": 0, "endpoint": endpoint},
         })
     }
 }
@@ -986,13 +755,6 @@ fn mock_transform_manifest() -> ModuleManifest {
         .build()
 }
 
-/// Spawn the in-process mock transform: it self-connects to the daemon and
-/// HELLO-registers as `mock-transform`. Returns its shared unavailable flag.
-fn spawn_mock_transform(connection_file: &Path) -> Arc<AtomicBool> {
-    let (unavailable, _usage, _reduce, _transform) = spawn_mock_transform_full(connection_file);
-    unavailable
-}
-
 /// The per-call `usage` capture: every request's `usage` field, in call order.
 type UsageCapture = Arc<Mutex<Vec<Option<serde_json::Value>>>>;
 type ReduceCapture = Arc<Mutex<Vec<serde_json::Value>>>;
@@ -1023,12 +785,8 @@ fn spawn_mock_transform_full(
         connection_file,
         MockTransform {
             unavailable: Arc::clone(&unavailable),
-            status_failures_remaining: Arc::default(),
-            guidance_failures_remaining: Arc::default(),
-            usage_seen: Arc::clone(&usage_seen),
             reduce_seen: Arc::clone(&reduce_seen),
             transform_seen: Arc::clone(&transform_seen),
-            first_messages: Arc::default(),
         },
     );
     (unavailable, usage_seen, reduce_seen, transform_seen)
@@ -1039,80 +797,6 @@ fn spawn_mock_transform_handler(connection_file: &Path, handler: MockTransform) 
     tokio::spawn(async move {
         let _ = serve_with(&conn, mock_transform_manifest(), handler).await;
     });
-}
-
-/// A real supervised gateway must finish its epoch check without a restart when
-/// Magic Context's status op spends the entire startup budget opening its store.
-#[tokio::test]
-#[ignore = "builds ck-subc in ../subconscious and binds loopback ports"]
-async fn attach_epoch_recheck_recovers_from_store_opening_without_restart() {
-    let (upstream_port, _) = spawn_mock_upstream().await;
-    let daemon = start_real_daemon(upstream_port, Some(MOCK_TRANSFORM_ID)).await;
-    let refusals = Arc::new(AtomicU64::new(5));
-    spawn_mock_transform_handler(
-        &daemon.connection_file,
-        MockTransform {
-            unavailable: Arc::new(AtomicBool::new(false)),
-            status_failures_remaining: Arc::clone(&refusals),
-            guidance_failures_remaining: Arc::default(),
-            usage_seen: Arc::default(),
-            reduce_seen: Arc::default(),
-            transform_seen: Arc::default(),
-            first_messages: Arc::default(),
-        },
-    );
-    let mut consumer = connect_consumer(&daemon.connection_file).await;
-    wait_for_catalog(&mut consumer, MODULE_ID, SETUP_TIMEOUT).await;
-    wait_for_catalog(&mut consumer, MOCK_TRANSFORM_ID, SETUP_TIMEOUT).await;
-    let project_root = unique_temp_dir("thalamus-epoch-recheck");
-    common::create_private_dir_all(&project_root).unwrap();
-    let route = route_open(&mut consumer, &project_root, "sess-epoch-recheck", 1).await;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    let mut corr = 2;
-    let startup = loop {
-        let status = proxy_status(&mut consumer, route, corr).await;
-        corr += 1;
-        if status["transform_installed"] == true {
-            assert_eq!(
-                status["attach_epoch_check"]["status"], "unreachable",
-                "{status}"
-            );
-            break status;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "pipeline never installed: {status}"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    };
-    let recovered = loop {
-        let status = proxy_status(&mut consumer, route, corr).await;
-        corr += 1;
-        if status["attach_epoch_check"]["status"] == "ok" {
-            break status;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "epoch check never recovered: {status}"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    };
-    assert_eq!(refusals.load(Ordering::SeqCst), 0);
-    assert!(
-        recovered["attach_epoch_check"]["rechecks"]
-            .as_u64()
-            .unwrap()
-            > 0
-    );
-    assert!(
-        recovered["attach_epoch_check"]["observed_at_ms"]
-            .as_u64()
-            .unwrap()
-            > startup["attach_epoch_check"]["observed_at_ms"]
-                .as_u64()
-                .unwrap()
-    );
-    assert_eq!(recovered["transform_installed"], true);
 }
 
 /// A CC-shaped request body: the transform-relevant fields, a system block with
@@ -1133,45 +817,6 @@ fn cc_request_body(project_root: &str, marker: &str) -> Vec<u8> {
             { "role": "user", "content": format!("first-{marker}") },
             { "role": "user", "content": format!("second-{marker}") }
         ],
-        "stream": true
-    }))
-    .unwrap()
-}
-
-/// A Claude-Code-shaped request whose message array GROWS with `turn` — turn N
-/// contains turns `0..=N` as user messages, so each turn is a prefix-extension of the
-/// prior (the append semantics real CC uses). This keeps the lineage stable across
-/// turns (no epoch switch), isolating usage-threading from lineage-switch behavior.
-fn cc_request_body_with_reduce(project_root: &str, marker: &str) -> Vec<u8> {
-    let mut body: serde_json::Value =
-        serde_json::from_slice(&cc_request_body(project_root, marker)).unwrap();
-    body["tools"] = serde_json::json!([{
-        "name": "mcp__subc__magic-context_ctx_reduce",
-        "description": "Queue context removal",
-        "input_schema": {
-            "type": "object",
-            "properties": { "drop": { "type": "string" } },
-            "required": ["drop"],
-            "additionalProperties": false
-        }
-    }]);
-    serde_json::to_vec(&body).unwrap()
-}
-
-fn cc_append_request_body(project_root: &str, turn: usize) -> Vec<u8> {
-    let messages: Vec<serde_json::Value> = (0..=turn)
-        .map(|t| serde_json::json!({ "role": "user", "content": format!("message-{t}") }))
-        .collect();
-    serde_json::to_vec(&serde_json::json!({
-        "model": "claude-haiku-4-5",
-        // Claude Code always sends max_tokens; the step status reports the usable input
-        // ceiling as the provider wall less this output reserve.
-        "max_tokens": 32000,
-        "tools": [],
-        "system": [
-            { "type": "text", "text": format!("- Primary working directory: {project_root}") }
-        ],
-        "messages": messages,
         "stream": true
     }))
     .unwrap()
@@ -1243,344 +888,6 @@ async fn drive_cc_request_hdrs(
         ),
     }
     buf
-}
-
-/// A startup guidance outage must recover in the same gateway process. Until it
-/// recovers, the advertised reduce surface cannot be forwarded without guidance.
-#[tokio::test]
-#[ignore = "builds ck-subc in ../subconscious and binds loopback ports"]
-async fn guidance_recheck_recovers_from_store_opening_and_transforms_later_turn() {
-    let (upstream_port, upstream_record) = spawn_mock_upstream().await;
-    let daemon = start_real_daemon(upstream_port, Some(MOCK_TRANSFORM_ID)).await;
-    let failures = Arc::new(AtomicU64::new(4));
-    let transforms: TransformCapture = Arc::default();
-    spawn_mock_transform_handler(
-        &daemon.connection_file,
-        MockTransform {
-            unavailable: Arc::new(AtomicBool::new(false)),
-            status_failures_remaining: Arc::default(),
-            guidance_failures_remaining: Arc::clone(&failures),
-            usage_seen: Arc::default(),
-            reduce_seen: Arc::default(),
-            transform_seen: Arc::clone(&transforms),
-            first_messages: Arc::default(),
-        },
-    );
-    let mut consumer = connect_consumer(&daemon.connection_file).await;
-    wait_for_catalog(&mut consumer, MODULE_ID, SETUP_TIMEOUT).await;
-    wait_for_catalog(&mut consumer, MOCK_TRANSFORM_ID, SETUP_TIMEOUT).await;
-    let project_root = unique_temp_dir("thalamus-guidance-recheck");
-    common::create_private_dir_all(&project_root).unwrap();
-    let route = route_open(&mut consumer, &project_root, "sess-guidance-recheck", 1).await;
-    wait_installed(&mut consumer, route).await;
-    let startup = proxy_status(&mut consumer, route, 100).await;
-    assert_eq!(startup["guidance_smoke"]["enabled"], false, "{startup}");
-    let addr = startup["bound_addr"].as_str().unwrap();
-    let body = cc_request_body_with_reduce(&project_root.to_string_lossy(), "guidance-recovery");
-    let refused = drive_cc_request(addr, "sess-guidance-recheck", &body).await;
-    assert!(
-        refused.starts_with(b"HTTP/1.1 503"),
-        "{}",
-        String::from_utf8_lossy(&refused)
-    );
-    assert!(
-        upstream_record.lock().unwrap().is_none(),
-        "guidance-off turn reached upstream"
-    );
-    assert!(
-        transforms.lock().unwrap().is_empty(),
-        "mismatched surface reached transform"
-    );
-    let counted = proxy_status(&mut consumer, route, 101).await;
-    assert_eq!(counted["transform"]["turns_observed"], 1);
-    assert_eq!(counted["transform"]["unavailable"], 1);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
-    let mut corr = 102;
-    let recovered = loop {
-        let status = proxy_status(&mut consumer, route, corr).await;
-        corr += 1;
-        if status["guidance_smoke"]["enabled"] == true {
-            break status;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "guidance never recovered: {status}"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    };
-    assert_eq!(failures.load(Ordering::SeqCst), 0);
-    assert_eq!(recovered["guidance_smoke"]["retries"], 2);
-    let response = drive_cc_request(addr, "sess-guidance-recheck", &body).await;
-    assert!(
-        response.starts_with(b"HTTP/1.1 200"),
-        "{}",
-        String::from_utf8_lossy(&response)
-    );
-    assert_eq!(transforms.lock().unwrap().len(), 1);
-    let sent: serde_json::Value =
-        serde_json::from_slice(upstream_record.lock().unwrap().as_ref().unwrap()).unwrap();
-    assert_eq!(sent["messages"][0]["content"][0]["text"], "SUMMARY");
-    assert!(sent["system"].as_array().unwrap().last().unwrap()["text"]
-        .as_str()
-        .unwrap()
-        .contains("FULL GUIDANCE"));
-    let final_status = proxy_status(&mut consumer, route, corr).await;
-    assert_eq!(final_status["transform"]["rewritten"], 1);
-    assert_eq!(final_status["transform"]["turns_observed"], 2);
-}
-
-/// The module's consumer routes to a real transform over subc. Healthy output is
-/// forwarded. With the transform down, an append past the last view is served from that
-/// view, and a change inside its range is refused rather than served from the harness's
-/// own array.
-#[tokio::test]
-#[ignore = "builds ck-subc in ../subconscious and binds loopback ports"]
-async fn transform_pipeline_forwards_transformed_and_refuses_when_unavailable() {
-    let (upstream_port, upstream_record) = spawn_mock_upstream().await;
-    let daemon = start_real_daemon(upstream_port, Some(MOCK_TRANSFORM_ID)).await;
-
-    // Stand up the mock transform so the proxy's consumer route can bind to it.
-    let unavailable = spawn_mock_transform(&daemon.connection_file);
-
-    let mut consumer = connect_consumer(&daemon.connection_file).await;
-    wait_for_catalog(&mut consumer, MODULE_ID, SETUP_TIMEOUT).await;
-    wait_for_catalog(&mut consumer, MOCK_TRANSFORM_ID, SETUP_TIMEOUT).await;
-
-    // Discover the proxy's bound listener + confirm the pipeline installed.
-    let project_root = unique_temp_dir("thalamus-p2-project");
-    common::create_private_dir_all(&project_root).unwrap();
-    let project_root_s = project_root.to_string_lossy().to_string();
-    let route_channel = route_open(&mut consumer, &project_root, "sess-p2", 1).await;
-    let status = proxy_status(&mut consumer, route_channel, 2).await;
-    let bound_addr = status["bound_addr"].as_str().unwrap().to_string();
-
-    let body = cc_request_body(&project_root_s, "turn-1");
-
-    // The consumer route to the transform opens lazily on first request; retry the
-    // healthy drive until the upstream sees Magic Context's complete output rendered through the
-    // shared Anthropic encoder. m0 (synthetic, array-form) carries the message cache marker; the
-    // newest tail here has scalar content provenance, so it is left scalar and UNMARKED — marking
-    // it would force it to array form for one turn and flip its bytes back when the marker
-    // relocated, busting the prompt-cache prefix (the scalar-tail cache-bust fix).
-    let is_full_array = |bytes: &[u8]| -> bool {
-        serde_json::from_slice::<serde_json::Value>(bytes)
-            .ok()
-            .and_then(|v| {
-                let msgs = v["messages"].as_array()?.clone();
-                Some(
-                    msgs.len() == 2
-                        && msgs[0]["content"][0]["text"] == "SUMMARY"
-                        && msgs[0]["content"][0]["cache_control"]["type"] == "ephemeral"
-                        && msgs[1]["content"] == "second-turn-1"
-                        && msgs[1]["content"]["cache_control"].is_null(),
-                )
-            })
-            .unwrap_or(false)
-    };
-    let mut healthy_ok = false;
-    for _ in 0..40 {
-        let _ = drive_cc_request(&bound_addr, "sess-p2", &body).await;
-        let got = upstream_record.lock().unwrap().clone();
-        if let Some(got) = got {
-            if is_full_array(&got) {
-                healthy_ok = true;
-                break;
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert!(
-        healthy_ok,
-        "healthy transform must forward MC's complete encoded output array"
-    );
-    // The upstream sees Magic Context's full output array, while the raw top-level system keeps
-    // its authored first block and receives frozen guidance only at the end.
-    let transformed = upstream_record.lock().unwrap().clone().unwrap();
-    let tv: serde_json::Value = serde_json::from_slice(&transformed).unwrap();
-    assert_eq!(tv["messages"][0]["content"][0]["text"], "SUMMARY");
-    assert_eq!(
-        tv["messages"][0]["content"][0]["cache_control"]["type"], "ephemeral",
-        "m0 carries the message cache marker"
-    );
-    // The scalar-provenance tail stays a scalar string and is NOT marked, so its bytes do not
-    // oscillate array<->scalar as the marker relocates across append-only turns.
-    assert_eq!(tv["messages"][1]["content"], "second-turn-1");
-    assert!(
-        tv["messages"][1]["content"].is_string(),
-        "scalar tail stays scalar (unmarked)"
-    );
-    assert!(tv["system"][0]["text"]
-        .as_str()
-        .unwrap()
-        .contains("Primary working directory"));
-    assert!(tv["system"].as_array().unwrap().last().unwrap()["text"]
-        .as_str()
-        .unwrap()
-        .contains("REDUCE-LESS GUIDANCE"));
-
-    // proxy.status telemetry proves the transform was REACHED and rewrote (not a
-    // degrade that happened to look identical): exactly one rewritten, no
-    // unavailable yet. This is what makes a live passthrough/fold drive non-vacuous.
-    let status_rw = proxy_status(&mut consumer, route_channel, 5).await;
-    assert_eq!(
-        status_rw["transform"]["rewritten"], 1,
-        "status must report the healthy rewrite"
-    );
-    assert_eq!(
-        status_rw["transform"]["unavailable"], 0,
-        "no degrade has happened yet"
-    );
-    // The mock reports the epoch vocabulary above; this build compares it against its own
-    // pins at attach. Asserting `ok` here is what keeps those hand-copied literals honest:
-    // a mismatch classifies as a value skew, which by design keeps serving, so nothing else
-    // in this suite would notice the two drifting apart.
-    assert_eq!(
-        status_rw["attach_epoch_check"]["status"], "ok",
-        "the mock's epochs must match this build's attach pins: {}",
-        status_rw["attach_epoch_check"]
-    );
-
-    // Now flip the transform UNAVAILABLE. Magic Context's last-view rule applies: a
-    // request that only appends past the folded range (here, the identical request) is
-    // served from the last applied view, so a restarting MC does not turn every turn into
-    // a 503. The provider sees the folded array, never the harness's own.
-    unavailable.store(true, Ordering::SeqCst);
-    *upstream_record.lock().unwrap() = None;
-    let served = String::from_utf8_lossy(&drive_cc_request(&bound_addr, "sess-p2", &body).await)
-        .into_owned();
-    assert!(
-        served.starts_with("HTTP/1.1 200"),
-        "an append past the last view must be served from that view: {}",
-        served.lines().next().unwrap_or("")
-    );
-    let fallback = upstream_record
-        .lock()
-        .unwrap()
-        .clone()
-        .expect("the last view must reach the provider");
-    assert!(
-        is_full_array(&fallback),
-        "the provider must receive the last folded view, not the harness's own array"
-    );
-
-    // A request that changes history inside the folded range needs Magic Context; with it
-    // down, the turn is refused and nothing reaches the provider.
-    let body2 = cc_request_body(&project_root_s, "turn-2-never-seen");
-    *upstream_record.lock().unwrap() = None;
-    let refused = String::from_utf8_lossy(&drive_cc_request(&bound_addr, "sess-p2", &body2).await)
-        .into_owned();
-    assert!(
-        refused.starts_with("HTTP/1.1 503"),
-        "a change inside the covered range with the transform down must be refused: {}",
-        refused.lines().next().unwrap_or("")
-    );
-    assert!(
-        upstream_record.lock().unwrap().is_none(),
-        "the harness's own array reached the provider while the transform was down"
-    );
-
-    // Both outcomes show on the proxy status counters: the last-view fallback counts as
-    // `rewritten`, and the refused change as `unavailable` and as a refusal.
-    let status_deg = proxy_status(&mut consumer, route_channel, 6).await;
-    assert_eq!(
-        status_deg["transform"]["rewritten"], 2,
-        "the healthy turn and the last-view turn"
-    );
-    assert_eq!(
-        status_deg["transform"]["unavailable"], 1,
-        "the refused change counted as unavailable"
-    );
-    assert_eq!(
-        status_deg["transform"]["refusals"], 1,
-        "a refused turn must be visible on the status surface"
-    );
-
-    let _ = std::fs::remove_dir_all(&project_root);
-}
-
-/// Replacing history within one Claude Code session creates a new provider conversation.
-/// Each response must send its reduction on the daemon channel that served its step:
-/// Magic Context keys the conversation and its tag numbers by that channel, so a
-/// separate binding can't resolve the tags.
-#[tokio::test]
-#[ignore = "builds ck-subc in ../subconscious and binds loopback ports"]
-async fn response_tee_delivers_ctx_reduce_on_its_step_channel() {
-    let (upstream_port, _upstream_record) = spawn_mock_upstream_with_sse(true, REDUCE_SSE).await;
-    let daemon = start_real_daemon(upstream_port, Some(MOCK_TRANSFORM_ID)).await;
-    let (_unavailable, _usage, reduce_seen, transform_seen) =
-        spawn_mock_transform_full(&daemon.connection_file);
-
-    let mut consumer = connect_consumer(&daemon.connection_file).await;
-    wait_for_catalog(&mut consumer, MODULE_ID, SETUP_TIMEOUT).await;
-    wait_for_catalog(&mut consumer, MOCK_TRANSFORM_ID, SETUP_TIMEOUT).await;
-    let project_root = unique_temp_dir("thalamus-reduce-project");
-    common::create_private_dir_all(&project_root).unwrap();
-    let route_channel = route_open(&mut consumer, &project_root, "sess-reduce", 1).await;
-    let status = proxy_status(&mut consumer, route_channel, 2).await;
-    let bound_addr = status["bound_addr"].as_str().unwrap().to_string();
-    for text in ["reduce-first", "reduce-second"] {
-        let body = cc_request_body_with_reduce(&project_root.to_string_lossy(), text);
-        let response = drive_cc_request(&bound_addr, "sess-reduce", &body).await;
-        assert!(
-            String::from_utf8_lossy(&response).starts_with("HTTP/1.1 200"),
-            "mock upstream response must complete cleanly"
-        );
-    }
-
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        if reduce_seen.lock().unwrap().len() >= 2 {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "ctx_reduce management call did not reach mock MC"
-        );
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    let calls = reduce_seen.lock().unwrap().clone();
-    assert_eq!(calls.len(), 2, "each response tool_use yields one enqueue");
-    let steps = transform_seen.lock().unwrap().clone();
-    assert_eq!(steps.len(), 2);
-    assert_ne!(steps[0]["session"], steps[1]["session"]);
-    for (call, step) in calls.iter().zip(steps.iter()) {
-        assert_eq!(
-            call["request"],
-            serde_json::json!({
-                "name":"ctx_reduce", "arguments":{"drop":"3-5,9"},
-            })
-        );
-        assert_eq!(
-            call["route"], step["_route"],
-            "facade must reuse the step channel and epoch"
-        );
-        assert_ne!(call["method"], "agent_drops.append");
-    }
-
-    let status = proxy_status(&mut consumer, route_channel, 3).await;
-    // Both requests must report their responses as watched. The counters below start from
-    // a reduction call appearing in a response, so on their own they cannot say whether a
-    // response was watched at all. The opposite case is asserted where the tool authorizer
-    // is tested: a declaration this build refuses must leave this counter at zero.
-    assert_eq!(status["ctx_reduce"]["armed"], 2);
-    assert_eq!(status["ctx_reduce"]["intercepted"], 2);
-    assert_eq!(status["ctx_reduce"]["queued"], 2);
-    assert_eq!(status["ctx_reduce"]["queue_dropped"], 0);
-    assert_eq!(status["ctx_reduce"]["server_queued"], 0);
-    assert_eq!(status["ctx_reduce"]["step_tags_acknowledged"], 2);
-    assert_eq!(status["ctx_reduce"]["step_delivered"], 2);
-    assert_eq!(status["ctx_reduce"]["server_duplicate"], 0);
-    assert_eq!(status["ctx_reduce"]["enqueue_failed"], 0);
-    // Both deliveries finished, so nothing is outstanding. This is the only place the
-    // remainder is read the way an operator reads it -- off the status surface rather than
-    // off the counters directly -- so it is also what catches the count being tracked
-    // correctly and never published.
-    assert_eq!(status["ctx_reduce"]["resolved"], 2);
-    assert_eq!(
-        status["ctx_reduce"]["queued"], status["ctx_reduce"]["resolved"],
-        "a delivered call is still counted as outstanding"
-    );
-    let _ = std::fs::remove_dir_all(project_root);
 }
 
 #[tokio::test]
@@ -1680,101 +987,7 @@ async fn deferred_wrapup_binds_parent_and_delivers_machine_disposition() {
     let _ = std::fs::remove_dir_all(&project_root);
 }
 
-#[tokio::test]
-#[ignore = "builds ck-subc in ../subconscious and binds loopback ports"]
-async fn usage_signal_reaches_transform_across_turns() {
-    usage_signal_across_turns(false).await;
-}
-
-/// The gzip variant: real Anthropic gzips the SSE body, and the path that records
-/// usage from a response must decode it before reading it back on the next turn. If
-/// it recorded the raw gzipped bytes instead, turn-2 usage would silently arrive
-/// absent.
-#[tokio::test]
-#[ignore = "builds ck-subc in ../subconscious and binds loopback ports"]
-async fn usage_signal_reaches_transform_across_turns_gzip() {
-    usage_signal_across_turns(true).await;
-}
-
-async fn usage_signal_across_turns(gzip: bool) {
-    let (upstream_port, _upstream_record) = spawn_mock_upstream_encoded(gzip).await;
-    let daemon = start_real_daemon(upstream_port, Some(MOCK_TRANSFORM_ID)).await;
-    let (_unavailable, usage_seen, transform_seen) =
-        spawn_mock_transform_capturing(&daemon.connection_file);
-
-    let mut consumer = connect_consumer(&daemon.connection_file).await;
-    wait_for_catalog(&mut consumer, MODULE_ID, SETUP_TIMEOUT).await;
-    wait_for_catalog(&mut consumer, MOCK_TRANSFORM_ID, SETUP_TIMEOUT).await;
-
-    let project_root = unique_temp_dir("thalamus-usage-project");
-    common::create_private_dir_all(&project_root).unwrap();
-    let project_root_s = project_root.to_string_lossy().to_string();
-    let route_channel = route_open(&mut consumer, &project_root, "sess-usage", 1).await;
-    let status = proxy_status(&mut consumer, route_channel, 2).await;
-    let bound_addr = status["bound_addr"].as_str().unwrap().to_string();
-
-    // Drive four turns on one stable session, each a Claude-Code-shaped request the
-    // proxy will route to the transform. The turns APPEND (turn N+1's message array
-    // contains turn N's as a prefix), exactly like real Claude Code — so the lineage
-    // never switches and usage threads across turns. (A full-rewrite body every turn
-    // would be read as a `/clear` lineage switch, which correctly starts a fresh
-    // lineage with no carried usage; that is a different behavior, tested elsewhere.)
-    // Between turns the prior response is fully streamed (drive_cc_request reads to
-    // end), so the proxy has flushed and recorded that turn's usage before the next.
-    let session = "usage-sess-1";
-    for turn in 0..4 {
-        let body = cc_append_request_body(&project_root_s, turn);
-        // Retry the first turn until the transform is reached (its route binds lazily).
-        // A retry re-sends the IDENTICAL body, which is not a lineage switch (the array
-        // is unchanged), so retries never perturb the epoch.
-        let mut reached = false;
-        for _ in 0..40 {
-            let before = usage_seen.lock().unwrap().len();
-            let _ = drive_cc_request(&bound_addr, session, &body).await;
-            if usage_seen.lock().unwrap().len() > before {
-                reached = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        assert!(reached, "turn {turn} must reach the transform");
-    }
-
-    let seen = usage_seen.lock().unwrap().clone();
-    assert!(
-        seen.len() >= 4,
-        "expected at least 4 compaction.step calls, saw {}",
-        seen.len()
-    );
-    // `fill` would publish the prior response's input-token count as MC status. It stays
-    // absent after measurement; `estimate.previous_input` below proves gateway usage
-    // tracking remains available.
-    assert!(
-        seen.iter().all(Option::is_none),
-        "compaction.step must omit fill even with measured response usage: {seen:?}"
-    );
-
-    let statuses = transform_seen.lock().unwrap();
-    assert!(
-        statuses[0]["estimate"].get("previous_input").is_none(),
-        "the first status has no previous measurement"
-    );
-    assert_eq!(statuses[1]["estimate"]["previous_input"], 35220);
-    assert!(
-        statuses[1].get("fill").is_none(),
-        "turn 2 must omit wire fill while retaining measured usage in its estimate"
-    );
-    assert!(
-        statuses[1]["geometry"]["absolute_wall"].as_u64().unwrap() > 0,
-        "turn 2 must carry a positive provider wall"
-    );
-    assert!(statuses[0]["now"].as_u64().unwrap() > 0);
-    drop(statuses);
-
-    let _ = std::fs::remove_dir_all(&project_root);
-}
-
-/// A subagent-shaped CC request: like [`cc_append_request_body`] but with the
+/// A subagent-shaped CC request carries the
 /// `cc_is_subagent=true` billing marker in `system[0]`, so the proxy classifies it as
 /// a subagent turn (which, combined with the `x-claude-code-agent-id` header, keys it
 /// as a distinct conversation and — crucially — does NOT upsert the instance map).
@@ -1827,15 +1040,14 @@ fn cc_native_parent_request_body(project_root: &str) -> Vec<u8> {
     .unwrap()
 }
 
-/// session.resolve returns the human's PARENT conversation for an instance token —
-/// never a subagent's — and follows a `/clear` to the new epoch. Exercised end to end
+/// session.resolve returns the parent's stable Setup session for an instance token,
+/// never a subagent's or a source lineage suffix, including after `/clear`. Exercised end to end
 /// through the real module: the serve loop upserts the map on parent requests, and the
-/// management op reads it. This is the facade contract the magic-context module (the
-/// compaction transform that consumes this proxy) integrates against for its ctx_*
-/// tools.
+/// management op reads it. Context tools use that session string to address the
+/// parent's recorded Setup, not the most recently active subagent.
 #[tokio::test]
 #[ignore = "builds ck-subc in ../subconscious and binds loopback ports"]
-async fn session_resolve_returns_parent_never_subagent_and_follows_clear() {
+async fn session_resolve_returns_stable_setup_session_across_subagents_and_clear() {
     let (upstream_port, _rec) = spawn_mock_upstream().await;
     let daemon = start_real_daemon(upstream_port, Some(MOCK_TRANSFORM_ID)).await;
     let (_unavailable, _usage_seen, transform_seen) =
@@ -1909,8 +1121,8 @@ async fn session_resolve_returns_parent_never_subagent_and_follows_clear() {
         "a subagent turn must not change session.resolve (still the parent key)"
     );
 
-    // (c) A parent `/clear` (a non-prefix body) bumps the epoch; the next parent
-    // request upserts the NEW key, and session.resolve follows to it.
+    // A clear may move the source head, but context tools still address the same
+    // native session that Setup established.
     let cleared_body = serde_json::to_vec(&serde_json::json!({
         "model": "claude-haiku-4-5",
         // Claude Code always sends max_tokens; the step status reports the usable input
@@ -1924,26 +1136,14 @@ async fn session_resolve_returns_parent_never_subagent_and_follows_clear() {
         "stream": true
     }))
     .unwrap();
-    let mut cleared_key = parent_key.clone();
-    for _ in 0..40 {
-        let _ = drive_cc_request_hdrs(&bound_addr, session, Some(token), None, &cleared_body).await;
-        let r = session_resolve(&mut consumer, route_channel, corr, token).await;
-        corr += 1;
-        if let Some(k) = r["session_id"].as_str() {
-            if k != parent_key {
-                cleared_key = k.to_string();
-                break;
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert_ne!(
-        cleared_key, parent_key,
-        "a /clear must move session.resolve to a new epoch key"
-    );
-    assert!(
-        cleared_key.starts_with(session) && cleared_key.contains('\u{241f}'),
-        "the post-/clear key is the session_id plus an epoch suffix: {cleared_key}"
+    let response =
+        drive_cc_request_hdrs(&bound_addr, session, Some(token), None, &cleared_body).await;
+    assert!(String::from_utf8_lossy(&response).starts_with("HTTP/1.1 200"));
+    let cleared = session_resolve(&mut consumer, route_channel, corr, token).await;
+    corr += 1;
+    assert_eq!(
+        cleared["session_id"], parent_key,
+        "source lineage changes do not rename Setup's native session"
     );
 
     // (e) An unknown token resolves to null (magic-context then surfaces "launch via
@@ -2443,12 +1643,8 @@ async fn the_installed_gateway_serves_the_steer_endpoints_from_its_ledger() {
         &daemon.connection_file,
         MockTransform {
             unavailable: Arc::new(AtomicBool::new(false)),
-            status_failures_remaining: Arc::default(),
-            guidance_failures_remaining: Arc::default(),
-            usage_seen: Arc::new(Mutex::new(Vec::new())),
             reduce_seen: Arc::new(Mutex::new(Vec::new())),
             transform_seen: Arc::new(Mutex::new(Vec::new())),
-            first_messages: Arc::default(),
         },
     );
     let mut consumer = connect_consumer(&daemon.connection_file).await;

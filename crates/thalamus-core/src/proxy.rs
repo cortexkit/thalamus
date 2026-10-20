@@ -243,6 +243,7 @@ const REQUEST_BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// Max wait for upstream response headers (not total stream duration). A hung
 /// upstream must not pin the harness indefinitely.
 const DEFAULT_UPSTREAM_RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(120);
+const ERROR_BODY_CAP: usize = 64 * 1024;
 const UPSTREAM_RESPONSE_HEADER_TIMEOUT_ENV: &str = "AIPROXY_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS";
 
 fn upstream_response_header_timeout() -> Duration {
@@ -251,6 +252,15 @@ fn upstream_response_header_timeout() -> Duration {
         .and_then(|s| s.parse::<u64>().ok())
         .map(Duration::from_secs)
         .unwrap_or(DEFAULT_UPSTREAM_RESPONSE_HEADER_TIMEOUT)
+}
+
+fn first_byte_remaining(stamp: Option<&crate::RequestStamp>) -> Duration {
+    let age = stamp.map_or(0, |stamp| {
+        now_ms().saturating_sub(stamp.request_observed_at_ms)
+    });
+    // Leave a second for the gateway's refusal to reach Claude Code before its
+    // 360-second first-byte timer expires, including time spent reading the upload.
+    Duration::from_millis(359_000u64.saturating_sub(age))
 }
 pub fn configured_upstream_header_timeout_ms() -> u64 {
     upstream_response_header_timeout()
@@ -1017,12 +1027,53 @@ async fn compaction_cut(req: Request<Incoming>, state: &ProxyState) -> Response<
         .ok()
         .and_then(|slot| slot.clone())
         .and_then(|pipeline| pipeline.compaction_cut());
-    let answer = match endpoint {
-        Some(endpoint) => endpoint.cut(request).await,
-        None => crate::hook_cut::CutResponse::decline(
-            "context management is not installed on this gateway",
-        ),
+    let session_id = request.session_id.clone();
+    let agent_class = if request.agent_id.is_some() {
+        "subagent"
+    } else {
+        "parent"
     };
+    let nmsgs = request.messages.len();
+    let system_count = request
+        .messages
+        .iter()
+        .filter(|m| m.role == "system")
+        .count();
+    let start = std::time::Instant::now();
+    let (answer, timing) = crate::decision_log::timing::capture(async {
+        crate::decision_log::timing::activate();
+        match endpoint {
+            Some(endpoint) => endpoint.cut(request).await,
+            None => crate::hook_cut::CutResponse::decline(
+                "context management is not installed on this gateway",
+            ),
+        }
+    })
+    .await;
+    let (outcome, reason) = match &answer {
+        crate::hook_cut::CutResponse::Replacement { .. } => ("native_cut_applied", None),
+        crate::hook_cut::CutResponse::Decline { decline } => {
+            ("native_cut_declined", Some(decline.clone()))
+        }
+    };
+    state.decision_log.record(DecisionRow {
+        ts_ms: now_ms(),
+        exchange_id: 0,
+        session_id: session_id.clone(),
+        resolved_key: session_id,
+        agent_class,
+        nmsgs,
+        role_system_count: system_count,
+        fill_total: None,
+        fill_limit: None,
+        fill_pct: None,
+        outcome,
+        reason,
+        wall_ms: start.elapsed().as_millis() as u64,
+        step_timing: timing,
+        consecutive_degrades: 0,
+        dropped_rows: state.decision_log.dropped_rows(),
+    });
     let body = serde_json::to_vec(&answer)
         .unwrap_or_else(|_| br#"{"decline":"the gateway could not encode its answer"}"#.to_vec());
     Response::builder()
@@ -1369,7 +1420,9 @@ async fn forward(
             // behind would misdescribe a later `/clear` as a compaction.
             if let Some(identity) = request_identity.as_ref() {
                 let reduce_surface = classify_ctx_reduce_tool(body_json);
-                if state.reduce_stats.record_tool_surface(reduce_surface) {
+                if !pipeline.owns_guidance()
+                    && state.reduce_stats.record_tool_surface(reduce_surface)
+                {
                     // Inspect every matching declaration, including duplicates, but never
                     // log schema values: descriptions may contain private context.
                     let schema_keys: Vec<_> = body_json["tools"]
@@ -1416,7 +1469,11 @@ async fn forward(
                 // though the request still exposes it to the model. Configured
                 // gateways refuse rather than send that inconsistent request raw.
                 let can_append_guidance = crate::guidance::has_appendable_system(&body_bytes);
-                let guidance = state.guidance.read().ok().and_then(|slot| slot.clone());
+                let guidance = if pipeline.owns_guidance() {
+                    None
+                } else {
+                    state.guidance.read().ok().and_then(|slot| slot.clone())
+                };
                 if let Some(provider) = guidance {
                     no_reduce_guidance = provider
                         .resolve_guidance(
@@ -1436,11 +1493,12 @@ async fn forward(
                     }
                 }
                 primary_guidance = no_reduce_guidance.clone();
-                let transform_surface_ready = reduce_surface_transform_ready(
-                    request_reduce_tool_name.is_some(),
-                    can_append_guidance,
-                    &requested_full_guidance,
-                );
+                let transform_surface_ready = pipeline.owns_guidance()
+                    || reduce_surface_transform_ready(
+                        request_reduce_tool_name.is_some(),
+                        can_append_guidance,
+                        &requested_full_guidance,
+                    );
                 if state.transform_required
                     && matches!(identity.project_root, ProjectScope::Root(_))
                     && identity.agent.is_compactable()
@@ -1826,11 +1884,17 @@ async fn forward(
     let lineage_send_permit = forward_plan
         .as_mut()
         .and_then(ForwardPlan::take_send_permit);
-    let timeout = upstream_response_header_timeout();
+    let timeout =
+        upstream_response_header_timeout().min(first_byte_remaining(request_stamp.as_ref()));
+    if timeout.is_zero() {
+        return Err(ForwardError::Upstream(
+            "request first-byte deadline exhausted".into(),
+        ));
+    }
     // Which body reached the provider, in bytes. One send per turn now that a refused
     // rewrite is not re-sent, so this always describes the bytes a later token estimate
     // is anchored on.
-    let forwarded_bytes_len = forward_bytes.len() as u64;
+    let counted_request_bytes = crate::counted_request_bytes(&forward_bytes);
     let mut upstream_resp = match tokio::time::timeout(
         timeout,
         state.client.request(build_upstream(
@@ -1923,6 +1987,12 @@ async fn forward(
     // dispatch and records the context-pressure notice as delivered only for a 2xx.
     // It holds the conversation lineage's lock through the send; dropping it releases
     // the next turn or compaction hook waiting on that lineage.
+    let error_body_observer = dispatch_observer
+        .as_ref()
+        .and_then(|observer| observer.0.error_body_observer());
+    let records_usage = dispatch_observer
+        .as_ref()
+        .is_none_or(|observer| observer.0.records_usage());
     if let Some(observer) = dispatch_observer {
         observer.0.after_headers(status);
         drop(observer);
@@ -1957,7 +2027,7 @@ async fn forward(
                 "upstream rejected rewritten body with {status}; refused the turn"
             ));
         }
-        if capture.is_enabled() {
+        if capture.is_enabled() || error_body_observer.is_some() {
             // Claude still receives the same 503, but diagnostics need the provider's
             // actual error. TeeBody retains bounded raw response bytes and uses the
             // private capture writer. Do not record usage or enqueue ctx_reduce calls
@@ -1977,9 +2047,17 @@ async fn forward(
                     completion: None,
                 },
             );
-            let _ = tokio::time::timeout(timeout, async {
+            tee.error_body_observer = error_body_observer;
+            let cap = if tee.capture.is_enabled() {
+                TEE_ACCUMULATE_CAP
+            } else {
+                ERROR_BODY_CAP
+            };
+            let read_timeout =
+                Duration::from_secs(180).min(first_byte_remaining(request_stamp.as_ref()));
+            let _ = tokio::time::timeout(read_timeout, async {
                 while let Some(Ok(_)) = tee.frame().await {
-                    if tee.body_len >= TEE_ACCUMULATE_CAP {
+                    if tee.body_len >= cap {
                         break;
                     }
                 }
@@ -2046,20 +2124,24 @@ async fn forward(
     if is_1m {
         state.context_1m_seen.fetch_add(1, Ordering::Relaxed);
     }
-    let usage_record = state.usage_store.as_ref().and_then(|store| {
-        forward_plan.as_ref().and_then(|plan| {
-            let resolved_key = plan.resolved_scope_key.as_ref()?;
-            let lineage = plan.lineage_request()?;
-            Some(UsageRecord {
-                store: store.clone(),
-                scope_key: resolved_key.clone(),
-                context_limit: request_context_limit,
-                sequence: lineage.sequence(),
-                idle_at_begin: lineage.ticket().idle_at_begin,
-                forwarded_bytes: forwarded_bytes_len,
+    let usage_record = state
+        .usage_store
+        .as_ref()
+        .filter(|_| records_usage)
+        .and_then(|store| {
+            forward_plan.as_ref().and_then(|plan| {
+                let resolved_key = plan.resolved_scope_key.as_ref()?;
+                let lineage = plan.lineage_request()?;
+                Some(UsageRecord {
+                    store: store.clone(),
+                    scope_key: resolved_key.clone(),
+                    context_limit: request_context_limit,
+                    sequence: lineage.sequence(),
+                    idle_at_begin: lineage.ticket().idle_at_begin,
+                    counted_bytes: counted_request_bytes,
+                })
             })
-        })
-    });
+        });
     let reduce_record = accepted_plan.and_then(|plan| {
         if !plan.is_active_rewrite() {
             return None;
@@ -2099,6 +2181,7 @@ async fn forward(
         },
     );
     let mut tee = tee;
+    tee.error_body_observer = error_body_observer.filter(|_| !(200..300).contains(&status));
     tee.credential_request = credential_request;
     tee.credential_dispatch = credential_dispatch;
     if let Some(recorder) = tool_use_recorder {
@@ -2447,6 +2530,7 @@ struct DetectedCompletion {
     failure_reporter: Arc<dyn CompletionFailureReporter>,
     detector: Option<ResponseDetector>,
     finished: bool,
+    result: Option<Result<(), CompletionUncleanReason>>,
 }
 
 /// Attach the proxy's streaming completion classifier to a durable observer.
@@ -2495,23 +2579,28 @@ impl DetectedCompletion {
             failure_reporter,
             detector: None,
             finished: false,
+            result: None,
         }))
     }
 
-    fn complete(&mut self, clean_eof: bool) {
+    fn complete(&mut self, clean_eof: bool) -> Result<(), CompletionUncleanReason> {
         if self.finished {
-            return;
+            return self
+                .result
+                .unwrap_or(Err(CompletionUncleanReason::FailedBeforeHeaders));
         }
         self.finished = true;
         let result = match self.detector.as_mut() {
             Some(detector) => detector.finish(clean_eof),
             None => Err(CompletionUncleanReason::FailedBeforeHeaders),
         };
+        self.result = Some(result);
         if let Err(reason) = result {
             self.failure_reporter
                 .report(&self.lineage_key, reason.as_str());
         }
         self.inner.0.finish_with(result);
+        result
     }
 }
 
@@ -2530,13 +2619,16 @@ impl crate::transform::CompletionObserver for DetectedCompletion {
     }
 
     fn finish(&mut self, clean_eof: bool) {
-        self.complete(clean_eof);
+        let _ = self.complete(clean_eof);
+    }
+    fn finish_outcome(&mut self, clean_eof: bool) -> Result<(), CompletionUncleanReason> {
+        self.complete(clean_eof)
     }
 }
 
 impl Drop for DetectedCompletion {
     fn drop(&mut self) {
-        self.complete(false);
+        let _ = self.complete(false);
     }
 }
 
@@ -2961,12 +3053,14 @@ pub struct TeeBody<B = Incoming> {
     /// Exactly-once terminal ownership for requests that resolved a lineage.
     lineage_request: Option<LineageRequest>,
     completion: Option<crate::transform::CompletionHandle>,
+    usage_detector: Option<ResponseDetector>,
     credential_request: Option<crate::upstream_credential::RegisteredRequest>,
     credential_dispatch: Option<Box<dyn crate::upstream_credential::CredentialDispatch>>,
     /// Records the tool calls this response asks for, for `session.resolve`. It reads
     /// each slice before the slice is handed to the client, because Claude Code can run
     /// a tool as soon as it has the block asking for it.
     tool_use_scan: Option<ResponseDetector>,
+    error_body_observer: Option<Arc<dyn crate::transform::ErrorBodyObserver>>,
 }
 
 #[derive(Clone, Copy)]
@@ -2984,7 +3078,7 @@ struct ResponseRecords {
 
 /// What is needed at end-of-stream to record a turn's usage against its conversation.
 ///
-/// Named rather than a tuple because `forwarded_bytes` has to travel beside the tokens
+/// Named rather than a tuple because `counted_bytes` has to travel beside the tokens
 /// it was measured with: the two together are what let a later pass estimate a body's
 /// cost from this conversation's own history, and a positional field silently attaching
 /// to the wrong neighbour is exactly how that pairing would break.
@@ -2996,7 +3090,7 @@ struct UsageRecord {
     sequence: u64,
     idle_at_begin: bool,
     /// Bytes actually forwarded upstream for this turn, including any raw retry.
-    forwarded_bytes: u64,
+    counted_bytes: u64,
 }
 
 impl<B> TeeBody<B> {
@@ -3008,6 +3102,11 @@ impl<B> TeeBody<B> {
         resp_headers: Vec<(String, String)>,
         records: ResponseRecords,
     ) -> Self {
+        let usage_detector = if records.usage.is_some() && records.completion.is_none() {
+            Some(ResponseDetector::new(status, &resp_headers))
+        } else {
+            None
+        };
         Self {
             upstream,
             accumulated: Vec::new(),
@@ -3023,9 +3122,11 @@ impl<B> TeeBody<B> {
             reduce_record: records.reduce,
             lineage_request: records.lineage,
             completion: records.completion,
+            usage_detector,
             credential_request: None,
             credential_dispatch: None,
             tool_use_scan: None,
+            error_body_observer: None,
         }
     }
 
@@ -3049,6 +3150,9 @@ impl<B> TeeBody<B> {
         append_capped(&mut self.accumulated, data, TEE_ACCUMULATE_CAP);
         if let Some(completion) = self.completion.as_mut() {
             completion.0.record_delivery(data);
+        }
+        if let Some(detector) = self.usage_detector.as_mut() {
+            detector.feed(data);
         }
     }
 
@@ -3135,6 +3239,18 @@ impl<B> TeeBody<B> {
             return;
         }
         self.flushed = true;
+        if !(200..300).contains(&self.status) {
+            if let Some(observer) = self.error_body_observer.take() {
+                let raw = &self.accumulated[..self.accumulated.len().min(ERROR_BODY_CAP)];
+                if let Ok(decoded) = crate::cache_probe::decode_body_with_limit(
+                    raw,
+                    self.content_encoding(),
+                    ERROR_BODY_CAP,
+                ) {
+                    observer.observe(self.status, &self.resp_headers, &decoded);
+                }
+            }
+        }
         let terminal_ms = now_ms();
         if let Some(id) = self.exchange_id {
             self.capture.write_response(
@@ -3148,7 +3264,14 @@ impl<B> TeeBody<B> {
                 &self.accumulated,
             );
         }
-        let clean = self.status == 200 && matches!(outcome, StreamOutcome::CleanEof);
+        let transport_clean = self.status == 200 && matches!(outcome, StreamOutcome::CleanEof);
+        let clean = if let Some(completion) = self.completion.as_mut() {
+            completion.0.finish_outcome(transport_clean).is_ok()
+        } else if let Some(detector) = self.usage_detector.as_mut() {
+            detector.finish(transport_clean).is_ok()
+        } else {
+            transport_clean
+        };
         // Record usage before removing cohort membership. Otherwise a successor could
         // begin from an idle lineage and read the previous turn's stale pressure value.
         if clean {
@@ -3161,7 +3284,7 @@ impl<B> TeeBody<B> {
                     i64::try_from(terminal_ms).unwrap_or(i64::MAX),
                     ObservedPass {
                         context_limit_tokens: record.context_limit,
-                        forwarded_bytes: Some(record.forwarded_bytes),
+                        counted_bytes: Some(record.counted_bytes),
                         causality: UsageRecordCausality {
                             sequence: record.sequence,
                             idle_at_begin: record.idle_at_begin,
@@ -3175,9 +3298,6 @@ impl<B> TeeBody<B> {
         // cancellation, response-build failure, or body drop before this point.
         if let Some(request) = self.lineage_request.as_mut() {
             request.finish(clean, i64::try_from(terminal_ms).unwrap_or(i64::MAX));
-        }
-        if let Some(completion) = self.completion.as_mut() {
-            completion.0.finish(clean);
         }
     }
 }
@@ -8071,7 +8191,7 @@ data: {"type":"message_stop"}
             CaptureSink::disabled(),
             None,
             200,
-            Vec::new(),
+            vec![("content-type".into(), "text/event-stream".into())],
             ResponseRecords {
                 usage: Some(UsageRecord {
                     store: usage_store.clone(),
@@ -8079,7 +8199,7 @@ data: {"type":"message_stop"}
                     context_limit: 100,
                     sequence: 1,
                     idle_at_begin: true,
-                    forwarded_bytes: 1000,
+                    counted_bytes: 1000,
                 }),
                 reduce: None,
                 lineage: None,
@@ -8127,7 +8247,7 @@ data: {"type":"message_stop"}
                     context_limit: DEFAULT_CONTEXT_LIMIT_TOKENS,
                     sequence: 1,
                     idle_at_begin: true,
-                    forwarded_bytes: 1_000,
+                    counted_bytes: 1_000,
                 }),
                 reduce: None,
                 lineage: Some(lineage_request),

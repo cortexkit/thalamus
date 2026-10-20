@@ -13,19 +13,32 @@ pub struct RequestBudget {
     first_byte_deadline: Instant,
 }
 impl RequestBudget {
+    pub fn observed_at_ms(observed: u64, now: u64) -> Self {
+        let age = Duration::from_millis(now.saturating_sub(observed)).min(FIRST_BYTE);
+        match Instant::now().checked_sub(age) {
+            Some(start) => Self::admitted_at(start),
+            None => Self {
+                first_byte_deadline: Instant::now(),
+            },
+        }
+    }
     pub fn admitted_at(start: Instant) -> Self {
         Self {
             first_byte_deadline: start + FIRST_BYTE,
         }
     }
     pub fn pause_ms(&self, requested_ms: u64) -> Option<u64> {
+        self.remaining_ms()
+            .map(|remaining| requested_ms.min(300_000).min(remaining))
+            .filter(|wait| *wait > 0)
+    }
+    pub fn remaining_ms(&self) -> Option<u64> {
         let remaining = self
             .first_byte_deadline
             .checked_duration_since(Instant::now())?;
         let available = remaining.checked_sub(FORWARD_RESERVE)?;
         let cap = u64::try_from(available.as_millis()).unwrap_or(u64::MAX);
-        let wait = requested_ms.min(300_000).min(cap);
-        (wait > 0).then_some(wait)
+        (cap > 0).then_some(cap)
     }
 }
 

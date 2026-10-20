@@ -104,7 +104,7 @@ pub fn decode_body(body: &[u8], content_encoding: Option<&str>) -> Result<Vec<u8
     decode_body_with_limit(body, content_encoding, MAX_DECODED_BODY_BYTES)
 }
 
-fn decode_body_with_limit(
+pub fn decode_body_with_limit(
     body: &[u8],
     content_encoding: Option<&str>,
     limit: usize,

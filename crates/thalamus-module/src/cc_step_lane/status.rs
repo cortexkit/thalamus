@@ -1,202 +1,87 @@
-//! Durable lineage gauges and bounded, boot-local completion diagnostics.
-
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, Mutex},
-};
-
+//! Durable source/delivery gauges and boot-local diagnostic counts.
+use crate::async_compaction::contract::notice::Event;
 use serde::Serialize;
 use serde_json::{json, Value};
-use thalamus_core::{transform::CompletionUncleanReason, MidStore, LINEAGE_COHORT_IDLE_TTL_MS};
-
-const MAX_COMPLETION_LINEAGES: usize = 4096;
+use std::{
+    collections::BTreeMap,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex,
+    },
+};
+use thalamus_core::{transform::CompletionUncleanReason, MidStore};
 
 #[derive(Default, Clone, Serialize)]
 struct CompletionCounts {
     completions_observed: u64,
     unclean_completions_by_reason: BTreeMap<String, u64>,
-    #[serde(skip)]
-    last_touch_ms: i64,
 }
-
-/// Completion reasons describe this process's observations, not prunable SQLite rows.
-/// The denominator and retention scope keep a restart or eviction from looking clean.
 #[derive(Default)]
 pub struct StepStats {
     completions: Mutex<BTreeMap<String, CompletionCounts>>,
-    verified_served: Arc<Mutex<super::VerifiedServedCache>>,
+    view_refused: Mutex<BTreeMap<String, u64>>,
+    missing_tool_turns: AtomicU64,
+    missing_tools: AtomicU64,
+    native_cuts: AtomicU64,
+    native_declines: AtomicU64,
 }
-
 impl StepStats {
-    pub(super) fn with_served_cache(
-        verified_served: Arc<Mutex<super::VerifiedServedCache>>,
-    ) -> Self {
-        Self {
-            completions: Mutex::default(),
-            verified_served,
+    pub(super) fn native_cut(&self, applied: bool) {
+        if applied {
+            self.native_cuts.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.native_declines.fetch_add(1, Ordering::Relaxed);
         }
     }
-
     pub(super) fn record(&self, lineage: &str, outcome: Result<(), CompletionUncleanReason>) {
-        self.record_at(lineage, outcome, super::now_ms() as i64);
-    }
-
-    fn record_at(&self, lineage: &str, outcome: Result<(), CompletionUncleanReason>, now_ms: i64) {
-        let mut map = self
-            .completions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Self::retain(&mut map, now_ms);
-        if !map.contains_key(lineage) && map.len() == MAX_COMPLETION_LINEAGES {
-            if let Some(oldest) = map
-                .iter()
-                .min_by_key(|(_, counts)| counts.last_touch_ms)
-                .map(|(key, _)| key.clone())
-            {
-                map.remove(&oldest);
+        let mut map = self.completions.lock().unwrap_or_else(|e| e.into_inner());
+        if !map.contains_key(lineage) && map.len() >= 4096 {
+            if let Some(old) = map.keys().next().cloned() {
+                map.remove(&old);
             }
         }
-        let counts = map.entry(lineage.to_string()).or_default();
-        counts.last_touch_ms = now_ms;
+        let counts = map.entry(lineage.into()).or_default();
         counts.completions_observed = counts.completions_observed.saturating_add(1);
         if let Err(reason) = outcome {
-            let count = counts
+            let n = counts
                 .unclean_completions_by_reason
-                .entry(reason.as_str().to_string())
+                .entry(reason.as_str().into())
                 .or_default();
-            *count = count.saturating_add(1);
+            *n = n.saturating_add(1);
         }
     }
-
-    fn retain(map: &mut BTreeMap<String, CompletionCounts>, now_ms: i64) {
-        map.retain(|_, counts| {
-            now_ms.saturating_sub(counts.last_touch_ms) < LINEAGE_COHORT_IDLE_TTL_MS
-        });
-    }
-
-    fn snapshot(&self) -> BTreeMap<String, CompletionCounts> {
-        let mut map = self
-            .completions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Self::retain(&mut map, super::now_ms() as i64);
-        map.clone()
-    }
-}
-
-pub(crate) fn snapshot(mids: &MidStore, stats: &StepStats) -> Result<Value, String> {
-    let served_verification_cache = {
-        let cache = stats
-            .verified_served
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        json!({
-            "entries": cache.entries.len(),
-            "retained_bytes": cache.bytes,
-            "budget_bytes": cache.max_bytes,
-        })
-    };
-    // Aggregate inside SQLite so status polls never copy or deserialize served messages
-    // or applied views. The read-only snapshot must not reconcile an in-flight request.
-    let (lineages, services, records) = mids
-        .shared_store()
-        .with_conn(|conn| {
-            let tx = conn.unchecked_transaction()?;
-            let lineages = tx
-                .prepare("SELECT lineage_id,
-                    COALESCE(json_array_length(json_extract(state_json, '$.lane.unserved_subjects')), 0)
-                    FROM cc_step_lineage")?
-                .query_map([], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            let services = tx
-                .prepare("SELECT lineage_id, served_through_ordinal FROM cc_step_service")?
-                .query_map([], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, Option<u64>>(1)?))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            let records = tx
-                .prepare("SELECT lineage_id,
-                    json_extract(record_json, '$.answer.outcome.Unavailable.reason') AS reason,
-                    COUNT(*) AS unavailable
-                    FROM cc_step_record
-                    WHERE json_extract(record_json, '$.answer.outcome.Unavailable.reason') IS NOT NULL
-                    GROUP BY lineage_id, reason")?
-                .query_map([], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, u64>(2)?))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            tx.commit()?;
-            Ok((lineages, services, records))
-        })
-        .map_err(|error| error.to_string())?;
-    let mut result = BTreeMap::new();
-    for (lineage, unserved_subjects) in lineages {
-        result.insert(
-            lineage,
-            json!({
-                "served_through_ordinal": null,
-                "unserved_subjects": unserved_subjects,
-                "unavailable_messages": 0,
-                "applicator_refusals_by_reason": {},
-                "completions_observed": 0,
-                "unclean_completions_by_reason": {},
-            }),
-        );
-    }
-    for (lineage, watermark) in services {
-        if let Some(entry) = result.get_mut(&lineage) {
-            entry["served_through_ordinal"] = json!(watermark);
-        }
-    }
-    for (lineage, reason, unavailable) in records {
-        if let Some(entry) = result.get_mut(&lineage) {
-            entry["unavailable_messages"] =
-                json!(entry["unavailable_messages"].as_u64().unwrap() + unavailable);
-            if reason.starts_with("applicator_refused:") {
-                let count = entry["applicator_refusals_by_reason"][&reason]
-                    .as_u64()
-                    .unwrap_or(0);
-                entry["applicator_refusals_by_reason"][&reason] = json!(count + unavailable);
+    pub(super) fn view_events(&self, events: &[Event]) {
+        for event in events {
+            if let Event::ViewRefused {
+                view_version,
+                reason,
+            } = event
+            {
+                let mut counts = self.view_refused.lock().unwrap_or_else(|e| e.into_inner());
+                *counts.entry(reason.clone()).or_default() += 1;
+                tracing::warn!(
+                    view_version,
+                    reason,
+                    "compaction view refused; retaining previous view"
+                );
             }
         }
     }
-    for (lineage, counts) in stats.snapshot() {
-        if let Some(entry) = result.get_mut(&lineage) {
-            entry["completions_observed"] = json!(counts.completions_observed);
-            entry["unclean_completions_by_reason"] = json!(counts.unclean_completions_by_reason);
+    pub(super) fn missing_tools(&self, count: usize) {
+        if count > 0 {
+            self.missing_tool_turns.fetch_add(1, Ordering::Relaxed);
+            self.missing_tools
+                .fetch_add(count as u64, Ordering::Relaxed);
         }
     }
-    Ok(json!({
-        "lineages": result,
-        "served_verification_cache": served_verification_cache,
-        "completion_counts_scope": "current_boot_retained",
-        "completion_idle_ttl_ms": LINEAGE_COHORT_IDLE_TTL_MS,
-        "completion_lineage_limit": MAX_COMPLETION_LINEAGES,
-    }))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn completion_counts_expire_and_are_bounded() {
-        let stats = StepStats::default();
-        stats.record_at("old", Err(CompletionUncleanReason::EmptyBody), 0);
-        stats.record_at("new", Ok(()), LINEAGE_COHORT_IDLE_TTL_MS);
-        assert!(!stats.completions.lock().unwrap().contains_key("old"));
-        for i in 0..MAX_COMPLETION_LINEAGES {
-            stats.record_at(
-                &format!("lineage-{i}"),
-                Ok(()),
-                LINEAGE_COHORT_IDLE_TTL_MS + i as i64 + 1,
-            );
-        }
-        let map = stats.completions.lock().unwrap();
-        assert_eq!(map.len(), MAX_COMPLETION_LINEAGES);
-        assert!(!map.contains_key("new"));
-        assert_eq!(map["lineage-0"].completions_observed, 1);
-    }
+pub(crate) fn snapshot(mids: &MidStore, stats: &StepStats) -> Result<Value, String> {
+    let lineages=mids.shared_store().with_read(|conn| {
+        let mut query=conn.prepare("SELECT l.lineage_id,(SELECT COUNT(*) FROM cc_step_source s WHERE s.lineage_id=l.lineage_id),v.served_through_ordinal FROM cc_step_lineage l LEFT JOIN cc_step_service v ON v.lineage_id=l.lineage_id ORDER BY l.lineage_id")?;
+        let rows=query.query_map([],|r|Ok(json!({"lineage_id":r.get::<_,String>(0)?,"source_messages":r.get::<_,u64>(1)?,"served_through_ordinal":r.get::<_,Option<u64>>(2)?})))?;
+        rows.collect::<Result<Vec<_>,_>>()
+    }).map_err(|e|e.to_string())?;
+    Ok(
+        json!({"contract":"async_compaction/v1","lineages":lineages,"diagnostic_scope":"current_boot","completions":stats.completions.lock().unwrap_or_else(|e|e.into_inner()).clone(),"view_refused_by_reason":stats.view_refused.lock().unwrap_or_else(|e|e.into_inner()).clone(),"native_cuts_applied":stats.native_cuts.load(Ordering::Relaxed),"native_cuts_declined":stats.native_declines.load(Ordering::Relaxed),"catalog_tool_missing_turns":stats.missing_tool_turns.load(Ordering::Relaxed),"catalog_tool_missing_total":stats.missing_tools.load(Ordering::Relaxed)}),
+    )
 }

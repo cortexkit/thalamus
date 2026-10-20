@@ -208,10 +208,10 @@ class RollbackFloorCheck(unittest.TestCase):
     def test_async_gateway_namespaces_preserve_564b907_rollback_floor(self) -> None:
         deployed = {"mid": 4, "deferred_commands": 2, "descent_edges": 1}
         additions = {
-            "cc_step_state": 7,
+            "cc_step_state": 8,
             "runner_tags": 1,
             "runner_compaction": 1,
-            "cc_async_compaction": 1,
+            "cc_async_compaction": 2,
         }
         staged = self.binary("async-gateway", {**deployed, **additions})
         rollback = self.binary("gateway-564b907", deployed)

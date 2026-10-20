@@ -497,6 +497,92 @@ fn tags_resolve_stored_content_unicode_ranges_and_only_current_admissions() {
     );
 }
 
+fn admitted_by_async_gateway(fixture: &Fixture) -> SourceMessage {
+    let writer =
+        thalamus_runner_core::TagLedger::from_shared(fixture.runner.store.clone()).unwrap();
+    let raw = br#"{ "role":"user", "content":[{"type":"text","text":"stored \ud83d\ude00 text","cache_control":{"type":"ephemeral"}}], "extra":1e-7 }"#;
+    let ingest = IngestMessage::from_raw(serde_json::from_slice(raw).unwrap()).unwrap();
+    let source = SourceMessage::native(0, ingest.raw().get().as_bytes().to_vec(), raw.to_vec());
+    fixture
+        .ledger
+        .with_actor(&fixture.scope, |actor| {
+            let admission = crate::async_compaction::admission::admit(
+                actor,
+                &writer,
+                &session_ref("/project", "session", None),
+                source.clone(),
+                17,
+            )
+            .unwrap();
+            assert!(
+                actor.steps()?.is_empty(),
+                "admission tags exist before any frozen SubjectOutcome"
+            );
+            Ok(admission.source)
+        })
+        .unwrap()
+}
+
+#[test]
+fn admission_tags_are_read_and_resolved_from_the_same_ledger() {
+    let fixture = Fixture::new();
+    let source = admitted_by_async_gateway(&fixture);
+    let page = fixture.page(json!({}));
+    assert_eq!(page["messages"][0]["mid"], source.mid);
+    assert_eq!(
+        page["messages"][0]["tags"],
+        json!([{"part":"0","tag":"§1§"}])
+    );
+    let resolved = fixture
+        .call(ops::SESSION_RESOLVE, json!({"tag":"§1§"}))
+        .unwrap();
+    assert_eq!(resolved["mid"], source.mid);
+    assert_eq!(resolved["part"], "0");
+    assert_eq!(resolved["content"], "stored 😀 text");
+}
+
+#[test]
+fn an_unassigned_admission_tag_is_unknown_tag() {
+    let fixture = Fixture::new();
+    admitted_by_async_gateway(&fixture);
+    let refusal = fixture
+        .call(ops::SESSION_RESOLVE, json!({"tag":"§999§"}))
+        .unwrap_err();
+    assert_eq!(refusal.code, errors::UNKNOWN_TAG);
+}
+
+#[test]
+fn admission_notice_digest_matches_the_read_entry_message_only() {
+    use cortexkit_role_compaction_provider::digest::content_digest;
+    let fixture = Fixture::new();
+    let source = admitted_by_async_gateway(&fixture);
+    let message = crate::cc_step_lane::notice_message(&source).unwrap();
+    let session = crate::async_compaction::Session::open(
+        fixture.runner.store.clone(),
+        &session_ref("/project", "session", None),
+    )
+    .unwrap();
+    let lineage = fixture.scope.lineage_id();
+    let notice = session
+        .advanced(thalamus_runner_core::compaction::NoticeInput {
+            lineage: &lineage,
+            descent: None,
+            through_ordinal: 0,
+            read_entry: &message,
+            est_tokens: 1,
+            model: "claude-sonnet-5",
+            window: Some(200000),
+            last_usage: None,
+        })
+        .unwrap();
+    let page = fixture.page(json!({}));
+    assert_eq!(
+        notice.through_digest,
+        content_digest(&page["messages"][0]["message"])
+    );
+    assert_ne!(notice.through_digest, content_digest(&page["messages"][0]));
+}
+
 #[test]
 fn forks_refuse_old_lineage_and_never_read_unadmitted_parent_messages() {
     let mut fixture = Fixture::new();
@@ -890,7 +976,7 @@ fn unknown_top_level_marker_never_uses_a_gateway_planning_slot() {
 
 #[test]
 fn notice_digest_uses_the_exact_read_message_value_without_reencoding_its_bytes() {
-    use cortexkit_role_compaction_provider_v3::digest::content_digest;
+    use cortexkit_role_compaction_provider::digest::content_digest;
     let fixture = Fixture::new();
     let raw = r#"{ "role" : "assistant", "content" : [ { "type":"text", "text":"\u0061" }, { "type":"tool_use", "id":"call-1", "name":"number", "input": { "a":1.0, "b":1e2 } } ] }"#;
     let source = fixture.admit_raw(raw);

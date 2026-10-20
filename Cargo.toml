@@ -75,9 +75,8 @@ subc-protocol = "0.31.0"
 subc-transport = "0.12.0"
 subc-client-rs = "0.28.0"
 subc-os = "0.1.15"
-# Pin both Claude Code role contracts to compatible attachment and receipt schemas.
-cortexkit-role-step-transform-provider = "=0.2.1"
-cortexkit-role-compaction-provider = "=0.2.2"
+# Claude Code uses asynchronous compaction and the runner-owned tag contract.
+cortexkit-role-compaction-provider = "=0.3.1"
 cortexkit-role-tool-provider = "0.7.2"
 cortexkit-role-agent-data = "0.1"
 cortexkit-role-llm-runner = "=0.3.4"

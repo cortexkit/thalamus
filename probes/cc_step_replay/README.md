@@ -32,72 +32,69 @@ disabled; the latency path refuses a missing, debug, stale, or `replay-harness`
 receipt before starting the daemon. **Latency numbers must come from a gateway
 built without `replay-harness`.**
 
-## Run the real eight-session corpus
+## Async private bus and corpus replay
 
-Set the four private asset paths below. `MC_STORE` is a provisioned `context.db`
-fixture, not a live database. `BUNDLE` is the exact advertised `claude_code` JSON
-value accepted by this MC binary, not a re-encoded approximation.
+The gateway requires Magic Context's async build, advertising `anthropic-messages`
+and echoing it from Setup. No synchronous bundle is configured. The same probe
+workspace builds `replay-bus`, a private broker/test-signer launcher, and
+`fake-async-provider`, a typed 0.3.1 provider fixture. Never point either at the
+operator's daemon or bus. `replay-bus` creates fresh broker credentials and its
+signer attaches only to the replay's new connection file.
+
+The private-daemon proof takes prebuilt binaries, so build the gateway separately
+on the machine where the proof will run:
+
+```sh
+CK_SUBC_BIN="$DAEMON" CK_BUS_BIN="$CK_BUS" CK_THALAMUS_BIN="$GATEWAY" \
+  cargo test --locked --manifest-path probes/cc_step_replay/Cargo.toml \
+  --test async_bus -- --ignored --nocapture
+```
+
+An explicitly run proof fails, rather than skips, if prerequisites are missing.
+It drives the real HTTP proxy, observes a body-free durable advance claim check,
+publishes `view_ready` on the private bus, checks `view.get`, and observes the
+replacement only after a later request boundary. The gateway binds the
+server-provisioned `m_thalamus`; the probe does not create that durable for it.
+Use the daemon/bus release that provisions that consumer and its permissions.
+
+For the real read-only capture corpus, use Magic Context's release binary and a
+copied provisioned `context.db`. The bus launcher comes from this workspace's
+release build. Release latency still requires the gateway executable/hash receipt
+shown above; a debug or `replay-harness` receipt is refused.
 
 ```sh
 python3 probes/cc_step_replay/replay.py \
   --repo "$PWD" --captures "$CAPTURES" --sessions 8 \
-  --daemon "$DAEMON" --mc "$MC" --mc-store "$MC_STORE" --bundle "$BUNDLE" \
-  --gateway "$PWD/target/release/ck-thalamus" \
+  --daemon "$DAEMON" --bus "$CK_BUS" \
+  --bus-launcher "$PWD/probes/cc_step_replay/target/release/replay-bus" \
+  --mc "$MC" --mc-store "$MC_STORE" --gateway "$GATEWAY" \
   --control "$PWD/probes/cc_step_replay/target/release/cc-step-replay-control" \
   --build-receipt /tmp/cc-replay-evidence/gateway-build-receipt.json \
   --output /tmp/cc-replay-evidence/replay.json
 ```
 
-Add `--concurrent` for simultaneous sessions, or `--profile` for the existing
-numeric gateway phase logs. Neither changes turn order within a session. The
-existing `--discover-bundle OUT` operation does not report latency and needs no
-build receipt. The scratch corpus, forwarded bodies, stores and logs are removed
-at exit, including on failure; the output contains only numeric observations,
-fixed labels and hashes of message/part identities, never original/served text.
-Do not replace `aggregate.json` with synthetic benchmark results.
+Add `--concurrent` for simultaneous sessions, or `--profile` for numeric gateway
+phase logs. Stores, corpus copies, forwarded bodies, private credentials and logs
+are deleted at exit. Only numeric observations, fixed labels and identity hashes
+enter the report. Preserve release receipts outside `target/`; do not replace
+`aggregate.json` with synthetic results.
 
-For an admission-tagging check, build a separate **debug** gateway with
-`cargo build --locked -p thalamus-module --bin ck-thalamus --features replay-harness`,
-then use `--gateway "$PWD/target/debug/ck-thalamus" --expect-tagging --no-latency`
-in the replay command above, omitting `--build-receipt`. `--expect-tagging` requires
-`--no-latency`; this functional-only mode needs no receipt and omits latency,
-phase-profile, and component-cost results, recording `latency: "not_measured"` and
-the reason instead. Harness attachment/refusal classification remains strict: do not add
-`--replay-feature` merely to check tagging. The `replay-harness` feature is test-only
-and cannot be built with debug assertions disabled.
-
-The control helper calls the gateway's feature-only `replay.mc_session_status`
-management op with `{"lineage_id":"..."}` immediately after each session's final
-turn. It reuses only that lineage's cached, attested Claude Code client; it never
-creates a binding. The gateway sends exactly `session.status` version 1 for the
-client's provider session, which can be inherited across a retained-prefix fork
-and is not the native Claude Code session ID. Its envelope contains
-`provider_session` and the unchanged MC reply bytes in `mc`. The report links
-hashed native session, lineage, and provider-session IDs in
-`admission_tagging_conversations`; `admission_tags` and `cc_pending` are keyed by
-hashed lineage. An unknown lineage is recorded as `lineage_unknown`. An unknown
-management method is recorded as `gateway_without_replay_harness`, indicating a
-gateway built without the feature. Both errors fail under `--expect-tagging`.
-
-With `--expect-tagging`, the report is written first, then the run fails if
-any conversation is absent or reports a disabled/non-`enabled` reason, if no tagged
-parts were observed overall, or if an enabled conversation has no tagged parts
-despite pre-user or post-assistant hook coverage. When timing data cannot establish
-that hook coverage, the `admission_tagging_hook_coverage` entry is `unknown` and the
-global zero-tag check remains the fallback. Without the flag, `admission_tags` and
-`cc_pending` are informational; the report records hashed identities and an
-aggregate `admission_tag_counts_by_reason`. Older MC builds that omit
-`admission_tags` are recorded as `absent`, and status errors are recorded by name
-rather than treated as disabled.
+`--discover-describe OUT` (legacy alias `--discover-bundle`) writes the async
+`role.describe` bytes, not an acceptance pin. The obsolete `--bundle` input is not
+used. Functional `--expect-tagging --no-latency` uses a separate debug gateway with
+`replay-harness`, calling `replay.session_status` to inspect runner-owned tag state.
+It makes no Magic Context status RPC. The reader accepts older MC status envelopes
+only for analysis of historical receipts.
 
 ## Report semantics
 
 * Each turn lists `tagged_parts` (hashed MID/part identities), exact wire `replays`,
   `served_messages_changed`, and `served_wire_mismatches`. Store bytes are compared
   by MID between turns, independently for each agent. Retained tail messages are
-  mapped using the applied head size, source ordinal and latest completion's
+  mapped using the applied async ranges, source ordinal and latest completion's
   `carried_through`; synthetic head messages and a side request's extra message are
-  not attributed to source MIDs. The control client uses the **gateway's raw codec**
+  not attributed to source MIDs. Edited parts are final provider output and are not
+  misclassified as stored-byte replay drift. The control client uses the **gateway's raw codec**
   to remove transport markers before comparing wire bytes, preserving string
   escapes, thinking signatures and wrappers.
 * A refused request or compacted-away message is absence, not a byte change.
@@ -106,7 +103,8 @@ rather than treated as disabled.
   A byte change or a forwarded/committed mismatch writes the diagnostic report
   then exits unsuccessfully. No elapsed-time assertions are used.
 * `latency_breakdown` contains decision-log p50/p99 for gateway-local work, setup,
-  `compaction.step` and `transform.hook`. RPC waits are summed **per decision**;
+  `compaction.ride`, `view.get` and view waiting. Retired step/hook buckets remain
+  readable for historical receipts and are zero on the async lane. RPC waits are summed **per decision**;
   these are not individual-call/page percentiles. Gateway-local means plan time
   minus instrumented MC waits, not client/network wall time. Existing loopback
   and baseline-subtracted header measurements remain separate.
@@ -137,8 +135,6 @@ cargo fmt --manifest-path probes/cc_step_replay/Cargo.toml -- --check
 ckdev-mutate check
 ```
 
-The Mac real-daemon suite and private real-corpus replay are integration checks;
-the synthetic tests do not claim to replace them. The live
-`probes/claude-code/live_step_check.py --with-drop` check is **manual, not a gate**,
-and remains **pending** until an MC admission-tagging test build and its commit
-are supplied. Record that commit and the live result when the build is available.
+The real-daemon suite and private real-corpus replay are integration checks;
+synthetic tests do not replace them. The real-Magic-Context release replay and its
+p99 receipts remain a pre-deploy gate run against the staged MC release.

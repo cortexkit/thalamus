@@ -53,7 +53,7 @@ async fn main() {
             &mut stream,
             route,
             21,
-            json!({"method":"replay.mc_session_status", "params":{"lineage_id":lineage_id}}),
+            json!({"method":"replay.session_status", "params":{"lineage_id":lineage_id}}),
         )
         .await;
         println!("{}", String::from_utf8_lossy(&reply.body));
@@ -73,11 +73,12 @@ async fn main() {
             module_id: "magic-context".into(),
         };
         let session = args.get(4).map(String::as_str).unwrap_or("replay-control");
-        let identity = BindIdentity::new(Path::new(&args[3]), "claude-code", session);
+        let identity = BindIdentity::new(Path::new(&args[3]), "runner", session);
         let open = common::control_rpc(
             &mut stream,
             20,
-            json!({"op":"route.open", "target":target, "identity":identity}),
+            json!({"op":"route.open", "target":target, "identity":identity,
+                   "role_versions":{"compaction-provider":"v1","tool-provider":"v1"}}),
         )
         .await;
         let body: Value = serde_json::from_slice(&open.body).unwrap();
@@ -89,8 +90,7 @@ async fn main() {
                 epoch: epoch as u32,
             };
             let request = if args[1] == "guidance" {
-                json!({"kind":"guidance.get", "session_id":session, "serializer_profile":"claude-code-anthropic",
-                       "variant":"full", "tool_present":true})
+                json!({"method":"tool.catalog", "params":{"preset":"head","params":{}}})
             } else {
                 json!({"method":"role.describe"})
             };
@@ -99,9 +99,9 @@ async fn main() {
                 let value: Value = serde_json::from_slice(&reply.body).unwrap();
                 println!(
                     "{}",
-                    json!({"frame":format!("{:?}", reply.header.ty), "op":"guidance.get",
-                    "ok":value["ok"], "error_code":value["code"], "content_hash":value["content_hash"],
-                    "bytes":value["bytes"].as_str().map(str::len), "preset":value["preset"]})
+                    json!({"frame":format!("{:?}", reply.header.ty), "op":"tool.catalog",
+                    "error_code":value["code"], "generation":value["generation"],
+                    "tool_count":value["tools"].as_array().map(Vec::len)})
                 );
             } else {
                 println!("{}", String::from_utf8_lossy(&reply.body));

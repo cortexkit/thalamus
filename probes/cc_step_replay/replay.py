@@ -71,7 +71,7 @@ def read_mc_session_status(control, connection, project, lineage_id):
 
 
 def read_admission_tags(lineage_ids, status_reader, cc_pending=None, provider_sessions=None):
-    """Read Magic Context's session.status for each lineage through the gateway's cached client; report provider sessions only as hashes, and keep only the admission_tags and cc_pending fields after validating them."""
+    """Read runner-owned tag status; accept old Magic Context replies only when analyzing historical replay reports."""
     statuses = {}
     pending = cc_pending if cc_pending is not None else {}
     for lineage_id in lineage_ids:
@@ -95,13 +95,13 @@ def read_admission_tags(lineage_ids, status_reader, cc_pending=None, provider_se
             pending[conversation_hash] = {'error': error_name}
             continue
         provider_session = status.get('provider_session')
-        if not isinstance(provider_session, str) or not isinstance(status.get('mc'), dict):
+        if not isinstance(provider_session, str) or not isinstance(status.get('runner', status.get('mc')), dict):
             statuses[conversation_hash] = {'error': 'invalid_status_reply'}
             pending[conversation_hash] = {'error': 'invalid_status_reply'}
             continue
         if provider_sessions is not None:
             provider_sessions[conversation_hash] = digest(provider_session.encode())
-        status = status['mc']
+        status = status.get('runner', status.get('mc'))
         if any(key in status for key in ('error', 'code')) or status.get('ok') is False:
             error_name = _status_error_name(status)
             statuses[conversation_hash] = {'error': error_name}
@@ -512,6 +512,7 @@ def active_lineage(data_home, decisions):
         if len(candidates) != 1:
             return {**result, 'status': 'lineage_absent' if not candidates else 'lineage_ambiguous'}
         lineage, current = candidates[0]
+        async_state(conn, current)
         try:
             context_row = conn.execute('SELECT context_json FROM cc_step_provider_context WHERE lineage_id=?',
                                        (lineage,)).fetchone()
@@ -542,6 +543,58 @@ def source_rows(conn, lineage):
     return [{'ordinal': ordinal, 'source_sha256': digest(bytes(ingest)), 'mid_sha256': digest(mid.encode())}
             for ordinal, mid, ingest in conn.execute(
                 'SELECT ordinal,mid,ingest FROM cc_step_source WHERE lineage_id=? ORDER BY ordinal', (lineage,))]
+
+
+def async_state(conn, current):
+    """Read the applied engine version, never substitute a merely fetched view."""
+    try:
+        bindings = conn.execute('SELECT session_ref,binding FROM cc_async_compaction_binding').fetchall()
+    except sqlite3.OperationalError:
+        return
+    for reference, raw in bindings:
+        if json.loads(raw)['scope'] != current['scope']:
+            continue
+        row = conn.execute('SELECT v.view FROM runner_compaction_applied a '
+                           'JOIN runner_compaction_view v ON v.session=a.session AND v.version=a.version '
+                           'WHERE a.session=?', (reference,)).fetchone()
+        current['async_session_ref'] = reference
+        if row:
+            current['async_view'] = json.loads(row[0])
+        else:
+            row = conn.execute('SELECT answer FROM cc_async_compaction_setup WHERE session_ref=?',
+                               (reference,)).fetchone()
+            if row:
+                current['async_initial'] = json.loads(row[0])['initial']
+        return
+
+
+def async_wire_indices(current, carried):
+    """Map only unchanged transcript messages; provider edits are final, not replay drift."""
+    view = current.get('async_view')
+    initial = current.get('async_initial')
+    if view is None and initial is None:
+        return None
+    ranges = view['ranges'] if view else [dict(kind='replace', **initial['range'],
+                                              bytes=json.dumps(initial['replacement']))]
+    cursor = index = 0
+    indices = {}
+    for item in ranges:
+        for ordinal in range(cursor, min(item['from'], carried + 1)):
+            indices[ordinal] = index
+            index += 1
+        if item['kind'] == 'replace':
+            index += len(json.loads(item['bytes']))
+        else:
+            edited = {edit['ordinal'] for edit in item.get('edits', [])}
+            for ordinal in range(item['from'], min(item['to'], carried + 1)):
+                if ordinal not in edited:
+                    indices[ordinal] = index
+                index += 1
+        cursor = item['to']
+    for ordinal in range(cursor, carried + 1):
+        indices[ordinal] = index
+        index += 1
+    return indices
 
 
 HOOK_KINDS = ('pre_user', 'post_assistant', 'post_tool')
@@ -648,6 +701,7 @@ def served_rows(conn, lineage, current):
         view = (current or {}).get('lane', {}).get('applied')
         completion = conn.execute('SELECT carried_through FROM cc_step_completion WHERE lineage_id=? '
                                   'ORDER BY dispatch_seq DESC LIMIT 1', (lineage,)).fetchone()
+        indices = async_wire_indices(current, completion[0]) if completion else None
         head = len(json.loads(view['bytes'])) if view else 0
         rows = conn.execute('SELECT r.source_mid,r.record_json,s.ordinal FROM cc_step_record r '
                             'JOIN cc_step_source s ON s.lineage_id=r.lineage_id AND s.mid=r.source_mid '
@@ -661,6 +715,8 @@ def served_rows(conn, lineage, current):
                          if json.loads(bytes(subject['operations']))]
                 index = head + ordinal - view['range_to'] if (view and completion
                     and view['range_to'] <= ordinal <= completion[0]) else None
+                if indices is not None:
+                    index = indices.get(ordinal)
                 result.append({'mid': mid, 'served': record['served']['bytes'], 'parts': parts,
                                'wire_index': index})
         return result
@@ -858,6 +914,10 @@ HOOK_TIMING_FIELDS = tuple(
     for kind in ('pre_user', 'post_assistant', 'post_tool')
     for field in (f'transform_hook_{kind}_wait_us', f'transform_hook_{kind}_count')
 )
+ASYNC_TIMING_FIELDS = tuple(
+    field for kind in ('ride', 'view_get', 'wait_view')
+    for field in (f'{kind}_wait_us', f'{kind}_count')
+)
 
 
 def decision_timing(row):
@@ -871,11 +931,20 @@ def decision_timing(row):
     if any(type(timing[name]) is not int or timing[name] < 0 for name in TIMING_FIELDS[:-1]):
         return None
     normalized = {name: timing[name] for name in TIMING_FIELDS}
-    for name in HOOK_TIMING_FIELDS:
+    for name in HOOK_TIMING_FIELDS + tuple(name for name in ASYNC_TIMING_FIELDS if name in timing):
         value = timing.get(name, 0)
         if type(value) is not int or value < 0:
             return None
         normalized[name] = value
+    for name in ('est_tokens', 'counted_request_bytes', 'view_version'):
+        if name in timing:
+            value = timing[name]
+            if type(value) is not int or value < 0:
+                return None
+            normalized[name] = value
+    for name in ('estimate_basis', 'apply_cause'):
+        if name in timing:
+            normalized[name] = timing[name]
     return normalized
 
 
@@ -887,8 +956,10 @@ def timing_breakdown(rows):
     timings = [value for row in rows if (value := decision_timing(row)) is not None]
     calls = {}
     for kind, prefix in (('compaction.setup', 'setup'), ('compaction.step', 'compaction_step'),
-                         ('transform.hook', 'transform_hook'), ('other', 'other_mc')):
-        active = [t for t in timings if t[prefix + '_count']]
+                         ('transform.hook', 'transform_hook'), ('other', 'other_mc'),
+                         ('compaction.ride', 'ride'), ('view.get', 'view_get'),
+                         ('compaction.wait_view', 'wait_view')):
+        active = [t for t in timings if t.get(prefix + '_count', 0)]
         calls[kind] = {**distribution([t[prefix + '_wait_us'] for t in active]),
                        'rpc_count': sum(t[prefix + '_count'] for t in active)}
         for phase, first in (('first_after_setup', True), ('steady_state', False)):
@@ -956,6 +1027,11 @@ def provider_evidence(current):
     if template is None:
         return {'status_template': 'absent'}
     status = json.loads(template)
+    if 'async_session_ref' in (current or {}):
+        return {'status_template': 'persisted_async_render_context',
+                'session_sha256': digest(current['async_session_ref'].encode()),
+                'applied_view_version': (current.get('async_view') or {}).get('view_version'),
+                'window': status.get('window')}
     return {'status_template': 'persisted_answered_step', **context_evidence(status)}
 
 
@@ -1062,8 +1138,6 @@ def start_private_daemon(private, args, upstream, processes):
     for name, source in [('ckdev-subc', args.daemon), ('ckdev-mc', args.mc), ('ckdev-thalamus', args.gateway)]:
         shutil.copyfile(source, private / 'bin' / name)
         (private / 'bin' / name).chmod(0o700)
-    bundle_path = private / 'bundle.json'
-    stage_bundle(args.bundle, bundle_path, args.repo)
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(('SUBC_', 'AIPROXY_', 'MAGIC_CONTEXT_', 'ANTHROPIC_', 'OPENAI_', 'BROCA_')
                                + getattr(args, 'private_env_excludes', ()))}
@@ -1090,8 +1164,7 @@ def start_private_daemon(private, args, upstream, processes):
                                'env': {'AIPROXY_LISTEN': '127.0.0.1:0', 'AIPROXY_CAPTURE_DIR': str(private / 'gateway-captures'),
                                        'AIPROXY_STATE_DIR': str(private / 'state'),
                                        'CK_LOG': 'debug',
-                                       'AIPROXY_TRANSFORM_TARGET': 'magic-context',
-                                       'AIPROXY_CC_STEP_BUNDLE': str(bundle_path)}}}}
+                                        'AIPROXY_TRANSFORM_TARGET': 'magic-context'}}}}
     # Omitting the override selects the gateway's real HTTPS provider transport.
     if upstream is not None:
         config['modules']['thalamus']['env']['AIPROXY_UPSTREAM_HTTP'] = upstream
@@ -1101,6 +1174,18 @@ def start_private_daemon(private, args, upstream, processes):
         config['modules']['thalamus']['env']['THALAMUS_HOOK_TEE'] = str(private / 'hooks.jsonl')
     if getattr(args, 'profile', False) and not getattr(args, 'no_latency', False):
         config['modules']['thalamus']['env']['THALAMUS_CC_STEP_PROFILE'] = '1'
+    bus_binary = getattr(args, 'bus', None)
+    bus_launcher = getattr(args, 'bus_launcher', None)
+    if not bus_binary or not bus_launcher:
+        raise RuntimeError('async replay requires --bus and --bus-launcher; a missing view_ready path is not a valid replay')
+    bus_env = dict(env, CK_BUS_BIN=str(bus_binary))
+    bus_process = subprocess.Popen([str(bus_launcher), str(private / 'runtime/subc-connection.json')],
+                                   env=bus_env, stdout=subprocess.PIPE, stderr=open(private / 'bus.log', 'wb'),
+                                   start_new_session=True)
+    processes.append(bus_process)
+    bootstrap = json.loads(bus_process.stdout.readline())
+    config['modules']['ckbus'] = {'program': str(bus_binary), 'reserved': True, 'args': [],
+                                 'env': dict(bootstrap['ckbus_env'])}
     (private / 'config/cortexkit/subc.jsonc').write_text(json.dumps(config))
     log = open(private / 'daemon.log', 'wb')
     daemon = subprocess.Popen([str(private / 'bin/ckdev-subc')], env=env, stdout=log, stderr=log,
@@ -1116,11 +1201,21 @@ def start_private_daemon(private, args, upstream, processes):
                                                  str(private / 'project')], timeout=150))
     describe_raw = subprocess.check_output([str(args.control), 'describe', str(connection),
                                              str(private / 'project')], timeout=90)
-    advertised = (parse_spans(describe_raw).children or {}).get('claude_code')
+    describe = json.loads(describe_raw)
+    if 'anthropic-messages' not in describe.get('serializer_profiles', []):
+        raise RuntimeError('Magic Context lacks anthropic-messages; refusing incompatible replay')
+    advertised = parse_spans(describe_raw)
+    bundle_path = private / 'compaction-describe.json'
+    bundle_path.write_bytes(describe_raw)
     return env, connection, status, describe_raw, advertised, bundle_path, store_fixture
 
 
 def write_discovered_bundle(describe_raw, output):
+    if 'anthropic-messages' in json.loads(describe_raw).get('serializer_profiles', []):
+        output.write_bytes(describe_raw)
+        output.chmod(0o600)
+        print('discovered async compaction describe', len(describe_raw), 'bytes', flush=True)
+        return
     advertised = (parse_spans(describe_raw).children or {}).get('claude_code')
     if advertised is None or advertised.value is None:
         raise SystemExit('Magic Context did not advertise a claude_code value')
@@ -1199,11 +1294,12 @@ def refusal_fingerprint(reason):
 
 def phase_profiles(private):
     labels = {'messages', 'bytes', 'ingest', 'ledger', 'status', 'render',
-              'outbound', 'other', 'fingerprint', 'mid', 'hooks', 'mc_wait'}
+               'outbound', 'other', 'fingerprint', 'mid', 'hooks', 'mc_wait'}
+    async_labels = labels.difference({'status', 'hooks'}) | {'view_apply', 'admission'}
     profiles = {'plan': [], 'publication': []}
     for path in sorted(private.rglob('*.log')):
         for line in path.read_text(errors='replace').splitlines():
-            for marker, kind, keys in [('CC_STEP_PROFILE', 'plan', labels),
+            for marker, kind, keys in [('CC_STEP_PROFILE', 'plan', labels | async_labels),
                                        ('CC_STEP_PUBLICATION', 'publication', {'bytes', 'elapsed_us'})]:
                 if marker not in line:
                     continue
@@ -1212,7 +1308,7 @@ def phase_profiles(private):
                 payload = line.split(marker, 1)[1].replace('\\"', '"')
                 row = {key: int(value) for key, value in re.findall(r'"([a-z_]+)":\s*(\d+)', payload)
                        if key in keys}
-                if set(row) == keys:
+                if (kind == 'plan' and set(row) in (labels, async_labels)) or (kind != 'plan' and set(row) == keys):
                     profiles[kind].append(row)
     return profiles
 
@@ -1280,12 +1376,11 @@ def replay(args):
         env, connection, status, describe_raw, advertised, bundle_path, store_fixture = start_private_daemon(
             private, args, upstream, processes)
         bound = status['bound_addr']
-        summary = {'format': 6, 'pass': 'concurrent' if args.concurrent else 'sequential',
+        summary = {'format': 7, 'pass': 'concurrent' if args.concurrent else 'sequential',
                    'build': build, 'host_load_average_start': os.getloadavg(),
-                   'sessions': [], 'bundle_sha256': digest(bundle_path.read_bytes()),
-                   'bundle_bytes': bundle_path.stat().st_size, 'store_fixture': store_fixture,
-                    'advertised_bundle': {'bytes': len(advertised.raw()), 'sha256': digest(advertised.raw()),
-                                          'matches_config_bytes': advertised.raw() == bundle_path.read_bytes()} if advertised else None,
+                   'sessions': [], 'store_fixture': store_fixture,
+                   'compaction_describe': {'bytes': len(describe_raw), 'sha256': digest(describe_raw),
+                                          'validated_serializer_profile': 'anthropic-messages'},
                     'mc_description_fields': field_fingerprints(describe_raw), 'usage_is_synthetic': True,
                     'outbound_validation': [], 'normal_attach_strict': not args.replay_feature,
                     'replay_feature': args.replay_feature, 'expect_tagging': args.expect_tagging}
@@ -1822,6 +1917,8 @@ def build_parser():
     parser.add_argument('--repo', type=Path, default=Path(__file__).resolve().parents[2])
     parser.add_argument('--captures', type=Path, default=Path.home() / '.local/share/cortexkit/thalamus/aiproxy-dump')
     parser.add_argument('--daemon', type=Path, required=True)
+    parser.add_argument('--bus', type=Path, help='ck-bus binary for the private broker only')
+    parser.add_argument('--bus-launcher', type=Path, help='release replay-bus helper from this probe workspace')
     parser.add_argument('--mc', type=Path, required=True)
     store = parser.add_mutually_exclusive_group(required=True)
     store.add_argument('--mc-source', type=Path, help='Read-only pinned MC source for offline doctor store init')
@@ -1834,14 +1931,14 @@ def build_parser():
     parser.add_argument('--sessions', type=int, choices=range(5, 11), default=8)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--output', type=Path, help='Write the replay report here')
-    mode.add_argument('--discover-bundle', type=Path, metavar='OUT',
-                      help='Write the exact advertised claude_code bytes and exit')
+    mode.add_argument('--discover-describe', '--discover-bundle', dest='discover_bundle', type=Path, metavar='OUT',
+                      help='Write async role.describe bytes and exit')
     parser.add_argument('--replay-feature', action='store_true')
     parser.add_argument('--expect-tagging', action='store_true',
                         help='Fail after writing the report unless admission tagging is enabled and observed')
     parser.add_argument('--concurrent', action='store_true', help='Parallel sessions; turns within each session remain sequential')
     parser.add_argument('--profile', action='store_true', help='Opt-in numeric gateway phase timers')
-    parser.add_argument('--bundle', type=Path, help='Actual advertised bundle; omit only for the authorized vector-bundle replay')
+    parser.add_argument('--bundle', type=Path, help='Deprecated historical input; async replay does not configure a bundle')
     return parser
 
 

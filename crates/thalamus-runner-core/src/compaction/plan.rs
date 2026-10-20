@@ -72,6 +72,11 @@ pub struct Plan {
 
 /// Host-specific structure and provider rules are predicates, never guessed by core.
 pub trait Harness {
+    /// Host callbacks can observe a signed tool response before its next durable
+    /// transcript admission. A changed prefix must respect that dependency too.
+    fn unwritten_prefix_binding(&self) -> bool {
+        false
+    }
     fn check_plan(&self, transcript: &[Transcript], plan: &Plan) -> Result<(), &'static str> {
         if self.tool_pair_split(transcript, plan) {
             return Err("tool_pair_split");
@@ -225,6 +230,15 @@ pub fn build(input: PlanInput<'_, impl Harness>) -> PlanOutcome {
     let mut plan = preferred_plan(view);
     if let Err(reason) = harness.check_plan(transcript, &plan) {
         return PlanOutcome::Refused(reason);
+    }
+    if harness.unwritten_prefix_binding() && plan != *previous {
+        match signed_policy {
+            SignedPolicy::KeepCompletedDeferCurrent { at_ceiling: true } => {}
+            SignedPolicy::Refuse | SignedPolicy::RefuseKept => {
+                return PlanOutcome::Refused("provider_constraint")
+            }
+            _ => return PlanOutcome::Deferred,
+        }
     }
     let signed: Vec<_> = transcript
         .iter()

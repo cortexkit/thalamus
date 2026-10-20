@@ -9,6 +9,16 @@ use std::{
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct StepTiming {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub view_version: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub apply_cause: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub est_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub estimate_basis: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub counted_request_bytes: Option<u64>,
     pub total_us: u64,
     pub gateway_local_us: u64,
     pub mc_wait_us: u64,
@@ -27,6 +37,12 @@ pub struct StepTiming {
     /// Declare, describe and frozen-view reads are MC waits too.
     pub other_mc_wait_us: u64,
     pub other_mc_count: u64,
+    pub ride_wait_us: u64,
+    pub ride_count: u64,
+    pub view_get_wait_us: u64,
+    pub view_get_count: u64,
+    pub wait_view_wait_us: u64,
+    pub wait_view_count: u64,
     pub first_step_after_setup: bool,
     /// Cache-rebuild reason (for example `expired_cache`) sent on the last
     /// `compaction.step` request; absent when that request did not signal a rebuild.
@@ -42,7 +58,7 @@ pub struct StepTiming {
 struct Accumulator {
     active: bool,
     row: StepTiming,
-    waits: [Duration; 4],
+    waits: [Duration; 7],
     hook_waits: [Duration; 3],
     last_hook_kind: Option<usize>,
 }
@@ -85,6 +101,9 @@ pub async fn capture<F: Future>(plan: F) -> (F::Output, Option<StepTiming>) {
                 row.transform_hook_post_assistant_wait_us = hook_waits[1];
                 row.transform_hook_post_tool_wait_us = hook_waits[2];
                 row.other_mc_wait_us = waits[3];
+                row.ride_wait_us = waits[4];
+                row.view_get_wait_us = waits[5];
+                row.wait_view_wait_us = waits[6];
                 row.mc_wait_us = waits.iter().sum();
                 row.gateway_local_us = row.total_us.saturating_sub(row.mc_wait_us);
                 Some(row.clone())
@@ -96,6 +115,25 @@ pub async fn capture<F: Future>(plan: F) -> (F::Output, Option<StepTiming>) {
 
 pub fn activate() {
     let _ = TIMING.try_with(|s| s.borrow_mut().active = true);
+}
+
+pub fn estimate(value: crate::RequestEstimate) {
+    let _ = TIMING.try_with(|state| {
+        let row = &mut state.borrow_mut().row;
+        row.est_tokens = Some(value.tokens);
+        row.estimate_basis = Some(value.basis.as_str().into());
+        row.counted_request_bytes = Some(value.counted_bytes);
+    });
+}
+pub fn view(version: u64, cause: &str) {
+    let _ = TIMING.try_with(|state| {
+        let row = &mut state.borrow_mut().row;
+        row.view_version = Some(version);
+        row.apply_cause = Some(cause.into());
+    });
+}
+pub fn cause(cause: &str) {
+    let _ = TIMING.try_with(|state| state.borrow_mut().row.apply_cause = Some(cause.into()));
 }
 
 /// Carry the hook's declared kind to the transport wait without changing the
@@ -131,6 +169,9 @@ pub fn wait(method: &str, first_step: bool) -> Wait {
         "compaction.setup" => 0,
         "compaction.step" => 1,
         "transform.hook" => 2,
+        "compaction.ride" => 4,
+        "view.get" => 5,
+        "compaction.wait_view" => 6,
         _ => 3,
     };
     let hook_kind = if kind == 2 {
@@ -153,6 +194,9 @@ pub fn wait(method: &str, first_step: bool) -> Wait {
             0 => row.setup_count += 1,
             1 => row.compaction_step_count += 1,
             2 => row.transform_hook_count += 1,
+            4 => row.ride_count += 1,
+            5 => row.view_get_count += 1,
+            6 => row.wait_view_count += 1,
             _ => row.other_mc_count += 1,
         }
         if let Some(hook_kind) = hook_kind {

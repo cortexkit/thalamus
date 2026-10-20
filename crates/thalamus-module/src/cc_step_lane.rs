@@ -1,35 +1,19 @@
-//! The Claude Code step lane uses Magic Context (MC) to decide when to compact
-//! admitted conversation history while the gateway preserves provider-bound bytes.
-//!
-//! For each managed turn, under its conversation's lineage lock:
-//!
-//! 1. Ingest native message bytes. If a request contains a previously published
-//!    compaction-hook head, match it against the saved cut record and restore the source
-//!    history represented by that head.
-//! 2. Use the gateway's message-ID store to classify `/clear`, rewinds, and subagents;
-//!    bind deferred commands and instance identity; and admit new messages to the
-//!    immutable step ledger with stable IDs.
-//! 3. Send each newly admitted message's subjects through `transform.hook` once and
-//!    freeze each answer before publication, so later requests replay the same bytes.
-//! 4. Page raw messages, request geometry, the previous-input estimate, the native
-//!    continuation hint, and any provider-delivery receipt through `compaction.step`.
-//!    Omit `fill` until MC can verify the evidence behind that usage value, and verify
-//!    any returned view before applying it.
-//! 5. Render MC's view with the surviving messages and frozen hook edits, plan cache
-//!    markers, and validate the result before forwarding it to the provider.
-//!
-//! Every failure refuses the turn; the client's untransformed request is never
-//! forwarded as a fallback. MC's terminal `protected_tool_results_over_limit` becomes
-//! the proxy's verbatim 400; every other refusal is a retryable 503.
-
+//! Claude Code owns immutable ingest and tags. Magic Context prepares views off
+//! the request path; only request boundaries may apply them. An outage never
+//! permits unmanaged forwarding.
+use crate::async_compaction::{
+    self,
+    bus::Bus,
+    provider::{RoleClient, Transport},
+    Binding, Session,
+};
+use async_trait::async_trait;
+use serde_json::Value;
 use std::{
-    collections::{BTreeMap, HashMap},
-    sync::{Arc, Mutex},
+    collections::HashMap,
+    sync::{Arc, Mutex, Weak},
     time::Duration,
 };
-
-use async_trait::async_trait;
-use cortexkit_role_step_transform_provider::claude_code::ClaudeCodeCapabilities;
 use thalamus_core::{
     compaction_observation::CompactionObservations,
     descent_edge::DescentEdgeStore,
@@ -38,394 +22,294 @@ use thalamus_core::{
     CommandWakeSink, DeferredCommandStore, MidStore, ResponseObservationStore, Transform,
     TransformInput, TransformOutcome, TransformResult, TransformSurfaceState, UsageStore,
 };
-
-use crate::ck_map::TtlDecision;
-use crate::step_contract::{Failure, StepClient, StepTransport};
-
-#[cfg(test)]
-mod benchmark;
+use thalamus_runner_core::TagLedger;
 mod cut;
 mod delivery;
-mod message_cache;
+pub mod message_cache;
 pub(crate) mod profile;
-mod reduce_delivery;
-mod render;
-mod source;
 pub(crate) mod status;
-pub use status::StepStats;
 #[cfg(test)]
 mod tests;
-mod tool_names;
 mod turn;
-
-/// The harness every Claude Code route and status names.
+pub use status::StepStats;
+#[cfg(test)]
+pub(crate) use turn::notice_message;
 pub const HARNESS_CLAUDE_CODE: &str = "claude-code";
-/// The provider message codec this lane declares.
-pub const SERIALIZER_PROFILE: &str = "claude-code-anthropic";
-
-/// Command state shared with the lane without coupling core to subc transport.
+pub const SERIALIZER_PROFILE: &str = async_compaction::SERIALIZER_PROFILE;
 pub struct CommandIntegration {
     pub commands: Arc<DeferredCommandStore>,
     pub wake: Arc<dyn CommandWakeSink>,
     pub response_observations: ResponseObservationStore,
 }
-
-/// Role-call time limits. The hook budget is further capped by each subscription's
-/// declared `budget_ms`.
 #[derive(Debug, Clone, Copy)]
 pub struct Budgets {
     pub attach: Duration,
-    pub hook: Duration,
-    pub step: Duration,
     pub cut: Duration,
 }
-
 impl Default for Budgets {
     fn default() -> Self {
         Self {
             attach: Duration::from_secs(30),
-            hook: Duration::from_millis(1_500),
-            // Per `compaction.step` call, on wire turns and in the compaction hook: a hard
-            // fold may take a while, but a wedged peer must not hold the conversation's
-            // actor indefinitely.
-            step: Duration::from_secs(120),
             cut: Duration::from_secs(120),
         }
     }
 }
-
-/// Role calls that ran out of time, for `proxy.status`.
 #[derive(Debug, Default)]
-pub struct DeadlineStats {
-    nonemergency_trips: std::sync::atomic::AtomicU64,
-    emergency_trips: std::sync::atomic::AtomicU64,
-}
-
+pub struct DeadlineStats(std::sync::atomic::AtomicU64);
 impl DeadlineStats {
-    /// `(ordinary, emergency)` trips. The step lane has a single tier, so every trip
-    /// is ordinary; the pair is kept because `proxy.status` readers parse both names.
     pub fn snapshot(&self) -> (u64, u64) {
-        use std::sync::atomic::Ordering;
-        (
-            self.nonemergency_trips.load(Ordering::Relaxed),
-            self.emergency_trips.load(Ordering::Relaxed),
-        )
+        (self.0.load(std::sync::atomic::Ordering::Relaxed), 0)
     }
-
     fn record(&self) {
-        self.nonemergency_trips
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
-
-/// What became of the cache lifetime on rendered turns, for `proxy.status`.
 #[derive(Debug, Default)]
-pub struct TtlStats {
-    pub authored: std::sync::atomic::AtomicU64,
-    pub provider_default: std::sync::atomic::AtomicU64,
-    pub inherited: std::sync::atomic::AtomicU64,
-    pub rejected: std::sync::atomic::AtomicU64,
-    last_rejected: Mutex<Option<String>>,
-    last_authored: Mutex<Option<String>>,
-}
-
+pub struct TtlStats(std::sync::atomic::AtomicU64);
 impl TtlStats {
-    fn record(&self, decision: TtlDecision) {
-        use std::sync::atomic::Ordering;
-        match decision {
-            TtlDecision::Authored(ttl) => {
-                self.authored.fetch_add(1, Ordering::Relaxed);
-                if let Ok(mut slot) = self.last_authored.lock() {
-                    *slot = Some(ttl.to_string());
-                }
-            }
-            TtlDecision::ProviderDefault => {
-                self.provider_default.fetch_add(1, Ordering::Relaxed);
-            }
-            TtlDecision::Inherit => {
-                self.inherited.fetch_add(1, Ordering::Relaxed);
-            }
-            TtlDecision::Rejected(reason) => {
-                self.rejected.fetch_add(1, Ordering::Relaxed);
-                if let Ok(mut slot) = self.last_rejected.lock() {
-                    *slot = Some(reason.to_string());
-                }
-            }
-        }
+    pub fn snapshot(&self) -> Value {
+        serde_json::json!({"policy":"request_markers","requests":self.0.load(std::sync::atomic::Ordering::Relaxed)})
     }
-
-    pub fn last_rejected(&self) -> Option<String> {
-        self.last_rejected.lock().ok().and_then(|slot| slot.clone())
-    }
-
-    pub fn last_authored(&self) -> Option<String> {
-        self.last_authored.lock().ok().and_then(|slot| slot.clone())
+    fn record(&self) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
-
-/// Everything the lane's transform and its compaction-hook endpoint share.
+pub(crate) struct RuntimeSession {
+    pub reference: String,
+    pub session: Arc<Session>,
+    pub provider: Arc<RoleClient>,
+    pub binding: Mutex<Binding>,
+    pub turn: Arc<tokio::sync::Mutex<()>>,
+    pub ready: tokio::sync::Notify,
+    pub bus_gate: tokio::sync::Mutex<()>,
+}
 pub(crate) struct LaneInner {
-    transport: Arc<dyn StepTransport>,
+    transport: Arc<dyn Transport>,
     module_id: String,
+    bus: Arc<dyn Bus>,
     mids: Arc<MidStore>,
     ledger: Arc<StepLedger>,
+    tags: TagLedger,
     provider_contexts: ProviderContexts,
     journal: CutJournal,
     usage_store: UsageStore,
     commands: CommandIntegration,
-    descent: Option<(CompactionObservations, Arc<DescentEdgeStore>)>,
-    /// The operator-selected Claude Code capability bundle (generations, epochs, caps).
-    /// At attach it must equal what both the step-transform and compaction roles
-    /// describe; the gateway never substitutes its own values.
-    expected_bundle: ClaudeCodeCapabilities,
+    descent: Mutex<Option<(CompactionObservations, Arc<DescentEdgeStore>)>>,
     budgets: Budgets,
-    /// One declared and set-up role client per lineage. A client is never shared
-    /// between lineages: its frozen plan and setup belong to one conversation.
-    clients: Mutex<HashMap<String, Arc<tokio::sync::Mutex<StepClient>>>>,
-    reduce_queue: reduce_delivery::Queue,
+    sessions: Mutex<HashMap<String, Arc<RuntimeSession>>>,
     deadline_stats: Arc<DeadlineStats>,
     ttl_stats: Arc<TtlStats>,
     step_stats: Arc<StepStats>,
     message_cache: Mutex<message_cache::MessageCache>,
-    /// Bind verification to the exact immutable bytes, not just a mutable stored digest.
-    verified_served: Arc<Mutex<VerifiedServedCache>>,
 }
-
-struct VerifiedServed {
-    bytes: Arc<serde_json::value::RawValue>,
-    digest: String,
-    last_used: u64,
-}
-
-// Long-lived gateways serve many sessions; bound retained message payloads so replay
-// verification cannot keep their entire histories resident for the process lifetime.
-const MAX_VERIFIED_SERVED_BYTES: usize = 256 * 1024 * 1024;
-
-struct VerifiedServedCache {
-    entries: HashMap<String, VerifiedServed>,
-    recency: BTreeMap<u64, String>,
-    next_use: u64,
-    bytes: usize,
-    max_bytes: usize,
-}
-
-impl Default for VerifiedServedCache {
-    fn default() -> Self {
-        Self {
-            entries: HashMap::new(),
-            recency: BTreeMap::new(),
-            next_use: 0,
-            bytes: 0,
-            max_bytes: MAX_VERIFIED_SERVED_BYTES,
-        }
-    }
-}
-
-impl VerifiedServedCache {
-    fn clear(&mut self) {
-        self.entries.clear();
-        self.recency.clear();
-        self.bytes = 0;
-        self.next_use = 0;
-    }
-
-    fn next_use(&mut self) -> u64 {
-        if self.next_use == u64::MAX {
-            self.clear();
-        }
-        let next = self.next_use;
-        self.next_use += 1;
-        next
-    }
-
-    fn contains_key(&self, mid: &str) -> bool {
-        self.entries.contains_key(mid)
-    }
-
-    fn get(&mut self, mid: &str) -> Option<&VerifiedServed> {
-        if !self.contains_key(mid) {
-            return None;
-        }
-        let next = self.next_use();
-        let entry = self.entries.get_mut(mid)?;
-        self.recency.remove(&entry.last_used);
-        entry.last_used = next;
-        self.recency.insert(next, mid.to_owned());
-        Some(entry)
-    }
-
-    fn insert(&mut self, mid: String, mut verified: VerifiedServed) {
-        let size = verified.bytes.get().len();
-        if size > self.max_bytes {
-            return;
-        }
-        verified.last_used = self.next_use();
-        if let Some(previous) = self.entries.remove(&mid) {
-            self.recency.remove(&previous.last_used);
-            self.bytes -= previous.bytes.get().len();
-        }
-        // A miss only repeats verification, so evict cold payloads instead of growing
-        // memory or discarding the frequently replayed part of other sessions.
-        while self.bytes + size > self.max_bytes {
-            let (_, oldest) = self.recency.pop_first().expect("nonempty served cache");
-            let previous = self.entries.remove(&oldest).expect("cached served MID");
-            self.bytes -= previous.bytes.get().len();
-        }
-        self.bytes += size;
-        self.recency.insert(verified.last_used, mid.clone());
-        self.entries.insert(mid, verified);
-    }
-}
-
-impl std::ops::Index<&String> for VerifiedServedCache {
-    type Output = VerifiedServed;
-
-    fn index(&self, mid: &String) -> &Self::Output {
-        &self.entries[mid]
-    }
-}
-
-/// The lane as installed in the proxy's transform pipeline.
-#[cfg_attr(feature = "replay-harness", derive(Clone))]
+#[derive(Clone)]
 pub struct StepLane {
     inner: Arc<LaneInner>,
 }
-
 pub struct StepLaneConfig {
-    pub reduce_stats: Arc<thalamus_core::ReduceStats>,
-    pub transport: Arc<dyn StepTransport>,
+    pub transport: Arc<dyn Transport>,
+    pub bus: Arc<dyn Bus>,
     pub module_id: String,
     pub mids: Arc<MidStore>,
     pub usage_store: UsageStore,
     pub commands: CommandIntegration,
-    pub expected_bundle: ClaudeCodeCapabilities,
     pub budgets: Budgets,
 }
 
+impl LaneInner {
+    fn runtime(&self, reference: &str, binding: Binding) -> Result<Arc<RuntimeSession>, String> {
+        let mut sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| "session registry poisoned")?;
+        if let Some(session) = sessions.get(reference) {
+            return Ok(session.clone());
+        }
+        if binding.provider != self.module_id {
+            return Err("compaction_provider_changed: start a new native session".into());
+        }
+        if Session::bindings(&self.mids.shared_store())
+            .map_err(|e| e.to_string())?
+            .iter()
+            .any(|(key, old)| key == reference && old.provider != binding.provider)
+        {
+            return Err("compaction_provider_changed: start a new native session".into());
+        }
+        let session = Arc::new(
+            Session::open(self.mids.shared_store(), reference).map_err(|e| e.to_string())?,
+        );
+        let provider = Arc::new(RoleClient::new(
+            self.transport.clone(),
+            self.module_id.clone(),
+            binding.project.clone(),
+            binding.session.clone(),
+        ));
+        let runtime = Arc::new(RuntimeSession {
+            reference: reference.into(),
+            session,
+            provider,
+            binding: Mutex::new(binding),
+            turn: Arc::new(tokio::sync::Mutex::new(())),
+            ready: tokio::sync::Notify::new(),
+            bus_gate: tokio::sync::Mutex::new(()),
+        });
+        sessions.insert(reference.into(), runtime.clone());
+        Ok(runtime)
+    }
+    fn stored_runtime(&self, reference: &str) -> Result<Option<Arc<RuntimeSession>>, String> {
+        if let Some(runtime) = self
+            .sessions
+            .lock()
+            .map_err(|_| "session registry poisoned")?
+            .get(reference)
+        {
+            return Ok(Some(runtime.clone()));
+        }
+        let binding = Session::bindings(&self.mids.shared_store())
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|(key, _)| key == reference);
+        binding
+            .map(|(_, binding)| self.runtime(reference, binding))
+            .transpose()
+    }
+}
 impl StepLane {
     #[cfg(feature = "replay-harness")]
-    pub async fn replay_mc_session_status(
+    pub(crate) fn replay_session_status(
         &self,
-        lineage_id: &str,
+        lineage: &str,
     ) -> Result<(String, Vec<u8>), crate::ManagementError> {
-        let client = self
-            .inner
-            .clients
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(lineage_id)
-            .cloned()
+        let bindings = Session::bindings(&self.inner.mids.shared_store()).map_err(|error| {
+            crate::ManagementError {
+                code: "store_unavailable",
+                message: error.to_string(),
+            }
+        })?;
+        let (reference, binding) = bindings
+            .into_iter()
+            .find(|(_, binding)| binding.scope.lineage_id() == lineage)
             .ok_or_else(|| crate::ManagementError {
                 code: "lineage_unknown",
-                message: "lineage has no cached step client".into(),
+                message: "no async session owns this lineage".into(),
             })?;
-        let reply = client.lock().await.replay_session_status().await;
-        reply.map_err(|error| crate::ManagementError {
-            code: "mc_unavailable",
-            message: error.to_string(),
-        })
+        let high_water =
+            self.inner
+                .tags
+                .high_water(&reference)
+                .map_err(|error| crate::ManagementError {
+                    code: "store_unavailable",
+                    message: error.to_string(),
+                })?;
+        let bytes=serde_json::to_vec(&serde_json::json!({"admission_tags":{"enabled":true,"reason":"enabled"},"tag_high_water":high_water})).map_err(|error|crate::ManagementError{code:"store_unavailable",message:error.to_string()})?;
+        Ok((binding.session, bytes))
     }
-
-    /// Open the step ledger and cut journal on the MID store's leased handle, so all
-    /// conversation state lives in one database under one writer lease.
+    pub async fn recover_startup(&self) -> Result<(), String> {
+        let bindings =
+            Session::bindings(&self.inner.mids.shared_store()).map_err(|e| e.to_string())?;
+        for (reference, binding) in bindings {
+            let runtime = self.inner.runtime(&reference, binding)?;
+            let _turn = runtime.turn.lock().await;
+            turn::recover_state_loss(&self.inner, &runtime).await?;
+        }
+        Ok(())
+    }
     pub fn new(config: StepLaneConfig) -> Result<Self, String> {
-        #[cfg(feature = "replay-harness")]
-        crate::step_contract::hook_tee::init();
         let shared = config.mids.shared_store();
-        let ledger = StepLedger::from_shared(Arc::clone(&shared)).map_err(|e| e.to_string())?;
-        let provider_contexts =
-            ProviderContexts::from_shared(Arc::clone(&shared)).map_err(|e| e.to_string())?;
-        let journal = CutJournal::from_shared(shared)?;
-        let verified_served = Arc::new(Mutex::new(VerifiedServedCache::default()));
-        let step_stats = Arc::new(StepStats::with_served_cache(Arc::clone(&verified_served)));
-        Ok(Self {
-            inner: Arc::new(LaneInner {
-                transport: config.transport,
-                module_id: config.module_id,
-                mids: config.mids,
-                ledger: Arc::new(ledger),
-                provider_contexts,
-                journal,
-                usage_store: config.usage_store,
-                commands: config.commands,
-                descent: None,
-                expected_bundle: config.expected_bundle,
-                budgets: config.budgets,
-                clients: Mutex::new(HashMap::new()),
-                reduce_queue: reduce_delivery::Queue::new(config.reduce_stats),
-                deadline_stats: Arc::new(DeadlineStats::default()),
-                ttl_stats: Arc::new(TtlStats::default()),
-                step_stats,
-                message_cache: Mutex::new(message_cache::MessageCache::default()),
-                verified_served,
-            }),
-        })
+        for (namespace, migrations) in [
+            (async_compaction::NAMESPACE, async_compaction::MIGRATIONS),
+            (
+                thalamus_runner_core::compaction::store::NAMESPACE,
+                thalamus_runner_core::compaction::store::MIGRATIONS,
+            ),
+        ] {
+            if shared
+                .migrate(namespace, migrations)
+                .map_err(|e| e.to_string())?
+                .store_ahead()
+            {
+                return Err(format!("{namespace} schema is ahead of this binary"));
+            }
+        }
+        let inner = Arc::new(LaneInner {
+            transport: config.transport,
+            module_id: config.module_id,
+            bus: config.bus,
+            ledger: Arc::new(StepLedger::from_shared(shared.clone()).map_err(|e| e.to_string())?),
+            tags: TagLedger::from_shared(shared.clone()).map_err(|e| e.to_string())?,
+            provider_contexts: ProviderContexts::from_shared(shared.clone())
+                .map_err(|e| e.to_string())?,
+            journal: CutJournal::from_shared(shared)?,
+            mids: config.mids,
+            usage_store: config.usage_store,
+            commands: config.commands,
+            descent: Mutex::new(None),
+            budgets: config.budgets,
+            sessions: Mutex::new(HashMap::new()),
+            deadline_stats: Arc::default(),
+            ttl_stats: Arc::default(),
+            step_stats: Arc::default(),
+            message_cache: Mutex::default(),
+        });
+        tokio::spawn(bus_worker(Arc::downgrade(&inner)));
+        Ok(Self { inner })
     }
-
-    /// Record which conversation keys replaced earlier ones for local diagnosis.
-    /// This log does not authorize provider history inheritance: only source
-    /// messages retained byte-identically at the same ordinals can be inherited.
     pub fn with_descent(
-        mut self,
+        self,
         observations: CompactionObservations,
         edges: Arc<DescentEdgeStore>,
     ) -> Self {
-        if let Some(inner) = Arc::get_mut(&mut self.inner) {
-            inner.descent = Some((observations, edges));
-        }
+        *self.inner.descent.lock().unwrap_or_else(|e| e.into_inner()) = Some((observations, edges));
         self
     }
-
     pub fn deadline_stats(&self) -> Arc<DeadlineStats> {
-        Arc::clone(&self.inner.deadline_stats)
+        self.inner.deadline_stats.clone()
     }
-
     pub fn ttl_stats(&self) -> Arc<TtlStats> {
-        Arc::clone(&self.inner.ttl_stats)
+        self.inner.ttl_stats.clone()
+    }
+    pub fn step_stats(&self) -> Arc<StepStats> {
+        self.inner.step_stats.clone()
     }
 
-    pub fn step_stats(&self) -> Arc<StepStats> {
-        Arc::clone(&self.inner.step_stats)
+    /// `runner_state_lost` resets view state and moves source history to a new
+    /// lineage with all requests for this session stopped. Restore detection and
+    /// proven floors come from the store high-water sidecar wired at startup;
+    /// until that wiring is installed, no production caller invokes this method.
+    /// The tag floor must cover values absent from the restored database too.
+    /// An ordinary process restart never implies lost state.
+    pub async fn runner_state_lost(
+        &self,
+        reference: &str,
+        floors: async_compaction::RecoveryFloors,
+    ) -> Result<(), String> {
+        let runtime = self
+            .inner
+            .stored_runtime(reference)?
+            .ok_or("unknown async session")?;
+        let _gate = runtime.turn.lock().await;
+        turn::state_lost(&self.inner, &runtime, floors).await
     }
 }
-
 #[async_trait]
 impl Transform for StepLane {
     async fn apply(&self, input: &TransformInput) -> TransformResult {
         turn::apply(&self.inner, input).await
     }
-
     fn compaction_cut(&self) -> Option<Arc<dyn CutEndpoint>> {
-        Some(Arc::new(CutHandler(Arc::clone(&self.inner))))
+        Some(Arc::new(CutHandler(self.inner.clone())))
+    }
+    fn owns_guidance(&self) -> bool {
+        true
     }
 }
-
 struct CutHandler(Arc<LaneInner>);
-
 #[async_trait]
 impl CutEndpoint for CutHandler {
     async fn cut(&self, request: CutRequest) -> CutResponse {
         cut::cut(&self.0, request).await
     }
 }
-
-/// Map a role failure to the proxy's outcome. Only Magic Context's terminal
-/// `protected_tool_results_over_limit` refusal reaches the user as a 400; everything else, including other terminal
-/// codes, is a retryable refusal. None of these forwards the client's own request.
-pub(crate) fn failure_outcome(stage: &str, failure: Failure) -> TransformOutcome {
-    match failure {
-        Failure::Terminal { code, message } if code == "protected_tool_results_over_limit" => {
-            TransformOutcome::PeerRefused { code, message }
-        }
-        Failure::Terminal { code, message } | Failure::Unavailable { code, message } => {
-            TransformOutcome::Unavailable(format!("{stage}: {code}: {message}"))
-        }
-        Failure::Refused { code, message, .. } => {
-            TransformOutcome::RawOnlyFence(format!("{stage}: {code}: {message}"))
-        }
-    }
-}
-
 pub(crate) fn refusal(
     outcome: TransformOutcome,
     key: Option<String>,
@@ -444,10 +328,108 @@ pub(crate) fn refusal(
         response_reduce_sink: None,
     }
 }
-
 pub(crate) fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+async fn bus_worker(weak: Weak<LaneInner>) {
+    loop {
+        let Some(lane) = weak.upgrade() else {
+            return;
+        };
+        let runtimes: Vec<_> = lane
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        for runtime in runtimes {
+            let _bus = runtime.bus_gate.lock().await;
+            if runtime
+                .session
+                .pending_state_loss()
+                .map_or(true, |pending| pending.is_some())
+                || runtime
+                    .session
+                    .pending_branch()
+                    .map_or(true, |pending| pending.is_some())
+            {
+                continue;
+            }
+            let _ = runtime.session.publish_pending(lane.bus.as_ref()).await;
+        }
+        if let Ok(Some(delivery)) = lane.bus.receive().await {
+            if let Ok(ready) =
+                async_compaction::contract::notice::ViewReady::from_headers(&delivery.headers)
+            {
+                match lane.stored_runtime(&ready.session_ref) {
+                    Ok(Some(runtime)) => {
+                        if let Err(error) = consume_ready(&lane, &runtime, &delivery).await {
+                            tracing::warn!(reason=%error,"view-ready intake failed; left for redelivery");
+                        }
+                    }
+                    Ok(None) => {
+                        let _ = lane.bus.ack(&delivery.receipt).await;
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error,"view-ready registry read failed; left for redelivery")
+                    }
+                }
+            } else {
+                let _ = lane.bus.ack(&delivery.receipt).await;
+            }
+        }
+        drop(lane);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+async fn consume_ready(
+    lane: &LaneInner,
+    runtime: &RuntimeSession,
+    delivery: &async_compaction::bus::Delivery,
+) -> Result<(), String> {
+    let _bus = runtime.bus_gate.lock().await;
+    if runtime
+        .session
+        .pending_state_loss()
+        .map_err(|e| e.to_string())?
+        .is_some()
+    {
+        return Err("runner state-loss recovery pending".into());
+    }
+    if runtime
+        .session
+        .pending_branch()
+        .map_err(|e| e.to_string())?
+        .is_some()
+    {
+        return Err("runner branch recovery pending".into());
+    }
+    let binding = runtime
+        .binding
+        .lock()
+        .map_err(|_| "session binding poisoned")?
+        .clone();
+    let sources = lane
+        .ledger
+        .snapshot_sources(&binding.scope)
+        .map_err(|e| e.to_string())?;
+    let transcript = async_compaction::model::transcript(&sources).map_err(|e| e.to_string())?;
+    runtime
+        .session
+        .consume(
+            delivery,
+            runtime.provider.as_ref(),
+            lane.bus.as_ref(),
+            &binding.scope.lineage_id(),
+            &transcript,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    runtime.ready.notify_one();
+    Ok(())
 }

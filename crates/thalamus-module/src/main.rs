@@ -21,9 +21,6 @@
 //! Configuration is env-driven (a config-file layer lands later):
 //!   AIPROXY_LISTEN       listen spec (bare port or host:port), default 127.0.0.1:8378
 //!   AIPROXY_CAPTURE_DIR  request/response dump dir; capture disabled when unset
-//!   AIPROXY_CC_STEP_BUNDLE  path to the operator-selected Claude Code step capability
-//!                        bundle (JSON). Without it the step lane cannot attach and
-//!                        managed turns are refused.
 //!   AIPROXY_STATE_DIR    dir for the durable failure-state file. Defaults to
 //!                        <data-home>/cortexkit/<module id>/aiproxy-state, which is
 //!                        the path a deployed gateway uses, so a harness that spawns
@@ -53,41 +50,33 @@ use serde_json::json;
 use subc_client_rs::{CallError, ConsumerOptions, SubcConsumer};
 use thalamus_core::DecisionLog;
 use thalamus_core::{
-    build_upstream_client,
-    compaction_observation::CompactionObservations,
-    descent_edge::DescentEdgeStore,
-    empty_guidance_slot, empty_pipeline_slot, empty_reduce_sink_slot, parse_listen_addr,
-    proxy::{GuidanceSlot, ProxyState, ReduceSinkSlot},
-    run_listener, CaptureSink, CommandStoreError, DeferredCommandStore, EnqueueCommand,
-    FailureSink, GuidanceProvider, IngressAllocator, InstanceMap, LineageCohort, MidLatencyStats,
-    MidStore, PipelineSlot, ReduceSink, ReduceStats, ResponseObservationStore, ToolUseResolution,
-    TransformPipeline, TransformStats, UnresolvedReason, Upstream, UsageStore,
-    MAX_REQUEST_SEQUENCE,
+    build_upstream_client, compaction_observation::CompactionObservations,
+    descent_edge::DescentEdgeStore, empty_guidance_slot, empty_pipeline_slot,
+    empty_reduce_sink_slot, parse_listen_addr, proxy::ProxyState, run_listener, CaptureSink,
+    CommandStoreError, DeferredCommandStore, EnqueueCommand, FailureSink, IngressAllocator,
+    InstanceMap, LineageCohort, MidLatencyStats, MidStore, PipelineSlot, ReduceStats,
+    ResponseObservationStore, ToolUseResolution, TransformPipeline, TransformStats,
+    UnresolvedReason, Upstream, UsageStore, MAX_REQUEST_SEQUENCE,
 };
 
 pub mod async_compaction;
 mod attach_check;
 mod cc_step_codec;
-mod cc_step_lane;
+pub mod cc_step_lane;
 mod ck_map;
 mod command_client;
 mod engram_catalog;
 #[cfg(test)]
 mod gateway_tests;
-mod guidance_client;
-mod reduce_client;
 mod runner_read;
-mod step_contract;
 // Credential clients install only with explicit opt-in. The daemon must identify
 // the launch-management caller as reserved:thalamus-harness; a request-body caller
 // name is not authority. This check works even without a Magic Context transform.
 #[allow(dead_code)]
 mod upstream_credential;
 use attach_check::AttachCheck;
-use cc_step_lane::{CommandIntegration, DeadlineStats, StepLane, HARNESS_CLAUDE_CODE};
+use cc_step_lane::{CommandIntegration, DeadlineStats, StepLane};
 use command_client::spawn_command_worker;
-use guidance_client::{GuidanceCache, GuidanceSmoke};
-use reduce_client::{spawn_reduce_sink, ReduceEnqueueSink};
 use subc_client_rs::CallOptions;
 use subc_protocol::{
     manifest::{
@@ -402,9 +391,6 @@ struct ModuleConfig {
     module_id: String,
     listen: String,
     capture_dir: Option<PathBuf>,
-    /// The operator-selected Claude Code capability bundle, compared with Magic
-    /// Context's role descriptions at attach.
-    step_bundle: Option<PathBuf>,
     state_dir: PathBuf,
     upstream_override: Option<String>,
     /// The module id of the compaction transform to route to (a ToolProvider,
@@ -430,9 +416,6 @@ impl ModuleConfig {
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_LISTEN.to_string());
         let capture_dir = std::env::var_os("AIPROXY_CAPTURE_DIR")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from);
-        let step_bundle = std::env::var_os("AIPROXY_CC_STEP_BUNDLE")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
         let state_dir = std::env::var_os("AIPROXY_STATE_DIR")
@@ -476,7 +459,6 @@ impl ModuleConfig {
             module_id,
             listen,
             capture_dir,
-            step_bundle,
             state_dir,
             upstream_override,
             transform_target,
@@ -692,8 +674,7 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
         transform_configured: config.transform_target.is_some(),
         value_leg: Mutex::new(None),
         value_leg_detail: Mutex::new(None),
-        attach_epoch_check: Mutex::new(None),
-        guidance_smoke: Mutex::new(None),
+        attach_check: Mutex::new(None),
         storage: Mutex::new(None),
         store_guard: Mutex::new(None),
         runner_read: Mutex::new(None),
@@ -710,7 +691,6 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
         transcript_reads_before_compaction: Arc::clone(&transcript_reads_before_compaction),
         transcript_reads_after_compaction: Arc::clone(&transcript_reads_after_compaction),
         context_1m_seen: Arc::clone(&context_1m_seen),
-        reduce_stats: Arc::clone(&reduce_stats),
         ingress_allocator: Arc::clone(&ingress_allocator),
         command_id_counter: AtomicU64::new(0),
         command_store: Mutex::new(None),
@@ -737,8 +717,6 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
         Arc::clone(&status),
         &failure,
         &pipeline_slot,
-        &guidance_slot,
-        &reduce_sink_slot,
         usage_store.clone(),
         response_observations,
         compaction_observations,
@@ -791,12 +769,9 @@ enum ValueLeg {
     /// The transform consumer connection (or its mid-store handle) could not be stood
     /// up — the route to magic-context is not established.
     ConsumerConnectFailed,
-    /// The attach-time epoch check found a STRUCTURAL mismatch (magic-context speaks a
-    /// render format this build cannot reason about) → transform deliberately disabled.
-    AttachEpochMismatch,
-    /// No usable operator-selected Claude Code step bundle, so the step lane cannot
-    /// compare Magic Context's role descriptions and is not installed.
-    StepBundleInvalid,
+    /// Discovery answered with incompatible operations or serializer profile.
+    /// Managed turns remain refused rather than crossing an unknown wire schema.
+    AttachIncompatible,
 }
 
 /// A transform-install failure carrying its value-leg CLASS, so the caller records the
@@ -810,9 +785,9 @@ struct InstallFailure {
 impl InstallFailure {
     fn structural_attach(reason: &str, check: AttachCheck) -> Self {
         Self {
-            leg: ValueLeg::AttachEpochMismatch,
+            leg: ValueLeg::AttachIncompatible,
             message: format!(
-                "attach epoch check structural mismatch (transform disabled): {reason}"
+                "attach protocol/profile check structural mismatch (transform disabled): {reason}"
             ),
             attach_check: Some(check),
         }
@@ -835,8 +810,7 @@ impl ValueLeg {
             ValueLeg::Installed => "installed",
             ValueLeg::StoreBootFailed => "store_boot_failed",
             ValueLeg::ConsumerConnectFailed => "consumer_connect_failed",
-            ValueLeg::AttachEpochMismatch => "attach_epoch_mismatch",
-            ValueLeg::StepBundleInvalid => "step_bundle_invalid",
+            ValueLeg::AttachIncompatible => "attach_incompatible",
         }
     }
 }
@@ -928,7 +902,7 @@ struct StatusView {
     /// missing pipeline is NOT degraded.
     transform_configured: bool,
     /// The value-leg (transform plane) liveness, set when the install path resolves
-    /// and disabled if a deferred epoch check later finds structural incompatibility.
+    /// and disabled if a deferred discovery check later finds structural incompatibility.
     /// `Installed` when the pipeline is live; a non-`Installed` value (with a transform
     /// configured) is a DEGRADED condition surfaced with its class token, so a silently
     /// off value leg (store boot fail, consumer connect fail, structural attach mismatch)
@@ -939,14 +913,13 @@ struct StatusView {
     /// underlying error message), or empty. Kept separate from the token so the token
     /// stays a clean machine-keyable class.
     value_leg_detail: Mutex<Option<String>>,
-    /// Latest attach-epoch verdict, observation time, and background recheck count.
+    /// Latest attach admission verdict, observation time, and background recheck count.
     /// An unreachable startup probe is temporary: Magic Context may still be opening
     /// its store after a reboot. Rechecks replace it until the first answered verdict;
     /// after that this is a past observation, not continuous peer-health monitoring.
-    attach_epoch_check: Mutex<Option<(AttachCheck, u64, u64)>>,
+    attach_check: Mutex<Option<(AttachCheck, u64, u64)>>,
     /// Latest two-variant guidance check, observation time, and retry count.
     /// A failed check disables guidance append until a later check passes.
-    guidance_smoke: Mutex<Option<(GuidanceSmoke, u64, u64)>>,
     /// Filled after HELLO_ACK when the MID state store boot completes.
     storage: Mutex<Option<StoreBootReport>>,
     /// Holds the lease-owning store for the module lifetime, even without a transform.
@@ -981,7 +954,6 @@ struct StatusView {
     /// nominal-window denominator (the cue to derive its true ceiling from live data).
     context_1m_seen: Arc<AtomicU64>,
     /// End-to-end response-tee and Magic Context enqueue counters.
-    reduce_stats: Arc<ReduceStats>,
     ingress_allocator: Arc<IngressAllocator>,
     command_id_counter: AtomicU64,
     command_store: Mutex<Option<Arc<DeferredCommandStore>>>,
@@ -1024,52 +996,24 @@ impl StatusView {
         }
     }
 
-    fn set_attach_epoch_check(&self, check: AttachCheck) {
-        if let Ok(mut slot) = self.attach_epoch_check.lock() {
+    fn set_attach_check(&self, check: AttachCheck) {
+        if let Ok(mut slot) = self.attach_check.lock() {
             let rechecks = slot.as_ref().map_or(0, |(_, _, rechecks)| *rechecks);
             *slot = Some((check, now_ms_i64().max(0) as u64, rechecks));
         }
     }
 
     fn count_attach_recheck(&self) {
-        if let Ok(mut slot) = self.attach_epoch_check.lock() {
+        if let Ok(mut slot) = self.attach_check.lock() {
             if let Some((_, _, rechecks)) = slot.as_mut() {
                 *rechecks += 1;
             }
         }
     }
 
-    fn set_guidance_smoke(&self, check: GuidanceSmoke) {
-        let mut slot = self
-            .guidance_smoke
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let enabled = matches!(check, GuidanceSmoke::Pass);
-        let was_enabled = slot
-            .as_ref()
-            .map(|(check, _, _)| matches!(check, GuidanceSmoke::Pass));
-        let retries = slot.as_ref().map_or(0, |(_, _, retries)| *retries);
-        if was_enabled != Some(enabled) {
-            tracing::warn!(target: "thalamus.guidance", enabled, ?check,
-                "guidance append state changed; unavailable reduce surfaces are refused");
-        }
-        *slot = Some((check, now_ms_i64().max(0) as u64, retries));
-    }
-
-    fn count_guidance_retry(&self) {
-        if let Some((_, _, retries)) = self
-            .guidance_smoke
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_mut()
-        {
-            *retries += 1;
-        }
-    }
-
     fn record_install_failure(&self, failure: InstallFailure) {
         if let Some(check) = failure.attach_check {
-            self.set_attach_epoch_check(check);
+            self.set_attach_check(check);
         }
         if let Ok(mut sink) = self.failure.lock() {
             sink.fail(format!("transform install failed: {}", failure.message));
@@ -1081,44 +1025,24 @@ impl StatusView {
         if let Some(reason) = self.upstream_unavailable_reason {
             return (HealthStatus::Degraded, Some(reason.into()));
         }
-        // Failed context-management installation should not make supervision restart
-        // a responsive listener and cut off in-flight streams. Put the failure class
-        // first so fleet tooling can identify it without parsing the explanation.
         if self.transform_configured {
-            match self.value_leg.lock().ok().and_then(|g| *g) {
-                Some(ValueLeg::Installed) => {}
+            match self.value_leg.lock().ok().and_then(|slot| *slot) {
+                Some(ValueLeg::Installed) | None => {}
                 Some(off) => {
                     let detail = self
                         .value_leg_detail
                         .lock()
                         .ok()
-                        .and_then(|g| g.clone())
+                        .and_then(|slot| slot.clone())
                         .unwrap_or_default();
                     return (
                         HealthStatus::Degraded,
                         Some(format!("value leg off: {}{}", off.token(), detail)),
                     );
                 }
-                // Pre-install window (or a lock error): fall through to the store check.
-                None => {}
             }
         }
-        if self.transform_configured
-            && self
-                .guidance_smoke
-                .lock()
-                .ok()
-                .and_then(|g| g.clone())
-                .is_some_and(|(check, _, _)| matches!(check, GuidanceSmoke::Fail(_)))
-        {
-            return (
-                HealthStatus::Degraded,
-                Some("guidance off: smoke pending recovery".into()),
-            );
-        }
-        // No transform configured (raw passthrough is the whole contract), or the value
-        // leg is not yet resolved: a dead managed state store is still Degraded.
-        match self.storage.lock().ok().and_then(|g| g.clone()) {
+        match self.storage.lock().ok().and_then(|slot| slot.clone()) {
             Some(report) if !report.ok => (
                 HealthStatus::Degraded,
                 Some(
@@ -1127,22 +1051,7 @@ impl StatusView {
                         .unwrap_or_else(|| "state store unhealthy".into()),
                 ),
             ),
-            _ => {
-                let reduce = self.reduce_stats.snapshot();
-                if self.transform_configured
-                    && self.value_leg.lock().ok().and_then(|g| *g) == Some(ValueLeg::Installed)
-                    && reduce.tool_refused_now
-                {
-                    return (
-                        HealthStatus::Degraded,
-                        Some(format!(
-                            "reduce tool refused: the advertised ctx_reduce schema doesn't match the pinned shape; context reduction is off ({} refused turns)",
-                            reduce.tool_unauthorized
-                        )),
-                    );
-                }
-                (HealthStatus::Ok, None)
-            }
+            _ => (HealthStatus::Ok, None),
         }
     }
 
@@ -1167,7 +1076,6 @@ impl StatusView {
             .last_ok_at_ms
             .filter(|timestamp| *timestamp >= self.boot_started_at_ms);
         let storage = self.storage.lock().ok().and_then(|g| g.clone());
-        let reduce = self.reduce_stats.snapshot();
         let cc_step = self
             .step_stats
             .lock()
@@ -1214,15 +1122,14 @@ impl StatusView {
         // The first answered verdict ends probing. The timestamp therefore describes
         // an observation, while rechecks distinguishes an immediate answer from a
         // startup race that was resolved later (or is still being retried).
-        let attach_epoch_check = self
-            .attach_epoch_check
+        let attach_check = self
+            .attach_check
             .lock()
             .ok()
             .and_then(|check| check.clone())
             .map(|(check, observed_at_ms, rechecks)| {
                 let (status, detail) = match check {
                     AttachCheck::Ok => ("ok", None),
-                    AttachCheck::ValueSkew(detail) => ("value_skew", Some(detail)),
                     AttachCheck::Unreachable(detail) => ("unreachable", Some(detail)),
                     AttachCheck::Structural(detail) => ("structural", Some(detail)),
                 };
@@ -1232,14 +1139,6 @@ impl StatusView {
                     "observed_at_ms": observed_at_ms,
                     "rechecks": rechecks,
                 })
-            });
-        let guidance_smoke = self.guidance_smoke.lock().ok().and_then(|g| g.clone())
-            .map(|(check, observed_at_ms, retries)| {
-                let (enabled, detail) = match check {
-                    GuidanceSmoke::Pass => (true, None),
-                    GuidanceSmoke::Fail(reason) => (false, Some(reason)),
-                };
-                json!({"enabled": enabled, "detail": detail, "observed_at_ms": observed_at_ms, "retries": retries})
             });
         let management = self.management_callers();
         json!({
@@ -1300,8 +1199,8 @@ impl StatusView {
             "transform_installed": self.value_leg.lock().ok().and_then(|g| *g)
                 .map(|v| v == ValueLeg::Installed),
             "value_leg": self.value_leg.lock().ok().and_then(|g| *g).map(|v| v.token()),
-            "attach_epoch_check": attach_epoch_check,
-            "guidance_smoke": guidance_smoke,
+            "attach_check": attach_check,
+            "linked_role_packages": attach_check::LINKED_ROLE_PACKAGES.into_iter().collect::<std::collections::BTreeMap<_,_>>(),
             "transform": self.transform_stats.lock().ok().and_then(|g| g.clone()).map(|s| {
                 let (rewritten, passthrough, unavailable, raw_only_fence) = s.snapshot();
                 json!({
@@ -1334,20 +1233,7 @@ impl StatusView {
                     "emergency": emergency,
                 })
             }),
-            // What became of the compaction module's cache-lifetime policy. `rejected`
-            // is the one to watch: it means the module asked for a lifetime this gateway
-            // could not place, which leaves the leg on the harness's own policy -- the
-            // same observable state as a module that sent nothing at all.
-            "cache_ttl": self.ttl_stats.lock().ok().and_then(|g| g.clone()).map(|s| {
-                json!({
-                    "authored": s.authored.load(Ordering::Relaxed),
-                    "provider_default": s.provider_default.load(Ordering::Relaxed),
-                    "inherited": s.inherited.load(Ordering::Relaxed),
-                    "rejected": s.rejected.load(Ordering::Relaxed),
-                    "last_rejected": s.last_rejected(),
-                    "last_authored": s.last_authored(),
-                })
-            }),
+            "cache_ttl": self.ttl_stats.lock().ok().and_then(|slot|slot.clone()).map(|stats|stats.snapshot()),
             "subagent_parse_miss": self.subagent_parse_miss.load(Ordering::Relaxed),
             "compaction_seen": self.compaction_seen.load(Ordering::Relaxed),
             // Split rather than summed: a read after compaction is the model restoring
@@ -1363,26 +1249,6 @@ impl StatusView {
             },
             "context_1m_seen": self.context_1m_seen.load(Ordering::Relaxed),
             "ctx_commands": ctx_commands,
-            "ctx_reduce": {
-                "armed": reduce.armed,
-                "intercepted": reduce.intercepted,
-                "queued": reduce.queued,
-                "queue_dropped": reduce.queue_dropped,
-                "parse_failed": reduce.parse_failed,
-                "last_parse_error": self.reduce_stats.last_parse_error(),
-                "server_queued": reduce.server_queued,
-                "server_unknown": reduce.server_unknown,
-                "server_unknown_after_retry": reduce.server_unknown_after_retry,
-                "step_tags_acknowledged": reduce.step_tags_acknowledged,
-                "step_delivered": reduce.step_delivered,
-                "step_duplicate": reduce.step_duplicate,
-                "server_noop": reduce.server_noop,
-                "server_duplicate": reduce.server_duplicate,
-                "enqueue_failed": reduce.enqueue_failed,
-                "resolved": reduce.resolved,
-                "tool_unauthorized": reduce.tool_unauthorized,
-                "tool_refused_now": reduce.tool_refused_now,
-            },
         })
     }
 }
@@ -1421,8 +1287,6 @@ async fn module_loop<R>(
     status: Arc<StatusView>,
     failure: &Arc<Mutex<FailureSink>>,
     pipeline_slot: &PipelineSlot,
-    guidance_slot: &GuidanceSlot,
-    reduce_sink_slot: &ReduceSinkSlot,
     usage_store: Option<UsageStore>,
     response_observations: ResponseObservationStore,
     compaction_observations: CompactionObservations,
@@ -1508,7 +1372,6 @@ where
     }
     // Owned by this single module loop, so shutdown also cancels a deferred probe.
     let mut _attach_recheck = AttachRecheckTask(None);
-    let mut _guidance_recheck = AttachRecheckTask(None);
     if let (Some(mids), Some(commands), Some(target)) =
         (mid_store, command_store, config.transform_target.as_deref())
     {
@@ -1518,30 +1381,20 @@ where
             target,
             mids,
             usage_for_transform,
-            Arc::clone(&status.reduce_stats),
             PipelineCommandState {
                 commands,
                 response_observations: response_observations.clone(),
                 compaction_observations: compaction_observations.clone(),
             },
+            launch_nonce,
             #[cfg(feature = "replay-harness")]
             &status.replay_lane,
         )
         .await
         {
-            Ok((
-                pipeline,
-                deadline_stats,
-                ttl_stats,
-                step_stats,
-                guidance,
-                smoke,
-                reduce_sink,
-                attach,
-                consumer,
-            )) => {
-                status.set_attach_epoch_check(attach.clone());
-                // Record every attach-epoch result, including a clean match, so that empty
+            Ok((pipeline, deadline_stats, ttl_stats, step_stats, attach, consumer)) => {
+                status.set_attach_check(attach.clone());
+                // Record every attach admission result, including a clean match, so that empty
                 // output means the check did not run rather than the check agreeing.
                 // Recording only a mismatch collapses those two into the same silence, and
                 // a reader cannot separate them without another source. The healthy line is
@@ -1562,29 +1415,6 @@ where
                 if let Ok(mut slot) = status.deadline_stats.lock() {
                     *slot = Some(deadline_stats);
                 }
-                // Guidance and the response-effect sink are published before the pipeline.
-                // The pipeline slot is the activation commit for request handling.
-                if matches!(smoke, GuidanceSmoke::Pass) {
-                    *guidance_slot
-                        .write()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                        Some(Arc::clone(&guidance) as Arc<dyn GuidanceProvider>);
-                }
-                status.set_guidance_smoke(smoke.clone());
-                let retry_cache = Arc::clone(&guidance);
-                _guidance_recheck = spawn_guidance_recheck(
-                    &smoke,
-                    Arc::clone(&status),
-                    Arc::clone(guidance_slot),
-                    guidance as Arc<dyn GuidanceProvider>,
-                    move || {
-                        let cache = Arc::clone(&retry_cache);
-                        async move { run_guidance_smoke(&cache).await }
-                    },
-                );
-                if let Ok(mut slot) = reduce_sink_slot.write() {
-                    *slot = Some(reduce_sink as Arc<dyn ReduceSink>);
-                }
                 if let Ok(mut slot) = pipeline_slot.write() {
                     *slot = Some(Arc::new(pipeline));
                 }
@@ -1599,7 +1429,7 @@ where
                         let consumer = Arc::clone(&consumer);
                         let target = target.clone();
                         let probe_root = probe_root.clone();
-                        async move { fetch_and_classify_status(&consumer, &target, &probe_root).await }
+                        async move { fetch_and_classify_attach(&consumer, &target, &probe_root).await }
                     },
                 );
             }
@@ -1731,25 +1561,20 @@ fn now_ms_i64() -> i64 {
         .unwrap_or(0)
 }
 
-/// Open the consumer connection and build the transform pipeline for `target`. The
-/// supplied MID sidecar owns the module's leased SQLite handle.
 async fn install_pipeline(
     config: &ModuleConfig,
     target: &str,
     mids: Arc<MidStore>,
     usage_store: UsageStore,
-    reduce_stats: Arc<ReduceStats>,
     command_state: PipelineCommandState,
+    launch_nonce: Option<&subc_os::LaunchNonce>,
     #[cfg(feature = "replay-harness")] replay_lane: &Mutex<Option<StepLane>>,
 ) -> Result<
     (
         TransformPipeline,
         Arc<DeadlineStats>,
-        Arc<crate::cc_step_lane::TtlStats>,
-        Arc<crate::cc_step_lane::StepStats>,
-        Arc<GuidanceCache>,
-        GuidanceSmoke,
-        Arc<ReduceEnqueueSink>,
+        Arc<cc_step_lane::TtlStats>,
+        Arc<cc_step_lane::StepStats>,
         AttachCheck,
         Arc<SubcConsumer>,
     ),
@@ -1763,215 +1588,94 @@ async fn install_pipeline(
     let consumer = Arc::new(
         SubcConsumer::connect(&config.connection_file_path, ConsumerOptions::default())
             .await
-            .map_err(|e| InstallFailure {
+            .map_err(|error| InstallFailure {
                 leg: ValueLeg::ConsumerConnectFailed,
-                message: format!("consumer connect: {e}"),
+                message: format!("consumer connect: {error}"),
                 attach_check: None,
             })?,
     );
-    let command_wake = spawn_command_worker(
-        Arc::clone(&consumer),
-        target.to_string(),
-        Arc::clone(&commands),
-    );
-    // Attach-time compatibility check: read magic-context's `status` epochs and
-    // classify them against this build's pins. A STRUCTURAL response (an absent or
-    // unparseable required epoch) means the two binaries disagree on the render format,
-    // so the transform is not installed. A pure VALUE skew is surfaced but the transform
-    // still installs because magic-context self-folds the content transition. An
-    // UNREACHABLE status op proceeds with the check deferred: required transform calls
-    // refuse turns until the target becomes reachable, and the background recheck
-    // completes the check without requiring a gateway restart.
-    // The attach probe + guidance smoke bind throwaway sessions on the transform route.
-    // magic-context's route.open REJECTS a nonexistent project_root, so the probes bind
-    // to the module's state_dir (always present) rather than an empty path — an empty
-    // project_root makes route.open fail `invalid_project_root`, which would silently
-    // leave the epoch check deferred and guidance OFF. The real per-session guidance
-    // freeze uses the actual request's project_root and is unaffected.
-    let probe_root = config.state_dir.clone();
-    let attach = fetch_and_classify_status(&consumer, target, &probe_root).await;
-    match &attach {
-        // STRUCTURAL: magic-context answered but with a format this build cannot reason
-        // about (unparseable / incomplete epochs) — the binaries disagree on the
-        // vocabulary. Do not install the transform: transform_required refuses turns
-        // rather than forwarding unmanaged history.
-        AttachCheck::Structural(reason) => {
-            return Err(InstallFailure::structural_attach(reason, attach.clone()));
-        }
-        // UNREACHABLE: no terminal response was observed (magic-context not up yet /
-        // transport down) — the NORMAL boot condition under lazy route binding +
-        // supervision start-order skew, NOT an incompatibility. PROCEED (install the
-        // transform); if magic-context never comes up the transform's own calls refuse
-        // turns, and the deferred check disables the pipeline on incompatibility.
-        AttachCheck::Unreachable(reason) => {
-            tracing::info!(
-                target: "attach",
-                "status unreachable at boot (transform ENABLED, epoch check deferred): {reason}"
-            );
-        }
-        AttachCheck::Ok | AttachCheck::ValueSkew(_) => {}
+    let attach = fetch_and_classify_attach(&consumer, target, &config.state_dir).await;
+    if let AttachCheck::Structural(reason) = &attach {
+        return Err(InstallFailure::structural_attach(reason, attach.clone()));
     }
-    // One guidance cache, shared: the transform reads its frozen `g` member when it
-    // builds the render_config, and the proxy forward path reads the SAME frozen block
-    // to append. One request-local resolve supplies both, or the render identity and
-    // provider-bound bytes could disagree and bust the cache.
-    // The guidance cache binds every guidance.get to a STABLE existing root (the
-    // module's state_dir) rather than the wire request's transient project_root — see
-    // GuidanceCache::bind_root. magic-context confirmed guidance.get is purely
-    // (session_id, variant) keyed and a state_dir-rooted bind mints no durable state on
-    // its side.
-    let guidance_freezes = thalamus_core::guidance::GuidanceFreezes::from_shared(
-        mids.shared_store(),
-    )
-    .map_err(|error| InstallFailure {
-        leg: ValueLeg::StoreBootFailed,
-        message: format!("open guidance freeze store: {error:?}"),
-        attach_check: None,
-    })?;
-    let guidance_cache = Arc::new(GuidanceCache::new(
-        Arc::clone(&consumer),
-        target.to_string(),
-        HARNESS_CLAUDE_CODE,
-        config.state_dir.to_string_lossy().to_string(),
-        guidance_freezes,
-    ));
-    // Deploy-gate smoke: guidance append activates only when magic-context honors the
-    // `variant` field (the two variants differ) AND the reduce-less variant is coherent
-    // (contains neither `ctx_reduce` nor the section-sign `§` marker). On a smoke
-    // failure, neither the transform's guidance hash nor the provider-bound request
-    // may claim to carry guidance. The module loop retries the smoke; configured
-    // turns advertising ctx_reduce are refused until full guidance is usable.
-    let smoke = run_guidance_smoke(&guidance_cache).await;
-    let reduce_sink = spawn_reduce_sink(
-        Arc::clone(&consumer),
-        target.to_string(),
-        HARNESS_CLAUDE_CODE.to_string(),
-        config.state_dir.clone(),
-        Arc::clone(&reduce_stats),
-    );
-
-    // The transform reads token-pressure under the resolved conversation key, so it
-    // shares the same usage store the proxy records responses into. The proxy resolves
-    // one guidance hash-and-block pair and passes the hash through TransformInput.
-    // Descent reporting shares the module's leased handle, so a replacement and the
-    // record of it live in one database and one lease. A store that will not open leaves
-    // descent off entirely rather than half-armed: the far side then starts each replaced
-    // conversation fresh, which loses history but never carries it across a replacement
-    // nobody explained.
-    let descent_edges = match DescentEdgeStore::from_shared(mids.shared_store()) {
-        Ok(edges) => Some(Arc::new(edges)),
-        Err(error) => {
-            tracing::warn!(
-                target: "transform",
-                "descent edge store unavailable (lineage descent OFF, value leg intact): {error:?}"
-            );
-            None
-        }
-    };
-    // Messages sent into running Claude Code conversations wait in the same leased store,
-    // and the plugin collects them through the pipeline the cut endpoint is served from. A
-    // ledger that will not open leaves steering off: the steer endpoints then answer that
-    // it is not installed, and the transform runs as before.
-    let steer_ledger = match thalamus_core::SteerLedger::from_shared(mids.shared_store()) {
-        Ok(ledger) => Some(Arc::new(ledger)),
-        Err(error) => {
-            tracing::warn!(
-                target: "transform",
-                "steer ledger unavailable (steering OFF, value leg intact): {error:?}"
-            );
-            None
-        }
-    };
-    let expected_bundle = read_step_bundle(config).map_err(|message| InstallFailure {
-        leg: ValueLeg::StepBundleInvalid,
-        message,
+    let nonce = launch_nonce.ok_or_else(|| InstallFailure {
+        leg: ValueLeg::ConsumerConnectFailed,
+        message: "bus_credential_unavailable: managed launch nonce missing".into(),
         attach_check: Some(attach.clone()),
     })?;
-    let lane = StepLane::new(cc_step_lane::StepLaneConfig {
-        reduce_stats,
-        transport: Arc::clone(&consumer) as Arc<dyn step_contract::StepTransport>,
-        module_id: target.to_string(),
+    let bus = Arc::new(async_compaction::bus::LiveBus::new(
+        consumer.clone(),
+        config.state_dir.clone(),
+        nonce.value().into(),
+    ));
+    let wake = spawn_command_worker(consumer.clone(), target.into(), commands.clone());
+    let descent = match DescentEdgeStore::from_shared(mids.shared_store()) {
+        Ok(store) => Some(Arc::new(store)),
+        Err(error) => {
+            tracing::warn!(%error,"descent store unavailable; descent reporting remains disabled");
+            None
+        }
+    };
+    let steer = match thalamus_core::SteerLedger::from_shared(mids.shared_store()) {
+        Ok(store) => Some(Arc::new(store)),
+        Err(error) => {
+            tracing::warn!(%error,"steer store unavailable; steering remains disabled");
+            None
+        }
+    };
+    let mut lane = StepLane::new(cc_step_lane::StepLaneConfig {
+        transport: consumer.clone() as Arc<dyn async_compaction::provider::Transport>,
+        bus,
+        module_id: target.into(),
         mids,
         usage_store,
         commands: CommandIntegration {
             commands,
-            wake: command_wake,
+            wake,
             response_observations,
         },
-        expected_bundle,
         budgets: cc_step_lane::Budgets::default(),
     })
     .map_err(|message| InstallFailure {
         leg: ValueLeg::StoreBootFailed,
-        message: format!("open the step ledger: {message}"),
+        message,
         attach_check: Some(attach.clone()),
     })?;
-    let mut transform = lane;
-    if let Some(edges) = descent_edges {
-        transform = transform.with_descent(compaction_observations, edges);
+    if let Some(descent) = descent {
+        lane = lane.with_descent(compaction_observations, descent);
     }
-    // Capture the deadline-trip counters before boxing the transform behind
-    // `dyn Transform` (proxy.status surfaces them alongside the pipeline stats).
-    let deadline_stats = transform.deadline_stats();
-    let ttl_stats = transform.ttl_stats();
-    let step_stats = transform.step_stats();
+    lane.recover_startup()
+        .await
+        .map_err(|message| InstallFailure {
+            leg: ValueLeg::StoreBootFailed,
+            message,
+            attach_check: Some(attach.clone()),
+        })?;
+    let deadlines = lane.deadline_stats();
+    let ttl = lane.ttl_stats();
+    let stats = lane.step_stats();
     #[cfg(feature = "replay-harness")]
     {
-        *replay_lane.lock().unwrap() = Some(transform.clone());
+        *replay_lane.lock().unwrap_or_else(|e| e.into_inner()) = Some(lane.clone());
     }
-    let mut pipeline = TransformPipeline::new(Box::new(transform));
-    if let Some(ledger) = steer_ledger {
-        pipeline = pipeline.with_steer_ledger(ledger);
+    let mut pipeline = TransformPipeline::new(Box::new(lane));
+    if let Some(steer) = steer {
+        pipeline = pipeline.with_steer_ledger(steer);
     }
-    Ok((
-        pipeline,
-        deadline_stats,
-        ttl_stats,
-        step_stats,
-        guidance_cache,
-        smoke,
-        reduce_sink,
-        attach,
-        consumer,
-    ))
-}
-
-/// Read the operator-selected capability bundle named by `AIPROXY_CC_STEP_BUNDLE`.
-/// It is configuration, not a value this build invents: attachment compares the whole
-/// bundle with both role descriptions and refuses any difference.
-fn read_step_bundle(
-    config: &ModuleConfig,
-) -> Result<cortexkit_role_step_transform_provider::claude_code::ClaudeCodeCapabilities, String> {
-    let path = config
-        .step_bundle
-        .as_ref()
-        .ok_or("AIPROXY_CC_STEP_BUNDLE is not set; the step lane cannot attach")?;
-    let bytes = std::fs::read(path)
-        .map_err(|error| format!("read step bundle {}: {error}", path.display()))?;
-    let bundle: cortexkit_role_step_transform_provider::claude_code::ClaudeCodeCapabilities =
-        serde_json::from_slice(&bytes)
-            .map_err(|error| format!("parse step bundle {}: {error}", path.display()))?;
-    bundle
-        .validate()
-        .map_err(|error| format!("step bundle {}: invalid {}", path.display(), error.field))?;
-    Ok(bundle)
+    Ok((pipeline, deadlines, ttl, stats, attach, consumer))
 }
 
 fn log_attach_check(check: &AttachCheck) {
     match check {
-        AttachCheck::ValueSkew(diffs) => tracing::warn!(
-            target: "attach",
-            "epoch value-skew (transform ENABLED, rebuild due): {diffs}"
-        ),
-        AttachCheck::Ok => tracing::info!(
-            target: "attach",
-            "epoch check ok (profile={} tagger={} memory_render={} compartment_render={})",
-            attach_check::PROFILE_EPOCH,
-            attach_check::EXPECTED_TAGGER_EPOCH,
-            attach_check::MEMORY_RENDER_EPOCH,
-            attach_check::COMPARTMENT_RENDER_EPOCH,
-        ),
-        AttachCheck::Unreachable(_) | AttachCheck::Structural(_) => {}
+        AttachCheck::Ok => {
+            tracing::info!(target:"attach","async compaction profile and operations accepted")
+        }
+        AttachCheck::Unreachable(reason) => {
+            tracing::info!(target:"attach",%reason,"provider discovery deferred; session admission remains fail-closed")
+        }
+        AttachCheck::Structural(reason) => {
+            tracing::warn!(target:"attach",%reason,"incompatible compaction description; gateway pipeline disabled")
+        }
     }
 }
 
@@ -2025,7 +1729,7 @@ where
                     check.clone(),
                 ));
             } else {
-                status.set_attach_epoch_check(check.clone());
+                status.set_attach_check(check.clone());
                 log_attach_check(&check);
             }
             if !matches!(check, AttachCheck::Unreachable(_)) {
@@ -2040,63 +1744,6 @@ fn startup_recheck_delay(started: tokio::time::Instant) -> std::time::Duration {
         std::time::Duration::from_secs(5)
     } else {
         std::time::Duration::from_secs(30)
-    }
-}
-
-/// Retry the two-variant guidance check every 5 seconds for the first minute, then
-/// every 30 seconds, like the epoch check. The module loop owns and cancels the task.
-/// The smoke exposes no explicit terminal error code, so every failure is retried.
-/// Turns advertising ctx_reduce remain refused until usable guidance is published.
-fn spawn_guidance_recheck<F, Fut>(
-    initial: &GuidanceSmoke,
-    status: Arc<StatusView>,
-    guidance_slot: GuidanceSlot,
-    provider: Arc<dyn GuidanceProvider>,
-    mut fetch: F,
-) -> AttachRecheckTask
-where
-    F: FnMut() -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = GuidanceSmoke> + Send,
-{
-    if matches!(initial, GuidanceSmoke::Pass) {
-        return AttachRecheckTask(None);
-    }
-    AttachRecheckTask(Some(tokio::spawn(async move {
-        let started = tokio::time::Instant::now();
-        loop {
-            tokio::time::sleep(startup_recheck_delay(started)).await;
-            status.count_guidance_retry();
-            let check = fetch().await;
-            if matches!(check, GuidanceSmoke::Pass) {
-                *guidance_slot
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(provider);
-                status.set_guidance_smoke(check);
-                break;
-            }
-            status.set_guidance_smoke(check);
-        }
-    })))
-}
-
-/// Run the deploy-gate guidance smoke: fetch BOTH the `full` and `no_reduce` variants
-/// and classify them (the variants must differ; the reduce-less variant must contain
-/// neither `ctx_reduce` nor the section-sign `§` marker). A fetch failure on either
-/// variant keeps guidance off until a retry passes. Configured turns needing full
-/// guidance are refused meanwhile. Uses a fixed probe session — the content is profile-level, not
-/// session-specific.
-async fn run_guidance_smoke(guidance: &GuidanceCache) -> GuidanceSmoke {
-    // The smoke uses a fixed probe session and the cache's own stable bind_root (set at
-    // construction to state_dir), so it exercises the EXACT bind params the real freeze
-    // uses — making smoke-pass genuinely predictive of freeze-success.
-    let session = "thalamus-guidance-smoke";
-    let full = guidance.fetch_variant_raw(session, "full").await;
-    let no_reduce = guidance
-        .fetch_variant_raw(session, guidance_client::DEFAULT_VARIANT)
-        .await;
-    match (full, no_reduce) {
-        (Some(f), Some(nr)) => guidance_client::classify_guidance_smoke(&f, &nr),
-        _ => GuidanceSmoke::Fail("a guidance variant fetch failed".to_string()),
     }
 }
 
@@ -2151,61 +1798,61 @@ fn structural_attach_call_error(error: &CallError) -> Option<String> {
     }
 }
 
-/// Fetch magic-context's `status` op on the bound ToolProvider route and classify its
-/// epochs against this build's pins. A transport failure (magic-context not up yet) is
-/// UNREACHABLE (proceed, don't disable — the normal boot condition), distinct from a
-/// STRUCTURAL answer (magic-context replied with a format we cannot parse → disable).
-/// The probe is retried a bounded number of times so the epoch check still runs when
-/// magic-context is reachable-but-slow at boot, without blocking startup indefinitely.
-/// The bind identity is a compatibility probe, not a real conversation, so it uses a
-/// fixed sentinel session — the status op does not consult the binding.
-async fn fetch_and_classify_status(
+/// Discovery checks protocol operations and the native message schema before
+/// any session content is routed. An unavailable peer can recover through the
+/// bounded background recheck; an answered incompatible description fails closed.
+async fn fetch_and_classify_attach(
     consumer: &Arc<SubcConsumer>,
     target: &str,
     probe_root: &std::path::Path,
 ) -> AttachCheck {
-    const ATTACH_STATUS_RETRIES: usize = 5;
-    const ATTACH_STATUS_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
-    let body = match serde_json::to_vec(&json!({ "kind": "status" })) {
-        Ok(b) => b,
-        // An encode failure is a local bug, not a magic-context outage → structural.
-        Err(e) => return AttachCheck::Structural(format!("encode status request: {e}")),
+    let body = match serde_json::to_vec(&async_compaction::contract::OpRequest::new(
+        "role.describe",
+        json!({}),
+    )) {
+        Ok(body) => body,
+        Err(error) => return AttachCheck::Structural(format!("role.describe encoding: {error}")),
     };
-    let route_target = RouteTarget::ToolProvider {
-        module_id: target.to_string(),
+    let target = RouteTarget::ToolProvider {
+        module_id: target.into(),
     };
-    let mut last_err = String::new();
-    for attempt in 0..ATTACH_STATUS_RETRIES {
-        let identity = BindIdentity::new(
-            probe_root.to_path_buf(),
-            HARNESS_CLAUDE_CODE.to_string(),
-            "thalamus-attach-probe".to_string(),
-        );
+    let mut last = String::new();
+    for attempt in 0..5 {
+        let options = CallOptions {
+            timeout: std::time::Duration::from_secs(5),
+            role_versions: Some(
+                [
+                    ("compaction-provider".into(), "v1".into()),
+                    ("tool-provider".into(), "v1".into()),
+                ]
+                .into_iter()
+                .collect(),
+            ),
+            ..CallOptions::default()
+        };
         match consumer
             .call(
-                route_target.clone(),
-                identity,
+                target.clone(),
+                BindIdentity::new(probe_root, "runner", "thalamus-attach-probe"),
                 body.clone(),
-                CallOptions::default(),
+                options,
             )
             .await
         {
-            // magic-context ANSWERED → classify the epochs (Ok / ValueSkew / Structural).
-            Ok(resp) => return attach_check::classify_status(&resp),
-            Err(e) => {
-                if let Some(reason) = structural_attach_call_error(&e) {
+            Ok(bytes) => return attach_check::classify_describe(&bytes),
+            Err(error) => {
+                if let Some(reason) = structural_attach_call_error(&error) {
                     return AttachCheck::Structural(reason);
                 }
-                last_err = e.to_string();
-                if attempt + 1 < ATTACH_STATUS_RETRIES {
-                    tokio::time::sleep(ATTACH_STATUS_RETRY_DELAY).await;
+                last = error.to_string();
+                if attempt < 4 {
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                 }
             }
         }
     }
-    // Never answered within the retry budget → treat as not-up-yet, PROCEED.
     AttachCheck::Unreachable(format!(
-        "status op unreachable after {ATTACH_STATUS_RETRIES} attempts: {last_err}"
+        "role.describe unavailable after five attempts: {last}"
     ))
 }
 
@@ -2610,7 +2257,7 @@ async fn handle_status_request_with_principal(
 
     let result = match request.method.as_str() {
         #[cfg(feature = "replay-harness")]
-        "replay.mc_session_status" => {
+        "replay.session_status" => {
             let lineage_id = match request.params.get("lineage_id").and_then(|v| v.as_str()) {
                 Some(id) if !id.is_empty() => id,
                 _ => {
@@ -2621,20 +2268,20 @@ async fn handle_status_request_with_principal(
                         epoch,
                         corr,
                         "invalid_request",
-                        "replay.mc_session_status requires a string 'lineage_id' param",
+                        "replay.session_status requires a string 'lineage_id' param",
                     )
                     .await;
                 }
             };
             let lane = status.replay_lane.lock().unwrap().clone();
             let reply = match lane {
-                Some(lane) => lane.replay_mc_session_status(lineage_id).await,
+                Some(lane) => lane.replay_session_status(lineage_id),
                 None => Err(ManagementError {
                     code: "lineage_unknown",
                     message: "step lane is not installed".into(),
                 }),
             };
-            let (provider_session, mc) = match reply {
+            let (provider_session, runner) = match reply {
                 Ok(reply) => reply,
                 Err(error) => {
                     return send_route_error(
@@ -2649,11 +2296,11 @@ async fn handle_status_request_with_principal(
                     .await
                 }
             };
-            // Preserve MC's JSON bytes inside the envelope, including whitespace.
+            // Keep the runner-owned status separate from provider observations.
             let mut body = b"{\"provider_session\":".to_vec();
             body.extend(serde_json::to_vec(&provider_session).map_err(ModuleError::Json)?);
-            body.extend_from_slice(b",\"mc\":");
-            body.extend(mc);
+            body.extend_from_slice(b",\"runner\":");
+            body.extend(runner);
             body.push(b'}');
             let response = Frame::build_with_version(
                 ver,
@@ -3182,8 +2829,7 @@ mod tests {
             transform_configured: false,
             value_leg: Mutex::new(None),
             value_leg_detail: Mutex::new(None),
-            attach_epoch_check: Mutex::new(None),
-            guidance_smoke: Mutex::new(None),
+            attach_check: Mutex::new(None),
             storage: Mutex::new(storage),
             store_guard: Mutex::new(None),
             runner_read: Mutex::new(None),
@@ -3200,7 +2846,6 @@ mod tests {
             transcript_reads_before_compaction: Arc::new(AtomicU64::new(0)),
             transcript_reads_after_compaction: Arc::new(AtomicU64::new(0)),
             context_1m_seen: Arc::new(AtomicU64::new(0)),
-            reduce_stats: Arc::new(ReduceStats::default()),
             ingress_allocator: Arc::new(IngressAllocator::with_boot_id("test-boot")),
             command_id_counter: AtomicU64::new(0),
             command_store: Mutex::new(None),
@@ -3326,13 +2971,13 @@ mod tests {
 
     #[cfg(not(feature = "replay-harness"))]
     #[tokio::test]
-    async fn replay_mc_session_status_is_unknown_without_replay_feature() {
+    async fn replay_runner_session_status_is_unknown_without_replay_feature() {
         let status = Arc::new(status_with_storage(None));
         let reply = management_frame(
             &status,
             3,
             json!({
-                "method": "replay.mc_session_status", "params": {"lineage_id": "unknown"}
+                "method": "replay.session_status", "params": {"lineage_id": "unknown"}
             }),
         )
         .await;
@@ -3494,7 +3139,6 @@ mod tests {
             module_id: "thalamus".into(),
             listen: "127.0.0.1:0".into(),
             capture_dir: None,
-            step_bundle: None,
             state_dir,
             upstream_override: None,
             transform_target: None,
@@ -3868,13 +3512,13 @@ mod tests {
     #[test]
     fn health_degraded_when_value_leg_off_despite_store_ok() {
         // The transform plane can be off while durable state is healthy (for example,
-        // a consumer-connect failure or a structural attach-epoch mismatch), and
+        // a consumer-connect failure or a structural attach admission mismatch), and
         // the old health() reflected only the store → OK while the value leg was silently
         // dead. Now a configured-but-not-installed transform is Degraded with the class
         // token FIRST (machine-keyable), never Failing.
         for (leg, tok) in [
             (ValueLeg::ConsumerConnectFailed, "consumer_connect_failed"),
-            (ValueLeg::AttachEpochMismatch, "attach_epoch_mismatch"),
+            (ValueLeg::AttachIncompatible, "attach_incompatible"),
             (ValueLeg::StoreBootFailed, "store_boot_failed"),
         ] {
             let mut s = status_with_storage(Some(boot(true, None)));
@@ -3888,48 +3532,6 @@ mod tests {
                 "class token first, got {d:?}"
             );
         }
-    }
-
-    #[test]
-    fn health_degraded_when_reduce_tool_refused_and_recovers() {
-        use thalamus_core::tool_surface::{ReduceToolSurface, CTX_REDUCE_TOOL_NAME};
-        let mut s = status_with_storage(Some(boot(true, None)));
-        s.transform_configured = true;
-        s.set_value_leg(ValueLeg::Installed, None);
-        s.reduce_stats.record_tool_unauthorized();
-        let (status, detail) = s.health();
-        assert_eq!(status, HealthStatus::Degraded);
-        let detail = detail.unwrap();
-        assert!(detail.starts_with("reduce tool refused:"));
-        assert!(detail.contains("1 refused turns"));
-        assert_eq!(s.snapshot()["ctx_reduce"]["tool_refused_now"], true);
-        s.reduce_stats
-            .record_tool_surface(ReduceToolSurface::Authorized(CTX_REDUCE_TOOL_NAME));
-        assert_eq!(s.health(), (HealthStatus::Ok, None));
-        assert_eq!(s.snapshot()["ctx_reduce"]["tool_refused_now"], false);
-    }
-
-    #[test]
-    fn health_value_leg_off_wins_over_reduce_refusal() {
-        let mut s = status_with_storage(Some(boot(true, None)));
-        s.transform_configured = true;
-        s.set_value_leg(ValueLeg::ConsumerConnectFailed, None);
-        s.reduce_stats.record_tool_unauthorized();
-        let (status, detail) = s.health();
-        assert_eq!(status, HealthStatus::Degraded);
-        assert!(detail.unwrap().starts_with("value leg off:"));
-    }
-
-    #[test]
-    fn health_store_down_wins_over_reduce_refusal() {
-        let mut s = status_with_storage(Some(boot(false, Some("lease contended"))));
-        s.transform_configured = true;
-        s.set_value_leg(ValueLeg::Installed, None);
-        s.reduce_stats.record_tool_unauthorized();
-        assert_eq!(
-            s.health(),
-            (HealthStatus::Degraded, Some("lease contended".into()))
-        );
     }
 
     #[test]
@@ -4077,25 +3679,22 @@ mod tests {
     }
 
     #[test]
-    fn status_snapshot_exposes_attach_epoch_result() {
+    fn status_snapshot_exposes_attach_result() {
         let s = status_with_storage(Some(boot(true, None)));
-        s.set_attach_epoch_check(AttachCheck::Ok);
-        assert_eq!(s.snapshot()["attach_epoch_check"]["status"], "ok");
+        s.set_attach_check(AttachCheck::Ok);
+        assert_eq!(s.snapshot()["attach_check"]["status"], "ok");
 
-        s.set_attach_epoch_check(AttachCheck::ValueSkew("memory_render_epoch 1 != 2".into()));
+        s.set_attach_check(AttachCheck::Unreachable("provider offline".into()));
         let snapshot = s.snapshot();
-        assert_eq!(snapshot["attach_epoch_check"]["status"], "value_skew");
-        assert_eq!(
-            snapshot["attach_epoch_check"]["detail"],
-            "memory_render_epoch 1 != 2"
-        );
+        assert_eq!(snapshot["attach_check"]["status"], "unreachable");
+        assert_eq!(snapshot["attach_check"]["detail"], "provider offline");
 
-        s.set_attach_epoch_check(AttachCheck::Structural("missing compartment epoch".into()));
+        s.set_attach_check(AttachCheck::Structural("missing serializer profile".into()));
         let snapshot = s.snapshot();
-        assert_eq!(snapshot["attach_epoch_check"]["status"], "structural");
+        assert_eq!(snapshot["attach_check"]["status"], "structural");
         assert_eq!(
-            snapshot["attach_epoch_check"]["detail"],
-            "missing compartment epoch"
+            snapshot["attach_check"]["detail"],
+            "missing serializer profile"
         );
     }
 
@@ -4104,13 +3703,11 @@ mod tests {
     /// timestamp the field reads as a present-tense claim about state nobody is currently
     /// observing.
     #[test]
-    fn attach_epoch_result_reports_when_it_was_observed() {
+    fn attach_result_reports_when_it_was_observed() {
         let before = now_ms_i64().max(0) as u64;
         let s = status_with_storage(Some(boot(true, None)));
-        s.set_attach_epoch_check(AttachCheck::ValueSkew(
-            "profile_epoch mine=1 theirs=2".into(),
-        ));
-        let observed = s.snapshot()["attach_epoch_check"]["observed_at_ms"]
+        s.set_attach_check(AttachCheck::Structural("profile mismatch".into()));
+        let observed = s.snapshot()["attach_check"]["observed_at_ms"]
             .as_u64()
             .expect("the verdict must carry the moment it was taken");
         assert!(
@@ -4121,8 +3718,8 @@ mod tests {
         // A later verdict must carry its own moment rather than the first one's, or the
         // field would describe the wrong observation entirely.
         std::thread::sleep(std::time::Duration::from_millis(2));
-        s.set_attach_epoch_check(AttachCheck::Ok);
-        let second = s.snapshot()["attach_epoch_check"]["observed_at_ms"]
+        s.set_attach_check(AttachCheck::Ok);
+        let second = s.snapshot()["attach_check"]["observed_at_ms"]
             .as_u64()
             .expect("every verdict carries its own moment");
         assert!(
@@ -4135,7 +3732,7 @@ mod tests {
         let mut status = status_with_storage(Some(boot(true, None)));
         status.transform_configured = true;
         status.set_value_leg(ValueLeg::Installed, None);
-        status.set_attach_epoch_check(AttachCheck::Unreachable("store_opening".into()));
+        status.set_attach_check(AttachCheck::Unreachable("store_opening".into()));
         let pipeline = empty_pipeline_slot();
         *pipeline.write().unwrap() = Some(Arc::new(TransformPipeline::new(Box::new(
             thalamus_core::IdentityTransform,
@@ -4143,8 +3740,8 @@ mod tests {
         (Arc::new(status), pipeline)
     }
 
-    /// A fake status endpoint fails N probe batches, then answers actual status bytes.
-    fn flaky_status(
+    /// A fake discovery endpoint fails N batches, then answers role bytes.
+    fn flaky_discovery(
         failures: u64,
         response: Vec<u8>,
         calls: Arc<AtomicU64>,
@@ -4154,125 +3751,19 @@ mod tests {
             std::future::ready(if call < failures {
                 AttachCheck::Unreachable("module error store_opening: still opening".into())
             } else {
-                attach_check::classify_status(&response)
+                attach_check::classify_describe(&response)
             })
         }
     }
 
-    fn matching_status() -> Vec<u8> {
-        serde_json::to_vec(&json!({"epochs": {
-            "profile_epoch": attach_check::PROFILE_EPOCH,
-            "tagger_epoch": attach_check::EXPECTED_TAGGER_EPOCH,
-            "memory_render_epoch": attach_check::MEMORY_RENDER_EPOCH,
-            "compartment_render_epoch": attach_check::COMPARTMENT_RENDER_EPOCH,
-        }}))
-        .unwrap()
-    }
-
-    struct TestGuidance;
-    #[async_trait::async_trait]
-    impl GuidanceProvider for TestGuidance {
-        async fn resolve_guidance(
-            &self,
-            _: &str,
-            _: Option<&str>,
-            _: thalamus_core::GuidanceVariant,
-        ) -> thalamus_core::GuidanceMaterial {
-            thalamus_core::GuidanceMaterial::none()
-        }
+    fn matching_describe() -> Vec<u8> {
+        serde_json::to_vec(&json!({"majors":[{"version":"compaction-provider/v1","ops":["role.describe","compaction.setup","view.get","compaction.ride"]}],"implementation_version":"test","serializer_profiles":["anthropic-messages"]})).unwrap()
     }
 
     #[tokio::test(start_paused = true)]
-    async fn guidance_smoke_retries_until_success_and_publishes_without_restart() {
-        let (status, _) = recheck_fixture();
-        let initial = GuidanceSmoke::Fail("store_opening".into());
-        status.set_guidance_smoke(initial.clone());
-        assert_eq!(status.health().0, HealthStatus::Degraded);
-        let slot = empty_guidance_slot();
-        let calls = Arc::new(AtomicU64::new(0));
-        let count = Arc::clone(&calls);
-        let mut task = spawn_guidance_recheck(
-            &initial,
-            Arc::clone(&status),
-            Arc::clone(&slot),
-            Arc::new(TestGuidance),
-            move || {
-                let n = count.fetch_add(1, Ordering::SeqCst);
-                std::future::ready(if n < 2 {
-                    GuidanceSmoke::Fail("store_opening".into())
-                } else {
-                    GuidanceSmoke::Pass
-                })
-            },
-        );
-        assert!(task.0.is_some(), "failed guidance smoke must start retries");
-        tokio::time::timeout(std::time::Duration::from_secs(120), task.0.take().unwrap())
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(
-            slot.read().unwrap().is_some(),
-            "passing retry must publish guidance"
-        );
-        assert_eq!(calls.load(Ordering::SeqCst), 3);
-        assert_eq!(status.snapshot()["guidance_smoke"]["enabled"], true);
-        assert_eq!(status.snapshot()["guidance_smoke"]["retries"], 3);
-        assert_eq!(status.health().0, HealthStatus::Ok);
-        tokio::time::advance(std::time::Duration::from_secs(120)).await;
-        assert_eq!(
-            calls.load(Ordering::SeqCst),
-            3,
-            "passing smoke must end retries"
-        );
-        let task = spawn_guidance_recheck(
-            &GuidanceSmoke::Pass,
-            status,
-            slot,
-            Arc::new(TestGuidance),
-            || std::future::ready(GuidanceSmoke::Pass),
-        );
-        assert!(task.0.is_none());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn guidance_recheck_backs_off_and_cancels_with_owner() {
-        let (status, _) = recheck_fixture();
-        let initial = GuidanceSmoke::Fail("transport down".into());
-        status.set_guidance_smoke(initial.clone());
-        let calls = Arc::new(AtomicU64::new(0));
-        let count = Arc::clone(&calls);
-        let task = spawn_guidance_recheck(
-            &initial,
-            status,
-            empty_guidance_slot(),
-            Arc::new(TestGuidance),
-            move || {
-                count.fetch_add(1, Ordering::SeqCst);
-                std::future::ready(GuidanceSmoke::Fail("transport down".into()))
-            },
-        );
-        tokio::task::yield_now().await;
-        for n in 1..=12 {
-            tokio::time::advance(std::time::Duration::from_secs(5)).await;
-            tokio::task::yield_now().await;
-            assert_eq!(calls.load(Ordering::SeqCst), n);
-        }
-        tokio::time::advance(std::time::Duration::from_secs(29)).await;
-        tokio::task::yield_now().await;
-        assert_eq!(calls.load(Ordering::SeqCst), 12);
-        tokio::time::advance(std::time::Duration::from_secs(1)).await;
-        tokio::task::yield_now().await;
-        assert_eq!(calls.load(Ordering::SeqCst), 13);
-        drop(task);
-        tokio::time::advance(std::time::Duration::from_secs(120)).await;
-        tokio::task::yield_now().await;
-        assert_eq!(calls.load(Ordering::SeqCst), 13);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn deferred_epoch_recheck_recovers_after_multiple_unreachable_probes() {
+    async fn deferred_discovery_recheck_recovers_after_multiple_unreachable_probes() {
         let (status, pipeline) = recheck_fixture();
-        let first = status.snapshot()["attach_epoch_check"]["observed_at_ms"]
+        let first = status.snapshot()["attach_check"]["observed_at_ms"]
             .as_u64()
             .unwrap();
         // Paused Tokio time does not advance SystemTime, used by the status surface.
@@ -4282,7 +3773,7 @@ mod tests {
             &AttachCheck::Unreachable("store_opening".into()),
             Arc::clone(&status),
             Arc::clone(&pipeline),
-            flaky_status(2, matching_status(), Arc::clone(&calls)),
+            flaky_discovery(2, matching_describe(), Arc::clone(&calls)),
         );
         tokio::time::timeout(
             std::time::Duration::from_secs(120),
@@ -4291,7 +3782,7 @@ mod tests {
         .await
         .expect("rechecks must stop after the answer")
         .unwrap();
-        let check = status.snapshot()["attach_epoch_check"].clone();
+        let check = status.snapshot()["attach_check"].clone();
         assert_eq!(check["status"], "ok");
         assert!(check["observed_at_ms"].as_u64().unwrap() > first);
         assert_eq!(check["rechecks"], 3);
@@ -4306,63 +3797,33 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn deferred_epoch_value_skew_keeps_pipeline_installed() {
-        let (status, pipeline) = recheck_fixture();
-        let mut response: serde_json::Value = serde_json::from_slice(&matching_status()).unwrap();
-        response["epochs"]["profile_epoch"] = json!(attach_check::PROFILE_EPOCH + 1);
-        let mut task = spawn_attach_recheck(
-            &AttachCheck::Unreachable("store_opening".into()),
-            Arc::clone(&status),
-            Arc::clone(&pipeline),
-            flaky_status(
-                0,
-                serde_json::to_vec(&response).unwrap(),
-                Arc::new(AtomicU64::new(0)),
-            ),
-        );
-        task.0.take().unwrap().await.unwrap();
-        assert_eq!(
-            status.snapshot()["attach_epoch_check"]["status"],
-            "value_skew"
-        );
-        assert_eq!(status.snapshot()["attach_epoch_check"]["rechecks"], 1);
-        assert!(pipeline.read().unwrap().is_some());
-        assert_eq!(*status.value_leg.lock().unwrap(), Some(ValueLeg::Installed));
-        assert_eq!(status.snapshot()["failure_count"], 0);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn answered_startup_epoch_check_starts_no_recheck_task() {
-        for initial in [
-            AttachCheck::Ok,
-            AttachCheck::ValueSkew("skew".into()),
-            AttachCheck::Structural("missing".into()),
-        ] {
+    async fn answered_startup_discovery_check_starts_no_recheck_task() {
+        for initial in [AttachCheck::Ok, AttachCheck::Structural("missing".into())] {
             let (status, pipeline) = recheck_fixture();
-            status.set_attach_epoch_check(initial.clone());
+            status.set_attach_check(initial.clone());
             let calls = Arc::new(AtomicU64::new(0));
             let task = spawn_attach_recheck(
                 &initial,
                 Arc::clone(&status),
                 pipeline,
-                flaky_status(0, matching_status(), Arc::clone(&calls)),
+                flaky_discovery(0, matching_describe(), Arc::clone(&calls)),
             );
             assert!(task.0.is_none());
             tokio::time::advance(std::time::Duration::from_secs(120)).await;
             assert_eq!(calls.load(Ordering::SeqCst), 0);
-            assert_eq!(status.snapshot()["attach_epoch_check"]["rechecks"], 0);
+            assert_eq!(status.snapshot()["attach_check"]["rechecks"], 0);
         }
     }
 
     #[tokio::test(start_paused = true)]
-    async fn deferred_epoch_recheck_backs_off_and_cancels_with_owner() {
+    async fn deferred_discovery_recheck_backs_off_and_cancels_with_owner() {
         let (status, pipeline) = recheck_fixture();
         let calls = Arc::new(AtomicU64::new(0));
         let task = spawn_attach_recheck(
             &AttachCheck::Unreachable("store_opening".into()),
             status,
             pipeline,
-            flaky_status(u64::MAX, matching_status(), Arc::clone(&calls)),
+            flaky_discovery(u64::MAX, matching_describe(), Arc::clone(&calls)),
         );
         tokio::task::yield_now().await;
         for n in 1..=12 {
@@ -4387,7 +3848,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deferred_epoch_structural_refuses_subsequent_turn_without_upstream_bytes() {
+    async fn deferred_discovery_structural_refuses_subsequent_turn_without_upstream_bytes() {
         use tokio::io::AsyncReadExt;
         let (status, pipeline) = recheck_fixture();
         // Only the timer-driven probe runs under virtual time; the HTTP proof below
@@ -4397,12 +3858,12 @@ mod tests {
             &AttachCheck::Unreachable("store_opening".into()),
             Arc::clone(&status),
             Arc::clone(&pipeline),
-            flaky_status(0, b"{}".to_vec(), Arc::new(AtomicU64::new(0))),
+            flaky_discovery(0, b"{}".to_vec(), Arc::new(AtomicU64::new(0))),
         );
         task.0.take().unwrap().await.unwrap();
         tokio::time::resume();
         let snapshot = status.snapshot();
-        assert_eq!(snapshot["attach_epoch_check"]["status"], "structural");
+        assert_eq!(snapshot["attach_check"]["status"], "structural");
 
         let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let upstream = Upstream::http_loopback(upstream_listener.local_addr().unwrap().port());
@@ -4477,13 +3938,12 @@ mod tests {
         );
         assert!(pipeline.read().unwrap().is_none());
         assert_eq!(snapshot["failure_count"], 1);
-        assert!(snapshot["last_error"]
-            .as_str()
-            .unwrap()
-            .contains("transform install failed: attach epoch check structural mismatch"));
+        assert!(snapshot["last_error"].as_str().unwrap().contains(
+            "transform install failed: attach protocol/profile check structural mismatch"
+        ));
         assert_eq!(
             *status.value_leg.lock().unwrap(),
-            Some(ValueLeg::AttachEpochMismatch)
+            Some(ValueLeg::AttachIncompatible)
         );
         assert_eq!(status.health().0, HealthStatus::Degraded);
         assert_eq!(status.snapshot()["failure_count"], 2);
@@ -4745,7 +4205,7 @@ mod tests {
             request_boot_id: "test-boot",
             request_sequence: 1,
             project_root: "/tmp",
-            harness: HARNESS_CLAUDE_CODE,
+            harness: cc_step_lane::HARNESS_CLAUDE_CODE,
             now_ms,
         };
 

@@ -8,7 +8,8 @@
 mod raw;
 
 use crate::ck_map::{self, TtlDecision};
-use serde::{Deserialize, Serialize};
+#[cfg(test)]
+use serde::Deserialize;
 use serde_json::{value::RawValue, Value};
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, OnceLock};
@@ -30,19 +31,24 @@ impl From<serde_json::Error> for CodecError {
     }
 }
 
-/// Magic Context's Claude Code status payload, isolated so profile schema changes
-/// have one home. RawValue serializes the message without changing its JSON spelling.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct StepMessage {
-    pub ordinal: u64,
-    pub mid: String,
-    pub message: Box<RawValue>,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContentForm {
     Scalar,
     Blocks,
+}
+
+/// True for a model-written text block whose provider-owned fields are bound to
+/// its exact text: a signature, a phase, encrypted content, or citations (whose
+/// character offsets Anthropic ties to the block as written). Any admission tag
+/// would change that text, so such a block is left exactly as the model wrote it
+/// and its tag stays metadata only. Admission and the compaction engine's harness
+/// both ask this one function, so the two can never disagree about a block.
+/// Only Anthropic block fields are listed; an unknown field is not guessed at.
+pub(crate) fn carries_provider_state(block: &Value) -> bool {
+    block["type"] == "text"
+        && ["citations", "signature", "phase", "encrypted_content"]
+            .iter()
+            .any(|name| block.get(*name).is_some())
 }
 
 /// Immutable source message after transport cache directives are stripped.
@@ -59,6 +65,15 @@ pub struct IngestMessage {
 }
 
 impl IngestMessage {
+    /// Provider replacements are already in the runner schema. Validate their
+    /// shape without normalizing their final JSON bytes a second time.
+    pub fn from_final(message: &RawValue) -> Result<Self, CodecError> {
+        let mut validated = Self::from_raw(message)?;
+        validated.message = message.to_owned();
+        validated.digest = format!("{:x}", Sha256::digest(message.get().as_bytes()));
+        Ok(validated)
+    }
+
     pub fn from_raw(message: &RawValue) -> Result<Self, CodecError> {
         let message = raw::strip_message(message.get())?;
         let fields = raw::object(&message)?;
@@ -116,14 +131,6 @@ impl IngestMessage {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn content_form(&self) -> ContentForm {
         self.form
-    }
-
-    pub fn step_message(&self, mid: String, ordinal: u64) -> StepMessage {
-        StepMessage {
-            ordinal,
-            mid,
-            message: self.message.clone(),
-        }
     }
 }
 
@@ -223,6 +230,7 @@ pub struct RenderedMessages {
 /// the gateway must still install `thinking.block_binding`'s `drop_block` control
 /// and its enabling `anthropic-beta` header. Only the provider may drop a block
 /// whose binding no longer matches; byte fidelity alone cannot validate it.
+#[cfg(test)]
 pub fn render(
     head: &[IngestMessage],
     tail: &[IngestMessage],
@@ -236,11 +244,53 @@ pub fn render(
     })
 }
 
+#[cfg(test)]
 fn render_using(
     head: &[IngestMessage],
     tail: &[IngestMessage],
     cache: CacheRequest<'_>,
     project: impl FnOnce() -> Result<Vec<broca_ck::CkMessage>, CodecError>,
+) -> Result<RenderedMessages, CodecError> {
+    render_projected(head, tail, cache, project, None)
+}
+
+/// A view can interleave replacements with kept transcript messages. Only the
+/// replacements are synthetic cache anchors; kept messages retain tail policy.
+pub fn render_mixed(
+    messages: &[IngestMessage],
+    synthetic: &[bool],
+    cache: CacheRequest<'_>,
+) -> Result<RenderedMessages, CodecError> {
+    if messages.len() != synthetic.len() {
+        return Err(CodecError("synthetic message coordinates differ".into()));
+    }
+    for (message, synthetic) in messages.iter().zip(synthetic) {
+        if *synthetic && raw::has_signed_blocks(message.raw().get())? {
+            return Err(CodecError(
+                "replacement cannot author signed reasoning".into(),
+            ));
+        }
+    }
+    render_projected(
+        &[],
+        messages,
+        cache,
+        || {
+            messages
+                .iter()
+                .map(IngestMessage::cache_projection)
+                .collect()
+        },
+        Some(synthetic),
+    )
+}
+
+fn render_projected(
+    head: &[IngestMessage],
+    tail: &[IngestMessage],
+    cache: CacheRequest<'_>,
+    project: impl FnOnce() -> Result<Vec<broca_ck::CkMessage>, CodecError>,
+    synthetic: Option<&[bool]>,
 ) -> Result<RenderedMessages, CodecError> {
     for message in head {
         if raw::has_signed_blocks(message.raw().get())? {
@@ -271,7 +321,7 @@ fn render_using(
         ));
     }
     for (index, message) in projection.iter_mut().enumerate() {
-        message.meta.synthetic = index < head.len();
+        message.meta.synthetic = synthetic.map_or(index < head.len(), |flags| flags[index]);
     }
     let ttl_decision = ck_map::decide_ttl(cache.requested_ttl, cache.extended_ttl_offered);
     let policy = ck_map::marker_policy_for(ttl_decision, cache.authored_policy);

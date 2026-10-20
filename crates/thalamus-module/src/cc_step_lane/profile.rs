@@ -8,24 +8,24 @@ use std::time::{Duration, Instant};
 
 pub(crate) const INGEST: usize = 0;
 pub(crate) const LEDGER: usize = 1;
-pub(crate) const STATUS: usize = 2;
+pub(crate) const VIEWS: usize = 2;
 pub(crate) const RENDER: usize = 3;
 pub(crate) const OUTBOUND: usize = 4;
 pub(crate) const OTHER: usize = 5;
 pub(crate) const FINGERPRINT: usize = 6;
 pub(crate) const MID: usize = 7;
-pub(crate) const HOOKS: usize = 8;
+pub(crate) const ADMISSION: usize = 8;
 pub(crate) const MC_WAIT: usize = 9;
 const LABELS: [&str; 10] = [
     "ingest",
     "ledger",
-    "status",
+    "view_apply",
     "render",
     "outbound",
     "other",
     "fingerprint",
     "mid",
-    "hooks",
+    "admission",
     "mc_wait",
 ];
 

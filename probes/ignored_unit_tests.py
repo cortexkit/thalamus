@@ -153,7 +153,6 @@ LOCAL_HOST_BINARY = {
 # workload; ordinary step-ledger and step-lane regressions remain non-ignored.
 LOCAL_BENCHMARKS = {
     "thalamus-core mid::cc_step_state::tests::store_cost_per_edit_at_conversation_sizes",
-    "thalamus-module::bin/ck-thalamus cc_step_lane::benchmark::healthy_turn_cost",
     "thalamus-harness-module opencode_rows::tests::timing::activation_lock_window",
     "thalamus-runner-core compaction::performance::long_session_boundary_benchmark",
 }

@@ -49,7 +49,7 @@ pub(super) async fn held(rig: &Rig) -> HeldActor {
         .mids
         .current_conversation_key("step-session", None)
         .unwrap();
-    let scope = rig.inner.ledger.current_scope("/w/p", &key).unwrap();
+    let scope = rig.inner.ledger.current_scope(project(), &key).unwrap();
     rig.inner.ledger.hold(scope).await.unwrap()
 }
 
@@ -79,7 +79,7 @@ pub(super) fn input() -> TransformInput {
         wire_message_count: 1,
         session_id: "step-session".into(),
         agent_id: None,
-        project_root: Some("/w/p".into()),
+        project_root: Some(project().into()),
         guidance_hash16: "0".into(),
         tool_present: false,
         extended_cache_ttl_offered: false,
@@ -142,7 +142,7 @@ async fn completion_side_request_uses_last_matched_source_ordinal() {
 async fn completion_last_view_fallback_reuses_one_row() {
     let rig = rig().await;
     assert!(rig.turn(HELLO).await.starts_with("HTTP/1.1 200"));
-    rig.mc.push(StepScript::ModuleError("store_unavailable"));
+    rig.mc.down.store(true, Ordering::SeqCst);
     assert!(rig.turn(HELLO_NEXT).await.starts_with("HTTP/1.1 200"));
     let rows = completed(&rig).await;
     assert_eq!(
@@ -155,10 +155,9 @@ async fn completion_last_view_fallback_reuses_one_row() {
 }
 
 #[tokio::test]
-async fn completion_no_view_fallback_still_finishes() {
+async fn completion_recorded_setup_without_view_still_finishes_during_outage() {
     let rig = rig().await;
-    rig.mc.down.store(true, Ordering::SeqCst);
-    rig.usage.record_with_forwarded_bytes(
+    rig.usage.record_with_counted_bytes(
         "step-session",
         thalamus_core::TransformUsage {
             current_total_input_tokens: 2_000,
@@ -170,11 +169,13 @@ async fn completion_no_view_fallback_still_finishes() {
         Some(8_000),
     );
     assert!(rig.turn(HELLO).await.starts_with("HTTP/1.1 200"));
+    rig.mc.down.store(true, Ordering::SeqCst);
     let rows = completed(&rig).await;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].state, CompletionState::Clean);
     // First admit an assistant reply, then replace only that last message in a side
-    // request. Neither path has an MC view or a publication observer to carry the sink.
+    // request. Both responses must still finish their durable completion record
+    // even though neither request makes another compaction-provider call.
     let main = r#"[{"role":"user","content":"hello"},{"role":"assistant","content":"hi"}]"#;
     assert!(rig.turn(main).await.starts_with("HTTP/1.1 200"));
     let side = r#"[{"role":"user","content":"hello"},{"role":"assistant","content":"side"}]"#;
@@ -182,8 +183,8 @@ async fn completion_no_view_fallback_still_finishes() {
     let rows = completed(&rig).await;
     assert_eq!(
         rows.len(),
-        2,
-        "reconciliation prunes the older clean request through zero"
+        3,
+        "a side request does not prune the main session's completion history"
     );
     let side = rows.last().unwrap();
     assert_eq!(
@@ -195,7 +196,7 @@ async fn completion_no_view_fallback_still_finishes() {
 }
 
 #[tokio::test]
-async fn completion_insert_failure_refuses_main_before_hooks_or_send() {
+async fn completion_insert_failure_refuses_main_before_setup_or_send() {
     let rig = rig().await;
     execute(
         &rig,
@@ -206,7 +207,7 @@ async fn completion_insert_failure_refuses_main_before_hooks_or_send() {
     assert!(response.starts_with("HTTP/1.1 503"), "{response}");
     assert!(response.contains("Retry later."));
     assert!(rig.forwarded().is_empty());
-    assert!(rig.mc.hooks.lock().unwrap().is_empty());
+    assert!(rig.mc.calls.lock().unwrap().is_empty());
     assert!(completed(&rig).await.is_empty());
 }
 

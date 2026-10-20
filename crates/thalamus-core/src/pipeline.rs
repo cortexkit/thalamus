@@ -381,6 +381,9 @@ pub struct TransformPipeline {
 }
 
 impl TransformPipeline {
+    pub fn owns_guidance(&self) -> bool {
+        self.transform.owns_guidance()
+    }
     pub fn new(transform: Box<dyn Transform>) -> Self {
         Self {
             transform,

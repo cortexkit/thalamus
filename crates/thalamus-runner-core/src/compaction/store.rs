@@ -286,6 +286,19 @@ impl Engine {
     pub fn applied_view(&self) -> Option<Arc<CompactionView>> {
         self.cache.lock().unwrap().applied.clone()
     }
+    pub fn pending_version(&self) -> Option<u64> {
+        self.cache.lock().unwrap().scalar.pending
+    }
+    pub fn marker_due(&self) -> Option<(u64, ViewCut)> {
+        let cache = self.cache.lock().unwrap();
+        if cache.scalar.marker_done {
+            return None;
+        }
+        cache
+            .applied
+            .as_ref()
+            .and_then(|view| view.cut.clone().map(|cut| (view.view_version, cut)))
+    }
     pub fn has_pending_marker(&self) -> Result<bool, Error> {
         Ok(self
             .store

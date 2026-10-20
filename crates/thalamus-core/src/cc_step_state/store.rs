@@ -350,6 +350,23 @@ impl LineageActor<'_> {
         boot_id: &str,
         carried_through: u64,
     ) -> Result<Completion, Error> {
+        self.open_completion_inner(request_id, boot_id, carried_through, true)
+    }
+    pub fn open_side_completion(
+        &self,
+        request_id: &str,
+        boot_id: &str,
+        carried_through: u64,
+    ) -> Result<Completion, Error> {
+        self.open_completion_inner(request_id, boot_id, carried_through, false)
+    }
+    fn open_completion_inner(
+        &self,
+        request_id: &str,
+        boot_id: &str,
+        carried_through: u64,
+        updates_served: bool,
+    ) -> Result<Completion, Error> {
         self.tx(|tx, _| {
             if completion_by_request(tx, request_id)?.is_some() {
                 return Ok(Err(Refusal::CompletionExists));
@@ -366,9 +383,9 @@ impl LineageActor<'_> {
             )?;
             tx.conn.execute(
                 "INSERT INTO cc_step_completion
-                 (lineage_id, request_id, dispatch_seq, boot_id, carried_through, state, failed_before_headers, reconciled)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 'opened', 0, 0)",
-                rusqlite::params![tx.lineage, request_id, service.next_dispatch_seq, boot_id, carried_through],
+                 (lineage_id, request_id, dispatch_seq, boot_id, carried_through, state, failed_before_headers, reconciled,updates_served)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'opened', 0, 0,?6)",
+                rusqlite::params![tx.lineage, request_id, service.next_dispatch_seq, boot_id, carried_through,updates_served],
             )?;
             Ok(Ok(Completion {
                 request_id: request_id.to_string(),
@@ -384,6 +401,19 @@ impl LineageActor<'_> {
 
     pub fn service(&self) -> Result<ServiceState, Error> {
         self.tx(|tx, _| Ok(Ok(load_service(tx)?)))
+    }
+
+    /// Carry a durable clean-response bound only when the same source prefix has
+    /// been copied into this new lineage. Completion rows remain with their own
+    /// requests; the new lineage's dispatch sequence still starts independently.
+    pub fn restore_served_bound(&self, through: u64) -> Result<(), Error> {
+        self.tx(|tx,state| {
+            if through>=state.next_ordinal {return Ok(Err(Refusal::UnknownSource));}
+            let current=load_service(tx)?;
+            let bound=current.served_through_ordinal.map_or(through,|old|old.max(through));
+            tx.conn.execute("INSERT INTO cc_step_service(lineage_id,served_through_ordinal,next_dispatch_seq) VALUES (?1,?2,?3) ON CONFLICT(lineage_id) DO UPDATE SET served_through_ordinal=excluded.served_through_ordinal",rusqlite::params![tx.lineage,bound,current.next_dispatch_seq])?;
+            Ok(Ok(()))
+        })
     }
 
     pub fn completions(&self) -> Result<Vec<Completion>, Error> {
@@ -648,6 +678,9 @@ impl LineageActor<'_> {
             }
             Ok(Ok(records))
         })
+    }
+    pub fn step_record(&self, mid: &str) -> Result<Option<StepRecord>, Error> {
+        self.tx(|tx, _| Ok(Ok(record_by_mid(tx, mid)?)))
     }
 
     /// Freeze an answer in format 2 together with its validated upstream message
@@ -1103,20 +1136,20 @@ pub(super) fn terminal_completion(
             failed_before_headers,
         } => ("unclean", failed_before_headers),
     };
-    let carried_through: Option<u64> = tx
+    let carried: Option<(u64, bool)> = tx
         .conn
         .query_row(
             "UPDATE cc_step_completion SET state = ?3, failed_before_headers = ?4
          WHERE lineage_id = ?1 AND request_id = ?2 AND state = 'opened' AND reconciled = 0
-         RETURNING carried_through",
+         RETURNING carried_through,updates_served",
             rusqlite::params![tx.lineage, request_id, state, failed_before_headers],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    let Some(carried_through) = carried_through else {
+    let Some((carried_through, updates_served)) = carried else {
         return Ok(false);
     };
-    if outcome == CompletionOutcome::Clean {
+    if outcome == CompletionOutcome::Clean && updates_served {
         let changed = tx.conn.execute(
             "UPDATE cc_step_service SET served_through_ordinal =
              max(coalesce(served_through_ordinal, ?2), ?2) WHERE lineage_id = ?1",

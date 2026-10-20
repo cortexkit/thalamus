@@ -71,6 +71,15 @@ pub trait DispatchObserver: Send + Sync {
     /// Called once with the upstream status after response headers arrive. Only a 2xx
     /// status means the provider accepted the request.
     fn after_headers(&self, status: u16);
+    /// Detach diagnostics that need a bounded non-success response body. The
+    /// returned handle must not retain the lineage permit or initiate a retry.
+    fn error_body_observer(&self) -> Option<std::sync::Arc<dyn ErrorBodyObserver>> {
+        None
+    }
+    /// Secondary probes share frozen bytes, not the main session's usage anchor.
+    fn records_usage(&self) -> bool {
+        true
+    }
     /// Detach the completion-row writer while this observer still holds the lineage
     /// actor through the send. Even a refused credential retry can then remember
     /// that headers arrived, without releasing the actor before its retry ends.
@@ -82,6 +91,10 @@ pub trait DispatchObserver: Send + Sync {
     fn into_completion(mut self: Box<Self>) -> Option<CompletionHandle> {
         self.take_completion()
     }
+}
+
+pub trait ErrorBodyObserver: Send + Sync {
+    fn observe(&self, status: u16, headers: &[(String, String)], body: &[u8]);
 }
 
 /// Stable diagnostic categories; response content and decoder error text never enter logs.
@@ -129,6 +142,16 @@ pub trait CompletionObserver: Send + Sync {
     /// False includes transport errors and body cancellation; durable writes may finish
     /// later on the blocking pool while the request remains live for reconciliation.
     fn finish(&mut self, clean_eof: bool);
+    /// Return the classified terminal result to consumers of clean measurements.
+    /// The proxy's body detector overrides this; bare observers know transport EOF only.
+    fn finish_outcome(&mut self, clean_eof: bool) -> Result<(), CompletionUncleanReason> {
+        self.finish(clean_eof);
+        if clean_eof {
+            Ok(())
+        } else {
+            Err(CompletionUncleanReason::TransportError)
+        }
+    }
     /// Preserve the detector's diagnostic reason without making other observers classify bodies.
     fn finish_with(&mut self, outcome: Result<(), CompletionUncleanReason>) {
         self.finish(outcome.is_ok());
@@ -299,6 +322,11 @@ impl TransformOutcome {
 #[async_trait]
 pub trait Transform: Send + Sync {
     async fn apply(&self, input: &TransformInput) -> TransformResult;
+    /// A transform owning catalog admission appends its own frozen system text.
+    /// The proxy must not resolve a second guidance block or use its legacy gate.
+    fn owns_guidance(&self) -> bool {
+        false
+    }
 
     /// The loopback compaction-hook endpoint this transform serves, if any.
     fn compaction_cut(&self) -> Option<std::sync::Arc<dyn crate::hook_cut::CutEndpoint>> {

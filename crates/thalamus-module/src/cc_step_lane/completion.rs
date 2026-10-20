@@ -22,6 +22,30 @@ use super::{request_id, LaneInner};
 
 static BOOT_ID: OnceLock<String> = OnceLock::new();
 static LIVE: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+static TERMINAL_WAKE: OnceLock<tokio::sync::Notify> = OnceLock::new();
+
+pub(in crate::cc_step_lane) async fn settle(
+    actor: &LineageActor<'_>,
+    deadline: tokio::time::Instant,
+) -> Result<(), String> {
+    loop {
+        let wake = TERMINAL_WAKE
+            .get_or_init(tokio::sync::Notify::new)
+            .notified();
+        tokio::pin!(wake);
+        wake.as_mut().enable();
+        let live = live_request_ids();
+        if !actor
+            .completions()
+            .map_err(|e| e.to_string())?
+            .iter()
+            .any(|row| live.contains(&row.request_id))
+        {
+            return Ok(());
+        }
+        tokio::select! {_=&mut wake=>{},_=tokio::time::sleep_until(deadline)=>return Err("native_cut_response_inflight".into())}
+    }
+}
 
 #[cfg(test)]
 static TERMINALS: OnceLock<
@@ -85,13 +109,19 @@ pub(super) fn open(
     lane: &LaneInner,
     held: &HeldActor,
     carried: &[SourceMessage],
+    side: bool,
 ) -> Result<Sink, Error> {
     let ordinal = carried
         .last()
         .ok_or(Error::Refused(Refusal::UnknownSource))?
         .ordinal;
     let request = request_id(boot_id());
-    held.actor().open_completion(&request, boot_id(), ordinal)?;
+    if side {
+        held.actor()
+            .open_side_completion(&request, boot_id(), ordinal)?;
+    } else {
+        held.actor().open_completion(&request, boot_id(), ordinal)?;
+    }
     live()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -176,6 +206,9 @@ impl TerminalWrite {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .remove(&self.request);
+        TERMINAL_WAKE
+            .get_or_init(tokio::sync::Notify::new)
+            .notify_waiters();
         match result {
             Ok(true) => {}
             Ok(false) => {
@@ -248,6 +281,20 @@ impl DispatchObserver for Dispatch {
         if let Some(inner) = &self.inner {
             inner.0.after_headers(status);
         }
+    }
+
+    fn records_usage(&self) -> bool {
+        self.inner
+            .as_ref()
+            .is_none_or(|inner| inner.0.records_usage())
+    }
+
+    fn error_body_observer(
+        &self,
+    ) -> Option<std::sync::Arc<dyn thalamus_core::transform::ErrorBodyObserver>> {
+        self.inner
+            .as_ref()
+            .and_then(|inner| inner.0.error_body_observer())
     }
 
     fn take_completion(&mut self) -> Option<CompletionHandle> {

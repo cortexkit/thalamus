@@ -37,12 +37,10 @@ SLOT = re.compile(
 # A slot listed here still appears in the output; the reason is printed beside it so a
 # reader checks the justification rather than trusting the absence of a warning.
 KNOWN_VERDICT_LATCHES = {
-    "value_leg": "set at install, revoked by a deferred structural epoch answer; "
+    "value_leg": "set at install, revoked by a deferred structural role answer; "
     "a failed install or structural mismatch cannot repair itself in-process",
-    "value_leg_detail": "carries the value_leg reason, including deferred epoch revocation",
-    "guidance_smoke": "failed deploy smoke is re-derived by one owned task until success; "
-    "the passing verdict publishes the shared guidance provider",
-    "attach_epoch_check": "unreachable is re-derived by one owned task until the first "
+    "value_leg_detail": "carries the value_leg reason, including deferred role revocation",
+    "attach_check": "unreachable is re-derived by one owned task until the first "
     "answered verdict; that verdict describes this attach, not continuous peer health",
 }
 
@@ -50,6 +48,8 @@ KNOWN_VERDICT_LATCHES = {
 # Slots that hold a live state rewritten on every transition, keyed by file and name
 # because the name alone ("control") says nothing about whether it latches.
 LIVE_STATES = {
+    ("crates/thalamus-module/src/cc_step_lane.rs", "descent"): "configured observation/store "
+    "handles, not a verdict about provider health or an individual lineage",
     ("crates/thalamus-module/src/async_compaction/bus/live.rs", "connection"): "renewable "
     "credentialed NATS handle: renews before expiry, retries a failed renewal on the next "
     "use and clears after a failed publish; not a cached provider-health verdict",
@@ -65,9 +65,6 @@ LIVE_STATES = {
     "signal: permanent for that session only; a new binding gets a fresh worker",
     ("crates/thalamus-harness-module/src/mc_ui.rs", "connection"): "replaceable streaming "
     "generation: incremented on every open, closes the previous stream, not job health",
-    ("crates/thalamus-module/src/cc_step_lane/benchmark.rs", "cut"): "scripted benchmark "
-    "reply: replaced when a cut is prepared and consumed with take on the next "
-    "compaction.step call, not a cached availability verdict",
     ("crates/thalamus-harness-module/src/claude.rs", "gateway"): "published opt-in "
     "gateway client, not a cached availability verdict; every registration, admission "
     "report and renewal performs a bounded RPC and failures stop that child",
@@ -322,8 +319,8 @@ CONTROL_LIVE = [
     ("crates/other/src/ui.rs", "ui", "UNCLASSIFIED"),
     ("crates/other/src/ui.rs", "closed", "UNCLASSIFIED"),
     ("crates/other/src/ui.rs", "connection", "UNCLASSIFIED"),
-    ("crates/thalamus-module/src/cc_step_lane/benchmark.rs", "cut", "live"),
-    ("crates/other/src/benchmark.rs", "cut", "UNCLASSIFIED"),
+    ("crates/thalamus-module/src/cc_step_lane.rs", "descent", "live"),
+    ("crates/other/src/cc_step_lane.rs", "descent", "UNCLASSIFIED"),
     ("crates/thalamus-harness-module/src/health.rs", "control", "live"),
     ("crates/other/src/health.rs", "control", "UNCLASSIFIED"),
     ("crates/thalamus-harness-module/src/native_tools.rs", "route", "live"),
