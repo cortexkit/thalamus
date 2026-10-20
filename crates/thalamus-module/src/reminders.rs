@@ -1,4 +1,8 @@
-//! Magic Context sends use frozen templates and the plugin's native user-message path.
+//! Reminder sends from Magic Context, the context-management module. Each reminder is
+//! rendered from a template Magic Context declared when the gateway attached, frozen
+//! for the session and checked by digest. It is delivered only as a steer: the Claude
+//! Code plugin writes it into Claude Code's own history beside a tool result inside a
+//! running turn, so Claude Code stores it as an ordinary message.
 
 use cortexkit_role_llm_runner::{delivery_order as order, errors, send};
 use cortexkit_store::{Migration, SqliteStore};
@@ -152,9 +156,11 @@ impl Reminders {
             .delivery_order()
             .map_err(Refusal::invalid)?
             .ok_or_else(|| Refusal::unsupported(request.delivery()))?;
-        // The llm-runner contract owner's 0.3.6 ruling requires immediate
-        // delivery_unsupported with the original list when no mode is declared.
-        // Enforce that admission rule here until the contract crate is published.
+        // The gateway can deliver a reminder only as a steer. A delivery list without
+        // steer could never land here, so it is refused delivery_unsupported at once,
+        // echoing the caller's list, instead of being queued until it expires. Runner
+        // contract 0.3.6 makes this the rule; until the gateway links that version,
+        // the check lives here.
         if !delivery.modes.contains(&order::Mode::Steer) {
             return Err(Refusal::unsupported_list(&params["delivery"]));
         }

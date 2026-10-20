@@ -360,8 +360,9 @@ and Magic Context are fixtures. Supply Mac-native, already-built binaries; the
 probe never builds or deploys anything. The fake Magic Context is the
 `fake-async-provider` binary from `probes/cc_step_replay/Cargo.toml`, and the
 control and bus launcher are `cc-step-replay-control` and `replay-bus` from that
-same manifest. The gateway must include reminder support. `nats-server >= 2.10`
-must be on `PATH` for the private bus launcher.
+same manifest. The gateway binary must be built from a commit that serves Magic
+Context's reminder sends (`crates/thalamus-module/src/reminders.rs`).
+`nats-server >= 2.10` must be on `PATH` for the private bus launcher.
 
 With those executable paths exported, the exact command is:
 
@@ -378,12 +379,13 @@ node probes/claude-code/reminder_live_probe.mjs \
 ```
 
 The probe reports Claude Code's installed version (2.1.291 is the intended
-baseline). It uses the synthetic `claude-sonnet-5-5` model name so Claude Code emits
-its Environment block separately and the gateway can identify the project. The
+baseline). It asks for `claude-sonnet-5-5`, which the fake upstream answers: on 5.x
+models Claude Code sends its Environment block as a separate system message, which
+is where the gateway reads the session's project folder. The
 private MCP config is `{"mcpServers":{}}`; no MCP server is launched.
-It asks the fake model for one private Bash call. That tool signals the
-fixture to send a reminder as its daemon-attested Magic Context identity, then
-waits for acceptance before completing. The plugin's normal tool-completion hook
+It asks the fake model for one private Bash call. That tool signals the fake
+Magic Context to send a reminder, under the identity the private daemon attests
+for it, then waits for the gateway to accept it before completing. The plugin's normal tool-completion hook
 collects the reminder. A byte-preserving loopback relay captures Claude Code's
 native request before gateway rendering; the fake Anthropic server captures the
 model-facing request; the attested fixture also reads the gateway's runner history.
@@ -391,8 +393,8 @@ model-facing request; the attested fixture also reads the gateway's runner histo
 `report.json` separately reports exact equality at the plugin handoff, native
 request and `session.read`, plus the text block's message/block indices and whether
 it shares a user message with tool results. Model-facing observations include the
-**actual text**, base64 UTF-8 and assigned tag number: admission currently decorates
-native user text with tags, so model-facing equality is reported, not assumed.
+**actual text**, base64 UTF-8 and assigned tag number: the gateway tags user text
+before forwarding it to the model, so model-facing equality is reported, not assumed.
 The private output directory retains native/model request captures, history and
 logs on failure as well as success. No real credentials are inherited.
 

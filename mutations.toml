@@ -8985,7 +8985,7 @@ build_timeout_s = 1800
 
 [[control]]
 id = "harness-runner-host-history-is-not-a-steer-step"
-guards = "A native host row written while a tool is held is not a final ordered-steer receipt before a model step carries it."
+guards = "An ordered steer that OpenCode stored while an earlier tool call was still running stays pending until the model step carrying it is committed; the stored row alone doesn't confirm delivery."
 file = "crates/thalamus-harness-module/src/runner/events.rs"
 old = "if send.ordered.is_some()"
 new = "if false && send.ordered.is_some() /* NON-VACUITY BREAK */"
