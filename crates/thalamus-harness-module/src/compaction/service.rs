@@ -576,6 +576,58 @@ impl Compaction {
         Ok(())
     }
 
+    /// Tag every entry not yet tagged in a session without a compaction provider: the
+    /// same ledger and the same tagging as [`Self::ingest`], without notices or views,
+    /// since every runner session's parts carry tags whether or not anything compacts
+    /// it.
+    pub fn tag_session(&self, lin: &Lineage<'_>) -> Result<(), crate::Error> {
+        let mut state = self.state(lin.session_ref)?;
+        if state.lineage.as_deref() != Some(lin.lineage) {
+            state.lineage = Some(lin.lineage.to_owned());
+            state.tagged = 0;
+            state.noticed = 0;
+        }
+        if state.tagged >= lin.entries.len() as u64 {
+            return Ok(());
+        }
+        for (_, message) in lin.entries.iter().skip(state.tagged as usize) {
+            self.tag(lin.session_ref, lin.lineage, message)?;
+        }
+        state.tagged = lin.entries.len() as u64;
+        self.put_state(lin.session_ref, &state)
+    }
+
+    /// The shim edits that render the tags of a session without a compaction
+    /// provider whose plan sets `render_tags`: the views engine's own tag rendering
+    /// over an empty plan, so the prefixes and the first-render choices for model text
+    /// are exactly those of a compacted session.
+    pub fn render_tags_only(&self, lin: &Lineage<'_>) -> Result<Rendered, crate::Error> {
+        let engine = self.engine(lin.session_ref)?;
+        let transcript = opencode::transcript(lin.entries);
+        let (provider, _) = lin.step_model()?;
+        let plan = engine
+            .prepare_initial(
+                Step {
+                    lineage: lin.lineage,
+                    transcript: &transcript,
+                    ledger: &self.ledger,
+                    render_tags: true,
+                    provider: &provider,
+                    render_assistant_text_tags: true,
+                    harness: &OpenCode,
+                    signed_policy: SignedPolicy::StripCompletedOrDefer,
+                    revert_below: 0,
+                },
+                Plan::default(),
+            )
+            .map_err(store_error)?;
+        let edits = opencode::render(&plan, &transcript, None)?;
+        Ok(Rendered {
+            version: rendered_version(&edits),
+            edits,
+        })
+    }
+
     fn tag(&self, session_ref: &str, lineage: &str, message: &Value) -> Result<(), crate::Error> {
         let mid = message["info"]["id"].as_str().ok_or("message_id_missing")?;
         for (index, part) in message["parts"]
@@ -806,7 +858,9 @@ impl Compaction {
                 }
             }
         }
-        let render_assistant = provider == "anthropic";
+        // Model text is prefixed only where its text part carries no provider state;
+        // the OpenCode harness decides that per part (`carries_provider_state`).
+        let render_assistant = true;
         let (mut plan, mut version) = self.boundary(
             &engine,
             &lin,
@@ -892,6 +946,16 @@ impl Compaction {
         }
         let marker = state.marker.as_ref().map(|m| &m.written);
         let edits = opencode::render(&plan, &transcript, marker)?;
+        // Test builds record the model input this step renders, for the conformance
+        // kit; a step under a view has no nameable replacement source and is skipped.
+        #[cfg(feature = "runner-crash-hooks")]
+        if version.is_none() {
+            if let Some(entries) =
+                super::model_capture::model_entries(lin.entries, &plan, Some(&setup.initial))
+            {
+                super::model_capture::record(lin.session_ref, &entries);
+            }
+        }
         self.put_state(lin.session_ref, &state)?;
         self.publish(&engine).await;
         Ok(StepOutcome::Send(Rendered {

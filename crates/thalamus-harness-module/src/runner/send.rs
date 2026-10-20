@@ -445,6 +445,7 @@ impl Runner {
             .read(session_ref, |tx| tx.session::<SessionRecord>())?;
         let lineage_no = previous.as_ref().map_or(1, |p| p.lineage_no + 1);
         let mut compaction_item = None;
+        let mut render_tags = false;
         let (admitted, plan_identity) = match &plan {
             None => (None, None),
             Some(plan) => {
@@ -455,6 +456,7 @@ impl Runner {
                 }
                 let spec = plan::PlanSpec::decode(plan, self.compaction().is_some())?;
                 compaction_item = spec.compaction.clone();
+                render_tags = spec.render_tags;
                 let scope = scope.as_ref().ok_or_else(|| {
                     Refusal::new(
                         errors::INVALID_PARAMS,
@@ -602,6 +604,7 @@ impl Runner {
             }),
             lineage_generation: 0,
             host_model: launched.model,
+            render_tags,
         };
         self.accept(
             session_ref,
@@ -835,6 +838,13 @@ impl Runner {
                 if let Some(detail) = &failure.provider_code {
                     error = error.with_provider_detail_code(detail.clone());
                 }
+                // Name the provider that failed Setup and its own reason, beside the
+                // role code, so a consumer can tell which module to fix and why.
+                error.provider = session
+                    .compaction
+                    .as_ref()
+                    .map(|c| c.item.provider.clone());
+                error.reason = Some(failure.reason.clone());
                 tx.put_run(
                     &run_id,
                     &RunRecord {

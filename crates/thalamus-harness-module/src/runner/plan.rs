@@ -58,6 +58,9 @@ pub struct PlanSpec {
     pub identity: String,
     /// The session's compaction provider, with the members Setup passes verbatim.
     pub compaction: Option<crate::compaction::service::Item>,
+    /// Whether the session's tags are rendered to the model (`render_tags`), with or
+    /// without a compaction provider. Frozen with the plan.
+    pub render_tags: bool,
 }
 
 /// What a plan admits to: the joined system text, one module-named native-tool
@@ -251,14 +254,9 @@ impl PlanSpec {
         }
         let render_tags =
             cortexkit_role_llm_runner::tags::plan_render_tags(plan).map_err(invalid)?;
+        // `check_plan` above refuses `render_tags: true` to a runner without `tags`.
+        // This runner tags every session, so the member needs no compaction provider.
         let compaction = compaction_item(plan, composition, render_tags)?;
-        // Tags are rendered by the compaction engine's plan; a session without a
-        // compaction provider has nothing that would render them.
-        if render_tags && compaction.is_none() {
-            return Err(invalid(
-                cortexkit_role_llm_runner::tags::PLAN_RENDER_TAGS_FIELD,
-            ));
-        }
         let steps = plan
             .get("step_transform_items")
             .and_then(Value::as_array)
@@ -294,6 +292,7 @@ impl PlanSpec {
             composition_digest: computed,
             identity: identity(plan)?,
             compaction,
+            render_tags,
         })
     }
 

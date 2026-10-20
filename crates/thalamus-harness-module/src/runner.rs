@@ -14,7 +14,7 @@ pub(crate) mod compaction;
 mod core_relay;
 // Test-only crash points for the conformance kit; see the module's doc.
 #[cfg(feature = "runner-crash-hooks")]
-mod crash_hook;
+pub(crate) mod crash_hook;
 mod delivery;
 mod events;
 pub mod host;
@@ -334,6 +334,10 @@ pub(crate) struct SessionRecord {
     /// each launch. Absent when the host could not name one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_model: Option<crate::management::OpenModel>,
+    /// The plan's `render_tags`, frozen with it: whether the session's tags are
+    /// rendered to the model. Tags are assigned and served either way.
+    #[serde(default)]
+    pub render_tags: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

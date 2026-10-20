@@ -496,6 +496,11 @@ async fn setup_refusal_and_outage_end_the_run_by_code_and_the_next_send_retries(
             detail,
             "{status}"
         );
+        // The failing provider and its reason ride beside the role code.
+        assert_eq!(status["error"]["provider"], "magic-context", "{status}");
+        if let Some(answer) = &answer {
+            assert_eq!(status["error"]["reason"], answer["reason"]);
+        }
         // No prompt reached the host.
         assert!(h.f.host.session(|s| s.rows.is_empty()));
         *h.mc.setup.lock().unwrap() = None;
@@ -1109,4 +1114,142 @@ async fn symlinked_root_shares_the_daemons_canonical_session_identity() {
         assert_eq!(read["lineage_id"], page["lineage_id"]);
         assert_eq!(read["messages"], page["messages"]);
     }
+}
+
+/// Send `prompt` on a session with no compaction provider, with or without a plan,
+/// and answer its turn.
+async fn plain_turn(h: &Hosted, prompt: &str, send_id: &str, plan: Option<Value>) -> Value {
+    let mut params = send(prompt, send_id);
+    if let Some(plan) = plan {
+        params["plan"] = plan;
+    }
+    let reply = h.f.call(&owner(), "session.send", params).await.unwrap();
+    h.f.host
+        .answer(&h.f.host.only(), &format!("answer to {prompt}"), None);
+    reply
+}
+
+#[tokio::test]
+async fn a_session_without_a_compaction_provider_tags_every_entry_and_resolves_them() {
+    let h = hosted();
+    plain_turn(&h, "untagged plan héllo", "first", None).await;
+    let page = h.read().await;
+    let messages = page["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2, "{page}");
+    for message in messages {
+        assert!(
+            message["tags"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row.get("tag").is_some()),
+            "an entry without a tagged part: {message}"
+        );
+    }
+    let tag = messages[0]["tags"][0]["tag"].as_str().unwrap().to_owned();
+    let resolved =
+        h.f.call(&owner(), "session.resolve", json!({"tag": tag}))
+            .await
+            .unwrap();
+    assert_eq!(resolved["content"], "untagged plan héllo");
+    assert_eq!(resolved["ordinal"], 0);
+    assert_eq!(resolved["part"], messages[0]["tags"][0]["part"]);
+    // The next run's tags continue above the first run's.
+    plain_turn(&h, "second", "second", None).await;
+    let later = h.read().await;
+    assert_eq!(later["messages"][0]["tags"], messages[0]["tags"]);
+    let number = |row: &Value| -> u64 {
+        row["tag"]
+            .as_str()
+            .unwrap()
+            .trim_matches('§')
+            .parse()
+            .unwrap()
+    };
+    assert!(number(&later["messages"][2]["tags"][0]) > number(&messages[1]["tags"][0]));
+}
+
+#[tokio::test]
+async fn resolve_refuses_unknown_and_malformed_tags_and_bad_ranges_by_name() {
+    let h = hosted();
+    plain_turn(&h, "range héllo", "first", None).await;
+    let page = h.read().await;
+    let tag = page["messages"][0]["tags"][0]["tag"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let owner = owner();
+    let call = |params: Value| h.f.call(&owner, "session.resolve", params);
+    let error = call(json!({"tag": "§9999§"})).await.unwrap_err();
+    assert_eq!(error.code, errors::UNKNOWN_TAG, "{error:?}");
+    for malformed in ["§0§", "12", "§012§"] {
+        let error = call(json!({"tag": malformed})).await.unwrap_err();
+        assert_eq!(error.code, errors::INVALID_PARAMS);
+        assert_eq!(error.detail.unwrap()["field"], "tag", "{malformed}");
+    }
+    for (start, end) in [(0, 12), (3, 2)] {
+        let error = call(json!({"tag": tag, "range": {"start": start, "end": end}}))
+            .await
+            .unwrap_err();
+        assert_eq!(error.detail.unwrap()["field"], "range");
+    }
+    let ranged = call(json!({"tag": tag, "range": {"start": 6, "end": 11}}))
+        .await
+        .unwrap();
+    assert_eq!(ranged["content"], "héllo");
+    let empty = call(json!({"tag": tag, "range": {"start": 11, "end": 11}}))
+        .await
+        .unwrap();
+    assert_eq!(empty["content"], "");
+}
+
+#[tokio::test]
+async fn render_tags_without_a_provider_prefixes_tagged_text_and_skips_provider_state() {
+    let h = hosted();
+    let mut plan = worker_plan();
+    plan["render_tags"] = json!(true);
+    let reply = plain_turn(&h, "rendered prompt", "first", Some(plan)).await;
+    assert_ne!(reply["state"], "error", "{reply}");
+    // A model text part that carries provider metadata renders as stored.
+    let native = h.f.host.session(|s| s.native.clone());
+    h.f.host.push_raw(
+        &json!({"info": {"id": "msg_9100", "sessionID": native, "role": "assistant", "finish": "stop",
+            "time": {"created": 9100, "completed": 9100}},
+            "parts": [{"id": "prt_9100", "type": "text", "text": "stateful", "metadata": {"openai": {"itemId": "msg_x"}}}]})
+        .to_string(),
+    );
+    let page = h.read().await;
+    let StepOutcome::Send(rendered) = h.step().await else {
+        panic!("no rendered step")
+    };
+    let prefixed: Vec<(String, String)> = rendered
+        .edits
+        .iter()
+        .filter_map(|edit| match edit {
+            ShimEdit::Prepend { mid, text, .. } => Some((mid.clone(), text.clone())),
+            _ => None,
+        })
+        .collect();
+    let mid = |i: usize| page["messages"][i]["mid"].as_str().unwrap().to_owned();
+    let tag = |i: usize| {
+        page["messages"][i]["tags"][0]["tag"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    // User text and plain model text carry `§N§ `; the stateful text does not.
+    assert!(
+        prefixed.contains(&(mid(0), format!("{} ", tag(0)))),
+        "{prefixed:?}"
+    );
+    assert!(
+        prefixed.contains(&(mid(1), format!("{} ", tag(1)))),
+        "{prefixed:?}"
+    );
+    assert!(
+        !prefixed.iter().any(|(m, _)| m == "msg_9100"),
+        "{prefixed:?}"
+    );
+    // Its tag still exists and resolves.
+    assert!(page["messages"][2]["tags"][0]["tag"].is_string());
 }

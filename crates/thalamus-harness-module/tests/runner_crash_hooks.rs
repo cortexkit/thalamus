@@ -1,7 +1,8 @@
-//! The runner's named crash points exist only in builds with the test-only
-//! `runner-crash-hooks` feature. Their one entry is the `THALAMUS_RUNNER_CRASH_DIR`
-//! variable, so the variable's name appearing in the module binary means hook code
-//! was compiled in.
+//! The runner's named crash points and its model-input capture are compiled only with
+//! the test-only `runner-crash-hooks` feature. The crash points read the
+//! `THALAMUS_RUNNER_CRASH_DIR` environment variable and the capture writes the file
+//! `runner-model-inputs.jsonl`; either string appearing in the module binary means the
+//! code using it was compiled in.
 
 use cortexkit_test_support::ckdev_binary;
 
@@ -12,11 +13,18 @@ fn the_module_binary_holds_crash_hook_code_only_with_its_feature() {
     let binary_path = ckdev_binary(env!("CARGO_BIN_EXE_ck-thalamus-harness"));
     let path = binary_path.display();
     let binary = std::fs::read(&binary_path).unwrap();
-    let needle = b"THALAMUS_RUNNER_CRASH_DIR";
-    let compiled_in = binary.windows(needle.len()).any(|w| w == needle);
-    assert_eq!(
-        compiled_in,
-        cfg!(feature = "runner-crash-hooks"),
-        "{path}: crash hook code compiled in = {compiled_in}"
-    );
+    // The crash dir variable is the hooks' entry; the model-input record file is the
+    // model capture's, which lives behind the same feature.
+    for needle in [
+        b"THALAMUS_RUNNER_CRASH_DIR".as_slice(),
+        b"runner-model-inputs.jsonl".as_slice(),
+    ] {
+        let compiled_in = binary.windows(needle.len()).any(|w| w == needle);
+        assert_eq!(
+            compiled_in,
+            cfg!(feature = "runner-crash-hooks"),
+            "{path}: {} compiled in = {compiled_in}",
+            String::from_utf8_lossy(needle)
+        );
+    }
 }

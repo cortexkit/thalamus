@@ -460,10 +460,11 @@ async fn reads_freeze_finished_entries_and_change_lineage_on_host_edits() {
 }
 
 #[tokio::test]
-async fn undeclared_tag_rendering_and_malformed_senders_are_refused() {
+async fn malformed_tag_rendering_and_senders_are_refused() {
+    // `render_tags: true` is accepted on any session now that the runner declares
+    // `tags`; only a non-boolean is refused.
     let f = fixture();
     for (member, value, field) in [
-        ("render_tags", json!(true), "plan.render_tags"),
         ("render_tags", json!("yes"), "plan.render_tags"),
         (
             "senders",

@@ -75,6 +75,19 @@ impl Harness for OpenCode {
     fn tool_pair_split(&self, _: &[Transcript], _: &Plan) -> bool {
         false
     }
+    /// OpenCode 1.18.35 keeps the provider's metadata for a text part in the part's
+    /// `metadata` (`TextPart`, `packages/schema/src/v1/session.ts:102-115`, filled from
+    /// the stream's `providerMetadata` in `session/processor.ts:500-544`) and sends it
+    /// back with the text as `providerMetadata` (`session/message-v2.ts:288-294`). A
+    /// text part with any metadata therefore carries provider state.
+    fn carries_provider_state(&self, part: &Part) -> bool {
+        serde_json::from_str::<Value>(&part.bytes).is_ok_and(|value| {
+            value["type"] == "text"
+                && value["metadata"]
+                    .as_object()
+                    .is_some_and(|metadata| !metadata.is_empty())
+        })
+    }
 }
 
 /// The engine's view of the stored entries, in ordinal order. `entries` holds each

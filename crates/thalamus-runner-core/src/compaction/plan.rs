@@ -77,6 +77,12 @@ pub trait Harness {
     /// or tool-call arguments. Host schemas decide which field carries that text.
     fn is_text(&self, part: &Part) -> bool;
     fn tool_pair_split(&self, transcript: &[Transcript], plan: &Plan) -> bool;
+    /// True for a model-written text part that carries provider state (a signature,
+    /// an item id, a phase) which travels back to the provider with its text. Such text
+    /// renders exactly as stored: its tag is metadata only.
+    fn carries_provider_state(&self, _part: &Part) -> bool {
+        false
+    }
     fn role_order_broken(&self, _transcript: &[Transcript], _plan: &Plan) -> bool {
         false
     }
@@ -343,8 +349,10 @@ pub(crate) fn append_tags(
                 .get(&entry.mid)
                 .and_then(|parts| parts.get(&part.key))
                 .copied();
-            let assistant_allowed =
-                entry.role != "assistant" || frozen.unwrap_or(policy.render_assistant_text_tags);
+            let assistant_allowed = entry.role != "assistant"
+                || frozen.unwrap_or(
+                    policy.render_assistant_text_tags && !harness.carries_provider_state(part),
+                );
             while row_at < rows.len() && (rows[row_at].0 as usize) < at {
                 row_at += 1;
             }

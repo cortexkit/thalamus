@@ -124,7 +124,9 @@ Every refusal is an ERROR body `{code, message, detail?}` and writes nothing.
 | `invalid_params` | `model`, `system`, `agent`, `permissions` or `disabled_builtins` on a later send that differs from the value frozen at admission, or a malformed one at admission | `field` |
 | `invalid_params` | `retention` that is zero, longer than the frozen value, sent to a session admitted without one, or above the maximum | `field`, plus `max_seconds` when it is above the maximum |
 | `invalid_params` | A plan's `compaction_item` or `composition.compaction` when the module runs no compaction service, or a malformed item | `field: "plan.compaction_item"` (or its member) |
-| `invalid_params` | `render_tags: true` in a plan without a `compaction_item`: only the compaction plan renders tags | `field: "plan.render_tags"` |
+| `invalid_params` | A plan's `render_tags` that is not a boolean | `field: "plan.render_tags"` |
+| `invalid_params` | `session.resolve` with a malformed tag, or a range whose start is after its end or whose end is past the content | `field: "tag"` or `field: "range"` |
+| `unknown_tag` | `session.resolve` of a well-formed tag the session never assigned (or one of a replaced lineage) | — |
 | `context_ceiling` | A send while the session's last model step was refused at the context ceiling and no newer view has arrived | `window`, `size`, `cause` |
 | `invalid_params` | A non-empty `step_transform_items` (no hooks) | `field: "plan.step_transform_items"` |
 | `invalid_params` | An optional tool item, a literal `optional: false`, an unknown item member, or a duplicate provider in one list | `field`, naming the item or the list |
@@ -160,8 +162,8 @@ Each `session.read` entry is one OpenCode message row. The runner fills the enve
 `time` (a legacy extension), `tool_calls` (each with `tool_call_id` set to the part's `callID`), and
 `run` (`run_id`, `episode`, `final`) when the runner wrote the user message the row
 answers, and `tags`: one `{part, tag?}` row per part, keyed by the part's index, with
-the part's durable `§N§` tag on text parts and finished tool outputs of sessions that
-host a compaction provider. `message` is the finished host row as first ingested into the runner's durable
+the part's durable `§N§` tag on text parts and finished tool outputs, in every
+session, with or without a compaction provider. `message` is the finished host row as first ingested into the runner's durable
 journal, not a fresh projection of mutable host history. Unfinished assistant rows
 are withheld, native summary rows are excluded, and a host edit/revert that changes
 stored model content starts a new lineage. `origin` is deliberately absent: 0.3.0
@@ -169,6 +171,27 @@ defers origins and attestation.
 
 A page also carries `lineage_id`, `next_from_ordinal` when more rows follow, and
 `head`, the last durable stream event.
+
+## Tags
+
+The runner declares `tags` and serves the group on every session. After each durable
+transcript write it tags each new entry's text parts and finished tool outputs in the
+shared tag ledger, the same ledger and the same tagging the compaction path uses, so a
+compacted session's tags are unchanged. Reads carry one `{part, tag?}` row per part.
+`session.resolve` answers a tag's exact stored content (or a range of it, counted in
+Unicode scalar values) and writes nothing: a malformed tag is `invalid_params` naming
+`tag`, a bad range `invalid_params` naming `range`, an empty in-range range `""`, and
+a well-formed tag the session never assigned `unknown_tag`.
+
+`plan.render_tags: true` is accepted on any session and frozen with the plan (its
+identity covers it, so a differing later plan is `plan_drift`). Rendering is the views
+engine's own: on a session without a compaction provider it renders over an empty
+plan. User text and a tool result's text get the tag, one space, then the text. Model
+text gets the prefix only where its OpenCode text part carries no provider state: a
+text part with any `metadata` (OpenCode 1.18.35 keeps the provider's metadata there,
+`packages/schema/src/v1/session.ts:102-115`, and sends it back with the text,
+`session/message-v2.ts:288-294`) renders as stored. The choice for each model text
+part is fixed at its first render.
 
 ## Hosting a compaction provider
 
@@ -190,6 +213,8 @@ A plan's `compaction_item` (`{provider, preset?, params?}`) names the session's
   even before anything is written, since its reads already report it. A
   `refuse` ends the run `error` with the role code as `provider_code` and the provider's
   own code as `provider_detail_code`; no answer ends it with `compaction_unavailable`.
+  Either way the run error names the provider module (`provider`) and the reason
+  (`reason`).
 - **Tags and notices.** After every durable transcript write the runner tags each new
   entry's text parts and finished tool outputs in the tag ledger, records an advance
   notice in the views engine, and then publishes it on
@@ -301,7 +326,7 @@ the member, before any send is recorded. There is no generic fallback to `queue`
 | `input_token_cap` | refused | `budget` is refused; no invented token estimate |
 | `structured_output` | refused | `structured_output` is refused |
 | `adopt` | later | Served with the host-start head plan; `session.adopt` currently refuses `invalid_params` naming `method` |
-| `tags` | **served** | Tags are rendered by the compaction plan and served in reads; `plan.render_tags: true` without a `compaction_item` refuses naming `plan.render_tags` |
+| `tags` | **served** | Every session's text parts and finished tool outputs are tagged in the shared tag ledger and served in reads and `session.resolve`; `plan.render_tags: true` renders them with or without a compaction provider (see [Tags](#tags)) |
 | `run_tool_calls` | served | Durable `run.tool_calls` pages with host arguments, outcome and stored JSON result size |
 | `delivery_order` | served | Ordered lists, pending sends, sender grants, dedupe/expiry and typed templates |
 
@@ -325,7 +350,7 @@ which mode actually landed. String sends retain their existing meaning.
 A template send has **no `prompt` member**. The runner renders the sender's declared
 template itself and validates its JCS digest, every required/extra slot, integer
 bounds, percentages and enum membership. A tag slot cannot validate until this
-session has assigned tags; the unserved tags group assigns none. An unknown template,
+session has assigned tags. An unknown template,
 bad digest, invalid slot, prompt beside template (even empty), or missing/empty prompt
 without a template is `invalid_params` naming `template`, with no writes. Ordinary
 non-template prompts never acquire system authority. A valid template falls through
@@ -464,13 +489,13 @@ real external adapter described above; no passed/failed live verdict is claimed.
 | Case | Status | What the adapter needs / why not applicable |
 |---|---|---|
 | `read_stable_across_host_metadata_change` | unverified | Real daemon route; scripted model and conformance_echo provider; change_host_metadata that never changes modeled content |
-| `tags_on_every_read_entry` | not applicable | tags is undeclared; needs part/tag ledger, resolve and render-plan fixture |
-| `tags_never_reused_across_runs` | not applicable | tags is undeclared; needs part/tag ledger, resolve and render-plan fixture |
-| `tags_exist_whether_or_not_rendered` | not applicable | tags is undeclared; needs part/tag ledger, resolve and render-plan fixture |
-| `tags_resolve_returns_stored_content` | not applicable | tags is undeclared; needs part/tag ledger, resolve and render-plan fixture |
-| `tags_resolve_unknown_tag_refused` | not applicable | tags is undeclared; needs part/tag ledger, resolve and render-plan fixture |
-| `tags_resolve_range_refused` | not applicable | tags is undeclared; needs part/tag ledger, resolve and render-plan fixture |
-| `tags_model_written_tags_stored_verbatim` | not applicable | tags is undeclared; needs part/tag ledger, resolve and render-plan fixture |
+| `tags_on_every_read_entry` | passed live | 481b9d4a run, see the conformance README |
+| `tags_never_reused_across_runs` | passed live | 481b9d4a run, see the conformance README |
+| `tags_exist_whether_or_not_rendered` | passed live | 481b9d4a run, see the conformance README |
+| `tags_resolve_returns_stored_content` | passed live | 481b9d4a run, see the conformance README |
+| `tags_resolve_unknown_tag_refused` | passed live | 481b9d4a run, see the conformance README |
+| `tags_resolve_range_refused` | passed live | 481b9d4a run, see the conformance README |
+| `tags_model_written_tags_stored_verbatim` | passed live | 481b9d4a run, see the conformance README |
 | `run_tool_calls_listed_in_dispatch_order` | unverified | Real daemon route; scripted model and conformance_echo provider; three ordered calls with exact args/results; provider attribution must be observed, not guessed |
 | `run_tool_calls_unknown_run_refused` | unverified | Real daemon route; scripted model and conformance_echo provider |
 | `run_tool_calls_indeterminate_until_result` | unverified | Real daemon route; scripted model and conformance_echo provider; held native tool; actual dispatch-intent/outcome evidence (not yet exposed) |

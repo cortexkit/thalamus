@@ -3,7 +3,11 @@
 //! The provider contract and durable view decisions live in runner-core. This module
 //! owns the claim-check transport; neither the bus nor the provider rewrites host history.
 pub mod client;
+// Test-only capture of the model input the runner rendered at each step, for the
+// conformance kit; see the module's doc.
 pub mod consumer;
+#[cfg(feature = "runner-crash-hooks")]
+pub(crate) mod model_capture;
 pub mod opencode;
 pub mod publisher;
 pub mod service;

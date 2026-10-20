@@ -10130,22 +10130,7 @@ test_file = "crates/thalamus-harness-module/src/runner/tests_030.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
 target = "--lib"
-expect_red = ["runner::tests::upgrade::undeclared_tag_rendering_and_malformed_senders_are_refused"]
-select = "expected"
-timeout_s = 120
-build_timeout_s = 1800
-
-[[control]]
-id = "llm-runner030-undeclared-tag-rendering-refused"
-guards = "A runner without tags refuses a render_tags plan before launch."
-file = "crates/thalamus-harness-module/src/runner/plan.rs"
-old = 'cortexkit_role_llm_runner::tags::check_plan(plan, super::GROUPS).map_err(invalid)?;'
-new = '/* NON-VACUITY BREAK: render_tags capability check removed */'
-test_file = "crates/thalamus-harness-module/src/runner/tests_030.rs"
-runner = "cargo"
-package = "thalamus-harness-module"
-target = "--lib"
-expect_red = ["runner::tests::upgrade::undeclared_tag_rendering_and_malformed_senders_are_refused"]
+expect_red = ["runner::tests::upgrade::malformed_tag_rendering_and_senders_are_refused"]
 select = "expected"
 timeout_s = 120
 build_timeout_s = 1800
@@ -10827,6 +10812,53 @@ runner = "cargo"
 package = "thalamus-harness-module"
 target = "--lib"
 expect_red = ["runner::tests::compaction_tests::a_refusal_left_from_one_run_never_ends_the_next_one"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "llm-runner-model-capture-absent-from-normal-binary"
+guards = "The shipped module binary contains no model-input capture code: its record file's name must not appear in a binary built without runner-crash-hooks. The mutant names the file on the normal step path; the binary scan must fail."
+file = "crates/thalamus-harness-module/src/compaction/service.rs"
+old = """        // Test builds record the model input this step renders, for the conformance"""
+new = """        let _ = std::env::var_os("runner-model-inputs.jsonl"); // NON-VACUITY BREAK
+        // Test builds record the model input this step renders, for the conformance"""
+test_file = "crates/thalamus-harness-module/tests/runner_crash_hooks.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--test runner_crash_hooks"
+expect_red = ["the_module_binary_holds_crash_hook_code_only_with_its_feature"]
+select = "expected"
+timeout_s = 120
+build_timeout_s = 1800
+
+
+[[control]]
+id = "llm-runner-tags-unknown-tag-refused-by-code"
+guards = "session.resolve refuses a well-formed tag the session never assigned with unknown_tag, not invalid_params."
+file = "crates/thalamus-harness-module/src/runner/compaction.rs"
+old = """            Err(thalamus_runner_core::TagError::UnknownTag { .. }) => return Err(unknown()),"""
+new = """            Err(thalamus_runner_core::TagError::UnknownTag { .. }) => return Err(Refusal::invalid(TAG_FIELD)), // NON-VACUITY BREAK"""
+test_file = "crates/thalamus-harness-module/src/runner/tests_compaction.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::compaction_tests::resolve_refuses_unknown_and_malformed_tags_and_bad_ranges_by_name"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "llm-runner-tags-on-sessions-without-a-compaction-item"
+guards = "A session without a compaction provider still tags every entry: a runner that declares tags tags every session."
+file = "crates/thalamus-harness-module/src/runner/compaction.rs"
+old = """            return compaction.tag_session(&lineage_of(session_ref, &session, &current));"""
+new = """            return Ok(()); // NON-VACUITY BREAK"""
+test_file = "crates/thalamus-harness-module/src/runner/tests_compaction.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::compaction_tests::a_session_without_a_compaction_provider_tags_every_entry_and_resolves_them"]
 select = "expected"
 timeout_s = 600
 build_timeout_s = 1800

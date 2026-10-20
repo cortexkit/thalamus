@@ -244,9 +244,6 @@ impl Runner {
         let Some(mut session) = self.session(session_ref).map_err(|r| r.message)? else {
             return Ok(());
         };
-        let Some(mut record) = session.compaction.clone() else {
-            return Ok(());
-        };
         if session.expired_at.is_some() {
             return Ok(());
         }
@@ -255,8 +252,8 @@ impl Runner {
             .as_ref()
             .map(|(_, history)| entries(history))
             .transpose()?;
-        let mut lineage_moved = false;
         if let Some((old_lineage, _)) = &changed {
+            // The byte-identical prefix keeps its tags in the new lineage.
             let keep: Vec<String> = old
                 .as_deref()
                 .unwrap_or_default()
@@ -266,7 +263,13 @@ impl Runner {
                 .filter_map(|(a, _)| a.1["info"]["id"].as_str().map(str::to_owned))
                 .collect();
             compaction.lineage_changed(session_ref, old_lineage, &session.lineage, &keep)?;
-        } else if compaction.state_lost(session_ref, &record)? {
+        }
+        let Some(mut record) = session.compaction.clone() else {
+            // Every session's parts carry tags, compacted or not.
+            return compaction.tag_session(&lineage_of(session_ref, &session, &current));
+        };
+        let mut lineage_moved = false;
+        if changed.is_none() && compaction.state_lost(session_ref, &record)? {
             // The runner's own session record proves these floors. One ingest may have
             // handed out tags after the tag floor was last recorded, hence the jump.
             let floors = LostFloors {
@@ -519,19 +522,31 @@ impl Runner {
                 }),
             );
         }
-        let Some(mut record) = session.compaction.clone() else {
-            // No provider: the history goes out as written.
+        if session.compaction.is_none() && !session.render_tags {
+            // No provider and no rendered tags: the history goes out as written.
             return StepOutcome::Send(crate::compaction::service::Rendered {
                 version: 0,
                 edits: vec![],
             });
-        };
+        }
         let current = match entries(&session.history) {
             Ok(current) => current,
             Err(error) => {
                 tracing::warn!(target: "compaction", reason = "transcript_unreadable", error = %error, "model step refused");
                 return StepOutcome::Unavailable("transcript_unreadable");
             }
+        };
+        let Some(mut record) = session.compaction.clone() else {
+            // No provider, but the plan renders tags: the views engine renders them
+            // over an empty plan, as it would under a view.
+            let lin = lineage_of(session_ref, &session, &current);
+            return match compaction.render_tags_only(&lin) {
+                Ok(rendered) => StepOutcome::Send(rendered),
+                Err(error) => {
+                    tracing::warn!(target: "compaction", reason = "tag_render_failed", error = %error, "model step refused");
+                    StepOutcome::Unavailable("tag_render_failed")
+                }
+            };
         };
         let project_root = match canonical_root(std::path::Path::new(&session.project_root)) {
             Ok(root) => root,
@@ -592,18 +607,28 @@ impl Runner {
         binding: &Binding,
         params: &Value,
     ) -> Result<Value, Refusal> {
+        use cortexkit_role_llm_runner::tags::{RANGE_FIELD, TAG_FIELD};
         let request: ResolveRequest = decode_strict(params, &["tag", "range"])?;
-        let number = request
+        // A malformed tag is refused by field; a well-formed one the session never
+        // assigned is `unknown_tag`, terminal, since tags are never reused.
+        let tag = request
             .number()
-            .map_err(|_| Refusal::invalid(cortexkit_role_llm_runner::tags::TAG_FIELD))?;
+            .ok()
+            .and_then(|number| thalamus_runner_core::Tag::new(number).ok())
+            .ok_or_else(|| Refusal::invalid(TAG_FIELD))?;
+        let unknown = || {
+            Refusal::new(
+                errors::UNKNOWN_TAG,
+                "the session never assigned this tag",
+                None,
+            )
+        };
         let Some(session) = self.readable(binding).await? else {
-            return Err(Refusal::invalid(cortexkit_role_llm_runner::tags::TAG_FIELD));
+            return Err(unknown());
         };
         let compaction = self
             .compaction()
             .ok_or_else(|| Refusal::transient("tags are unavailable"))?;
-        let tag = thalamus_runner_core::Tag::new(number)
-            .map_err(|_| Refusal::invalid(cortexkit_role_llm_runner::tags::TAG_FIELD))?;
         let range = request
             .range
             .as_ref()
@@ -613,25 +638,31 @@ impl Runner {
             .resolve(&binding.session_ref()?, tag, range)
         {
             Ok(resolved) => resolved,
+            Err(thalamus_runner_core::TagError::UnknownTag { .. }) => return Err(unknown()),
             Err(thalamus_runner_core::TagError::RangeOutOfBounds { .. }) => {
-                return Err(Refusal::invalid(
-                    cortexkit_role_llm_runner::tags::RANGE_FIELD,
-                ))
+                return Err(Refusal::invalid(RANGE_FIELD))
             }
-            Err(_) => return Err(Refusal::invalid(cortexkit_role_llm_runner::tags::TAG_FIELD)),
+            Err(error) => {
+                tracing::warn!(target: "runner", reason = "tag_ledger_unreadable", error = %error, "session.resolve refused");
+                return Err(Refusal::transient(
+                    "the tag ledger cannot be read right now",
+                ));
+            }
         };
+        // A tag of a replaced lineage names no part of the transcript the session now
+        // reads, so there is no ordinal to answer with.
         if resolved.lineage != session.lineage {
-            return Err(Refusal::invalid(cortexkit_role_llm_runner::tags::TAG_FIELD));
+            return Err(unknown());
         }
         let ordinal = session
             .history
             .iter()
-            .position(|m| {
-                serde_json::from_str::<Value>(m)
-                    .ok()
-                    .is_some_and(|m| m["info"]["id"] == resolved.row.mid.as_str())
+            .enumerate()
+            .find_map(|(ordinal, text)| {
+                let message = entry(ordinal as u64, text).ok()?;
+                (message["info"]["id"] == resolved.row.mid.as_str()).then_some(ordinal)
             })
-            .ok_or_else(|| Refusal::invalid(cortexkit_role_llm_runner::tags::TAG_FIELD))?;
+            .ok_or_else(unknown)?;
         let mut reply = ResolveReply::new(
             request.tag.clone(),
             ordinal as u64,

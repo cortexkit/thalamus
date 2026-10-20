@@ -78,7 +78,7 @@ pub(crate) fn reached(point: &str) {
 /// The directory must be a real directory (not a symlink) with mode 0700. Another
 /// account's 0700 directory is unreadable to this process, so its `arm` can never
 /// match; only the account running the runner can arm a stop or read the answer.
-fn owner_only(dir: &Path) -> bool {
+pub(crate) fn owner_only(dir: &Path) -> bool {
     std::fs::symlink_metadata(dir)
         .is_ok_and(|m| m.is_dir() && m.permissions().mode() & 0o777 == 0o700)
 }
