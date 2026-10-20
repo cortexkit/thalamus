@@ -1624,19 +1624,6 @@ expect_red = ["tests::exits_successfully_on_daemon_eof"]
 expect_message = "daemon EOF must be a successful exit"
 
 [[control]]
-id = "harness-module-refused-callback-unacknowledged"
-guards = "A terminal core refusal is durably stopped but never acknowledged as delivered"
-file = "crates/thalamus-harness-module/src/core_client.rs"
-old = ".stop_callback(&callback, &code, crate::now())?;"
-new = ".acknowledge(callback.sequence, &callback.recipient)?; // NON-VACUITY BREAK"
-test_file = "crates/thalamus-harness-module/src/tests.rs"
-runner = "cargo"
-package = "thalamus-harness-module"
-target = "--lib"
-expect_red = ["tests::refused_callback_is_left_unacknowledged_across_restart"]
-expect_message = "refused callback must remain unacknowledged"
-
-[[control]]
 id = "opencode-host-signals-recheck-identity"
 guards = "A reused PID or group never grants signalling authority over another process"
 file = "crates/thalamus-harness/src/process_identity.rs"
@@ -10741,13 +10728,70 @@ build_timeout_s = 1800
 
 [[control]]
 id = "harness-provider-notice-currentness-stays-local"
-guards = "A tool provider's notice is current when handed over; its currentness check never goes to core, which refuses ids it did not issue"
-file = "crates/thalamus-harness-module/src/runner/core_relay.rs"
-old = "} else if self.provider_delivery(&id) {"
-new = "} else if false && self.provider_delivery(&id) { // NON-VACUITY BREAK: send the check to core again"
+guards = "A tool provider's notice is current when handed over, answered in the module from the ledger; treated as unknown, it never reaches the host"
+file = "crates/thalamus-harness-module/src/runner.rs"
+old = "matches!(receipt.request.caller, DeliveryCaller::Provider { .. })"
+new = "false /* NON-VACUITY BREAK: a provider notice is treated as unknown */"
 test_file = "crates/thalamus-harness-module/src/opencode_tests.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
 target = "--lib"
-select = "expected"
-expect_red = ["opencode::tests::provider_notice_is_current_locally_and_reaches_the_host", "runner::core_relay::tests::runner_deliveries_and_provider_notices_are_answered_locally"]
+expect_red = ["opencode::tests::native_push_enters_ledger_as_system_notice", "opencode::tests::provider_notice_is_current_locally_and_reaches_the_host", "runner::tests::runner_deliveries_and_provider_notices_are_current_and_nothing_else_is"]
+timeout_s = 900
+build_timeout_s = 1800
+
+[[control]]
+id = "harness-runner-wakes-on-its-own-outcome"
+guards = "The ledger's receipt listener wakes the llm-runner when one of its deliveries reaches an outcome"
+file = "crates/thalamus-harness-module/src/runner.rs"
+old = "wake.notify_one();"
+new = "let _ = &wake; // NON-VACUITY BREAK: an outcome never wakes the runner"
+test_file = "crates/thalamus-harness-module/src/runner/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::only_an_outcome_of_a_runner_delivery_wakes_the_runner"]
+timeout_s = 900
+build_timeout_s = 1800
+
+[[control]]
+id = "harness-runner-sweep-reads-outstanding-receipts"
+guards = "The runner's watcher sweep reads every outstanding send's receipt, so an outcome recorded just before a restart is still recorded"
+file = "crates/thalamus-harness-module/src/runner/events.rs"
+old = "if outstanding {"
+new = "if false && outstanding { // NON-VACUITY BREAK: the sweep skips outstanding sends"
+test_file = "crates/thalamus-harness-module/src/runner/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::an_outcome_recorded_just_before_a_restart_is_picked_up_by_the_next_runner", "runner::tests::steer_races::late_landing_updates_the_native_receipt_without_reopening_the_run"]
+timeout_s = 900
+build_timeout_s = 1800
+
+[[control]]
+id = "harness-health-lease-compares-the-fence"
+guards = "A health report says the writer lease is lost once a newer writer has stamped a higher epoch into the store's fence"
+file = "crates/thalamus-harness-module/src/health.rs"
+old = "Ok(Ok(Ok(stamped))) if u64::try_from(stamped).is_ok_and(|stamped| stamped <= held) => None,"
+new = "Ok(Ok(Ok(_))) => None, // NON-VACUITY BREAK: the fence epoch is never compared"
+test_file = "crates/thalamus-harness-module/src/health.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["health::tests::health_report_reads_the_writer_fence_without_a_timer"]
+timeout_s = 900
+build_timeout_s = 1800
+
+[[control]]
+id = "harness-ledger-reports-each-transition"
+guards = "Every committed receipt transition is reported to the ledger's receipt listener"
+file = "crates/thalamus-harness/src/ledger.rs"
+old = "self.report(std::slice::from_ref(&change));"
+new = "// NON-VACUITY BREAK: a transition is never reported"
+test_file = "crates/thalamus-harness/src/ledger/tests.rs"
+runner = "cargo"
+package = "thalamus-harness"
+target = "--lib"
+expect_red = ["ledger::tests::handed_over_delivery_withdrawn_by_interrupt_is_not_sent", "ledger::tests::outcome_unknown_moves_to_not_sent_only_when_the_host_exited_before_landing", "ledger::tests::provider_delivery_keeps_its_own_id_and_reports_every_revision", "ledger::tests::receipt_changes_reach_the_listener_in_commit_order_and_write_no_callback_rows", "ledger::tests::unknown_resolves_to_host_history_once_and_reports_the_correction_in_order"]
+timeout_s = 600
+build_timeout_s = 1800

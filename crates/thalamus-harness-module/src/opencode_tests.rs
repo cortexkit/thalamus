@@ -3,11 +3,8 @@ use super::*;
 mod core_open;
 #[path = "lane_tests.rs"]
 mod lanes;
+use crate::tests::open;
 use crate::tests::scratch;
-use crate::{
-    core_client::{CoreError, RECEIPT_OP},
-    tests::open,
-};
 use std::{
     fs,
     io::{BufRead, BufReader},
@@ -61,18 +58,6 @@ impl Drop for Managed {
         }
     }
 }
-struct Core(std::sync::Mutex<Vec<(String, Vec<u8>)>>);
-#[async_trait]
-impl CoreClient for Core {
-    async fn call(&self, op: &str, body: Vec<u8>) -> Result<Vec<u8>, CoreError> {
-        self.0.lock().unwrap().push((op.into(), body));
-        Ok(if op == core_client::CURRENT_OP {
-            br#"{"current":true}"#.to_vec()
-        } else {
-            br#"{"ok":true}"#.to_vec()
-        })
-    }
-}
 fn fake_config(root: &std::path::Path, bridge: bool) -> Config {
     use std::os::unix::fs::PermissionsExt;
     let executable = root.join("opencode");
@@ -123,7 +108,6 @@ async fn ui_uses_existing_leased_store_without_creating_another_database() {
             root.0.clone(),
             ledger,
             store.clone(),
-            Arc::new(Core(std::sync::Mutex::new(vec![]))),
             Arc::new(Health::default()),
         )
         .expect("UI did not initialize on the existing leased store"),
@@ -167,15 +151,9 @@ fn ui_startup_without_existing_store_is_refused_by_name() {
         .err()
         .expect("UI bridge initialized without the existing store");
     assert_eq!(bridge_error.to_string(), "mc_ui_store_unavailable");
-    let manager_error = Manager::new(
-        config,
-        root.0.clone(),
-        ledger,
-        Arc::new(Core(std::sync::Mutex::new(vec![]))),
-        Arc::new(Health::default()),
-    )
-    .err()
-    .expect("UI manager initialized without the existing store");
+    let manager_error = Manager::new(config, root.0.clone(), ledger, Arc::new(Health::default()))
+        .err()
+        .expect("UI manager initialized without the existing store");
     assert_eq!(manager_error.to_string(), "mc_ui_store_unavailable");
 }
 
@@ -211,7 +189,6 @@ async fn configured_module_without_sessions_reports_healthy() {
     let health = Arc::new(Health::default());
     health.connected(true);
     health.storage(None);
-    let core = Arc::new(Core(std::sync::Mutex::new(vec![])));
     let mut config = fake_config(&root.0, true);
     config.plugin =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../opencode-plugin/thalamus/index.mjs");
@@ -227,7 +204,6 @@ async fn configured_module_without_sessions_reports_healthy() {
             root.0.clone(),
             ledger,
             store,
-            core.clone(),
             health.clone(),
         )
         .expect("valid configuration did not initialize the adapter"),
@@ -236,7 +212,6 @@ async fn configured_module_without_sessions_reports_healthy() {
         !root.0.join("hosts").exists(),
         "idle configuration spawned a host"
     );
-    assert!(core.0.lock().unwrap().is_empty());
     let (status, reason, metrics) = health.report();
     assert_eq!(
         status,
@@ -257,13 +232,11 @@ async fn missing_opencode_configuration_degrades_host_not_handshake() {
     let health = Arc::new(Health::default());
     health.connected(true);
     health.storage(None);
-    let core = Arc::new(Core(std::sync::Mutex::new(vec![])));
     assert!(crate::wire::configure_opencode(
         Config::from_path(root.0.join("absent-harness.json")),
         root.0.clone(),
         ledger,
         store,
-        core.clone(),
         health.clone(),
     )
     .is_none());
@@ -286,7 +259,6 @@ async fn missing_opencode_configuration_degrades_host_not_handshake() {
         metrics["components"]["bridge_handshake"]["reason"],
         Value::Null
     );
-    assert!(core.0.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -303,16 +275,8 @@ async fn failed_host_start_does_not_report_a_failed_bridge_handshake() {
         json!({"version":"unsupported"}).to_string(),
     )
     .unwrap();
-    let manager = Managed::new(
-        Manager::new(
-            config,
-            root.0.clone(),
-            ledger,
-            Arc::new(Core(std::sync::Mutex::new(vec![]))),
-            health.clone(),
-        )
-        .unwrap(),
-    );
+    let manager =
+        Managed::new(Manager::new(config, root.0.clone(), ledger, health.clone()).unwrap());
     assert_eq!(
         open_plain(&manager, "caller", None).await,
         Err(Refusal::HostUnavailable)
@@ -337,7 +301,9 @@ fn request(
     origin: DeliveryOrigin,
 ) -> DeliveryRequest {
     DeliveryRequest {
-        delivery_id: DeliveryId(id.into()),
+        // The runner's id prefix: only the runner's own deliveries (and providers'
+        // notices) are current when the host is offered them.
+        delivery_id: DeliveryId(format!("{}{id}", crate::runner::DELIVERY_PREFIX)),
         session: session.id.clone(),
         class,
         origin,
@@ -463,19 +429,17 @@ async fn receipts(manager: &Manager, session: &SessionHandle, ledger: &SharedLed
     )));
 }
 #[tokio::test]
-async fn fake_host_bridge_runner_and_outbox_run_end_to_end() {
+async fn fake_host_bridge_and_runner_run_end_to_end() {
     let root = Scratch(scratch::scratch("fake-opencode-wiring"));
     let (_store, ledger) = open(&root.0.join("ledger.db"));
     let health = Arc::new(Health::default());
     health.connected(true);
     health.storage(None);
-    let core = Arc::new(Core(std::sync::Mutex::new(vec![])));
     let manager = Managed::new(
         Manager::new(
             fake_config(&root.0, true),
             root.0.clone(),
             ledger.clone(),
-            core.clone(),
             health.clone(),
         )
         .unwrap(),
@@ -511,44 +475,6 @@ async fn fake_host_bridge_runner_and_outbox_run_end_to_end() {
         )
         .await
         .is_err());
-    let pending = ledger.lock().unwrap().pending_callbacks().unwrap().len();
-    assert_eq!(
-        core_client::drain_once(&ledger, core.as_ref(), &health)
-            .await
-            .unwrap(),
-        pending
-    );
-    let landed_callbacks: Vec<Callback> = core
-        .0
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|(op, _)| op == RECEIPT_OP)
-        .map(|(_, body)| serde_json::from_slice::<Callback>(body).unwrap())
-        .filter(|callback| {
-            matches!(
-                callback.receipt.state,
-                ReceiptState::Landed {
-                    evidence: LandedEvidence::HostHistory { .. },
-                    ..
-                }
-            )
-        })
-        .collect();
-    assert_eq!(
-        landed_callbacks.len(),
-        3,
-        "core did not receive all history-backed landing receipts"
-    );
-    assert_eq!(
-        core.0
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(op, _)| op.as_str() == RECEIPT_OP)
-            .count(),
-        3
-    );
     manager.interrupt("caller", &session.id).await.unwrap();
     assert_eq!(manager.delete("caller", &session.id).await["ok"], true);
     assert!(manager
@@ -569,8 +495,7 @@ async fn fake_host_bridge_runner_and_outbox_run_end_to_end() {
 #[tokio::test]
 async fn missing_plugin_never_admits_or_dispatches_a_session() {
     let root = Scratch(scratch::scratch("missing-opencode-plugin"));
-    let (_store, ledger) = open(&root.0.join("ledger.db"));
-    let core = Arc::new(Core(std::sync::Mutex::new(vec![])));
+    let (store, ledger) = open(&root.0.join("ledger.db"));
     let health = Arc::new(Health::default());
     let mut config = fake_config(&root.0, false);
     let manager = Managed::new(
@@ -578,7 +503,6 @@ async fn missing_plugin_never_admits_or_dispatches_a_session() {
             config.clone(),
             root.0.clone(),
             ledger.clone(),
-            core.clone(),
             health.clone(),
         )
         .unwrap(),
@@ -587,15 +511,15 @@ async fn missing_plugin_never_admits_or_dispatches_a_session() {
         open_plain(&manager, "caller", None).await,
         Err(Refusal::NotAdmitted)
     );
-    assert!(ledger
-        .lock()
-        .unwrap()
-        .pending_callbacks()
-        .unwrap()
-        .is_empty());
-    assert!(
-        core.0.lock().unwrap().is_empty(),
-        "missing plugin reached delivery currentness"
+    assert_eq!(
+        store
+            .with_conn(
+                |c| c.query_row("SELECT count(*) FROM harness_delivery", [], |r| r
+                    .get::<_, i64>(0))
+            )
+            .unwrap(),
+        0,
+        "missing plugin reached delivery"
     );
     assert_eq!(
         health.report().2["components"]["bridge_handshake"]["ready"],
@@ -603,7 +527,7 @@ async fn missing_plugin_never_admits_or_dispatches_a_session() {
     );
     manager.shutdown().await;
     config.plugin = root.0.join("missing.mjs");
-    assert!(Manager::new(config, root.0.clone(), ledger, core, health).is_err());
+    assert!(Manager::new(config, root.0.clone(), ledger, health).is_err());
     assert_eq!(fs::read_dir(root.0.join("hosts")).unwrap().count(), 0);
 }
 
@@ -680,20 +604,6 @@ async fn native_fixture(
     SessionHandle,
     SharedLedger,
 ) {
-    native_fixture_with_core(budget_ms, |_| Arc::new(Core(std::sync::Mutex::new(vec![])))).await
-}
-
-/// `native_fixture` with the manager's core client built over the fixture's ledger.
-async fn native_fixture_with_core(
-    budget_ms: u64,
-    core: impl FnOnce(SharedLedger) -> Arc<dyn CoreClient>,
-) -> (
-    Scratch,
-    Managed,
-    Arc<crate::native_tools::tests::FakeAft>,
-    SessionHandle,
-    SharedLedger,
-) {
     let root = Scratch(scratch::scratch("fake-native-tools"));
     let (_store, ledger) = open(&root.0.join("ledger.db"));
     let health = Arc::new(Health::default());
@@ -701,7 +611,6 @@ async fn native_fixture_with_core(
         fake_config(&root.0, true),
         root.0.clone(),
         ledger.clone(),
-        core(ledger.clone()),
         health,
     )
     .unwrap();
@@ -887,27 +796,6 @@ async fn native_push_enters_ledger_as_system_notice() {
     assert!(
         matches!(receipt.request.caller, DeliveryCaller::Provider { ref provider, ref scope, .. } if provider.0 == "aft" && *scope == crate::native_tools::tests::scope().ledger_id())
     );
-    assert!(ledger
-        .lock()
-        .unwrap()
-        .pending_callbacks()
-        .unwrap()
-        .iter()
-        .any(|callback| callback.receipt.request.delivery_id == receipt.request.delivery_id));
-}
-
-/// Core answers `delivery.still_current` only for effects it issued itself; for any
-/// other id it refuses with `unknown_effect`.
-struct UnknownEffectCore(std::sync::Mutex<Vec<(String, Vec<u8>)>>);
-#[async_trait]
-impl CoreClient for UnknownEffectCore {
-    async fn call(&self, op: &str, body: Vec<u8>) -> Result<Vec<u8>, CoreError> {
-        self.0.lock().unwrap().push((op.into(), body));
-        Err(CoreError {
-            code: Some("unknown_effect".into()),
-            message: "core never issued this effect id".into(),
-        })
-    }
 }
 
 /// The receipt of the first system notice a provider push put on `session`.
@@ -933,17 +821,7 @@ async fn provider_notice(ledger: &SharedLedger, session: &SessionHandle) -> Rece
 
 #[tokio::test]
 async fn provider_notice_is_current_locally_and_reaches_the_host() {
-    let core = Arc::new(UnknownEffectCore(Default::default()));
-    let wake = Arc::new(tokio::sync::Notify::new());
-    let inner = core.clone();
-    let mut relay = None;
-    let (_root, manager, owner, session, ledger) = native_fixture_with_core(1000, |ledger| {
-        let client: Arc<dyn CoreClient> =
-            Arc::new(crate::runner::RunnerCore::new(inner, ledger, wake));
-        relay = Some(client.clone());
-        client
-    })
-    .await;
+    let (_root, manager, owner, session, ledger) = native_fixture(1000).await;
     owner.mode.store(5, std::sync::atomic::Ordering::SeqCst);
     native_http(
         &manager,
@@ -975,19 +853,6 @@ async fn provider_notice_is_current_locally_and_reaches_the_host() {
             ..
         }
     ));
-    // Its receipts settle in the module's own ledger: the outbox drains without core.
-    let pending = ledger.lock().unwrap().pending_callbacks().unwrap().len();
-    assert!(pending > 0);
-    assert_eq!(
-        core_client::drain_once(&ledger, relay.unwrap().as_ref(), &Health::default())
-            .await
-            .unwrap(),
-        pending
-    );
-    assert!(
-        core.0.lock().unwrap().is_empty(),
-        "a provider notice's currentness or receipt went to core"
-    );
 }
 
 #[tokio::test]
@@ -1016,7 +881,6 @@ async fn native_missing_scope_offers_no_provider_tools_or_bare_fallback() {
         fake_config(&root.0, true),
         root.0.clone(),
         ledger,
-        Arc::new(Core(std::sync::Mutex::new(vec![]))),
         health.clone(),
     )
     .unwrap();
@@ -1075,7 +939,6 @@ async fn native_catalog_outage_refuses_open_retryably_before_host_launch() {
         fake_config(&root.0, true),
         root.0.clone(),
         ledger,
-        Arc::new(Core(std::sync::Mutex::new(vec![]))),
         Arc::new(Health::default()),
     )
     .unwrap();
@@ -1120,14 +983,8 @@ async fn real_opencode_native_tools_off_and_on_provider_envelope() {
             config.providers["model"] = json!(format!("probe/{model}"));
             config.providers["provider"]["probe"]["models"][model] =
                 json!({"name":model,"limit":{"context":32768,"output":1024}});
-            let mut instance = Manager::new(
-                config,
-                root.0.clone(),
-                ledger,
-                Arc::new(Core(std::sync::Mutex::new(vec![]))),
-                Arc::new(Health::default()),
-            )
-            .unwrap();
+            let mut instance =
+                Manager::new(config, root.0.clone(), ledger, Arc::new(Health::default())).unwrap();
             let owner = crate::native_tools::tests::FakeAft::new(3000);
             instance.config.native_tools.enabled = enabled;
             instance.native_provider =
@@ -1148,7 +1005,7 @@ async fn real_opencode_native_tools_off_and_on_provider_envelope() {
                 .deliver(
                     "caller",
                     DeliveryRequest {
-                        delivery_id: DeliveryId("tool-turn".into()),
+                        delivery_id: DeliveryId("llmr:tool-turn".into()),
                         session: session.id.clone(),
                         class: DeliveryClass::Steer,
                         origin: DeliveryOrigin::Person,
@@ -1278,7 +1135,6 @@ async fn native_policy_fixture(
         fake_config(&root.0, true),
         root.0.clone(),
         ledger,
-        Arc::new(Core(std::sync::Mutex::new(vec![]))),
         Arc::new(Health::default()),
     )
     .unwrap();
@@ -1427,7 +1283,6 @@ async fn native_two_providers_execute_on_the_resolved_module_routes() {
         fake_config(&root.0, true),
         root.0.clone(),
         ledger,
-        Arc::new(Core(std::sync::Mutex::new(vec![]))),
         Arc::new(Health::default()),
     )
     .unwrap();
@@ -1513,7 +1368,6 @@ async fn delete_closes_open_session_and_erases_only_its_private_history() {
             fake_config(&root.0, true),
             root.0.clone(),
             ledger.clone(),
-            Arc::new(Core(Default::default())),
             Arc::new(Health::default()),
         )
         .unwrap(),
@@ -1585,14 +1439,7 @@ async fn real_private_host_delete_after_shutdown() {
         .canonicalize()
         .unwrap();
     let manager = Managed::new(
-        Manager::new(
-            config,
-            root.0.clone(),
-            ledger,
-            Arc::new(Core(Default::default())),
-            Arc::new(Health::default()),
-        )
-        .unwrap(),
+        Manager::new(config, root.0.clone(), ledger, Arc::new(Health::default())).unwrap(),
     );
     let options = OpenOptions {
         project_root: Some(&root.0),
@@ -1636,14 +1483,7 @@ async fn delete_closed_private_history_never_restarts_a_host() {
     let config = fake_config(&root.0, true);
     let executable = config.executable.clone();
     let manager = Managed::new(
-        Manager::new(
-            config,
-            root.0.clone(),
-            ledger,
-            Arc::new(Core(Default::default())),
-            Arc::new(Health::default()),
-        )
-        .unwrap(),
+        Manager::new(config, root.0.clone(), ledger, Arc::new(Health::default())).unwrap(),
     );
     let options = OpenOptions {
         project_root: Some(&root.0),
@@ -1707,7 +1547,6 @@ async fn read_status_reports_observed_host_exit_without_inventing_usage() {
             fake_config(&root.0, true),
             root.0.clone(),
             ledger,
-            Arc::new(Core(std::sync::Mutex::new(vec![]))),
             Arc::new(Health::default()),
         )
         .unwrap(),

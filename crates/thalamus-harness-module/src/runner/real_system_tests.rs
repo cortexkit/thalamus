@@ -124,41 +124,17 @@ async fn real_opencode1_frozen_system_and_fail_closed() {
         native_tools: Default::default(),
         mc_ui: Default::default(),
     };
-    struct Core;
-    #[async_trait::async_trait]
-    impl crate::core_client::CoreClient for Core {
-        async fn call(
-            &self,
-            _: &str,
-            _: Vec<u8>,
-        ) -> Result<Vec<u8>, crate::core_client::CoreError> {
-            Ok(br#"{"current":false}"#.to_vec())
-        }
-    }
-    let wake = Arc::new(tokio::sync::Notify::new());
     let mut manager = Arc::new(
         crate::opencode::Manager::new_with_store(
             config,
             root.clone(),
             ledger.clone(),
-            Arc::new(RunnerCore::new(
-                Arc::new(Core),
-                ledger.clone(),
-                wake.clone(),
-            )),
             Arc::new(crate::health::Health::default()),
             Some(store.clone()),
         )
         .unwrap(),
     );
-    let mut runner = Runner::new(
-        store.clone(),
-        ledger.clone(),
-        manager.clone(),
-        None,
-        wake.clone(),
-    )
-    .unwrap();
+    let mut runner = Runner::new(store.clone(), ledger.clone(), manager.clone(), None).unwrap();
     let mut binding = owner();
     binding.identity = BindIdentity::new(&project, "opencode", "system-proof");
     turn(&runner, &binding, "first", true).await;
@@ -225,7 +201,7 @@ async fn real_opencode1_frozen_system_and_fail_closed() {
     assert_eq!(texts, [expected.as_str(), expected.as_str()]);
     drop(runner);
     manager.reopen_runner_system_store();
-    runner = Runner::new(store.clone(), ledger, manager.clone(), None, wake).unwrap();
+    runner = Runner::new(store.clone(), ledger, manager.clone(), None).unwrap();
     turn(&runner, &binding, "third", false).await;
     let third = http(
         &format!("http://127.0.0.1:{port}/"),

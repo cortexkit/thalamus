@@ -28,24 +28,31 @@ fn not_sent() -> ReceiptState {
 }
 
 #[test]
-fn absent_host_metadata_preserves_legacy_callback_bytes() {
-    let callback = Callback {
-        sequence: 7,
-        recipient: CallbackRecipient::Core {
-            effect_id: DeliveryId("effect".into()),
-        },
-        receipt: Receipt {
-            request: request("effect"),
-            state: ReceiptState::OutcomeUnknown,
-            accepted_at: Timestamp(0),
-            hold_deadline: Timestamp(100),
-            updated_at: Timestamp(1),
-            host_metadata: None,
-        },
-        resolution: false,
+fn absent_host_metadata_preserves_legacy_receipt_bytes() {
+    let receipt = Receipt {
+        request: request("effect"),
+        state: ReceiptState::OutcomeUnknown,
+        accepted_at: Timestamp(0),
+        hold_deadline: Timestamp(100),
+        updated_at: Timestamp(1),
+        host_metadata: None,
     };
-    let expected = br#"{"sequence":7,"recipient":{"recipient":"core","effect_id":"effect"},"receipt":{"request":{"delivery_id":"effect","session":"s","class":"steer","origin":"system_notice","text":"exact\u0000text\n","caller":{"caller":"core"},"hold_limit":null},"state":{"state":"outcome_unknown"},"accepted_at":0,"hold_deadline":100,"updated_at":1},"resolution":false}"#;
-    assert_eq!(serde_json::to_vec(&callback).unwrap(), expected);
+    let expected = br#"{"request":{"delivery_id":"effect","session":"s","class":"steer","origin":"system_notice","text":"exact\u0000text\n","caller":{"caller":"core"},"hold_limit":null},"state":{"state":"outcome_unknown"},"accepted_at":0,"hold_deadline":100,"updated_at":1}"#;
+    assert_eq!(serde_json::to_vec(&receipt).unwrap(), expected);
+}
+/// Record every receipt change `ledger` reports from now on.
+fn record_changes(ledger: &mut Ledger) -> Arc<std::sync::Mutex<Vec<ReceiptChange>>> {
+    let changes = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = changes.clone();
+    ledger.on_receipt_change(Arc::new(move |change: &ReceiptChange| {
+        sink.lock().unwrap().push(change.clone())
+    }));
+    changes
+}
+fn outbox_rows(store: &SqliteStore) -> i64 {
+    store
+        .with_conn(|c| c.query_row("SELECT count(*) FROM harness_outbox", [], |r| r.get(0)))
+        .unwrap()
 }
 fn anchor(id: &str, sequence: u64) -> TailAnchor {
     TailAnchor {
@@ -86,7 +93,8 @@ fn scratch_store() -> TestStore {
 fn open(store: &mut TestStore) -> Ledger {
     Ledger::open(Arc::clone(&store.store), HoldLimit(100)).unwrap()
 }
-/// Compare every stored column, including outbox acknowledgments, on each refusal.
+/// Compare every stored column on each refusal, the callback tables older builds wrote
+/// included.
 fn snapshot(store: &SqliteStore) -> Vec<String> {
     store
         .with_conn(|connection| {
@@ -173,7 +181,41 @@ fn same_id_and_exact_text_returns_the_current_stored_receipt() {
             .receipt,
         terminal
     );
-    assert_eq!(ledger.pending_callbacks().unwrap().len(), 1);
+}
+
+#[test]
+fn receipt_changes_reach_the_listener_in_commit_order_and_write_no_callback_rows() {
+    let mut connection = scratch_store();
+    let mut ledger = open(&mut connection);
+    let changes = record_changes(&mut ledger);
+    let id = DeliveryId("effect".into());
+    ledger.accept(request("effect"), Timestamp(0)).unwrap();
+    assert!(
+        changes.lock().unwrap().is_empty(),
+        "acceptance is not a change"
+    );
+    ledger
+        .transition(&id, ReceiptState::HandedToHost, Timestamp(1))
+        .unwrap();
+    // A refused transition commits nothing and reports nothing.
+    assert!(ledger
+        .transition(&id, ReceiptState::Accepted, Timestamp(2))
+        .is_err());
+    let landed_receipt = ledger.transition(&id, landed(), Timestamp(3)).unwrap();
+    let changes = changes.lock().unwrap().clone();
+    assert_eq!(
+        changes
+            .iter()
+            .map(|c| (c.from.clone(), c.receipt.state.clone()))
+            .collect::<Vec<_>>(),
+        [
+            (ReceiptState::Accepted, ReceiptState::HandedToHost),
+            (ReceiptState::HandedToHost, landed()),
+        ]
+    );
+    assert_eq!(changes[1].receipt, landed_receipt);
+    assert_eq!(ledger.record(&id).unwrap().unwrap(), landed_receipt);
+    assert_eq!(outbox_rows(&ledger.store), 0);
 }
 
 #[test]
@@ -295,9 +337,10 @@ fn only_declared_forward_edges_are_allowed_in_api_and_sql() {
 }
 
 #[test]
-fn unknown_resolves_to_host_history_once_and_queues_ordered_correction() {
+fn unknown_resolves_to_host_history_once_and_reports_the_correction_in_order() {
     let mut connection = scratch_store();
     let mut ledger = open(&mut connection);
+    let changes = record_changes(&mut ledger);
     let id = DeliveryId("effect".into());
     ledger.accept(request("effect"), Timestamp(0)).unwrap();
     ledger
@@ -307,18 +350,20 @@ fn unknown_resolves_to_host_history_once_and_queues_ordered_correction() {
         .transition(&id, ReceiptState::OutcomeUnknown, Timestamp(2))
         .unwrap();
     ledger.transition(&id, landed(), Timestamp(3)).unwrap();
-    let callbacks = ledger.pending_callbacks().unwrap();
-    assert_eq!(callbacks.len(), 2);
-    assert_eq!(callbacks[0].receipt.state, ReceiptState::OutcomeUnknown);
-    assert!(!callbacks[0].resolution);
-    assert_eq!(callbacks[1].receipt.state, landed());
-    assert!(callbacks[1].resolution);
-    assert_eq!(callbacks[0].recipient, callbacks[1].recipient);
-    assert!(callbacks[0].sequence < callbacks[1].sequence);
-    ledger
-        .acknowledge(callbacks[0].sequence, &callbacks[0].recipient)
-        .unwrap();
-    assert_eq!(ledger.pending_callbacks().unwrap(), callbacks[1..]);
+    let changes = changes.lock().unwrap().clone();
+    assert_eq!(changes.len(), 3);
+    assert_eq!(changes[1].receipt.state, ReceiptState::OutcomeUnknown);
+    assert!(!changes[1].resolves_unknown());
+    assert_eq!(changes[2].receipt.state, landed());
+    assert!(changes[2].resolves_unknown());
+    refused(
+        &mut ledger,
+        LedgerRefusal::InvalidTransition {
+            from: landed(),
+            to: landed(),
+        },
+        |l| l.transition(&id, landed(), Timestamp(4)),
+    );
 }
 
 fn not_sent_for(reason: NotSentReason) -> ReceiptState {
@@ -351,6 +396,7 @@ fn outcome_unknown_moves_to_not_sent_only_when_the_host_exited_before_landing() 
         ledger
             .transition(&id, ReceiptState::OutcomeUnknown, Timestamp(2))
             .unwrap();
+        let changes = record_changes(&mut ledger);
         let to = not_sent_for(reason.clone());
         if reason == NotSentReason::HostExitedBeforeLanding {
             assert_eq!(
@@ -360,12 +406,12 @@ fn outcome_unknown_moves_to_not_sent_only_when_the_host_exited_before_landing() 
                     .state,
                 to
             );
-            let callbacks = ledger.pending_callbacks().unwrap();
-            assert_eq!(callbacks.len(), 2);
-            assert_eq!(callbacks[1].receipt.state, to);
+            let changes = changes.lock().unwrap().clone();
+            assert_eq!(changes.len(), 1);
+            assert_eq!(changes[0].receipt.state, to);
             assert!(
-                callbacks[1].resolution,
-                "settling an unknown outcome is a correction core must see as one"
+                changes[0].resolves_unknown(),
+                "settling an unknown outcome is a correction and must be reported as one"
             );
             // The settled delivery is terminal: no evidence reopens it.
             for later in [landed(), ReceiptState::OutcomeUnknown, to.clone()] {
@@ -419,6 +465,7 @@ fn handed_over_delivery_withdrawn_by_interrupt_is_not_sent() {
         .transition(&id, ReceiptState::HandedToHost, Timestamp(1))
         .unwrap();
     let to = not_sent_for(NotSentReason::WithdrawnByInterrupt);
+    let changes = record_changes(&mut ledger);
     assert_eq!(
         ledger
             .transition(&id, to.clone(), Timestamp(2))
@@ -426,10 +473,11 @@ fn handed_over_delivery_withdrawn_by_interrupt_is_not_sent() {
             .state,
         to
     );
-    let callbacks = ledger.pending_callbacks().unwrap();
-    assert_eq!(callbacks.len(), 1);
-    assert_eq!(callbacks[0].receipt.state, to);
-    assert!(!callbacks[0].resolution);
+    let changes = changes.lock().unwrap().clone();
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].from, ReceiptState::HandedToHost);
+    assert_eq!(changes[0].receipt.state, to);
+    assert!(!changes[0].resolves_unknown());
 }
 
 /// Write a delivery row in any state, bypassing `transition_in`; the trigger guards updates only.
@@ -562,12 +610,9 @@ fn system_notice_lands_natively_with_host_history_evidence() {
         },
     };
     ledger.transition(&id, state.clone(), Timestamp(2)).unwrap();
-    let callback = &ledger.pending_callbacks().unwrap()[0];
-    assert_eq!(
-        callback.receipt.request.origin,
-        DeliveryOrigin::SystemNotice
-    );
-    assert_eq!(callback.receipt.state, state);
+    let stored = ledger.record(&id).unwrap().unwrap();
+    assert_eq!(stored.request.origin, DeliveryOrigin::SystemNotice);
+    assert_eq!(stored.state, state);
 }
 
 #[test]
@@ -586,6 +631,7 @@ fn hold_limits_use_the_passed_clock_default_and_explicit_limit() {
             Timestamp(1),
         )
         .unwrap();
+    let changes = record_changes(&mut ledger);
     assert!(ledger.expire_held(Timestamp(15)).unwrap().is_empty());
     let expired = ledger.expire_held(Timestamp(16)).unwrap();
     assert_eq!(expired.len(), 1);
@@ -607,7 +653,16 @@ fn hold_limits_use_the_passed_clock_default_and_explicit_limit() {
             .state,
         ReceiptState::HandedToHost
     );
-    assert_eq!(ledger.pending_callbacks().unwrap().len(), 2);
+    // Each expiry is reported as a change, as a direct transition is.
+    assert_eq!(
+        changes
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|c| c.receipt.request.delivery_id.0.as_str())
+            .collect::<Vec<_>>(),
+        ["explicit", "default"]
+    );
     refused(&mut ledger, LedgerRefusal::InvalidHoldLimit, |l| {
         l.accept(request("overflow"), Timestamp(u64::MAX))
     });
@@ -631,7 +686,7 @@ fn pre_handoff_adapter_refusal_keeps_its_typed_reason() {
             .state,
         state
     );
-    assert_eq!(ledger.pending_callbacks().unwrap()[0].receipt.state, state);
+    assert_eq!(ledger.record(&id).unwrap().unwrap().state, state);
 }
 
 #[test]
@@ -672,6 +727,7 @@ fn restart_sweep_marks_only_in_flight_unknown_without_resending() {
     {
         let mut connection = file_store(&path);
         let mut ledger = open(&mut connection);
+        let changes = record_changes(&mut ledger);
         let before = snapshot(&ledger.store);
         let swept = ledger.restart_sweep(Timestamp(3)).unwrap();
         assert_eq!(
@@ -680,6 +736,15 @@ fn restart_sweep_marks_only_in_flight_unknown_without_resending() {
                 .map(|r| r.request.delivery_id.0.as_str())
                 .collect::<Vec<_>>(),
             ["flight-a", "flight-b"]
+        );
+        assert_eq!(
+            changes
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|c| c.receipt.clone())
+                .collect::<Vec<_>>(),
+            swept
         );
         assert!(swept
             .iter()
@@ -715,7 +780,6 @@ fn restart_sweep_marks_only_in_flight_unknown_without_resending() {
     }
     let mut connection = file_store(&path);
     let ledger = open(&mut connection);
-    assert_eq!(ledger.pending_callbacks().unwrap().len(), 5);
     assert_eq!(
         ledger
             .record(&DeliveryId("flight-a".into()))
@@ -727,11 +791,10 @@ fn restart_sweep_marks_only_in_flight_unknown_without_resending() {
 }
 
 #[test]
-fn every_receipt_state_and_outbox_ack_survives_reopening() {
+fn every_receipt_state_survives_reopening() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("ledger.sqlite");
     let mut expected = Vec::new();
-    let mut callbacks = Vec::new();
     for (id, terminal) in [
         ("accepted", None),
         ("handed", Some(ReceiptState::HandedToHost)),
@@ -768,38 +831,70 @@ fn every_receipt_state_and_outbox_ack_survives_reopening() {
                     .unwrap();
             }
             expected.push(ledger.record(&DeliveryId(id.into())).unwrap().unwrap());
-            callbacks = ledger.pending_callbacks().unwrap();
         }
-    }
-    assert_eq!(callbacks.len(), 3);
-    {
-        let mut connection = file_store(&path);
-        let mut ledger = open(&mut connection);
-        for receipt in &expected {
-            assert_eq!(
-                ledger.record(&receipt.request.delivery_id).unwrap(),
-                Some(receipt.clone())
-            );
-        }
-        assert_eq!(ledger.pending_callbacks().unwrap(), callbacks);
-        refused(&mut ledger, LedgerRefusal::CallbackNotFound, |l| {
-            l.acknowledge(
-                callbacks[0].sequence,
-                &CallbackRecipient::Core {
-                    effect_id: DeliveryId("other".into()),
-                },
-            )
-        });
-        ledger
-            .acknowledge(callbacks[0].sequence, &callbacks[0].recipient)
-            .unwrap();
-        ledger
-            .acknowledge(callbacks[0].sequence, &callbacks[0].recipient)
-            .unwrap();
     }
     let mut connection = file_store(&path);
     let ledger = open(&mut connection);
-    assert_eq!(ledger.pending_callbacks().unwrap(), callbacks[1..]);
+    for receipt in &expected {
+        assert_eq!(
+            ledger.record(&receipt.request.delivery_id).unwrap(),
+            Some(receipt.clone())
+        );
+    }
+}
+
+/// Builds before this one wrote a callback row for every outcome, and a rollback build
+/// still reads them. Rows already in a store are left exactly as they are, and the
+/// ledger keeps working beside them.
+#[test]
+fn callback_rows_an_older_build_wrote_are_left_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ledger.sqlite");
+    let mut connection = file_store(&path);
+    let mut ledger = open(&mut connection);
+    let id = DeliveryId("effect".into());
+    ledger.accept(request("effect"), Timestamp(0)).unwrap();
+    ledger
+        .transition(&id, ReceiptState::HandedToHost, Timestamp(1))
+        .unwrap();
+    let legacy = |store: &SqliteStore| -> Vec<String> {
+        store
+            .with_conn(|c| {
+                let outbox: Vec<String> = c
+                    .prepare("SELECT sequence || '|' || recipient || '|' || receipt || '|' || resolution || '|' || acknowledged FROM harness_outbox ORDER BY sequence")?
+                    .query_map([], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                let refusals: Vec<String> = c
+                    .prepare("SELECT sequence || '|' || code || '|' || refused_at FROM harness_callback_refusal")?
+                    .query_map([], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                Ok([outbox, refusals].concat())
+            })
+            .unwrap()
+    };
+    // Rows in the form an older build stored them: an unacknowledged callback, an
+    // acknowledged one, and a refusal kept for the first.
+    let receipt = serde_json::to_string(&ledger.record(&id).unwrap().unwrap()).unwrap();
+    ledger
+        .store
+        .with_conn(|c| {
+            c.execute(
+                "INSERT INTO harness_outbox (recipient, receipt, resolution) VALUES (?1, ?2, 0), (?1, ?2, 1)",
+                params![r#"{"recipient":"core","effect_id":"effect"}"#, receipt],
+            )?;
+            c.execute("UPDATE harness_outbox SET acknowledged = 1 WHERE sequence = 2", [])?;
+            c.execute("INSERT INTO harness_callback_refusal VALUES (1, 'unknown_effect', 5)", [])
+        })
+        .unwrap();
+    let before = legacy(&ledger.store);
+    assert_eq!(before.len(), 3);
+    drop(ledger);
+    drop(connection);
+    let mut connection = file_store(&path);
+    let mut ledger = open(&mut connection);
+    ledger.transition(&id, landed(), Timestamp(2)).unwrap();
+    assert_eq!(ledger.record(&id).unwrap().unwrap().state, landed());
+    assert_eq!(legacy(&ledger.store), before);
 }
 
 fn provider_request(id: &str) -> DeliveryRequest {
@@ -868,7 +963,7 @@ fn provider_targets_require_the_exact_durable_provider_session_scope() {
 }
 
 #[test]
-fn provider_callbacks_keep_own_id_and_core_also_sees_every_revision() {
+fn provider_delivery_keeps_its_own_id_and_reports_every_revision() {
     let mut connection = scratch_store();
     let mut ledger = open(&mut connection);
     ledger
@@ -884,6 +979,7 @@ fn provider_callbacks_keep_own_id_and_core_also_sees_every_revision() {
     refused(&mut ledger, LedgerRefusal::CallerIdReuse, |l| {
         l.accept(provider_request("another-tracking-id"), Timestamp(0))
     });
+    let changes = record_changes(&mut ledger);
     let id = DeliveryId("module-tracking-id".into());
     ledger
         .transition(&id, ReceiptState::HandedToHost, Timestamp(1))
@@ -892,32 +988,26 @@ fn provider_callbacks_keep_own_id_and_core_also_sees_every_revision() {
         .transition(&id, ReceiptState::OutcomeUnknown, Timestamp(2))
         .unwrap();
     ledger.transition(&id, landed(), Timestamp(3)).unwrap();
-    let callbacks = ledger.pending_callbacks().unwrap();
-    assert_eq!(callbacks.len(), 4);
-    for pair in callbacks.as_chunks::<2>().0 {
+    let changes = changes.lock().unwrap().clone();
+    assert_eq!(changes.len(), 3);
+    for change in &changes {
+        assert_eq!(change.receipt.request.delivery_id, id);
         assert_eq!(
-            pair[0].recipient,
-            CallbackRecipient::Core {
-                effect_id: id.clone()
-            }
-        );
-        assert_eq!(
-            pair[1].recipient,
-            CallbackRecipient::Provider {
+            change.receipt.request.caller,
+            DeliveryCaller::Provider {
                 provider: ProviderId("aft".into()),
-                delivery_id: "bash-completed".into()
+                delivery_id: "bash-completed".into(),
+                scope: ScopeId("worker-scope".into()),
             }
         );
-        assert_eq!(pair[0].receipt, pair[1].receipt);
     }
     assert_eq!(
-        callbacks.iter().map(|c| c.resolution).collect::<Vec<_>>(),
-        [false, false, true, true]
+        changes
+            .iter()
+            .map(ReceiptChange::resolves_unknown)
+            .collect::<Vec<_>>(),
+        [false, false, true]
     );
-    ledger
-        .acknowledge(callbacks[1].sequence, &callbacks[1].recipient)
-        .unwrap();
-    assert_eq!(ledger.pending_callbacks().unwrap().len(), 3);
 }
 
 #[test]
@@ -1141,7 +1231,6 @@ fn emulated_landing_requires_provider_completion_and_a_persisted_steer() {
         .hand_over(&id, &record.message_id, &record.bytes)
         .unwrap();
     assert_eq!(ledger.record(&id).unwrap(), Some(receipt));
-    assert_eq!(ledger.pending_callbacks().unwrap().len(), 1);
 }
 
 #[test]
@@ -1233,7 +1322,7 @@ fn migration_namespace_is_independent_and_newer_schema_is_refused() {
 }
 
 #[test]
-fn callback_failure_rolls_back_the_receipt_in_the_fenced_store() {
+fn failed_receipt_write_rolls_back_and_reports_no_change() {
     let mut store = scratch_store();
     let mut ledger = open(&mut store);
     let id = DeliveryId("effect".into());
@@ -1241,13 +1330,15 @@ fn callback_failure_rolls_back_the_receipt_in_the_fenced_store() {
     ledger
         .transition(&id, ReceiptState::HandedToHost, Timestamp(1))
         .unwrap();
-    ledger.store.with_conn(|connection| connection.execute_batch("CREATE TRIGGER refuse_callback BEFORE INSERT ON harness_outbox BEGIN SELECT RAISE(ABORT, 'callback unavailable'); END;")).unwrap();
+    let changes = record_changes(&mut ledger);
+    ledger.store.with_conn(|connection| connection.execute_batch("CREATE TRIGGER refuse_landing BEFORE UPDATE ON harness_delivery WHEN NEW.state = 'landed' BEGIN SELECT RAISE(ABORT, 'disk full'); END;")).unwrap();
     let before = snapshot(&ledger.store);
     assert!(matches!(
         ledger.transition(&id, landed(), Timestamp(2)),
         Err(LedgerError::Sqlite(_))
     ));
     assert_eq!(snapshot(&ledger.store), before);
+    assert!(changes.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -1336,7 +1427,7 @@ fn remember_session_is_immutable_and_owner_filtered_including_tombstones() {
 }
 
 #[test]
-fn forget_session_preserves_outbox_and_refusal_audit() {
+fn forget_session_preserves_callback_rows_an_older_build_wrote() {
     let mut store = scratch_store();
     let mut ledger = open(&mut store);
     ledger.enable_session_deletion().unwrap();
@@ -1345,12 +1436,25 @@ fn forget_session_preserves_outbox_and_refusal_audit() {
         .remember_session("owner", &session, &Some("metadata"))
         .unwrap();
     ledger.accept(request("retired"), Timestamp(0)).unwrap();
-    ledger
+    let receipt = ledger
         .transition(&DeliveryId("retired".into()), not_sent(), Timestamp(1))
         .unwrap();
-    let callback = ledger.pending_callbacks().unwrap().remove(0);
+    // A callback and its refusal, as an older build recorded them for this delivery.
     ledger
-        .stop_callback(&callback, "refused", Timestamp(2))
+        .store
+        .with_conn(|c| {
+            c.execute(
+                "INSERT INTO harness_outbox (recipient, receipt, resolution) VALUES (?1, ?2, 0)",
+                params![
+                    r#"{"recipient":"core","effect_id":"retired"}"#,
+                    serde_json::to_string(&receipt).unwrap()
+                ],
+            )?;
+            c.execute(
+                "INSERT INTO harness_callback_refusal VALUES (1, 'refused', 2)",
+                [],
+            )
+        })
         .unwrap();
     ledger
         .save_adapter_checkpoint("pi", &session, &"checkpoint")

@@ -34,7 +34,6 @@ async fn session_event_subscription_reaches_opencode1() {
             config,
             root.0.clone(),
             ledger,
-            Arc::new(Core(std::sync::Mutex::new(vec![]))),
             Arc::new(Health::default()),
             Some(store),
         )

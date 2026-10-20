@@ -994,6 +994,13 @@ async fn restart_reconciles_from_the_anchor() {
     }
     let mut restarted = Ledger::open(f.store.clone(), HoldLimit(60_000)).unwrap();
     restarted.restart_sweep(f.clock.now()).unwrap();
+    let changes = Arc::new(Mutex::new(Vec::new()));
+    let sink = changes.clone();
+    restarted.on_receipt_change(Arc::new(
+        move |change: &thalamus_harness::ledger::ReceiptChange| {
+            sink.lock().unwrap().push(change.clone())
+        },
+    ));
     for id in ["lands", "lost"] {
         assert_eq!(f.receipt(id).state, ReceiptState::OutcomeUnknown);
     }
@@ -1022,14 +1029,11 @@ async fn restart_reconciles_from_the_anchor() {
         "resumed runner did not land the delivery from its anchor"
     );
     assert_eq!(f.receipt("lost").state, ReceiptState::OutcomeUnknown);
-    assert!(f
-        .ledger
+    assert!(changes
         .lock()
         .unwrap()
-        .pending_callbacks()
-        .unwrap()
         .iter()
-        .any(|c| c.resolution && c.receipt.request.delivery_id.0 == "lands"));
+        .any(|c| c.resolves_unknown() && c.receipt.request.delivery_id.0 == "lands"));
     assert!(
         f.fake().wire().iter().all(|r| r["type"] != "prompt"),
         "resumed runner re-sent"

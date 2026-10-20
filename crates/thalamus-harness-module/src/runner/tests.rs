@@ -61,7 +61,6 @@ fn runner_on(
         ledger.clone(),
         host.clone(),
         Some(Arc::new(ProviderHandle(provider.clone()))),
-        Arc::new(tokio::sync::Notify::new()),
         Arc::new(move || tick.load(Ordering::SeqCst)),
     )
     .unwrap()
@@ -1041,36 +1040,18 @@ async fn real_opencode1_llm_runner_session() {
         native_tools: Default::default(),
         mc_ui: Default::default(),
     };
-    struct Core;
-    #[async_trait::async_trait]
-    impl crate::core_client::CoreClient for Core {
-        async fn call(
-            &self,
-            _op: &str,
-            _body: Vec<u8>,
-        ) -> Result<Vec<u8>, crate::core_client::CoreError> {
-            Ok(br#"{"current":false,"reason":"not core's delivery"}"#.to_vec())
-        }
-    }
-    let wake = Arc::new(tokio::sync::Notify::new());
     let health = Arc::new(crate::health::Health::default());
     let manager = Arc::new(
         crate::opencode::Manager::new_with_store(
             config,
             root.clone(),
             ledger.clone(),
-            // Exactly the wiring the module uses: the runner's own deliveries are current.
-            Arc::new(RunnerCore::new(
-                Arc::new(Core),
-                ledger.clone(),
-                wake.clone(),
-            )),
             health.clone(),
             Some(store.clone()),
         )
         .unwrap(),
     );
-    let runner = Runner::new(store, ledger, manager.clone(), None, wake).unwrap();
+    let runner = Runner::new(store, ledger, manager.clone(), None).unwrap();
     let _watcher = runner.spawn_watcher();
     let project = root.join("project");
     std::fs::create_dir_all(&project).unwrap();
@@ -1226,33 +1207,16 @@ async fn the_send_model_variant_reaches_every_opencode_prompt() {
         native_tools: Default::default(),
         mc_ui: Default::default(),
     };
-    struct Core;
-    #[async_trait::async_trait]
-    impl crate::core_client::CoreClient for Core {
-        async fn call(
-            &self,
-            _op: &str,
-            _body: Vec<u8>,
-        ) -> Result<Vec<u8>, crate::core_client::CoreError> {
-            Ok(br#"{"current":false,"reason":"not core's delivery"}"#.to_vec())
-        }
-    }
-    let wake = Arc::new(tokio::sync::Notify::new());
     let manager = Arc::new(
         crate::opencode::Manager::new(
             config,
             root.clone(),
             ledger.clone(),
-            Arc::new(RunnerCore::new(
-                Arc::new(Core),
-                ledger.clone(),
-                wake.clone(),
-            )),
             Arc::new(crate::health::Health::default()),
         )
         .unwrap(),
     );
-    let runner = Runner::new(store, ledger, manager.clone(), None, wake).unwrap();
+    let runner = Runner::new(store, ledger, manager.clone(), None).unwrap();
     let mut binding = owner();
     binding.identity = BindIdentity::new(&project, "opencode", "variant-session");
     let model = json!({"provider": "anthropic", "model": "claude-opus-5", "variant": "max"});
@@ -1327,4 +1291,188 @@ async fn an_idle_subscription_reads_nothing_until_an_event_commits() {
         1,
         "the woken subscription read more than once"
     );
+}
+
+/// A delivery request with `id`, for the currentness and wake checks below.
+fn ledger_request(
+    id: &str,
+    caller: thalamus_harness::ledger::DeliveryCaller,
+) -> thalamus_harness::ledger::DeliveryRequest {
+    use thalamus_harness::contract::*;
+    thalamus_harness::ledger::DeliveryRequest {
+        delivery_id: DeliveryId(id.into()),
+        session: SessionId("session".into()),
+        class: DeliveryClass::Steer,
+        origin: DeliveryOrigin::SystemNotice,
+        text: "<system_notice provider=\"aft\">{}</system_notice>".into(),
+        caller,
+        hold_limit: None,
+    }
+}
+
+#[test]
+fn runner_deliveries_and_provider_notices_are_current_and_nothing_else_is() {
+    use thalamus_harness::{contract::*, ledger::*};
+    let dir = tempfile::tempdir().unwrap();
+    let (_store, ledger) = crate::tests::open(&dir.path().join("store.db"));
+    let mut ledger = ledger.lock().unwrap();
+    let notice = ledger_request(
+        "aft:session:bash_completed:task",
+        DeliveryCaller::Provider {
+            provider: ProviderId("aft".into()),
+            delivery_id: "bash_completed:task".into(),
+            scope: ScopeId("scope".into()),
+        },
+    );
+    ledger
+        .record_provider_call(
+            &ProviderId("aft".into()),
+            &notice.session,
+            &ScopeId("scope".into()),
+        )
+        .unwrap();
+    ledger.accept(notice.clone(), Timestamp(10)).unwrap();
+    ledger
+        .accept(
+            ledger_request("issued-elsewhere", DeliveryCaller::Core),
+            Timestamp(10),
+        )
+        .unwrap();
+    // The runner's own id is current whether or not the ledger holds it yet.
+    assert!(still_current(
+        &ledger,
+        &DeliveryId("llmr:session:run:1".into())
+    ));
+    assert!(still_current(&ledger, &notice.delivery_id));
+    // A delivery neither the runner nor a provider made has no one to vouch for it.
+    assert!(!still_current(
+        &ledger,
+        &DeliveryId("issued-elsewhere".into())
+    ));
+    assert!(!still_current(
+        &ledger,
+        &DeliveryId("never-recorded".into())
+    ));
+}
+
+#[tokio::test]
+async fn only_an_outcome_of_a_runner_delivery_wakes_the_runner() {
+    use thalamus_harness::{contract::*, ledger::*};
+    let f = fixture();
+    let woken = || async {
+        tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            f.runner.wake.notified(),
+        )
+        .await
+        .is_ok()
+    };
+    let landed = || ReceiptState::Landed {
+        via: LandedVia::Native,
+        evidence: LandedEvidence::HostHistory {
+            message_id: MessageId("row".into()),
+        },
+    };
+    let (mine, other) = (DeliveryId("llmr:mine".into()), DeliveryId("other".into()));
+    {
+        let mut ledger = f.ledger.lock().unwrap();
+        ledger
+            .accept(ledger_request(&mine.0, DeliveryCaller::Core), Timestamp(1))
+            .unwrap();
+        ledger
+            .accept(ledger_request(&other.0, DeliveryCaller::Core), Timestamp(1))
+            .unwrap();
+        // A handoff is not an outcome, and another delivery's outcome is not the runner's.
+        ledger
+            .transition(&mine, ReceiptState::HandedToHost, Timestamp(2))
+            .unwrap();
+        ledger
+            .transition(&other, ReceiptState::HandedToHost, Timestamp(2))
+            .unwrap();
+        ledger.transition(&other, landed(), Timestamp(3)).unwrap();
+    }
+    assert!(
+        !woken().await,
+        "a change the runner does not follow woke it"
+    );
+    f.ledger
+        .lock()
+        .unwrap()
+        .transition(&mine, landed(), Timestamp(4))
+        .unwrap();
+    assert!(
+        woken().await,
+        "the runner delivery's outcome did not wake the runner"
+    );
+}
+
+/// The window between the ledger recording a delivery's outcome and the runner recording
+/// it: the module stops in between, so nothing wakes the next runner for that change.
+/// The next runner's watcher still finds it, because its sweep reads the receipt of
+/// every outstanding send from the ledger.
+#[tokio::test]
+async fn an_outcome_recorded_just_before_a_restart_is_picked_up_by_the_next_runner() {
+    use thalamus_harness::{contract::*, ledger::*};
+    let mut f = fixture();
+    // The host takes the prompt but neither the handoff nor history confirms it yet.
+    *f.host.defer_next_landing.lock().unwrap() = true;
+    *f.host.defer_next_user_write.lock().unwrap() = true;
+    f.call(&owner(), "session.send", send("hello", "a"))
+        .await
+        .unwrap();
+    let id: String = f
+        .store
+        .with_conn(|c| c.query_row("SELECT id FROM harness_delivery", [], |r| r.get(0)))
+        .unwrap();
+    let id = DeliveryId(id);
+    let receipt = f.ledger.lock().unwrap().record(&id).unwrap().unwrap();
+    assert_eq!(receipt.state, ReceiptState::OutcomeUnknown);
+    let delivered = |events: &[Value]| events.iter().any(|e| e["event"] == "delivered");
+    let mut stream = f
+        .runner
+        .subscribe(&owner(), &json!({"from": "start"}))
+        .unwrap();
+    assert!(!delivered(&f.runner.poll(&mut stream).unwrap()));
+
+    // The outcome is recorded, and the module stops before its runner records it.
+    f.ledger
+        .lock()
+        .unwrap()
+        .transition(
+            &id,
+            ReceiptState::Landed {
+                via: LandedVia::Native,
+                evidence: LandedEvidence::HostHistory {
+                    message_id: receipt.host_metadata.unwrap().message_id,
+                },
+            },
+            Timestamp(5),
+        )
+        .unwrap();
+    f.restart();
+    let mut stream = f
+        .runner
+        .subscribe(&owner(), &json!({"from": "start"}))
+        .unwrap();
+    assert!(
+        !delivered(&f.runner.poll(&mut stream).unwrap()),
+        "something recorded the outcome before the next runner started"
+    );
+
+    // No op and no wake: only the next runner's watcher runs.
+    let _watcher = f.runner.spawn_watcher();
+    let events = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let mut seen = Vec::new();
+        loop {
+            seen.extend(f.runner.poll(&mut stream).unwrap());
+            if delivered(&seen) {
+                break seen;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the next runner never recorded the outcome");
+    let delivered = events.iter().find(|e| e["event"] == "delivered").unwrap();
+    assert_eq!(delivered["as"], "turn", "{events:?}");
 }

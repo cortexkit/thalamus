@@ -87,7 +87,8 @@ impl Ledger {
     }
 
     /// Commit one external step, or atomically forget local rows with the final step.
-    /// Callback outbox, refusal audit, and agent-data transfer journals intentionally outlive it.
+    /// Callback outbox rows an older build wrote, and agent-data transfer journals,
+    /// intentionally outlive it.
     pub fn finish_deletion_step(
         &mut self,
         owner: &str,

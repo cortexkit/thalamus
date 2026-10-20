@@ -59,6 +59,10 @@ key or a message ordinal.
 |---|---|
 | 1 | `harness_delivery`, `harness_outbox`, `harness_provider_target`, `harness_emulated_steer`, and the `harness_forward_only` trigger. |
 | 2 | `harness_callback_refusal`, terminal callback refusals kept apart from acknowledgements. |
+
+`harness_outbox` and `harness_callback_refusal` are no longer written or read:
+nothing receives receipt callbacks any more. They stay in the schema so a rollback
+build still opens the store, and rows an older build wrote are kept.
 | 3 | `harness_adapter_checkpoint`, adapter event positions kept across restarts. |
 | 4 | Replaces `harness_forward_only` to allow exactly one more edge: `outcome_unknown` to `not_sent` with `host_exited_before_landing`. |
 | 5 | The `agent-data/v1` tables (`harness_agent_*`) and the triggers that refuse every write to a session's deliveries and emulated steers while that session is frozen for a move to another machine (see [agent data](agent-data.md)). |

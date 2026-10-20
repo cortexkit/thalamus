@@ -919,6 +919,13 @@ async fn currentness_timeout_and_expiry_during_recheck_never_grant() {
 #[tokio::test]
 async fn restart_never_rewrites_unknown_queue_but_resolves_exact_history() {
     let mut f = Fixture::new();
+    let changes = Arc::new(Mutex::new(Vec::new()));
+    let sink = changes.clone();
+    f.ledger.lock().unwrap().on_receipt_change(Arc::new(
+        move |change: &thalamus_harness::ledger::ReceiptChange| {
+            sink.lock().unwrap().push(change.clone())
+        },
+    ));
     f.start("one").await;
     f.session.host_exited(ExitReason::Exited).await.unwrap();
     (&mut f.task).await.unwrap().unwrap();
@@ -974,10 +981,22 @@ async fn restart_never_rewrites_unknown_queue_but_resolves_exact_history() {
             ..
         }
     ));
-    assert_eq!(
-        f.ledger.lock().unwrap().pending_callbacks().unwrap().len(),
-        2,
-        "unknown and its resolution did not both reach the outbox"
+    let outcomes = changes
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|c| c.receipt.state.reports_outcome())
+        .map(|c| (c.receipt.state.clone(), c.resolves_unknown()))
+        .collect::<Vec<_>>();
+    assert!(
+        matches!(
+            outcomes.as_slice(),
+            [
+                (ReceiptState::OutcomeUnknown, false),
+                (ReceiptState::Landed { .. }, true)
+            ]
+        ),
+        "unknown and its resolution were not both recorded: {outcomes:?}"
     );
     f.close().await;
 }

@@ -6,8 +6,8 @@
 //! module writes its own catalog at startup, which is also the only way the file
 //! stays true across a fresh install.
 //!
-//! The harness store is one SQLite file holding the delivery ledger,
-//! `agent-data` state and the receipt outbox: all of it portable to another
+//! The harness store is one SQLite file holding the delivery ledger and the
+//! llm-runner's and `agent-data` state: all of it portable to another
 //! machine. `config.json` is operator-written, `logs/` and `backups/` are this
 //! machine's diagnostics, and the writer lease describes one boot; none of them
 //! belong in an off-machine snapshot.

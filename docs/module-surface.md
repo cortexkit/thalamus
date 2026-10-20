@@ -221,7 +221,12 @@ see [agent data](agent-data.md).
 
 `health.check` answers `Ok` or `Degraded`, never `Failing`. The detail is the
 first not-ready component, and the metrics report each one separately as
-`{ready, reason}`: `store`, `lease`, `migration`, `control`, `receipt_outbox`,
+`{ready, reason}`: `store`, `lease`, `migration`, `control`,
 `host_readiness`, `bridge_handshake` and `observation_quality`, plus
 `native_tools` when configured. Proven by
 `health::tests::health_separates_components_and_never_fails`.
+
+`lease` is brought up to date as each health report is built, with no timer: it
+reads the store's writer fence on a read connection, bounded to one second, and
+reports the lease lost once a newer writer has stamped a higher epoch:
+`health::tests::health_report_reads_the_writer_fence_without_a_timer`.

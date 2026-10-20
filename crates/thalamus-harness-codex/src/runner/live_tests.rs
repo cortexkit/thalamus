@@ -3,7 +3,7 @@
 //! and the operator's Codex home is never read. Ignored in CI, which has no Codex: run it by
 //! hand with `THALAMUS_CODEX_BIN` naming the pinned executable. It fails when that is unset
 //! rather than passing without Codex.
-use super::tests::{facts, host, open_ledger, Recheck, TestClock};
+use super::tests::{facts, host, open_ledger, record_changes, Recheck, TestClock};
 use super::*;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -193,6 +193,7 @@ fn real_codex_runner_send_steer_queue_and_interrupt() {
     // may not be allowed to write; the root's ancestors are audited like any root.
     let temp = tempfile::tempdir().unwrap();
     let (_store, ledger) = open_ledger(&temp.path().join("ledger.sqlite"));
+    let changes = record_changes(&ledger);
     // The provider stands in for the gateway's `/codex/` route; it answers any path.
     let gateway_port = provider
         .url
@@ -415,11 +416,9 @@ fn real_codex_runner_send_steer_queue_and_interrupt() {
         "steer was not settled from history: {:?}",
         state("k")
     );
-    let resolved = lock(&ledger)
-        .pending_callbacks()
-        .unwrap()
-        .into_iter()
-        .any(|c| c.receipt.request.delivery_id.0 == "k" && c.resolution);
+    let resolved = lock(&changes)
+        .iter()
+        .any(|c| c.receipt.request.delivery_id.0 == "k" && c.resolves_unknown());
     assert!(
         resolved,
         "landing was not reported as resolving outcome_unknown"

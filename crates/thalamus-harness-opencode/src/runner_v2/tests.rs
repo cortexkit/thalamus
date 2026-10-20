@@ -405,6 +405,8 @@ struct Fixture {
     mock: Mock,
     runner: Runner,
     ledger: Arc<Mutex<Ledger>>,
+    /// Every receipt change the ledger committed since the fixture opened it.
+    changes: Arc<Mutex<Vec<thalamus_harness::ledger::ReceiptChange>>>,
     clock: Arc<TestClock>,
     recheck: Arc<Recheck>,
     handle: SessionHandle,
@@ -447,6 +449,14 @@ impl Fixture {
     async fn with_options(options: RunnerOptions) -> Self {
         let mock = Mock::start().await;
         let (store, ledger) = open_ledger("opencode-runner-v2");
+        let changes = Arc::new(Mutex::new(Vec::new()));
+        let sink = changes.clone();
+        ledger
+            .lock()
+            .unwrap()
+            .on_receipt_change(Arc::new(move |change| {
+                sink.lock().unwrap().push(change.clone())
+            }));
         let clock = Arc::new(TestClock(AtomicU64::new(100)));
         let recheck = Arc::new(Recheck {
             mode: AtomicU8::new(0),
@@ -473,12 +483,23 @@ impl Fixture {
             mock,
             runner,
             ledger,
+            changes,
             clock,
             recheck,
             handle,
             store,
             events,
         }
+    }
+    /// The outcomes the ledger recorded (landed, not sent or unknown), in commit order.
+    fn outcomes(&self) -> Vec<thalamus_harness::ledger::ReceiptChange> {
+        self.changes
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|change| change.receipt.state.reports_outcome())
+            .cloned()
+            .collect()
     }
     fn request(&self, id: &str, class: DeliveryClass, origin: DeliveryOrigin) -> DeliveryRequest {
         DeliveryRequest {
@@ -698,13 +719,9 @@ async fn repeated_id_with_changed_text_is_outcome_unknown_never_landed() {
     );
     assert_eq!(f.writes(), 1, "a collision was offered again");
     assert!(f
-        .ledger
-        .lock()
-        .unwrap()
-        .pending_callbacks()
-        .unwrap()
+        .outcomes()
         .iter()
-        .all(|callback| callback.receipt.state == ReceiptState::OutcomeUnknown));
+        .all(|change| change.receipt.state == ReceiptState::OutcomeUnknown));
 
     // A row already stored under the ID with other bytes, or the right bytes under the
     // wrong origin, is caught before any write.
@@ -762,10 +779,10 @@ async fn a_lost_reply_is_offered_again_under_the_same_id_and_lands_exactly_once(
     f.mock.with(|s| s.write_mode = 0);
     assert!(landed(&f.send("lost", DeliveryClass::Steer).await.state));
     assert_eq!(f.writes(), 2, "a landed delivery was offered again");
-    let outbox = f.ledger.lock().unwrap().pending_callbacks().unwrap();
-    assert_eq!(outbox.len(), 2);
-    assert_eq!(outbox[0].receipt.state, ReceiptState::OutcomeUnknown);
-    assert!(outbox[1].resolution && landed(&outbox[1].receipt.state));
+    let outcomes = f.outcomes();
+    assert_eq!(outcomes.len(), 2);
+    assert_eq!(outcomes[0].receipt.state, ReceiptState::OutcomeUnknown);
+    assert!(outcomes[1].resolves_unknown() && landed(&outcomes[1].receipt.state));
     f.mock.finish("succeeded");
     f.runner.reconcile(&f.handle).await.unwrap();
     assert!(landed(&f.receipt("queued").state));
@@ -1180,14 +1197,10 @@ async fn restart_sweep_then_resume_resolves_receipts_from_history() {
     resumed.reconcile(&handle).await.unwrap();
     assert!(landed(&f.receipt("busy_steer").state));
     assert!(f
-        .ledger
-        .lock()
-        .unwrap()
-        .pending_callbacks()
-        .unwrap()
+        .outcomes()
         .iter()
-        .any(|callback| callback.resolution
-            && callback.receipt.request.delivery_id.0 == "busy_steer"));
+        .any(|change| change.resolves_unknown()
+            && change.receipt.request.delivery_id.0 == "busy_steer"));
     assert_eq!(f.rows_with_id("busy_steer"), 1);
     assert_eq!(f.writes(), 3, "the queue was not released exactly once");
     let mut ends = 0;

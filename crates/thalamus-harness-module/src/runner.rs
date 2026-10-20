@@ -11,7 +11,6 @@
 //! What it declares is exactly what [`describe`] lists. A request for anything else is
 //! refused with the contract's own code, and a refusal writes nothing.
 pub(crate) mod compaction;
-mod core_relay;
 // Test-only crash points for the conformance kit; see the module's doc.
 #[cfg(feature = "runner-crash-hooks")]
 pub(crate) mod crash_hook;
@@ -32,7 +31,6 @@ mod tool_calls;
 mod tool_result;
 mod usage;
 
-pub use core_relay::RunnerCore;
 pub use events::Subscription;
 
 use crate::native_tools::{Provider, Registration};
@@ -47,12 +45,15 @@ use std::{
 };
 use store::Store;
 use subc_protocol::{scope::ScopeStamp, BindIdentity, Principal};
-use thalamus_harness::contract::SessionHandle;
+use thalamus_harness::{
+    contract::{DeliveryId, SessionHandle},
+    ledger::{DeliveryCaller, Ledger, ReceiptChange},
+};
 
 pub type Error = crate::Error;
 
-/// Every delivery the runner makes carries this prefix, so the core relay
-/// ([`RunnerCore`]) can tell the runner's deliveries from core's own.
+/// Every delivery the runner makes carries this prefix, which is how the module tells
+/// the runner's deliveries from a tool provider's notices.
 pub const DELIVERY_PREFIX: &str = "llmr:";
 /// The default and largest `session.read` byte caps. The largest leaves room under the
 /// 4 MiB transport frame for the page envelope.
@@ -68,6 +69,46 @@ pub const RETENTION_DELETE_WITHIN_MS: u64 = 5 * 60 * 1000;
 /// The runner extension this module serves beside the role's ops: delete the bound
 /// session and its private host history. It is not part of `llm-runner/v1`.
 pub const DELETE_EXTENSION: &str = "harness.delete";
+
+/// Whether a held delivery may still be handed to the host, as the private-host runner
+/// asks just before each handoff.
+///
+/// Every delivery this module makes is one of two kinds, and both stay current until
+/// they are handed over:
+///
+/// - one the runner made for a `session.send`, whose id carries [`DELIVERY_PREFIX`].
+///   A retracted one has already been moved to `not_sent` in the ledger, so it never
+///   reaches this check;
+/// - a tool provider's system notice, which `native_tools::notice_request` builds from
+///   a provider's route push and the ledger records with a provider caller. A provider
+///   that wants to withdraw a notice needs a contract op for that, and none exists yet.
+///
+/// Anything else is unknown to the module (`unknown_effect`): nobody can vouch for it,
+/// so it is not delivered.
+pub(crate) fn still_current(ledger: &Ledger, id: &DeliveryId) -> bool {
+    id.0.starts_with(DELIVERY_PREFIX)
+        || ledger.record(id).ok().flatten().is_some_and(|receipt| {
+            matches!(receipt.request.caller, DeliveryCaller::Provider { .. })
+        })
+}
+
+/// The ledger listener that wakes the runner's watcher when the outcome of one of the
+/// runner's own deliveries is recorded, so it records the change at once instead of
+/// at its next periodic sweep.
+fn wake_on_outcome(wake: Arc<tokio::sync::Notify>) -> thalamus_harness::ledger::ReceiptListener {
+    Arc::new(move |change: &ReceiptChange| {
+        if change.receipt.state.reports_outcome()
+            && change
+                .receipt
+                .request
+                .delivery_id
+                .0
+                .starts_with(DELIVERY_PREFIX)
+        {
+            wake.notify_one();
+        }
+    })
+}
 
 /// The capability groups this runner declares.
 pub const GROUPS: &[&str] = &[
@@ -432,34 +473,35 @@ pub struct Runner {
 
 impl Runner {
     /// `plans` is the tool-provider route factory plan items are fetched through; without
-    /// one, a plan is refused `fetch_unavailable`. `wake` is shared with [`RunnerCore`],
-    /// so a receipt change wakes the runner's watcher.
+    /// one, a plan is refused `fetch_unavailable`.
+    ///
+    /// The runner registers itself as `ledger`'s receipt listener, replacing any listener
+    /// before it, so the outcome of each of its deliveries wakes its watcher at once. An
+    /// outcome recorded while no runner listened (before a restart, say) is picked up by
+    /// the watcher's sweep, which reads every outstanding send's receipt from the ledger.
     pub fn new(
         store: Arc<cortexkit_store::SqliteStore>,
         ledger: crate::management::SharedLedger,
         host: Arc<dyn host::Host>,
         plans: Option<Arc<dyn Provider>>,
-        wake: Arc<tokio::sync::Notify>,
     ) -> Result<Arc<Self>, Error> {
-        Self::with_clock(
-            store,
-            ledger,
-            host,
-            plans,
-            wake,
-            Arc::new(|| crate::now().0),
-        )
+        Self::with_clock(store, ledger, host, plans, Arc::new(|| crate::now().0))
     }
     pub fn with_clock(
         store: Arc<cortexkit_store::SqliteStore>,
         ledger: crate::management::SharedLedger,
         host: Arc<dyn host::Host>,
         plans: Option<Arc<dyn Provider>>,
-        wake: Arc<tokio::sync::Notify>,
         clock: Clock,
     ) -> Result<Arc<Self>, Error> {
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let store = Store::open(store)?;
+        ledger
+            .lock()
+            .map_err(|_| "ledger mutex poisoned")?
+            .on_receipt_change(wake_on_outcome(wake.clone()));
         Ok(Arc::new(Self {
-            store: Store::open(store)?,
+            store,
             ledger,
             host,
             plans,

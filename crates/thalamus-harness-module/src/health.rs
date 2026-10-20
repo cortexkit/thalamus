@@ -1,9 +1,17 @@
+use cortexkit_store::SqliteStore;
 use serde_json::{json, Value};
-use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
-    RwLock, Weak,
+use std::{
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, RwLock, Weak,
+    },
+    time::Duration,
 };
 use subc_protocol::session::HealthStatus;
+
+/// How long a health report waits for the writer-lease read before it reports the
+/// lease as unknown rather than holding up the reply.
+const LEASE_CHECK_DEADLINE: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]
 struct Readiness {
@@ -15,7 +23,6 @@ struct Readiness {
     catalog: Option<String>,
     lease: Option<String>,
     migration: Option<String>,
-    outbox: Option<String>,
     host: Option<String>,
     bridge: Option<String>,
     observation: Option<String>,
@@ -31,6 +38,9 @@ pub struct Health {
     control: AtomicBool,
     observed: AtomicU64,
     readiness: RwLock<Readiness>,
+    /// The store whose writer fence [`Health::check_lease`] reads. Weak, so health never
+    /// keeps the store, and with it the writer lease, alive.
+    lease_store: RwLock<Weak<SqliteStore>>,
 }
 
 impl Default for Health {
@@ -43,7 +53,6 @@ impl Default for Health {
                 catalog: None,
                 lease: Some("writer lease not acquired".into()),
                 migration: Some("ledger migrations not ready".into()),
-                outbox: None,
                 host: None,
                 bridge: None,
                 observation: None,
@@ -54,6 +63,7 @@ impl Default for Health {
                 sessions: Default::default(),
                 session_events: None,
             }),
+            lease_store: RwLock::new(Weak::new()),
         }
     }
 }
@@ -114,10 +124,30 @@ impl Health {
         log_error_change("lease", &r.lease, &error);
         r.lease = error;
     }
-    pub fn outbox(&self, error: Option<String>) {
-        let mut r = self.readiness.write().unwrap_or_else(|p| p.into_inner());
-        log_error_change("receipt_outbox", &r.outbox, &error);
-        r.outbox = error;
+    /// Have [`Health::check_lease`] read `store`'s writer fence.
+    pub fn watch_lease(&self, store: &Arc<SqliteStore>) {
+        *self.lease_store.write().unwrap_or_else(|p| p.into_inner()) = Arc::downgrade(store);
+    }
+    /// Bring the `lease` component up to date: whether this process still holds the
+    /// store's writer fence. Called as a health report is built, so there is no timer.
+    ///
+    /// The fence is the epoch a writer stamps into the database on its first fenced write
+    /// (`cortexkit-store`'s `cortexkit_fence` table). A newer writer that took the lease
+    /// stamps a higher epoch, and every fenced write this process makes is refused from
+    /// then on. The read runs on one of the store's read connections, so it waits on
+    /// neither the writer nor the ledger, and it is bounded by
+    /// [`LEASE_CHECK_DEADLINE`]. A write that fails for any other reason returns its
+    /// error to the operation that made it.
+    pub async fn check_lease(&self) {
+        let Some(store) = self
+            .lease_store
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .upgrade()
+        else {
+            return;
+        };
+        self.lease(lease_reason(store).await);
     }
     /// Record why the backup catalog could not be written, or `None` when it holds the
     /// pinned bytes.
@@ -188,7 +218,6 @@ impl Health {
             &r.lease,
             &r.migration,
             &control,
-            &r.outbox,
             &r.host,
             &r.bridge,
             &r.observation,
@@ -206,7 +235,7 @@ impl Health {
         let mut metrics = json!({"reason":detail,"components":{
             "store":component(&r.store),"lease":component(&r.lease),"migration":component(&r.migration),
             "engram_catalog":component(&r.catalog),
-            "control":component(&control),"receipt_outbox":component(&r.outbox),
+            "control":component(&control),
             "host_readiness":component(&r.host),"bridge_handshake":component(&r.bridge),
             "observation_quality":component(&r.observation),
         },"sessions":r.sessions,"observations":self.observed.load(Ordering::Relaxed)});
@@ -217,6 +246,39 @@ impl Health {
             metrics["components"]["session_events"] = publisher.snapshot();
         }
         (status, detail, metrics)
+    }
+}
+
+/// Why this process no longer holds `store`'s writer fence, or `None` while it does.
+async fn lease_reason(store: Arc<SqliteStore>) -> Option<String> {
+    let held = store.epoch();
+    let read = tokio::task::spawn_blocking(move || {
+        store.with_read(|connection| {
+            // The fence table is created by the first fenced write; until then no writer,
+            // this one or a newer one, has claimed the store.
+            let claimed: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cortexkit_fence')",
+                [],
+                |row| row.get(0),
+            )?;
+            if !claimed {
+                return Ok(0);
+            }
+            connection.query_row(
+                "SELECT COALESCE((SELECT epoch FROM cortexkit_fence WHERE id = 0), 0)",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+        })
+    });
+    match tokio::time::timeout(LEASE_CHECK_DEADLINE, read).await {
+        Ok(Ok(Ok(stamped))) if u64::try_from(stamped).is_ok_and(|stamped| stamped <= held) => None,
+        Ok(Ok(Ok(stamped))) => Some(format!(
+            "writer lease lost: the store is fenced at epoch {stamped}, this process holds {held}"
+        )),
+        Ok(Ok(Err(error))) => Some(format!("writer lease unknown: {error}")),
+        Ok(Err(error)) => Some(format!("writer lease unknown: {error}")),
+        Err(_) => Some("writer lease unknown: the fence read timed out".into()),
     }
 }
 
@@ -237,15 +299,15 @@ mod tests {
         health.storage(None);
         health.connected(true);
         assert_eq!(health.report().0, HealthStatus::Ok);
-        health.outbox(Some("callback 4: conflicting_receipt".into()));
+        health.host(Some("host 4: not ready".into()));
         assert_eq!(health.report().0, HealthStatus::Degraded);
-        assert!(health.report().1.unwrap().starts_with("callback 4"));
+        assert!(health.report().1.unwrap().starts_with("host 4"));
         health.lease(Some("writer lease lost".into()));
         assert_eq!(health.report().1.as_deref(), Some("writer lease lost"));
         assert_eq!(health.report().2["components"]["store"]["ready"], true);
         assert_eq!(health.report().2["components"]["lease"]["ready"], false);
         health.lease(None);
-        health.outbox(None);
+        health.host(None);
         health.connected(false);
         assert_eq!(health.report().0, HealthStatus::Degraded);
         assert_eq!(
@@ -254,5 +316,65 @@ mod tests {
         );
         health.storage(Some("schema ahead".into()));
         assert_eq!(health.report().1.as_deref(), Some("schema ahead"));
+    }
+
+    /// Stamp `epoch` into the store's writer fence from a second connection, as a newer
+    /// writer taking the lease would.
+    fn stamp_fence(path: &std::path::Path, epoch: i64) {
+        rusqlite::Connection::open(path)
+            .unwrap()
+            .execute(
+                "UPDATE cortexkit_fence SET epoch = ?1 WHERE id = 0",
+                [epoch],
+            )
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn health_report_reads_the_writer_fence_without_a_timer() {
+        let path = crate::tests::scratch::scratch("lease-fence").join("store.db");
+        // Opening the ledger runs the restart sweep, a fenced write that stamps this
+        // process's epoch into the fence.
+        let (store, _ledger) = crate::tests::open(&path);
+        let held = i64::try_from(store.epoch()).unwrap();
+        let health = Health::default();
+        health.storage(None);
+        health.connected(true);
+        health.watch_lease(&store);
+        health.check_lease().await;
+        assert_eq!(health.report().0, HealthStatus::Ok, "{:?}", health.report());
+        assert_eq!(health.report().2["components"]["lease"]["ready"], true);
+
+        // A newer writer stamps a higher epoch: the next report says the lease is gone.
+        stamp_fence(&path, held + 1);
+        health.check_lease().await;
+        let (status, reason, metrics) = health.report();
+        assert_eq!(status, HealthStatus::Degraded);
+        assert_eq!(metrics["components"]["lease"]["ready"], false);
+        assert!(
+            reason
+                .as_deref()
+                .is_some_and(|r| r.starts_with("writer lease lost")),
+            "{reason:?}"
+        );
+
+        // The fence back at this process's own epoch reports the lease held again.
+        stamp_fence(&path, held);
+        health.check_lease().await;
+        assert_eq!(health.report().0, HealthStatus::Ok, "{:?}", health.report());
+    }
+
+    #[tokio::test]
+    async fn a_dropped_store_leaves_the_lease_component_alone() {
+        let path = crate::tests::scratch::scratch("lease-dropped").join("store.db");
+        let health = Health::default();
+        health.storage(None);
+        health.connected(true);
+        {
+            let (store, _ledger) = crate::tests::open(&path);
+            health.watch_lease(&store);
+        }
+        health.check_lease().await;
+        assert_eq!(health.report().0, HealthStatus::Ok);
     }
 }

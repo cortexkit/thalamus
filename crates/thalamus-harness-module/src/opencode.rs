@@ -1,7 +1,6 @@
 //! Owns one private OpenCode 1 server and admitted session per runner host key.
 use crate::{
     bridge::{Bridge, Launch},
-    core_client::{self, CoreClient},
     health::Health,
     lanes::{Host, Runner},
     management::SharedLedger,
@@ -90,31 +89,22 @@ impl Config {
         Ok(())
     }
 }
-struct Current(Arc<dyn CoreClient>);
+/// Answers the private-host runner's currentness check from the delivery id and the
+/// ledger; see [`crate::runner::still_current`].
+struct Current(SharedLedger);
 #[async_trait]
 impl runner::Currentness for Current {
     async fn still_current(
         &self,
         id: &DeliveryId,
-        session: &SessionId,
-        class: DeliveryClass,
+        _session: &SessionId,
+        _class: DeliveryClass,
     ) -> Result<bool, runner::CurrentnessError> {
-        match core_client::still_current(
-            self.0.as_ref(),
-            &core_client::CurrentRequest {
-                effect_id: id.clone(),
-                session: session.clone(),
-                class,
-            },
-        )
-        .await
-        {
-            core_client::Currentness::Current => Ok(true),
-            core_client::Currentness::NotCurrent { .. } => Ok(false),
-            core_client::Currentness::Unavailable { .. } => {
-                Err(runner::CurrentnessError::Unavailable)
-            }
-        }
+        let ledger = self
+            .0
+            .lock()
+            .map_err(|_| runner::CurrentnessError::Unavailable)?;
+        Ok(crate::runner::still_current(&ledger, id))
     }
 }
 struct Clock;
@@ -161,7 +151,6 @@ pub struct Manager {
     root: PathBuf,
     bridge: Bridge,
     ledger: SharedLedger,
-    core: Arc<dyn CoreClient>,
     clock: Arc<dyn runner::Clock>,
     health: Arc<Health>,
     callers: Mutex<BTreeMap<String, Slot>>,
@@ -277,16 +266,14 @@ impl Manager {
         config: Config,
         root: PathBuf,
         ledger: SharedLedger,
-        core: Arc<dyn CoreClient>,
         health: Arc<Health>,
     ) -> Result<Self, Error> {
-        Self::new_with_store(config, root, ledger, core, health, None)
+        Self::new_with_store(config, root, ledger, health, None)
     }
     pub(crate) fn new_with_store(
         config: Config,
         root: PathBuf,
         ledger: SharedLedger,
-        core: Arc<dyn CoreClient>,
         health: Arc<Health>,
         store: Option<Arc<cortexkit_store::SqliteStore>>,
     ) -> Result<Self, Error> {
@@ -320,7 +307,6 @@ impl Manager {
             root,
             bridge,
             ledger,
-            core,
             clock: Arc::new(Clock),
             health,
             callers: Mutex::new(BTreeMap::new()),
@@ -491,7 +477,7 @@ impl Manager {
             launch.ui_scope(scope.cloned(), root.clone(), harness);
             launch.ui_route(route);
         }
-        let current: Arc<dyn runner::Currentness> = Arc::new(Current(self.core.clone()));
+        let current: Arc<dyn runner::Currentness> = Arc::new(Current(self.ledger.clone()));
         let effective_model = self.effective_model(model);
         let (mut host, runner, opened) = {
             let (executable, plugin, providers) = (

@@ -7,7 +7,6 @@ pub mod agent_data_files;
 pub mod bridge;
 pub mod cli;
 pub mod compaction;
-pub mod core_client;
 pub mod engram_catalog;
 pub mod engram_door;
 pub mod gateway_client;

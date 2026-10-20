@@ -320,6 +320,8 @@ struct Fixture {
     mock: Mock,
     runner: Runner,
     ledger: Arc<Mutex<Ledger>>,
+    /// Every receipt change the ledger committed since the fixture opened it.
+    changes: Arc<Mutex<Vec<thalamus_harness::ledger::ReceiptChange>>>,
     clock: Arc<TestClock>,
     recheck: Arc<Recheck>,
     handle: SessionHandle,
@@ -359,6 +361,14 @@ impl Fixture {
         let ledger = Arc::new(Mutex::new(
             Ledger::open(store.clone(), HoldLimit(60)).unwrap(),
         ));
+        let changes = Arc::new(Mutex::new(Vec::new()));
+        let sink = changes.clone();
+        ledger
+            .lock()
+            .unwrap()
+            .on_receipt_change(Arc::new(move |change| {
+                sink.lock().unwrap().push(change.clone())
+            }));
         let clock = Arc::new(TestClock(AtomicU64::new(100)));
         let recheck = Arc::new(Recheck {
             mode: AtomicU8::new(0),
@@ -390,11 +400,22 @@ impl Fixture {
             mock,
             runner,
             ledger,
+            changes,
             clock,
             recheck,
             handle,
             store,
         }
+    }
+    /// The outcomes the ledger recorded (landed, not sent or unknown), in commit order.
+    fn outcomes(&self) -> Vec<thalamus_harness::ledger::ReceiptChange> {
+        self.changes
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|change| change.receipt.state.reports_outcome())
+            .cloned()
+            .collect()
     }
     fn request(&self, id: &str, class: DeliveryClass, origin: DeliveryOrigin) -> DeliveryRequest {
         DeliveryRequest {
@@ -497,9 +518,9 @@ async fn ambiguous_write_never_blindly_resends() {
         "404 after timeout must stay unknown"
     );
     assert_eq!(f.writes(), 1, "blind resend duplicated a v1 write");
-    let outbox = f.ledger.lock().unwrap().pending_callbacks().unwrap();
-    assert_eq!(outbox.len(), 1);
-    assert_eq!(outbox[0].receipt.state, ReceiptState::OutcomeUnknown);
+    let outcomes = f.outcomes();
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0].receipt.state, ReceiptState::OutcomeUnknown);
 }
 #[tokio::test]
 async fn timed_out_write_can_land_by_later_history_resolution() {
@@ -515,10 +536,10 @@ async fn timed_out_write_can_land_by_later_history_resolution() {
         f.send("late", DeliveryClass::Steer).await.state,
         ReceiptState::Landed { .. }
     ));
-    let outbox = f.ledger.lock().unwrap().pending_callbacks().unwrap();
-    assert_eq!(outbox.len(), 2);
-    assert!(!outbox[0].resolution);
-    assert!(outbox[1].resolution);
+    let outcomes = f.outcomes();
+    assert_eq!(outcomes.len(), 2);
+    assert!(!outcomes[0].resolves_unknown());
+    assert!(outcomes[1].resolves_unknown());
     assert_eq!(f.writes(), 1);
 }
 #[tokio::test]
@@ -1287,13 +1308,7 @@ async fn host_metadata_is_immutable_and_survives_ledger_reopen() {
         .unwrap()
         .unwrap();
     assert_eq!(saved.handle, f.handle);
-    assert!(f
-        .ledger
-        .lock()
-        .unwrap()
-        .pending_callbacks()
-        .unwrap()
-        .is_empty());
+    assert!(f.outcomes().is_empty());
 }
 #[tokio::test]
 async fn html_without_exact_history_evidence_remains_unknown() {
@@ -1378,7 +1393,7 @@ async fn stream_handshake_timeout_reconciles_before_queue_handoff() {
 }
 
 #[tokio::test]
-async fn version_one_receipts_upgrade_without_changing_states_or_callbacks() {
+async fn version_one_receipts_upgrade_without_changing_states() {
     let f = Fixture::new().await;
     let scratch = thalamus_core::test_scratch_dir("opencode-v1-ledger-upgrade");
     std::fs::create_dir_all(&scratch).unwrap();
@@ -1425,7 +1440,6 @@ async fn version_one_receipts_upgrade_without_changing_states_or_callbacks() {
             .unwrap(),
         legacy
     );
-    assert!(upgraded.pending_callbacks().unwrap().is_empty());
     let bound = upgraded
         .bind_host_metadata(
             &legacy.request.delivery_id,

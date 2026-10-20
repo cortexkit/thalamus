@@ -1,4 +1,10 @@
-//! A caller-provided leased SQLite store, immutable deliveries, and an atomic receipt outbox.
+//! A caller-provided leased SQLite store, immutable deliveries and their receipts.
+//!
+//! Schema versions 1 and 2 created `harness_outbox` and `harness_callback_refusal`, a
+//! callback outbox drained to an outside receiver. Nothing receives those callbacks any
+//! more, so the ledger neither writes nor reads them; the tables stay so that the
+//! schema, and a rollback build that still reads them, are unchanged. A caller that
+//! wants to follow receipt changes registers [`Ledger::on_receipt_change`].
 use crate::contract::*;
 use cortexkit_store::{Migration, SqliteStore, StoreError};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
@@ -59,7 +65,8 @@ pub enum DeliveryCaller {
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeliveryRequest {
-    /// Core's effect id, or the module's tracking id for a provider delivery.
+    /// The caller's delivery id (the llm-runner's carry the `llmr:` prefix), or the
+    /// module's tracking id for a provider delivery.
     pub delivery_id: DeliveryId,
     pub session: SessionId,
     pub class: DeliveryClass,
@@ -115,7 +122,8 @@ impl ReceiptState {
             Self::OutcomeUnknown => "outcome_unknown",
         }
     }
-    pub fn has_callback(&self) -> bool {
+    /// Whether this state records how the handoff ended: landed, not sent, or unknown.
+    pub fn reports_outcome(&self) -> bool {
         matches!(
             self,
             Self::Landed { .. } | Self::NotSent { .. } | Self::OutcomeUnknown
@@ -145,33 +153,23 @@ pub struct Admission {
     pub receipt: Receipt,
     pub created: bool,
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "recipient", rename_all = "snake_case")]
-pub enum CallbackRecipient {
-    Core {
-        effect_id: DeliveryId,
-    },
-    Provider {
-        provider: ProviderId,
-        delivery_id: String,
-    },
-}
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Callback {
-    pub sequence: i64,
-    pub recipient: CallbackRecipient,
+/// One committed receipt change, as [`Ledger::on_receipt_change`] reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReceiptChange {
+    /// The state the receipt left.
+    pub from: ReceiptState,
+    /// The receipt as committed, in its new state.
     pub receipt: Receipt,
-    /// True when this callback reports host-history evidence correcting a previous
-    /// `outcome_unknown` receipt: a landing found in history, or a dead host whose
-    /// history lacks the delivery. The outbox retains that earlier receipt before this one.
-    pub resolution: bool,
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CallbackRefusal {
-    pub sequence: i64,
-    pub code: String,
-    pub refused_at: Timestamp,
+impl ReceiptChange {
+    /// True when the change settles an earlier `outcome_unknown` with host evidence: a
+    /// landing found in history, or a dead host whose history lacks the delivery.
+    pub fn resolves_unknown(&self) -> bool {
+        self.from == ReceiptState::OutcomeUnknown
+    }
 }
+/// Called after each committed receipt change; see [`Ledger::on_receipt_change`].
+pub type ReceiptListener = Arc<dyn Fn(&ReceiptChange) + Send + Sync>;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TailAnchor {
     pub after_message: MessageId,
@@ -207,7 +205,6 @@ pub enum LedgerRefusal {
     EmulationConflict,
     EmulationNotFound,
     AlreadyHandedOver,
-    CallbackNotFound,
     SchemaAhead {
         recorded: u32,
         supported: u32,
@@ -248,11 +245,12 @@ impl From<LedgerRefusal> for LedgerError {
 }
 type Result<T> = std::result::Result<T, LedgerError>;
 
-/// Every mutation uses an immediate transaction; receipt and callbacks commit together.
-/// File selection, lease ownership, and per-session host locks belong to the caller.
+/// Every mutation uses an immediate transaction. File selection, lease ownership, and
+/// per-session host locks belong to the caller.
 pub struct Ledger {
     pub(crate) store: Arc<SqliteStore>,
     default_hold_limit: HoldLimit,
+    listener: Option<ReceiptListener>,
 }
 impl Ledger {
     /// Attach to the caller's store and record migration versions in `cortexkit_schema_version`,
@@ -269,7 +267,26 @@ impl Ledger {
         Ok(Self {
             store,
             default_hold_limit,
+            listener: None,
         })
+    }
+
+    /// Call `listener` with every receipt change this ledger commits, after the commit,
+    /// in commit order. It replaces any listener registered before. The listener runs
+    /// on the writing thread while the caller still holds the ledger, so it must be
+    /// quick and must not call back into the ledger.
+    ///
+    /// A change committed while no listener is registered, or before a crash, is never
+    /// reported; a listener that must not miss one reads the receipts it cares about
+    /// with [`Ledger::record`] when it starts.
+    pub fn on_receipt_change(&mut self, listener: ReceiptListener) {
+        self.listener = Some(listener);
+    }
+
+    fn report(&self, changes: &[ReceiptChange]) {
+        if let Some(listener) = &self.listener {
+            changes.iter().for_each(|change| listener(change));
+        }
     }
 
     pub(crate) fn read<T>(&self, operation: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
@@ -332,7 +349,7 @@ impl Ledger {
             if existing.request.text.as_bytes() != request.text.as_bytes() {
                 return Err(LedgerRefusal::DeliveryIdTextMismatch.into());
             }
-            // A retry cannot retarget an id or change its origin, callback owner, or hold policy.
+            // A retry cannot retarget an id or change its origin, caller, or hold policy.
             if existing.request.session != request.session
                 || existing.request.class != request.class
                 || existing.request.origin != request.origin
@@ -430,7 +447,7 @@ impl Ledger {
     }
 
     /// Retain adapter event sequences and active-turn state across restarts. Checkpoints
-    /// do not replace delivery receipts or their atomic callback outbox.
+    /// do not replace delivery receipts.
     pub fn adapter_checkpoint<T: serde::de::DeserializeOwned>(
         &self,
         adapter: &str,
@@ -455,22 +472,21 @@ impl Ledger {
         })
     }
 
-    /// Refusals roll back without changing the stored record or its outbox.
+    /// Refusals roll back without changing the stored record.
     pub fn transition(
         &mut self,
         id: &DeliveryId,
         to: ReceiptState,
         now: Timestamp,
     ) -> Result<Receipt> {
-        self.fenced(|tx| {
-            let receipt = transition_in(tx, id, to, now)?;
-            Ok(receipt)
-        })
+        let change = self.fenced(|tx| transition_in(tx, id, to, now))?;
+        self.report(std::slice::from_ref(&change));
+        Ok(change.receipt)
     }
 
     /// Only accepted deliveries are held; expiry never relabels a delivery already in flight.
     pub fn expire_held(&mut self, now: Timestamp) -> Result<Vec<Receipt>> {
-        self.fenced(|tx| {
+        let expired = self.fenced(|tx| {
             let held = receipts_in(tx, "accepted")?;
             let mut expired = Vec::new();
             for receipt in held {
@@ -488,12 +504,14 @@ impl Ledger {
                 }
             }
             Ok(expired)
-        })
+        })?;
+        self.report(&expired);
+        Ok(expired.into_iter().map(|change| change.receipt).collect())
     }
 
     /// This sweep records uncertainty, never returning deliveries for another send.
     pub fn restart_sweep(&mut self, now: Timestamp) -> Result<Vec<Receipt>> {
-        self.fenced(|tx| {
+        let swept = self.fenced(|tx| {
             let in_flight = receipts_in(tx, "handed_to_host")?;
             let mut swept = Vec::new();
             for receipt in in_flight {
@@ -505,68 +523,9 @@ impl Ledger {
                 )?);
             }
             Ok(swept)
-        })
-    }
-
-    pub fn pending_callbacks(&self) -> Result<Vec<Callback>> {
-        self.read(|connection| {
-        let mut statement = connection.prepare("SELECT sequence, recipient, receipt, resolution FROM harness_outbox WHERE acknowledged = 0 AND NOT EXISTS (SELECT 1 FROM harness_agent_fence f WHERE f.session=json_extract(harness_outbox.receipt,'$.request.session') AND f.holder IS NOT NULL) ORDER BY sequence")?;
-        let rows = statement.query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, bool>(3)?,
-            ))
         })?;
-        rows.map(|row| {
-            let (sequence, recipient, receipt, resolution) = row?;
-            Ok(Callback {
-                sequence,
-                recipient: serde_json::from_str(&recipient)?,
-                receipt: serde_json::from_str(&receipt)?,
-                resolution,
-            })
-        })
-        .collect()
-        })
-    }
-
-    /// Sequence plus recipient identifies one callback revision, not every callback for an id.
-    pub fn acknowledge(&mut self, sequence: i64, recipient: &CallbackRecipient) -> Result<()> {
-        self.fenced(|tx| {
-            let changed = tx.execute(
-                "UPDATE harness_outbox SET acknowledged = 1 WHERE sequence = ?1 AND recipient = ?2",
-                params![sequence, serde_json::to_string(recipient)?],
-            )?;
-            if changed != 1 {
-                return Err(LedgerRefusal::CallbackNotFound.into());
-            }
-            Ok(())
-        })
-    }
-
-    /// A terminal receiver refusal is retained separately from acknowledgement, so restart
-    /// cannot turn a protocol conflict into an endless delivery loop or a claimed success.
-    pub fn stop_callback(&mut self, callback: &Callback, code: &str, now: Timestamp) -> Result<()> {
-        self.fenced(|tx| {
-            let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM harness_outbox WHERE sequence = ?1 AND recipient = ?2 AND acknowledged = 0)", params![callback.sequence, serde_json::to_string(&callback.recipient)?], |r| r.get(0))?;
-            if !exists {
-                return Err(LedgerRefusal::CallbackNotFound.into());
-            }
-            tx.execute("INSERT OR IGNORE INTO harness_callback_refusal VALUES (?1, ?2, ?3)", params![callback.sequence, code, now.0])?;
-            Ok(())
-        })
-    }
-
-    pub fn callback_refusals(&self) -> Result<Vec<CallbackRefusal>> {
-        self.read(|connection| {
-            let mut statement = connection.prepare("SELECT r.sequence, r.code, r.refused_at FROM harness_callback_refusal r JOIN harness_outbox o USING (sequence) WHERE o.acknowledged = 0 ORDER BY r.sequence")?;
-            let rows = statement.query_map([], |row| Ok(CallbackRefusal {
-                sequence: row.get(0)?, code: row.get(1)?, refused_at: Timestamp(row.get(2)?),
-            }))?;
-            rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
-        })
+        self.report(&swept);
+        Ok(swept.into_iter().map(|change| change.receipt).collect())
     }
 }
 
@@ -652,7 +611,7 @@ impl Ledger {
     }
 
     /// Supply the complete retained host branch, not transformed or paged history.
-    /// Steers whose host anchor was reverted disappear; receipts and callbacks remain durable.
+    /// Steers whose host anchor was reverted disappear; receipts remain durable.
     pub fn revert_to_branch(
         &mut self,
         session: &SessionId,
@@ -736,7 +695,7 @@ fn transition_in(
     id: &DeliveryId,
     to: ReceiptState,
     now: Timestamp,
-) -> Result<Receipt> {
+) -> Result<ReceiptChange> {
     let mut receipt = load_receipt(tx, id)?.ok_or(LedgerRefusal::NotFound)?;
     crate::agent_data::writable(tx, &receipt.request.session)?;
     // Uncertainty is settled only by host evidence: a landing found in history, or a dead
@@ -780,37 +739,13 @@ fn transition_in(
             return Err(LedgerRefusal::InvalidLandingEvidence.into());
         }
     }
-    let resolution = receipt.state == ReceiptState::OutcomeUnknown;
-    receipt.state = to;
+    let from = std::mem::replace(&mut receipt.state, to);
     receipt.updated_at = now;
-    let json = serde_json::to_string(&receipt)?;
     tx.execute(
         "UPDATE harness_delivery SET state = ?2, receipt = ?3 WHERE id = ?1",
-        params![id.0, receipt.state.name(), json],
+        params![id.0, receipt.state.name(), serde_json::to_string(&receipt)?],
     )?;
-    if receipt.state.has_callback() {
-        let mut recipients = vec![CallbackRecipient::Core {
-            effect_id: id.clone(),
-        }];
-        if let DeliveryCaller::Provider {
-            provider,
-            delivery_id,
-            ..
-        } = &receipt.request.caller
-        {
-            recipients.push(CallbackRecipient::Provider {
-                provider: provider.clone(),
-                delivery_id: delivery_id.clone(),
-            });
-        }
-        for recipient in recipients {
-            tx.execute(
-                "INSERT INTO harness_outbox (recipient, receipt, resolution) VALUES (?1, ?2, ?3)",
-                params![serde_json::to_string(&recipient)?, json, resolution],
-            )?;
-        }
-    }
-    Ok(receipt)
+    Ok(ReceiptChange { from, receipt })
 }
 
 #[cfg(test)]

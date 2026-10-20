@@ -34,7 +34,6 @@ fn manager(root: &std::path::Path, config: Config) -> (SharedLedger, Managed) {
             config,
             root.to_owned(),
             ledger.clone(),
-            Arc::new(Core(Default::default())),
             Arc::new(Health::default()),
         )
         .unwrap(),
@@ -119,14 +118,7 @@ async fn restart_replays_host_lost() {
     first_manager.shutdown().await;
     drop(first_manager);
     let manager = Managed::new(
-        Manager::new(
-            config,
-            root.0.clone(),
-            ledger,
-            Arc::new(Core(Default::default())),
-            Arc::new(Health::default()),
-        )
-        .unwrap(),
+        Manager::new(config, root.0.clone(), ledger, Arc::new(Health::default())).unwrap(),
     );
     let retry = manager.open_managed(OWNER, &params, None).await.unwrap();
     assert_eq!(retry["session"], first["session"]);
@@ -331,14 +323,7 @@ async fn a_crash_before_admission_replays_a_lost_host_not_success() {
     );
     drop(first);
     let manager = Managed::new(
-        Manager::new(
-            config,
-            root.0.clone(),
-            ledger,
-            Arc::new(Core(Default::default())),
-            Arc::new(Health::default()),
-        )
-        .unwrap(),
+        Manager::new(config, root.0.clone(), ledger, Arc::new(Health::default())).unwrap(),
     );
     let replay = manager.open_managed(OWNER, &params, None).await.unwrap();
     assert_eq!(replay["ok"], false, "{replay}");

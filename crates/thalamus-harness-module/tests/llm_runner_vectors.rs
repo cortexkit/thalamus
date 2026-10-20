@@ -60,7 +60,6 @@ fn setup() -> Setup {
         ledger,
         host.clone(),
         Some(Arc::new(ProviderHandle(provider.clone()))),
-        Arc::new(tokio::sync::Notify::new()),
         Arc::new(move || clock.load(Ordering::SeqCst)),
     )
     .unwrap();

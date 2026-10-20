@@ -1,16 +1,10 @@
-use crate::{core_client::*, health::Health, management::SharedLedger, wire, MODULE_ID};
-use async_trait::async_trait;
+use crate::{health::Health, management::SharedLedger, wire, MODULE_ID};
 use cortexkit_store::{Migration, SqliteStore};
 use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
-use std::{
-    collections::VecDeque,
-    path::Path,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{path::Path, sync::Arc, time::Duration};
 use subc_protocol::{Flags, Frame, FrameType, ModuleHelloAckBody, Priority};
 use subc_transport::{read_frame, write_frame};
-use thalamus_harness::{contract::*, ledger::*};
+use thalamus_harness::ledger::*;
 #[path = "../tests/support/scratch.rs"]
 pub(crate) mod scratch;
 
@@ -114,68 +108,6 @@ fn runtime_config_extracts_only_the_optional_rows_block() {
     );
     assert!(wire::parse_runtime_config(br#"{"opencode_rows":{"database":"/db","server_url":"http://127.0.0.1:12345","unknown":true}}"#).is_err());
 }
-fn delivery(id: &str) -> DeliveryRequest {
-    DeliveryRequest {
-        delivery_id: DeliveryId(id.into()),
-        session: SessionId("session".into()),
-        class: DeliveryClass::Steer,
-        origin: DeliveryOrigin::Person,
-        text: "exact\0text\n🧭".into(),
-        caller: DeliveryCaller::Core,
-        hold_limit: None,
-    }
-}
-fn add_callback(ledger: &SharedLedger, id: &str) -> Callback {
-    let mut ledger = ledger.lock().unwrap();
-    ledger.accept(delivery(id), Timestamp(10)).unwrap();
-    ledger
-        .transition(
-            &DeliveryId(id.into()),
-            ReceiptState::NotSent {
-                reason: NotSentReason::AdapterRefused {
-                    refusal: DeliverError::NoAdapter,
-                },
-            },
-            Timestamp(11),
-        )
-        .unwrap();
-    ledger.pending_callbacks().unwrap().last().unwrap().clone()
-}
-
-#[derive(Default)]
-struct Fake {
-    replies: Mutex<VecDeque<Result<Vec<u8>, CoreError>>>,
-    calls: Mutex<Vec<(String, Vec<u8>)>>,
-}
-impl Fake {
-    fn replies(replies: impl IntoIterator<Item = Result<Vec<u8>, CoreError>>) -> Self {
-        Self {
-            replies: Mutex::new(replies.into_iter().collect()),
-            ..Self::default()
-        }
-    }
-}
-#[async_trait]
-impl CoreClient for Fake {
-    async fn call(&self, op: &str, body: Vec<u8>) -> Result<Vec<u8>, CoreError> {
-        self.calls.lock().unwrap().push((op.into(), body));
-        self.replies.lock().unwrap().pop_front().unwrap_or_else(|| {
-            Err(CoreError {
-                code: None,
-                message: "core unreachable".into(),
-            })
-        })
-    }
-}
-#[derive(Default)]
-struct Hung;
-#[async_trait]
-impl CoreClient for Hung {
-    async fn call(&self, _: &str, _: Vec<u8>) -> Result<Vec<u8>, CoreError> {
-        std::future::pending().await
-    }
-}
-
 #[test]
 fn daemon_descriptor_is_required_owned_and_leased() {
     let dir = scratch::scratch("descriptor");
@@ -220,262 +152,6 @@ fn schema_ahead_is_refused_without_opening_ledger() {
             && error.contains("recorded: 6")
             && error.contains("supported: 5"),
         "{error}"
-    );
-}
-
-#[tokio::test]
-async fn receipt_wire_body_is_callback_and_ack_is_explicit() {
-    let path = scratch::scratch("receipt-ack").join("store.db");
-    let (_store, ledger) = open(&path);
-    let callback = add_callback(&ledger, "effect");
-    let fake = Fake::replies([
-        Ok(br#"{"ok":false}"#.to_vec()),
-        Ok(br#"{"ok":"true"}"#.to_vec()),
-        Ok(br#"{"result":{"ok":true}}"#.to_vec()),
-        Ok(br#"{"ok":true}"#.to_vec()),
-    ]);
-    let health = Health::default();
-    for _ in 0..3 {
-        assert_eq!(drain_once(&ledger, &fake, &health).await.unwrap(), 0);
-        assert_eq!(
-            ledger.lock().unwrap().pending_callbacks().unwrap(),
-            vec![callback.clone()]
-        );
-    }
-    assert_eq!(drain_once(&ledger, &fake, &health).await.unwrap(), 1);
-    assert!(ledger
-        .lock()
-        .unwrap()
-        .pending_callbacks()
-        .unwrap()
-        .is_empty());
-    for (op, bytes) in fake.calls.lock().unwrap().iter() {
-        assert_eq!(op, "delivery.receipt");
-        assert_eq!(bytes, &serde_json::to_vec(&callback).unwrap());
-        let wire: serde_json::Value =
-            serde_json::from_slice(&management_envelope(op, bytes).unwrap()).unwrap();
-        assert_eq!(
-            wire,
-            serde_json::json!({"method":"delivery.receipt","params":callback})
-        );
-    }
-}
-
-#[tokio::test]
-async fn refused_callback_is_left_unacknowledged_across_restart() {
-    for code in [
-        "unauthorized_caller",
-        "conflicting_receipt",
-        "backwards_transition",
-        "unknown_effect",
-    ] {
-        let path = scratch::scratch(code).join("store.db");
-        let callback;
-        {
-            let (_store, ledger) = open(&path);
-            callback = add_callback(&ledger, "refused-effect");
-            let fake = Fake::replies([Ok(serde_json::to_vec(
-                &serde_json::json!({"error":{"code":code}}),
-            )
-            .unwrap())]);
-            let health = Health::default();
-            health.storage(None);
-            health.connected(true);
-            assert_eq!(drain_once(&ledger, &fake, &health).await.unwrap(), 0);
-            assert_eq!(
-                ledger.lock().unwrap().pending_callbacks().unwrap(),
-                vec![callback.clone()],
-                "refused callback must remain unacknowledged"
-            );
-            let refusals = ledger.lock().unwrap().callback_refusals().unwrap();
-            assert_eq!(refusals.len(), 1);
-            assert_eq!(refusals[0].code, code);
-            assert!(refusals[0].refused_at.0 > 0);
-            assert_eq!(drain_once(&ledger, &fake, &health).await.unwrap(), 0);
-            assert_eq!(fake.calls.lock().unwrap().len(), 1);
-            assert_eq!(
-                health.report().0,
-                subc_protocol::session::HealthStatus::Degraded
-            );
-            assert!(health.report().1.unwrap().contains("refused-effect"));
-        }
-        let (_store, ledger) = open(&path);
-        let fake = Fake::replies([Ok(br#"{"ok":true}"#.to_vec())]);
-        let health = Health::default();
-        assert_eq!(drain_once(&ledger, &fake, &health).await.unwrap(), 0);
-        assert_eq!(fake.calls.lock().unwrap().len(), 0);
-        assert_eq!(
-            ledger.lock().unwrap().pending_callbacks().unwrap(),
-            vec![callback]
-        );
-        assert!(health.report().2["components"]["receipt_outbox"]["reason"]
-            .as_str()
-            .unwrap()
-            .contains(code));
-    }
-}
-
-#[tokio::test]
-async fn transport_terminal_refusal_is_durable_too() {
-    let path = scratch::scratch("error-frame").join("store.db");
-    let (_store, ledger) = open(&path);
-    add_callback(&ledger, "effect");
-    let fake = Fake::replies([Err(CoreError {
-        code: Some("unauthorized_caller".into()),
-        message: "refused".into(),
-    })]);
-    drain_once(&ledger, &fake, &Health::default())
-        .await
-        .unwrap();
-    assert_eq!(
-        ledger.lock().unwrap().callback_refusals().unwrap()[0].code,
-        "unauthorized_caller"
-    );
-}
-
-#[tokio::test]
-async fn transient_callback_retries_after_restart_in_sequence() {
-    let path = scratch::scratch("retry").join("store.db");
-    let first;
-    let second;
-    {
-        let (_store, ledger) = open(&path);
-        first = add_callback(&ledger, "effect-a");
-        second = add_callback(&ledger, "effect-b");
-        let fake = Fake::default();
-        assert_eq!(
-            drain_once(&ledger, &fake, &Health::default())
-                .await
-                .unwrap(),
-            0
-        );
-        assert!(ledger
-            .lock()
-            .unwrap()
-            .callback_refusals()
-            .unwrap()
-            .is_empty());
-    }
-    let (_store, ledger) = open(&path);
-    let fake = Fake::replies([
-        Ok(br#"{"ok":true}"#.to_vec()),
-        Ok(br#"{"ok":true}"#.to_vec()),
-    ]);
-    assert_eq!(
-        drain_once(&ledger, &fake, &Health::default())
-            .await
-            .unwrap(),
-        2
-    );
-    let calls = fake.calls.lock().unwrap();
-    assert_eq!(
-        calls
-            .iter()
-            .map(|(_, b)| serde_json::from_slice::<Callback>(b).unwrap().sequence)
-            .collect::<Vec<_>>(),
-        [first.sequence, second.sequence]
-    );
-}
-
-#[tokio::test]
-async fn a_resolution_cannot_overtake_its_unacknowledged_recipient() {
-    let path = scratch::scratch("recipient-order").join("store.db");
-    let (_store, ledger) = open(&path);
-    {
-        let mut l = ledger.lock().unwrap();
-        l.accept(delivery("effect"), Timestamp(1)).unwrap();
-        l.transition(
-            &DeliveryId("effect".into()),
-            ReceiptState::HandedToHost,
-            Timestamp(2),
-        )
-        .unwrap();
-        l.transition(
-            &DeliveryId("effect".into()),
-            ReceiptState::OutcomeUnknown,
-            Timestamp(3),
-        )
-        .unwrap();
-        l.transition(
-            &DeliveryId("effect".into()),
-            ReceiptState::Landed {
-                via: LandedVia::Native,
-                evidence: LandedEvidence::HostHistory {
-                    message_id: MessageId("row".into()),
-                },
-            },
-            Timestamp(4),
-        )
-        .unwrap();
-    }
-    let fake = Fake::replies([
-        Ok(br#"{"ok":false}"#.to_vec()),
-        Ok(br#"{"ok":true}"#.to_vec()),
-        Ok(br#"{"ok":true}"#.to_vec()),
-    ]);
-    assert_eq!(
-        drain_once(&ledger, &fake, &Health::default())
-            .await
-            .unwrap(),
-        0
-    );
-    assert_eq!(fake.calls.lock().unwrap().len(), 1);
-    assert_eq!(
-        drain_once(&ledger, &fake, &Health::default())
-            .await
-            .unwrap(),
-        2
-    );
-    let calls = fake.calls.lock().unwrap();
-    let seq: Vec<_> = calls
-        .iter()
-        .map(|(_, b)| serde_json::from_slice::<Callback>(b).unwrap().sequence)
-        .collect();
-    assert_eq!(seq[0], seq[1]);
-    assert!(seq[2] > seq[1]);
-}
-
-#[tokio::test(start_paused = true)]
-async fn still_current_is_closed_and_timeout_never_means_current() {
-    let request = CurrentRequest {
-        effect_id: DeliveryId("effect".into()),
-        session: SessionId("session".into()),
-        class: DeliveryClass::Queue,
-    };
-    let fake = Fake::replies([
-        Ok(br#"{"current":true}"#.to_vec()),
-        Ok(br#"{"current":false,"reason":"stale"}"#.to_vec()),
-        Ok(br#"{"current":false}"#.to_vec()),
-        Ok(br#"{"current":true,"extra":1}"#.to_vec()),
-        Err(CoreError {
-            code: None,
-            message: "unreachable".into(),
-        }),
-    ]);
-    assert_eq!(still_current(&fake, &request).await, Currentness::Current);
-    assert_eq!(
-        still_current(&fake, &request).await,
-        Currentness::NotCurrent {
-            reason: "stale".into()
-        }
-    );
-    for _ in 0..3 {
-        assert!(matches!(
-            still_current(&fake, &request).await,
-            Currentness::Unavailable { .. }
-        ));
-    }
-    let started = tokio::time::Instant::now();
-    assert!(matches!(
-        still_current(&Hung, &request).await,
-        Currentness::Unavailable { .. }
-    ));
-    assert_eq!(started.elapsed(), Duration::from_secs(1));
-    let calls = fake.calls.lock().unwrap();
-    assert_eq!(calls[0].0, "delivery.still_current");
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&calls[0].1).unwrap(),
-        serde_json::json!({"effect_id":"effect","session":"session","class":"queue"})
     );
 }
 
@@ -572,14 +248,13 @@ async fn exits_successfully_on_daemon_eof() {
 }
 
 #[tokio::test]
-async fn control_stays_responsive_during_hung_core_and_correlates_replies() {
+async fn control_answers_health_and_route_requests_with_their_own_correlation() {
     let path = scratch::scratch("responsive").join("store.db");
     let (store, ledger) = open(&path);
-    add_callback(&ledger, "effect");
     let health = Arc::new(Health::default());
     health.storage(None);
     health.connected(true);
-    let drainer = spawn_drainer(ledger.clone(), store, Arc::new(Hung), health.clone());
+    health.watch_lease(&store);
     let (mut module, mut daemon) = tokio::io::duplex(16_384);
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
     let control =
@@ -612,8 +287,8 @@ async fn control_stays_responsive_during_hung_core_and_correlates_replies() {
             );
         }
     }
-    // Route requests still answer on their own channel, epoch and correlation while core
-    // hangs: `events_get` with no publisher, and `role.describe` with no runner surface.
+    // Route requests answer on their own channel, epoch and correlation: `events_get`
+    // with no publisher, and `role.describe` with no runner surface.
     for (corr, body, code) in [
         (
             5,
@@ -646,7 +321,6 @@ async fn control_stays_responsive_during_hung_core_and_correlates_replies() {
     }
     drop(daemon);
     assert!(control.await.unwrap().is_ok());
-    drainer.abort();
 }
 
 /// A runner operation is routed by its method at any size the transport carries. A

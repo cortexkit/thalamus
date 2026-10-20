@@ -3,6 +3,7 @@ use super::*;
 use cortexkit_store::{Isolation, SqliteStore, StorageBackend, StorageDescriptor};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use thalamus_harness::ledger::ReceiptChange;
 
 pub(super) struct TestClock(pub(super) AtomicU64);
 impl Clock for TestClock {
@@ -102,6 +103,15 @@ pub(super) fn open_ledger(path: &Path) -> (Arc<SqliteStore>, Arc<Mutex<Ledger>>)
     ));
     (store, ledger)
 }
+/// Record every receipt change `ledger` commits from now on.
+pub(super) fn record_changes(ledger: &Arc<Mutex<Ledger>>) -> Arc<Mutex<Vec<ReceiptChange>>> {
+    let changes = Arc::new(Mutex::new(Vec::new()));
+    let sink = changes.clone();
+    lock(ledger).on_receipt_change(Arc::new(move |change: &ReceiptChange| {
+        lock(&sink).push(change.clone())
+    }));
+    changes
+}
 fn options() -> RunnerOptions {
     // Fake events are already queued; these bounds only matter for the real host.
     RunnerOptions {
@@ -113,6 +123,8 @@ fn options() -> RunnerOptions {
 struct Fixture {
     runner: Runner,
     ledger: Arc<Mutex<Ledger>>,
+    /// Every receipt change the current ledger committed since it was opened.
+    changes: Arc<Mutex<Vec<ReceiptChange>>>,
     store: Arc<SqliteStore>,
     clock: Arc<TestClock>,
     recheck: Arc<Recheck>,
@@ -126,6 +138,7 @@ impl Fixture {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let (store, ledger) = open_ledger(&dir.path().join("ledger.sqlite"));
+        let changes = record_changes(&ledger);
         let clock = Arc::new(TestClock(AtomicU64::new(100)));
         let recheck = Arc::new(Recheck::default());
         let launcher = Arc::new(FakeLauncher::default());
@@ -144,6 +157,7 @@ impl Fixture {
         Self {
             runner,
             ledger,
+            changes,
             store,
             clock,
             recheck,
@@ -169,6 +183,7 @@ impl Fixture {
         } = self;
         drop((runner, ledger, store));
         let (store, ledger) = open_ledger(&dir.path().join("ledger.sqlite"));
+        let changes = record_changes(&ledger);
         let runner = Runner::new(
             ledger.clone(),
             recheck.clone(),
@@ -193,6 +208,7 @@ impl Fixture {
         Self {
             runner,
             ledger,
+            changes,
             store,
             clock,
             recheck,
@@ -244,14 +260,13 @@ impl Fixture {
     fn client(&self, id: &str) -> String {
         self.receipt(id).host_metadata.unwrap().message_id.0
     }
-    /// Receipt states of every callback the ledger queued for `id`, with the resolution flag.
-    fn callbacks(&self, id: &str) -> Vec<(ReceiptState, bool)> {
-        lock(&self.ledger)
-            .pending_callbacks()
-            .unwrap()
-            .into_iter()
-            .filter(|c| c.receipt.request.delivery_id.0 == id)
-            .map(|c| (c.receipt.state, c.resolution))
+    /// Every outcome the ledger recorded for `id` (landed, not sent or unknown), with
+    /// whether it settled an earlier unknown outcome.
+    fn outcomes(&self, id: &str) -> Vec<(ReceiptState, bool)> {
+        lock(&self.changes)
+            .iter()
+            .filter(|c| c.receipt.request.delivery_id.0 == id && c.receipt.state.reports_outcome())
+            .map(|c| (c.receipt.state.clone(), c.resolves_unknown()))
             .collect()
     }
     fn pump(&self) {
@@ -465,7 +480,7 @@ fn disconnect_after_a_write_codex_acted_on_settles_once_from_history() {
     f.resume();
     assert_eq!(f.receipt("d").state, landed(&client, LandedVia::Native));
     assert_eq!(
-        f.callbacks("d"),
+        f.outcomes("d"),
         vec![
             (ReceiptState::OutcomeUnknown, false),
             (landed(&client, LandedVia::Native), true)
@@ -474,7 +489,7 @@ fn disconnect_after_a_write_codex_acted_on_settles_once_from_history() {
     // Another process reading the same history does not land it a second time.
     f.runner.close(&f.handle).unwrap();
     f.resume();
-    assert_eq!(f.callbacks("d").len(), 2);
+    assert_eq!(f.outcomes("d").len(), 2);
     assert_eq!(f.writes("turn/start", &client), 1);
 }
 
@@ -489,10 +504,7 @@ fn disconnect_before_codex_acted_stays_outcome_unknown() {
         ReceiptState::OutcomeUnknown,
         "history lacking a possibly written delivery is not proof it was not sent"
     );
-    assert_eq!(
-        f.callbacks("d"),
-        vec![(ReceiptState::OutcomeUnknown, false)]
-    );
+    assert_eq!(f.outcomes("d"), vec![(ReceiptState::OutcomeUnknown, false)]);
 }
 
 #[test]
@@ -587,7 +599,7 @@ fn handed_steer_surviving_an_interrupt_lands_in_the_next_turn() {
     f.pump();
     assert_eq!(f.receipt("s").state, landed(&client, LandedVia::Native));
     assert_eq!(
-        f.callbacks("s"),
+        f.outcomes("s"),
         vec![
             (ReceiptState::OutcomeUnknown, false),
             (landed(&client, LandedVia::Native), true)
@@ -761,7 +773,7 @@ fn process_death_after_a_handed_steer_settles_it_from_history_on_resume() {
     f.resume();
     assert_eq!(f.receipt("s").state, landed(&client, LandedVia::Native));
     assert_eq!(
-        f.callbacks("s"),
+        f.outcomes("s"),
         vec![
             (ReceiptState::OutcomeUnknown, false),
             (landed(&client, LandedVia::Native), true)

@@ -1,10 +1,4 @@
-use crate::{
-    cli,
-    core_client::{spawn_drainer, SubcCoreClient},
-    health::Health,
-    management::SharedLedger,
-    Error, MODULE_ID,
-};
+use crate::{cli, health::Health, management::SharedLedger, Error, MODULE_ID};
 use cortexkit_store::SqliteStore;
 use cortexkit_store_types::StorageDescriptor;
 use std::{
@@ -205,18 +199,10 @@ pub(crate) fn configure_opencode(
     root: PathBuf,
     ledger: SharedLedger,
     store: Arc<SqliteStore>,
-    client: Arc<dyn crate::core_client::CoreClient>,
     health: Arc<Health>,
 ) -> Option<Arc<crate::opencode::Manager>> {
     match config.and_then(|config| {
-        crate::opencode::Manager::new_with_store(
-            config,
-            root,
-            ledger,
-            client,
-            health.clone(),
-            Some(store),
-        )
+        crate::opencode::Manager::new_with_store(config, root, ledger, health.clone(), Some(store))
     }) {
         Ok(manager) => Some(Arc::new(manager)),
         Err(_) => {
@@ -299,9 +285,10 @@ async fn run_inner(
     let health = Arc::new(Health::default());
     health.connected(true);
     let boot = tokio::task::spawn_blocking(move || open_ledger(&ack)).await?;
-    let (ledger, drainer, manager, door, participant, runner) = match boot {
+    let (ledger, manager, door, participant, runner) = match boot {
         Ok((store, ledger, root)) => {
             health.storage(None);
+            health.watch_lease(&store);
             // Declare this module's backup catalog before anything is served: Engram
             // reads the file beside `store.db` at capture time, and a module that never
             // wrote one is absent from every backup. The write is best effort, so its
@@ -314,18 +301,6 @@ async fn run_inner(
                     nonce.as_ref(),
                 )),
             );
-            // Receipts and currentness checks for the runner's own deliveries and for tool
-            // providers' notices are answered locally; everything else still reaches core.
-            let wake = Arc::new(tokio::sync::Notify::new());
-            let client: Arc<dyn crate::core_client::CoreClient> =
-                Arc::new(crate::runner::RunnerCore::new(
-                    Arc::new(SubcCoreClient::new(
-                        connection_file_path.clone(),
-                        root.clone(),
-                    )),
-                    ledger.clone(),
-                    wake.clone(),
-                ));
             let (config, rows) = runtime_config()?;
             let opencode1 = config
                 .as_ref()
@@ -339,7 +314,6 @@ async fn run_inner(
                 root.clone(),
                 ledger.clone(),
                 store.clone(),
-                client.clone(),
                 health.clone(),
             );
             // Session events and compaction notices share one renewable bus credential.
@@ -364,7 +338,6 @@ async fn run_inner(
                         ledger.clone(),
                         manager.clone(),
                         plans,
-                        wake,
                     )
                     .inspect_err(|_| {
                         tracing::error!(target: "runner", reason = "runner_store_unavailable", "llm-runner surface disabled");
@@ -376,20 +349,11 @@ async fn run_inner(
                 }
                 _ => None,
             };
-            let drainer = spawn_drainer(ledger.clone(), store, client, health.clone());
-            (
-                Some(ledger),
-                Some(drainer),
-                manager,
-                door,
-                participant,
-                runner,
-            )
+            (Some(ledger), manager, door, participant, runner)
         }
         Err(e) => {
             health.storage(Some(e.to_string()));
             (
-                None,
                 None,
                 None,
                 Arc::new(thalamus_harness::agent_data::UnwiredDoor)
@@ -419,9 +383,6 @@ async fn run_inner(
         manager.shutdown().await;
     }
     health.connected(false);
-    if let Some(task) = drainer {
-        task.abort();
-    }
     writer_task.abort();
     if let Some(ledger) = ledger {
         tokio::task::spawn_blocking(move || -> Result<(), Error> {
@@ -573,7 +534,7 @@ async fn serve_with_participant<R: AsyncRead + Unpin>(
                 send(tx, pong).await?;
             }
             FrameType::Request if frame.header.channel == 0 => {
-                let response = control(&frame, &health);
+                let response = control(&frame, &health).await;
                 if response.is_ok() {
                     if let Ok(body) = serde_json::from_slice::<serde_json::Value>(&frame.body) {
                         if body["op"] == "route.bind" {
@@ -916,7 +877,7 @@ pub(crate) fn event_request(
     }
 }
 
-fn control(frame: &Frame, health: &Health) -> Result<Frame, Error> {
+async fn control(frame: &Frame, health: &Health) -> Result<Frame, Error> {
     let mut body: serde_json::Value = serde_json::from_slice(&frame.body)?;
     if body.get("op").and_then(|op| op.as_str()) == Some("route.bind") {
         // The scope field is daemon-supplied caller metadata, retained by the dispatch router.
@@ -930,6 +891,7 @@ fn control(frame: &Frame, health: &Health) -> Result<Frame, Error> {
     let response = match request {
         ModuleControlRequest::RouteBind { .. } => ModuleControlResponse::RouteBindAck {},
         ModuleControlRequest::HealthCheck {} => {
+            health.check_lease().await;
             let (status, detail, metrics) = health.report();
             debug_assert!(status != HealthStatus::Failing);
             ModuleControlResponse::HealthCheck {

@@ -18,7 +18,7 @@ A delivery request is immutable once accepted:
 
 | Field | Values |
 |---|---|
-| `delivery_id` | Core's effect id, or the module's tracking id for a provider delivery. |
+| `delivery_id` | The llm-runner's delivery id (prefix `llmr:`), or the module's tracking id for a provider delivery. |
 | `session` | The module's session handle. |
 | `class` | `steer` (reach the running turn) or `queue` (start the next turn). |
 | `origin` | `person` or `system_notice`. |
@@ -121,25 +121,44 @@ A closed set:
 Proven by `ledger::tests::pre_handoff_adapter_refusal_keeps_its_typed_reason` and
 `ledger::tests::handed_over_delivery_withdrawn_by_interrupt_is_not_sent`.
 
-## 7. Callbacks
+## 7. Following receipt changes
 
-A change into `landed`, `not_sent` or `outcome_unknown` writes a callback to the
-outbox in the same transaction as the state change, so one never exists without
-the other: `ledger::tests::callback_failure_rolls_back_the_receipt_in_the_fenced_store`.
+Each committed state change is reported to the ledger's receipt listener
+(`Ledger::on_receipt_change`) after its transaction commits, in commit order, as
+the state it left and the receipt it now holds. A refused or failed write commits
+nothing and reports nothing:
+`ledger::tests::receipt_changes_reach_the_listener_in_commit_order_and_write_no_callback_rows`
+and `ledger::tests::failed_receipt_write_rolls_back_and_reports_no_change`.
 
-- Core receives every revision. A provider caller also receives its own callback
-  under its own delivery id:
-  `ledger::tests::provider_callbacks_keep_own_id_and_core_also_sees_every_revision`.
-- A callback that settles an earlier `outcome_unknown` carries `resolution: true`,
-  and is queued after the `outcome_unknown` callback:
-  `ledger::tests::unknown_resolves_to_host_history_once_and_queues_ordered_correction`.
-- A callback stays pending until its recipient acknowledges that sequence. A
-  terminal refusal from the recipient is recorded separately and never counts as
-  an acknowledgement, across restarts:
-  `tests::refused_callback_is_left_unacknowledged_across_restart` in
-  `thalamus-harness-module`.
-- Receipts, callbacks and acknowledgements survive reopening the store:
-  `ledger::tests::every_receipt_state_and_outbox_ack_survives_reopening`.
+- A change that settles an earlier `outcome_unknown` is reported after it, and
+  says so (`ReceiptChange::resolves_unknown`):
+  `ledger::tests::unknown_resolves_to_host_history_once_and_reports_the_correction_in_order`.
+- A provider delivery keeps its caller and the provider's own delivery id on every
+  revision:
+  `ledger::tests::provider_delivery_keeps_its_own_id_and_reports_every_revision`.
+- The listener is not durable: a change committed while nobody listens is not
+  replayed. A listener that must not miss one reads the receipts it follows when
+  it starts. In `ck-thalamus-harness` the llm-runner is the listener: an outcome of
+  one of its deliveries wakes it, and its watcher's sweep reads every outstanding
+  send's receipt, so an outcome recorded just before a restart is still recorded:
+  `runner::tests::only_an_outcome_of_a_runner_delivery_wakes_the_runner` and
+  `runner::tests::an_outcome_recorded_just_before_a_restart_is_picked_up_by_the_next_runner`.
+- Receipts survive reopening the store:
+  `ledger::tests::every_receipt_state_survives_reopening`.
+
+Builds before this one wrote each outcome to a callback outbox (`harness_outbox`,
+with refusals in `harness_callback_refusal`) for an outside receiver to drain.
+Nothing receives those callbacks any more, so the ledger neither writes nor reads
+them. The tables stay, so the schema is unchanged and a rollback build still opens
+the store; rows an older build wrote are left as they are:
+`ledger::tests::callback_rows_an_older_build_wrote_are_left_untouched`.
+
+The currentness check before each handoff is answered inside `ck-thalamus-harness`:
+the runner's own deliveries and tool providers' notices are current, and any other
+delivery is not (`unknown_effect`):
+`runner::tests::runner_deliveries_and_provider_notices_are_current_and_nothing_else_is`.
+A provider that wants to withdraw a notice needs a contract op that does not exist
+yet.
 
 ## 8. Schema and moves
 
