@@ -55,7 +55,9 @@ It drives the real HTTP proxy, observes a body-free durable advance claim check,
 publishes `view_ready` on the private bus, checks `view.get`, and observes the
 replacement only after a later request boundary. The gateway binds the
 server-provisioned `m_thalamus`; the probe does not create that durable for it.
-Use the daemon/bus release that provisions that consumer and its permissions.
+Build `ck-subc` and `ck-bus` from a subconscious commit whose bus provisions
+`m_thalamus` (ck-bus 0.4.7 or later, for example subconscious `481b9d4a`); an older
+bus has no such consumer, and the gateway can never bind it.
 
 For the real read-only capture corpus, use Magic Context's release binary and a
 copied provisioned `context.db`. The bus launcher comes from this workspace's

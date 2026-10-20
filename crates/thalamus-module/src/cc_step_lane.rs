@@ -1,6 +1,11 @@
-//! Claude Code owns immutable ingest and tags. Magic Context prepares views off
-//! the request path; only request boundaries may apply them. An outage never
-//! permits unmanaged forwarding.
+//! The Claude Code gateway's compaction lane. The gateway stores each message once,
+//! exactly as Claude Code sent it, and assigns the tag numbers added to its text.
+//! Magic Context, the context-management module, prepares compacted views of that
+//! history in the background, off the request path; the gateway applies a view only
+//! while it builds a request. If Magic Context is unreachable, a session keeps using
+//! its last applied view, and a request that needs Magic Context (a new session's
+//! Setup, or a view to fit the context window) is refused: Claude Code's raw history
+//! is never forwarded unmanaged.
 use crate::async_compaction::{
     self,
     bus::Bus,
@@ -272,12 +277,18 @@ impl StepLane {
         self.inner.step_stats.clone()
     }
 
-    /// `runner_state_lost` resets view state and moves source history to a new
-    /// lineage with all requests for this session stopped. Restore detection and
-    /// proven floors come from the store high-water sidecar wired at startup;
-    /// until that wiring is installed, no production caller invokes this method.
-    /// The tag floor must cover values absent from the restored database too.
-    /// An ordinary process restart never implies lost state.
+    /// Recovers a session whose stored state was lost, for example after the database
+    /// was restored from an older backup. With every request for the session stopped,
+    /// it resets the session's view state to its recorded Setup and moves its history
+    /// to a new lineage that doesn't claim to continue the old one, so Magic Context
+    /// reads it again from scratch.
+    ///
+    /// `floors` gives, for each number that must never be reused (tag numbers, the
+    /// notice sequence and the lineage generation), a value proven to be above anything
+    /// already handed out. They come from the store high-water sidecar, because a
+    /// restored database can lack numbers handed out after its backup was taken. Until
+    /// the sidecar is wired in at startup, no production code calls this. An ordinary
+    /// process restart is never treated as lost state.
     pub async fn runner_state_lost(
         &self,
         reference: &str,

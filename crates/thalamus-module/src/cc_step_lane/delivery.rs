@@ -1,5 +1,8 @@
-//! Record the exact final send before dispatch. Error diagnostics retain only
-//! the session/view fence, not the lineage permit, while a rejected body is read.
+//! Records the exact final request body durably before it is sent upstream. When the
+//! provider rejects a request, the observer that reads its error body keeps only the
+//! session and the view version the request was built from, so an overflow is recorded
+//! against that version. It holds neither the session's turn lock nor its ledger hold,
+//! so a slow error body never blocks the session's next request.
 use super::RuntimeSession;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
