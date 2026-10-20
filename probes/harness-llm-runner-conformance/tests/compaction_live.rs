@@ -4,7 +4,8 @@
 //! a private NATS bus with ck-bus. The model is a loopback fake that reports about four
 //! bytes per input token. See this workspace's README for the inputs.
 //!
-//! It drives Setup, several tagged turns with advance notices, a view applied at a
+//! It drives Setup, several tagged turns with advance notices, a fold by Magic Context's
+//! historian (answered by the scripted historian in the fake model), a view applied at a
 //! step boundary, a ceiling wait pushed past the window with filler, one provider
 //! overflow, and a harness module restart mid-session whose unpublished notice is
 //! republished under the same sequence number. It reports each point of the live
@@ -214,6 +215,332 @@ fn filler(turn: usize, bytes: usize) -> String {
     text
 }
 
+/// At most this many turns are sent for Magic Context's historian to fire, each carrying
+/// this much filler.
+const FOLD_TURNS: usize = 24;
+const FOLD_FILLER: usize = 800;
+
+/// Every runner session record in the harness store: `(session_ref, record)`.
+fn runner_sessions(rig: &mc_rig::Rig) -> Vec<(String, Value)> {
+    rig.query("SELECT session_ref, record FROM harness_runner_session")
+        .iter()
+        .filter_map(|row| {
+            Some((
+                row[0].as_str()?.to_owned(),
+                serde_json::from_str(row[1].as_str()?).ok()?,
+            ))
+        })
+        .collect()
+}
+
+/// The harness's compaction state for one session.
+fn compaction_state(rig: &mc_rig::Rig, session_ref: &str) -> Value {
+    rig.query("SELECT session_ref, state FROM harness_compaction_state")
+        .iter()
+        .find(|row| row[0] == session_ref)
+        .and_then(|row| serde_json::from_str(row[1].as_str()?).ok())
+        .unwrap_or(Value::Null)
+}
+
+/// The applied view version for one session, as the runner's engine recorded it.
+fn applied_version(rig: &mc_rig::Rig, session_ref: &str) -> Option<u64> {
+    rig.query("SELECT session, version FROM runner_compaction_applied")
+        .iter()
+        .find(|row| row[0] == session_ref)
+        .and_then(|row| row[1].as_str()?.parse().ok())
+}
+
+/// The views the runner's engine holds for one session: `(version, view)`.
+fn stored_views(rig: &mc_rig::Rig, session_ref: &str) -> Vec<(u64, Value)> {
+    rig.query("SELECT session, version, view FROM runner_compaction_view")
+        .iter()
+        .filter(|row| row[0] == session_ref)
+        .filter_map(|row| {
+            Some((
+                row[1].as_str()?.parse().ok()?,
+                serde_json::from_str(row[2].as_str()?).ok()?,
+            ))
+        })
+        .collect()
+}
+
+/// Every part's tag in a read page, keyed by message id and part key, with the
+/// entry's ordinal.
+fn tags_of(page: &Value) -> BTreeMap<(String, String), (u64, Option<String>)> {
+    let mut out = BTreeMap::new();
+    for entry in page["messages"].as_array().into_iter().flatten() {
+        let mid = entry["message"]["info"]["id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let ordinal = entry["ordinal"].as_u64().unwrap_or_default();
+        for tag in entry["tags"].as_array().into_iter().flatten() {
+            out.insert(
+                (
+                    mid.clone(),
+                    tag["part"].as_str().unwrap_or_default().to_owned(),
+                ),
+                (ordinal, tag["tag"].as_str().map(str::to_owned)),
+            );
+        }
+    }
+    out
+}
+
+/// The text of an entry's text parts.
+fn texts(entry: &Value) -> Vec<String> {
+    entry["message"]["parts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| p["type"] == "text")
+        .filter_map(|p| p["text"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// Drive turns until Magic Context's historian fires, then follow its fold through the
+/// runner: the historian request at the scripted model, the view that cuts the
+/// session, its application at a step boundary, the native marker after it, and the
+/// request OpenCode builds once the marker stands.
+///
+/// The steps after the historian request have not run live yet: with Magic Context at
+/// revision 67e09b9a the runner refuses the historian's `session.send` (it names `stop_when`,
+/// `generation` and `tools`, which this runner refuses by name), and the fold stops
+/// there with Magic Context's own failure lines as evidence.
+async fn fold(
+    rig: &Arc<mc_rig::Rig>,
+    model: &mc_model::Model,
+    route: &route::Route,
+    report: &mut Report,
+    n: &mut usize,
+) {
+    let Some(session_ref) = runner_sessions(rig)
+        .into_iter()
+        .find(|(_, record)| record["session"] == SESSION)
+        .map(|(session_ref, _)| session_ref)
+    else {
+        report.mark(
+            10,
+            Outcome::Failed,
+            "the probe's session has no runner record",
+        );
+        return;
+    };
+    let start = model.seen().len();
+    let historian_at = |seen: &[mc_model::Seen]| {
+        seen[start..]
+            .iter()
+            .position(|s| s.historian.is_some())
+            .map(|i| i + start)
+    };
+    let failed_before = rig.mc_log_lines("historian firing failed").len();
+    let firing_failed = || rig.mc_log_lines("historian firing failed").len() > failed_before;
+    let mut turns = 0;
+    while historian_at(&model.seen()).is_none() && !firing_failed() && turns < FOLD_TURNS {
+        let (_, _, status) = turn(route, &filler(*n, FOLD_FILLER), &format!("t{n}"), false).await;
+        report.step(format!("fold turn {n}: run={}", state_of(&status)));
+        *n += 1;
+        turns += 1;
+        // The historian runs on Magic Context's schedule, after an advance notice.
+        until(Duration::from_secs(5), || {
+            historian_at(&model.seen()).is_some() || firing_failed()
+        })
+        .await;
+    }
+    let seen = model.seen();
+    let Some(at) = historian_at(&seen) else {
+        let failures = rig.mc_log_lines("historian firing failed")[failed_before..].to_vec();
+        if failures.is_empty() {
+            report.mark(
+                10,
+                Outcome::NotExercised,
+                format!(
+                    "Magic Context's historian did not fire within {turns} fold turns: none of the {} model requests was a historian prompt and its log names no firing",
+                    seen.len()
+                ),
+            );
+        } else {
+            report.step(format!(
+                "Magic Context fired its historian after {turns} fold turns; the send never reached the model"
+            ));
+            for line in &failures {
+                report.note(10, format!("Magic Context's log: `{line}`"));
+            }
+            report.mark(
+                10,
+                Outcome::Failed,
+                "the historian child was sent to the owning session's runner, which refused it before any model request; no view, cut or native marker followed",
+            );
+        }
+        return;
+    };
+    let request = &seen[at];
+    let chunk = request.historian.expect("found by its chunk");
+    let children: Vec<String> = runner_sessions(rig)
+        .into_iter()
+        .filter(|(s, _)| *s != session_ref)
+        .map(|(_, record)| {
+            format!(
+                "`{}` (retention {}, no tools {}, frozen generation {}, stop_when {})",
+                record["session"].as_str().unwrap_or_default(),
+                record["retention"],
+                record["launch"]["no_tools"],
+                record["frozen"]["generation"],
+                record["frozen"]["stop_when"]
+            )
+        })
+        .collect();
+    report.step(format!(
+        "historian request after {turns} fold turns: model `{}`, chunk {}-{} ({} transcript blocks), {} tools offered, max_tokens {:?}",
+        request.model, chunk.start, chunk.end, chunk.blocks, request.tools, request.max_tokens
+    ));
+    report.mark(
+        10,
+        Outcome::Passed,
+        format!(
+            "Magic Context's historian prompt for raw messages {}-{} reached the scripted model as a request for `{}` through the runner, in runner sessions {children:?}, and was answered with one compartment",
+            chunk.start, chunk.end, request.model
+        ),
+    );
+
+    // The view that carries the compartment: stored, and not yet applied, so no marker.
+    let applied_before = applied_version(rig, &session_ref);
+    let newer = |rig: &mc_rig::Rig| {
+        stored_views(rig, &session_ref)
+            .into_iter()
+            .map(|(v, _)| v)
+            .filter(|v| Some(*v) > applied_before)
+            .max()
+    };
+    until(Duration::from_secs(120), || newer(rig).is_some()).await;
+    let Some(version) = newer(rig) else {
+        // What became of the historian child's run, from the runner's own records.
+        let runs: Vec<String> = rig
+            .query("SELECT session_ref, record FROM harness_runner_run")
+            .iter()
+            .filter(|row| row[0] != session_ref.as_str())
+            .filter_map(|row| serde_json::from_str::<Value>(row[1].as_str()?).ok())
+            .map(|run| format!("{} {}", run["run_id"], run["state"]))
+            .collect();
+        report.note(
+            7,
+            format!("the historian child's runs, as the runner recorded them: {runs:?}"),
+        );
+        report.mark(
+            7,
+            Outcome::Failed,
+            format!("no view newer than {applied_before:?} arrived within 120 s of the historian's answer"),
+        );
+        return;
+    };
+    let marker_before = compaction_state(rig, &session_ref)["marker"].clone();
+    let page_before = read_all(route).await.ok();
+    // The apply turn: the view applies at its first model step boundary, and the
+    // marker is written once the host is idle again.
+    let mark = model.seen().len();
+    let (_, _, status) = turn(route, &filler(*n, 200), &format!("t{n}"), false).await;
+    report.step(format!("apply turn {n}: run={}", state_of(&status)));
+    *n += 1;
+    until(Duration::from_secs(20), || {
+        !compaction_state(rig, &session_ref)["marker"].is_null()
+    })
+    .await;
+    let applied = applied_version(rig, &session_ref);
+    let marker = compaction_state(rig, &session_ref)["marker"].clone();
+    let through = marker["written"]["through_ordinal"].as_u64();
+    report.mark(
+        7,
+        if marker_before.is_null() && applied == Some(version) && marker["version"] == version {
+            Outcome::Passed
+        } else {
+            Outcome::Failed
+        },
+        format!(
+            "view {version} was stored with no native marker written ({}); the apply turn applied version {applied:?} and the marker was then recorded for version {} through ordinal {through:?}",
+            marker_before.is_null(),
+            marker["version"]
+        ),
+    );
+    let Some(through) = through else {
+        return;
+    };
+    // OpenCode's own history assembly after the marker: the next provider request
+    // leaves out every message through the cut. The shim only inserts the view's
+    // replacement in front of the retained tail, so a dropped message's text or tag
+    // can only reach the model if OpenCode itself still sends it.
+    let (_, _, status) = turn(
+        route,
+        "The first turn after the cut.",
+        &format!("t{n}"),
+        false,
+    )
+    .await;
+    report.step(format!(
+        "turn {n} after the marker: run={}",
+        state_of(&status)
+    ));
+    *n += 1;
+    let after: Vec<_> = model.seen()[mark..]
+        .iter()
+        .filter(|s| s.historian.is_none())
+        .cloned()
+        .collect();
+    let page_after = read_all(route).await.ok();
+    let (Some(before), Some(after_page), Some(last)) = (page_before, page_after, after.last())
+    else {
+        report.note(
+            7,
+            "the reads or the request after the marker were not available",
+        );
+        return;
+    };
+    let entries = before["messages"].as_array().cloned().unwrap_or_default();
+    // The probe's own prompts are unique per turn; the fake model's replies repeat.
+    let dropped_text: Vec<String> = entries
+        .iter()
+        .filter(|e| e["ordinal"].as_u64().is_some_and(|o| o <= through))
+        .filter(|e| e["message"]["info"]["role"] == "user")
+        .flat_map(texts)
+        .filter(|t| !t.is_empty())
+        .collect();
+    // The request holds the messages as JSON, so each text is looked for escaped.
+    let leaked = dropped_text
+        .iter()
+        .filter(|t| {
+            let quoted = serde_json::to_string(t).unwrap();
+            last.messages.contains(&quoted[1..quoted.len() - 1])
+        })
+        .count();
+    let (tags_before, tags_after) = (tags_of(&before), tags_of(&after_page));
+    let retained_same = tags_before
+        .iter()
+        .filter(|(_, (ordinal, _))| *ordinal > through)
+        .all(|(key, value)| tags_after.get(key) == Some(value));
+    let dropped_tags: Vec<String> = tags_before
+        .values()
+        .filter(|(ordinal, _)| *ordinal <= through)
+        .filter_map(|(_, tag)| tag.clone())
+        .collect();
+    let tags_sent = dropped_tags
+        .iter()
+        .filter(|tag| last.messages.contains(tag.as_str()))
+        .count();
+    report.mark(
+        7,
+        if leaked == 0 && retained_same && tags_sent == 0 {
+            Outcome::Passed
+        } else {
+            Outcome::Failed
+        },
+        format!(
+            "after the marker OpenCode's provider request held {} messages; of the probe's {} prompts through ordinal {through}, {leaked} reached the model; retained parts kept their tags on re-read: {retained_same}; of the {} dropped parts' tags, {tags_sent} reached the model",
+            last.message_count,
+            dropped_text.len(),
+            dropped_tags.len()
+        ),
+    );
+}
+
 async fn scenario(rig: &Arc<mc_rig::Rig>, model: &mc_model::Model, report: &mut Report) {
     rig.observe().await;
     let account = rig.account.lock().unwrap().clone().unwrap();
@@ -273,9 +600,21 @@ async fn scenario(rig: &Arc<mc_rig::Rig>, model: &mc_model::Model, report: &mut 
     check_reads_and_notices(report, &account, &rig.events_ending(advanced), &page);
     let first_page = page.ok();
 
+    // Magic Context's historian folds the session's head into a compartment, and the
+    // view that carries it cuts the session.
+    fold(rig, model, &route, report, &mut n).await;
+    if std::env::var_os("MC_LIVE_FOLD_ONLY").is_some() {
+        return;
+    }
+
     // One provider overflow: the model refuses the next request as too long. The
     // runner records what the provider stated and holds its next step for a view
     // newer than the one that overflowed.
+    let applied_before_overflow: Vec<String> = rig
+        .query("SELECT version FROM runner_compaction_applied")
+        .iter()
+        .filter_map(|row| row[0].as_str().map(str::to_owned))
+        .collect();
     model.shared.lock().unwrap().overflow_next = Some(format!(
         "This model's maximum context length is {WINDOW} tokens. However, your messages resulted in {} tokens.",
         WINDOW + 500
@@ -329,11 +668,13 @@ async fn scenario(rig: &Arc<mc_rig::Rig>, model: &mc_model::Model, report: &mut 
             state_of(&status)
         ));
         n += 1;
+        // The fold may already have applied a view; only a newer one counts here.
         let applied = rig.query("SELECT version FROM runner_compaction_applied");
         if let Some(version) = applied
             .first()
             .and_then(|row| row[0].as_str())
             .map(str::to_owned)
+            .filter(|v| !applied_before_overflow.contains(v))
         {
             applied_after = Some(version);
             break;
@@ -433,7 +774,7 @@ async fn scenario(rig: &Arc<mc_rig::Rig>, model: &mc_model::Model, report: &mut 
     report.note(
         7,
         format!(
-            "notices after the view applied report `applied_view_version` {:?}; the view carried no cut, so no native marker was due",
+            "notices after the view applied report `applied_view_version` {:?}",
             reporting
         ),
     );
@@ -441,7 +782,7 @@ async fn scenario(rig: &Arc<mc_rig::Rig>, model: &mc_model::Model, report: &mut 
         report.mark(
             7,
             if reporting.iter().filter(|v| *v == version).count() >= 2 { Outcome::Passed } else { Outcome::Failed },
-            "the applied version is reported on every later notice (at least twice); refusal, deferral, companion, revert and marker facts were not exercised",
+            "the applied version is reported on every later notice (at least twice); refusal, deferral, companion and revert facts were not exercised",
         );
     }
 
@@ -546,14 +887,7 @@ async fn scenario(rig: &Arc<mc_rig::Rig>, model: &mc_model::Model, report: &mut 
         Outcome::NotExercised,
         "the fake model emits no signed reasoning and no cache TTL, so neither rule was exercised live",
     );
-    report.mark(
-        10,
-        Outcome::NotExercised,
-        format!(
-            "no historian or dreamer child session was observed; the fake model served {} requests, all for the probe's own turns",
-            model.seen().len()
-        ),
-    );
+    // Point 10 (the historian child) is reported by the fold above.
 
     // Reads never change bytes once served.
     // The module restarted: the first session's route is opened again.
@@ -725,7 +1059,7 @@ fn write_evidence(
     let requests: Vec<Value> = model
         .seen()
         .iter()
-        .map(|s| json!({"messages": s.message_count, "input_tokens": s.input_tokens, "refused_as_too_long": s.overflowed}))
+        .map(|s| json!({"model": s.model, "tools": s.tools, "max_tokens": s.max_tokens, "messages": s.message_count, "input_tokens": s.input_tokens, "refused_as_too_long": s.overflowed, "historian_chunk": s.historian.map(|c| [c.start, c.end])}))
         .collect();
     std::fs::write(
         out.join(format!("{label}-model-requests.json")),
@@ -771,6 +1105,12 @@ async fn live_compaction_with_magic_context() {
             .tempdir_in(&scratch)
             .unwrap();
         let model = mc_model::Model::start(WINDOW);
+        model
+            .shared
+            .lock()
+            .unwrap()
+            .windows
+            .insert(mc_rig::HISTORIAN_MODEL.into(), mc_rig::HISTORIAN_WINDOW);
         let rig = mc_rig::Rig::start(
             inputs,
             &run.path().join("stack"),

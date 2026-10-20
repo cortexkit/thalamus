@@ -30,6 +30,10 @@ pub struct Seen {
     pub overflowed: bool,
     /// The request's `model` member: which configured model OpenCode called.
     pub model: String,
+    /// How many tools the request offered the model.
+    pub tools: usize,
+    /// The request's output cap (`max_tokens`), when it named one.
+    pub max_tokens: Option<u64>,
     /// The chunk, when the request was Magic Context's historian prompt and the
     /// model answered it with the scripted compartment.
     pub historian: Option<super::mc_historian::Chunk>,
@@ -43,6 +47,8 @@ pub struct State {
     /// The context window the model enforces, in its own token measure. A request
     /// above it is refused as too long, as a real provider would.
     pub window: Option<u64>,
+    /// A window per model name that replaces `window` for requests naming it.
+    pub windows: std::collections::BTreeMap<String, u64>,
 }
 
 pub type Shared = Arc<Mutex<State>>;
@@ -144,12 +150,16 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
     let historian = super::mc_historian::parse(&prompt);
     let (status, payload, content_type) = {
         let mut state = shared.lock().unwrap();
-        let over_window = state.window.is_some_and(|window| input_tokens > window);
+        let window = body["model"]
+            .as_str()
+            .and_then(|m| state.windows.get(m).copied())
+            .or(state.window);
+        let over_window = window.is_some_and(|window| input_tokens > window);
         let refusal = state.overflow_next.take().or_else(|| {
             over_window.then(|| {
                 format!(
                     "This model's maximum context length is {} tokens. However, your messages resulted in {input_tokens} tokens.",
-                    state.window.unwrap()
+                    window.unwrap()
                 )
             })
         });
@@ -159,6 +169,8 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
             input_tokens,
             overflowed: refusal.is_some(),
             model: body["model"].as_str().unwrap_or_default().to_owned(),
+            tools: body["tools"].as_array().map_or(0, Vec::len),
+            max_tokens: body["max_tokens"].as_u64(),
             historian: historian.filter(|_| refusal.is_none()),
         });
         match refusal {

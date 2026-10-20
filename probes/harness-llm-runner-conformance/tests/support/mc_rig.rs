@@ -31,6 +31,17 @@ pub const MC_FIXTURE_SHA256: &str =
 /// The subconscious revision of the daemon and ck-bus that Magic Context's build was staged against.
 pub const SUBC_REVISION: &str = "481b9d4a8189ae42f4c691fb29bd9d3b464955eb";
 pub const OWNER: &str = "conformance-owner";
+/// The fake provider's second model, which Magic Context's historian is configured to
+/// use. It is served by the same loopback model; its own name lets the evidence tell
+/// historian requests from the probe's turns.
+pub const HISTORIAN_MODEL: &str = "historian";
+/// The historian model's context window. Magic Context sends its whole historian system
+/// prompt (about 63 KB) with every firing, far more than the probe's conversation window,
+/// so the historian model gets a window of its own, as a real historian model would.
+pub const HISTORIAN_WINDOW: u64 = 200_000;
+/// Magic Context fires its historian once context usage reaches this percentage minus
+/// two points (its default is 65); low, so the probe's short session folds.
+pub const EXECUTE_THRESHOLD_PERCENTAGE: u64 = 20;
 pub const SCOPE_REF: &str = "conformance";
 
 pub fn sha256_file(path: &Path) -> String {
@@ -268,7 +279,10 @@ impl Rig {
                 "providers": {"enabled_providers": ["fake"], "provider": {"fake": {
                     "npm": "@ai-sdk/openai-compatible", "name": "Loopback",
                     "options": {"baseURL": format!("http://{}/v1", self.model_address), "apiKey": "unused"},
-                    "models": {"fake": {"name": "Fake", "limit": {"context": self.window, "output": self.output}}}
+                    "models": {
+                        "fake": {"name": "Fake", "limit": {"context": self.window, "output": self.output}},
+                        HISTORIAN_MODEL: {"name": "Scripted historian", "limit": {"context": HISTORIAN_WINDOW, "output": self.output}},
+                    }
                 }}},
                 "native_tools": {"enabled": true, "connection_file": self.connection_file(), "project_root": self.project()}
             }),
@@ -280,8 +294,20 @@ impl Rig {
             harness_config.display().to_string(),
         );
         harness.env.insert("CK_LOG".into(), "debug".into());
+        // Magic Context reads its historian model from its user-tier config only.
+        write_json(
+            &root.join("config/cortexkit/magic-context.jsonc"),
+            &json!({
+                "historian": {"opencode": {"model": format!("fake/{HISTORIAN_MODEL}")}},
+                "execute_threshold_percentage": EXECUTE_THRESHOLD_PERCENTAGE,
+            }),
+        );
         let mut mc = Module::new("magic-context", &self.inputs.mc);
         mc.reserved = true;
+        mc.env.insert(
+            "XDG_CONFIG_HOME".into(),
+            root.join("config").display().to_string(),
+        );
         mc.env.insert(
             "MAGIC_CONTEXT_STORAGE_DIR".into(),
             root.join("data/cortexkit/magic-context")
@@ -557,6 +583,28 @@ impl Rig {
             .iter()
             .filter(|e| e.subject.ends_with(suffix))
             .cloned()
+            .collect()
+    }
+
+    /// Lines of Magic Context's own log that contain `needle`, in the order written.
+    pub fn mc_log_lines(&self, needle: &str) -> Vec<String> {
+        let dir = self.root.join("data/cortexkit/magic-context/logs");
+        let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .collect();
+        files.sort();
+        files
+            .iter()
+            .filter_map(|file| std::fs::read_to_string(file).ok())
+            .flat_map(|text| {
+                text.lines()
+                    .filter(|line| line.contains(needle))
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
             .collect()
     }
 

@@ -56,7 +56,7 @@ pub fn is_block_header(line: &str) -> bool {
         None => digits(range).is_some(),
         Some(dash) => digits(&range[..dash]).is_some() && digits(&range[dash + 1..]).is_some(),
     };
-    let role = rest[close + 2..].as_bytes();
+    let role = &rest.as_bytes()[close + 2..];
     let letters = role.iter().take_while(|c| c.is_ascii_uppercase()).count();
     range_ok && letters > 0 && role.get(letters) == Some(&b':')
 }

@@ -243,11 +243,22 @@ own process group, every module process the daemon records is stopped on every e
 path, and the harness's OpenCode servers are swept with its own inventory. Port 9999 and
 the operator's OpenCode data are never touched.
 
-It drives Setup, several tagged turns with advance notices, one provider overflow, a
-view applied at a step boundary, a ceiling wait pushed past the window, and, in a second
-session, a harness restart with notices recorded while the bus was stopped, then reports
-each point of the live attach checklist as passed, failed or not exercised into
-`MC_LIVE_EVIDENCE` (subjects, headers, sizes and the probe's own text only).
+It drives Setup, several tagged turns with advance notices, a fold by Magic Context's
+historian, one provider overflow, a view applied at a step boundary, a ceiling wait
+pushed past the window, and, in a second session, a harness restart with notices
+recorded while the bus was stopped, then reports each point of the live attach checklist
+as passed, failed or not exercised into `MC_LIVE_EVIDENCE` (subjects, headers, sizes and
+the probe's own text only). Set `MC_LIVE_FOLD_ONLY=1` to stop after the fold.
+
+The fold: the rig writes Magic Context's user config with the historian model
+`fake/historian` (a second model of the fake provider, served by the same loopback) and
+`execute_threshold_percentage: 20`, then sends turns until the historian fires. The fake
+model answers ck-mc's historian prompt with the scripted historian
+(`tests/support/mc_historian.rs`, a port of the responder Magic Context supplied with its
+build at revision 67e09b9a, checked against its recorded pairs in `tests/support/historian_pairs/`). After
+the historian's answer the run follows the view to its step boundary, the native marker
+after it, and OpenCode's next provider request (no dropped prompt or tag in it, retained
+tags unchanged on re-read).
 
 Inputs (each is checked: Magic Context's build and fixture by SHA-256, the daemon by the
 revision of the checkout it was built in, OpenCode by `--version`):
@@ -266,10 +277,17 @@ cargo test --locked --manifest-path probes/harness-llm-runner-conformance/Cargo.
   --test compaction_live -j 4 -- --ignored --nocapture
 ```
 
-Known limits of the run: the fake model emits no signed reasoning and no cache TTL;
-Magic Context's historian and dreamer children are not configured, so its views keep
-every message and add its head; a harness restart cannot continue the session, because
-the manager refuses to reopen a native session in a new host (`resume_unsupported`).
+Known limits of the run: the fake model emits no signed reasoning and no cache TTL. The
+historian model gets its own 200,000-token window (Magic Context sends its whole ~63 KB
+historian system prompt with every firing). With Magic Context at revision 67e09b9a the
+historian child is admitted with `tools: []`, `generation.max_output_tokens` and
+`stop_when.max_steps: 1`, its request reaches the scripted model with no tools offered and
+the capped `max_tokens`, and its run completes; the fold then stops, because Magic Context
+reads the historian's answer only from `session.subscribe` units shaped like broca's
+(`type: run_started` / `assistant_message` / `run_finished`), which this runner's event
+stream does not carry, so it publishes no view. A harness restart cannot continue the
+session, because the manager refuses to reopen a native session in a new host
+(`resume_unsupported`).
 
 ## Status and checks
 
