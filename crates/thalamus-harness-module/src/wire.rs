@@ -314,8 +314,8 @@ async fn run_inner(
                     nonce.as_ref(),
                 )),
             );
-            // Receipts and currentness checks for the runner's own deliveries are answered
-            // locally; everything else still reaches core.
+            // Receipts and currentness checks for the runner's own deliveries and for tool
+            // providers' notices are answered locally; everything else still reaches core.
             let wake = Arc::new(tokio::sync::Notify::new());
             let client: Arc<dyn crate::core_client::CoreClient> =
                 Arc::new(crate::runner::RunnerCore::new(
@@ -323,6 +323,7 @@ async fn run_inner(
                         connection_file_path.clone(),
                         root.clone(),
                     )),
+                    ledger.clone(),
                     wake.clone(),
                 ));
             let (config, rows) = runtime_config()?;

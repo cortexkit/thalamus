@@ -141,7 +141,11 @@ async fn real_opencode1_frozen_system_and_fail_closed() {
             config,
             root.clone(),
             ledger.clone(),
-            Arc::new(RunnerCore::new(Arc::new(Core), wake.clone())),
+            Arc::new(RunnerCore::new(
+                Arc::new(Core),
+                ledger.clone(),
+                wake.clone(),
+            )),
             Arc::new(crate::health::Health::default()),
             Some(store.clone()),
         )

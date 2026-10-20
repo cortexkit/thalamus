@@ -674,7 +674,6 @@ select = "expected"
 timeout_s = 300
 build_timeout_s = 1800
 
-
 [[control]]
 id = "cc-step-retained-prefix-sends-descent"
 guards = "A lineage replacing later source history declares only its byte-identically retained prefix to the provider's applied lineage."
@@ -689,7 +688,6 @@ expect_red = ["cc_step_lane::tests::retained_prefix_fork_sends_ancestry_to_the_a
 select = "expected"
 timeout_s = 300
 build_timeout_s = 1800
-
 
 [[control]]
 id = "cc-step-setup-descent-requires-provider-declaration"
@@ -735,7 +733,6 @@ expect_red = ["cc_step_lane::tests::identity_repin_without_retained_source_gets_
 select = "expected"
 timeout_s = 300
 build_timeout_s = 1800
-
 
 [[control]]
 id = "cc-step-rebuild-checks-envelope-digest"
@@ -808,6 +805,7 @@ build_timeout_s = 1800
 
 [control.select]
 filter = "mid::cc_step_state::tests"
+
 [[control]]
 id = "early-refusal-reads-upload-before-response"
 guards = "Early admission refusal reads the bounded upload before closing, preserving the complete 503 and never dispatching upstream"
@@ -1472,7 +1470,6 @@ target = "--lib"
 expect_red = ["proxy::tests::configured_guidance_unavailable_refuses_without_upstream_and_counts_turn"]
 expect_message = "guidance refusal must count an observed turn"
 
-
 [[control]]
 id = "real-daemon-prune-live-owner"
 guards = "A live real-daemon test keeps its run evidence"
@@ -1727,6 +1724,7 @@ expect_message = "startup log leaked the launch password"
 
 # Repeating a v1 POST can append the same prompt text again. Each control selects the
 # exact loopback test that observes its delivery invariant, independently of other controls.
+
 [[control]]
 id = "opencode-ambiguous-write-never-resends"
 guards = "A missing exact-ID row after an ambiguous v1 write stays unknown and never authorizes another POST"
@@ -1988,7 +1986,6 @@ test_count_pattern = "# tests {count}\n# suites"
 expect_red = ["every failure refuses the tool call from execute.before and leaves its input alone"]
 expect_message = "the hook resolved, so the host would have proceeded"
 
-
 [[control]]
 id = "pi-context-fence-aborts-instead-of-throwing"
 guards = "A Pi context-hook refusal stops the provider request with ctx.abort(); Pi sends anyway when the handler throws"
@@ -2055,6 +2052,7 @@ expect_message = "tool ran without a module allow"
 # OpenCode 2 runner. A 2.x host answers a repeated message ID with the stored original and a
 # 200, keeps inputs in an inbox until a step takes them, and stores each execution's outcome
 # as an `idle` history row. Each control selects the loopback test that observes its invariant.
+
 [[control]]
 id = "opencode2-changed-text-repeat-never-lands"
 guards = "A repeated message ID answered with other bytes is outcome_unknown, never landed"
@@ -2128,6 +2126,7 @@ expect_message = "a server reporting another version than its executable must be
 
 # OpenCode 2 answers /api/info about a second before the configured plugin is listed, and runs
 # turns without a plugin that is missing or failed. Startup must poll until the bridge is active.
+
 [[control]]
 id = "opencode-host-v2-absent-bridge-is-not-ready"
 guards = "One /api/plugin check that finds the bridge absent never reports an OpenCode 2 host ready"
@@ -2145,6 +2144,7 @@ expect_message = "host reported ready before the bridge plugin was active"
 
 # OpenCode's shell tool inherits the server environment, so the bridge token must reach the
 # plugin only through its inherited pipe.
+
 [[control]]
 id = "opencode-host-bridge-token-not-in-environment"
 guards = "The bridge token never enters the OpenCode environment that the model's shell tool inherits"
@@ -2190,6 +2190,7 @@ expect_message = "closed"
 
 # The bridge token is accepted only from its inherited pipe: a launcher that puts it back in
 # the environment, where the model's shell tool can read it, must fail instead of working.
+
 [[control]]
 id = "opencode-bridge-token-env-fallback-refused"
 guards = "A launch with the bridge token only in the environment refuses instead of falling back to it"
@@ -3029,6 +3030,7 @@ expect_message = "bound an overlong thread id"
 # A Channel-2 notice counts as delivered only when the provider answered with 2xx
 # headers. Counting any response would report a notice on a 429, 529 or 5xx that the
 # model never read; Magic Context then stops re-serving it and the retried turn loses it.
+
 [[control]]
 id = "channel2-delivery-only-on-2xx"
 guards = "A Channel-2 notice is reported delivered only after 2xx response headers, never after a 429, 529 or 5xx"
@@ -3141,7 +3143,6 @@ platforms = ["linux", "macos"]
 expect_red = ["host::tests::identity_checked_signals_refuse_reused_pid"]
 expect_message = "assertion failed: matches!"
 
-
 [[control]]
 id = "harness-scratch-mode-is-private-under-umask-002"
 guards = "The harness scratch helper keeps its shared root and per-test directory owner-only under a group-writable process umask"
@@ -3154,6 +3155,7 @@ package = "thalamus-harness-module"
 target = "--test cli"
 expect_red = ["scratch_helper_creates_private_directories_under_group_writable_umask"]
 expect_message = "expected private 0700 scratch directory"
+
 [[control]]
 id = "module-subscription-pool-no-paid-overflow"
 guards = "Exhausting every subscription refuses the session even when platform keys are explicitly enabled in the vault client"
@@ -6836,7 +6838,6 @@ test_count_pattern = "Ran {count} test"
 expect_red = ["test_replay.FunctionalReports.test_no_latency_report_omits_timings_and_keeps_functional_evidence"]
 timeout_s = 30
 
-
 [[control]]
 id = "cc-replay-groups-hook-failures-by-source-kind"
 guards = "Before deleting its scratch store, the replay counts each failed hook (a message recorded as Unavailable) under the hook kind its source message implies."
@@ -7156,8 +7157,6 @@ expect_red = ["mc_ui::tests::full_inventory_has_explicit_mapping"]
 timeout_s = 60
 build_timeout_s = 1800
 
-
-
 [[control]]
 id = "mc-ui-native-receipt-not-socket-receipt"
 guards = "Socket delivery alone never acknowledges native UI presentation"
@@ -7175,7 +7174,6 @@ target = "--lib"
 select = "expected"
 expect_red = ["mc_ui::tests::crash_before_and_after_native_ack_replays_only_pending_events"]
 expect_message = "socket receipt acknowledged native presentation"
-
 
 [[control]]
 id = "mc-ui-ambiguity-keeps-command-id"
@@ -7246,7 +7244,6 @@ target = "--lib"
 select = "expected"
 expect_red = ["opencode::tests::ui_uses_existing_leased_store_without_creating_another_database"]
 expect_message = "UI migrations were not applied to the existing module store"
-
 
 [[control]]
 id = "opencode-mc-ui-ack-after-presentation"
@@ -7379,7 +7376,6 @@ command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{tes
 test_count_pattern = "# tests {count}\n# suites"
 expect_red = ["Pi flush reports pending then drained only after adapter handoff and job read"]
 
-
 [[control]]
 id = "pi-mc-ui-binding-accepts-same-directory-spelling"
 guards = "Pi compares the admitted project root by resolved path, so another spelling of the same directory (macOS /var versus /private/var) still binds while a different directory is refused."
@@ -7482,7 +7478,6 @@ command = ["python3", "-c", "import sys,tempfile,unittest;cache=tempfile.Tempora
 test_count_pattern = "Ran {count} test"
 expect_red = ["test_live_step_check.DropCheck.test_never_applied_drop_fails_closed_at_bound"]
 timeout_s = 30
-
 
 [[control]]
 id = "harness-session-door-suffix-no-prefix-read"
@@ -8224,6 +8219,7 @@ expect_red = ["upstream_credential::gateway::config::tests::codex_configuration_
 
 # Local-only: probes/codex/run_conformance.sh prepares the pinned real Codex
 # driver and private daemon inputs, and replays these with trap-protected restore.
+
 [[control]]
 id = "codex-conformance-dummy-stripping"
 platforms = ["macos"]
@@ -8706,7 +8702,6 @@ target = "--test credential_wire_vectors"
 select = "expected"
 expect_red = ["codex_tests::refreshable_payload_never_becomes_an_access_header"]
 expect_message = "assertion failed"
-
 
 [[control]]
 id = "omp-result-is-not-session-quiescence"
@@ -9369,7 +9364,6 @@ select = "expected"
 timeout_s = 600
 build_timeout_s = 1800
 
-
 [[control]]
 id = "credential-watch-first-fingerprint-deadline"
 guards = "An accepted watch that never sends its initial fingerprint falls back within the vault budget and releases waiting roster requests."
@@ -9400,6 +9394,7 @@ expect_red = ["upstream_credential::vault::tests::request_after_watch_task_abort
 select = "expected"
 timeout_s = 600
 build_timeout_s = 1800
+
 [[control]]
 id = "runner-async-prefix-check"
 guards = "A view whose coverage is not a transcript prefix is discarded before staging"
@@ -10386,6 +10381,7 @@ build_timeout_s = 1800
 # A directive whose root cannot be canonicalized marks a real conversation turn. Read
 # as "no directive" (the title-request scope), a stalled filesystem or a permission
 # error would send that turn to the provider without its context management.
+
 [[control]]
 id = "gateway-unresolved-root-never-reads-as-absent"
 guards = "A turn whose directive's root is stalled or unresolvable stays apart from a request with no directive and is refused with the retryable 503, never forwarded raw."
@@ -10608,7 +10604,6 @@ select = "expected"
 timeout_s = 120
 build_timeout_s = 1800
 
-
 [[control]]
 id = "llm-runner-tags-unknown-tag-refused-by-code"
 guards = "session.resolve refuses a well-formed tag the session never assigned with unknown_tag, not invalid_params."
@@ -10743,3 +10738,16 @@ expect_red = ["runner::tests::tool_result_sends::under_a_compaction_view_the_sen
 select = "expected"
 timeout_s = 600
 build_timeout_s = 1800
+
+[[control]]
+id = "harness-provider-notice-currentness-stays-local"
+guards = "A tool provider's notice is current when handed over; its currentness check never goes to core, which refuses ids it did not issue"
+file = "crates/thalamus-harness-module/src/runner/core_relay.rs"
+old = "} else if self.provider_delivery(&id) {"
+new = "} else if false && self.provider_delivery(&id) { // NON-VACUITY BREAK: send the check to core again"
+test_file = "crates/thalamus-harness-module/src/opencode_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["opencode::tests::provider_notice_is_current_locally_and_reaches_the_host", "runner::core_relay::tests::runner_deliveries_and_provider_notices_are_answered_locally"]

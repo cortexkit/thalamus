@@ -680,6 +680,20 @@ async fn native_fixture(
     SessionHandle,
     SharedLedger,
 ) {
+    native_fixture_with_core(budget_ms, |_| Arc::new(Core(std::sync::Mutex::new(vec![])))).await
+}
+
+/// `native_fixture` with the manager's core client built over the fixture's ledger.
+async fn native_fixture_with_core(
+    budget_ms: u64,
+    core: impl FnOnce(SharedLedger) -> Arc<dyn CoreClient>,
+) -> (
+    Scratch,
+    Managed,
+    Arc<crate::native_tools::tests::FakeAft>,
+    SessionHandle,
+    SharedLedger,
+) {
     let root = Scratch(scratch::scratch("fake-native-tools"));
     let (_store, ledger) = open(&root.0.join("ledger.db"));
     let health = Arc::new(Health::default());
@@ -687,7 +701,7 @@ async fn native_fixture(
         fake_config(&root.0, true),
         root.0.clone(),
         ledger.clone(),
-        Arc::new(Core(std::sync::Mutex::new(vec![]))),
+        core(ledger.clone()),
         health,
     )
     .unwrap();
@@ -880,6 +894,100 @@ async fn native_push_enters_ledger_as_system_notice() {
         .unwrap()
         .iter()
         .any(|callback| callback.receipt.request.delivery_id == receipt.request.delivery_id));
+}
+
+/// Core answers `delivery.still_current` only for effects it issued itself; for any
+/// other id it refuses with `unknown_effect`.
+struct UnknownEffectCore(std::sync::Mutex<Vec<(String, Vec<u8>)>>);
+#[async_trait]
+impl CoreClient for UnknownEffectCore {
+    async fn call(&self, op: &str, body: Vec<u8>) -> Result<Vec<u8>, CoreError> {
+        self.0.lock().unwrap().push((op.into(), body));
+        Err(CoreError {
+            code: Some("unknown_effect".into()),
+            message: "core never issued this effect id".into(),
+        })
+    }
+}
+
+/// The receipt of the first system notice a provider push put on `session`.
+async fn provider_notice(ledger: &SharedLedger, session: &SessionHandle) -> Receipt {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let notice = ledger
+                .lock()
+                .unwrap()
+                .session_receipts(&session.id)
+                .unwrap()
+                .into_iter()
+                .find(|receipt| receipt.request.origin == DeliveryOrigin::SystemNotice);
+            if let Some(notice) = notice {
+                break notice;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the provider push never reached the delivery ledger")
+}
+
+#[tokio::test]
+async fn provider_notice_is_current_locally_and_reaches_the_host() {
+    let core = Arc::new(UnknownEffectCore(Default::default()));
+    let wake = Arc::new(tokio::sync::Notify::new());
+    let inner = core.clone();
+    let mut relay = None;
+    let (_root, manager, owner, session, ledger) = native_fixture_with_core(1000, |ledger| {
+        let client: Arc<dyn CoreClient> =
+            Arc::new(crate::runner::RunnerCore::new(inner, ledger, wake));
+        relay = Some(client.clone());
+        client
+    })
+    .await;
+    owner.mode.store(5, std::sync::atomic::Ordering::SeqCst);
+    native_http(
+        &manager,
+        "/bridge/v2/native-tools/execute",
+        json!({"tool":"bash","call_id":"call_notice","args":{"command":"background"}}),
+    )
+    .await;
+    let notice = provider_notice(&ledger, &session).await;
+    let landed = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let receipt = ledger
+                .lock()
+                .unwrap()
+                .record(&notice.request.delivery_id)
+                .unwrap()
+                .unwrap();
+            if matches!(receipt.state, ReceiptState::Landed { .. }) {
+                break receipt;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("a provider notice never reached the host");
+    assert!(matches!(
+        landed.state,
+        ReceiptState::Landed {
+            evidence: LandedEvidence::HostHistory { .. },
+            ..
+        }
+    ));
+    // Its receipts settle in the module's own ledger: the outbox drains without core.
+    let pending = ledger.lock().unwrap().pending_callbacks().unwrap().len();
+    assert!(pending > 0);
+    assert_eq!(
+        core_client::drain_once(&ledger, relay.unwrap().as_ref(), &Health::default())
+            .await
+            .unwrap(),
+        pending
+    );
+    assert!(
+        core.0.lock().unwrap().is_empty(),
+        "a provider notice's currentness or receipt went to core"
+    );
 }
 
 #[tokio::test]

@@ -1060,7 +1060,11 @@ async fn real_opencode1_llm_runner_session() {
             root.clone(),
             ledger.clone(),
             // Exactly the wiring the module uses: the runner's own deliveries are current.
-            Arc::new(RunnerCore::new(Arc::new(Core), wake.clone())),
+            Arc::new(RunnerCore::new(
+                Arc::new(Core),
+                ledger.clone(),
+                wake.clone(),
+            )),
             health.clone(),
             Some(store.clone()),
         )
@@ -1239,7 +1243,11 @@ async fn the_send_model_variant_reaches_every_opencode_prompt() {
             config,
             root.clone(),
             ledger.clone(),
-            Arc::new(RunnerCore::new(Arc::new(Core), wake.clone())),
+            Arc::new(RunnerCore::new(
+                Arc::new(Core),
+                ledger.clone(),
+                wake.clone(),
+            )),
             Arc::new(crate::health::Health::default()),
         )
         .unwrap(),
