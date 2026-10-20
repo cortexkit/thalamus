@@ -7,6 +7,7 @@ use cortexkit_role_compaction_provider::{
 };
 use futures_util::StreamExt;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -22,6 +23,33 @@ use tokio::{
 };
 
 const LIMIT: Duration = Duration::from_secs(60);
+fn gateway_logs(root: &Path) -> String {
+    let mut pending = vec![root.join("state")];
+    let mut result = String::new();
+    while let Some(path) = pending.pop() {
+        if path.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(&path) {
+                pending.extend(entries.flatten().map(|entry| entry.path()));
+            }
+        } else if path.extension().is_some_and(|extension| extension == "log") {
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                result.push_str(&format!(
+                    "\n{}:\n{}",
+                    path.display(),
+                    text.lines()
+                        .rev()
+                        .take(60)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                ));
+            }
+        }
+    }
+    result
+}
 async fn wait_file(path: &Path) -> Value {
     timeout(LIMIT, async {
         loop {
@@ -123,23 +151,83 @@ async fn observer(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires CK_SUBC_BIN, CK_BUS_BIN, CK_THALAMUS_BIN and private NATS; see README"]
 async fn private_async_gateway_fetches_and_applies_view_ready() {
-    timeout(Duration::from_secs(120), check())
+    timeout(Duration::from_secs(120), check(false))
         .await
         .expect("private async gateway proof completed");
 }
-async fn check() {
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the staged CK_MC_BIN/CK_MC_FIXTURE plus private daemon/bus binaries"]
+async fn private_magic_context_uses_copied_fixture_and_async_bus() {
+    timeout(Duration::from_secs(180), check(true))
+        .await
+        .expect("real Magic Context async proof completed");
+}
+
+fn staged_magic_context(root: &Path) -> Module {
+    let binary = PathBuf::from(std::env::var_os("CK_MC_BIN").expect("CK_MC_BIN"));
+    let fixture = PathBuf::from(std::env::var_os("CK_MC_FIXTURE").expect("CK_MC_FIXTURE"));
+    const BINARY_SHA: &str = "08f6e159013320d531c8784ee3d2d45b8bfa34c658352e6ccc5db3406120a64c";
+    const FIXTURE_SHA: &str = "f058171fe81bd7767abbca0f796f05e6f4c4f41a9c3e4f66d851a6d4a925e04b";
+    assert_eq!(
+        format!("{:x}", Sha256::digest(std::fs::read(&binary).unwrap())),
+        BINARY_SHA
+    );
+    assert_eq!(
+        format!("{:x}", Sha256::digest(std::fs::read(&fixture).unwrap())),
+        FIXTURE_SHA
+    );
+    let program = root.join("ckdev-mc");
+    let storage = root.join("magic-context");
+    std::fs::create_dir_all(&storage).unwrap();
+    std::fs::copy(&binary, &program).unwrap();
+    // Only the private copy is ever supplied to Magic Context. The original is
+    // read for its checksum and is never opened as a database by the fixture.
+    let database = storage.join("context.db");
+    std::fs::copy(&fixture, &database).unwrap();
+    assert_eq!(
+        format!("{:x}", Sha256::digest(std::fs::read(&database).unwrap())),
+        FIXTURE_SHA
+    );
+    let mut module = Module::new("magic-context", program);
+    module.env.insert(
+        "MAGIC_CONTEXT_STORAGE_DIR".into(),
+        storage.display().to_string(),
+    );
+    module
+}
+
+struct AbortTask(tokio::task::JoinHandle<()>);
+impl Drop for AbortTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+async fn check(real_mc: bool) {
     // Missing prerequisites are errors when explicitly running this proof. A skipped
     // fixture cannot be mistaken for evidence of the production gateway's bus path.
     let gateway = PathBuf::from(std::env::var_os("CK_THALAMUS_BIN").expect("CK_THALAMUS_BIN"));
     assert!(gateway.is_file());
-    let bus = BusServer::start(BusOptions::default()).await.unwrap();
     let root = tempfile::tempdir().unwrap();
+    let mut provider = if real_mc {
+        staged_magic_context(root.path())
+    } else {
+        let mut module = Module::new("magic-context", env!("CARGO_BIN_EXE_fake-async-provider"));
+        module.env.insert(
+            "ASYNC_FIXTURE_ROOT".into(),
+            root.path().display().to_string(),
+        );
+        module
+    };
+    provider.reserved = true;
+    let bus = BusServer::start(BusOptions::default()).await.unwrap();
     let evidence = root.path().join("core.json");
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let upstream = listener.local_addr().unwrap();
     let bodies = Arc::new(Mutex::new(Vec::new()));
     let seen = bodies.clone();
-    let upstream_task = tokio::spawn(async move {
+    let _upstream_task = AbortTask(tokio::spawn(async move {
         loop {
             let (mut stream, _) = listener.accept().await.unwrap();
             let seen = seen.clone();
@@ -173,12 +261,7 @@ async fn check() {
                 stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",response.len()).as_bytes()).await.unwrap();
             });
         }
-    });
-    let mut provider = Module::new("magic-context", env!("CARGO_BIN_EXE_fake-async-provider"));
-    provider.env.insert(
-        "ASYNC_FIXTURE_ROOT".into(),
-        root.path().display().to_string(),
-    );
+    }));
     let mut gateway = Module::new("thalamus", gateway);
     gateway.reserved = true;
     for (key, value) in [
@@ -189,6 +272,7 @@ async fn check() {
         ),
         ("AIPROXY_TRANSFORM_TARGET", "magic-context".into()),
         ("AIPROXY_UPSTREAM_HTTP", upstream.to_string()),
+        ("CK_LOG", "debug".into()),
     ] {
         gateway.env.insert(key.into(), value);
     }
@@ -210,6 +294,12 @@ async fn check() {
         .subscribe(format!("ck.{acct}.event.thalamus.compaction.advanced.v1"))
         .await
         .unwrap();
+    let mut view_events = observer
+        .subscribe(format!(
+            "ck.{acct}.event.magic-context.compaction.view_ready.v1"
+        ))
+        .await
+        .unwrap();
     observer.flush().await.unwrap();
     let consumer = SubcConsumer::connect(&daemon.connection_file, ConsumerOptions::default())
         .await
@@ -226,7 +316,14 @@ async fn check() {
     .await
     .unwrap();
     let addr = ready["bound_addr"].as_str().unwrap();
-    assert!(request(addr, root.path()).await.starts_with("HTTP/1.1 200"));
+    let response = request(addr, root.path()).await;
+    assert!(
+        response.starts_with("HTTP/1.1 200"),
+        "{response}\nstatus={}\n{}\n{}",
+        status(&consumer, daemon.root()).await,
+        gateway_logs(root.path()),
+        daemon.log_text()
+    );
     let event = timeout(LIMIT, notices.next()).await.unwrap().unwrap();
     assert!(event.payload.is_empty());
     let headers: BTreeMap<_, _> = event
@@ -239,6 +336,33 @@ async fn check() {
     let notice = AdvanceNotice::from_headers(&headers).unwrap();
     assert_eq!(headers["Nats-Msg-Id"], notice.message_id());
     assert_eq!(headers["Ck-Content-Digest"], notice.digest());
+    let context = async_nats::jetstream::new(observer.clone());
+    let stream_name = context
+        .stream_by_subject(event.subject.to_string())
+        .await
+        .unwrap();
+    let stream = context.get_stream(stream_name).await.unwrap();
+    let mut durable: async_nats::jetstream::consumer::PullConsumer = stream
+        .get_consumer("m_thalamus")
+        .await
+        .expect("ck-bus must provision thalamus's durable");
+    eprintln!(
+        "private thalamus durable: {:?}",
+        durable.info().await.unwrap()
+    );
+    if real_mc {
+        check_real_view(
+            &consumer,
+            &daemon,
+            &mut view_events,
+            addr,
+            root.path(),
+            &notice,
+        )
+        .await;
+        consumer.close().await;
+        return;
+    }
     let setup = wait_file(&root.path().join("setup.json")).await;
     let view = CompactionView::new(
         &notice.session_ref,
@@ -279,7 +403,13 @@ async fn check() {
         }
     })
     .await
-    .unwrap();
+    .unwrap_or_else(|error| {
+        panic!(
+            "view.get was not observed: {error}\n{}\n{}",
+            gateway_logs(root.path()),
+            daemon.log_text()
+        )
+    });
     // view.get runs before the consumer commits intake. Retry until a later request
     // observes that durable boundary, not merely the provider's fetch receipt.
     timeout(LIMIT, async {
@@ -299,5 +429,100 @@ async fn check() {
     .unwrap();
     assert!(String::from_utf8_lossy(&bodies.lock().unwrap()[0]).contains("§1§"));
     consumer.close().await;
-    upstream_task.abort();
+}
+
+async fn check_real_view(
+    consumer: &SubcConsumer,
+    daemon: &PrivateDaemon,
+    events: &mut async_nats::Subscriber,
+    addr: &str,
+    root: &Path,
+    notice: &AdvanceNotice,
+) {
+    use cortexkit_role_compaction_provider::ride::{RideAnswer, RideCause, RideRequest};
+    let options = CallOptions {
+        timeout: Duration::from_secs(5),
+        role_versions: Some(
+            [("compaction-provider".into(), "v1".into())]
+                .into_iter()
+                .collect(),
+        ),
+        ..Default::default()
+    };
+    let view = timeout(LIMIT, async {
+        loop {
+            let request = RideRequest::new(&notice.session_ref, RideCause::Ceiling, 1000);
+            let bytes = consumer
+                .call(
+                    RouteTarget::ToolProvider {
+                        module_id: "magic-context".into(),
+                    },
+                    BindIdentity::new(root, "runner", "bus-session"),
+                    json!({"method":"compaction.ride","params":request})
+                        .to_string()
+                        .into_bytes(),
+                    options.clone(),
+                )
+                .await
+                .expect("real compaction ride");
+            match serde_json::from_slice::<RideAnswer>(&bytes).expect("0.3.1 ride answer") {
+                RideAnswer::View { view } => break view,
+                RideAnswer::Nothing => sleep(Duration::from_millis(50)).await,
+                _ => panic!("unexpected 0.3.1 ride answer"),
+            }
+        }
+    })
+    .await
+    .expect("Magic Context prepares a view from the admitted read entry");
+    view.check().unwrap();
+    assert_eq!(view.session_ref, notice.session_ref);
+    assert_eq!(view.lineage_id, notice.lineage_id);
+    timeout(LIMIT, async {
+        loop {
+            let event = events.next().await.unwrap();
+            assert!(event.payload.is_empty());
+            let headers: BTreeMap<_, _> = event
+                .headers
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|(k, v)| (k.to_string(), v[0].to_string()))
+                .collect();
+            let ready = ViewReady::from_headers(&headers).unwrap();
+            if ready.view_version == view.view_version {
+                assert_eq!(ready.digest, view.digest);
+                break;
+            }
+        }
+    })
+    .await
+    .expect("real view_ready claim check");
+    let database = daemon.data_home.join("cortexkit/thalamus/store.db");
+    timeout(LIMIT, async {
+        loop {
+            assert!(request(addr, root).await.starts_with("HTTP/1.1 200"));
+            let applied = {
+                use rusqlite::OptionalExtension;
+                let connection = rusqlite::Connection::open_with_flags(
+                    &database,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )
+                .unwrap();
+                connection
+                    .query_row(
+                        "SELECT version FROM runner_compaction_applied WHERE session=?1",
+                        [&notice.session_ref],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                    .unwrap()
+            };
+            if applied.is_some_and(|version| version.parse::<u64>().unwrap() >= view.view_version) {
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("gateway fetches and durably applies the real provider view");
 }

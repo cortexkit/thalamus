@@ -206,6 +206,7 @@ impl Bus for LiveBus {
         let account =
             AccountNames::derive(&connection.credential.acct).map_err(|_| "bus_account")?;
         let context = async_nats::jetstream::new(connection.nats.client());
+        tracing::debug!(stream=%account.streams().event, durable=DURABLE, "binding provisioned compaction consumer");
         let stream = context
             .get_stream(account.streams().event.clone())
             .await

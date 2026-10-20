@@ -362,7 +362,14 @@ async fn bus_worker(weak: Weak<LaneInner>) {
             }
             let _ = runtime.session.publish_pending(lane.bus.as_ref()).await;
         }
-        if let Ok(Some(delivery)) = lane.bus.receive().await {
+        let delivery = match lane.bus.receive().await {
+            Ok(delivery) => delivery,
+            Err(error) => {
+                tracing::debug!(reason=%error, "compaction notification intake unavailable; a ceiling ride remains the fallback");
+                None
+            }
+        };
+        if let Some(delivery) = delivery {
             if let Ok(ready) =
                 async_compaction::contract::notice::ViewReady::from_headers(&delivery.headers)
             {
