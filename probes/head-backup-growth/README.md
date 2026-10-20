@@ -25,8 +25,8 @@ from these four row-log tables, not the physical SQLite file size.
 The row-byte estimator ports the exact OpenCode row-log codec: storage-class
 cells, the canonical row hash, the table/key/hash/row JSON record, and its
 8-byte big-endian frame prefix. A self-test compares a complete synthetic frame
-and row hash byte-for-byte with output from the master's Rust `write_frame`
-encoder. Output reports these framed bytes and raw cell-payload bytes separately.
+and row hash byte-for-byte with output from the Rust `write_frame` encoder in
+`crates/thalamus-harness-module/src/opencode_rows/codec.rs`. Output reports these framed bytes and raw cell-payload bytes separately.
 The raw figure counts text/blob payload length, 8 bytes per integer/real, and zero
 for NULL; it excludes column names, JSON/type wrappers, keys, hashes and framing.
 JSON text columns are passed through as text values, not parsed as OpenCode
@@ -48,3 +48,29 @@ its latest update day. Rows deleted before measurement leave no row or tombstone
 to count. Reads are individually short but not one globally consistent snapshot
 while the live server continues writing. For Pi, lines without a parseable
 line-level timestamp are reported as unassigned and excluded from dated totals.
+
+## Compression
+
+`compress.py` measures how well those records compress the way Engram stores them:
+Engram's session door takes at most 1 MiB per call and seals each admitted chunk with
+zstd level 12 before encrypting it. The probe encodes each head's records with the
+same encoder as `measure.py`, cuts each head's stream into chunks, compresses every
+chunk on its own with the `zstd` command-line tool, and prints raw and compressed
+bytes. It measures the whole current history of the chosen heads (the first backup)
+and one UTC day of every listed head's created or updated rows (a day of incremental
+backups). Records stay in memory and are piped to `zstd`; nothing is written to disk.
+It reads OpenCode the same read-only, short-transaction way.
+
+```sh
+python3 probes/head-backup-growth/compress.py \
+  --db ~/.local/share/opencode/opencode.db \
+  --heads .cortexkit/internal-docs/research/heads-2026-10-20.txt \
+  --base-heads MC,ALF,AFT --growth-day 2026-10-18 \
+  --chunk-bytes 1048576 131072 \
+  --pi-files <Pi session files to measure whole>
+```
+
+Within a stream, rows follow table order and rowid order; the real exporter orders
+each table by `(time_created, id)`, which can move the ratio slightly. The `zstd`
+command line adds a small frame header per chunk, so Engram's library-sealed chunks
+may differ by a few bytes each.
