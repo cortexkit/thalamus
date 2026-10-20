@@ -64,6 +64,29 @@ pub(super) fn parse(object: &Map<String, Value>) -> Result<RunParams, Refusal> {
     Ok(params)
 }
 
+/// Refuse, naming the member, any limit the send names or the session froze that the
+/// host cannot enforce (llm-runner §9.3.1: an undeclared member is honoured or refused
+/// `invalid_params` naming the field, never ignored).
+pub(super) fn check_support(
+    sent: &RunParams,
+    frozen: Option<&Map<String, Value>>,
+    support: super::host::RunLimitSupport,
+) -> Result<(), Refusal> {
+    let session = frozen.map(of_session).unwrap_or_default();
+    if sent.no_tools && !support.no_tools {
+        return Err(Refusal::invalid("tools"));
+    }
+    if (sent.max_output_tokens.is_some() || session.max_output_tokens.is_some())
+        && !support.max_output_tokens
+    {
+        return Err(Refusal::invalid("generation.max_output_tokens"));
+    }
+    if (sent.max_steps.is_some() || session.max_steps.is_some()) && !support.max_steps {
+        return Err(Refusal::invalid("stop_when.max_steps"));
+    }
+    Ok(())
+}
+
 /// The members admission freezes into the session record, beside `FROZEN_FIELDS`.
 pub(super) fn frozen(params: &RunParams) -> Map<String, Value> {
     let mut frozen = Map::new();

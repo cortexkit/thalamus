@@ -10928,3 +10928,33 @@ expect_red = ["runner::tests::steer_races::a_cold_start_send_answers_active_and_
 select = "expected"
 timeout_s = 600
 build_timeout_s = 1800
+
+[[control]]
+id = "llm-runner-limits-need-an-enforcing-step-hook"
+guards = "The output cap and step limit count as enforceable only while the shim's step hook is installed and enforces the runner's limits."
+file = "crates/thalamus-harness-module/src/opencode.rs"
+old = """        let hooked = self.bridge.enforces_run_limits();"""
+new = """        let hooked = true; // NON-VACUITY BREAK: admit the limits without the hook"""
+test_file = "crates/thalamus-harness-module/src/opencode_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["opencode::tests::run_limits_are_enforceable_only_with_an_enforcing_step_hook"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "llm-runner-unenforceable-limit-refused"
+guards = "A send naming, or a session having frozen, a step limit the host cannot enforce is refused naming stop_when.max_steps, and nothing runs."
+file = "crates/thalamus-harness-module/src/runner/run_params.rs"
+old = """    if (sent.max_steps.is_some() || session.max_steps.is_some()) && !support.max_steps {"""
+new = """    if false { // NON-VACUITY BREAK: admit the step limit without enforcement"""
+test_file = "crates/thalamus-harness-module/src/runner/tests_run_limits.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::run_limits::a_limit_the_host_cannot_enforce_is_refused_by_name_and_never_run", "runner::tests::run_limits::a_session_that_froze_limits_runs_nothing_once_they_cannot_be_enforced"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800

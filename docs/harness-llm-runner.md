@@ -128,8 +128,12 @@ crate pinned here (0.3.2) does not name them.
   cap) also completes it.
 
 The step limits reach the plugin through the runner's step hook, which the module
-installs with its compaction service: if that service cannot open, the limits are not
-enforced.
+installs with its compaction service. Without an installed hook that enforces them, a
+send naming `generation.max_output_tokens` or `stop_when.max_steps`, or any send to a
+session that froze one, is refused `invalid_params` naming that member, and nothing
+runs (§9.3.1: an unhonoured member is refused naming the field, never ignored).
+`tools: []` does not depend on the hook: the adapter applies it when it creates the
+session.
 
 ## Plans
 

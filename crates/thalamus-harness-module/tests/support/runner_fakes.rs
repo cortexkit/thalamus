@@ -8,7 +8,7 @@
 use super::hm::{
     management::{OpenModel, SessionScope, SharedLedger},
     native_tools::{OpenedRoute, Outcome, Provider, Registration, Route},
-    runner::host::{Host, HostState, Launch, Launched},
+    runner::host::{Host, HostState, Launch, Launched, RunLimitSupport},
 };
 use async_trait::async_trait;
 use serde_json::{json, value::RawValue, Value};
@@ -235,6 +235,8 @@ pub struct FakeHost {
     /// Leave the next handoff at `handed_to_host`, as a native POST still in flight
     /// leaves it: the prompt is written, its landing not yet confirmed.
     pub hold_next_handoff: Mutex<bool>,
+    /// The run limits the host enforces: all three, unless a test takes them away.
+    pub run_limits: Mutex<RunLimitSupport>,
     pub ceiling: Mutex<Option<cortexkit_role_llm_runner::errors::ContextCeilingDetail>>,
     /// The model the host runs a launch with when the launch names none, as a private
     /// host's configured default would; `None` models a host with no default.
@@ -257,6 +259,11 @@ impl FakeHost {
             defer_next_landing: Mutex::new(false),
             defer_next_user_write: Mutex::new(false),
             hold_next_handoff: Mutex::new(false),
+            run_limits: Mutex::new(RunLimitSupport {
+                no_tools: true,
+                max_output_tokens: true,
+                max_steps: true,
+            }),
             ceiling: Mutex::new(None),
             default_model: Mutex::new(None),
             limits: Mutex::new(None),
@@ -324,6 +331,9 @@ fn last_user(rows: &[String]) -> Value {
 
 #[async_trait]
 impl Host for FakeHost {
+    fn run_limit_support(&self) -> RunLimitSupport {
+        *self.run_limits.lock().unwrap()
+    }
     async fn context_ceiling(
         &self,
         _key: &str,

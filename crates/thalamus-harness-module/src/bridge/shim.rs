@@ -141,6 +141,11 @@ pub trait StepHook: Send + Sync {
     async fn run_limits(&self, _session_ref: &str) -> Result<StepLimits, &'static str> {
         Ok(StepLimits::default())
     }
+    /// Whether [`StepHook::run_limits`] answers the runner's real limits. A hook that
+    /// keeps the default answers none, so a session with limits must not run on it.
+    fn enforces_run_limits(&self) -> bool {
+        false
+    }
     async fn step(&self, session_ref: &str) -> Result<View, &'static str>;
     /// The model's context window and output limit, as OpenCode's system hook saw them.
     fn limits(&self, session_ref: &str, window: Option<u64>, output: Option<u64>);
@@ -340,6 +345,12 @@ impl Shim {
 
     fn steps(&self) -> Option<Arc<dyn StepHook>> {
         self.steps.read().expect("shim steps").clone()
+    }
+
+    /// Whether model steps go through a hook that enforces the runner's run limits.
+    pub(crate) fn enforces_run_limits(&self) -> bool {
+        self.steps()
+            .is_some_and(|steps| steps.enforces_run_limits())
     }
 
     fn compose_system(

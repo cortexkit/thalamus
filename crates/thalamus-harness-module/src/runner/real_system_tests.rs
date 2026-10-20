@@ -402,6 +402,9 @@ async fn real_opencode1_run_limits_reach_the_provider_request() {
         async fn step(&self, _: &str) -> Result<crate::bridge::shim::View, &'static str> {
             Ok((0, Arc::new(vec![])))
         }
+        fn enforces_run_limits(&self) -> bool {
+            true
+        }
         fn limits(&self, _: &str, _: Option<u64>, _: Option<u64>) {}
         fn budget_ms(&self, _: &str) -> u64 {
             30_000

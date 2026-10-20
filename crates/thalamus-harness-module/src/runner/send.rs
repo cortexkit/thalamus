@@ -364,7 +364,13 @@ impl Runner {
         if let Some(name) = REFUSED_FIELDS.iter().find(|f| object.contains_key(**f)) {
             return Err(Refusal::invalid(*name));
         }
-        super::run_params::parse(&object)?;
+        // A run limit the host cannot enforce is refused by name, whether the send
+        // names it or the session froze it: nothing runs without its limits.
+        super::run_params::check_support(
+            &super::run_params::parse(&object)?,
+            record.as_ref().map(|s| &s.frozen),
+            self.host.run_limit_support(),
+        )?;
         if let Some(session) = record.as_ref().filter(|s| s.expired_at.is_none()) {
             if let Some(host) = &session.host {
                 let ceiling = match self.host.context_ceiling(&session.key, &host.id).await {

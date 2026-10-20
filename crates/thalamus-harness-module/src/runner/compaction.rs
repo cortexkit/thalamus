@@ -831,6 +831,9 @@ impl crate::bridge::shim::StepHook for Steps {
         let runner = self.0.upgrade().ok_or("runner_gone")?;
         runner.step_limits(session_ref).await
     }
+    fn enforces_run_limits(&self) -> bool {
+        self.0.strong_count() > 0
+    }
     async fn step(&self, session_ref: &str) -> Result<crate::bridge::shim::View, &'static str> {
         let runner = self.0.upgrade().ok_or("runner_gone")?;
         match runner.compaction_step(session_ref).await {

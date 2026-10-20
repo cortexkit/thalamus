@@ -1586,3 +1586,69 @@ async fn read_status_reports_observed_host_exit_without_inventing_usage() {
     assert_eq!(ended.ended_reason, Some(ExitReason::Unknown));
     assert!(ended.usage_total.is_none());
 }
+
+/// A step hook that answers no run limits, as one that predates them would.
+struct NoLimitsHook;
+#[async_trait::async_trait]
+impl crate::bridge::shim::StepHook for NoLimitsHook {
+    async fn step(&self, _: &str) -> Result<crate::bridge::shim::View, &'static str> {
+        Ok((0, Arc::new(vec![])))
+    }
+    fn limits(&self, _: &str, _: Option<u64>, _: Option<u64>) {}
+    fn budget_ms(&self, _: &str) -> u64 {
+        30_000
+    }
+}
+
+/// The same hook, claiming to enforce the runner's limits.
+struct LimitsHook;
+#[async_trait::async_trait]
+impl crate::bridge::shim::StepHook for LimitsHook {
+    async fn step(&self, _: &str) -> Result<crate::bridge::shim::View, &'static str> {
+        Ok((0, Arc::new(vec![])))
+    }
+    fn enforces_run_limits(&self) -> bool {
+        true
+    }
+    fn limits(&self, _: &str, _: Option<u64>, _: Option<u64>) {}
+    fn budget_ms(&self, _: &str) -> u64 {
+        30_000
+    }
+}
+
+#[tokio::test]
+async fn run_limits_are_enforceable_only_with_an_enforcing_step_hook() {
+    use crate::runner::host::RunLimitSupport;
+    let root = Scratch(scratch::scratch("run-limit-support"));
+    let (_store, ledger) = open(&root.0.join("ledger.db"));
+    let manager = Manager::new(
+        fake_config(&root.0, true),
+        root.0.clone(),
+        ledger,
+        Arc::new(Health::default()),
+    )
+    .unwrap();
+    // No step hook (the compaction service did not open): only `tools: []`, which the
+    // OpenCode 1 adapter applies when it creates the session.
+    let hookless = RunLimitSupport {
+        no_tools: true,
+        max_output_tokens: false,
+        max_steps: false,
+    };
+    assert_eq!(manager.run_limit_support(), hookless);
+    manager.set_step_hook(Arc::new(NoLimitsHook));
+    assert_eq!(
+        manager.run_limit_support(),
+        hookless,
+        "a hook that answers no limits counted as enforcing them"
+    );
+    manager.set_step_hook(Arc::new(LimitsHook));
+    assert_eq!(
+        manager.run_limit_support(),
+        RunLimitSupport {
+            no_tools: true,
+            max_output_tokens: true,
+            max_steps: true,
+        }
+    );
+}

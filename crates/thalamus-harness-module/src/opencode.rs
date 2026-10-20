@@ -228,6 +228,17 @@ impl Manager {
     pub fn set_step_hook(&self, steps: Arc<dyn crate::bridge::shim::StepHook>) {
         self.bridge.set_step_hook(steps);
     }
+    /// Which run limits this manager's runner sessions can enforce: `tools: []` through
+    /// the session permission the OpenCode 1 adapter sets at creation, and the output cap
+    /// and step limit through the shim's step hook, which must be installed and enforcing.
+    pub(crate) fn run_limit_support(&self) -> crate::runner::host::RunLimitSupport {
+        let hooked = self.bridge.enforces_run_limits();
+        crate::runner::host::RunLimitSupport {
+            no_tools: true,
+            max_output_tokens: hooked,
+            max_steps: hooked,
+        }
+    }
     #[cfg(test)]
     pub(crate) fn reopen_runner_system_store(&self) {
         self.bridge.reopen_system_store();

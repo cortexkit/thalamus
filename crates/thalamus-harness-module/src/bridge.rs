@@ -324,6 +324,10 @@ impl Bridge {
     pub fn set_step_hook(&self, steps: Arc<dyn shim::StepHook>) {
         self.state.shim.set_steps(steps);
     }
+    /// Whether runner-managed model steps go through a hook that enforces run limits.
+    pub fn enforces_run_limits(&self) -> bool {
+        self.state.shim.enforces_run_limits()
+    }
     pub fn revoke(&self, launch: &Launch) {
         launch.revoke();
         if let Ok(mut launches) = self.state.launches.lock() {

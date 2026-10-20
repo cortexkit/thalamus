@@ -156,3 +156,59 @@ async fn a_run_inside_its_step_limit_keeps_going_and_one_that_answers_completes(
     assert_eq!(status["state"], "completed", "{status}");
     assert_eq!(f.host.session(|s| s.interrupts), 0);
 }
+
+#[tokio::test]
+async fn a_limit_the_host_cannot_enforce_is_refused_by_name_and_never_run() {
+    let f = fixture();
+    *f.host.run_limits.lock().unwrap() = crate::runner::host::RunLimitSupport {
+        no_tools: true,
+        max_output_tokens: false,
+        max_steps: false,
+    };
+    for (member, value, field) in [
+        ("stop_when", json!({"max_steps": 1}), "stop_when.max_steps"),
+        (
+            "generation",
+            json!({"max_output_tokens": 300}),
+            "generation.max_output_tokens",
+        ),
+    ] {
+        let mut params = send("hello", "first");
+        params[member] = value;
+        let refused = f.call(&owner(), "session.send", params).await.unwrap_err();
+        assert_eq!(refused.code, errors::INVALID_PARAMS);
+        assert_eq!(refused.detail, Some(json!({"field": field})));
+    }
+    assert_eq!(f.sessions_written(), 0);
+    assert!(f.host.launches.lock().unwrap().is_empty());
+    *f.host.run_limits.lock().unwrap() = Default::default();
+    let mut params = send("hello", "first");
+    params["tools"] = json!([]);
+    let refused = f.call(&owner(), "session.send", params).await.unwrap_err();
+    assert_eq!(refused.detail, Some(json!({"field": "tools"})));
+    assert_eq!(f.sessions_written(), 0);
+}
+
+#[tokio::test]
+async fn a_session_that_froze_limits_runs_nothing_once_they_cannot_be_enforced() {
+    let f = fixture();
+    let mut params = send("hello", "first");
+    params["stop_when"] = json!({"max_steps": 1});
+    f.call(&owner(), "session.send", params).await.unwrap();
+    let id = f.host.only();
+    f.host.answer(&id, "done", None);
+    // The module restarted without the step hook: a later send that names no limit
+    // still carries the frozen one, and is refused naming it.
+    *f.host.run_limits.lock().unwrap() = Default::default();
+    let written = f.sessions_written();
+    let refused = f
+        .call(&owner(), "session.send", send("again", "later"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refused.detail,
+        Some(json!({"field": "stop_when.max_steps"}))
+    );
+    assert_eq!(f.sessions_written(), written);
+    assert_eq!(f.host.session(|s| s.model_requests), 1);
+}

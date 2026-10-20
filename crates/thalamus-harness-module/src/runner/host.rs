@@ -53,6 +53,15 @@ pub struct Launched {
     pub model: Option<OpenModel>,
 }
 
+/// Which per-send run limits the host can enforce for a new run. A limit the host
+/// cannot enforce is refused naming its member, never run without it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RunLimitSupport {
+    pub no_tools: bool,
+    pub max_output_tokens: bool,
+    pub max_steps: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HostState {
     Idle,
@@ -65,6 +74,10 @@ pub enum HostState {
 
 #[async_trait]
 pub trait Host: Send + Sync {
+    /// The run limits this host enforces. None by default.
+    fn run_limit_support(&self) -> RunLimitSupport {
+        RunLimitSupport::default()
+    }
     /// A runner-decided stop supplied by the views engine, never a provider overflow.
     /// Hosts without views have no measured ceiling and must not invent one.
     async fn context_ceiling(
@@ -137,6 +150,9 @@ fn open_params(launch: &Launch) -> OpenParams {
 
 #[async_trait]
 impl Host for crate::opencode::Manager {
+    fn run_limit_support(&self) -> RunLimitSupport {
+        crate::opencode::Manager::run_limit_support(self)
+    }
     async fn launch(
         &self,
         key: &str,
