@@ -8860,3 +8860,56 @@ expect_red = ["cc_step_lane::tests::status_reports_the_last_setup_refusal_by_its
 select = "expected"
 timeout_s = 600
 build_timeout_s = 1800
+
+[[control]]
+id = "cc-wrapup-after-clear-uses-stable-session"
+guards = "A deferred wrap-up after /clear uses Claude Code's stable session id rather than the epoch-scoped lineage key."
+file = "crates/thalamus-module/src/command_client.rs"
+old = '"session_id": wrapup_session_id(&claimed.scope_key),'
+new = '"session_id": claimed.scope_key.clone(), /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-module/src/command_client.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["command_client::tests::wrapup_after_clear_sends_the_stable_session_id"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-wrapup-transform-not-observed-is-unavailable"
+guards = "The transform_not_observed refusal is reported as an unavailable lane, not as a generic wrap-up failure."
+file = "crates/thalamus-module/src/command_client.rs"
+old = '''    if reason == Some("transform_not_observed") {
+        "wrap-up isn't available on this lane yet"
+'''
+new = '''    if reason == Some("transform_not_observed") {
+        "magic-context reported failed" /* NON-VACUITY BREAK */
+'''
+test_file = "crates/thalamus-module/src/command_client.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["command_client::tests::transform_not_observed_reports_wrapup_as_not_available"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-wrapup-other-refusal-remains-failure"
+guards = "Refusal reasons other than transform_not_observed retain the generic failed-wrap-up message."
+file = "crates/thalamus-module/src/command_client.rs"
+old = '''        "magic-context reported failed"
+    }
+}'''
+new = '''        "wrap-up isn't available on this lane yet" /* NON-VACUITY BREAK */
+    }
+}'''
+test_file = "crates/thalamus-module/src/command_client.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["command_client::tests::another_wrapup_refusal_still_reports_as_a_failure"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800

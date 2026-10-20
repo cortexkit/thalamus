@@ -6,7 +6,7 @@ use serde::Deserialize;
 use subc_client_rs::{CallError, CallOptions, CloseRouteOptions, SubcConsumer};
 use subc_protocol::{BindIdentity, RouteTarget};
 use thalamus_core::{
-    AttemptResult, ClaimedCommand, CommandWakeSink, DeferredCommandStore,
+    AttemptResult, ClaimedCommand, CommandWakeSink, DeferredCommandStore, KEY_DELIM,
     MAX_WRAPUP_REQUEST_BUDGET_SECS,
 };
 use tokio::sync::mpsc;
@@ -147,11 +147,20 @@ async fn deliver_one(
     }
 }
 
+/// Deferred commands are bound to a parent lineage key, which gains an epoch suffix after
+/// `/clear`. Magic Context identifies the wrap-up by the stable Claude Code session instead.
+fn wrapup_session_id(scope_key: &str) -> String {
+    let native_session = scope_key
+        .split_once(KEY_DELIM)
+        .map_or(scope_key, |(session, _)| session);
+    crate::async_compaction::admission::session_string(native_session, None)
+}
+
 fn wrapup_body(claimed: &ClaimedCommand) -> Result<Vec<u8>, String> {
     serde_json::to_vec(&serde_json::json!({
         "method": "session.wrapup",
         "v": 1,
-        "session_id": claimed.scope_key,
+        "session_id": wrapup_session_id(&claimed.scope_key),
         "command_id": claimed.command_id,
         "keep": claimed.keep,
     }))
@@ -175,7 +184,10 @@ fn apply_response(commands: &DeferredCommandStore, claimed: &ClaimedCommand, byt
         "completed" => (AttemptResult::Completed, None),
         "nothing_to_compact" => (AttemptResult::NothingToCompact, None),
         "already_in_progress" => (AttemptResult::AlreadyInProgress, None),
-        "failed" => (AttemptResult::Failed, Some("magic-context reported failed")),
+        "failed" => (
+            AttemptResult::Failed,
+            Some(failed_message(response.reason.as_deref())),
+        ),
         "retryable" => {
             reason_text = format!(
                 "magic-context retryable: {}",
@@ -201,14 +213,23 @@ fn apply_response(commands: &DeferredCommandStore, claimed: &ClaimedCommand, byt
         finished_at,
         error,
     ) {
-        Ok(true) if result == AttemptResult::Failed => commands
-            .stats()
-            .record_error("magic-context reported failed", finished_at),
+        Ok(true) if result == AttemptResult::Failed => commands.stats().record_error(
+            error.unwrap_or("magic-context reported failed"),
+            finished_at,
+        ),
         Ok(_) => {}
         Err(store_error) => commands.stats().record_error(
             format!("finish {}: {store_error:?}", claimed.command_id),
             finished_at,
         ),
+    }
+}
+
+fn failed_message(reason: Option<&str>) -> &'static str {
+    if reason == Some("transform_not_observed") {
+        "wrap-up isn't available on this lane yet"
+    } else {
+        "magic-context reported failed"
     }
 }
 
@@ -265,6 +286,31 @@ mod tests {
         assert_eq!(value["session_id"], "session-key");
         assert_eq!(value["command_id"], "cmd-1");
         assert_eq!(value["keep"], 20);
+    }
+
+    #[test]
+    fn wrapup_after_clear_sends_the_stable_session_id() {
+        let mut claimed = claimed();
+        claimed.scope_key = format!("session-key{KEY_DELIM}4");
+        let value: serde_json::Value =
+            serde_json::from_slice(&wrapup_body(&claimed).unwrap()).unwrap();
+        assert_eq!(value["session_id"], "session-key");
+    }
+
+    #[test]
+    fn transform_not_observed_reports_wrapup_as_not_available() {
+        assert_eq!(
+            failed_message(Some("transform_not_observed")),
+            "wrap-up isn't available on this lane yet"
+        );
+    }
+
+    #[test]
+    fn another_wrapup_refusal_still_reports_as_a_failure() {
+        assert_eq!(
+            failed_message(Some("provider_refused")),
+            "magic-context reported failed"
+        );
     }
 
     #[test]
