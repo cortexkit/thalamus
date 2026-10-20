@@ -303,10 +303,9 @@ fn texts(entry: &Value) -> Vec<String> {
 /// session, its application at a step boundary, the native marker after it, and the
 /// request OpenCode builds once the marker stands.
 ///
-/// The steps after the historian request have not run live yet: with Magic Context at
-/// revision 67e09b9a the runner refuses the historian's `session.send` (it names `stop_when`,
-/// `generation` and `tools`, which this runner refuses by name), and the fold stops
-/// there with Magic Context's own failure lines as evidence.
+/// When Magic Context's firing fails, or no view follows the historian's answer, the
+/// fold stops there and reports Magic Context's own failure lines and the historian
+/// child's runs as the runner recorded them.
 async fn fold(
     rig: &Arc<mc_rig::Rig>,
     model: &mc_model::Model,

@@ -267,8 +267,8 @@ revision of the checkout it was built in, OpenCode by `--version`):
 S=~/Work/Projects/CortexKit-scratch
 export CK_SUBC_BIN=$S/subconscious-481b9d4a/target/debug/ck-subc
 export CK_BUS_BIN=$S/subconscious-481b9d4a/target/debug/ck-bus
-export CK_MC_BIN=$S/mc-async-67e09b9a/ckdev-mc
-export CK_MC_CONTEXT_FIXTURE=$S/mc-async-67e09b9a/context-v102.db   # copied, never opened
+export CK_MC_BIN=$S/mc-async-c8fa8ebf/ckdev-mc
+export CK_MC_CONTEXT_FIXTURE=$S/mc-async-c8fa8ebf/context-v102.db   # copied, never opened
 export THALAMUS_OPENCODE_BINS=$S/opencode-stock-1.18.35/opencode:$HOME/.opencode/bin/opencode
 export MC_LIVE_EVIDENCE=<durable folder outside target/>
 export TMPDIR=<private folder>   # the test's own temporary files
@@ -279,15 +279,11 @@ cargo test --locked --manifest-path probes/harness-llm-runner-conformance/Cargo.
 
 Known limits of the run: the fake model emits no signed reasoning and no cache TTL. The
 historian model gets its own 200,000-token window (Magic Context sends its whole ~63 KB
-historian system prompt with every firing). With Magic Context at revision 67e09b9a the
-historian child is admitted with `tools: []`, `generation.max_output_tokens` and
-`stop_when.max_steps: 1`, its request reaches the scripted model with no tools offered and
-the capped `max_tokens`, and its run completes; the fold then stops, because Magic Context
-reads the historian's answer only from `session.subscribe` units shaped like broca's
-(`type: run_started` / `assistant_message` / `run_finished`), which this runner's event
-stream does not carry, so it publishes no view. A harness restart cannot continue the
-session, because the manager refuses to reopen a native session in a new host
-(`resume_unsupported`).
+historian system prompt with every firing). Magic Context at revision c8fa8ebf reads the
+runner's `role.describe` and sends only the run limits declared there; its historian
+needs `no_tools` and `max_steps`, which the runner declares while it enforces them. A
+harness restart cannot continue the session, because the manager refuses to reopen a
+native session in a new host (`resume_unsupported`).
 
 ## Status and checks
 

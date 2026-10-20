@@ -23,11 +23,12 @@ use std::{
     time::Duration,
 };
 
-/// Magic Context's staged async test build and the context store fixture beside it.
-/// Each is checked before use; the fixture is only ever copied, never opened in place.
-pub const MC_SHA256: &str = "08f6e159013320d531c8784ee3d2d45b8bfa34c658352e6ccc5db3406120a64c";
+/// Magic Context's staged async test build (revision c8fa8ebf, ck-mc 0.49.11) and the
+/// context store fixture beside it. Each is checked before use; the fixture is only ever
+/// copied, never opened in place.
+pub const MC_SHA256: &str = "d243c036ad76a64591f4c458d1f2f1c90bd51e65657c686a4dd20e7044988db8";
 pub const MC_FIXTURE_SHA256: &str =
-    "f058171fe81bd7767abbca0f796f05e6f4c4f41a9c3e4f66d851a6d4a925e04b";
+    "1cd29ef456d54e6577dd0621e2b31deb65deb1c99c4f3d6e4ca078b43caf146a";
 /// The subconscious revision of the daemon and ck-bus that Magic Context's build was staged against.
 pub const SUBC_REVISION: &str = "481b9d4a8189ae42f4c691fb29bd9d3b464955eb";
 pub const OWNER: &str = "conformance-owner";
