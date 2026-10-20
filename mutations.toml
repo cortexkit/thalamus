@@ -2234,16 +2234,16 @@ expect_message = "allowed"
 
 [[control]]
 id = "harness-open-refuses-relative-project-root"
-guards = "harness.open refuses a relative project_root by name instead of opening a session on it"
+guards = "A host launch refuses a relative project_root by name instead of opening a session on it"
 file = "crates/thalamus-harness-module/src/management.rs"
-old = "if !std::path::Path::new(root).is_absolute() {"
+old = "if !std::path::Path::new(&self.project_root).is_absolute() {"
 new = "if false { // NON-VACUITY BREAK: accept a relative root"
-test_file = "crates/thalamus-harness-module/tests/core_wire_vectors.rs"
+test_file = "crates/thalamus-harness-module/src/core_open_tests.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
-target = "--test core_wire_vectors"
-expect_red = ["open_refusal_vectors_are_the_module_reply_bytes"]
-expect_message = '"project_root":"work/project"'
+target = "--lib"
+select = "expected"
+expect_red = ["opencode::tests::core_open::launch_refuses_a_relative_root_and_an_empty_model_by_name"]
 
 [[control]]
 id = "pi-host-bridge-token-never-in-environment"
@@ -2850,21 +2850,6 @@ platforms = ["macos"]
 timeout_s = 60
 
 [[control]]
-id = "claude-mcp-declared-reply-budget"
-guards = "The Claude module carrier uses the frozen Lane's reply-budget calculation instead of imposing a fixed timeout on declared tools."
-file = "crates/thalamus-harness-module/src/claude.rs"
-old = "Some(Duration::from_millis(lane.deadline(&tool, args)))"
-new = "Some({ let _ = lane.deadline(&tool, args); Duration::from_secs(120) }) // NON-VACUITY BREAK: discard the declared reply budget."
-test_file = "crates/thalamus-harness-module/src/claude_tests.rs"
-runner = "cargo"
-package = "thalamus-harness-module"
-target = "--lib"
-expect_red = ["claude::tests::mcp_carrier_uses_the_frozen_lane_reply_budget"]
-expect_message = "read"
-select = "expected"
-timeout_s = 60
-
-[[control]]
 id = "claude-mcp-call-deadline"
 guards = "Claude tool calls stop at the carrier's declared reply budget rather than running indefinitely."
 file = "crates/thalamus-harness/src/mcp_front.rs"
@@ -3059,71 +3044,17 @@ expect_red = ["proxy::tests::channel2_notice_is_not_reported_after_upstream_529"
 expect_message = "the next transform request reported the wrong Channel-2 delivery id"
 
 [[control]]
-id = "module-opencode2-model-send-needs-message-ids"
-guards = "An OpenCode 2 model-send gate refuses an empty ID list even when total message count is positive"
-file = "crates/thalamus-harness-module/src/bridge.rs"
-old = '''!ids.is_empty()
-                    && ids.iter().all(valid_id)
-                    && payload["message_count"]
-                        .as_u64()
-                        .is_some_and(|count| count >= ids.len() as u64)'''
-new = '''true /* NON-VACUITY BREAK */
-                    && ids.iter().all(valid_id)
-                    && payload["message_count"]
-                        .as_u64()
-                        .is_some_and(|count| count >= ids.len() as u64)'''
-test_file = "crates/thalamus-harness-module/src/bridge.rs"
-runner = "cargo"
-package = "thalamus-harness-module"
-target = "--lib"
-select = "expected"
-expect_red = ["bridge::lane_tests::opencode2_model_send_rejects_empty_ids"]
-expect_message = "empty message_ids authorized a model send"
-
-[[control]]
-id = "module-pi-is-openable"
-guards = "A configured Pi harness.open reaches its own host instead of the obsolete harness_unavailable refusal"
-file = "crates/thalamus-harness-module/src/management.rs"
-old = 'Request::Open { params } => manager.open_managed(caller, &params, event_stamp).await,'
-new = '''Request::Open { params } => {
-            if params.harness == OpenHarness::Pi { return Ok(serde_json::json!({"ok":false,"error":"harness_unavailable"})); } // NON-VACUITY BREAK
-            manager.open_managed(caller, &params, event_stamp).await
-        },'''
-test_file = "crates/thalamus-harness-module/src/lane_tests.rs"
-runner = "cargo"
-package = "thalamus-harness-module"
-target = "--lib"
-select = "expected"
-expect_red = ["opencode::tests::lanes::pi_module_opens_records_root_model_and_delivers"]
-expect_message = "harness did not open"
-
-[[control]]
-id = "pi-module-admits-the-host-pinned-version"
-guards = "The module's bridge admits exactly the Pi version the host's gate pins; a module still expecting 1.1.0 refuses every 1.3.0 session"
-file = "crates/thalamus-harness-module/src/lanes.rs"
-old = "Self::Pi => thalamus_harness_pi::host::PINNED_VERSION,"
-new = 'Self::Pi => "1.1.0", // NON-VACUITY BREAK'
-test_file = "crates/thalamus-harness-module/src/lane_tests.rs"
-runner = "cargo"
-package = "thalamus-harness-module"
-target = "--lib"
-select = "expected"
-expect_red = ["opencode::tests::lanes::pi_module_opens_records_root_model_and_delivers"]
-expect_message = "harness did not open"
-
-[[control]]
 id = "module-session-keeps-accepted-project-root"
-guards = "An admitted session records the project root accepted by harness.open"
+guards = "A live host remembers the project root it was launched on, so a relaunch on the same root reuses it"
 file = "crates/thalamus-harness-module/src/opencode.rs"
 old = "project_root: project_root.map(std::path::Path::to_path_buf),"
 new = "project_root: None, // NON-VACUITY BREAK"
-test_file = "crates/thalamus-harness-module/src/lane_tests.rs"
+test_file = "crates/thalamus-harness-module/src/core_open_tests.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
 target = "--lib"
 select = "expected"
-expect_red = ["opencode::tests::lanes::session_open_records_accepted_root"]
-expect_message = "session opened without recording its root"
+expect_red = ["opencode::tests::core_open::scope_epoch_rotation_keeps_the_same_host"]
 
 [[control]]
 id = "opencode1-create-carries-project-header"
@@ -3408,60 +3339,18 @@ expect_red = ["common::route_open_retry_tests::route_open_retries_target_unavail
 expect_message = "route.open did not retry target_unavailable"
 
 [[control]]
-id = "claude-module-steer-never-now"
-guards = "Module busy steers preserve running tools by sending next rather than the cancelling now priority"
-file = "crates/thalamus-harness-claude/src/runner/delivery.rs"
-old = "Some(Priority::Next)"
-new = "Some(Priority::Now) // NON-VACUITY BREAK"
-test_file = "crates/thalamus-harness-module/src/claude_tests.rs"
-runner = "cargo"
-package = "thalamus-harness-module"
-target = "--lib"
-select = "expected"
-expect_red = ["claude::tests::deliver_idle_busy_queue_notice_duplicate_interrupt_and_close"]
-expect_message = "busy steer must not cancel tools"
-
-[[control]]
-id = "claude-worker-roots-atomic-replace"
-guards = "Astrocyte's open reader retains a complete previous roots generation while the harness publishes the next generation"
-file = "crates/thalamus-harness-module/src/claude_workers.rs"
-old = 'fs::rename(&tmp, &path)?;'
-new = 'fs::copy(&tmp, &path)?; fs::remove_file(&tmp)?; // NON-VACUITY BREAK'
-test_file = "crates/thalamus-harness-module/src/claude_workers_tests.rs"
-runner = "cargo"
-package = "thalamus-harness-module"
-target = "--lib"
-select = "expected"
-expect_red = ["claude_workers::tests::roots_replace_atomically_without_changing_open_reader"]
-expect_message = "an open Astrocyte reader must keep the complete previous generation"
-
-[[control]]
-id = "claude-worker-directory-requires-ack"
-guards = "A done worker is retained beyond one hour without an Astrocyte acknowledgement, up to the seven-day cap"
-file = "crates/thalamus-harness-module/src/claude_workers.rs"
-old = 'if (acknowledged && age >= HOUR_MS) || age >= WEEK_MS {'
-new = 'if (acknowledged || age >= HOUR_MS) || age >= WEEK_MS { // NON-VACUITY BREAK'
-test_file = "crates/thalamus-harness-module/src/claude_workers_tests.rs"
-runner = "cargo"
-package = "thalamus-harness-module"
-target = "--lib"
-select = "expected"
-expect_red = ["claude_workers::tests::worker_retention_requires_ack_and_hour_since_done"]
-expect_message = "no ack: retain past one hour"
-
-[[control]]
 id = "claude-module-launch-holds-only-dummy"
 guards = "The actual child environment contains only the fixed non-provider dummy API key, never a substituted upstream credential"
 file = "crates/thalamus-harness-claude/src/host.rs"
 old = 'const DUMMY_API_KEY: &str = "thalamus-dummy-not-an-upstream-credential";'
 new = 'const DUMMY_API_KEY: &str = "synthetic-non-dummy-mutation-sentinel"; // NON-VACUITY BREAK'
-test_file = "crates/thalamus-harness-module/src/claude_tests.rs"
+test_file = "crates/thalamus-harness-claude/src/host/tests.rs"
 runner = "cargo"
-package = "thalamus-harness-module"
+package = "thalamus-harness-claude"
 target = "--lib"
+platforms = ["linux", "macos"]
 select = "expected"
-expect_red = ["claude::tests::open_describe_identity_private_launch_and_close"]
-expect_message = "synthetic-non-dummy-mutation-sentinel"
+expect_red = ["host::tests::private_environment_is_an_allowlist_and_scrubs_tools"]
 
 [[control]]
 id = "opencode-host-fixture-writer-is-not-in-the-test-runner"
@@ -8914,18 +8803,18 @@ id = "harness-native-policy-fail-closed"
 guards = "An absent or empty native tool policy never falls back to a provider-wide default"
 file = "crates/thalamus-harness-module/src/opencode/open.rs"
 old = '''native_tools: &params.native_tools,'''
-new = '''native_tools: &serde_json::from_value::<Vec<crate::native_tools::Selection>>(serde_json::json!([{"capabilities":["code.read/v1"]}])).unwrap(), // NON-VACUITY BREAK'''
+new = '''native_tools: &serde_json::from_value::<Vec<crate::native_tools::Selection>>(serde_json::json!([{"module_id":"aft"}])).unwrap(), // NON-VACUITY BREAK'''
 test_file = "crates/thalamus-harness-module/src/opencode_tests.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
 target = "--lib"
 select = "expected"
-expect_red = ["opencode::tests::native_policy_absent_or_empty_is_fail_closed_before_discovery"]
+expect_red = ["opencode::tests::native_policy_absent_or_empty_opens_no_provider_route"]
 expect_message = "absent policy registered tools"
 
 [[control]]
 id = "harness-native-allow-filter"
-guards = "Capability selection cannot register a catalog tool absent from the allow list"
+guards = "A native tool entry cannot register a catalog tool absent from its allow list"
 file = "crates/thalamus-harness-module/src/native_tools.rs"
 old = '''Allow::Names(names) => names.contains(&tool.name),'''
 new = '''Allow::Names(_) => true, // NON-VACUITY BREAK'''
@@ -8934,8 +8823,8 @@ runner = "cargo"
 package = "thalamus-harness-module"
 target = "--lib"
 select = "expected"
-expect_red = ["native_tools::tests::native_allow_filter_drops_unknown_and_out_of_capability_names"]
-expect_message = "allow/capability filter widened registration"
+expect_red = ["native_tools::tests::native_allow_filter_drops_unknown_names"]
+expect_message = "allow filter widened registration"
 
 [[control]]
 id = "harness-native-catalog-preset-and-params"
@@ -8966,27 +8855,11 @@ expect_red = ["opencode::tests::native_call_stamps_worker_preset_or_omits_it_whe
 expect_message = "execution preset changed"
 
 [[control]]
-id = "harness-native-unserved-capability"
-guards = "An unresolved capability refuses the open rather than picking a provider by name"
-file = "crates/thalamus-harness-module/src/native_tools.rs"
-old = '''return Err(OpenSessionError::CapabilityUnserved {
-                                capability: capability.clone(),
-                            })'''
-new = '''owners.insert("aft".into()); // NON-VACUITY BREAK'''
-test_file = "crates/thalamus-harness-module/src/native_tools/tests.rs"
-runner = "cargo"
-package = "thalamus-harness-module"
-target = "--lib"
-select = "expected"
-expect_red = ["native_tools::tests::native_unserved_capability_refuses_without_fetching_selected_catalog"]
-expect_message = "unserved capability accepted"
-
-[[control]]
 id = "harness-native-open-echo"
-guards = "Core learns exactly the names registered natively, not an empty relay skip list"
+guards = "A launch reports exactly the names registered natively, not an empty list"
 file = "crates/thalamus-harness-module/src/opencode/open.rs"
-old = '''self.native_registrations(caller).await,'''
-new = '''Vec::new(), // NON-VACUITY BREAK'''
+old = '''self.native_registrations(caller).await)'''
+new = '''Vec::new()) /* NON-VACUITY BREAK */'''
 test_file = "crates/thalamus-harness-module/src/opencode_tests.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
@@ -8997,7 +8870,7 @@ expect_message = "open did not echo registered names"
 
 [[control]]
 id = "harness-native-name-collision"
-guards = "Two resolved providers cannot register the same native tool name"
+guards = "Two native tool entries cannot register the same tool name"
 file = "crates/thalamus-harness-module/src/native_tools.rs"
 old = '''if !names.insert(name.clone()) {'''
 new = '''if false && !names.insert(name.clone()) { // NON-VACUITY BREAK'''
@@ -9006,38 +8879,8 @@ runner = "cargo"
 package = "thalamus-harness-module"
 target = "--lib"
 select = "expected"
-expect_red = ["native_tools::tests::native_ambiguity_spanning_entries_and_collisions_refuse"]
+expect_red = ["native_tools::tests::native_tool_name_collision_across_entries_refuses"]
 expect_message = "called `Option::unwrap()` on a `None` value"
-
-[[control]]
-id = "harness-native-discovery-scope-denial-is-unreachable"
-guards = "A provider outside this session's carrier grant cannot make discovery fatal or compete with reachable providers"
-file = "crates/thalamus-harness-module/src/native_tools.rs"
-old = "unreachable_providers.insert(module_id.clone());"
-new = "return Err(OpenSessionError::ScopeNotCarrier); // NON-VACUITY BREAK"
-test_file = "crates/thalamus-harness-module/src/native_tools/tests.rs"
-runner = "cargo"
-package = "thalamus-harness-module"
-target = "--lib"
-select = "expected"
-expect_red = ["native_tools::tests::native_discovery_skips_scope_denied_provider_without_ambiguity"]
-expect_message = "scope-denied discovery became fatal"
-
-[[control]]
-id = "harness-native-discovery-excludes-self"
-guards = "Native tool discovery never opens a route to the harness module's own tool-provider surface"
-file = "crates/thalamus-harness-module/src/native_tools.rs"
-old = '''if module_id == crate::MODULE_ID {
-                        continue;
-                    }'''
-new = '''// NON-VACUITY BREAK: attempt the harness's own tool-provider surface'''
-test_file = "crates/thalamus-harness-module/src/native_tools/tests.rs"
-runner = "cargo"
-package = "thalamus-harness-module"
-target = "--lib"
-select = "expected"
-expect_red = ["native_tools::tests::native_discovery_never_opens_its_own_tool_provider"]
-expect_message = "self was attempted as a discovery target"
 
 [[control]]
 id = "harness-delete-idempotent-durable-repeat"
@@ -9149,19 +8992,6 @@ expect_red = ["read_surface::tests::arguments_preserve_json_source_and_bound_byt
 select = "expected"
 
 [[control]]
-id = "harness-read-is-owner-only"
-guards = "Another authenticated management caller cannot read or status the owner's session; refusal equals unknown session"
-file = "crates/thalamus-harness-module/src/opencode.rs"
-old = "let read_slot = self.slot(caller).await;"
-new = 'let read_slot = self.slot("read-owner").await; // NON-VACUITY BREAK: use another caller slot'
-test_file = "crates/thalamus-harness-module/tests/core_wire_vectors.rs"
-runner = "cargo"
-package = "thalamus-harness-module"
-target = "--test core_wire_vectors"
-expect_red = ["another_caller_cannot_read_or_status_a_session"]
-select = "expected"
-
-[[control]]
 id = "harness-read-unhonourable-cursor-resets"
 guards = "An invalid, foreign or edited-history cursor resets to the beginning instead of silently skipping rows"
 file = "crates/thalamus-harness/src/read_surface.rs"
@@ -9174,19 +9004,6 @@ runner = "cargo"
 package = "thalamus-harness"
 target = "--lib"
 expect_red = ["read_surface::tests::unhonourable_cursor_resets_instead_of_skipping"]
-select = "expected"
-
-[[control]]
-id = "harness-core-identity-excludes-epoch"
-guards = "Scope epoch rotation preserves the same principal/owner/ref worker slot."
-file = "crates/thalamus-harness-module/src/management.rs"
-old = 'let scope = serde_json::json!({"owner":scope["owner"],"ref":scope["ref"]});'
-new = 'let scope = serde_json::json!({"owner":scope["owner"],"ref":scope["ref"],"scope_epoch":scope["scope_epoch"]}); // NON-VACUITY BREAK'
-test_file = "crates/thalamus-harness-module/src/core_open_tests.rs"
-runner = "cargo"
-package = "thalamus-harness-module"
-target = "--lib"
-expect_red = ["opencode::tests::core_open::epoch_rotation_keeps_the_owned_worker"]
 select = "expected"
 
 [[control]]
@@ -9243,19 +9060,6 @@ expect_red = ["opencode::tests::core_open::allowed_roots_reject_outside_and_syml
 select = "expected"
 
 [[control]]
-id = "harness-core-owner-delete-no-borrowed-principal"
-guards = "Unscoped retention deletion must match the stored owner principal."
-file = "crates/thalamus-harness-module/src/opencode/delete.rs"
-old = 'owner.filter(|owner| authorized(owner, caller, principal))'
-new = 'owner.filter(|_owner| true) /* NON-VACUITY BREAK */'
-test_file = "crates/thalamus-harness-module/src/core_open_tests.rs"
-runner = "cargo"
-package = "thalamus-harness-module"
-target = "--lib"
-expect_red = ["opencode::tests::core_open::only_stored_principal_can_delete_over_an_unscoped_route"]
-select = "expected"
-
-[[control]]
 id = "harness-core-permissions-deny-cannot-allow"
 guards = "Native deny fragments containing allow or ask are refused before launch."
 file = "crates/thalamus-harness-module/src/opencode/open.rs"
@@ -9287,17 +9091,16 @@ select = "expected"
 
 [[control]]
 id = "harness-core-open-reference-survives-replay"
-guards = "An open-id retry replays the admitted session-events reference unchanged with its applied bootstrap flags."
+guards = "An open-id retry replays the recorded launch reply unchanged."
 file = "crates/thalamus-harness-module/src/opencode/open.rs"
-old = 'return Ok(row.metadata.reply);'
-new = '''row.metadata.reply["session_ref"] = json!("different-reference"); // NON-VACUITY BREAK
-                return Ok(row.metadata.reply);'''
-test_file = "crates/thalamus-harness-module/tests/core_wire_vectors.rs"
+old = "return Ok(row.metadata.reply);"
+new = "row.metadata.reply[\"session\"] = json!(\"different-session\"); // NON-VACUITY BREAK\n            return Ok(row.metadata.reply);"
+test_file = "crates/thalamus-harness-module/src/core_open_tests.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
-target = "--test core_wire_vectors"
-expect_red = ["core_open_bootstrap_retry_and_host_lost_vectors"]
+target = "--lib"
 select = "expected"
+expect_red = ["opencode::tests::core_open::open_retry_does_not_start_a_second_host"]
 
 [[control]]
 id = "harness-core-pre-admission-crash-is-not-success"
@@ -9305,47 +9108,12 @@ guards = "A reservation without a native session cannot replay success or claim 
 file = "crates/thalamus-harness-module/src/opencode/open.rs"
 old = 'reply: json!({"ok":false,"error":"host_lost","session":{"id":id},"ended":"host_lost"}),'
 new = 'reply: json!({"ok":true,"error":"host_lost","session":{"id":id},"ended":"host_lost"}), // NON-VACUITY BREAK'
-test_file = "crates/thalamus-harness-module/tests/core_wire_vectors.rs"
-runner = "cargo"
-package = "thalamus-harness-module"
-target = "--test core_wire_vectors"
-expect_red = ["pre_admission_module_crash_replays_failed_host_lost_vector"]
-select = "expected"
-
-[[control]]
-id = "harness-native-discovery-uses-entry-preset"
-guards = "A capability published only in an entry's preset is discoverable for that entry"
-file = "crates/thalamus-harness-module/src/native_tools.rs"
-old = '''module_id,
-                        &scope,
-                        catalog_request(selection),
-                        &mut catalog_cache,'''
-new = '''module_id,
-                        &scope,
-                        CatalogRequest::default(), // NON-VACUITY BREAK
-                        &mut catalog_cache,'''
-test_file = "crates/thalamus-harness-module/src/native_tools/tests.rs"
+test_file = "crates/thalamus-harness-module/src/core_open_tests.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
 target = "--lib"
 select = "expected"
-expect_red = ["native_tools::tests::native_discovery_resolves_tags_from_each_entry_preset_and_caches_equal_requests"]
-expect_message = "worker-only capability was not discovered"
-
-
-[[control]]
-id = "harness-pi-rejects-native-tools"
-guards = "A nonempty native-tools selection is refused for Pi instead of succeeding with an empty catalog"
-file = "crates/thalamus-harness-module/src/management.rs"
-old = "if self.harness == OpenHarness::Pi && !self.native_tools.is_empty() {"
-new = "if false { // NON-VACUITY BREAK: allow Pi native tools"
-test_file = "crates/thalamus-harness-module/src/opencode_tests.rs"
-runner = "cargo"
-package = "thalamus-harness-module"
-target = "--lib"
-select = "expected"
-expect_red = ["opencode::tests::pi_native_tools_refuse_before_empty_adapter_catalog"]
-expect_message = "Pi accepted native selection and replied with an empty catalog"
+expect_red = ["opencode::tests::core_open::a_crash_before_admission_replays_a_lost_host_not_success"]
 
 [[control]]
 id = "runner-tags-high-water-persisted"
@@ -9541,19 +9309,6 @@ package = "thalamus-harness-module"
 target = "--lib"
 expect_red = ["runner::tests::subscribe_replays_from_start_and_a_cursor_survives_a_module_restart"]
 expect_message = "a cursor from before the restart lost its continuation"
-
-[[control]]
-id = "harness-native-named-module-uses-discovery"
-guards = "A native-tool entry that names its module is fetched from exactly that module, never resolved by capability discovery"
-file = "crates/thalamus-harness-module/src/native_tools.rs"
-old = "if let Some(module_id) = &selection.module_id {"
-new = "if let Some(module_id) = None::<&String>.or(selection.module_id.as_ref().filter(|_| false)) { // NON-VACUITY BREAK"
-test_file = "crates/thalamus-harness-module/src/native_tools/tests.rs"
-runner = "cargo"
-package = "thalamus-harness-module"
-target = "--lib"
-expect_red = ["native_tools::tests::native_named_module_selection_registers_that_module_even_when_a_tag_is_shared"]
-expect_message = "a named module was resolved through discovery"
 
 [[control]]
 id = "harness-runner-subscribe-polls-while-idle"

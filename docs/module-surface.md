@@ -199,38 +199,20 @@ in `crates/thalamus-harness-module/tests/cli.rs`.
 ### 3.2 Configuration
 
 The module reads a JSON file named by `THALAMUS_HARNESS_CONFIG`. Top-level keys:
-`executable` and `plugin` (OpenCode 1), `opencode2` (`executable`, `plugin`,
-`providers`), `pi`, `claude_code`, `providers`, `mc_ui` (`enabled`, optional
-`connection_file`) and `native_tools`. Without a `pi` or `claude_code` section that host has no adapter,
-and opening a session on it returns `no_adapter`. The `claude_code` section:
-
-```json
-{
-  "claude_code": {
-    "executable": "/absolute/path/to/claude",
-    "mod_dir": "/absolute/path/to/claude-plugin/thalamus",
-    "gateway_url": "http://127.0.0.1:8378",
-    "gateway_registration": true,
-    "model": "<model id>"
-  }
-}
-```
-
-`gateway_registration` defaults to `false`. The gateway also needs
-`AIPROXY_UPSTREAM_CREDENTIALS=1` before it supplies credentials.
+`executable` and `plugin` (OpenCode 1, both required), `allowed_roots`,
+`session_events`, `providers`, `opencode_rows`, `mc_ui` (`enabled`, optional
+`connection_file`) and `native_tools`. Any other key is refused by name.
 
 ### 3.3 Management operations
 
 | Operation | Kind |
 |---|---|
-| `harness.describe` | query |
-| `harness.open` | mutate |
-| `harness.deliver` | mutate |
-| `harness.interrupt` | mutate |
-| `harness.close` | mutate |
+| `events_get` | query |
+| `harness.delete` | mutate |
 
-The request and reply bytes, the `harness.open` refusals and the `harness.describe`
-session entries are pinned in [harness core wire vectors](harness-core-wire-vectors.md).
+The `llm-runner/v1` role ops are served on session-bound routes beside these; see
+[the harness module as an llm-runner](harness-llm-runner.md), which also defines the
+`harness.delete` extension. Any other method is refused as `invalid_request`.
 Delivery receipts are defined in the [delivery receipt contract](delivery-receipt-contract.md).
 The module also serves the `agent-data/v1` internal service to Entorhinal only;
 see [agent data](agent-data.md).

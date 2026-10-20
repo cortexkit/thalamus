@@ -784,7 +784,7 @@ async fn a_plan_is_fetched_from_its_providers_and_frozen() {
         launch
             .selections
             .iter()
-            .map(|s| s.module_id.clone().unwrap())
+            .map(|s| s.module_id.clone())
             .collect::<Vec<_>>(),
         ["aft", "prefrontal-core"]
     );
@@ -1035,9 +1035,6 @@ async fn real_opencode1_llm_runner_session() {
     let config = crate::opencode::Config {
         allowed_roots: vec![root.clone()],
         session_events: false,
-        opencode2: None,
-        pi: None,
-        claude_code: None,
         executable,
         plugin: repo.join("opencode-plugin/thalamus/index.mjs"),
         providers: json!({"model":"probe/probe","enabled_providers":["probe"],"provider":{"probe":{"npm":"@ai-sdk/openai-compatible","name":"Loopback probe","options":{"baseURL":format!("http://127.0.0.1:{port}/v1"),"apiKey":"fake"},"models":{"probe":{"name":"Probe","limit":{"context":32768,"output":1024}}}}}}),
@@ -1219,9 +1216,6 @@ async fn the_send_model_variant_reaches_every_opencode_prompt() {
     let config = crate::opencode::Config {
         allowed_roots: vec![root.clone()],
         session_events: false,
-        opencode2: None,
-        pi: None,
-        claude_code: None,
         executable,
         plugin,
         providers: json!({}),

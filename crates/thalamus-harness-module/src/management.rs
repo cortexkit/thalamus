@@ -1,54 +1,11 @@
-use crate::{Error, MODULE_ID};
+//! The launch settings the runner hands the private-host manager.
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 use thalamus_harness::{contract::*, ledger::*};
 
 pub type SharedLedger = Arc<Mutex<Ledger>>;
 
-#[derive(Debug, Deserialize)]
-#[serde(tag = "method", deny_unknown_fields)]
-pub enum Request {
-    #[serde(rename = "harness.describe")]
-    Describe {},
-    #[serde(rename = "harness.open")]
-    Open { params: OpenParams },
-    #[serde(rename = "harness.close")]
-    Close { params: SessionParams },
-    #[serde(rename = "harness.read")]
-    Read { params: ReadParams },
-    #[serde(rename = "harness.status")]
-    Status { params: SessionParams },
-    #[serde(rename = "harness.delete")]
-    Delete { params: SessionParams },
-    #[serde(rename = "harness.interrupt")]
-    Interrupt { params: SessionParams },
-    #[serde(rename = "harness.deliver")]
-    Deliver { params: DeliveryParams },
-}
-
-/// Harnesses `harness.open` can name. OpenCode's major version is a host fact the module
-/// reports, not a separate id, so both majors open as `opencode`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OpenHarness {
-    #[default]
-    Opencode,
-    Pi,
-    #[serde(rename = "claude-code")]
-    ClaudeCode,
-}
-impl OpenHarness {
-    pub fn identity(self) -> HarnessIdentity {
-        match self {
-            Self::Opencode => HarnessIdentity::Opencode,
-            Self::Pi => HarnessIdentity::Pi,
-            Self::ClaudeCode => HarnessIdentity::ClaudeCode,
-        }
-    }
-}
-
-/// The model a new session starts with. Fields are in alphabetical order so this struct
-/// serializes to the same bytes inside the describe reply, whose object keys are sorted.
+/// The model a new session starts with.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct OpenModel {
@@ -56,32 +13,27 @@ pub struct OpenModel {
     pub provider: String,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+/// One private-host launch as the runner asks the manager for it. It is serialized only
+/// to compute the launch digest that guards the manager's open idempotency key.
+#[derive(Debug, Serialize)]
 pub struct OpenParams {
-    pub harness: OpenHarness,
-    /// Optional only while decoding, so that a missing root gets a named refusal from
-    /// `check` instead of an anonymous decode error.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub project_root: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_root: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<OpenModel>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub native_id: Option<NativeSessionId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub scope: Option<SessionScope>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub native_tools: Vec<crate::native_tools::Selection>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub open_id: Option<uuid::Uuid>,
+    pub open_id: uuid::Uuid,
     #[serde(flatten)]
     pub bootstrap: Bootstrap,
-    /// The OpenCode 1 model variant every prompt carries. Never on the `harness.open`
-    /// wire, whose `model` stays `{id, provider}`: only the module's `llm-runner/v1`
-    /// admission sets it, from the first send's `model.variant`.
+    /// The OpenCode 1 model variant every prompt carries, from the first send's
+    /// `model.variant`.
     #[serde(skip)]
     pub model_variant: Option<String>,
-    /// Internal runner binding; the management wire cannot opt into runner authority.
+    /// The runner session this host serves.
     #[serde(skip)]
     pub runner_session_ref: Option<String>,
 }
@@ -169,18 +121,6 @@ impl Permissions {
     }
 }
 
-impl Bootstrap {
-    pub fn applied(&self) -> serde_json::Value {
-        serde_json::json!({"system":self.system.is_some(),"agent":self.agent.is_some(),"permissions":self.permissions.is_some(),"disabled_builtins":self.disabled_builtins.is_some()})
-    }
-}
-
-/// Epochs authorize routes, but do not give a worker a new ownership identity.
-pub(crate) fn caller_identity(scope: &serde_json::Value, principal: &serde_json::Value) -> String {
-    let scope = serde_json::json!({"owner":scope["owner"],"ref":scope["ref"]});
-    serde_json::json!({"principal":principal,"scope":scope}).to_string()
-}
-
 /// The source of an already-open session's project root.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -189,22 +129,18 @@ pub enum RootSource {
     OpenSession,
 }
 
-/// Named `harness.open` refusals, sent as `{"ok":false,"error":<name>}`.
+/// Named launch refusals, sent as `{"ok":false,"error":<name>}`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpenRefusal {
-    ProjectRootMissing,
     ProjectRootRelative,
     ModelInvalid,
-    NativeToolsUnsupportedHarness,
     ProjectRootMismatch(RootSource),
 }
 impl OpenRefusal {
     pub fn reply(self) -> serde_json::Value {
         let error = match self {
-            Self::ProjectRootMissing => "project_root_missing",
             Self::ProjectRootRelative => "project_root_relative",
             Self::ModelInvalid => "model_invalid",
-            Self::NativeToolsUnsupportedHarness => "native_tools_unsupported_harness",
             Self::ProjectRootMismatch(source) => {
                 return serde_json::json!({"ok":false,"error":"project_root_mismatch","differs_from":source})
             }
@@ -215,15 +151,8 @@ impl OpenRefusal {
 
 impl OpenParams {
     /// Validate what the module can judge without a host, and return the project root.
-    /// A JSON string is always UTF-8 once decoded: a non-UTF-8 root (raw invalid bytes or
-    /// a lone surrogate escape) never reaches this point, because the request decoder
-    /// refuses the whole frame as `invalid_request`.
     pub fn check(&self) -> Result<std::path::PathBuf, OpenRefusal> {
-        let root = self
-            .project_root
-            .as_deref()
-            .ok_or(OpenRefusal::ProjectRootMissing)?;
-        if !std::path::Path::new(root).is_absolute() {
+        if !std::path::Path::new(&self.project_root).is_absolute() {
             return Err(OpenRefusal::ProjectRootRelative);
         }
         if self
@@ -233,50 +162,17 @@ impl OpenParams {
         {
             return Err(OpenRefusal::ModelInvalid);
         }
-        if self.harness == OpenHarness::Pi && !self.native_tools.is_empty() {
-            return Err(OpenRefusal::NativeToolsUnsupportedHarness);
-        }
-        Ok(root.into())
+        Ok(self.project_root.clone().into())
     }
 }
 
-/// One admitted session as `harness.describe` reports it under `sessions`. Fields are in
-/// alphabetical order so serializing this struct gives the same bytes as the describe
-/// reply, whose object keys are sorted. Core reads `turn_end_quality` here: `weak` means it
-/// keeps its own quiet-period heuristics for this session, `strong` means it may drop them.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct SessionDescription {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ended: Option<String>,
-    pub harness: HarnessIdentity,
-    pub lane: String,
-    pub model: Option<OpenModel>,
-    pub native_id: NativeSessionId,
-    pub native_tools: Vec<crate::native_tools::Registration>,
-    pub project_root: Option<String>,
-    pub session: SessionId,
-    pub turn_end_quality: Quality,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub unreachable: Vec<String>,
-    pub version: String,
-}
-
+/// The manager's answer to a successful launch: the session and the native tools the
+/// host registered.
 pub fn open_reply(
     session: SessionHandle,
     native_tools: Vec<crate::native_tools::Registration>,
-    disabled: bool,
-    unreachable: Vec<String>,
-    session_ref: &str,
 ) -> serde_json::Value {
-    let mut reply = serde_json::json!({"ok":true,"session":session,"session_ref":session_ref,"native_tools":native_tools,"applied":Bootstrap::default().applied()});
-    if disabled {
-        reply["native_tools_disabled"] = serde_json::json!(true);
-    }
-    if !unreachable.is_empty() {
-        reply["unreachable"] = serde_json::json!(unreachable);
-    }
-    reply
+    serde_json::json!({"ok":true,"session":session,"native_tools":native_tools})
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -298,8 +194,8 @@ fn scope_owner<'de, D: serde::Deserializer<'de>>(
     {
         owner = serde_json::json!({"kind":"reserved","module_id":module});
     }
-    // Accept reserved:<module> on the management wire, then use SUBC's owner
-    // decoder to reject a direct local client's non-module identity.
+    // Accept the short reserved:<module> spelling as well as the object form, then use
+    // SUBC's owner decoder to reject a direct local client's non-module identity.
     let selector: subc_protocol::scope::ScopeSelector = serde_json::from_value(
         serde_json::json!({"owner":owner,"ref":"decode-owner","scope_epoch":1}),
     )
@@ -319,191 +215,4 @@ impl SessionScope {
         // not grant a provider the old epoch's delivery authority.
         ScopeId(serde_json::to_string(self).expect("scope is JSON"))
     }
-}
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SessionParams {
-    pub session: SessionId,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct ReadParams {
-    pub session: SessionId,
-    pub cursor: Option<String>,
-    pub limit: usize,
-}
-
-// Reject unknown delivery RPC fields here. The ledger's DeliveryRequest also
-// deserializes older persisted receipts, so wire-only strictness stays in this DTO.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DeliveryParams {
-    delivery_id: DeliveryId,
-    session: SessionId,
-    class: DeliveryClass,
-    origin: DeliveryOrigin,
-    text: String,
-    caller: DeliveryCaller,
-    hold_limit: Option<HoldLimit>,
-}
-impl From<DeliveryParams> for DeliveryRequest {
-    fn from(p: DeliveryParams) -> Self {
-        Self {
-            delivery_id: p.delivery_id,
-            session: p.session,
-            class: p.class,
-            origin: p.origin,
-            text: p.text,
-            caller: p.caller,
-            hold_limit: p.hold_limit,
-        }
-    }
-}
-
-#[derive(Debug, Serialize)]
-pub struct DeliverRefusal {
-    pub ok: bool,
-    pub error: DeliverError,
-    pub receipt: Receipt,
-}
-
-pub fn describe() -> serde_json::Value {
-    serde_json::json!({"module_id":MODULE_ID,"contract_version":1,"operations":["harness.describe","harness.open","harness.deliver","harness.close","harness.delete","harness.interrupt","harness.read","harness.status"],"adapters":crate::opencode::descriptions(),"admitted_adapters":0,"sessions":[]})
-}
-
-pub fn dispatch(request: Request, ledger: &SharedLedger) -> Result<serde_json::Value, Error> {
-    match request {
-        Request::Describe {} => Ok(describe()),
-        Request::Open { params } => Ok(match params.check() {
-            Err(refusal) => refusal.reply(),
-            Ok(_) => serde_json::json!({"ok":false,"error":"no_adapter"}),
-        }),
-        Request::Close { .. }
-        | Request::Delete { .. }
-        | Request::Interrupt { .. }
-        | Request::Read { .. }
-        | Request::Status { .. } => Ok(serde_json::json!({"ok":false,"error":"no_adapter"})),
-        Request::Deliver { params } => {
-            let mut ledger = ledger.lock().map_err(|_| "ledger mutex poisoned")?;
-            let request = DeliveryRequest::from(params);
-            let id = request.delivery_id.clone();
-            let admission = ledger.accept(request, crate::now())?;
-            // Acceptance is durable before refusal. A duplicate of an accepted row
-            // after a crash can finish this transition without pretending a host ran.
-            let receipt = if matches!(admission.receipt.state, ReceiptState::Accepted) {
-                ledger.transition(
-                    &id,
-                    ReceiptState::NotSent {
-                        reason: NotSentReason::AdapterRefused {
-                            refusal: DeliverError::NoAdapter,
-                        },
-                    },
-                    crate::now(),
-                )?
-            } else {
-                admission.receipt
-            };
-            Ok(serde_json::to_value(DeliverRefusal {
-                ok: false,
-                error: DeliverError::NoAdapter,
-                receipt,
-            })?)
-        }
-    }
-}
-
-pub async fn dispatch_live(
-    request: Request,
-    caller: Option<&str>,
-    manager: &crate::opencode::Manager,
-) -> Result<serde_json::Value, Error> {
-    dispatch_live_as(request, caller, None, manager).await
-}
-
-/// `dispatch_live` with the daemon-stamped principal of the caller's route, which the
-/// user-session operations check. Without a principal they refuse the caller.
-pub async fn dispatch_live_as(
-    request: Request,
-    caller: Option<&str>,
-    principal: Option<&subc_protocol::Principal>,
-    manager: &crate::opencode::Manager,
-) -> Result<serde_json::Value, Error> {
-    dispatch_live_scoped(request, caller, principal, manager, None).await
-}
-pub(crate) async fn dispatch_live_scoped(
-    request: Request,
-    caller: Option<&str>,
-    principal: Option<&subc_protocol::Principal>,
-    manager: &crate::opencode::Manager,
-    event_stamp: Option<&subc_protocol::scope::ScopeStamp>,
-) -> Result<serde_json::Value, Error> {
-    let Some(caller) = caller else {
-        return Ok(serde_json::json!({"ok":false,"error":"not_admitted"}));
-    };
-    match request {
-        Request::Describe {} => {
-            let mut description = describe();
-            description["sessions"] = serde_json::to_value(manager.sessions().await)?;
-            Ok(description)
-        }
-        Request::Open { params } => manager.open_managed(caller, &params, event_stamp).await,
-        Request::Deliver { params } => {
-            if let Some(holder) = manager.moving(caller, &params.session).await? {
-                return Ok(
-                    serde_json::json!({"ok":false,"error":"session_moving","holder":holder}),
-                );
-            }
-            match manager.deliver(caller, params.into()).await {
-                Ok(receipt) => Ok(serde_json::json!({"ok":true,"receipt":receipt})),
-                Err(error) => Ok(serde_json::json!({"ok":false,"error":error})),
-            }
-        }
-        Request::Close { params } => match manager.close(caller, &params.session).await {
-            Ok(()) => Ok(serde_json::json!({"ok":true})),
-            Err(error) => Ok(serde_json::json!({"ok":false,"error":error})),
-        },
-        Request::Read { params } => match manager
-            .read(
-                caller,
-                &params.session,
-                params.cursor.as_deref(),
-                params.limit,
-            )
-            .await
-        {
-            Ok(page) => Ok(read_reply(page)?),
-            Err(error) => Ok(serde_json::json!({"ok":false,"error":error})),
-        },
-        Request::Status { params } => match manager.status(caller, &params.session).await {
-            Ok(status) => Ok(status),
-            Err(error) => Ok(serde_json::json!({"ok":false,"error":error})),
-        },
-        Request::Delete { params } => {
-            Ok(manager.delete_as(caller, principal, &params.session).await)
-        }
-        Request::Interrupt { params } => match manager.interrupt(caller, &params.session).await {
-            Ok(()) => Ok(serde_json::json!({"ok":true})),
-            Err(error) => Ok(serde_json::json!({"ok":false,"error":error})),
-        },
-    }
-}
-
-pub fn read_reply(
-    page: thalamus_harness::read_surface::Page,
-) -> Result<serde_json::Value, serde_json::Error> {
-    let mut reply = serde_json::to_value(page)?;
-    reply["ok"] = true.into();
-    Ok(reply)
-}
-pub fn status_reply(
-    session: &SessionId,
-    session_ref: &str,
-    status: thalamus_harness::read_surface::Status,
-) -> Result<serde_json::Value, serde_json::Error> {
-    let mut reply = serde_json::to_value(status)?;
-    reply["ok"] = true.into();
-    reply["session"] = serde_json::to_value(session)?;
-    reply["session_ref"] = session_ref.into();
-    Ok(reply)
 }

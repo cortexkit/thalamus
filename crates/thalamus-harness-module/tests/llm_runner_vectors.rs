@@ -185,7 +185,7 @@ async fn core_first_sends_admit_through_session_send() {
             launch
                 .selections
                 .iter()
-                .map(|s| s.module_id.clone().unwrap())
+                .map(|s| s.module_id.clone())
                 .collect::<Vec<_>>(),
             providers
         );

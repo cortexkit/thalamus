@@ -1,13 +1,12 @@
-//! Register Claude Code launches with the gateway using the daemon-issued harness
-//! identity and launch nonce. Claude Code's dummy API key cannot authorize these RPCs.
+//! Call the gateway's management surface as the daemon-attested harness module, using
+//! the daemon-issued harness identity and launch nonce. The gateway's real-daemon tests
+//! and the Codex conformance bridge use it to drive the gateway's `instance.*`
+//! registration ops.
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use subc_client_rs::{CallOptions, ConsumerIdentity, ConsumerOptions, SubcConsumer};
 use subc_protocol::{BindIdentity, RouteTarget};
-
-pub const LIFETIME_MS: u64 = 120_000;
-pub const RENEW_INTERVAL: Duration = Duration::from_secs(30);
 
 #[async_trait]
 pub trait GatewayClient: Send + Sync {
@@ -23,14 +22,6 @@ pub struct LiveGateway {
     consumer: tokio::sync::Mutex<Option<Arc<SubcConsumer>>>,
 }
 impl LiveGateway {
-    pub fn from_process(root: PathBuf) -> Result<Self, crate::Error> {
-        let crate::cli::Command::Run(connection_file) =
-            crate::cli::parse(std::env::args_os().skip(1))?
-        else {
-            return Err("gateway registration requires supervised launch".into());
-        };
-        Self::from_environment(connection_file, root)
-    }
     pub fn from_environment(connection_file: PathBuf, root: PathBuf) -> Result<Self, crate::Error> {
         let module_id = std::env::var("SUBC_MODULE_ID")?;
         if module_id != crate::MODULE_ID {
@@ -80,57 +71,5 @@ impl GatewayClient for LiveGateway {
             .map_err(|_| GatewayError)?;
         let value: Value = serde_json::from_slice(&reply).map_err(|_| GatewayError)?;
         value.get("result").cloned().ok_or(GatewayError)
-    }
-}
-
-/// Keep the launch's bearer token in memory, never in a registration journal or
-/// diagnostic. Omitting Debug prevents accidental printing of its private fields.
-pub struct Launch {
-    client: Arc<dyn GatewayClient>,
-    token: String,
-    session: String,
-}
-impl Launch {
-    pub async fn register(
-        client: Arc<dyn GatewayClient>,
-        token: String,
-        session: String,
-        model: &str,
-    ) -> Result<Arc<Self>, GatewayError> {
-        let launch = Arc::new(Self {
-            client,
-            token,
-            session,
-        });
-        let mut params = launch.identity();
-        params["credential_source"] = json!("claustrum");
-        params["provider"] = json!("anthropic");
-        params["harness"] = json!("claude-code");
-        params["model"] = json!(model);
-        params["lifetime_ms"] = json!(LIFETIME_MS);
-        launch.invoke("instance.register", params).await?;
-        Ok(launch)
-    }
-    fn identity(&self) -> Value {
-        json!({"instance_token":self.token,"native_session_id":self.session})
-    }
-    async fn invoke(&self, op: &str, params: Value) -> Result<(), GatewayError> {
-        tokio::time::timeout(Duration::from_secs(20), self.client.call(op, params))
-            .await
-            .map_err(|_| GatewayError)??;
-        Ok(())
-    }
-    pub async fn admission(&self, admitted: bool) -> Result<(), GatewayError> {
-        let mut params = self.identity();
-        params["status"] = json!(if admitted { "admitted" } else { "refused" });
-        self.invoke("instance.admission", params).await
-    }
-    pub async fn renew(&self) -> Result<(), GatewayError> {
-        let mut params = self.identity();
-        params["lifetime_ms"] = json!(LIFETIME_MS);
-        self.invoke("instance.renew", params).await
-    }
-    pub async fn unregister(&self) -> Result<(), GatewayError> {
-        self.invoke("instance.unregister", self.identity()).await
     }
 }

@@ -1,4 +1,3 @@
-use super::delete;
 use super::*;
 #[path = "core_open_tests.rs"]
 mod core_open;
@@ -96,9 +95,6 @@ fn fake_config(root: &std::path::Path, bridge: bool) -> Config {
     Config {
         allowed_roots: vec![root.to_owned()],
         session_events: false,
-        opencode2: None,
-        pi: None,
-        claude_code: None,
         executable,
         plugin,
         providers: json!({}),
@@ -225,7 +221,7 @@ async fn configured_module_without_sessions_reports_healthy() {
         json!({"executable":config.executable,"plugin":config.plugin}).to_string(),
     )
     .unwrap();
-    let manager = Managed(Some(
+    let _manager = Managed(Some(
         crate::wire::configure_opencode(
             Config::from_path(path),
             root.0.clone(),
@@ -236,7 +232,6 @@ async fn configured_module_without_sessions_reports_healthy() {
         )
         .expect("valid configuration did not initialize the adapter"),
     ));
-    assert_eq!(manager.admitted_count().await, 0);
     assert!(
         !root.0.join("hosts").exists(),
         "idle configuration spawned a host"
@@ -319,7 +314,7 @@ async fn failed_host_start_does_not_report_a_failed_bridge_handshake() {
         .unwrap(),
     );
     assert_eq!(
-        manager.open("caller", None).await,
+        open_plain(&manager, "caller", None).await,
         Err(Refusal::HostUnavailable)
     );
     let (status, _, metrics) = health.report();
@@ -355,6 +350,23 @@ fn request(
         caller: DeliveryCaller::Core,
         hold_limit: None,
     }
+}
+/// Open a host for `caller` with no project root, model or native tools, as the oldest
+/// in-process callers did.
+async fn open_plain(
+    manager: &Manager,
+    caller: &str,
+    native: Option<&NativeSessionId>,
+) -> Result<SessionHandle, Refusal> {
+    manager
+        .open_session(
+            caller,
+            OpenOptions {
+                native,
+                ..OpenOptions::default()
+            },
+        )
+        .await
 }
 async fn receipts(manager: &Manager, session: &SessionHandle, ledger: &SharedLedger) {
     for (id, class, origin) in [
@@ -468,26 +480,22 @@ async fn fake_host_bridge_runner_and_outbox_run_end_to_end() {
         )
         .unwrap(),
     );
-    let session = manager
-        .open("caller", None)
+    let session = open_plain(&manager, "caller", None)
         .await
         .unwrap_or_else(|error| panic!("open {error:?}: {:?}", health.report()));
-    assert_eq!(manager.open("caller", None).await.unwrap(), session);
+    assert_eq!(open_plain(&manager, "caller", None).await.unwrap(), session);
     assert_eq!(
-        manager
-            .open("caller", Some(&session.native_id))
+        open_plain(&manager, "caller", Some(&session.native_id))
             .await
             .unwrap(),
         session
     );
     assert_eq!(
-        manager
-            .open("caller", Some(&NativeSessionId("other".into())))
-            .await,
+        open_plain(&manager, "caller", Some(&NativeSessionId("other".into()))).await,
         Err(Refusal::ResumeUnsupported)
     );
     assert_eq!(
-        manager.open("new-scope", Some(&session.native_id)).await,
+        open_plain(&manager, "new-scope", Some(&session.native_id)).await,
         Err(Refusal::ResumeUnsupported)
     );
     receipts(&manager, &session, &ledger).await;
@@ -542,7 +550,7 @@ async fn fake_host_bridge_runner_and_outbox_run_end_to_end() {
         3
     );
     manager.interrupt("caller", &session.id).await.unwrap();
-    manager.close("caller", &session.id).await.unwrap();
+    assert_eq!(manager.delete("caller", &session.id).await["ok"], true);
     assert!(manager
         .deliver(
             "caller",
@@ -576,7 +584,7 @@ async fn missing_plugin_never_admits_or_dispatches_a_session() {
         .unwrap(),
     );
     assert_eq!(
-        manager.open("caller", None).await,
+        open_plain(&manager, "caller", None).await,
         Err(Refusal::NotAdmitted)
     );
     assert!(ledger
@@ -656,9 +664,6 @@ fn real_config(executable: PathBuf, plugin: PathBuf, port: u16) -> Config {
     Config {
         allowed_roots: vec![std::env::temp_dir()],
         session_events: false,
-        opencode2: None,
-        pi: None,
-        claude_code: None,
         executable,
         plugin,
         providers: json!({"model":"probe/probe","enabled_providers":["probe"],"provider":{"probe":{"npm":"@ai-sdk/openai-compatible","name":"Loopback probe","options":{"baseURL":format!("http://127.0.0.1:{port}/v1"),"apiKey":"fake"},"models":{"probe":{"name":"Probe","limit":{"context":32768,"output":1024}}}}}}),
@@ -666,353 +671,6 @@ fn real_config(executable: PathBuf, plugin: PathBuf, port: u16) -> Config {
         mc_ui: Default::default(),
     }
 }
-struct TieClock(std::sync::atomic::AtomicU64);
-impl runner::Clock for TieClock {
-    fn now(&self) -> Timestamp {
-        let fixed = self.0.load(std::sync::atomic::Ordering::SeqCst);
-        if fixed == 0 {
-            crate::now()
-        } else {
-            Timestamp(fixed)
-        }
-    }
-}
-#[tokio::test]
-#[ignore = "requires THALAMUS_OPENCODE_BIN; private real-host bridge/runner proof with the quota-free Mock provider"]
-async fn real_opencode_bridge_delivery_and_tied_history_order() {
-    let executable = PathBuf::from(
-        std::env::var_os("THALAMUS_OPENCODE_BIN")
-            .expect("set THALAMUS_OPENCODE_BIN to the installed OpenCode"),
-    );
-    let operator = || {
-        Command::new("lsof")
-            .args(["-nP", "-iTCP:9999", "-sTCP:LISTEN"])
-            .output()
-            .unwrap()
-            .stdout
-    };
-    let before = operator();
-    let root = Scratch(scratch::scratch("real-opencode-wiring"));
-    let (_store, ledger) = open(&root.0.join("ledger.db"));
-    let (_provider, port) = provider();
-    let plugin =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../opencode-plugin/thalamus/index.mjs");
-    let core = Arc::new(Core(std::sync::Mutex::new(vec![])));
-    let health = Arc::new(Health::default());
-    let clock = Arc::new(TieClock(std::sync::atomic::AtomicU64::new(0)));
-    let mut instance = Manager::new(
-        real_config(executable.clone(), plugin, port),
-        root.0.clone(),
-        ledger.clone(),
-        core.clone(),
-        health.clone(),
-    )
-    .unwrap();
-    instance.clock = clock.clone();
-    let manager = Managed::new(instance);
-    let session = manager
-        .open("caller", None)
-        .await
-        .unwrap_or_else(|error| panic!("open {error:?}: {:?}", health.report()));
-    receipts(&manager, &session, &ledger).await;
-    assert!(
-        provider_requests(port).await >= 2,
-        "positive delivery never reached Mock"
-    );
-    let pending = ledger.lock().unwrap().pending_callbacks().unwrap().len();
-    assert_eq!(
-        core_client::drain_once(&ledger, core.as_ref(), &health)
-            .await
-            .unwrap(),
-        pending
-    );
-    let landed_callbacks: Vec<Callback> = core
-        .0
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|(op, _)| op == RECEIPT_OP)
-        .map(|(_, body)| serde_json::from_slice::<Callback>(body).unwrap())
-        .filter(|callback| {
-            matches!(
-                callback.receipt.state,
-                ReceiptState::Landed {
-                    evidence: LandedEvidence::HostHistory { .. },
-                    ..
-                }
-            )
-        })
-        .collect();
-    assert_eq!(
-        landed_callbacks.len(),
-        3,
-        "core did not receive all history-backed landing receipts"
-    );
-    let slot = manager.slot("caller").await;
-    let guard = slot.lock().await;
-    let live = guard.as_ref().unwrap();
-    let history = live.runner.history(&session).await.unwrap();
-    let receipt = ledger
-        .lock()
-        .unwrap()
-        .record(&DeliveryId("NOTICE".into()))
-        .unwrap()
-        .unwrap();
-    let delivered = &receipt.host_metadata.unwrap().message_id.0;
-    let delivered_index = history
-        .iter()
-        .position(|row| row["info"]["id"] == *delivered)
-        .unwrap();
-    assert_eq!(
-        delivered_index + 1,
-        history.len(),
-        "delivery did not append after preceding host messages"
-    );
-    // Only the disposable host database is changed. Equal stored timestamps force the real
-    // host's secondary ordering, rather than relying on two HTTP writes beating the clock.
-    let database = live
-        .host
-        .record()
-        .unwrap()
-        .state_dir
-        .join("data/opencode/opencode.db");
-    assert!(
-        database.is_file(),
-        "private OpenCode database missing: {}",
-        database.display()
-    );
-    let database = rusqlite::Connection::open(&database).unwrap();
-    let tied = crate::now().0;
-    let changed = database.execute("UPDATE message SET time_created=?1, data=json_set(data,'$.time.created',?1) WHERE session_id=?2", rusqlite::params![tied, session.native_id.0]).unwrap();
-    assert_eq!(
-        changed,
-        history.len(),
-        "tie fixture did not reach every stored message"
-    );
-    drop(database);
-    let prior = live.runner.history(&session).await.unwrap();
-    assert!(prior
-        .iter()
-        .all(|row| row["info"]["time"]["created"] == tied));
-    clock.0.store(tied, std::sync::atomic::Ordering::SeqCst);
-    let database_path = live
-        .host
-        .record()
-        .unwrap()
-        .state_dir
-        .join("data/opencode/opencode.db");
-    drop(guard);
-    let receipt = manager
-        .deliver(
-            "caller",
-            request(
-                &session,
-                "TIE_NOTICE",
-                DeliveryClass::Steer,
-                DeliveryOrigin::SystemNotice,
-            ),
-        )
-        .await
-        .unwrap();
-    assert!(matches!(
-        receipt.state,
-        ReceiptState::Landed {
-            evidence: LandedEvidence::HostHistory { .. },
-            ..
-        }
-    ));
-    let tied_delivery = receipt.host_metadata.unwrap().message_id.0;
-    let database = rusqlite::Connection::open(database_path).unwrap();
-    assert_eq!(database.execute("UPDATE message SET time_created=?1, data=json_set(data,'$.time.created',?1) WHERE id=?2", rusqlite::params![tied, tied_delivery]).unwrap(), 1);
-    drop(database);
-    let guard = slot.lock().await;
-    let live = guard.as_ref().unwrap();
-    let tied_history = live.runner.history(&session).await.unwrap();
-    assert!(
-        tied_history
-            .iter()
-            .all(|row| row["info"]["time"]["created"] == tied),
-        "real history timestamps did not tie"
-    );
-    assert_eq!(
-        tied_history.last().unwrap()["info"]["id"],
-        tied_delivery,
-        "tied timestamp reordered delivered message before its handoff predecessors"
-    );
-    for previous in &prior {
-        assert!(
-            tied_history
-                .iter()
-                .position(|row| row["info"]["id"] == previous["info"]["id"])
-                .unwrap()
-                < tied_history.len() - 1
-        );
-    }
-    println!(
-        "REAL_OPENCODE: 3 landed host-history receipts + 1 tie control; {} tied rows preserve handoff order",
-        tied_history.len()
-    );
-    drop(guard);
-    manager.close("caller", &session.id).await.unwrap();
-    manager.shutdown().await;
-    let (_negative_provider, port) = provider();
-    let missing = root.0.join("no-hooks.mjs");
-    fs::write(&missing, "export default async function() { return {} }").unwrap();
-    let negative = Managed::new(
-        Manager::new(
-            real_config(executable, missing, port),
-            root.0.clone(),
-            ledger.clone(),
-            core,
-            Arc::new(Health::default()),
-        )
-        .unwrap(),
-    );
-    assert_eq!(
-        negative.open("caller", None).await,
-        Err(Refusal::NotAdmitted),
-        "missing plugin bypassed outer admission fence"
-    );
-    assert_eq!(
-        provider_requests(port).await,
-        0,
-        "missing plugin reached the fake model provider"
-    );
-    negative.shutdown().await;
-    let mut unreadable = negative.config.clone();
-    unreadable.plugin = root.0.join("absent-plugin.mjs");
-    assert!(Manager::new(
-        unreadable,
-        root.0.clone(),
-        ledger.clone(),
-        negative.core.clone(),
-        Arc::new(Health::default())
-    )
-    .is_err());
-    assert_eq!(provider_requests(port).await, 0);
-    assert_eq!(
-        fs::read_dir(root.0.join("hosts")).unwrap().count(),
-        0,
-        "private hosts were not fully reaped"
-    );
-    assert_eq!(
-        operator(),
-        before,
-        "operator OpenCode listener on port 9999 changed"
-    );
-    println!(
-        "REAL_OPENCODE: missing bridge refused; Mock requests=0; operator port 9999 unchanged"
-    );
-}
-
-#[tokio::test]
-async fn management_routes_open_deliver_interrupt_close_and_fence_epochs() {
-    use subc_protocol::{Flags, Frame, FrameType, Priority};
-    use subc_transport::write_frame;
-    let root = Scratch(scratch::scratch("opencode-management-wiring"));
-    let (_store, ledger) = open(&root.0.join("ledger.db"));
-    let health = Arc::new(Health::default());
-    let managed = Managed::new(
-        Manager::new(
-            fake_config(&root.0, true),
-            root.0.clone(),
-            ledger.clone(),
-            Arc::new(Core(std::sync::Mutex::new(vec![]))),
-            health.clone(),
-        )
-        .unwrap(),
-    );
-    let manager = managed.0.as_ref().unwrap().clone();
-    let (mut daemon, mut reader) = tokio::io::duplex(64 * 1024);
-    let (tx, mut replies) = tokio::sync::mpsc::channel(64);
-    let serve = tokio::spawn(async move {
-        crate::wire::serve_with_manager(&mut reader, &tx, Some(ledger), health, Some(manager)).await
-    });
-    async fn rpc(
-        daemon: &mut tokio::io::DuplexStream,
-        replies: &mut tokio::sync::mpsc::Receiver<Frame>,
-        channel: u16,
-        epoch: u32,
-        corr: u64,
-        body: Value,
-    ) -> Value {
-        let frame = Frame::build(
-            FrameType::Request,
-            Flags::new(false, Priority::Interactive, false),
-            channel,
-            epoch,
-            corr,
-            serde_json::to_vec(&body).unwrap(),
-        )
-        .unwrap();
-        write_frame(daemon, &frame).await.unwrap();
-        let reply = tokio::time::timeout(Duration::from_secs(10), replies.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(reply.header.corr, corr);
-        assert_eq!(
-            reply.header.ty,
-            FrameType::Response,
-            "{}",
-            String::from_utf8_lossy(&reply.body)
-        );
-        serde_json::from_slice(&reply.body).unwrap()
-    }
-    let unbound = rpc(
-        &mut daemon,
-        &mut replies,
-        3,
-        7,
-        1,
-        json!({"method":"harness.open","params":{"harness":"opencode","project_root":root.0}}),
-    )
-    .await;
-    assert_eq!(unbound["result"]["error"], "not_admitted");
-    let bound = rpc(&mut daemon, &mut replies, 0, 0, 2, json!({"op":"route.bind","route_channel":3,"epoch":7,"target":{"kind":"management_surface","module_id":crate::MODULE_ID},"identity":{"project_root":root.0,"harness":"opencode","session":"management"},"principal":{"kind":"direct"},"scope":null})).await;
-    assert_eq!(bound["op"], "route.bind");
-    let opened = rpc(
-        &mut daemon,
-        &mut replies,
-        3,
-        7,
-        3,
-        json!({"method":"harness.open","params":{"harness":"opencode","project_root":root.0}}),
-    )
-    .await;
-    assert_eq!(opened["result"]["ok"], true);
-    let session: SessionHandle =
-        serde_json::from_value(opened["result"]["session"].clone()).unwrap();
-    let stale = rpc(&mut daemon, &mut replies, 3, 6, 4, json!({"method":"harness.deliver","params":request(&session,"STALE",DeliveryClass::Steer,DeliveryOrigin::Person)})).await;
-    assert_eq!(stale["result"]["error"], "not_admitted");
-    let delivered = rpc(&mut daemon, &mut replies, 3, 7, 5, json!({"method":"harness.deliver","params":request(&session,"MANAGEMENT",DeliveryClass::Steer,DeliveryOrigin::Person)})).await;
-    assert_eq!(delivered["result"]["receipt"]["state"]["state"], "landed");
-    let describe = rpc(
-        &mut daemon,
-        &mut replies,
-        3,
-        7,
-        6,
-        json!({"method":"harness.describe"}),
-    )
-    .await;
-    assert_eq!(describe["result"]["admitted_adapters"], 1);
-    for (corr, method) in [(7, "harness.interrupt"), (8, "harness.close")] {
-        let reply = rpc(
-            &mut daemon,
-            &mut replies,
-            3,
-            7,
-            corr,
-            json!({"method":method,"params":{"session":session.id}}),
-        )
-        .await;
-        assert_eq!(reply["result"]["ok"], true);
-    }
-    drop(daemon);
-    assert!(serve.await.unwrap().is_ok());
-}
-
 async fn native_fixture(
     budget_ms: u64,
 ) -> (
@@ -1318,14 +976,15 @@ async fn native_catalog_outage_refuses_open_retryably_before_host_launch() {
     instance.config.native_tools.enabled = true;
     instance.native_provider = Some(owner.clone());
     let manager = Managed::new(instance);
-    let request = serde_json::from_value(json!({"method":"harness.open","params":{"harness":"opencode","project_root":root.0,"native_tools":crate::native_tools::tests::selections(),"scope":{"owner":"reserved:prefrontal-core","ref":"agent-scope","epoch":9}}})).unwrap();
-    let reply = crate::management::dispatch_live(request, Some("caller"), &manager)
-        .await
-        .unwrap();
-    assert_eq!(
-        reply,
-        json!({"ok":false,"error":"native_catalog_unavailable","module_id":"aft","retryable":true})
-    );
+    let reply =
+        open_managed_with(&manager, &root.0, crate::native_tools::tests::selections()).await;
+    // A launch carries its open id, so the refusal is recorded and replayed with the
+    // reserved session marked lost.
+    assert_eq!(reply["ok"], false);
+    assert_eq!(reply["error"], "native_catalog_unavailable");
+    assert_eq!(reply["module_id"], "aft");
+    assert_eq!(reply["retryable"], true);
+    assert_eq!(reply["ended"], "host_lost");
     assert!(
         !root.0.join("hosts").exists(),
         "catalog outage launched a partial-tool host"
@@ -1476,6 +1135,26 @@ async fn real_opencode_native_tools_off_and_on_provider_envelope() {
     }
 }
 
+/// Launch `caller`'s host the way the runner does, with the native tool scope.
+async fn open_managed_with(
+    manager: &Manager,
+    root: &std::path::Path,
+    native_tools: Vec<crate::native_tools::Selection>,
+) -> Value {
+    let params = crate::management::OpenParams {
+        project_root: root.to_string_lossy().into_owned(),
+        model: None,
+        native_id: None,
+        scope: Some(crate::native_tools::tests::scope()),
+        native_tools,
+        open_id: uuid::Uuid::new_v4(),
+        bootstrap: Default::default(),
+        model_variant: None,
+        runner_session_ref: None,
+    };
+    manager.open_managed("caller", &params, None).await.unwrap()
+}
+
 async fn native_policy_fixture(
     policy: Option<Value>,
     enabled: bool,
@@ -1500,19 +1179,15 @@ async fn native_policy_fixture(
     instance.native_provider =
         enabled.then(|| owner.clone() as Arc<dyn crate::native_tools::Provider>);
     let manager = Managed::new(instance);
-    let mut params = json!({"harness":"opencode","project_root":root.0,"scope":crate::native_tools::tests::scope()});
-    if let Some(policy) = policy {
-        params["native_tools"] = policy;
-    }
-    let request = serde_json::from_value(json!({"method":"harness.open","params":params})).unwrap();
-    let reply = crate::management::dispatch_live(request, Some("caller"), &manager)
-        .await
-        .unwrap();
+    let policy = policy
+        .map(|policy| serde_json::from_value(policy).unwrap())
+        .unwrap_or_default();
+    let reply = open_managed_with(&manager, &root.0, policy).await;
     (root, manager, owner, reply)
 }
 
 #[tokio::test]
-async fn native_policy_absent_or_empty_is_fail_closed_before_discovery() {
+async fn native_policy_absent_or_empty_opens_no_provider_route() {
     for policy in [None, Some(json!([]))] {
         let (_root, manager, owner, reply) = native_policy_fixture(policy, true).await;
         assert_eq!(reply["ok"], true, "{reply}");
@@ -1538,7 +1213,7 @@ async fn native_policy_absent_or_empty_is_fail_closed_before_discovery() {
 
 #[tokio::test]
 async fn native_open_echoes_only_registered_names_and_freezes_policy() {
-    let policy = json!([{ "capabilities":["code.read/v1","code.edit/v1"],"preset":"reader","allow":["read","missing"] }]);
+    let policy = json!([{ "module_id":"aft","preset":"reader","allow":["read","missing"] }]);
     let (root, manager, owner, reply) = native_policy_fixture(Some(policy.clone()), true).await;
     assert_eq!(reply["ok"], true, "{reply}");
     let expected =
@@ -1575,28 +1250,21 @@ async fn native_open_echoes_only_registered_names_and_freezes_policy() {
         owner.requests.lock().unwrap().last().unwrap().1["preset"],
         "reader"
     );
+    let changed = serde_json::from_value(json!([{"module_id":"aft","allow":["edit"]}])).unwrap();
     assert_eq!(
-        manager.sessions().await[0].native_tools,
-        serde_json::from_value::<Vec<crate::native_tools::Registration>>(expected).unwrap()
-    );
-    let changed = serde_json::from_value(json!({"method":"harness.open","params":{"harness":"opencode","project_root":root.0,"scope":crate::native_tools::tests::scope(),"native_tools":[{"capabilities":["code.edit/v1"]}]}})).unwrap();
-    assert_eq!(
-        crate::management::dispatch_live(changed, Some("caller"), &manager)
-            .await
-            .unwrap()["error"],
+        open_managed_with(&manager, &root.0, changed).await["error"],
         "unsupported_policy"
     );
 }
 
 #[tokio::test]
 async fn native_disabled_and_empty_selection_never_register_plugin_tools() {
-    let policy = json!([{ "capabilities":["code.read/v1"],"allow":["missing"] }]);
+    let policy = json!([{ "module_id":"aft","allow":["missing"] }]);
     for enabled in [false, true] {
         let (_root, manager, owner, reply) =
             native_policy_fixture(Some(policy.clone()), enabled).await;
         assert_eq!(reply["ok"], true, "{reply}");
         if !enabled {
-            assert_eq!(reply["native_tools_disabled"], true);
             assert_eq!(reply["native_tools"], json!([]));
             assert!(owner.opens.lock().unwrap().is_empty());
         } else {
@@ -1617,61 +1285,9 @@ async fn native_disabled_and_empty_selection_never_register_plugin_tools() {
 }
 
 #[tokio::test]
-async fn pi_native_tools_refuse_before_empty_adapter_catalog() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let root = Scratch(scratch::scratch("pi-native-tools-refusal"));
-    let (store, ledger) = open(&root.0.join("ledger.db"));
-    let executable = root.0.join("pi");
-    fs::write(&executable, include_str!("../tests/fixtures/fake_pi.py")).unwrap();
-    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
-    let mut config = fake_config(&root.0, true);
-    config.pi = Some(crate::pi::Config {
-        executable,
-        node: PathBuf::from("/usr/bin"),
-        extension: PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../pi-extension/thalamus/index.mjs"),
-        agent_dir_root: root.0.join("pi-agent-root"),
-        provider: "probe".into(),
-        model: "probe".into(),
-        models: json!({"providers":{}}),
-        retry: Some(json!({"enabled":false})),
-    });
-    let manager = Manager::new(
-        config,
-        root.0.clone(),
-        ledger,
-        Arc::new(Core(std::sync::Mutex::new(vec![]))),
-        Arc::new(Health::default()),
-    )
-    .unwrap();
-    let request = serde_json::from_value(json!({
-        "method":"harness.open",
-        "params":{
-            "harness":"pi",
-            "project_root":root.0,
-            "native_tools":[{"capabilities":["code.read/v1"],"preset":"worker"}]
-        }
-    }))
-    .unwrap();
-    let reply = crate::management::dispatch_live(request, Some("caller"), &manager)
-        .await
-        .unwrap();
-    assert_eq!(
-        reply["error"], "native_tools_unsupported_harness",
-        "Pi accepted native selection and replied with an empty catalog: {reply}"
-    );
-    assert!(
-        !root.0.join("pi-hosts").exists(),
-        "a refused native-tools selection launched a Pi host"
-    );
-    drop(store);
-}
-
-#[tokio::test]
 async fn native_call_stamps_worker_preset_or_omits_it_when_absent() {
     for preset in [None, Some("worker")] {
-        let mut entry = json!({"capabilities":["code.read/v1"]});
+        let mut entry = json!({"module_id":"aft","allow":["read"]});
         if let Some(preset) = preset {
             entry["preset"] = json!(preset);
         }
@@ -1708,11 +1324,9 @@ async fn native_two_providers_execute_on_the_resolved_module_routes() {
     )
     .unwrap();
     let owner = crate::native_tools::tests::FakeAft::new(1000);
-    owner.modules.lock().unwrap().push("repository".into());
     let mut catalog = crate::native_tools::tests::catalog(1000);
     catalog["tools"] = json!([catalog["tools"][0].clone()]);
     catalog["tools"][0]["name"] = json!("inspect_repo");
-    catalog["tools"][0]["capabilities"] = json!(["repository.inspect/v1"]);
     owner
         .catalogs
         .lock()
@@ -1721,10 +1335,11 @@ async fn native_two_providers_execute_on_the_resolved_module_routes() {
     instance.config.native_tools.enabled = true;
     instance.native_provider = Some(owner.clone());
     let manager = Managed::new(instance);
-    let request = serde_json::from_value(json!({"method":"harness.open","params":{"harness":"opencode","project_root":root.0,"scope":crate::native_tools::tests::scope(),"native_tools":[{"capabilities":["code.read/v1"]},{"capabilities":["repository.inspect/v1"],"preset":"worker"}]}})).unwrap();
-    let reply = crate::management::dispatch_live(request, Some("caller"), &manager)
-        .await
-        .unwrap();
+    let selections = serde_json::from_value(
+        json!([{"module_id":"aft","allow":["read"]},{"module_id":"repository","preset":"worker"}]),
+    )
+    .unwrap();
+    let reply = open_managed_with(&manager, &root.0, selections).await;
     assert_eq!(
         reply["native_tools"],
         json!([{"module_id":"aft","preset":null,"names":["read"],"dropped":[]},{"module_id":"repository","preset":"worker","names":["inspect_repo"],"dropped":[]}])
@@ -1781,94 +1396,6 @@ async fn native_two_providers_execute_on_the_resolved_module_routes() {
     assert_eq!(first["result"]["outcome"], "cancelled");
 }
 
-#[tokio::test]
-async fn native_open_reports_and_freezes_scope_unreachable_providers() {
-    let root = Scratch(scratch::scratch("native-unreachable"));
-    let (_, ledger) = open(&root.0.join("ledger.db"));
-    let mut instance = Manager::new(
-        fake_config(&root.0, true),
-        root.0.clone(),
-        ledger,
-        Arc::new(Core(std::sync::Mutex::new(vec![]))),
-        Arc::new(Health::default()),
-    )
-    .unwrap();
-    let owner = crate::native_tools::tests::FakeAft::new(1000);
-    owner
-        .modules
-        .lock()
-        .unwrap()
-        .extend([crate::MODULE_ID.into(), "restricted".into()]);
-    owner.open_errors.lock().unwrap().insert(
-        "restricted".into(),
-        [Some(crate::native_tools::tests::scope_denied())].into(),
-    );
-    instance.config.native_tools.enabled = true;
-    instance.native_provider = Some(owner.clone());
-    let manager = Managed::new(instance);
-    let request = json!({"method":"harness.open","params":{"harness":"opencode","project_root":root.0,"scope":crate::native_tools::tests::scope(),"native_tools":[{"capabilities":["code.read/v1"]}]}});
-    let reply = crate::management::dispatch_live(
-        serde_json::from_value(request.clone()).unwrap(),
-        Some("caller"),
-        &manager,
-    )
-    .await
-    .unwrap();
-    assert_eq!(reply["ok"], true, "{reply}");
-    assert_eq!(reply["unreachable"], json!(["restricted"]));
-    assert_eq!(reply["native_tools"][0]["names"], json!(["read"]));
-    assert_eq!(manager.sessions().await[0].unreachable, ["restricted"]);
-    let targets = owner.targets.lock().unwrap().clone();
-    owner.open_errors.lock().unwrap().clear();
-    let reopened = crate::management::dispatch_live(
-        serde_json::from_value(request).unwrap(),
-        Some("caller"),
-        &manager,
-    )
-    .await
-    .unwrap();
-    assert_eq!(reopened, reply);
-    assert_eq!(*owner.targets.lock().unwrap(), targets);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn close_stays_resumable_without_permanent_deletion() {
-    let root = Scratch(scratch::scratch("close-resumable"));
-    let (_, ledger) = open(&root.0.join("ledger.db"));
-    let manager = Managed::new(
-        Manager::new(
-            fake_config(&root.0, true),
-            root.0.clone(),
-            ledger.clone(),
-            Arc::new(Core(Default::default())),
-            Arc::new(Health::default()),
-        )
-        .unwrap(),
-    );
-    let options = OpenOptions {
-        project_root: Some(&root.0),
-        ..Default::default()
-    };
-    let session = manager.open_session("owner", options).await.unwrap();
-    let path = root.0.join(&session.host.id.0);
-    let history = r#"[{"info":{"id":"retained-user","sessionID":"ses_fake","role":"user"},"parts":[{"id":"text","type":"text","text":"retained history"}]}]"#;
-    fs::write(path.join("history.json"), history).unwrap();
-    manager.close("owner", &session.id).await.unwrap();
-    assert_eq!(
-        fs::read_to_string(path.join("history.json")).unwrap(),
-        history
-    );
-    let rows = ledger
-        .lock()
-        .unwrap()
-        .managed_sessions::<Option<delete::StoredSession>>("owner")
-        .unwrap();
-    assert!(!rows[0].deleting);
-    assert_eq!(rows[0].completed, 0);
-    assert_eq!(manager.delete("owner", &session.id).await["ok"], true);
-    assert!(!path.exists());
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn delete_closes_open_session_and_erases_only_its_private_history() {
     let root = Scratch(scratch::scratch("delete-private"));
@@ -1907,7 +1434,7 @@ async fn delete_closes_open_session_and_erases_only_its_private_history() {
     assert_eq!(reply["ok"], true, "{reply}");
     assert_eq!(reply["steps"][0]["result"], "not_applicable");
     assert_eq!(reply["steps"][1]["result"], "deleted");
-    assert_eq!(manager.admitted_count().await, 0);
+    assert!(manager.slot("owner").await.lock().await.is_none());
     assert!(!root.0.join(&session.host.id.0).exists());
     assert!(root.0.join("ledger.db").exists());
     assert_eq!(
@@ -1936,53 +1463,9 @@ async fn delete_closes_open_session_and_erases_only_its_private_history() {
         .is_empty());
 }
 
-#[tokio::test]
-async fn deletion_refuses_unsupported_harnesses_before_effects() {
-    let root = Scratch(scratch::scratch("delete-unsupported"));
-    let (_, ledger) = open(&root.0.join("ledger.db"));
-    let manager = Managed::new(
-        Manager::new(
-            fake_config(&root.0, false),
-            root.0.clone(),
-            ledger.clone(),
-            Arc::new(Core(Default::default())),
-            Arc::new(Health::default()),
-        )
-        .unwrap(),
-    );
-    for harness in [HarnessIdentity::ClaudeCode, HarnessIdentity::Codex] {
-        let session = SessionHandle {
-            id: SessionId(format!("unsupported-{harness:?}")),
-            native_id: NativeSessionId("external".into()),
-            host: HostHandle {
-                id: HostId("external-host".into()),
-                harness,
-            },
-        };
-        let record = delete::StoredSession {
-            session: session.clone(),
-            lane: "unsupported".into(),
-            path: root.0.clone(),
-        };
-        ledger
-            .lock()
-            .unwrap()
-            .remember_session("owner", &session.id, &Some(record))
-            .unwrap();
-        assert_eq!(
-            manager.delete("owner", &session.id).await,
-            json!({"ok":false,"error":"unsupported_harness"})
-        );
-        assert_eq!(
-            manager.delete("other", &session.id).await,
-            json!({"ok":false,"error":"not_admitted"})
-        );
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires THALAMUS_OPENCODE_BIN (OpenCode 1.18.35); private host only, no model calls"]
-async fn real_private_host_close_delete() {
+async fn real_private_host_delete_after_shutdown() {
     let root = Scratch(scratch::scratch("real-delete-private"));
     let (_, ledger) = open(&root.0.join("ledger.db"));
     let mut config = fake_config(&root.0, true);
@@ -2008,7 +1491,9 @@ async fn real_private_host_close_delete() {
         ..Default::default()
     };
     let session = manager.open_session("owner", options).await.unwrap();
-    manager.close("owner", &session.id).await.unwrap();
+    // A stopped host, as after a module restart, keeps its private history until
+    // the session is deleted.
+    manager.shutdown().await;
     assert!(root.0.join(&session.host.id.0).exists());
     let reply = manager.delete("owner", &session.id).await;
     assert_eq!(reply["ok"], true, "{reply}");
@@ -2057,11 +1542,12 @@ async fn delete_closed_private_history_never_restarts_a_host() {
         ..Default::default()
     };
     let session = manager.open_session("owner", options).await.unwrap();
-    manager.close("owner", &session.id).await.unwrap();
+    // Stop the host as a module restart does; its history stays until deletion.
+    manager.shutdown().await;
     let path = root.0.join(&session.host.id.0);
     assert!(
         path.exists(),
-        "close removed private history before permanent deletion"
+        "stopping the host removed private history before permanent deletion"
     );
     let outside = root.0.join("operator-sentinel.db");
     fs::write(&outside, b"unrelated history").unwrap();
@@ -2118,11 +1604,11 @@ async fn read_status_reports_observed_host_exit_without_inventing_usage() {
         )
         .unwrap(),
     );
-    let session = manager.open("caller", None).await.unwrap();
+    let session = open_plain(&manager, "caller", None).await.unwrap();
     let status = manager.status("caller", &session.id).await.unwrap();
-    assert_eq!(status["state"], "idle");
-    assert!(status.get("usage_total").is_none());
-    assert!(status.get("result_text").is_none());
+    assert_eq!(status.state, thalamus_harness::read_surface::State::Idle);
+    assert!(status.usage_total.is_none());
+    assert!(status.result_text.is_none());
     let process = {
         let slot = manager.slot("caller").await;
         let live = slot.lock().await;
@@ -2150,8 +1636,7 @@ async fn read_status_reports_observed_host_exit_without_inventing_usage() {
     .await
     .unwrap();
     let ended = manager.status("caller", &session.id).await.unwrap();
-    assert_eq!(ended["state"], "ended");
-    assert_eq!(ended["ended_reason"], "unknown");
-    assert_eq!(ended["session_ref"], status["session_ref"]);
-    assert!(ended.get("usage_total").is_none());
+    assert_eq!(ended.state, thalamus_harness::read_surface::State::Ended);
+    assert_eq!(ended.ended_reason, Some(ExitReason::Unknown));
+    assert!(ended.usage_total.is_none());
 }

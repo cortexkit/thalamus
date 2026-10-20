@@ -85,7 +85,7 @@ world-writable. [CONTRIBUTING.md](CONTRIBUTING.md) lists the full gate.
 - [docs/refusal-contract.md](docs/refusal-contract.md): what the gateway answers when it does not forward a turn.
 - [docs/outbound-contract.md](docs/outbound-contract.md): the request shape the gateway guarantees to Anthropic.
 - [docs/delivery-receipt-contract.md](docs/delivery-receipt-contract.md): harness delivery states and transitions.
-- [docs/harness-core-wire-vectors.md](docs/harness-core-wire-vectors.md): exact harness wire bytes.
+- [docs/harness-llm-runner.md](docs/harness-llm-runner.md): the harness module's `llm-runner/v1` surface.
 - [docs/agent-data.md](docs/agent-data.md): moving harness sessions between machines through `agent-data/v1`.
 - [docs/data-model.md](docs/data-model.md): stores, migration chains and the rollback floor.
 - [docs/deploy-and-rollback.md](docs/deploy-and-rollback.md), [docs/reading-proxy-status.md](docs/reading-proxy-status.md), [docs/captures-and-diagnostics.md](docs/captures-and-diagnostics.md): operator guides.

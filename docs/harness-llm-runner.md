@@ -9,11 +9,13 @@ is a `{method, params}` request on a session-bound management route to
 It is keyed by its `session_ref` (contract §14.1) and is never a request field.
 
 Every role RESPONSE body is the **bare role reply**, not `{result: reply}`. ERROR
-frames carry the bare `{code,message,detail?}` refusal. The `harness.*` management
-ops (including the runner's `harness.delete` extension), `events_get` and other
-management dialects retain their existing response envelopes.
+frames carry the bare `{code,message,detail?}` refusal. The runner's `harness.delete`
+extension and `events_get` keep the `{result: reply}` envelope.
 
-The older `harness.*` management ops still work unchanged beside this surface.
+This is the module's only session-management surface: the older `harness.*`
+management dialect is gone, and any method not listed here or in the
+[module surface](module-surface.md#33-management-operations) is refused as
+`invalid_request`.
 
 ## What `role.describe` declares
 

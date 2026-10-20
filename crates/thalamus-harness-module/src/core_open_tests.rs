@@ -1,14 +1,31 @@
 use super::*;
-use crate::management::{caller_identity, Bootstrap, OpenHarness, OpenParams};
+use crate::management::{Bootstrap, OpenParams};
 
 fn params(root: &std::path::Path) -> OpenParams {
-    serde_json::from_value(json!({"harness":"opencode","project_root":root,"open_id":"e3c5f960-d53d-4eca-8eb4-c1d92ebcc060"})).unwrap()
+    OpenParams {
+        project_root: root.to_string_lossy().into_owned(),
+        model: None,
+        native_id: None,
+        scope: None,
+        native_tools: vec![],
+        open_id: "e3c5f960-d53d-4eca-8eb4-c1d92ebcc060".parse().unwrap(),
+        bootstrap: Bootstrap::default(),
+        model_variant: None,
+        runner_session_ref: None,
+    }
 }
-fn owner(epoch: u64) -> String {
-    caller_identity(
-        &json!({"owner":{"kind":"reserved","module_id":"prefrontal-core"},"ref":"worker","scope_epoch":epoch}),
-        &json!({"kind":"reserved","module_id":"prefrontal-core"}),
-    )
+/// The host key the runner launches under.
+const OWNER: &str = "runner:owner:1";
+/// How many host slots hold a live host.
+async fn hosts(manager: &Manager) -> usize {
+    let slots: Vec<_> = manager.callers.lock().await.values().cloned().collect();
+    let mut live = 0;
+    for slot in slots {
+        if slot.lock().await.is_some() {
+            live += 1;
+        }
+    }
+    live
 }
 fn manager(root: &std::path::Path, config: Config) -> (SharedLedger, Managed) {
     let (_, ledger) = open(&root.join("ledger.db"));
@@ -26,8 +43,7 @@ fn manager(root: &std::path::Path, config: Config) -> (SharedLedger, Managed) {
 }
 
 #[tokio::test]
-async fn epoch_rotation_keeps_the_owned_worker() {
-    assert_eq!(owner(1), owner(2));
+async fn scope_epoch_rotation_keeps_the_same_host() {
     let root = Scratch(scratch::scratch("core-epoch"));
     let (_, manager) = manager(&root.0, fake_config(&root.0, true));
     let mut params = params(&root.0);
@@ -37,26 +53,17 @@ async fn epoch_rotation_keeps_the_owned_worker() {
         )
         .unwrap(),
     );
-    let first = manager
-        .open_managed(&owner(1), &params, None)
-        .await
-        .unwrap();
+    let first = manager.open_managed(OWNER, &params, None).await.unwrap();
     assert_eq!(first["ok"], true, "{first}");
     params.scope.as_mut().unwrap().epoch = 2;
     assert_eq!(
-        manager
-            .open_managed(&owner(2), &params, None)
-            .await
-            .unwrap(),
+        manager.open_managed(OWNER, &params, None).await.unwrap(),
         first
     );
-    params.open_id = Some(uuid::Uuid::new_v4());
-    let again = manager
-        .open_managed(&owner(2), &params, None)
-        .await
-        .unwrap();
+    params.open_id = uuid::Uuid::new_v4();
+    let again = manager.open_managed(OWNER, &params, None).await.unwrap();
     assert_eq!(again["session"], first["session"]);
-    assert_eq!(manager.admitted_count().await, 1);
+    assert_eq!(hosts(&manager).await, 1);
 }
 
 #[tokio::test]
@@ -64,27 +71,17 @@ async fn open_retry_does_not_start_a_second_host() {
     let root = Scratch(scratch::scratch("core-retry"));
     let (ledger, manager) = manager(&root.0, fake_config(&root.0, true));
     let params = params(&root.0);
-    let first = manager
-        .open_managed(&owner(1), &params, None)
-        .await
-        .unwrap();
+    let first = manager.open_managed(OWNER, &params, None).await.unwrap();
     assert_eq!(first["ok"], true, "{first}");
     assert_eq!(
-        manager
-            .open_managed(&owner(1), &params, None)
-            .await
-            .unwrap(),
+        manager.open_managed(OWNER, &params, None).await.unwrap(),
         first
     );
-    assert_eq!(
-        manager.admitted_count().await,
-        1,
-        "a retry started another host"
-    );
+    assert_eq!(hosts(&manager).await, 1, "a retry started another host");
     let records = ledger
         .lock()
         .unwrap()
-        .open_records::<Value>(Some(&owner(1)))
+        .open_records::<Value>(Some(OWNER))
         .unwrap();
     assert_eq!(records.len(), 1);
     assert_eq!(
@@ -99,39 +96,24 @@ async fn same_open_id_refuses_different_params() {
     let (_, manager) = manager(&root.0, fake_config(&root.0, true));
     let mut params = params(&root.0);
     assert_eq!(
-        manager
-            .open_managed(&owner(1), &params, None)
-            .await
-            .unwrap()["ok"],
+        manager.open_managed(OWNER, &params, None).await.unwrap()["ok"],
         true
     );
     params.bootstrap.system = Some("changed instructions".into());
     assert_eq!(
-        manager
-            .open_managed(&owner(1), &params, None)
-            .await
-            .unwrap(),
+        manager.open_managed(OWNER, &params, None).await.unwrap(),
         json!({"ok":false,"error":"open_id_conflict"})
     );
 }
 
 #[tokio::test]
-async fn scoped_open_requires_uuid_and_restart_replays_host_lost() {
+async fn restart_replays_host_lost() {
     let root = Scratch(scratch::scratch("core-restart"));
     let config = fake_config(&root.0, true);
     let (ledger, first_manager) = manager(&root.0, config.clone());
     let mut params = params(&root.0);
-    params.open_id = None;
-    assert_eq!(
-        first_manager
-            .open_managed(&owner(1), &params, None)
-            .await
-            .unwrap()["error"],
-        "open_id_required"
-    );
-    params.open_id = Some(uuid::Uuid::new_v4());
     let first = first_manager
-        .open_managed(&owner(1), &params, None)
+        .open_managed(OWNER, &params, None)
         .await
         .unwrap();
     first_manager.shutdown().await;
@@ -146,32 +128,13 @@ async fn scoped_open_requires_uuid_and_restart_replays_host_lost() {
         )
         .unwrap(),
     );
-    let retry = manager
-        .open_managed(&owner(2), &params, None)
-        .await
-        .unwrap();
+    let retry = manager.open_managed(OWNER, &params, None).await.unwrap();
     assert_eq!(retry["session"], first["session"]);
     assert_eq!(retry["ended"], "host_lost");
-    assert_eq!(
-        manager.sessions().await[0].ended.as_deref(),
-        Some("host_lost")
-    );
-    params.open_id = Some(uuid::Uuid::new_v4());
-    let fresh = manager
-        .open_managed(&owner(2), &params, None)
-        .await
-        .unwrap();
+    params.open_id = uuid::Uuid::new_v4();
+    let fresh = manager.open_managed(OWNER, &params, None).await.unwrap();
     assert_eq!(fresh["ok"], true, "{fresh}");
     assert_ne!(fresh["session"], first["session"]);
-    let session: SessionHandle = serde_json::from_value(fresh["session"].clone()).unwrap();
-    manager.close(&owner(2), &session.id).await.unwrap();
-    assert_eq!(
-        manager
-            .open_managed(&owner(2), &params, None)
-            .await
-            .unwrap()["ended"],
-        "closed"
-    );
 }
 
 #[tokio::test]
@@ -184,7 +147,7 @@ async fn open_reservation_precedes_the_host_process() {
     fs::write(&config.executable, format!("{shebang}\n{check}{rest}")).unwrap();
     let (_, manager) = manager(&root.0, config);
     let reply = manager
-        .open_managed(&owner(1), &params(&root.0), None)
+        .open_managed(OWNER, &params(&root.0), None)
         .await
         .unwrap();
     assert_eq!(reply["ok"], true, "host ran before reservation: {reply}");
@@ -196,15 +159,8 @@ async fn bootstrap_fields_reach_the_private_host_config() {
     let (_, manager) = manager(&root.0, fake_config(&root.0, true));
     let mut params = params(&root.0);
     params.bootstrap = serde_json::from_value(json!({"system":"frozen instructions","agent":"plan","permissions":{"deny":["bash",{"read":{"*.secret":"deny"}}]},"disabled_builtins":["edit"]})).unwrap();
-    let reply = manager
-        .open_managed(&owner(1), &params, None)
-        .await
-        .unwrap();
+    let reply = manager.open_managed(OWNER, &params, None).await.unwrap();
     assert_eq!(reply["ok"], true, "{reply}");
-    assert_eq!(
-        reply["applied"],
-        json!({"system":true,"agent":true,"permissions":true,"disabled_builtins":true})
-    );
     let launch = root
         .0
         .join(reply["session"]["host"]["id"].as_str().unwrap());
@@ -266,25 +222,18 @@ async fn bootstrap_invalid_and_unsupported_are_named_before_launch() {
     params.bootstrap.permissions =
         Some(serde_json::from_value(json!({"deny":[{"bash":"allow"}]})).unwrap());
     assert_eq!(
-        manager
-            .open_managed(&owner(1), &params, None)
-            .await
-            .unwrap(),
+        manager.open_managed(OWNER, &params, None).await.unwrap(),
         json!({"ok":false,"error":"bootstrap_invalid","field":"permissions"})
     );
-    params.harness = OpenHarness::Pi;
     params.bootstrap = Bootstrap {
         agent: Some("worker".into()),
         ..Default::default()
     };
     assert_eq!(
-        manager
-            .open_managed(&owner(1), &params, None)
-            .await
-            .unwrap(),
+        manager.open_managed(OWNER, &params, None).await.unwrap(),
         json!({"ok":false,"error":"bootstrap_unsupported","field":"agent"})
     );
-    assert_eq!(manager.admitted_count().await, 0);
+    assert_eq!(hosts(&manager).await, 0);
 }
 
 #[tokio::test]
@@ -306,7 +255,7 @@ async fn allowed_roots_reject_outside_and_symlink_escapes() {
         allowed.join("escape"),
     ] {
         let reply = manager
-            .open_managed(&owner(1), &params(&denied), None)
+            .open_managed(OWNER, &params(&denied), None)
             .await
             .unwrap();
         assert_eq!(
@@ -314,7 +263,7 @@ async fn allowed_roots_reject_outside_and_symlink_escapes() {
             json!({"ok":false,"error":"project_root_not_allowed"})
         );
     }
-    assert_eq!(manager.admitted_count().await, 0);
+    assert_eq!(hosts(&manager).await, 0);
 }
 
 #[tokio::test]
@@ -325,90 +274,74 @@ async fn no_configured_roots_refuses_every_project() {
     let (_, manager) = manager(&root.0, config);
     assert_eq!(
         manager
-            .open_managed(&owner(1), &params(&root.0), None)
+            .open_managed(OWNER, &params(&root.0), None)
             .await
             .unwrap(),
         json!({"ok":false,"error":"project_root_not_allowed"})
     );
-    assert_eq!(manager.admitted_count().await, 0);
+    assert_eq!(hosts(&manager).await, 0);
 }
 
 #[tokio::test]
-async fn only_stored_principal_can_delete_over_an_unscoped_route() {
-    let root = Scratch(scratch::scratch("core-owner-delete"));
-    let (ledger, manager) = manager(&root.0, fake_config(&root.0, true));
-    let owner = owner(1);
-    let first = manager
-        .open_managed(&owner, &params(&root.0), None)
+async fn launch_refuses_a_relative_root_and_an_empty_model_by_name() {
+    let root = Scratch(scratch::scratch("core-check"));
+    let (_, manager) = manager(&root.0, fake_config(&root.0, true));
+    let mut relative = params(&root.0);
+    relative.project_root = "work/project".into();
+    assert_eq!(
+        manager.open_managed(OWNER, &relative, None).await.unwrap(),
+        json!({"ok":false,"error":"project_root_relative"})
+    );
+    let mut empty_model = params(&root.0);
+    empty_model.model = Some(crate::management::OpenModel {
+        provider: "probe".into(),
+        id: String::new(),
+    });
+    assert_eq!(
+        manager
+            .open_managed(OWNER, &empty_model, None)
+            .await
+            .unwrap(),
+        json!({"ok":false,"error":"model_invalid"})
+    );
+    assert_eq!(hosts(&manager).await, 0);
+}
+
+#[tokio::test]
+async fn a_crash_before_admission_replays_a_lost_host_not_success() {
+    let root = Scratch(scratch::scratch("core-pre-admission"));
+    let config = fake_config(&root.0, true);
+    // The fake host waits before serving, so the open is still starting when the
+    // module stops.
+    fs::write(
+        root.0.join("options.json"),
+        json!({"bridge":true,"delay":5}).to_string(),
+    )
+    .unwrap();
+    let (ledger, first) = manager(&root.0, config.clone());
+    let params = params(&root.0);
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(500),
+            first.open_managed(OWNER, &params, None)
+        )
         .await
-        .unwrap();
-    let session: SessionHandle = serde_json::from_value(first["session"].clone()).unwrap();
-    let other = subc_protocol::Principal::Reserved {
-        module_id: "other".into(),
-    };
-    let principal = subc_protocol::Principal::Reserved {
-        module_id: "prefrontal-core".into(),
-    };
-    assert_eq!(
-        manager
-            .delete_as("route:7:1", Some(&other), &session.id)
-            .await,
-        json!({"ok":false,"error":"not_admitted"})
+        .is_err(),
+        "the delayed host admitted a session"
     );
-    assert_eq!(
-        manager.delete_as("route:7:1", None, &session.id).await,
-        json!({"ok":false,"error":"not_admitted"})
+    drop(first);
+    let manager = Managed::new(
+        Manager::new(
+            config,
+            root.0.clone(),
+            ledger,
+            Arc::new(Core(Default::default())),
+            Arc::new(Health::default()),
+        )
+        .unwrap(),
     );
-    assert_eq!(
-        manager
-            .delete_as("route:7:1", Some(&principal), &session.id)
-            .await["ok"],
-        true
-    );
-    assert_eq!(
-        manager
-            .delete_as("route:7:1", Some(&other), &session.id)
-            .await["error"],
-        "not_admitted"
-    );
-    assert_eq!(
-        manager
-            .delete_as("route:8:1", Some(&principal), &session.id)
-            .await["ok"],
-        true
-    );
-    assert_eq!(
-        ledger
-            .lock()
-            .unwrap()
-            .managed_session_owner(&session.id)
-            .unwrap()
-            .as_deref(),
-        Some(owner.as_str())
-    );
-}
-
-#[tokio::test]
-async fn legacy_ownership_rows_remain_readable_without_rekeying() {
-    let root = Scratch(scratch::scratch("core-legacy-owner"));
-    let (ledger, manager) = manager(&root.0, fake_config(&root.0, true));
-    let old = json!({"principal":{"kind":"reserved","module_id":"prefrontal-core"},"scope":{"owner":{"kind":"reserved","module_id":"prefrontal-core"},"ref":"worker","scope_epoch":1}}).to_string();
-    let session = SessionId("legacy-session".into());
-    ledger
-        .lock()
-        .unwrap()
-        .remember_session(&old, &session, &Option::<delete::StoredSession>::None)
-        .unwrap();
-    let reply = manager.delete(&owner(2), &session).await;
-    assert_eq!(reply["steps"][0]["code"], "module_record_invalid");
-    assert_eq!(reply["steps"][0]["retryable"], false);
-    assert_eq!(
-        ledger
-            .lock()
-            .unwrap()
-            .managed_session_owner(&session)
-            .unwrap()
-            .as_deref(),
-        Some(old.as_str())
-    );
+    let replay = manager.open_managed(OWNER, &params, None).await.unwrap();
+    assert_eq!(replay["ok"], false, "{replay}");
+    assert_eq!(replay["error"], "host_lost");
+    assert_eq!(replay["ended"], "host_lost");
 }

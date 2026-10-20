@@ -106,27 +106,20 @@ async fn retire(
 }
 
 impl Manager {
+    /// Delete `caller`'s session: close its host, erase the private host history, then
+    /// retire the module's record. Only the caller that opened the session may delete it.
     pub async fn delete(&self, caller: &str, session: &SessionId) -> Value {
-        self.delete_as(caller, None, session).await
-    }
-    pub(crate) async fn delete_as(
-        &self,
-        caller: &str,
-        principal: Option<&subc_protocol::Principal>,
-        session: &SessionId,
-    ) -> Value {
         let owner = self
             .ledger
             .lock()
             .ok()
             .and_then(|l| l.managed_session_owner(session).ok())
             .flatten();
-        let Some(owner) = owner.filter(|owner| authorized(owner, caller, principal)) else {
+        let Some(owner) = owner.filter(|owner| owner == caller) else {
             return json!({"ok":false,"error":"not_admitted"});
         };
-        let identity = normalized(&owner);
-        let _guard = self.open_guard(&identity).await;
-        let slot = self.slot(&identity).await;
+        let _guard = self.open_guard(&owner).await;
+        let slot = self.slot(&owner).await;
         let mut live = slot.lock().await;
         let record = self
             .ledger
@@ -137,21 +130,8 @@ impl Manager {
             return json!({"ok":false,"error":"transport_unavailable"});
         };
         let Some(row) = records.into_iter().find(|r| r.session == *session) else {
-            if let Some(claude) = &self.claude {
-                if claude.access(caller, session).await.is_ok() {
-                    return json!({"ok":false,"error":"unsupported_harness"});
-                }
-            }
             return json!({"ok":false,"error":"not_admitted"});
         };
-        if row.metadata.as_ref().is_some_and(|s| {
-            !matches!(
-                s.session.host.harness,
-                HarnessIdentity::Pi | HarnessIdentity::Opencode
-            )
-        }) {
-            return json!({"ok":false,"error":"unsupported_harness"});
-        }
         let begin = self
             .ledger
             .lock()
@@ -163,7 +143,7 @@ impl Manager {
         let close = if begin.is_err() {
             begin
         } else if live.as_ref().is_some_and(|l| l.session.id == *session) {
-            self.close_locked(&identity, &mut live)
+            self.close_locked(&owner, &mut live)
                 .await
                 .map_err(|_| "close_failed")
         } else {
@@ -174,53 +154,9 @@ impl Manager {
     }
 }
 
-fn normalized(owner: &str) -> String {
-    let Ok(value) = serde_json::from_str::<Value>(owner) else {
-        return owner.into();
-    };
-    if value.get("scope").is_none() {
-        return owner.into();
-    }
-    crate::management::caller_identity(&value["scope"], &value["principal"])
-}
-
-fn authorized(owner: &str, caller: &str, principal: Option<&subc_protocol::Principal>) -> bool {
-    if owner == caller || normalized(owner) == caller {
-        return true;
-    }
-    if !caller.starts_with("route:") {
-        return false;
-    }
-    let Ok(owner) = serde_json::from_str::<Value>(owner) else {
-        return false;
-    };
-    owner.get("scope").is_some()
-        && principal.is_some_and(|principal| {
-            matches!(principal, subc_protocol::Principal::Reserved { .. })
-                && serde_json::to_value(principal).ok().as_ref() == owner.get("principal")
-        })
-}
-
 #[async_trait]
 impl Effects for Manager {
     async fn history(&self, stored: &StoredSession) -> Result<StepResult, &'static str> {
-        if stored.lane == "pi" {
-            if stored.path.parent() != Some(self.root.join("pi-sessions").as_path()) {
-                return Err("host_history_failed");
-            }
-            return thalamus_harness_pi::host::delete_session_history(
-                &stored.path,
-                &stored.session.native_id.0,
-            )
-            .map(|deleted| {
-                if deleted {
-                    StepResult::Deleted
-                } else {
-                    StepResult::AlreadyGone
-                }
-            })
-            .map_err(|_| "host_history_failed");
-        }
         let root = self.root.clone();
         let stored = stored.clone();
         tokio::task::spawn_blocking(move || remove_private_host_state(&root, &stored))

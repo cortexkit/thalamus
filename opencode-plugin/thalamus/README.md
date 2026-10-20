@@ -174,7 +174,7 @@ prompt templates. The pre-execution hook always throws after handling an MC
 command: this pinned host has no `handled` return flag. That throw prevents its
 subsequent `prompt()` and history insertion; the headless response contains the
 UI result or precise refusal, not an LLM request. Native UI entries never append
-chat messages, call tools, or use `harness.deliver`.
+chat messages, call tools, or deliver into the session.
 
 The **15-name RPC facade and named action channel are the bridge's own IPC**, not
 OpenCode server RPC registration APIs. `mc-ui/ipc.mjs` runs a loopback server with

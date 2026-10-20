@@ -56,11 +56,6 @@ CORPUS_REPLAYS = {
 # run by hand on a machine that has the program, and their fake-backed siblings are the
 # CI gate. Kept apart from CORPUS_REPLAYS because what they need is different.
 LOCAL_HOST_BINARY = {
-    # Pinned OpenCode 1.18.35 / 2.0.26 and Pi 1.3.0: private module sessions,
-    # loopback fake model, one real tool call, then owner-only history and status.
-    "thalamus-harness-module opencode::tests::lanes::real_opencode1_read_and_status",
-    "thalamus-harness-module opencode::tests::lanes::real_opencode2_read_and_status",
-    "thalamus-harness-module opencode::tests::lanes::real_pi_read_and_status",
     # Private pinned hosts expose the effective bootstrap config/runtime; no operator state or quota.
     "thalamus-harness-opencode host::tests::real_opencode_bootstrap_config",
     "thalamus-harness-pi host::tests::real_pi_bootstrap_config",
@@ -68,9 +63,10 @@ LOCAL_HOST_BINARY = {
     # session, sends, steers, reads, checks status and subscribes; loopback fake model.
     "thalamus-harness-module runner::tests::real_opencode1_llm_runner_session",
     "thalamus-harness-module runner::real_system_tests::real_opencode1_frozen_system_and_fail_closed",
-    # THALAMUS_OPENCODE_BIN (1.18.35): private server close and deletion of its owned
-    # state, no prompts, operator database, provider credentials, or model requests.
-    "thalamus-harness-module opencode::tests::real_private_host_close_delete",
+    # THALAMUS_OPENCODE_BIN (1.18.35): a private server stopped as a module restart does,
+    # then deletion of its owned state; no prompts, operator database, provider
+    # credentials, or model requests.
+    "thalamus-harness-module opencode::tests::real_private_host_delete_after_shutdown",
     # THALAMUS_OMP_BIN names private OMP 18.11.1 dist/cli.js; THALAMUS_BUN_BIN names
     # Bun 1.4.2. Empty private HOME/cwd, no tools, loopback fake model; never user quota.
     "thalamus-harness-omp host::tests::real_omp_private_host",
@@ -106,9 +102,6 @@ LOCAL_HOST_BINARY = {
     # copy against fake_provider.mjs. THALAMUS_NODE_BIN optionally names Node.
     # No operator ~/.claude, production gateway, or provider quota.
     "thalamus-core upstream_credential::shape::tests::real_claude_dummy_key_native_shape_recording",
-    # THALAMUS_CLAUDE_BIN: module management through Claude Code 2.1.291 with a
-    # private HOME/config and the loopback fake provider; no production gateway or quota.
-    "thalamus-harness-module claude::tests::real_claude_module_session",
     # Needs CK_SUBC_BIN (a ck-subc built at the subconscious commit pinned in Cargo.toml)
     # and a privately installed standard OpenCode 1.18.35. Drives the llm-runner
     # conformance kit over real daemon management routes, with a scripted loopback
@@ -132,11 +125,8 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-opencode host::tests::real_opencode2_refuses_v1_only_bridge",
     "thalamus-harness-opencode host::tests::real_opencode2_bridge_token_stays_out_of_tool_shell",
     "thalamus-harness-opencode host::tests::real_opencode2_kill_escalation_reaps_tool_groups",
-    "thalamus-harness-module opencode::tests::lanes::real_opencode2_module_session",
-    # THALAMUS_PI_BIN must name the pinned 1.3.0 release executable, not its managed
-    # launcher: the module uses a private agent root and probes/pi/mock_provider.py.
-    "thalamus-harness-module opencode::tests::lanes::real_pi_module_session",
-    "thalamus-harness-module opencode::tests::real_opencode_bridge_delivery_and_tied_history_order",
+    # THALAMUS_OPENCODE_BIN (1.18.35): native tools off and on through the private host's
+    # bridge, with a loopback fake model and a fake tool provider.
     "thalamus-harness-module opencode::tests::real_opencode_native_tools_off_and_on_provider_envelope",
     # THALAMUS_OPENCODE2_BIN: a private OpenCode 2.0.26 (probes/opencode2/install.sh), driven
     # with probes/opencode2/host.py's scripted model on a private port and scratch root.

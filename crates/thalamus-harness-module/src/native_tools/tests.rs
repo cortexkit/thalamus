@@ -193,7 +193,7 @@ pub(crate) fn scope() -> crate::management::SessionScope {
 }
 
 pub(crate) fn selections() -> Vec<Selection> {
-    vec![serde_json::from_value(json!({"capabilities":["code.read/v1","code.edit/v1","shell.exec/v1","code.outline/v1"],"preset":"head","allow":"all"})).unwrap()]
+    vec![serde_json::from_value(json!({"module_id":"aft","preset":"head","allow":"all"})).unwrap()]
 }
 
 #[test]
@@ -422,13 +422,12 @@ fn daemon_catalog_selects_only_declared_tool_provider_roles() {
 }
 
 #[tokio::test]
-async fn native_allow_filter_drops_unknown_and_out_of_capability_names() {
+async fn native_allow_filter_drops_unknown_names() {
     let (_root, ledger) = freeze_ledger();
     let provider = FakeAft::new(1000);
-    let policy = serde_json::from_value(
-        json!({"capabilities":["code.read/v1","code.edit/v1"],"allow":["read","bash","missing"]}),
-    )
-    .unwrap();
+    let policy =
+        serde_json::from_value(json!({"module_id":"aft","allow":["read","bash","missing"]}))
+            .unwrap();
     let lane = Lane::freeze(provider, ledger, scope(), &[policy])
         .await
         .unwrap();
@@ -439,13 +438,13 @@ async fn native_allow_filter_drops_unknown_and_out_of_capability_names() {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect::<Vec<_>>(),
-        ["read"],
-        "allow/capability filter widened registration"
+        ["read", "bash"],
+        "allow filter widened registration"
     );
     assert_eq!(lane.catalog()["tools"][0]["module_id"], "aft");
     assert_eq!(
         serde_json::to_value(lane.registrations()).unwrap(),
-        json!([{"module_id":"aft","preset":null,"names":["read"],"dropped":["bash","missing"]}])
+        json!([{"module_id":"aft","preset":null,"names":["read","bash"],"dropped":["missing"]}])
     );
 }
 
@@ -454,8 +453,8 @@ async fn native_catalog_preserves_params_and_preset_and_omits_default_preset() {
     let (_root, ledger) = freeze_ledger();
     let provider = FakeAft::new(1000);
     let policies: Vec<Selection> = serde_json::from_value(json!([
-        {"capabilities":["code.read/v1"],"preset":"worker","params":{"confine":"root","remote_exec":false},"allow":"all"},
-        {"capabilities":["code.edit/v1"]}
+        {"module_id":"aft","preset":"worker","params":{"confine":"root","remote_exec":false},"allow":["read"]},
+        {"module_id":"aft","allow":["edit"]}
     ])).unwrap();
     Lane::freeze(provider.clone(), ledger, scope(), &policies)
         .await
@@ -475,87 +474,10 @@ async fn native_catalog_preserves_params_and_preset_and_omits_default_preset() {
 }
 
 #[tokio::test]
-async fn native_discovery_resolves_tags_from_each_entry_preset_and_caches_equal_requests() {
+async fn native_zero_tools_is_not_an_error() {
     let (_root, ledger) = freeze_ledger();
     let provider = FakeAft::new(1000);
-    let mut default = catalog(1000);
-    default["tools"] = json!([]);
-    provider
-        .catalogs
-        .lock()
-        .unwrap()
-        .insert("aft".into(), default);
-    let mut worker = catalog(1000);
-    worker["tools"] = json!([worker["tools"][0].clone()]);
-    worker["tools"][0]["name"] = json!("ask");
-    worker["tools"][0]["capabilities"] = json!(["helper.ask/v1"]);
-    provider
-        .preset_catalogs
-        .lock()
-        .unwrap()
-        .insert(("aft".into(), "worker".into()), worker);
-    let policies: Vec<Selection> = serde_json::from_value(json!([
-        {"capabilities":["helper.ask/v1"],"preset":"worker","params":{"scope":"project"},"allow":["ask"]},
-        {"capabilities":["helper.ask/v1"],"preset":"worker","params":{"scope":"project"},"allow":["missing"]}
-    ])).unwrap();
-    let lane = Lane::freeze(provider.clone(), ledger, scope(), &policies)
-        .await
-        .expect("worker-only capability was not discovered");
-    assert_eq!(lane.registrations()[0].names, ["ask"]);
-    assert!(lane.registrations()[1].names.is_empty());
-    assert_eq!(lane.registrations()[1].dropped, ["missing"]);
-    let requests = provider.requests.lock().unwrap();
-    assert_eq!(
-        requests.len(),
-        1,
-        "equal catalog selections were fetched twice"
-    );
-    assert_eq!(
-        requests[0].1["arguments"],
-        json!({"preset":"worker","params":{"scope":"project"}})
-    );
-}
-
-#[tokio::test]
-async fn native_unserved_capability_refuses_without_fetching_selected_catalog() {
-    let (_root, ledger) = freeze_ledger();
-    let provider = FakeAft::new(1000);
-    let policy = serde_json::from_value(json!({"capabilities":["unknown/v1"]})).unwrap();
-    let error = Lane::freeze(provider.clone(), ledger, scope(), &[policy])
-        .await
-        .err()
-        .expect("unserved capability accepted");
-    assert_eq!(
-        error.refusal,
-        OpenSessionError::CapabilityUnserved {
-            capability: "unknown/v1".into()
-        }
-    );
-    assert_eq!(provider.requests.lock().unwrap().len(), 1);
-}
-
-#[tokio::test]
-async fn native_all_excludes_untagged_tools_and_zero_tools_is_not_an_error() {
-    let (_root, ledger) = freeze_ledger();
-    let provider = FakeAft::new(1000);
-    let mut catalog = catalog(1000);
-    catalog["tools"][0]["capabilities"] = json!([]);
-    provider
-        .catalogs
-        .lock()
-        .unwrap()
-        .insert("aft".into(), catalog);
-    let policy = serde_json::from_value(
-        json!({"capabilities":["code.edit/v1","shell.exec/v1","code.outline/v1"]}),
-    )
-    .unwrap();
-    let lane = Lane::freeze(provider.clone(), ledger.clone(), scope(), &[policy])
-        .await
-        .unwrap();
-    assert_eq!(lane.catalog()["tools"].as_array().unwrap().len(), 5);
-    let policy =
-        serde_json::from_value(json!({"capabilities":["code.edit/v1"],"allow":["missing"]}))
-            .unwrap();
+    let policy = serde_json::from_value(json!({"module_id":"aft","allow":["missing"]})).unwrap();
     let lane = Lane::freeze(provider, ledger, scope(), &[policy])
         .await
         .unwrap();
@@ -564,74 +486,41 @@ async fn native_all_excludes_untagged_tools_and_zero_tools_is_not_an_error() {
 }
 
 #[tokio::test]
-async fn native_discovery_accepts_result_envelopes_from_other_tool_providers() {
+async fn native_catalog_accepts_result_envelopes_from_other_tool_providers() {
     let (_root, ledger) = freeze_ledger();
     let provider = FakeAft::new(1000);
-    provider
-        .modules
-        .lock()
-        .unwrap()
-        .push("events-provider".into());
     provider.catalogs.lock().unwrap().insert(
         "events-provider".into(),
         json!({"result":{"generation":"empty","catalog_digest":"empty","tools":[]}}),
     );
-    let policy = serde_json::from_value(json!({"capabilities":["code.read/v1"]})).unwrap();
+    let policy = serde_json::from_value(json!({"module_id":"events-provider"})).unwrap();
     let lane = Lane::freeze(provider.clone(), ledger, scope(), &[policy])
         .await
         .unwrap();
-    assert_eq!(lane.registrations()[0].names, ["read"]);
-    assert_eq!(provider.requests.lock().unwrap().len(), 2);
+    assert!(lane.registrations()[0].names.is_empty());
+    assert_eq!(provider.requests.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
-async fn native_ambiguity_spanning_entries_and_collisions_refuse() {
+async fn native_tool_name_collision_across_entries_refuses() {
     let (_root, ledger) = freeze_ledger();
     let provider = FakeAft::new(1000);
-    provider.modules.lock().unwrap().push("repository".into());
-    let read = serde_json::from_value(json!({"capabilities":["code.read/v1"]})).unwrap();
-    let error = Lane::freeze(provider.clone(), ledger.clone(), scope(), &[read])
-        .await
-        .err()
-        .unwrap();
-    assert_eq!(
-        error.refusal,
-        OpenSessionError::CapabilityAmbiguous {
-            capability: "code.read/v1".into(),
-            module_ids: vec!["aft".into(), "repository".into()]
-        }
-    );
     let mut second = catalog(1000);
     second["tools"] = json!([second["tools"][0].clone()]);
-    second["tools"][0]["capabilities"] = json!(["repository.read/v1"]);
     provider
         .catalogs
         .lock()
         .unwrap()
         .insert("repository".into(), second);
-    let spans =
-        serde_json::from_value(json!({"capabilities":["code.read/v1","repository.read/v1"]}))
-            .unwrap();
-    assert_eq!(
-        Lane::freeze(provider.clone(), ledger.clone(), scope(), &[spans])
-            .await
-            .err()
-            .unwrap()
-            .refusal,
-        OpenSessionError::EntrySpansProviders {
-            module_ids: vec!["aft".into(), "repository".into()]
-        }
-    );
     let entries: Vec<Selection> = serde_json::from_value(
-        json!([{ "capabilities":["code.read/v1"] },{ "capabilities":["repository.read/v1"] }]),
+        json!([{ "module_id":"aft","allow":["read"] },{ "module_id":"repository" }]),
     )
     .unwrap();
     assert_eq!(
         Lane::freeze(provider, ledger, scope(), &entries)
             .await
             .err()
-            .unwrap()
-            .refusal,
+            .unwrap(),
         OpenSessionError::NativeToolNameCollision {
             name: "read".into()
         }
@@ -647,77 +536,10 @@ pub(crate) fn scope_denied() -> Outcome {
 }
 
 #[tokio::test]
-async fn native_discovery_skips_scope_denied_provider_without_ambiguity() {
-    let (_root, ledger) = freeze_ledger();
-    let provider = FakeAft::new(1000);
-    for module_id in ["restricted-z", "restricted-a", "restricted-z"] {
-        provider.modules.lock().unwrap().push(module_id.into());
-        provider
-            .open_errors
-            .lock()
-            .unwrap()
-            .insert(module_id.into(), [Some(scope_denied())].into());
-    }
-    let policy = serde_json::from_value(json!({"capabilities":["code.read/v1"]})).unwrap();
-    let lane = Lane::freeze(provider.clone(), ledger, scope(), &[policy])
-        .await
-        .expect("scope-denied discovery became fatal");
-    assert_eq!(lane.unreachable(), ["restricted-a", "restricted-z"]);
-    assert_eq!(lane.registrations()[0].module_id, "aft");
-    assert_eq!(lane.registrations()[0].names, ["read"]);
-    assert_eq!(provider.requests.lock().unwrap().len(), 1);
-}
-
-#[tokio::test]
-async fn native_discovery_never_opens_its_own_tool_provider() {
-    let (_root, ledger) = freeze_ledger();
-    let provider = FakeAft::new(1000);
-    provider
-        .modules
-        .lock()
-        .unwrap()
-        .push(crate::MODULE_ID.into());
-    provider
-        .open_errors
-        .lock()
-        .unwrap()
-        .insert(crate::MODULE_ID.into(), [Some(scope_denied())].into());
-    let policy = serde_json::from_value(json!({"capabilities":["code.read/v1"]})).unwrap();
-    let lane = Lane::freeze(provider.clone(), ledger, scope(), &[policy])
-        .await
-        .unwrap();
-    assert!(
-        lane.unreachable().is_empty(),
-        "self was attempted as a discovery target"
-    );
-    assert_eq!(*provider.targets.lock().unwrap(), ["aft"]);
-}
-
-#[tokio::test]
-async fn native_discovery_with_only_scope_denied_provider_is_unserved() {
-    let (_root, ledger) = freeze_ledger();
-    let provider = FakeAft::new(1000);
-    provider
-        .open_errors
-        .lock()
-        .unwrap()
-        .insert("aft".into(), [Some(scope_denied())].into());
-    let policy = serde_json::from_value(json!({"capabilities":["code.read/v1"]})).unwrap();
-    let error = Lane::freeze(provider.clone(), ledger, scope(), &[policy])
-        .await
-        .err()
-        .unwrap();
-    assert_eq!(
-        error.reply(),
-        json!({"ok":false,"error":"capability_unserved","capability":"code.read/v1","unreachable":["aft"]})
-    );
-    assert!(provider.requests.lock().unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn native_discovery_other_route_and_catalog_failures_remain_fatal() {
+async fn native_route_and_catalog_failures_name_the_module() {
     for outcome in [
-        Outcome::unavailable_for("restricted"),
+        Outcome::unavailable_for("aft"),
+        scope_denied(),
         Outcome::ProviderError {
             code: "scope_owner_mismatch".into(),
             message: "wrong scope owner".into(),
@@ -726,24 +548,21 @@ async fn native_discovery_other_route_and_catalog_failures_remain_fatal() {
     ] {
         let (_root, ledger) = freeze_ledger();
         let provider = FakeAft::new(1000);
-        provider.modules.lock().unwrap().push("restricted".into());
         provider
             .open_errors
             .lock()
             .unwrap()
-            .insert("restricted".into(), [Some(outcome)].into());
-        let policy = serde_json::from_value(json!({"capabilities":["code.read/v1"]})).unwrap();
-        let error = Lane::freeze(provider, ledger, scope(), &[policy])
-            .await
-            .err()
-            .unwrap();
+            .insert("aft".into(), [Some(outcome)].into());
+        let policy = serde_json::from_value(json!({"module_id":"aft"})).unwrap();
         assert_eq!(
-            error.refusal,
+            Lane::freeze(provider, ledger, scope(), &[policy])
+                .await
+                .err()
+                .unwrap(),
             OpenSessionError::NativeCatalogUnavailable {
-                module_id: "restricted".into()
+                module_id: "aft".into()
             }
         );
-        assert!(error.unreachable.is_empty());
     }
     for code in ["scope_not_carrier", "invalid_request"] {
         let (_root, ledger) = freeze_ledger();
@@ -752,18 +571,16 @@ async fn native_discovery_other_route_and_catalog_failures_remain_fatal() {
             "aft".into(),
             json!({"code":code,"message":"catalog failed"}),
         );
-        let policy = serde_json::from_value(json!({"capabilities":["code.read/v1"]})).unwrap();
-        let error = Lane::freeze(provider, ledger, scope(), &[policy])
-            .await
-            .err()
-            .unwrap();
+        let policy = serde_json::from_value(json!({"module_id":"aft"})).unwrap();
         assert_eq!(
-            error.refusal,
+            Lane::freeze(provider, ledger, scope(), &[policy])
+                .await
+                .err()
+                .unwrap(),
             OpenSessionError::NativeCatalogUnavailable {
                 module_id: "aft".into()
             }
         );
-        assert!(error.unreachable.is_empty());
     }
     let (_root, ledger) = freeze_ledger();
     let provider = FakeAft::new(1000);
@@ -772,13 +589,12 @@ async fn native_discovery_other_route_and_catalog_failures_remain_fatal() {
         .lock()
         .unwrap()
         .insert("aft".into(), json!({"tools":"malformed"}));
-    let policy = serde_json::from_value(json!({"capabilities":["code.read/v1"]})).unwrap();
+    let policy = serde_json::from_value(json!({"module_id":"aft"})).unwrap();
     assert_eq!(
         Lane::freeze(provider, ledger, scope(), &[policy])
             .await
             .err()
-            .unwrap()
-            .refusal,
+            .unwrap(),
         OpenSessionError::NativeCatalogUnavailable {
             module_id: "aft".into()
         }
@@ -786,31 +602,9 @@ async fn native_discovery_other_route_and_catalog_failures_remain_fatal() {
 }
 
 #[tokio::test]
-async fn native_selected_catalog_reuses_successful_discovery_catalog() {
+async fn native_named_module_selection_registers_that_module() {
     let (_root, ledger) = freeze_ledger();
     let provider = FakeAft::new(1000);
-    provider
-        .open_errors
-        .lock()
-        .unwrap()
-        .insert("aft".into(), [None, Some(scope_denied())].into());
-    let policy = serde_json::from_value(json!({"capabilities":["code.read/v1"]})).unwrap();
-    // Discovery and selection use the same request, so selection must consume the cached
-    // catalog rather than opening a second route that could disagree about reachability.
-    let lane = Lane::freeze(provider.clone(), ledger, scope(), &[policy])
-        .await
-        .expect("the selected catalog was fetched twice");
-    assert_eq!(lane.registrations()[0].names, ["read"]);
-    assert_eq!(provider.opens.lock().unwrap().len(), 1);
-}
-
-#[tokio::test]
-async fn native_named_module_selection_registers_that_module_even_when_a_tag_is_shared() {
-    let (_root, ledger) = freeze_ledger();
-    let provider = FakeAft::new(1000);
-    // `repository` serves the same `code.read/v1` tag as `aft`, which makes capability
-    // discovery ambiguous. Naming the module must bypass discovery entirely.
-    provider.modules.lock().unwrap().push("repository".into());
     let mut repository = catalog(1000);
     repository["tools"] = json!([repository["tools"][0].clone()]);
     repository["tools"][0]["name"] = json!("repo_read");
@@ -820,27 +614,25 @@ async fn native_named_module_selection_registers_that_module_even_when_a_tag_is_
         .unwrap()
         .insert("repository".into(), repository);
     let named: Selection = serde_json::from_value(
-        json!({"capabilities":[],"module_id":"repository","preset":"worker","params":{"scope":"read"}}),
+        json!({"module_id":"repository","preset":"worker","params":{"scope":"read"}}),
     )
     .unwrap();
     let lane = Lane::freeze(provider.clone(), ledger.clone(), scope(), &[named])
         .await
-        .expect("a named module was resolved through discovery");
+        .expect("a named module was not fetched directly");
     assert_eq!(
         serde_json::to_value(lane.registrations()).unwrap(),
         json!([{"module_id":"repository","preset":"worker","names":["repo_read"],"dropped":[]}])
     );
     assert_eq!(*provider.targets.lock().unwrap(), ["repository"]);
-    // A failed fetch of the named module never falls back to discovery.
+    // A failed fetch of the named module refuses by that module's name.
     provider.mode.store(1, Ordering::SeqCst);
-    let named: Selection =
-        serde_json::from_value(json!({"capabilities":[],"module_id":"aft"})).unwrap();
+    let named: Selection = serde_json::from_value(json!({"module_id":"aft"})).unwrap();
     assert_eq!(
         Lane::freeze(provider, ledger, scope(), &[named])
             .await
             .err()
-            .unwrap()
-            .refusal,
+            .unwrap(),
         OpenSessionError::NativeCatalogUnavailable {
             module_id: "aft".into()
         }

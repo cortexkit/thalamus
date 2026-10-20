@@ -1,9 +1,4 @@
-use crate::{
-    core_client::*,
-    health::Health,
-    management::{self, SharedLedger},
-    wire, MODULE_ID,
-};
+use crate::{core_client::*, health::Health, management::SharedLedger, wire, MODULE_ID};
 use async_trait::async_trait;
 use cortexkit_store::{Migration, SqliteStore};
 use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
@@ -226,53 +221,6 @@ fn schema_ahead_is_refused_without_opening_ledger() {
             && error.contains("supported: 5"),
         "{error}"
     );
-}
-
-#[test]
-fn closed_delivery_contract_records_no_adapter_for_every_class_and_origin() {
-    let path = scratch::scratch("deliver").join("store.db");
-    let (_store, ledger) = open(&path);
-    for (n, (class, origin)) in [
-        (DeliveryClass::Steer, DeliveryOrigin::Person),
-        (DeliveryClass::Queue, DeliveryOrigin::Person),
-        (DeliveryClass::Steer, DeliveryOrigin::SystemNotice),
-        (DeliveryClass::Queue, DeliveryOrigin::SystemNotice),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let mut request = delivery(&format!("effect-{n}"));
-        request.class = class;
-        request.origin = origin;
-        let body = serde_json::json!({"method":"harness.deliver","params":request});
-        let result =
-            management::dispatch(serde_json::from_value(body.clone()).unwrap(), &ledger).unwrap();
-        assert_eq!(result["ok"], false);
-        assert_eq!(result["error"], "no_adapter");
-        assert_eq!(result["receipt"]["state"]["state"], "not_sent");
-        assert_eq!(result["receipt"]["request"]["text"], request.text);
-        assert_eq!(
-            management::dispatch(serde_json::from_value(body).unwrap(), &ledger).unwrap(),
-            result,
-            "duplicate returns the stored refusal"
-        );
-    }
-    assert_eq!(ledger.lock().unwrap().pending_callbacks().unwrap().len(), 4);
-    let mut body = serde_json::json!({"method":"harness.deliver","params":delivery("effect-0")});
-    body["params"]["text"] = serde_json::json!("different");
-    assert!(management::dispatch(serde_json::from_value(body).unwrap(), &ledger).is_err());
-    for body in [
-        serde_json::json!({"method":"harness.unknown"}),
-        serde_json::json!({"method":"harness.describe","extra":true}),
-        serde_json::json!({"method":"harness.deliver","params":{"class":"teleport"}}),
-    ] {
-        assert!(serde_json::from_value::<management::Request>(body).is_err());
-    }
-    let mut unknown = serde_json::json!({"method":"harness.deliver","params":delivery("fresh")});
-    unknown["params"]["extra"] = serde_json::json!(true);
-    assert!(serde_json::from_value::<management::Request>(unknown).is_err());
-    assert_eq!(management::describe()["adapters"][0]["harness"], "opencode");
-    assert_eq!(management::describe()["admitted_adapters"], 0);
 }
 
 #[tokio::test]
@@ -664,24 +612,38 @@ async fn control_stays_responsive_during_hung_core_and_correlates_replies() {
             );
         }
     }
-    write_frame(
-        &mut daemon,
-        &frame(2, 5, serde_json::json!({"method":"harness.describe"})),
-    )
-    .await
-    .unwrap();
-    let response = tokio::time::timeout(Duration::from_secs(1), rx.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(response.header.epoch, 7);
-    assert_eq!(response.header.channel, 2);
-    assert_eq!(response.header.corr, 5);
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&response.body).unwrap()["result"]
-            ["admitted_adapters"],
-        0
-    );
+    // Route requests still answer on their own channel, epoch and correlation while core
+    // hangs: `events_get` with no publisher, and `role.describe` with no runner surface.
+    for (corr, body, code) in [
+        (
+            5,
+            serde_json::json!({"method":"events_get","params":{}}),
+            None,
+        ),
+        (
+            6,
+            serde_json::json!({"method":"role.describe","params":{}}),
+            Some("transient"),
+        ),
+    ] {
+        write_frame(&mut daemon, &frame(2, corr, body))
+            .await
+            .unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.header.epoch, 7);
+        assert_eq!(response.header.channel, 2);
+        assert_eq!(response.header.corr, corr);
+        assert_eq!(response.header.ty, FrameType::Error);
+        if let Some(code) = code {
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&response.body).unwrap()["code"],
+                code
+            );
+        }
+    }
     drop(daemon);
     assert!(control.await.unwrap().is_ok());
     drainer.abort();

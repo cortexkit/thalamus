@@ -2,7 +2,7 @@ use crate::{
     cli,
     core_client::{spawn_drainer, SubcCoreClient},
     health::Health,
-    management::{self, Request, SharedLedger},
+    management::SharedLedger,
     Error, MODULE_ID,
 };
 use cortexkit_store::SqliteStore;
@@ -78,29 +78,8 @@ pub(crate) fn manifest_declaring(
         .provides(agent_data_roles(declare_agent_data).into_iter().chain([ProviderRole::ManagementSurface {
             operations: vec![
                 ManagementOperation { name: "events_get".into(), kind: ManagementOperationKind::Query, description: None },
-                ManagementOperation { name: "harness.read".into(), kind: ManagementOperationKind::Query, description: None },
-                ManagementOperation { name: "harness.status".into(), kind: ManagementOperationKind::Query, description: None },
                 ManagementOperation {
-                    name: "harness.describe".into(),
-                    kind: ManagementOperationKind::Query,
-                    description: None,
-                },
-                ManagementOperation {
-                    name: "harness.open".into(), kind: ManagementOperationKind::Mutate, description: None,
-                },
-                ManagementOperation {
-                    name: "harness.close".into(), kind: ManagementOperationKind::Mutate, description: None,
-                },
-                ManagementOperation {
-                    name: "harness.delete".into(), kind: ManagementOperationKind::Mutate, description: None,
-                },
-                ManagementOperation {
-                    name: "harness.interrupt".into(), kind: ManagementOperationKind::Mutate, description: None,
-                },
-                ManagementOperation {
-                    name: "harness.deliver".into(),
-                    kind: ManagementOperationKind::Mutate,
-                    description: None,
+                    name: crate::runner::DELETE_EXTENSION.into(), kind: ManagementOperationKind::Mutate, description: None,
                 },
             ],
             // The supervisor supplies THALAMUS_HARNESS_CONFIG with these module-owned launch settings.
@@ -350,7 +329,7 @@ async fn run_inner(
             let opencode1 = config
                 .as_ref()
                 .ok()
-                .filter(|c| c.opencode2.is_none() && !c.executable.as_os_str().is_empty())
+                .filter(|c| !c.executable.as_os_str().is_empty())
                 .map(|c| c.native_tools.clone());
             let participant =
                 crate::agent_data::Participant::open(store.clone(), rows)?.map(Arc::new);
@@ -484,20 +463,6 @@ async fn send(tx: &mpsc::Sender<Frame>, frame: Frame) -> Result<(), Error> {
     Ok(())
 }
 
-struct Job {
-    frame: Frame,
-    request: Request,
-    caller: Option<String>,
-    principal: Option<subc_protocol::Principal>,
-    scope: Option<subc_protocol::scope::ScopeStamp>,
-}
-struct Worker(tokio::task::JoinHandle<()>);
-impl Drop for Worker {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
 pub async fn serve<R: AsyncRead + Unpin>(
     reader: &mut R,
     tx: &mpsc::Sender<Frame>,
@@ -573,12 +538,9 @@ async fn serve_with_participant<R: AsyncRead + Unpin>(
         std::collections::HashMap::<(u16, u32, u64), tokio::task::AbortHandle>::new();
     let mut runner_jobs = tokio::task::JoinSet::new();
     let events = manager.as_ref().and_then(|m| m.session_events.clone());
-    let queries = Arc::new(crate::session_events::scope_query::Queries::default());
-    let worker_queries = queries.clone();
     let mut routes = std::collections::BTreeMap::<
         (u16, u32),
         (
-            String,
             Option<subc_protocol::Principal>,
             subc_protocol::RouteTarget,
             Option<subc_protocol::scope::ScopeStamp>,
@@ -589,112 +551,12 @@ async fn serve_with_participant<R: AsyncRead + Unpin>(
     // `routes` under the same key.
     let mut role_versions =
         std::collections::BTreeMap::<(u16, u32), std::collections::BTreeMap<String, String>>::new();
-    let (work_tx, mut work_rx) = mpsc::channel::<Job>(QUEUE_CAPACITY);
-    let egress = tx.clone();
-    let worker_health = health.clone();
-    let worker_ledger = ledger.clone();
-    let _worker = Worker(tokio::spawn(async move {
-        let mut jobs = tokio::task::JoinSet::new();
-        loop {
-            let job = tokio::select! {
-                Some(_) = jobs.join_next(), if !jobs.is_empty() => continue,
-                job = work_rx.recv(), if jobs.len() < QUEUE_CAPACITY => match job { Some(job) => job, None => break },
-            };
-            let shared = worker_ledger.clone();
-            let manager = manager.clone();
-            let worker_health = worker_health.clone();
-            let egress = egress.clone();
-            let queries = worker_queries.clone();
-            jobs.spawn(async move {
-                let event_stamp = if manager.as_ref().is_some_and(|m| m.session_events.is_some()) {
-                    if let Request::Open { params } = &job.request {
-                        if params.scope.as_ref().is_some_and(|scope| Some(&scope.owner) == job.principal.as_ref()) {
-                            queries.resolve(params.scope.as_ref().expect("scope checked"), &egress).await
-                        } else { None }
-                    } else { None }
-                } else { None };
-                let result = match job.request {
-                    Request::Open { ref params }
-                        if params.scope.as_ref().zip(job.scope.as_ref()).is_some_and(|(scope, stamp)| {
-                            scope.owner != stamp.owner || scope.scope_ref != stamp.scope_ref || scope.epoch != stamp.scope_epoch
-                        }) => {
-                        Ok(serde_json::json!({"ok":false,"error":"scope_not_carrier"}))
-                    }
-                    Request::Open { ref params }
-                        if params
-                            .scope
-                            .as_ref()
-                            .is_some_and(|scope| Some(&scope.owner) != job.principal.as_ref()) =>
-                    {
-                        // Only the daemon-attested scope owner may assign its scope
-                        // to a host; otherwise a local caller could borrow the module's
-                        // carrier authority for another agent's provider tools.
-                        Ok(serde_json::json!({"ok":false,"error":"scope_owner_mismatch"}))
-                    }
-                    Request::Describe {} => {
-                        let mut description = management::describe();
-                        if let Some(manager) = manager.as_ref() {
-                            description["admitted_adapters"] =
-                                serde_json::json!(manager.admitted_count().await);
-                            description["sessions"] = serde_json::json!(manager.sessions().await);
-                        }
-                        let (status, reason, metrics) = worker_health.report();
-                        if let Some(native) = metrics["components"].get("native_tools") {
-                            description["adapters"][0]["native_tools"] = native.clone();
-                            description["adapters"][0]["capabilities"]["native_tools"] =
-                                native["offered"].clone();
-                            if native["offered"] == true {
-                                description["adapters"][0]["capabilities"]["tools"] =
-                                    serde_json::json!("native");
-                            }
-                        }
-                        description["health"] =
-                            serde_json::json!({"status":status,"reason":reason,"metrics":metrics});
-                        Ok(description)
-                    }
-                    request => match manager {
-                        Some(manager) => {
-                            management::dispatch_live_scoped(
-                                request,
-                                job.caller.as_deref(),
-                                job.principal.as_ref(),
-                                &manager,
-                                event_stamp.as_ref(),
-                            )
-                            .await
-                        }
-                        None => tokio::task::spawn_blocking(move || {
-                            management::dispatch(request, &shared.ok_or("ledger unavailable")?)
-                        })
-                        .await
-                        .unwrap_or_else(|e| Err(e.into())),
-                    },
-                };
-                let response = match result {
-                    Ok(value) => {
-                        crate::logging::refusal("management", &value);
-                        reply(&job.frame, FrameType::Response, serde_json::json!({"result":value}))
-                    }
-                    Err(e) => {
-                        tracing::warn!(target: "ledger", reason = "delivery_refused", "harness management operation failed");
-                        error(&job.frame, "delivery_refused", &e.to_string())
-                    }
-                };
-                if let Ok(frame) = response {
-                    let _ = send(&egress, frame).await;
-                }
-            });
-        }
-    }));
     let mut agent_jobs = tokio::task::JoinSet::new();
     loop {
         let frame = match read_frame(reader).await? {
             Some(frame) => frame,
             None => return Ok(()),
         };
-        if queries.receive(&frame) {
-            continue;
-        }
         match frame.header.ty {
             FrameType::Goodbye if frame.header.channel == 0 => return Ok(()),
             FrameType::Ping if frame.header.channel == 0 => {
@@ -720,11 +582,6 @@ async fn serve_with_participant<R: AsyncRead + Unpin>(
                             {
                                 // The authenticated daemon stamps scope/principal on route.bind.
                                 // Use those stamps to isolate callers, never identity claimed in an RPC body.
-                                let caller = if body["scope"].is_null() {
-                                    format!("route:{channel}:{}", body["epoch"])
-                                } else {
-                                    management::caller_identity(&body["scope"], &body["principal"])
-                                };
                                 if let Some(epoch) =
                                     body["epoch"].as_u64().and_then(|n| u32::try_from(n).ok())
                                 {
@@ -747,7 +604,6 @@ async fn serve_with_participant<R: AsyncRead + Unpin>(
                                         routes.insert(
                                             (channel, epoch),
                                             (
-                                                caller,
                                                 principal,
                                                 target,
                                                 serde_json::from_value(body["scope"].clone()).ok(),
@@ -769,8 +625,8 @@ async fn serve_with_participant<R: AsyncRead + Unpin>(
                 let binding = routes
                     .get(&(frame.header.channel, frame.header.epoch))
                     .cloned();
-                if binding.as_ref().is_some_and(|(_, _, target, _, _)| matches!(target, subc_protocol::RouteTarget::InternalService { module_id, service_id } if module_id == MODULE_ID && service_id == cortexkit_role_agent_data::SERVICE_ID)) {
-                    let principal = binding.and_then(|(_, p, _, _, _)| p);
+                if binding.as_ref().is_some_and(|(_, target, _, _)| matches!(target, subc_protocol::RouteTarget::InternalService { module_id, service_id } if module_id == MODULE_ID && service_id == cortexkit_role_agent_data::SERVICE_ID)) {
+                    let principal = binding.and_then(|(p, _, _, _)| p);
                     if !crate::agent_data::admitted(principal.as_ref()) {
                         send(tx, error(&frame, "caller_forbidden", "only entorhinal may move agent data")?).await?;
                         continue;
@@ -803,12 +659,10 @@ async fn serve_with_participant<R: AsyncRead + Unpin>(
                         continue;
                     }
                     let events = events.clone();
-                    let stamp = binding
-                        .as_ref()
-                        .and_then(|(_, _, _, stamp, _)| stamp.clone());
+                    let stamp = binding.as_ref().and_then(|(_, _, stamp, _)| stamp.clone());
                     let principal = binding
                         .as_ref()
-                        .and_then(|(_, principal, _, _, _)| principal.clone());
+                        .and_then(|(principal, _, _, _)| principal.clone());
                     let egress = tx.clone();
                     agent_jobs.spawn(async move {
                         let response = tokio::task::spawn_blocking(move || {
@@ -852,7 +706,7 @@ async fn serve_with_participant<R: AsyncRead + Unpin>(
                     };
                     let Some(identity) = binding
                         .as_ref()
-                        .and_then(|(_, _, _, _, identity)| identity.clone())
+                        .and_then(|(_, _, _, identity)| identity.clone())
                     else {
                         send(
                             tx,
@@ -869,10 +723,8 @@ async fn serve_with_participant<R: AsyncRead + Unpin>(
                         identity,
                         principal: binding
                             .as_ref()
-                            .and_then(|(_, principal, _, _, _)| principal.clone()),
-                        stamp: binding
-                            .as_ref()
-                            .and_then(|(_, _, _, stamp, _)| stamp.clone()),
+                            .and_then(|(principal, _, _, _)| principal.clone()),
+                        stamp: binding.as_ref().and_then(|(_, _, stamp, _)| stamp.clone()),
                         role_versions: role_versions
                             .get(&(frame.header.channel, frame.header.epoch))
                             .cloned(),
@@ -902,35 +754,14 @@ async fn serve_with_participant<R: AsyncRead + Unpin>(
                     }
                     continue;
                 }
-                let parsed = if frame.body.len() <= MAX_REQUEST_BYTES {
-                    serde_json::from_slice::<Request>(&frame.body).map_err(|e| e.to_string())
+                // Every operation this module serves is matched above; anything else
+                // is refused.
+                let message = if frame.body.len() <= MAX_REQUEST_BYTES {
+                    "unknown management method"
                 } else {
-                    Err("request exceeds 64 KiB".into())
+                    "request exceeds 64 KiB"
                 };
-                match parsed {
-                    Ok(request) => {
-                        if let Err(job) = work_tx.try_send(Job {
-                            frame,
-                            request,
-                            caller: binding.as_ref().map(|(caller, _, _, _, _)| caller.clone()),
-                            scope: binding
-                                .as_ref()
-                                .and_then(|(_, _, _, stamp, _)| stamp.clone()),
-                            principal: binding.and_then(|(_, principal, _, _, _)| principal),
-                        }) {
-                            send(
-                                tx,
-                                error(
-                                    &job.into_inner().frame,
-                                    "busy",
-                                    "bounded dispatch queue full",
-                                )?,
-                            )
-                            .await?;
-                        }
-                    }
-                    Err(e) => send(tx, error(&frame, "invalid_request", &e)?).await?,
-                }
+                send(tx, error(&frame, "invalid_request", message)?).await?;
             }
             FrameType::Cancel => {
                 if let Some(handle) = subscriptions.remove(&(

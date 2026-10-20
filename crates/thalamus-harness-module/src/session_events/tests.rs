@@ -480,42 +480,6 @@ fn event_namespace_does_not_raise_old_ledger_floor_and_retention_is_bounded() {
     let (_store, _old_ledger) = crate::tests::open(&root.path().join("store.db"));
 }
 
-#[tokio::test]
-async fn scope_describe_uses_registered_connection_and_checks_epoch() {
-    for matching in [true, false] {
-        let queries = Arc::new(scope_query::Queries::default());
-        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-        let resolver = queries.clone();
-        let task = tokio::spawn(async move { resolver.resolve(&scope(), &tx).await });
-        let request = rx.recv().await.unwrap();
-        let decoded: subc_protocol::session::ModuleControlRequestFromModule =
-            serde_json::from_slice(&request.body).unwrap();
-        assert!(
-            matches!(decoded, subc_protocol::session::ModuleControlRequestFromModule::ScopeDescribe { owner, scope_ref } if owner == scope().owner && scope_ref == scope().scope_ref)
-        );
-        let mut stamp = stamp(Some("agent-a"), None);
-        stamp.scope_ref = scope().scope_ref;
-        stamp.scope_epoch = if matching {
-            scope().epoch
-        } else {
-            scope().epoch + 1
-        };
-        let response = subc_protocol::Frame::build(
-            subc_protocol::FrameType::Response,
-            request.header.flags,
-            0,
-            request.header.epoch,
-            request.header.corr,
-            serde_json::to_vec(&json!({"op":"scope.describe","status":"live","scope":stamp}))
-                .unwrap(),
-        )
-        .unwrap();
-        assert!(queries.receive(&response));
-        assert_eq!(task.await.unwrap().is_some(), matching);
-        assert!(!queries.receive(&response));
-    }
-}
-
 mod visibility_conditions {
     use super::*;
     macro_rules! case {

@@ -370,19 +370,19 @@ impl Host for FakeHost {
         let registrations = launch
             .selections
             .iter()
-            .filter_map(|selection| {
-                let module = selection.module_id.clone()?;
+            .map(|selection| {
+                let module = selection.module_id.clone();
                 let names = self
                     .provider
                     .as_ref()
                     .map(|p| p.tools(&module, None).into_iter().map(|(n, _)| n).collect())
                     .unwrap_or_default();
-                Some(Registration {
+                Registration {
                     module_id: module,
                     preset: selection.preset.clone(),
                     names,
                     dropped: vec![],
-                })
+                }
             })
             .collect();
         Ok(Launched {

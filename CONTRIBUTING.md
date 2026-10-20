@@ -164,5 +164,5 @@ existing test asserts says so and explains why. Never commit captures, `target/`
 - `docs/`: public contracts and guides, one topic per file. Internal design notes
   live under the ignored `.cortexkit/internal-docs/`.
 - A wire contract change updates its document and its pinned test together, for
-  example [`docs/harness-core-wire-vectors.md`](docs/harness-core-wire-vectors.md)
-  and `crates/thalamus-harness-module/tests/core_wire_vectors.rs`.
+  example [`docs/harness-llm-runner.md`](docs/harness-llm-runner.md)
+  and `crates/thalamus-harness-module/tests/llm_runner_vectors.rs`.

@@ -114,9 +114,9 @@ const UNSERVED_OPS: &[&str] = &[
     ops::SESSION_FLUSH_PREFIX,
 ];
 
-/// Whether `method` belongs to this surface rather than to the `harness.*` dialect.
-/// `harness.delete` with no `session` param is the runner extension acting on the
-/// bound session; with a `session` param it is the older management op.
+/// Whether `method` belongs to this surface. `harness.delete` with no `session` param is
+/// the runner extension acting on the bound session; with a `session` param it names
+/// no session this route is bound to and is refused as an unknown method.
 pub fn serves(method: &str, params: Option<&Value>) -> bool {
     OPS.contains(&method)
         || UNSERVED_OPS.contains(&method)

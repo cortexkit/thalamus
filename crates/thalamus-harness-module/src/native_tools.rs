@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::Arc,
     time::Duration,
@@ -81,18 +81,15 @@ impl Outcome {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Selection {
-    pub capabilities: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preset: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub params: Option<serde_json::Map<String, Value>>,
     #[serde(default)]
     pub allow: Allow,
-    /// The provider module that owns this entry. When set, the entry is fetched from
-    /// exactly that module: no capability discovery, and no fallback to discovery when
-    /// the fetch fails. A fetch-plan item names its provider this way.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub module_id: Option<String>,
+    /// The provider module that owns this entry: the entry is fetched from exactly that
+    /// module. A fetch-plan item names its provider this way.
+    pub module_id: String,
 }
 impl Default for Allow {
     fn default() -> Self {
@@ -121,31 +118,10 @@ pub struct Registration {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(tag = "error", rename_all = "snake_case")]
 pub enum OpenSessionError {
-    CapabilityUnserved {
-        capability: String,
-    },
-    CapabilityAmbiguous {
-        capability: String,
-        module_ids: Vec<String>,
-    },
-    EntrySpansProviders {
-        module_ids: Vec<String>,
-    },
-    NativeCapabilitiesEmpty,
-    NativePresetInvalid {
-        module_id: String,
-        preset: String,
-    },
-    NativeToolNameCollision {
-        name: String,
-    },
-    NativeCatalogUnavailable {
-        module_id: String,
-    },
-    NativeCatalogRefused {
-        module_id: String,
-        code: String,
-    },
+    NativePresetInvalid { module_id: String, preset: String },
+    NativeToolNameCollision { name: String },
+    NativeCatalogUnavailable { module_id: String },
+    NativeCatalogRefused { module_id: String, code: String },
     ScopeNotCarrier,
 }
 impl OpenSessionError {
@@ -154,23 +130,6 @@ impl OpenSessionError {
         reply["ok"] = json!(false);
         if matches!(self, Self::NativeCatalogUnavailable { .. }) {
             reply["retryable"] = json!(true);
-        }
-        reply
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-pub struct OpenFailure {
-    #[serde(flatten)]
-    pub refusal: OpenSessionError,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub unreachable: Vec<String>,
-}
-impl OpenFailure {
-    pub fn reply(&self) -> Value {
-        let mut reply = self.refusal.reply();
-        if !self.unreachable.is_empty() {
-            reply["unreachable"] = json!(self.unreachable);
         }
         reply
     }
@@ -274,7 +233,6 @@ impl Provider for SubcProvider {
 pub struct Lane {
     entries: Vec<Arc<OwnerLane>>,
     registrations: Vec<Registration>,
-    unreachable: Vec<String>,
 }
 #[derive(Debug, Hash, PartialEq, Eq)]
 struct CatalogCacheKey {
@@ -437,7 +395,6 @@ impl Lane {
                 })
                 .collect(),
             registrations: self.registrations.clone(),
-            unreachable: self.unreachable.clone(),
         })
     }
     pub async fn freeze(
@@ -445,26 +402,10 @@ impl Lane {
         ledger: SharedLedger,
         scope: crate::management::SessionScope,
         selections: &[Selection],
-    ) -> Result<Arc<Self>, OpenFailure> {
-        let mut unreachable = Vec::new();
-        Self::freeze_inner(provider, ledger, scope, selections, &mut unreachable)
-            .await
-            .map_err(|refusal| OpenFailure {
-                refusal,
-                unreachable,
-            })
-    }
-    async fn freeze_inner(
-        provider: Arc<dyn Provider>,
-        ledger: SharedLedger,
-        scope: crate::management::SessionScope,
-        selections: &[Selection],
-        unreachable: &mut Vec<String>,
     ) -> Result<Arc<Self>, OpenSessionError> {
         let mut entries = Vec::new();
         let mut registrations = Vec::new();
         let mut names = HashSet::new();
-        let mut unreachable_providers = BTreeSet::new();
         let mut catalog_cache = HashMap::new();
         let calls = Arc::new(Mutex::new(Default::default()));
         let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -475,117 +416,24 @@ impl Lane {
             calls: calls.clone(),
             closed: closed.clone(),
         };
-        // An absent policy, or one whose every entry names its module, must not trigger
-        // catalog discovery.
-        let mut modules = if selections.iter().all(|s| s.module_id.is_some()) {
-            Vec::new()
-        } else {
-            provider
-                .modules()
-                .await
-                .map_err(|_| OpenSessionError::NativeCatalogUnavailable {
-                    module_id: "daemon".into(),
-                })?
-        };
-        modules.sort();
-        modules.dedup();
         for selection in selections {
-            let (module_id, catalog) = if let Some(module_id) = &selection.module_id {
-                // A named module is fetched directly; its failure never falls back to
-                // discovery.
-                let catalog = cached_catalog(
-                    &provider,
-                    module_id,
-                    &scope,
-                    catalog_request(selection),
-                    &mut catalog_cache,
-                )
-                .await
-                .map_err(|error| match error {
-                    OpenSessionError::NativePresetInvalid { .. } => error,
-                    _ => OpenSessionError::NativeCatalogUnavailable {
-                        module_id: module_id.clone(),
-                    },
-                })?;
-                (module_id.clone(), catalog)
-            } else {
-                let mut providers = Vec::new();
-                for module_id in &modules {
-                    if module_id == crate::MODULE_ID {
-                        continue;
-                    }
-                    let catalog = match cached_catalog(
-                        &provider,
-                        module_id,
-                        &scope,
-                        catalog_request(selection),
-                        &mut catalog_cache,
-                    )
-                    .await
-                    {
-                        Ok(catalog) => catalog,
-                        Err(OpenSessionError::ScopeNotCarrier) => {
-                            // A route denied to this session cannot supply its tools or
-                            // compete with a reachable provider for a capability tag.
-                            unreachable_providers.insert(module_id.clone());
-                            *unreachable = unreachable_providers.iter().cloned().collect();
-                            continue;
-                        }
-                        Err(error) => return Err(error),
-                    };
-                    let tags: HashSet<_> = catalog
-                        .tools
-                        .iter()
-                        .flat_map(|t| t.capabilities.iter().cloned())
-                        .collect();
-                    providers.push((module_id.clone(), tags));
-                }
-                if selection.capabilities.is_empty() {
-                    return Err(OpenSessionError::NativeCapabilitiesEmpty);
-                }
-                let mut owners = std::collections::BTreeSet::new();
-                for capability in &selection.capabilities {
-                    let matches: Vec<_> = providers
-                        .iter()
-                        .filter(|(_, tags)| tags.contains(capability))
-                        .map(|(id, _)| id.clone())
-                        .collect();
-                    match matches.as_slice() {
-                        [] => {
-                            return Err(OpenSessionError::CapabilityUnserved {
-                                capability: capability.clone(),
-                            })
-                        }
-                        [owner] => {
-                            owners.insert(owner.clone());
-                        }
-                        _ => {
-                            return Err(OpenSessionError::CapabilityAmbiguous {
-                                capability: capability.clone(),
-                                module_ids: matches,
-                            })
-                        }
-                    }
-                }
-                if owners.len() != 1 {
-                    return Err(OpenSessionError::EntrySpansProviders {
-                        module_ids: owners.into_iter().collect(),
-                    });
-                }
-                let module_id = owners
-                    .into_iter()
-                    .next()
-                    .expect("nonempty capabilities resolved");
-                let catalog = cached_catalog(
-                    &provider,
-                    &module_id,
-                    &scope,
-                    catalog_request(selection),
-                    &mut catalog_cache,
-                )
-                .await?;
-                (module_id, catalog)
-            };
+            let module_id = selection.module_id.clone();
+            // A named module is fetched directly; any failure but a refused preset is
+            // reported as that module's catalog being unavailable.
+            let catalog = cached_catalog(
+                &provider,
+                &module_id,
+                &scope,
+                catalog_request(selection),
+                &mut catalog_cache,
+            )
+            .await
+            .map_err(|error| match error {
+                OpenSessionError::NativePresetInvalid { .. } => error,
+                _ => OpenSessionError::NativeCatalogUnavailable {
+                    module_id: module_id.clone(),
+                },
+            })?;
             let entry =
                 OwnerLane::freeze(owner_context.clone(), module_id.clone(), selection, catalog)
                     .await?;
@@ -614,14 +462,10 @@ impl Lane {
         Ok(Arc::new(Self {
             entries,
             registrations,
-            unreachable: unreachable.clone(),
         }))
     }
     pub fn registrations(&self) -> &[Registration] {
         &self.registrations
-    }
-    pub fn unreachable(&self) -> &[String] {
-        &self.unreachable
     }
     pub fn is_empty(&self) -> bool {
         self.entries.iter().all(|e| e.tools.is_empty())
@@ -689,17 +533,12 @@ impl OwnerLane {
             .tools
             .iter()
             .filter(|tool| {
-                // A module-named entry takes every tool the module answered under its preset
-                // and params; a capability-selected entry takes only the tagged tools.
-                (selection.module_id.is_some()
-                    || tool
-                        .capabilities
-                        .iter()
-                        .any(|tag| selection.capabilities.contains(tag)))
-                    && match &selection.allow {
-                        Allow::Names(names) => names.contains(&tool.name),
-                        Allow::All(_) => true,
-                    }
+                // The entry takes every tool the module answered under its preset and
+                // params, narrowed by the allow list.
+                match &selection.allow {
+                    Allow::Names(names) => names.contains(&tool.name),
+                    Allow::All(_) => true,
+                }
             })
             .cloned()
             .collect();

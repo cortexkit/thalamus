@@ -508,11 +508,10 @@ pub async fn fetch(
             .tool_items
             .iter()
             .map(|item| Selection {
-                capabilities: vec![],
                 preset: Some(item.preset.clone()),
                 params: Some(item.params.clone()),
                 allow: Allow::All(All::All),
-                module_id: Some(item.provider.clone()),
+                module_id: item.provider.clone(),
             })
             .collect(),
         tools,

@@ -1,6 +1,5 @@
 //! Best-effort session notices and scope-gated retrieval of their canonical bodies.
 pub mod live;
-pub(crate) mod scope_query;
 mod store;
 
 use crate::{health::Health, Error};
@@ -25,22 +24,13 @@ pub(crate) async fn subscribe(
     publisher: Arc<Publisher>,
     runner: &crate::lanes::Runner,
     session: &thalamus_harness::contract::SessionHandle,
-    lane: crate::lanes::Lane,
     root: &std::path::Path,
     scope: Option<&crate::management::SessionScope>,
     stamp: Option<&subc_protocol::scope::ScopeStamp>,
 ) -> Option<tokio::task::JoinHandle<()>> {
     use futures_util::StreamExt;
     use thalamus_harness::contract::Adapter;
-    let mut events = match (lane, runner) {
-        (crate::lanes::Lane::V1, crate::lanes::Runner::V1(runner)) => {
-            runner.events(session).await.ok()?
-        }
-        (crate::lanes::Lane::Pi, crate::lanes::Runner::Pi(runner)) => {
-            runner.events(session).await.ok()?
-        }
-        _ => return None,
-    };
+    let mut events = runner.0.events(session).await.ok()?;
     let contract_scope = scope
         .map(|scope| {
             let subc_protocol::Principal::Reserved { module_id } = &scope.owner else {

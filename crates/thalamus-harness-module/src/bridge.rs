@@ -1,10 +1,6 @@
 //! Authenticates plugin admission and allows model/tool steps only for the bound session.
 //! A private launch admits only its bound session and forwards observations to the runner.
-use crate::{
-    health::Health,
-    lanes::{Lane, Runner},
-    Error,
-};
+use crate::{health::Health, lanes::Runner, Error};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{body::Incoming, service::service_fn, Request, Response, StatusCode};
@@ -24,9 +20,6 @@ type ResponseBody = http_body_util::combinators::BoxBody<Bytes, std::convert::In
 const LIMIT: usize = 1024 * 1024;
 #[derive(Default)]
 struct LaunchState {
-    lane: Lane,
-    pi_step: Option<String>,
-    ledger: Option<crate::management::SharedLedger>,
     active: bool,
     session: Option<String>,
     recorded: bool,
@@ -54,11 +47,6 @@ impl Admission for Launch {
             .lock()
             .map(|s| s.active && s.recorded && s.session.as_deref() == Some(&native_id.0))
             .unwrap_or(false)
-    }
-}
-impl thalamus_harness_pi::runner::Admission for Launch {
-    fn admitted(&self, native_id: &NativeSessionId) -> bool {
-        Admission::admitted(self, native_id)
     }
 }
 impl Launch {
@@ -98,12 +86,6 @@ impl Launch {
             }
         }
         state.ui_binding = binding;
-    }
-    pub fn select(&self, lane: Lane, ledger: crate::management::SharedLedger) {
-        if let Ok(mut state) = self.state.lock() {
-            state.lane = lane;
-            state.ledger = Some(ledger);
-        }
     }
     /// Marks the launch's session as runner-managed (off by default). Set it before
     /// the plugin admits the session, since only the admission reply carries it.
@@ -394,17 +376,6 @@ fn valid_id(value: &Value) -> bool {
         .as_str()
         .is_some_and(|s| !s.trim().is_empty() && s.len() <= 512)
 }
-fn notice_id(value: &Value) -> bool {
-    // Notice IDs also travel in Pi's command argument, whose alphabet and size
-    // are narrower than the bridge envelope's general session/message identities.
-    value.as_str().is_some_and(|id| {
-        !id.is_empty()
-            && id.len() <= 128
-            && id.bytes().all(|byte| {
-                byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-')
-            })
-    })
-}
 fn uuid(value: &Value) -> bool {
     value.as_str().is_some_and(|s| {
         s.len() == 36
@@ -591,14 +562,9 @@ fn handle(
     }
     match path {
         "/bridge/v2/admit" => {
-            let capabilities = launch.lane.capabilities(launch.native_tools.is_some());
-            let version_key = if launch.lane == Lane::Pi {
-                "pi_version"
-            } else {
-                "opencode_version"
-            };
+            let capabilities = crate::lanes::capabilities(launch.native_tools.is_some());
             if value["plugin_version"] != "0.1.0"
-                || value[version_key] != launch.lane.version()
+                || value["opencode_version"] != crate::lanes::VERSION
                 || value["capabilities"] != capabilities
             {
                 reply["decision"] = json!("deny");
@@ -623,44 +589,6 @@ fn handle(
                 });
             }
         }
-        "/bridge/v2/notice" => {
-            use thalamus_harness::{contract::*, ledger::ReceiptState};
-            if launch.lane != Lane::Pi || !launch.recorded {
-                return response(StatusCode::UNAUTHORIZED, json!({"error":"not_admitted"}));
-            }
-            if !notice_id(&value["delivery_id"]) {
-                return response(
-                    StatusCode::BAD_REQUEST,
-                    json!({"error":"invalid_notice_payload"}),
-                );
-            }
-            let receipt = launch.ledger.as_ref().and_then(|ledger| {
-                ledger
-                    .lock()
-                    .ok()?
-                    .record(&DeliveryId(value["delivery_id"].as_str()?.into()))
-                    .ok()?
-            });
-            let receipt = receipt.filter(|r| {
-                launch
-                    .sink
-                    .as_ref()
-                    .is_some_and(|(_, s)| r.request.session == s.id)
-                    && r.request.origin == DeliveryOrigin::SystemNotice
-                    && !r.request.text.is_empty()
-                    && matches!(
-                        r.state,
-                        ReceiptState::HandedToHost | ReceiptState::OutcomeUnknown
-                    )
-            });
-            if let Some(receipt) = receipt {
-                reply["decision"] = json!("allow");
-                reply["notice"] = json!({"delivery_id":receipt.request.delivery_id,"content":receipt.request.text});
-            } else {
-                reply["decision"] = json!("deny");
-                reply["reason"] = json!("notice_not_pending_for_session");
-            }
-        }
         "/bridge/v2/observe" => {
             if !launch.recorded || launch.session.as_deref() != Some(session) {
                 return response(StatusCode::UNAUTHORIZED, json!({"error":"not_admitted"}));
@@ -670,7 +598,7 @@ fn handle(
             };
             if !value["hook"]
                 .as_str()
-                .is_some_and(|hook| launch.lane.observe_hooks().contains(&hook))
+                .is_some_and(|hook| crate::lanes::OBSERVE_HOOKS.contains(&hook))
                 || !value["payload"].is_object()
             {
                 return invalid();
@@ -728,48 +656,14 @@ fn hook_allowed(launch: &mut LaunchState, value: &Value) -> bool {
     }
     let payload = &value["payload"];
     match value["hook"].as_str() {
-        Some("experimental.chat.messages.transform") if launch.lane == Lane::V1 => {
+        Some("experimental.chat.messages.transform") => {
             payload["message_ids"].as_array().is_some_and(|ids| {
                 !ids.is_empty()
                     && ids.iter().all(valid_id)
                     && payload["message_count"].as_u64() == Some(ids.len() as u64)
             })
         }
-        Some("session.context") if launch.lane == Lane::V2 => {
-            payload["message_ids"].as_array().is_some_and(|ids| {
-                !ids.is_empty()
-                    && ids.iter().all(valid_id)
-                    && payload["message_count"]
-                        .as_u64()
-                        .is_some_and(|count| count >= ids.len() as u64)
-            })
-        }
-        Some("pi.context") if launch.lane == Lane::Pi => {
-            launch.pi_step = None;
-            if !uuid(&payload["step_id"])
-                || payload.get("leaf_id").is_none()
-                || !(payload["leaf_id"].is_null() || valid_id(&payload["leaf_id"]))
-                || payload["message_count"].as_u64().is_none()
-            {
-                return false;
-            }
-            launch.pi_step = payload["step_id"].as_str().map(str::to_owned);
-            true
-        }
-        Some("pi.before_provider_request") if launch.lane == Lane::Pi => {
-            let step = launch.pi_step.take();
-            uuid(&payload["step_id"])
-                && step.as_deref() == payload["step_id"].as_str()
-                && valid_id(&payload["provider"])
-                && valid_id(&payload["model"])
-                && payload["api"] == "openai-completions"
-        }
-        Some("tool.execute.before") if launch.lane != Lane::Pi => {
-            valid_id(&payload["tool"])
-                && valid_id(&payload["call_id"])
-                && payload["args"].is_object()
-        }
-        Some("pi.tool_call") if launch.lane == Lane::Pi => {
+        Some("tool.execute.before") => {
             valid_id(&payload["tool"])
                 && valid_id(&payload["call_id"])
                 && payload["args"].is_object()
@@ -1006,199 +900,38 @@ mod tests {
 mod lane_tests {
     use super::tests::post;
     use super::*;
-    fn body(lane: Lane) -> Value {
-        let mut body = json!({"protocol_version":2,"request_id":"00000000-0000-4000-8000-000000000001","session_id":"session_one","plugin_version":"0.1.0","capabilities":lane.capabilities(false)});
-        body[if lane == Lane::Pi {
-            "pi_version"
-        } else {
-            "opencode_version"
-        }] = json!(lane.version());
-        body
+    fn body(version: &str) -> Value {
+        json!({"protocol_version":2,"request_id":"00000000-0000-4000-8000-000000000001","session_id":"session_one","plugin_version":"0.1.0","capabilities":crate::lanes::capabilities(false),"opencode_version":version})
     }
-    async fn admitted(lane: Lane) -> (Bridge, Launch) {
+    #[tokio::test]
+    async fn admission_version_and_observe_hooks_are_exact() {
         let bridge = Bridge::start(Arc::new(Health::default())).unwrap();
         let launch = bridge.launch().unwrap();
-        launch.state.lock().unwrap().lane = lane;
+        // Another OpenCode release is refused before the pinned one is admitted.
         assert_eq!(
-            post(&bridge.url, &launch.token, "/bridge/v2/admit", body(lane))
-                .await
-                .1["decision"],
+            post(
+                &bridge.url,
+                &launch.token,
+                "/bridge/v2/admit",
+                body("2.0.26")
+            )
+            .await
+            .1["decision"],
+            "deny"
+        );
+        assert_eq!(
+            post(
+                &bridge.url,
+                &launch.token,
+                "/bridge/v2/admit",
+                body(crate::lanes::VERSION)
+            )
+            .await
+            .1["decision"],
             "allow"
         );
-        (bridge, launch)
-    }
-    async fn gate(bridge: &Bridge, launch: &Launch, hook: &str, payload: Value) -> Value {
-        post(&bridge.url,&launch.token,"/bridge/v2/hook",json!({"protocol_version":2,"request_id":"00000000-0000-4000-8000-000000000002","session_id":"session_one","hook":hook,"payload":payload})).await.1
-    }
-    #[tokio::test]
-    async fn opencode2_model_send_rejects_empty_ids() {
-        let (bridge, launch) = admitted(Lane::V2).await;
-        let reply = gate(
-            &bridge,
-            &launch,
-            "session.context",
-            json!({"message_ids":[],"message_count":1}),
-        )
-        .await;
-        assert_eq!(
-            reply["decision"], "deny",
-            "empty message_ids authorized a model send"
-        );
-        assert_eq!(reply["reason"], "invalid_hook_payload_or_policy");
-    }
-    #[tokio::test]
-    async fn opencode2_model_send_validates_each_id_and_total_count() {
-        let (bridge, launch) = admitted(Lane::V2).await;
-        for payload in [
-            json!({"message_ids":["msg_a",null],"message_count":2}),
-            json!({"message_ids":[""],"message_count":1}),
-            json!({"message_ids":["a","b"],"message_count":1}),
-            json!({"message_ids":["a"],"message_count":1.5}),
-        ] {
-            assert_eq!(
-                gate(&bridge, &launch, "session.context", payload).await["decision"],
-                "deny"
-            );
+        for hook in crate::lanes::OBSERVE_HOOKS {
+            assert_eq!(post(&bridge.url,&launch.token,"/bridge/v2/observe",json!({"protocol_version":2,"request_id":"00000000-0000-4000-8000-000000000003","session_id":"session_one","sequence":1,"hook":hook,"payload":{"event":{}}})).await.1["accepted"],true);
         }
-        assert_eq!(
-            gate(
-                &bridge,
-                &launch,
-                "session.context",
-                json!({"message_ids":["a","b"],"message_count":3})
-            )
-            .await["decision"],
-            "allow"
-        );
-        assert_eq!(
-            gate(
-                &bridge,
-                &launch,
-                "experimental.chat.messages.transform",
-                json!({"message_ids":["a"],"message_count":1})
-            )
-            .await["decision"],
-            "deny"
-        );
-    }
-    #[tokio::test]
-    async fn admission_versions_and_observe_hooks_are_lane_exact() {
-        for lane in [Lane::V1, Lane::V2, Lane::Pi] {
-            let (bridge, launch) = admitted(lane).await;
-            for other in [Lane::V1, Lane::V2, Lane::Pi]
-                .into_iter()
-                .filter(|other| *other != lane)
-            {
-                assert_eq!(
-                    post(&bridge.url, &launch.token, "/bridge/v2/admit", body(other))
-                        .await
-                        .1["decision"],
-                    "deny"
-                );
-            }
-            for hook in lane.observe_hooks() {
-                assert_eq!(post(&bridge.url,&launch.token,"/bridge/v2/observe",json!({"protocol_version":2,"request_id":"00000000-0000-4000-8000-000000000003","session_id":"session_one","sequence":1,"hook":hook,"payload":{"event":{}}})).await.1["accepted"],true);
-            }
-        }
-    }
-    #[tokio::test]
-    async fn pi_notice_rejects_malformed_command_ids_by_name() {
-        let (bridge, launch) = admitted(Lane::Pi).await;
-        for id in [
-            json!(null),
-            json!(""),
-            json!("bad id"),
-            json!("bad@id"),
-            json!("a".repeat(129)),
-        ] {
-            let mut request = body(Lane::Pi);
-            request["delivery_id"] = id;
-            let reply = post(&bridge.url, &launch.token, "/bridge/v2/notice", request).await;
-            assert_eq!(reply.0, StatusCode::BAD_REQUEST);
-            assert_eq!(reply.1["error"], "invalid_notice_payload");
-        }
-    }
-
-    #[tokio::test]
-    async fn pi_dispatch_consumes_the_same_step_once_and_only_measured_provider_api() {
-        let (bridge, launch) = admitted(Lane::Pi).await;
-        let step = "00000000-0000-4000-8000-000000000005";
-        let dispatch =
-            json!({"step_id":step,"provider":"probe","api":"openai-completions","model":"probe"});
-        assert_eq!(
-            gate(
-                &bridge,
-                &launch,
-                "pi.context",
-                json!({"step_id":step,"message_count":1})
-            )
-            .await["decision"],
-            "deny"
-        );
-        assert_eq!(
-            gate(
-                &bridge,
-                &launch,
-                "pi.before_provider_request",
-                dispatch.clone()
-            )
-            .await["decision"],
-            "deny"
-        );
-        assert_eq!(
-            gate(
-                &bridge,
-                &launch,
-                "pi.context",
-                json!({"step_id":step,"leaf_id":null,"message_count":1})
-            )
-            .await["decision"],
-            "allow"
-        );
-        assert_eq!(
-            gate(
-                &bridge,
-                &launch,
-                "pi.before_provider_request",
-                dispatch.clone()
-            )
-            .await["decision"],
-            "allow"
-        );
-        assert_eq!(
-            gate(&bridge, &launch, "pi.before_provider_request", dispatch).await["decision"],
-            "deny"
-        );
-        assert_eq!(
-            gate(
-                &bridge,
-                &launch,
-                "pi.context",
-                json!({"step_id":step,"leaf_id":"entry_1","message_count":1})
-            )
-            .await["decision"],
-            "allow"
-        );
-        assert_eq!(gate(&bridge,&launch,"pi.before_provider_request",json!({"step_id":step,"provider":"probe","api":"anthropic-messages","model":"probe"})).await["decision"],"deny");
-        assert_eq!(
-            gate(
-                &bridge,
-                &launch,
-                "pi.tool_call",
-                json!({"tool":"read","call_id":"call1","args":{}})
-            )
-            .await["decision"],
-            "allow"
-        );
-        assert_eq!(
-            gate(
-                &bridge,
-                &launch,
-                "pi.tool_call",
-                json!({"tool":"read","call_id":"call1","args":[]})
-            )
-            .await["decision"],
-            "deny"
-        );
     }
 }

@@ -11,7 +11,7 @@ use serde_json::{json, value::RawValue, Value};
 use thalamus_harness::{
     contract::*,
     ledger::{DeliveryRequest, Receipt},
-    read_surface::{ReadError, Usage},
+    read_surface::{ReadError, State, Usage},
 };
 
 /// Everything one host launch needs. It is stored with the session so a module restart
@@ -111,44 +111,23 @@ pub trait Host: Send + Sync {
     }
 }
 
-fn open_params(launch: &Launch) -> Result<OpenParams, Value> {
-    let mut params = json!({
-        "harness": "opencode",
-        "project_root": launch.project_root,
-        "open_id": launch.open_id,
-        "native_tools": launch.selections,
-    });
-    for (key, value) in [
-        (
-            "model",
-            serde_json::to_value(&launch.model).unwrap_or(Value::Null),
-        ),
-        (
-            "scope",
-            serde_json::to_value(&launch.scope).unwrap_or(Value::Null),
-        ),
-        (
-            "native_id",
-            serde_json::to_value(&launch.native_id).unwrap_or(Value::Null),
-        ),
-    ] {
-        if !value.is_null() {
-            params[key] = value;
-        }
+fn open_params(launch: &Launch) -> OpenParams {
+    OpenParams {
+        project_root: launch.project_root.clone(),
+        model: launch.model.clone(),
+        native_id: launch.native_id.clone(),
+        scope: launch.scope.clone(),
+        native_tools: launch.selections.clone(),
+        open_id: launch.open_id,
+        bootstrap: Bootstrap {
+            // Runner system text travels through the system transform, never an
+            // instructions file.
+            system: None,
+            ..launch.bootstrap.clone()
+        },
+        model_variant: launch.variant.clone(),
+        runner_session_ref: Some(launch.session_ref.clone()),
     }
-    if let (Some(object), Value::Object(bootstrap)) = (
-        params.as_object_mut(),
-        serde_json::to_value(&launch.bootstrap).unwrap_or(Value::Null),
-    ) {
-        object.extend(bootstrap);
-    }
-    let mut params: OpenParams =
-        serde_json::from_value(params).map_err(|_| json!({"ok":false,"error":"invalid_launch"}))?;
-    // Runner system text travels through the system transform, never an instructions file.
-    params.bootstrap.system = None;
-    params.runner_session_ref = Some(launch.session_ref.clone());
-    params.model_variant = launch.variant.clone();
-    Ok(params)
 }
 
 #[async_trait]
@@ -159,7 +138,7 @@ impl Host for crate::opencode::Manager {
         launch: &Launch,
         stamp: Option<&subc_protocol::scope::ScopeStamp>,
     ) -> Result<Launched, Value> {
-        let params = open_params(launch)?;
+        let params = open_params(launch);
         let reply = self
             .open_managed(key, &params, stamp)
             .await
@@ -194,16 +173,13 @@ impl Host for crate::opencode::Manager {
         session: &SessionId,
     ) -> Result<(HostState, Option<Usage>), ReadError> {
         let status = self.status(key, session).await?;
-        let state = match status["state"].as_str() {
-            Some("idle") => HostState::Idle,
-            Some("busy") => HostState::Busy,
-            Some("ended" | "closed") => HostState::Ended,
-            _ => HostState::Unknown,
+        let state = match status.state {
+            State::Idle => HostState::Idle,
+            State::Busy => HostState::Busy,
+            State::Ended | State::Closed => HostState::Ended,
+            State::Open => HostState::Unknown,
         };
-        Ok((
-            state,
-            serde_json::from_value(status["usage_total"].clone()).ok(),
-        ))
+        Ok((state, status.usage_total))
     }
     async fn delete(&self, key: &str, session: &SessionId) -> bool {
         crate::opencode::Manager::delete(self, key, session).await["ok"] == true
@@ -246,7 +222,7 @@ mod tests {
             native_id: None,
             open_id: uuid::Uuid::new_v4(),
         };
-        let params = open_params(&launch).unwrap();
+        let params = open_params(&launch);
         assert_eq!(params.bootstrap.system, None);
         assert_eq!(params.runner_session_ref.as_deref(), Some("runner-binding"));
         assert_eq!(launch.bootstrap.system.as_deref(), Some("Plan text"));

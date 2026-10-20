@@ -1,10 +1,9 @@
-//! Owns one private server and admitted session per authenticated management caller.
-pub use crate::pi::Config as PiConfig;
+//! Owns one private OpenCode 1 server and admitted session per runner host key.
 use crate::{
     bridge::{Bridge, Launch},
     core_client::{self, CoreClient},
     health::Health,
-    lanes::{Host, Lane, Runner},
+    lanes::{Host, Runner},
     management::SharedLedger,
     Error,
 };
@@ -14,12 +13,11 @@ use serde_json::{json, Value};
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 use thalamus_harness::{
     contract::*,
-    ledger::{DeliveryRequest, LedgerError, LedgerRefusal, Receipt},
+    ledger::{DeliveryRequest, Receipt},
 };
 use thalamus_harness_opencode::{
     host,
     runner::{self, Admission, RunnerOptions},
-    runner_v2,
 };
 use tokio::sync::Mutex;
 
@@ -36,27 +34,12 @@ pub struct Config {
     pub executable: PathBuf,
     #[serde(default)]
     pub plugin: PathBuf,
-    #[serde(default)]
-    pub opencode2: Option<OpenCode2Config>,
-    #[serde(default)]
-    pub pi: Option<PiConfig>,
-    #[serde(default)]
-    pub claude_code: Option<crate::claude::Config>,
     #[serde(default = "empty_object")]
     pub providers: Value,
     #[serde(default)]
     pub native_tools: crate::native_tools::Config,
     #[serde(default)]
     pub mc_ui: crate::mc_ui::Config,
-}
-
-#[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct OpenCode2Config {
-    pub executable: PathBuf,
-    pub plugin: PathBuf,
-    #[serde(default = "empty_object")]
-    pub providers: Value,
 }
 
 fn check_plugin(path: &std::path::Path) -> Result<(), Error> {
@@ -97,33 +80,13 @@ impl Config {
         {
             return Err("mc_ui_connection_file_must_be_absolute".into());
         }
-        if !self.providers.is_object()
-            || self
-                .opencode2
-                .as_ref()
-                .is_some_and(|c| !c.providers.is_object())
-        {
+        if !self.providers.is_object() {
             return Err("provider_configuration_invalid".into());
         }
-        if !self.executable.as_os_str().is_empty() {
-            check_plugin(&self.plugin)?;
-        }
-        if let Some(config) = &self.opencode2 {
-            check_plugin(&config.plugin)?;
-        }
-        if let Some(config) = &self.pi {
-            std::fs::read(&config.extension)?;
-        }
-        if let Some(config) = &self.claude_code {
-            config.check()?;
-        }
-        if self.executable.as_os_str().is_empty()
-            && self.opencode2.is_none()
-            && self.pi.is_none()
-            && self.claude_code.is_none()
-        {
+        if self.executable.as_os_str().is_empty() {
             return Err("no harness configured".into());
         }
+        check_plugin(&self.plugin)?;
         Ok(())
     }
 }
@@ -173,11 +136,8 @@ struct Live {
     /// The accepted root selects the host project and must be repeated on a live reopen.
     project_root: Option<PathBuf>,
     model: Option<crate::management::OpenModel>,
-    turn_end_quality: Quality,
-    lane: Lane,
     native_policy: Vec<crate::native_tools::Selection>,
     native_registrations: Vec<crate::native_tools::Registration>,
-    native_unreachable: Vec<String>,
     last_read_status: Option<thalamus_harness::read_surface::Status>,
 }
 impl Drop for Live {
@@ -190,6 +150,8 @@ impl Drop for Live {
     }
 }
 type Slot = Arc<Mutex<Option<Live>>>;
+/// The bridge lane name the private OpenCode 1 host's records carry.
+const LANE_NAME: &str = "v1";
 mod delete;
 mod open;
 pub struct Manager {
@@ -204,7 +166,6 @@ pub struct Manager {
     health: Arc<Health>,
     callers: Mutex<BTreeMap<String, Slot>>,
     native_provider: Option<Arc<dyn crate::native_tools::Provider>>,
-    claude: Option<crate::claude::Manager>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -221,23 +182,22 @@ pub enum Refusal {
     HostUnavailable,
     SessionGone,
     TransportUnavailable,
-    NativeTools(crate::native_tools::OpenFailure),
+    NativeTools(crate::native_tools::OpenSessionError),
     ScopeNotCarrier,
     ProjectRootMismatch(crate::management::RootSource),
 }
 /// Everything one open asks for. `project_root` and `model` are `None` only for in-process
-/// callers predating them; the management wire always supplies a checked root.
+/// test callers; the runner always supplies a checked root.
 #[derive(Clone, Copy, Default)]
 pub struct OpenOptions<'a> {
     pub session_id: Option<&'a SessionId>,
     pub bootstrap: Option<&'a crate::management::Bootstrap>,
-    pub harness: crate::management::OpenHarness,
     pub native: Option<&'a NativeSessionId>,
     pub scope: Option<&'a crate::management::SessionScope>,
     pub project_root: Option<&'a std::path::Path>,
     pub model: Option<&'a crate::management::OpenModel>,
-    /// The OpenCode 1 model variant every prompt of the session carries. It is not part of
-    /// the `harness.open` wire; only the module's `llm-runner/v1` admission sets it.
+    /// The OpenCode 1 model variant every prompt of the session carries, set by the
+    /// module's `llm-runner/v1` admission.
     pub model_variant: Option<&'a str>,
     pub runner_session_ref: Option<&'a str>,
     pub native_tools: &'a [crate::native_tools::Selection],
@@ -259,12 +219,8 @@ impl Manager {
         requested: Option<&crate::management::OpenModel>,
     ) -> Option<crate::management::OpenModel> {
         requested.cloned().or_else(|| {
-            let providers = self
-                .config
-                .opencode2
-                .as_ref()
-                .map_or(&self.config.providers, |c| &c.providers);
-            providers
+            self.config
+                .providers
                 .get("model")
                 .and_then(Value::as_str)
                 .and_then(|s| s.split_once('/'))
@@ -295,9 +251,7 @@ impl Manager {
         let slot = self.slot(key).await;
         let live = slot.lock().await;
         let live = live.as_ref().unwrap();
-        let Host::Opencode(host) = &live.host else {
-            panic!("expected OpenCode host")
-        };
+        let host = &live.host.0;
         (
             host.endpoint().clone(),
             host.record().unwrap().clone(),
@@ -311,11 +265,6 @@ impl Manager {
         &self,
         caller: &str,
     ) -> Vec<crate::native_tools::Registration> {
-        if let Some(claude) = &self.claude {
-            if claude.owns(caller).await {
-                return claude.native_registrations(caller).await;
-            }
-        }
         self.slot(caller)
             .await
             .lock()
@@ -323,41 +272,6 @@ impl Manager {
             .as_ref()
             .map(|live| live.native_registrations.clone())
             .unwrap_or_default()
-    }
-    pub(crate) async fn native_unreachable(&self, caller: &str) -> Vec<String> {
-        if let Some(claude) = &self.claude {
-            if claude.owns(caller).await {
-                return claude.native_unreachable(caller).await;
-            }
-        }
-        self.slot(caller)
-            .await
-            .lock()
-            .await
-            .as_ref()
-            .map(|live| live.native_unreachable.clone())
-            .unwrap_or_default()
-    }
-    #[cfg(test)]
-    pub(crate) fn use_native_provider_for_tests(
-        &mut self,
-        provider: Arc<dyn crate::native_tools::Provider>,
-    ) {
-        self.native_provider = Some(provider);
-    }
-    #[cfg(test)]
-    pub(crate) async fn claude_events_for_tests(
-        &self,
-        caller: &str,
-        id: &SessionId,
-    ) -> tokio::sync::broadcast::Receiver<thalamus_harness_claude::runner::Event> {
-        self.claude
-            .as_ref()
-            .unwrap()
-            .access(caller, id)
-            .await
-            .unwrap()
-            .events()
     }
     pub fn new(
         config: Config,
@@ -396,33 +310,12 @@ impl Manager {
         if config.mc_ui.enabled && store.is_none() {
             return Err("mc_ui_store_unavailable".into());
         }
-        let native_provider = if config.opencode2.is_some()
-            || config.claude_code.is_some()
-            || !config.executable.as_os_str().is_empty()
-        {
-            crate::native_tools::SubcProvider::from_config(&config.native_tools)?
-        } else {
-            None
-        };
+        let native_provider = crate::native_tools::SubcProvider::from_config(&config.native_tools)?;
         health.native_tools_configured(config.native_tools.enabled);
-        let claude = config
-            .claude_code
-            .clone()
-            .map(|c| {
-                crate::claude::Manager::new(
-                    c,
-                    root.clone(),
-                    ledger.clone(),
-                    core.clone(),
-                    health.clone(),
-                )
-            })
-            .transpose()?;
         let bridge = Bridge::with_mc_ui(health.clone(), &config.mc_ui, store)?;
         Ok(Self {
             open_locks: Mutex::new(BTreeMap::new()),
             session_events,
-            claude,
             config,
             root,
             bridge,
@@ -441,29 +334,6 @@ impl Manager {
             .entry(caller.to_owned())
             .or_insert_with(|| Arc::new(Mutex::new(None)))
             .clone()
-    }
-    pub async fn open(
-        &self,
-        caller: &str,
-        native: Option<&NativeSessionId>,
-    ) -> Result<SessionHandle, Refusal> {
-        self.open_with_scope(caller, native, None).await
-    }
-    pub async fn open_with_scope(
-        &self,
-        caller: &str,
-        native: Option<&NativeSessionId>,
-        scope: Option<&crate::management::SessionScope>,
-    ) -> Result<SessionHandle, Refusal> {
-        self.open_session(
-            caller,
-            OpenOptions {
-                native,
-                scope,
-                ..OpenOptions::default()
-            },
-        )
-        .await
     }
     /// Configured project roots remain authorization boundaries when no allowed roots are listed.
     fn configured_roots(&self) -> Vec<(crate::management::RootSource, &std::path::Path)> {
@@ -502,7 +372,7 @@ impl Manager {
         event_stamp: Option<&subc_protocol::scope::ScopeStamp>,
     ) -> Result<SessionHandle, Refusal> {
         if let Some(bootstrap) = options.bootstrap {
-            self.check_bootstrap(options.harness, bootstrap)?;
+            self.check_bootstrap(bootstrap)?;
         }
         if options
             .project_root
@@ -510,51 +380,9 @@ impl Manager {
         {
             return Err(Refusal::ProjectRootNotAllowed);
         }
-        if options.harness == crate::management::OpenHarness::ClaudeCode {
-            let slot = self.slot(caller).await;
-            let live = slot.lock().await;
-            if live.is_some() {
-                return Err(Refusal::UnsupportedPolicy);
-            }
-            let session = self
-                .claude
-                .as_ref()
-                .ok_or(Refusal::NoAdapter)?
-                .open(
-                    caller,
-                    options,
-                    self.native_provider.as_ref().map(|provider| {
-                        options
-                            .project_root
-                            .and_then(|root| provider.for_root(root))
-                            .unwrap_or_else(|| provider.clone())
-                    }),
-                )
-                .await?;
-            self.ledger
-                .lock()
-                .map_err(|_| Refusal::TransportUnavailable)?
-                .remember_session(
-                    caller,
-                    &session.id,
-                    &Some(delete::StoredSession {
-                        session: session.clone(),
-                        lane: "claude_code".into(),
-                        path: PathBuf::new(),
-                    }),
-                )
-                .map_err(|_| Refusal::TransportUnavailable)?;
-            return Ok(session);
-        }
-        if let Some(claude) = &self.claude {
-            if claude.owns(caller).await {
-                return Err(Refusal::UnsupportedPolicy);
-            }
-        }
         let OpenOptions {
             session_id,
             bootstrap,
-            harness,
             native,
             scope,
             project_root,
@@ -563,25 +391,12 @@ impl Manager {
             runner_session_ref,
             native_tools: native_policy,
         } = options;
-        if (harness == crate::management::OpenHarness::Pi && self.config.pi.is_none())
-            || (harness == crate::management::OpenHarness::Opencode
-                && self.config.opencode2.is_none()
-                && self.config.executable.as_os_str().is_empty())
-        {
+        if self.config.executable.as_os_str().is_empty() {
             return Err(Refusal::NoAdapter);
         }
-        let pi = harness == crate::management::OpenHarness::Pi;
         let slot = self.slot(caller).await;
         let mut live = slot.lock().await;
-        if let Some(claude) = &self.claude {
-            if claude.owns(caller).await {
-                return Err(Refusal::UnsupportedPolicy);
-            }
-        }
         if let Some(existing) = live.as_mut() {
-            if existing.session.host.harness != harness.identity() {
-                return Err(Refusal::UnsupportedPolicy);
-            }
             if existing.scope.as_ref().map(|s| (&s.owner, &s.scope_ref))
                 != scope.map(|s| (&s.owner, &s.scope_ref))
                 || existing.model.as_ref() != model
@@ -629,7 +444,7 @@ impl Manager {
                 .unwrap_or_else(|| provider.clone())
         });
         let native_tools = match (&provider, scope) {
-            _ if pi || native_policy.is_empty() => None,
+            _ if native_policy.is_empty() => None,
             (Some(provider), Some(scope)) => Some(
                 crate::native_tools::Lane::freeze(
                     provider.clone(),
@@ -646,19 +461,13 @@ impl Manager {
             .as_ref()
             .map(|l| l.registrations().to_vec())
             .unwrap_or_default();
-        let native_unreachable = native_tools
-            .as_ref()
-            .map(|lane| lane.unreachable().to_vec())
-            .unwrap_or_default();
         let native_tools = native_tools.filter(|lane| !lane.is_empty());
         let offered = native_tools.is_some();
         if self.config.native_tools.enabled {
             self.health.native_tools_for(
                 caller,
                 offered,
-                (!offered).then_some(if pi {
-                    crate::pi::NATIVE_TOOLS_UNAVAILABLE
-                } else if native_policy.is_empty() {
+                (!offered).then_some(if native_policy.is_empty() {
                     "no native tools selected"
                 } else if scope.is_some() {
                     "selection contains no native tools"
@@ -675,105 +484,21 @@ impl Manager {
         launch.require_scope(self.config.native_tools.enabled && scope.is_none());
         if self.config.mc_ui.enabled {
             let root = project_root.unwrap_or(&self.root).to_path_buf();
-            let harness: String = if pi { "pi" } else { "opencode" }.into();
+            let harness: String = "opencode".into();
             let route = self
                 .bridge
                 .ui_route_session(scope.cloned(), root.clone(), harness.clone());
-            launch.ui_scope(scope.cloned(), root.clone(), harness.clone());
+            launch.ui_scope(scope.cloned(), root.clone(), harness);
             launch.ui_route(route);
-        }
-        if pi {
-            launch.select(Lane::Pi, self.ledger.clone());
         }
         let current: Arc<dyn runner::Currentness> = Arc::new(Current(self.core.clone()));
         let effective_model = self.effective_model(model);
-        let (mut host, runner, opened, lane) = if pi {
-            let config = self.config.pi.as_ref().ok_or(Refusal::NoAdapter)?;
-            let project = project_root.ok_or(Refusal::UnsupportedPolicy)?;
-            let (host, stdio, handle, native) = crate::pi::start(
-                config,
-                &self.root,
-                &name,
-                project,
-                model,
-                &self.bridge.url,
-                &launch,
-                bootstrap,
-            )
-            .await
-            .map_err(|error| {
-                self.bridge.revoke(&launch);
-                self.health.host_for(
-                    caller,
-                    Some(format!("private host startup failed: {error}")),
-                );
-                Refusal::HostUnavailable
-            })?;
-            let runner = crate::pi::runner(
-                self.ledger.clone(),
-                current,
-                self.clock.clone(),
-                &launch,
-                lane_facts(Lane::Pi),
-                session_id.cloned(),
+        let (mut host, runner, opened) = {
+            let (executable, plugin, providers) = (
+                &self.config.executable,
+                &self.config.plugin,
+                &self.config.providers,
             );
-            let (process_identity, stop_requested) = match &host {
-                Host::Pi(pi_host) => {
-                    let pi_host = pi_host.lock().await;
-                    (
-                        Some(pi_host.record().process.clone()),
-                        Some(pi_host.stop_requested()),
-                    )
-                }
-                Host::Opencode(_) => (None, None),
-            };
-            let exit = stdio.exit;
-            let opened = tokio::time::timeout_at(
-                deadline,
-                runner.attach(
-                    &handle,
-                    native,
-                    thalamus_harness_pi::runner::PiStdio {
-                        stdin: Box::new(stdio.stdin),
-                        stdout: Box::new(stdio.stdout),
-                        // The Pi host waiter reports the child's OS exit status here; keep the
-                        // classification typed instead of forwarding a debug string.
-                        exited: Box::pin(async move {
-                            let exit = exit.await;
-                            if stop_requested
-                                .is_some_and(|stop| stop.load(std::sync::atomic::Ordering::SeqCst))
-                            {
-                                ExitReason::Stopped
-                            } else {
-                                ExitReason::from_exit_status(exit.code, exit.signal)
-                            }
-                        }),
-                        process_identity,
-                    },
-                ),
-            )
-            .await
-            .unwrap_or(Err(thalamus_harness_pi::runner::RunnerError::NotAdmitted))
-            .map_err(|error| match error {
-                thalamus_harness_pi::runner::RunnerError::NotAdmitted => {
-                    OpenSessionError::NotAdmitted
-                }
-                _ => OpenSessionError::TransportUnavailable,
-            });
-            (host, Runner::Pi(runner), opened, Lane::Pi)
-        } else {
-            let (executable, plugin, providers) = self.config.opencode2.as_ref().map_or(
-                (
-                    &self.config.executable,
-                    &self.config.plugin,
-                    &self.config.providers,
-                ),
-                |c| (&c.executable, &c.plugin, &c.providers),
-            );
-            if executable.as_os_str().is_empty() {
-                self.bridge.revoke(&launch);
-                return Err(Refusal::NoAdapter);
-            }
             let host_config = host::HostConfig {
                 executable: executable.clone(),
                 state_dir: self.root.join(&name),
@@ -853,63 +578,47 @@ impl Manager {
                     });
                 }
             };
-            let lane = match host.lane() {
-                host::HostLane::V1 => Lane::V1,
-                host::HostLane::V2 => Lane::V2,
-            };
-            launch.select(lane, self.ledger.clone());
+            if host.lane() != host::HostLane::V1 {
+                // The module drives OpenCode 1 only; an executable that turns out to be
+                // another major is shut down rather than run without its bridge lane.
+                self.bridge.revoke(&launch);
+                let mut host = host;
+                let _ = host.shutdown().await;
+                self.health.host_for(
+                    caller,
+                    Some("configured executable is not OpenCode 1".into()),
+                );
+                return Err(Refusal::NoAdapter);
+            }
             let endpoint = runner::ServerEndpoint {
                 base_url: host.endpoint().base_url.clone(),
                 password: host.endpoint().password.clone(),
             };
             let project_root = project_root.map(|p| p.to_string_lossy().into_owned());
-            let runner = if lane == Lane::V1 {
-                let options = RunnerOptions {
-                    session_id: session_id.cloned(),
-                    project_root,
-                    admission: Arc::new(launch.clone()),
-                    // The same selected model configures the host and every V1 prompt.
-                    model: effective_model
-                        .as_ref()
-                        .map(|m| json!({"providerID":m.provider,"modelID":m.id})),
-                    // A variant belongs to the model the open named, never to the
-                    // configured fallback model.
-                    variant: model.and(model_variant).map(str::to_owned),
-                    ..RunnerOptions::default()
-                };
-                Runner::V1(
-                    runner::Runner::new(
-                        endpoint,
-                        self.ledger.clone(),
-                        current,
-                        self.clock.clone(),
-                        lane_facts(lane),
-                        options,
-                    )
-                    .map_err(|_| Refusal::HostUnavailable)?,
-                )
-            } else {
-                Runner::V2(
-                    runner_v2::Runner::new(
-                        endpoint,
-                        self.ledger.clone(),
-                        current,
-                        self.clock.clone(),
-                        lane_facts(lane),
-                        runner_v2::RunnerOptions {
-                            session_id: session_id.cloned(),
-                            admission: Arc::new(launch.clone()),
-                            project_root,
-                            model: effective_model.as_ref().map(|m| runner_v2::ModelRef {
-                                id: m.id.clone(),
-                                provider_id: m.provider.clone(),
-                            }),
-                            ..Default::default()
-                        },
-                    )
-                    .map_err(|_| Refusal::HostUnavailable)?,
-                )
+            let options = RunnerOptions {
+                session_id: session_id.cloned(),
+                project_root,
+                admission: Arc::new(launch.clone()),
+                // The same selected model configures the host and every prompt.
+                model: effective_model
+                    .as_ref()
+                    .map(|m| json!({"providerID":m.provider,"modelID":m.id})),
+                // A variant belongs to the model the open named, never to the
+                // configured fallback model.
+                variant: model.and(model_variant).map(str::to_owned),
+                ..RunnerOptions::default()
             };
+            let runner = Runner(
+                runner::Runner::new(
+                    endpoint,
+                    self.ledger.clone(),
+                    current,
+                    self.clock.clone(),
+                    facts(),
+                    options,
+                )
+                .map_err(|_| Refusal::HostUnavailable)?,
+            );
             let handle = HostHandle {
                 id: HostId(name.clone()),
                 harness: HarnessIdentity::Opencode,
@@ -918,29 +627,18 @@ impl Manager {
                 arguments: vec![],
                 permission_rules: vec![],
             };
-            let opened = match &runner {
-                Runner::V1(runner) => {
-                    tokio::time::timeout_at(deadline, runner.open_session(&handle, &plan)).await
-                }
-                Runner::V2(runner) => {
-                    tokio::time::timeout_at(deadline, runner.open_session(&handle, &plan)).await
-                }
-                Runner::Pi(_) | Runner::Claude(_) => unreachable!(),
-            }
-            .unwrap_or(Err(OpenSessionError::TransportUnavailable));
-            (Host::Opencode(Box::new(host)), runner, opened, lane)
+            let opened = tokio::time::timeout_at(deadline, runner.0.open_session(&handle, &plan))
+                .await
+                .unwrap_or(Err(OpenSessionError::TransportUnavailable));
+            (Host(Box::new(host)), runner, opened)
         };
         self.health.host_for(caller, None);
         match opened {
             Ok(session) => {
                 let stored = delete::StoredSession {
                     session: session.clone(),
-                    lane: lane.name().into(),
-                    path: if lane == Lane::Pi {
-                        self.root.join("pi-sessions").join(&name)
-                    } else {
-                        self.root.join(&name)
-                    },
+                    lane: LANE_NAME.into(),
+                    path: self.root.join(&name),
                 };
                 self.ledger
                     .lock()
@@ -952,13 +650,9 @@ impl Manager {
                         harness: session.host.harness,
                         native_id: session.native_id.clone(),
                         project_root: root.to_owned(),
-                        lane: lane.name().into(),
+                        lane: LANE_NAME.into(),
                     };
-                    let native_path = if lane == Lane::Pi {
-                        self.root.join("pi-sessions").join(&name)
-                    } else {
-                        self.root.join(&name)
-                    };
+                    let native_path = self.root.join(&name);
                     self.ledger
                         .lock()
                         .map_err(|_| Refusal::TransportUnavailable)?
@@ -985,7 +679,6 @@ impl Manager {
                         publisher.clone(),
                         &runner,
                         &session,
-                        lane,
                         project_root.unwrap_or(&self.root),
                         scope,
                         event_stamp,
@@ -1047,14 +740,11 @@ impl Manager {
                     scope: scope.cloned(),
                     project_root: project_root.map(std::path::Path::to_path_buf),
                     model: model.cloned(),
-                    turn_end_quality,
-                    lane,
                     native_policy: native_policy.to_vec(),
                     native_registrations,
-                    native_unreachable,
                     last_read_status: None,
                 });
-                self.health.session_for(caller, json!({"harness":harness,"lane":lane.name(),"version":lane.version(),"turn_end_quality":turn_end_quality,"native_tools":offered,"native_tools_reason":if pi { Some(crate::pi::NATIVE_TOOLS_UNAVAILABLE) } else { None }}));
+                self.health.session_for(caller, json!({"harness":"opencode","lane":LANE_NAME,"version":crate::lanes::VERSION,"turn_end_quality":turn_end_quality,"native_tools":offered,"native_tools_reason":null}));
                 Ok(session)
             }
             Err(error) => {
@@ -1110,11 +800,6 @@ impl Manager {
         caller: &str,
         request: DeliveryRequest,
     ) -> Result<Receipt, DeliverError> {
-        if let Some(claude) = &self.claude {
-            if claude.owns(caller).await {
-                return claude.deliver(caller, request).await;
-            }
-        }
         let (runner, session) = self
             .access(caller, &request.session)
             .await
@@ -1125,33 +810,7 @@ impl Manager {
             })?;
         runner.submit(&session, request).await
     }
-    pub async fn moving(
-        &self,
-        caller: &str,
-        session: &SessionId,
-    ) -> Result<Option<Option<String>>, Refusal> {
-        let slot = self.slot(caller).await;
-        let live = slot.lock().await;
-        if live.as_ref().is_none_or(|live| live.session.id != *session) {
-            return Ok(None);
-        }
-        match self
-            .ledger
-            .lock()
-            .map_err(|_| Refusal::TransportUnavailable)?
-            .agent_write_allowed(session)
-        {
-            Ok(()) => Ok(None),
-            Err(LedgerError::Refused(LedgerRefusal::SessionMoving { holder })) => Ok(Some(holder)),
-            Err(_) => Err(Refusal::TransportUnavailable),
-        }
-    }
     pub async fn interrupt(&self, caller: &str, session: &SessionId) -> Result<(), InterruptError> {
-        if let Some(claude) = &self.claude {
-            if claude.owns(caller).await {
-                return claude.interrupt(caller, session).await;
-            }
-        }
         let (runner, session) =
             self.access(caller, session)
                 .await
@@ -1162,41 +821,6 @@ impl Manager {
         runner.interrupt(&session, "management interrupt").await?;
         Ok(())
     }
-    pub async fn close(&self, caller: &str, session: &SessionId) -> Result<(), CloseSessionError> {
-        if let Some(claude) = &self.claude {
-            if claude.owns(caller).await {
-                claude.close(caller, session).await?;
-                self.record_closed(caller, session)
-                    .map_err(|_| CloseSessionError::TransportUnavailable)?;
-                return Ok(());
-            }
-        }
-        let slot = self.slot(caller).await;
-        let mut slot = slot.lock().await;
-        if slot.as_ref().is_none_or(|live| live.session.id != *session) {
-            return Err(CloseSessionError::NotAdmitted);
-        }
-        self.close_locked(caller, &mut slot).await
-    }
-
-    pub async fn read(
-        &self,
-        caller: &str,
-        session: &SessionId,
-        cursor: Option<&str>,
-        limit: usize,
-    ) -> Result<thalamus_harness::read_surface::Page, thalamus_harness::read_surface::ReadError>
-    {
-        use thalamus_harness::read_surface::ReadError;
-        let read_slot = self.slot(caller).await;
-        let slot = read_slot.lock().await;
-        let live = slot
-            .as_ref()
-            .filter(|live| live.session.id == *session)
-            .ok_or(ReadError::NotAdmitted)?;
-        live.runner.read_history(&live.session, cursor, limit).await
-    }
-
     /// Write messages into the private OpenCode host's own store, for the native
     /// compaction marker. Only for the session `caller` opened and still holds. The
     /// host names its database after its release channel, so the database is the one
@@ -1214,10 +838,7 @@ impl Manager {
                 .as_ref()
                 .filter(|live| live.session.id == *session)
                 .ok_or("marker_session_not_held")?;
-            let Host::Opencode(host) = &live.host else {
-                return Err("marker_host_not_opencode".into());
-            };
-            let record = host.record().ok_or("marker_host_record")?;
+            let record = live.host.record().ok_or("marker_host_record")?;
             (
                 record.state_dir.join("data").join("opencode"),
                 live.session.native_id.0.clone(),
@@ -1266,10 +887,11 @@ impl Manager {
             .as_ref()
             .filter(|live| live.session.id == *session)
             .ok_or("model_limits_session_not_held")?;
-        match &live.runner {
-            Runner::V1(runner) => Ok(runner.model_limits(&model.provider, &model.id).await?),
-            _ => Err("model_limits_unsupported_host".into()),
-        }
+        Ok(live
+            .runner
+            .0
+            .model_limits(&model.provider, &model.id)
+            .await?)
     }
 
     /// The OpenCode message rows of `caller`'s session, each exactly as the host returned
@@ -1290,11 +912,14 @@ impl Manager {
         live.runner.history_raw(&live.session).await
     }
 
+    /// The host's current state for the session `caller` opened and still holds. A host
+    /// that has exited reports `ended`, keeping what it last reported.
     pub async fn status(
         &self,
         caller: &str,
         session: &SessionId,
-    ) -> Result<Value, thalamus_harness::read_surface::ReadError> {
+    ) -> Result<thalamus_harness::read_surface::Status, thalamus_harness::read_surface::ReadError>
+    {
         use thalamus_harness::read_surface::{ReadError, State, Status};
         let slot = self.slot(caller).await;
         let mut slot = slot.lock().await;
@@ -1318,42 +943,16 @@ impl Manager {
             live.runner.status_snapshot(&live.session).await?
         };
         live.last_read_status = Some(status.clone());
-        let reply = crate::management::status_reply(session, &self.live_session_ref(live), status)
-            .map_err(|_| ReadError::TransportUnavailable)?;
-        if serde_json::to_vec(&reply)
+        if serde_json::to_vec(&status)
             .map_err(|_| ReadError::TransportUnavailable)?
             .len()
             > thalamus_harness::read_surface::MAX_PAGE_BYTES
         {
             return Err(ReadError::EntryTooLarge);
         }
-        Ok(reply)
+        Ok(status)
     }
 
-    fn live_session_ref(&self, live: &Live) -> String {
-        use thalamus_harness::session_events::{Harness, SessionRef};
-        let harness = Harness::for_identity(live.session.host.harness)
-            .expect("managed harness has event identity");
-        SessionRef::of(
-            harness,
-            &live
-                .project_root
-                .as_deref()
-                .unwrap_or(&self.root)
-                .to_string_lossy(),
-            &live.session.native_id.0,
-        )
-        .as_str()
-        .into()
-    }
-
-    pub async fn session_ref(&self, caller: &str, session: &SessionId) -> Option<String> {
-        let slot = self.slot(caller).await;
-        let slot = slot.lock().await;
-        slot.as_ref()
-            .filter(|live| live.session.id == *session)
-            .map(|live| self.live_session_ref(live))
-    }
     async fn close_locked(
         &self,
         caller: &str,
@@ -1376,28 +975,7 @@ impl Manager {
         slot.take();
         Ok(())
     }
-    pub async fn admitted_count(&self) -> usize {
-        let slots: Vec<_> = self.callers.lock().await.values().cloned().collect();
-        let count = slots
-            .iter()
-            .filter(|slot| {
-                slot.try_lock().ok().is_some_and(|live| {
-                    live.as_ref()
-                        .is_some_and(|live| live.launch.admitted(&live.session.native_id))
-                })
-            })
-            .count();
-        count
-            + if let Some(claude) = &self.claude {
-                claude.sessions().await.len()
-            } else {
-                0
-            }
-    }
     pub async fn shutdown(&self) {
-        if let Some(claude) = &self.claude {
-            claude.shutdown().await;
-        }
         let slots: Vec<_> = self.callers.lock().await.values().cloned().collect();
         for slot in slots {
             if let Some(mut live) = slot.lock().await.take() {
@@ -1406,56 +984,6 @@ impl Manager {
                 let _ = live.host.shutdown().await;
             }
         }
-    }
-    /// Admitted sessions for `harness.describe`. Like `admitted_count`, a slot that is busy
-    /// (for example mid-open) is skipped rather than making describe wait for a host.
-    pub async fn sessions(&self) -> Vec<crate::management::SessionDescription> {
-        let slots: Vec<_> = self.callers.lock().await.values().cloned().collect();
-        let mut sessions = Vec::new();
-        let mut busy = false;
-        if let Some(claude) = &self.claude {
-            sessions.extend(claude.sessions().await);
-        }
-        for slot in slots {
-            let Ok(live) = slot.try_lock() else {
-                busy = true;
-                continue;
-            };
-            let Some(live) = live.as_ref() else { continue };
-            if !live.launch.admitted(&live.session.native_id) {
-                continue;
-            }
-            if self.ledger.lock().ok().is_some_and(|ledger| {
-                matches!(
-                    ledger.agent_write_allowed(&live.session.id),
-                    Err(thalamus_harness::ledger::LedgerError::Refused(
-                        thalamus_harness::ledger::LedgerRefusal::SessionMoving { holder: Some(_) }
-                    ))
-                )
-            }) {
-                continue;
-            }
-            sessions.push(crate::management::SessionDescription {
-                ended: None,
-                harness: live.session.host.harness,
-                lane: live.lane.name().into(),
-                model: live.model.clone(),
-                native_id: live.session.native_id.clone(),
-                native_tools: live.native_registrations.clone(),
-                project_root: live
-                    .project_root
-                    .as_ref()
-                    .map(|root| root.to_string_lossy().into_owned()),
-                session: live.session.id.clone(),
-                turn_end_quality: live.turn_end_quality,
-                unreachable: live.native_unreachable.clone(),
-                version: live.lane.version().into(),
-            });
-        }
-        if !busy {
-            sessions.extend(self.lost_sessions(&sessions));
-        }
-        sessions
     }
 }
 fn facts() -> HostFacts {
@@ -1506,55 +1034,6 @@ fn facts() -> HostFacts {
             },
         },
     }
-}
-fn lane_facts(lane: Lane) -> HostFacts {
-    let mut facts = facts();
-    let hooks = match lane {
-        Lane::V1 => vec![
-            "experimental.chat.messages.transform",
-            "tool.execute.before",
-        ],
-        Lane::V2 => vec!["session.context", "tool.execute.before"],
-        Lane::Pi => vec!["pi.context", "pi.before_provider_request", "pi.tool_call"],
-    };
-    facts.capabilities.hooks = Capability::Host {
-        value: hooks
-            .into_iter()
-            .map(|name| HookCapability {
-                name: name.into(),
-                kind: HookKind::Gate,
-            })
-            .collect(),
-    };
-    facts
-}
-pub fn describe() -> Value {
-    json!({"harness":"opencode","lane":"v1","version":"1.18.35","capabilities":{
-        "runner":true,"bridge":true,"steer":"native","steer_interrupts_tools":false,
-        "queue":"emulated","start_turn_idle":true,"interrupt":true,"transcript_pages":false,
-        "turn_end_quality":"weak","system_notice":"emulated","ui_notice":false,
-        "hooks":{"gate":["experimental.chat.messages.transform","tool.execute.before"],"observe":["event","chat.message","tool.execute.after"]},
-        "native_tools":false,
-        "tools":"unverified","replaces_builtins":"unverified","tool_loading":"unverified",
-        "emulated_history":"not_used"
-    },"limits":{"sessions_per_caller":1,"cross_launch_resume":false,"managed_history":false}})
-}
-pub fn descriptions() -> Vec<Value> {
-    let mut v2 = describe();
-    v2["lane"] = json!("v2");
-    v2["version"] = json!("2.0.26");
-    v2["capabilities"]["turn_end_quality"] = json!("strong");
-    v2["capabilities"]["system_notice"] = json!("native");
-    v2["capabilities"]["hooks"] = json!({"gate":["session.context","tool.execute.before"],"observe":Lane::V2.observe_hooks()});
-    let mut pi = describe();
-    pi["harness"] = json!("pi");
-    pi["lane"] = json!("rpc");
-    pi["version"] = json!(Lane::Pi.version());
-    pi["capabilities"]["system_notice"] = json!("native");
-    pi["capabilities"]["transcript_pages"] = json!(true);
-    pi["capabilities"]["native_tools_reason"] = json!(crate::pi::NATIVE_TOOLS_UNAVAILABLE);
-    pi["capabilities"]["hooks"] = json!({"gate":["pi.context","pi.before_provider_request","pi.tool_call"],"observe":Lane::Pi.observe_hooks()});
-    vec![describe(), v2, pi, crate::claude::describe()]
 }
 
 #[cfg(test)]

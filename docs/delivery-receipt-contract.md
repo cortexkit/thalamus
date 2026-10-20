@@ -3,8 +3,7 @@
 This document defines how `ck-thalamus-harness` records a message delivered into
 a hosted session, and what its receipts promise. The ledger is
 `thalamus-harness::ledger`; its tests are in `crates/thalamus-harness/src/ledger/tests.rs`
-and run as `cargo test --locked -p thalamus-harness --lib`. The wire bytes of the
-receipts sent to core are in [harness core wire vectors](harness-core-wire-vectors.md).
+and run as `cargo test --locked -p thalamus-harness --lib`.
 
 ## 1. Principle
 
@@ -157,5 +156,5 @@ deliveries are frozen and writes are refused as `SessionMoving`; see
   acted on it.
 - The ledger does not lock another program's files. A person typing into the same
   host can change its history; the runners re-read history rather than assume it.
-- How quickly a turn's end is observed differs by host. `harness.describe` reports
-  each session's `turn_end_quality` as `weak` or `strong`.
+- How quickly a turn's end is observed differs by host. The module's health metrics
+  report each session's `turn_end_quality` as `weak` or `strong`.
