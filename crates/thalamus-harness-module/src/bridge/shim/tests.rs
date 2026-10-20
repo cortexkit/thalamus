@@ -483,7 +483,9 @@ struct ScriptedSteps {
     delay: Mutex<Option<std::time::Duration>>,
     calls: Mutex<Vec<String>>,
     limits: Mutex<Vec<Limits>>,
-    /// The run limits the next steps answer; the default (none) when unset.
+    /// What `run_limits` returns for every model step this fake is asked about: the
+    /// output-token cap and whether the step is the run's last allowed one. Unset means
+    /// no limits.
     run_limits: Mutex<Option<Result<StepLimits, &'static str>>>,
 }
 #[async_trait::async_trait]

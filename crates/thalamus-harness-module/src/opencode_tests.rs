@@ -1600,7 +1600,8 @@ impl crate::bridge::shim::StepHook for NoLimitsHook {
     }
 }
 
-/// The same hook, claiming to enforce the runner's limits.
+/// A step hook like `NoLimitsHook` that also declares it enforces run limits (the
+/// output-token cap and the step limit), so sends carrying them are admitted.
 struct LimitsHook;
 #[async_trait::async_trait]
 impl crate::bridge::shim::StepHook for LimitsHook {

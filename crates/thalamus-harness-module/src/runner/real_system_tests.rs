@@ -198,7 +198,9 @@ async fn real_opencode1_frozen_system_and_fail_closed() {
         .iter()
         .filter_map(system)
         .collect();
-    // Any lineage change so far re-freezes the host prefix; name what caused it.
+    // When the runner moves the session to a new lineage (history line), it freezes
+    // OpenCode's system prompt again from the current AGENTS.md, and this test fails.
+    // Print every lineage change so far, with the row that caused it.
     let changes = super::events::lineage_diagnostics::of(&binding.session_ref().unwrap());
     eprintln!(
         "LINEAGE_CHANGES {}",

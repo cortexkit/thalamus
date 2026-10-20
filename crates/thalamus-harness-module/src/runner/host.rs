@@ -37,8 +37,9 @@ pub struct Launch {
     /// The manager's open idempotency key: a retried launch after a crash replays the
     /// recorded open instead of starting a second host.
     pub open_id: uuid::Uuid,
-    /// The admitting send named `tools: []`: the native session is created with every
-    /// tool denied, so the model is offered none.
+    /// The session's first send, the one that admitted it, asked for no tools
+    /// (`tools: []`). The OpenCode session is then created with every tool denied, so
+    /// the model is offered none.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_tools: bool,
 }

@@ -19,7 +19,8 @@ use super::*;
 /// `NOT_EXECUTED` in `opencode-plugin/thalamus/shim/index.mjs`.
 pub(super) const NOT_EXECUTED: &str = "THALAMUS_TOOL_NOT_EXECUTED";
 
-/// The run limits one send names.
+/// The run limits a single send asks for: an output-token cap and a maximum number of
+/// model steps. Absent fields mean the send asks for no such limit.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct RunParams {
     /// `tools: []`: the session is created with every tool denied.
@@ -64,9 +65,10 @@ pub(super) fn parse(object: &Map<String, Value>) -> Result<RunParams, Refusal> {
     Ok(params)
 }
 
-/// Refuse, naming the member, any limit the send names or the session froze that the
-/// host cannot enforce (llm-runner §9.3.1: an undeclared member is honoured or refused
-/// `invalid_params` naming the field, never ignored).
+/// Refuse with `invalid_params`, naming the field, any limit this host can't enforce,
+/// whether the send asks for it or the session recorded it when it was admitted. The
+/// runner contract says a run limit is either honoured or refused by name, never
+/// silently ignored (llm-runner §9.3.1).
 pub(super) fn check_support(
     sent: &RunParams,
     frozen: Option<&Map<String, Value>>,
@@ -87,7 +89,8 @@ pub(super) fn check_support(
     Ok(())
 }
 
-/// The members admission freezes into the session record, beside `FROZEN_FIELDS`.
+/// The run limits recorded in the session when it was admitted, stored beside
+/// `FROZEN_FIELDS`, so every later send runs under the same limits.
 pub(super) fn frozen(params: &RunParams) -> Map<String, Value> {
     let mut frozen = Map::new();
     if let Some(cap) = params.max_output_tokens {
