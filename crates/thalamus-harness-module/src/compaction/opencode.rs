@@ -29,6 +29,18 @@ pub fn marker(message: &Value) -> bool {
             .is_some_and(|parts| parts.iter().any(|part| part["type"] == "compaction"))
 }
 
+/// The `info` member that marks a transcript entry the runner wrote itself: a send
+/// delivered with a tool result. OpenCode never stores such an entry; its text reached
+/// the model appended to that tool result's output, so the host's message array has no
+/// message with its id.
+pub const DELIVERED_SEND: &str = "thalamus_delivery";
+
+/// Whether `message` is a runner-written entry for a send delivered with a tool
+/// result (see [`DELIVERED_SEND`]) rather than a host message.
+pub fn delivered_send(message: &Value) -> bool {
+    message["info"][DELIVERED_SEND].is_object()
+}
+
 /// The tagged text of a part and its ledger kind: a text part's text, or a finished
 /// tool call's output. Empty text renders unchanged, so it carries no tag.
 pub fn taggable(part: &Value) -> Option<(PartKind, &str)> {
@@ -94,9 +106,11 @@ impl Harness for OpenCode {
 /// entry's first-seen host message. A turn is complete once a later user message
 /// exists or the last assistant message ended without asking for tools.
 pub fn transcript(entries: &[(u64, Value)]) -> Vec<Transcript> {
+    // A send delivered with a tool result is a user entry inside a running turn; it
+    // does not complete the turn before it the way a new user message does.
     let last_user = entries
         .iter()
-        .rposition(|(_, message)| message["info"]["role"] == "user");
+        .rposition(|(_, message)| message["info"]["role"] == "user" && !delivered_send(message));
     let settled = entries.last().is_some_and(|(_, message)| {
         let info = &message["info"];
         info["role"] == "assistant"

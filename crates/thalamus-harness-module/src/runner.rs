@@ -29,6 +29,7 @@ mod system_tests;
 #[cfg(test)]
 mod tests;
 mod tool_calls;
+mod tool_result;
 mod usage;
 
 pub use core_relay::RunnerCore;

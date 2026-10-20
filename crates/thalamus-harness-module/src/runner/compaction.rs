@@ -400,8 +400,13 @@ impl Runner {
         let Some(host) = &session.host else {
             return Ok(());
         };
+        // The tail is the first host message after the cut. A send delivered with a
+        // tool result is the runner's own entry, which OpenCode does not store, so it
+        // can never be OpenCode's tail.
         let tail = current
-            .get(through as usize + 1)
+            .iter()
+            .skip(through as usize + 1)
+            .find(|(_, m)| !opencode::delivered_send(m))
             .and_then(|(_, m)| m["info"]["id"].as_str())
             .map(str::to_owned);
         let Some(mut record) = session.compaction.clone() else {
@@ -458,7 +463,14 @@ impl Runner {
         // plugin's connection closed during a hold, or the module stopped) is dropped
         // mid-way and never returns.
         let mut run_id = None;
-        let outcome = self.compaction_step_inner(session_ref, &mut run_id).await;
+        let mut outcome = self.compaction_step_inner(session_ref, &mut run_id).await;
+        if let StepOutcome::Send(rendered) = outcome {
+            // Sends riding this step's tool results, and every earlier one replayed.
+            outcome = match self.tool_result_step(session_ref, rendered).await {
+                Ok(rendered) => StepOutcome::Send(rendered),
+                Err(reason) => StepOutcome::Unavailable(reason),
+            };
+        }
         if let (Some(compaction), Some(run_id)) = (self.compaction(), run_id) {
             let refused = match &outcome {
                 StepOutcome::Unavailable(reason) => Some(StepRefusal {

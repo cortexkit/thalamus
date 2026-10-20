@@ -628,8 +628,17 @@ impl Compaction {
         })
     }
 
-    fn tag(&self, session_ref: &str, lineage: &str, message: &Value) -> Result<(), crate::Error> {
+    /// Tags every taggable part of one entry through the session's tag ledger, and
+    /// answers each tagged part's index with its tag. Idempotent: a part offered again
+    /// unchanged keeps the tag it was first given.
+    pub(crate) fn tag(
+        &self,
+        session_ref: &str,
+        lineage: &str,
+        message: &Value,
+    ) -> Result<Vec<(u32, thalamus_runner_core::Tag)>, crate::Error> {
         let mid = message["info"]["id"].as_str().ok_or("message_id_missing")?;
+        let mut tags = Vec::new();
         for (index, part) in message["parts"]
             .as_array()
             .ok_or("message_parts_missing")?
@@ -640,19 +649,21 @@ impl Compaction {
                 continue;
             };
             let digest = super::contract::digest::content_digest(part);
-            self.ledger.assign(
+            let index = u32::try_from(index)?;
+            let tag = self.ledger.assign(
                 session_ref,
                 lineage,
                 NewPart {
                     mid,
-                    part: u32::try_from(index)?,
+                    part: index,
                     kind: &kind,
                     digest: &digest,
                     content: text,
                 },
             )?;
+            tags.push((index, tag));
         }
-        Ok(())
+        Ok(tags)
     }
 
     /// The `{part, tag}` rows of one read entry: every part, tagged or not.

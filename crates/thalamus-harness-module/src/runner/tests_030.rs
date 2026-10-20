@@ -68,8 +68,6 @@ async fn impossible_landing_lists_are_refused_without_writes() {
     let f = fixture();
     for modes in [
         json!(["turn_system"]),
-        json!(["tool_result"]),
-        json!(["turn_system", "tool_result"]),
         json!([]),
         json!(["steer", "steer"]),
         json!(["unknown"]),
@@ -81,6 +79,18 @@ async fn impossible_landing_lists_are_refused_without_writes() {
         assert_eq!(error.code, "invalid_params");
         assert_eq!(error.detail.unwrap()["field"], "delivery");
         assert_eq!(f.sessions_written(), 0);
+    }
+    // OpenCode 1 can carry a send on a tool result, so a list whose only landable
+    // mode is tool_result is admitted and waits for one.
+    for (id, modes) in [
+        ("tool", json!(["tool_result"])),
+        ("tool-after-system", json!(["turn_system", "tool_result"])),
+    ] {
+        let reply = f
+            .call(&owner(), "session.send", ordered(id, modes))
+            .await
+            .unwrap();
+        assert_eq!(reply["state"], "pending", "{reply}");
     }
 }
 

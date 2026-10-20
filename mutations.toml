@@ -10044,7 +10044,7 @@ timeout_s = 60
 id = "llm-runner030-impossible-landing-refused"
 guards = "A list containing only impossible OpenCode 1 landing modes refuses delivery instead of waiting forever."
 file = "crates/thalamus-harness-module/src/runner/delivery.rs"
-old = '.any(|m| matches!(m, Mode::Steer | Mode::IdleStart))'
+old = '.any(|m| matches!(m, Mode::ToolResult | Mode::Steer | Mode::IdleStart))'
 new = '.any(|_| true) /* NON-VACUITY BREAK */'
 test_file = "crates/thalamus-harness-module/src/runner/tests_030.rs"
 runner = "cargo"
@@ -10687,15 +10687,9 @@ build_timeout_s = 1800
 id = "opencode-async-compaction-immutable-reads"
 guards = "Later OpenCode metadata writes cannot change a message already exposed in session reads."
 file = "crates/thalamus-harness-module/src/runner/events.rs"
-old = """            for (ordinal, row) in finished
-                .iter()
-                .enumerate()
-                .skip(session.observed_rows as usize)"""
+old = """            for row in finished.iter().skip(host_rows) {"""
 new = """            for (index, row) in finished.iter().enumerate().take(session.history.len()) { session.history[index] = row.raw.get().to_owned(); } /* NON-VACUITY BREAK */
-            for (ordinal, row) in finished
-                .iter()
-                .enumerate()
-                .skip(session.observed_rows as usize)"""
+            for row in finished.iter().skip(host_rows) {"""
 test_file = "crates/thalamus-harness-module/src/runner/tests_compaction.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
@@ -10946,6 +10940,51 @@ runner = "cargo"
 package = "thalamus-harness-module"
 target = "--lib"
 expect_red = ["runner::tests::usage_and_tool_calls::a_running_call_is_indeterminate_until_its_finished_row_is_ingested"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "llm-runner-tool-result-replay-re-rendered"
+guards = "A send delivered with a tool result is replayed on the tool result that first carried it, from its record, never re-rendered onto the newest tool result."
+file = "crates/thalamus-harness-module/src/runner/tool_result.rs"
+old = """        let appends = appends(&sends, &session.lineage);"""
+new = """        let appends: Vec<Edit> = appends(&sends, &session.lineage).into_iter().map(|edit| match (edit, carrier(&session.history)) { (Edit::Append { text, field, .. }, Some((mid, part, _))) => Edit::Append { mid, part, text, field }, (edit, _) => edit }).collect(); // NON-VACUITY BREAK"""
+test_file = "crates/thalamus-harness-module/src/runner/tests_tool_result.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::tool_result_sends::a_tool_result_send_rides_the_first_tool_result_and_replays_byte_identical"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "llm-runner-tool-result-due-steered"
+guards = "While a tool result is about to be sent, a send whose list puts tool_result before steer waits for it instead of steering."
+file = "crates/thalamus-harness-module/src/runner/events.rs"
+old = """                let tool_due = busy && live_rows.as_deref().is_some_and(super::tool_result::due);"""
+new = """                let tool_due = false; // NON-VACUITY BREAK"""
+test_file = "crates/thalamus-harness-module/src/runner/tests_tool_result.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::tool_result_sends::a_tool_result_send_rides_the_first_tool_result_and_replays_byte_identical", "runner::tests::tool_result_sends::under_a_compaction_view_the_send_follows_the_engines_edits_and_never_names_its_own_entry"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "llm-runner-tool-result-append-drops-tag"
+guards = "A send delivered with a tool result carries its entry's tag in the append whenever the plan renders tags, so a read never shows a tag the model did not receive."
+file = "crates/thalamus-harness-module/src/runner/tool_result.rs"
+old = """                thalamus_runner_core::render_for_run(text, tag, session.render_tags).into_owned()"""
+new = """                thalamus_runner_core::render_for_run(text, tag, false).into_owned() // NON-VACUITY BREAK"""
+test_file = "crates/thalamus-harness-module/src/runner/tests_tool_result.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::tool_result_sends::under_a_compaction_view_the_send_follows_the_engines_edits_and_never_names_its_own_entry"]
 select = "expected"
 timeout_s = 600
 build_timeout_s = 1800

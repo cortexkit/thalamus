@@ -321,6 +321,28 @@ test("view edits apply by id and part index and re-apply byte-identically", asyn
   assert.deepEqual(views, [null, 7, 7, 7]);
 });
 
+test("a send appended to a tagged tool result follows the tag and the tool's text, byte-identically", async (t) => {
+  const module = await shimModule(t);
+  // The runner orders a tag's prepend before the send's append on the same output.
+  module.views.set(SESSION, {
+    version: 9,
+    edits: [
+      { op: "prepend", mid: "m5", part: 0, text: "§5§ ", field: "output" },
+      { op: "append", mid: "m5", part: 0, text: "\n\nreminder", field: "output" },
+    ],
+  });
+  const shim = createShim();
+  const first = fresh();
+  await shim.step(module.settings, SESSION, first);
+  assert.equal(first[4].parts[0].state.output, "§5§ listing\n\nreminder");
+  const bytes = JSON.stringify(first);
+  const again = fresh();
+  await shim.step(module.settings, SESSION, again);
+  assert.equal(JSON.stringify(again), bytes);
+  // The host's own tool part is a copy the shim never changes.
+  assert.equal(fresh()[4].parts[0].state.output, "listing");
+});
+
 test("a new view version replaces the cached edits", async (t) => {
   const module = await shimModule(t);
   module.views.set(SESSION, { version: 1, edits: [{ op: "drop", from_mid: "m1", through_mid: "m1" }] });

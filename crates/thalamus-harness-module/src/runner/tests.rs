@@ -8,6 +8,8 @@ mod crash_points;
 mod fakes;
 #[path = "tests_steer.rs"]
 mod steer_races;
+#[path = "tests_tool_result.rs"]
+mod tool_result_sends;
 #[path = "tests_030.rs"]
 mod upgrade;
 #[path = "tests_usage.rs"]

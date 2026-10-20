@@ -12,6 +12,10 @@ pub(crate) struct OrderedSend {
     pub dedupe_key: Option<String>,
     pub expires_at_ms: Option<u64>,
     pub landed_as: Option<Mode>,
+    /// Set once the send went out with a tool result: which result carried it and the
+    /// exact bytes appended to it, replayed on every later request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_result: Option<super::tool_result::Landing>,
 }
 
 pub(super) fn sender(binding: &Binding) -> Result<String, Refusal> {
@@ -106,11 +110,12 @@ pub(super) fn prepare(
         ..
     }) = list
     {
-        // These modes cannot land on OpenCode 1 at any boundary. A mixed list can
-        // still land via its supported modes, in the order the sender supplied.
+        // `turn_system` cannot land on OpenCode 1 at any boundary: it has no
+        // turn-scoped system message. A list needs one mode that can land; a mixed list
+        // still lands via its supported modes, in the order the sender supplied.
         if !modes
             .iter()
-            .any(|m| matches!(m, Mode::Steer | Mode::IdleStart))
+            .any(|m| matches!(m, Mode::ToolResult | Mode::Steer | Mode::IdleStart))
         {
             return Err(Refusal::invalid("delivery"));
         }
@@ -120,6 +125,7 @@ pub(super) fn prepare(
             dedupe_key,
             expires_at_ms,
             landed_as: None,
+            tool_result: None,
         })
     } else {
         None
@@ -132,12 +138,18 @@ pub(super) fn prepare(
     Ok((text, legacy.into(), ordered))
 }
 
-pub(super) fn choose(ordered: &OrderedSend, busy: bool) -> Option<Mode> {
-    let boundary = if busy {
+/// The first mode of the send's list possible at this boundary. `tool_due` says a tool
+/// result is about to be sent for the first time; `tool_result` lands at the model
+/// step that sends it, never here.
+pub(super) fn choose(ordered: &OrderedSend, busy: bool, tool_due: bool) -> Option<Mode> {
+    let mut boundary = if busy {
         Boundary::default().with_run_in_progress()
     } else {
         Boundary::default().with_idle()
     };
+    if tool_due {
+        boundary = boundary.with_tool_result();
+    }
     order::choose(&ordered.modes, &boundary)
 }
 

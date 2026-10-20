@@ -216,9 +216,16 @@ impl Runner {
                     continue;
                 }
                 let busy = state != host::HostState::Idle;
-                let Some(mode) = super::delivery::choose(ordered, busy) else {
+                let tool_due = busy && live_rows.as_deref().is_some_and(super::tool_result::due);
+                let Some(mode) = super::delivery::choose(ordered, busy, tool_due) else {
                     continue;
                 };
+                if mode == cortexkit_role_llm_runner::delivery_order::Mode::ToolResult {
+                    // Held for the model step that sends the tool result, which lands
+                    // it (`tool_result_step`); a step without one leaves it here, and
+                    // the next boundary falls through to the list's next mode.
+                    continue;
+                }
                 let active = runs
                     .iter_mut()
                     .rev()
@@ -452,14 +459,23 @@ impl Runner {
                 .filter(|r| !r.summary && !r.marker)
                 .take_while(|r| r.role != "assistant" || r.completed)
                 .collect();
-            let changed = session.history.iter().enumerate().any(|(i, stored)| {
+            // The history holds the host's finished rows in order, with the runner's own
+            // entries for sends delivered with a tool result between them; only the
+            // host's rows are compared with what the host holds now.
+            let stored: Vec<Value> = session
+                .history
+                .iter()
+                .map(|stored| serde_json::from_str(stored).unwrap_or(Value::Null))
+                .filter(|old| !crate::compaction::opencode::delivered_send(old))
+                .collect();
+            let changed = stored.iter().enumerate().any(|(i, old)| {
                 let Some(row) = finished.get(i) else {
                     return true;
                 };
-                let old: Value = serde_json::from_str(stored).unwrap_or(Value::Null);
                 let new: Value = serde_json::from_str(row.raw.get()).unwrap_or(Value::Null);
                 old["info"]["id"] != new["info"]["id"] || old["parts"] != new["parts"]
             });
+            let host_rows = if changed { 0 } else { stored.len() };
             if changed {
                 // An edit or revert that reaches the model starts a new lineage;
                 // already returned bytes must never change under an old cursor.
@@ -488,16 +504,24 @@ impl Runner {
                 }
                 events.push(json!({"event": "lineage_changed", "lineage_id": session.lineage}));
             }
-            for (ordinal, row) in finished
-                .iter()
-                .enumerate()
-                .skip(session.observed_rows as usize)
-            {
+            for row in finished.iter().skip(host_rows) {
+                events.push(json!({"event": "message", "ordinal": session.history.len(), "mid": row.id, "role": row.role}));
                 session.history.push(row.raw.get().to_owned());
                 session
                     .written_at
                     .push(row.time["created"].as_u64().unwrap_or(now));
-                events.push(json!({"event": "message", "ordinal": ordinal, "mid": row.id, "role": row.role}));
+                // When a new lineage re-ingests the host's rows, each send's own entry
+                // goes right after the host row whose tool result carried it.
+                for landing in super::tool_result::entries_after(
+                    &sends,
+                    &session.lineage,
+                    &row.id,
+                    &session.history,
+                ) {
+                    events.push(json!({"event": "message", "ordinal": session.history.len(), "mid": landing.entry_mid, "role": "user"}));
+                    session.history.push(landing.entry.clone());
+                    session.written_at.push(landing.at);
+                }
             }
             session.observed_rows = session.history.len() as u64;
         }
@@ -521,6 +545,9 @@ impl Runner {
                     }
                 }
             }
+            for (send, landing) in super::tool_result::landings(&sends, &session.lineage) {
+                messages.insert(landing.entry_mid.clone(), send.run_id.clone());
+            }
             messages
         };
         let attribution = rows.as_ref().map(|rows| attribute(rows, &messages));
@@ -531,7 +558,7 @@ impl Runner {
             let unfinished = live_rows.as_ref().and_then(|live| {
                 live.iter()
                     .filter(|r| !r.summary && !r.marker)
-                    .nth(rows.len())
+                    .nth(rows.iter().filter(|r| !r.delivered).count())
                     .filter(|r| r.role == "assistant" && !r.completed)
             });
             // Its run, by the rule `attribute` applies to an assistant row: its parent

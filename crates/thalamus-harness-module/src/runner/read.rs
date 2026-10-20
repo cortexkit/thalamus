@@ -38,6 +38,9 @@ pub(super) struct Row {
     /// OpenCode's native compaction record: a summary or the user message carrying a
     /// `compaction` part.
     pub marker: bool,
+    /// A send the runner delivered with a tool result: its own entry, which the host
+    /// never stored.
+    pub delivered: bool,
     pub text: Vec<String>,
     pub tool_calls: Vec<String>,
 }
@@ -58,6 +61,7 @@ pub(super) fn parse_rows(raw: Vec<Box<RawValue>>) -> Vec<Row> {
                 completed: info["time"]["completed"].is_number(),
                 summary: info["summary"] == true,
                 marker: crate::compaction::opencode::marker(&value),
+                delivered: crate::compaction::opencode::delivered_send(&value),
                 text: parts
                     .iter()
                     .filter(|p| p["type"] == "text")
@@ -162,6 +166,10 @@ impl Runner {
                 }
             }
         }
+        // A send delivered with a tool result is an entry of the run that carried it.
+        for (send, landing) in super::tool_result::landings(&sends, &session.lineage) {
+            messages.insert(landing.entry_mid.clone(), send.run_id.clone());
+        }
         Ok(messages)
     }
 
@@ -238,6 +246,16 @@ impl Runner {
                 .lock()
                 .map_err(|_| Refusal::transient("ledger unavailable"))?;
             for send in &sends {
+                if let Some(landing) = send.ordered.as_ref().and_then(|o| o.tool_result.as_ref()) {
+                    deliveries.insert(
+                        landing.entry_mid.clone(),
+                        cortexkit_role_llm_runner::delivery_order::EntryDelivery::new(
+                            cortexkit_role_llm_runner::delivery_order::Mode::ToolResult,
+                        )
+                        .with_call_key(&landing.call_key),
+                    );
+                    continue;
+                }
                 if let Some(mode) = send.ordered.as_ref().and_then(|o| o.landed_as) {
                     if let Ok(Some(receipt)) = ledger.record(&DeliveryId(send.delivery_id.clone()))
                     {
