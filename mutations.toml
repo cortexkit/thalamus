@@ -10573,7 +10573,7 @@ guards = "The SendRecorded crash point stops the runner after the send's transac
 file = "crates/thalamus-harness-module/src/runner/send.rs"
 old = '''            super::crash_hook::reached(cortexkit_role_llm_runner::points::SEND_RECORDED);
         }
-        if let Some(request) = (send.ordered.is_none())
+        if let Some(request) = (send.ordered.is_none() && setup_failed.is_none())
             .then(|| Self::delivery_request(&session, &send, &prompt))
             .flatten()
         {
@@ -10582,7 +10582,7 @@ old = '''            super::crash_hook::reached(cortexkit_role_llm_runner::point
             let _ = self.host.deliver(&session.key, request).await;
         }'''
 new = '''        }
-        if let Some(request) = (send.ordered.is_none())
+        if let Some(request) = (send.ordered.is_none() && setup_failed.is_none())
             .then(|| Self::delivery_request(&session, &send, &prompt))
             .flatten()
         {
@@ -10654,3 +10654,149 @@ build_timeout_s = 1800
 
 [control.select]
 filter = "proxy::tests::unresolved_root_tests"
+
+[[control]]
+id = "opencode-async-compaction-record-before-publish"
+guards = "An advance notice is already in the durable engine outbox when publication starts."
+file = "crates/thalamus-harness-module/src/compaction/publisher.rs"
+old = 'engine.record_notice(input)?;'
+new = '''bus.publish_advance(&AdvanceNotice::new("a".repeat(32), 1, input.lineage, input.through_ordinal, super::contract::digest::content_digest(input.read_entry), input.est_tokens, input.model)).await?; /* NON-VACUITY BREAK */
+    engine.record_notice(input)?;'''
+test_file = "crates/thalamus-harness-module/src/compaction/publisher.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["compaction::publisher::tests::advance_records_before_publish_and_crash_replays_same_sequence"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "opencode-async-compaction-immutable-reads"
+guards = "Later OpenCode metadata writes cannot change a message already exposed in session reads."
+file = "crates/thalamus-harness-module/src/runner/events.rs"
+old = """            for (ordinal, row) in finished
+                .iter()
+                .enumerate()
+                .skip(session.observed_rows as usize)"""
+new = """            for (index, row) in finished.iter().enumerate().take(session.history.len()) { session.history[index] = row.raw.get().to_owned(); } /* NON-VACUITY BREAK */
+            for (ordinal, row) in finished
+                .iter()
+                .enumerate()
+                .skip(session.observed_rows as usize)"""
+test_file = "crates/thalamus-harness-module/src/runner/tests_compaction.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::compaction_tests::reads_keep_first_seen_message_bytes_after_host_metadata_writes"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "opencode-async-compaction-stale-view-not-applied"
+guards = "A fetched view at or below the stored one never replaces it at the next step."
+file = "crates/thalamus-runner-core/src/compaction/store.rs"
+old = """        let stage = outcome == ViewDisposition::Apply
+            && scalar.pending.is_none_or(|v| v < view.view_version);"""
+new = """        let stage = outcome == ViewDisposition::Apply; /* NON-VACUITY BREAK */"""
+test_file = "crates/thalamus-harness-module/src/runner/tests_compaction.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::compaction_tests::fetched_view_applies_at_the_next_step_and_a_stale_one_never_replaces_it"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "opencode-async-compaction-ceiling-hold-bounded"
+guards = "A ceiling hold never outlasts the Setup policy's wait_ms."
+file = "crates/thalamus-harness-module/src/compaction/service.rs"
+old = """            let mut machine = Machine::new(lin.session_ref, setup.ceiling.clone(), None)?;
+            let size = state.request_size(opencode::estimate(lin.entries, &plan));"""
+new = """            let mut machine = Machine::new(lin.session_ref, setup.ceiling.clone().map(|mut c| { c.wait_ms *= 2; c }), None)?; /* NON-VACUITY BREAK */
+            let size = state.request_size(opencode::estimate(lin.entries, &plan));"""
+test_file = "crates/thalamus-harness-module/src/runner/tests_compaction.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::compaction_tests::ceiling_hold_waits_for_a_view_and_never_outlasts_wait_ms"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "opencode-async-compaction-marker-after-apply"
+guards = "OpenCode's native marker is written only once the view naming its cut applied."
+file = "crates/thalamus-harness-module/src/compaction/service.rs"
+old = """        let Some((version, Some(cut))) = engine.applied() else {"""
+new = """        let Some((version, Some(cut))) = engine.pending().or(engine.applied()) else { /* NON-VACUITY BREAK */"""
+test_file = "crates/thalamus-harness-module/src/runner/tests_compaction.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::compaction_tests::native_marker_is_written_only_after_its_covering_view_applies"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "opencode-async-compaction-ceiling-counts-measured-overhead"
+guards = "The ceiling estimate adds what the provider measured beyond message text (system prompt, tools), so the runner never sends over the window."
+file = "crates/thalamus-harness-module/src/compaction/service.rs"
+old = """        text_tokens.saturating_add(self.overhead.unwrap_or(0))"""
+new = """        text_tokens /* NON-VACUITY BREAK */"""
+test_file = "crates/thalamus-harness-module/src/runner/tests_compaction.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::compaction_tests::the_ceiling_counts_what_the_provider_measured_beyond_message_text"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "opencode-async-compaction-abandoned-step-ends-run"
+guards = "A model step dropped mid-hold (its caller went away) leaves a recorded refusal, so its run ends once the host is idle instead of staying active."
+file = "crates/thalamus-harness-module/src/runner/compaction.rs"
+old = """            compaction.set_step_refusal(session_ref, Some("step_abandoned"));"""
+new = """            let _ = (compaction, session_ref); /* NON-VACUITY BREAK */"""
+test_file = "crates/thalamus-harness-module/src/runner/tests_compaction.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::compaction_tests::a_model_step_dropped_mid_hold_ends_its_run_once_the_host_goes_idle"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "opencode-shim-held-step-connection-not-cut"
+guards = "The bridge keeps a runner-managed session's step connection open while the step holds for a ride or the ceiling."
+file = "crates/thalamus-harness-module/src/bridge.rs"
+old = """s.native_tools.is_some() || s.ui_route.is_some() || s.runner_managed)));"""
+new = """s.native_tools.is_some() || s.ui_route.is_some())));  /* NON-VACUITY BREAK */"""
+test_file = "crates/thalamus-harness-module/src/bridge/shim/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["bridge::shim::tests::a_runner_step_held_past_two_seconds_still_gets_its_reply"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "opencode-async-compaction-setup-names-host-model"
+guards = "Setup is never sent with a placeholder model: without the send's model or the host's default it is refused by name."
+file = "crates/thalamus-harness-module/src/runner/compaction.rs"
+old = """        let Some(running) = running_model(session).cloned() else {"""
+new = """        let Some(running) = running_model(session).cloned().or(Some(crate::management::OpenModel { provider: "unknown".into(), id: "unknown".into() })) else { /* NON-VACUITY BREAK */"""
+test_file = "crates/thalamus-harness-module/src/runner/tests_compaction.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::compaction_tests::setup_names_the_hosts_own_model_and_refuses_when_no_model_is_known"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800

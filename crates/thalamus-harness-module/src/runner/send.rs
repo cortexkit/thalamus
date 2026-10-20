@@ -263,7 +263,7 @@ impl Runner {
     }
 
     pub(super) async fn send(&self, binding: &Binding, params: Value) -> Result<Value, Refusal> {
-        let session_ref = binding.session_ref();
+        let session_ref = binding.session_ref()?;
         let _guard = self.lock(&session_ref).await;
         let object = params.as_object().cloned().unwrap_or_default();
         let request = delivery::request(&object)?;
@@ -340,7 +340,12 @@ impl Runner {
         }
         if let Some(session) = record.as_ref().filter(|s| s.expired_at.is_none()) {
             if let Some(host) = &session.host {
-                if let Some(detail) = self.host.context_ceiling(&session.key, &host.id).await {
+                let ceiling = match self.host.context_ceiling(&session.key, &host.id).await {
+                    Some(detail) => Some(detail),
+                    // A compaction ceiling refusal stands until a newer view arrives.
+                    None => self.compaction_ceiling(&session_ref),
+                };
+                if let Some(detail) = ceiling {
                     return Err(Refusal::new(
                         errors::CONTEXT_CEILING,
                         "the context reached its ceiling",
@@ -352,7 +357,7 @@ impl Runner {
         // A lineage past its retention is expired even before deletion finishes; a send
         // to it starts a fresh lineage and never replays the expired content.
         if let Some(session) = &record {
-            if self.expiry(session).is_some() || session.expired_at.is_some() {
+            if self.expiry(&session_ref, session).is_some() || session.expired_at.is_some() {
                 self.expire(&session_ref, session.clone()).await?;
                 record = None;
             }
@@ -439,6 +444,7 @@ impl Runner {
             .store
             .read(session_ref, |tx| tx.session::<SessionRecord>())?;
         let lineage_no = previous.as_ref().map_or(1, |p| p.lineage_no + 1);
+        let mut compaction_item = None;
         let (admitted, plan_identity) = match &plan {
             None => (None, None),
             Some(plan) => {
@@ -447,7 +453,8 @@ impl Runner {
                 if bootstrap.system.is_some() {
                     return Err(Refusal::invalid("system"));
                 }
-                let spec = plan::PlanSpec::decode(plan, false)?;
+                let spec = plan::PlanSpec::decode(plan, self.compaction().is_some())?;
+                compaction_item = spec.compaction.clone();
                 let scope = scope.as_ref().ok_or_else(|| {
                     Refusal::new(
                         errors::INVALID_PARAMS,
@@ -586,6 +593,15 @@ impl Runner {
             written_at: vec![],
             launches: 1,
             expired_at: None,
+            compaction: compaction_item.map(|item| crate::compaction::service::SessionCompaction {
+                item,
+                setup: None,
+                tag_floor: 0,
+                applied_floor: 0,
+                notice_floor: 0,
+            }),
+            lineage_generation: 0,
+            host_model: launched.model,
         };
         self.accept(
             session_ref,
@@ -769,6 +785,22 @@ impl Runner {
             prompt: Some(prompt.clone()),
         };
         let interrupting = delivery == "interrupt" && active.is_some();
+        // Setup runs before the session's first model call, and again on every send
+        // until an answer is recorded. Without one no prompt reaches the host: the run
+        // ends `error` with the provider's code.
+        let setup_failed = self.ensure_setup(session_ref, &mut session).await.err();
+        let mut send = send;
+        if setup_failed.is_some() {
+            send.prompt = None;
+            send.delivery = if delivery.is_empty() {
+                "queue".into()
+            } else {
+                delivery.clone()
+            };
+            send.delivered = Some(Delivered::new("not_sent"));
+        }
+        let joins = joins && setup_failed.is_none();
+        let interrupting = interrupting && setup_failed.is_none();
         let now = self.now();
         self.store.write(session_ref, |tx| {
             if first {
@@ -794,6 +826,35 @@ impl Runner {
                 let mut run: RunRecord = tx.run(&run_id)?.expect("active run exists");
                 run.steers.push(send_id.clone());
                 tx.put_run(&run_id, &run)?;
+            } else if let Some(failure) = &setup_failed {
+                let mut error = cortexkit_role_llm_runner::run::RunError::new(
+                    "compaction",
+                    failure.reason.clone(),
+                    failure.code.clone(),
+                );
+                if let Some(detail) = &failure.provider_code {
+                    error = error.with_provider_detail_code(detail.clone());
+                }
+                tx.put_run(
+                    &run_id,
+                    &RunRecord {
+                        run_id: run_id.clone(),
+                        lineage: session.lineage.clone(),
+                        send_id: send_id.clone(),
+                        state: "error".into(),
+                        reason: None,
+                        error: Some(serde_json::to_value(error).expect("run error is JSON")),
+                        context_ceiling: None,
+                        calls: vec![],
+                        call_cursors: BTreeMap::new(),
+                        start_message: None,
+                        steers: vec![],
+                        cancel_requested: false,
+                        started_at: None,
+                        ended_at: Some(now),
+                    },
+                )?;
+                tx.event(json!({"event": "run_ended", "run_id": run_id, "state": "error"}));
             } else if send.ordered.is_none() {
                 tx.put_run(
                     &run_id,
@@ -833,7 +894,7 @@ impl Runner {
             }
             super::crash_hook::reached(cortexkit_role_llm_runner::points::SEND_RECORDED);
         }
-        if let Some(request) = (send.ordered.is_none())
+        if let Some(request) = (send.ordered.is_none() && setup_failed.is_none())
             .then(|| Self::delivery_request(&session, &send, &prompt))
             .flatten()
         {
@@ -861,7 +922,7 @@ impl Runner {
 
     pub(super) async fn adopt(&self, binding: &Binding, params: &Value) -> Result<Value, Refusal> {
         let request: AdoptRequest = decode_strict(params, &["send_id", "plan"])?;
-        let session_ref = binding.session_ref();
+        let session_ref = binding.session_ref()?;
         let _guard = self.lock(&session_ref).await;
         let record = self.session(&session_ref)?;
         if binding.attested().is_none() {
@@ -919,12 +980,15 @@ impl Runner {
         params: &Value,
     ) -> Result<Value, Refusal> {
         let request: RetractRequest = decode_strict(params, &["submission_id"])?;
-        let session_ref = binding.session_ref();
+        let session_ref = binding.session_ref()?;
         let _guard = self.lock(&session_ref).await;
         let Some(session) = self.owned(binding)? else {
             return Ok(json!("not_pending"));
         };
-        if let Some(at) = session.expired_at.or_else(|| self.expiry(&session)) {
+        if let Some(at) = session
+            .expired_at
+            .or_else(|| self.expiry(&session_ref, &session))
+        {
             return Err(Refusal::expired(at));
         }
         let send: Option<SendRecord> = self
@@ -994,12 +1058,15 @@ impl Runner {
         // cancelled now, as the contract describes for such runners.
         let request: RunCancelRequest =
             serde_json::from_value(params.clone()).map_err(|_| Refusal::invalid("run_id"))?;
-        let session_ref = binding.session_ref();
+        let session_ref = binding.session_ref()?;
         let _guard = self.lock(&session_ref).await;
         let Some(session) = self.owned(binding)? else {
             return Ok(json!("not_active"));
         };
-        if let Some(at) = session.expired_at.or_else(|| self.expiry(&session)) {
+        if let Some(at) = session
+            .expired_at
+            .or_else(|| self.expiry(&session_ref, &session))
+        {
             return Err(Refusal::expired(at));
         }
         let run: Option<RunRecord> = self

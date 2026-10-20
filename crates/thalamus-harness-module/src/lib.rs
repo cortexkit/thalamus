@@ -8,6 +8,7 @@ pub mod bridge;
 pub mod claude;
 mod claude_workers;
 pub mod cli;
+pub mod compaction;
 pub mod core_client;
 pub mod engram_catalog;
 pub mod engram_door;

@@ -81,6 +81,8 @@ cortexkit-role-compaction-provider = "=0.2.2"
 cortexkit-role-tool-provider = "0.7.2"
 cortexkit-role-agent-data = "0.1"
 cortexkit-role-llm-runner = "=0.3.0"
+# The daemon's own project-root canonicalization: the spelling every route bind presents.
+cortexkit-paths = "=0.1.2"
 
 # The Anthropic /v1/messages codec lives in Broca. broca-ck carries the conversation
 # message types shared with Magic Context's transform; broca-provider carries the

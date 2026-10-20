@@ -14,6 +14,10 @@ export const SYSTEM = "/bridge/v3/shim/system";
 // A full resync of a long session is many requests; one model step may spend this
 // long on them before it is refused.
 export const STEP_BUDGET_MS = 30_000;
+// The module may hold a step at the context ceiling while its compaction provider
+// builds a smaller view; its handshake names the budget that covers that hold. Never
+// more than this: the ceiling wait is at most 300 s, plus a ride and the step itself.
+export const MAX_STEP_BUDGET_MS = 340_000;
 // Room left in each request for the envelope around its messages.
 export const PAGE_RESERVE_BYTES = 4096;
 // Every shim refusal carries this one reason; the cause stays in `detail`.
@@ -21,6 +25,15 @@ export const REFUSAL_REASON = "runner_view_unavailable";
 const MARKER = "THALAMUS_MODEL_SEND_REFUSED";
 const NO_BASE = Object.freeze({ last_mid: null, last_digest: null });
 const DIGEST = /^[0-9a-f]{64}$/;
+// The model's context window and output limit as OpenCode resolved them, for the
+// module's ceiling; absent when OpenCode did not say.
+const limitsOf = (model) => {
+  const context = model?.limit?.context, output = model?.limit?.output;
+  const limits = {};
+  if (Number.isSafeInteger(context) && context > 0) limits.context = context;
+  if (Number.isSafeInteger(output) && output > 0) limits.output = output;
+  return limits;
+};
 const modelKey = (model) => typeof model?.providerID === "string" && typeof model?.id === "string"
   ? JSON.stringify([model.providerID, model.id]) : undefined;
 
@@ -44,7 +57,7 @@ function systemTracker() {
         return;
       }
       if (state.pass?.consumed) state.pass = null;
-      const request = { output, system: output?.system, model: modelKey(model), manage: true, ready: !!state.pass };
+      const request = { output, system: output?.system, model: modelKey(model), limits: limitsOf(model), manage: true, ready: !!state.pass };
       add(state.pass?.systems ?? state.pending, request);
       return request;
     },
@@ -177,7 +190,7 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
       const { model, system } = request;
       if (!Array.isArray(system) || !system.every((s) => typeof s === "string") ||
           typeof model !== "string") throw failure("invalid_system");
-      const body = { ...shimEnvelope(sessionID), model, host_system: system.join("\n\n") };
+      const body = { ...shimEnvelope(sessionID), model, host_system: system.join("\n\n"), limits: request.limits ?? {} };
       const reply = await shimExchange(settings, SYSTEM, body, JSON.stringify(body), now() + budgetMs, now);
       if (typeof reply.system !== "string") throw failure("invalid_reply");
       // OpenCode copies the system strings into the provider request before it
@@ -207,7 +220,9 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
     const reply = await shimExchange(settings, HANDSHAKE, request, JSON.stringify(request), deadline, now);
     const cursor = cursorOf(reply.cursor);
     if (!Number.isSafeInteger(reply.max_body_bytes) || reply.max_body_bytes < 2 * PAGE_RESERVE_BYTES) throw failure("invalid_reply");
-    return { cursor, maxBody: reply.max_body_bytes };
+    const stepBudget = reply.step_budget_ms;
+    if (stepBudget !== undefined && (!Number.isSafeInteger(stepBudget) || stepBudget <= 0)) throw failure("invalid_reply");
+    return { cursor, maxBody: reply.max_body_bytes, stepBudget: Math.min(stepBudget ?? budgetMs, MAX_STEP_BUDGET_MS) };
   }
 
   // Sends the pages, moving the cursor after each acknowledged page. Returns the
@@ -250,7 +265,9 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
   }
 
   async function run(settings, sessionID, messages, state) {
-    const deadline = now() + budgetMs;
+    const start = now();
+    // The first step of a session learns its budget from the handshake.
+    let deadline = start + Math.max(budgetMs, state.stepBudget ?? 0);
     try {
       if (!settings || !Array.isArray(messages) || !messages.every((m) => typeof m?.info?.id === "string")) throw failure("invalid_messages");
       let split = messages.findIndex((message) => !complete(message));
@@ -258,7 +275,10 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
       const completed = messages.slice(0, split);
       const pending = messages.slice(split).map(wireMessage);
       for (let attempt = 0; ; attempt++) {
-        if (!state.cursor) Object.assign(state, await handshake(settings, sessionID, deadline));
+        if (!state.cursor) {
+          Object.assign(state, await handshake(settings, sessionID, deadline));
+          deadline = start + Math.max(budgetMs, state.stepBudget);
+        }
         const reply = await upload(settings, sessionID, state, completed, pending, deadline);
         if (reply === null) {
           // Another writer moved the cursor (or the module lost it): start over once.

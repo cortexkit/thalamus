@@ -43,6 +43,10 @@ pub struct Launch {
 pub struct Launched {
     pub session: SessionHandle,
     pub registrations: Vec<Registration>,
+    /// The model the host runs this session's prompts with, when the host knows it:
+    /// the launch's own model, or the host's configured default when the launch named
+    /// none.
+    pub model: Option<OpenModel>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,6 +89,26 @@ pub trait Host: Send + Sync {
     ) -> Result<(HostState, Option<Usage>), ReadError>;
     /// Erase the session's private host history. True when it is gone.
     async fn delete(&self, key: &str, session: &SessionId) -> bool;
+    /// Store host messages verbatim in the host's own history: OpenCode's native
+    /// compaction marker. A host without one refuses.
+    async fn write_marker(
+        &self,
+        _key: &str,
+        _session: &SessionId,
+        _messages: &[Value],
+    ) -> Result<(), crate::Error> {
+        Err("native marker unsupported".into())
+    }
+    /// The context window and output limit the host resolved for `model`. `None` when
+    /// the host knows no window for it.
+    async fn model_limits(
+        &self,
+        _key: &str,
+        _session: &SessionId,
+        _model: &OpenModel,
+    ) -> Result<Option<(u64, Option<u64>)>, crate::Error> {
+        Ok(None)
+    }
 }
 
 fn open_params(launch: &Launch) -> Result<OpenParams, Value> {
@@ -150,6 +174,9 @@ impl Host for crate::opencode::Manager {
         Ok(Launched {
             session,
             registrations,
+            // The same selection `open_managed` made for this host: it wrote this model
+            // into the host's private config and puts it on every OpenCode 1 prompt.
+            model: self.effective_model(launch.model.as_ref()),
         })
     }
     async fn deliver(&self, key: &str, request: DeliveryRequest) -> Result<Receipt, DeliverError> {
@@ -180,6 +207,22 @@ impl Host for crate::opencode::Manager {
     }
     async fn delete(&self, key: &str, session: &SessionId) -> bool {
         crate::opencode::Manager::delete(self, key, session).await["ok"] == true
+    }
+    async fn write_marker(
+        &self,
+        key: &str,
+        session: &SessionId,
+        messages: &[Value],
+    ) -> Result<(), crate::Error> {
+        self.store_host_messages(key, session, messages).await
+    }
+    async fn model_limits(
+        &self,
+        key: &str,
+        session: &SessionId,
+        model: &OpenModel,
+    ) -> Result<Option<(u64, Option<u64>)>, crate::Error> {
+        crate::opencode::Manager::model_limits(self, key, session, model).await
     }
 }
 

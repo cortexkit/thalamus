@@ -734,6 +734,7 @@ impl Fixture {
             native_tools: false,
             mc_ui: false,
             disabled_builtins: Vec::new(),
+            own_compaction: false,
             system: None,
         }
     }
@@ -840,16 +841,23 @@ async fn v2_launch_uses_api_info_and_pins_environment_and_config() {
 }
 
 #[tokio::test]
-async fn v1_launch_writes_no_v2_switches() {
+async fn v1_launch_writes_no_v2_switches_but_turns_off_its_own_compaction() {
     let fixture = Fixture::new(serde_json::json!({}));
-    let bridge = fixture.bridge(HostLane::V1);
+    let mut bridge = fixture.bridge(HostLane::V1);
+    bridge.own_compaction = true;
     let mut host = start_managed(fixture.config.clone(), bridge.clone())
         .await
         .unwrap();
     let state_dir = host.record().unwrap().state_dir.clone();
     let settings: serde_json::Value =
         serde_json::from_slice(&fs::read(state_dir.join("opencode.json")).unwrap()).unwrap();
-    assert!(settings.get("compaction").is_none() && settings.get("plugins").is_none());
+    // A runner-managed V1 host's history belongs to the runner: OpenCode 1 neither
+    // summarizes nor prunes it. The V2-only built-in removals stay absent.
+    assert_eq!(
+        settings["compaction"],
+        serde_json::json!({"auto": false, "prune": false})
+    );
+    assert!(settings.get("plugins").is_none());
     let env: serde_json::Value =
         serde_json::from_slice(&fs::read(state_dir.join("captured.json")).unwrap()).unwrap();
     assert_eq!(env["OPENCODE_SERVER_PASSWORD"], host.endpoint().password);
@@ -1150,6 +1158,7 @@ impl Rig {
             native_tools: false,
             mc_ui: false,
             disabled_builtins: Vec::new(),
+            own_compaction: false,
             system: None,
         }
     }

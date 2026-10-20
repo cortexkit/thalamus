@@ -11,7 +11,7 @@ async fn admitted_with_system(system: Option<&str>) -> (Fixture, String, String)
         params["system"] = json!(system);
     }
     f.call(&owner(), "session.send", params).await.unwrap();
-    let session_ref = owner().session_ref();
+    let session_ref = owner().session_ref().unwrap();
     let native = f
         .runner
         .session(&session_ref)

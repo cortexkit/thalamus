@@ -1,5 +1,7 @@
 //! Per-op tests of the `llm-runner/v1` surface against an in-memory private host.
 use crate as hm;
+#[path = "tests_compaction.rs"]
+mod compaction_tests;
 #[path = "tests_crash.rs"]
 mod crash_points;
 #[path = "../../tests/support/runner_fakes.rs"]
@@ -107,6 +109,7 @@ pub(super) fn binding_as(module: &str) -> Binding {
             1,
             ScopeKind::Worker,
         )),
+        role_versions: None,
     }
 }
 pub(super) fn owner() -> Binding {
@@ -130,8 +133,9 @@ fn describe_declares_exactly_the_served_groups_and_the_delete_extension() {
     cortexkit_role_llm_runner::describe::check_describe(&value)
         .expect("describe fails the consumer check");
     assert_eq!(decoded.capabilities, GROUPS);
+    // Compaction is hosted with its required `tags` group: both are declared.
+    assert!(decoded.declares("compaction") && decoded.declares("tags"));
     for absent in [
-        "compaction",
         "session_change",
         "structured_output",
         "input_token_cap",

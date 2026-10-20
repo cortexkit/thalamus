@@ -97,6 +97,10 @@ pub struct BridgeLaunch {
     /// OpenCode 2 built-in plugin ids to remove, such as `opencode.tool.shell`, for built-ins a
     /// module tool replaces under another name. Must be empty on V1, which has no such switch.
     pub disabled_builtins: Vec<String>,
+    /// Set for a runner-managed session, whose history belongs to the runner and its
+    /// compaction provider: the host then writes `compaction.auto=false` (and on V1
+    /// `prune=false`) so OpenCode never compacts behind the owner's back.
+    pub own_compaction: bool,
 }
 
 #[derive(Debug)]
@@ -773,6 +777,15 @@ fn launch_settings(
     } else {
         serde_json::json!([[file_uri(&plugin)?, options]])
     };
+    if launch.own_compaction {
+        // OpenCode 1.x also prunes old tool output when `prune` is on; either would
+        // change history behind its owner's back.
+        settings["compaction"] = if lane == HostLane::V1 {
+            serde_json::json!({"auto": false, "prune": false})
+        } else {
+            serde_json::json!({"auto": false})
+        };
+    }
     if lane == HostLane::V2 && !launch.disabled_builtins.is_empty() {
         let removals: Vec<String> = launch
             .disabled_builtins

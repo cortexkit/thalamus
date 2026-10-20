@@ -1,5 +1,5 @@
 //! Best-effort session notices and scope-gated retrieval of their canonical bodies.
-mod live;
+pub mod live;
 pub(crate) mod scope_query;
 mod store;
 
@@ -233,6 +233,10 @@ impl Publisher {
     }
     pub fn start(self: &Arc<Self>, connection_file: std::path::PathBuf, root: std::path::PathBuf) {
         let bus = Arc::new(live::LiveBus::new(connection_file, root));
+        self.start_with_bus(bus);
+    }
+    /// Both session events and compaction use the same renewable module credential.
+    pub fn start_with_bus(self: &Arc<Self>, bus: Arc<live::LiveBus>) {
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
             loop {

@@ -3,6 +3,7 @@ import test from "node:test";
 import { createBridge } from "../bridge.mjs";
 import { canonical, digest, modelView } from "../shim/digest.mjs";
 import { createShim, HANDSHAKE, REFUSAL_REASON, STEP, SYSTEM } from "../shim/index.mjs";
+import { shimEnvelope, shimExchange } from "../shim/transport.mjs";
 import { STOCK_TITLE_PROMPT } from "../opencode-title.mjs";
 import { apply, compile } from "../shim/view.mjs";
 import { envFor, httpServer, json } from "./helpers.mjs";
@@ -770,4 +771,58 @@ test("runner title params do not consume an interleaved conversation pass", asyn
   shim.params(paramsOf(model, messages));
   shim.params({ sessionID: SESSION, model, agent: "title" });
   assert.throws(() => shim.params({ sessionID: SESSION, model, agent: "title" }), systemRefused);
+});
+
+test("runner system request carries the model's context window and output limit", async (t) => {
+  const module = await shimModule(t);
+  const shim = createShim();
+  const model = { ...systemModel(), limit: { context: 200_000, output: 32_000 } };
+  await shim.step(module.settings, SESSION, systemMessages());
+  await shim.system(module.settings, { sessionID: SESSION, model }, { system: ["Host"] });
+  const request = module.requests.find((r) => r.path === SYSTEM);
+  assert.deepEqual(request.body.limits, { context: 200_000, output: 32_000 });
+  await shim.system(module.settings, { sessionID: SESSION, model: systemModel() }, { system: ["Host"] });
+  assert.deepEqual(module.requests.filter((r) => r.path === SYSTEM).at(-1).body.limits, {});
+});
+
+test("handshake step budget covers a ceiling hold longer than the base budget", async (t) => {
+  for (const [stepBudget, held] of [[600, true], [undefined, false]]) {
+    const module = await shimModule(t);
+    module.setFault(async (request, response, body) => {
+      const reply = { protocol_version: 3, request_id: body.request_id };
+      if (request.url === HANDSHAKE) {
+        const out = { ...reply, cursor: { last_mid: null, last_digest: null, view_version: 0 }, max_body_bytes: 1_048_576 };
+        if (stepBudget !== undefined) out.step_budget_ms = stepBudget;
+        return json(response, out);
+      }
+      // The module holds the step at the ceiling before it answers.
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      const last = body.messages.at(-1);
+      return json(response, { ...reply, accepted: true, cursor: { last_mid: last.id, last_digest: last.digest, view_version: 0 }, view: { view_version: 0, edits: [] } });
+    });
+    const shim = createShim({ budgetMs: 100 });
+    const step = shim.step(module.settings, SESSION, history(["m1"]));
+    if (held) await step;
+    else await assert.rejects(step, refusal);
+  }
+});
+
+test("a shim exchange turns off the runtime's own fetch timeout and keeps its deadline", async () => {
+  const original = globalThis.fetch;
+  const seen = [];
+  globalThis.fetch = async (url, init) => {
+    seen.push(init);
+    const body = JSON.parse(init.body);
+    return new Response(JSON.stringify({ protocol_version: 3, request_id: body.request_id }), { status: 200 });
+  };
+  try {
+    const request = shimEnvelope("ses_timeout");
+    const reply = await shimExchange({ origin: "http://127.0.0.1:1", token: "t" }, STEP, request, JSON.stringify(request), performance.now() + 5_000);
+    assert.equal(reply.request_id, request.request_id);
+    // Bun ends a fetch after 300 s unless `timeout` is false; a held step needs longer.
+    assert.equal(seen[0].timeout, false);
+    assert.ok(seen[0].signal instanceof AbortSignal, "the step's own deadline still aborts it");
+  } finally {
+    globalThis.fetch = original;
+  }
 });

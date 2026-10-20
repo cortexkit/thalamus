@@ -161,7 +161,10 @@ async fn real_opencode1_frozen_system_and_fail_closed() {
     let mut binding = owner();
     binding.identity = BindIdentity::new(&project, "opencode", "system-proof");
     turn(&runner, &binding, "first", true).await;
-    let record = runner.session(&binding.session_ref()).unwrap().unwrap();
+    let record = runner
+        .session(&binding.session_ref().unwrap())
+        .unwrap()
+        .unwrap();
     let (endpoint, host_record, log_path) = manager.runner_test_endpoint(&record.key).await;
     assert!(
         !host_record.state_dir.join("bootstrap-system.md").exists(),
@@ -194,7 +197,7 @@ async fn real_opencode1_frozen_system_and_fail_closed() {
         .with_conn(|c| {
             c.query_row(
                 "SELECT host FROM harness_runner_system WHERE session_ref=?1",
-                [binding.session_ref()],
+                [binding.session_ref().unwrap()],
                 |r| r.get(0),
             )
         })
@@ -247,7 +250,7 @@ async fn real_opencode1_frozen_system_and_fail_closed() {
         .with_conn(|c| {
             c.query_row(
                 "SELECT host FROM harness_runner_system WHERE session_ref=?1",
-                [planless.session_ref()],
+                [planless.session_ref().unwrap()],
                 |r| r.get(0),
             )
         })

@@ -65,8 +65,17 @@ impl Runner {
 
     /// Bring `session_ref`'s records up to date. Callers hold its lock.
     pub(super) async fn observe_locked(&self, session_ref: &str) {
-        if let Err(error) = self.observe_inner(session_ref).await {
-            tracing::warn!(target: "runner", reason = "observe_failed", error = %error, "runner state was not refreshed");
+        match self.observe_inner(session_ref).await {
+            Ok(changed) => {
+                // Tags and notices follow every durable transcript write, and also catch
+                // up after a crash between the write and them.
+                if let Err(error) = self.compaction_observed(session_ref, changed).await {
+                    tracing::warn!(target: "runner", reason = "compaction_observe_failed", error = %error, "tags or notices were not brought up to date");
+                }
+            }
+            Err(error) => {
+                tracing::warn!(target: "runner", reason = "observe_failed", error = %error, "runner state was not refreshed");
+            }
         }
     }
 
@@ -90,22 +99,29 @@ impl Runner {
             .await
             .map_err(|reply| format!("relaunch refused: {reply}"))?;
         session.host = Some(launched.session);
+        session.host_model = launched.model;
         session.launches += 1;
         Ok(())
     }
 
-    async fn observe_inner(&self, session_ref: &str) -> Result<(), Error> {
+    /// Returns the replaced lineage and its stored entries when the host's history
+    /// changed under the session.
+    async fn observe_inner(
+        &self,
+        session_ref: &str,
+    ) -> Result<Option<(String, Vec<String>)>, Error> {
+        let mut replaced = None;
         let Some(mut session) = self
             .store
             .read(session_ref, |tx| tx.session::<SessionRecord>())?
         else {
-            return Ok(());
+            return Ok(None);
         };
         if session.expired_at.is_some() {
-            return Ok(());
+            return Ok(None);
         }
         let Some(host) = session.host.clone() else {
-            return Ok(());
+            return Ok(None);
         };
         let mut state = self.host.state(&session.key, &host.id).await;
         if matches!(
@@ -137,7 +153,21 @@ impl Runner {
         let mut changed_sends = Vec::new();
         let mut changed_runs = BTreeSet::new();
         let now = self.now();
-        let ceiling = self.host.context_ceiling(&session.key, &host.id).await;
+        let ceiling = match self.host.context_ceiling(&session.key, &host.id).await {
+            Some(ceiling) => Some(ceiling),
+            None => self.compaction_ceiling(session_ref),
+        };
+        let refusal_error = self
+            .compaction()
+            .and_then(|compaction| compaction.step_refusal(session_ref))
+            .map(|reason| {
+                cortexkit_role_llm_runner::run::RunError::new(
+                    "compaction",
+                    format!("the model step was refused: {reason}"),
+                    errors::provider_codes::COMPACTION_UNAVAILABLE,
+                )
+            });
+        let mut refusal_reported = false;
         // Even an ended host may expose its persisted history. A failed read is not
         // an empty history and cannot prove that an uncertain POST never landed.
         let live_rows = self
@@ -396,9 +426,11 @@ impl Runner {
             if session.history.is_empty() {
                 session.observed_rows = 0;
             }
+            // OpenCode's native compaction records are host bookkeeping the runner
+            // writes; they are never transcript entries.
             let finished: Vec<_> = rows
                 .iter()
-                .filter(|r| !r.summary)
+                .filter(|r| !r.summary && !r.marker)
                 .take_while(|r| r.role != "assistant" || r.completed)
                 .collect();
             let changed = session.history.iter().enumerate().any(|(i, stored)| {
@@ -412,10 +444,12 @@ impl Runner {
             if changed {
                 // An edit or revert that reaches the model starts a new lineage;
                 // already returned bytes must never change under an old cursor.
+                session.lineage_generation += 1;
                 let old = std::mem::replace(
                     &mut session.lineage,
-                    format!("lin_{}", uuid::Uuid::new_v4()),
+                    super::compaction::lineage_id(session_ref, session.lineage_generation),
                 );
+                replaced = Some((old.clone(), session.history.clone()));
                 session.history.clear();
                 session.written_at.clear();
                 session.observed_rows = 0;
@@ -530,6 +564,12 @@ impl Runner {
                 match outcome(&mine, run.cancel_requested) {
                     Some(found) if state == host::HostState::Idle || later_started => Some(found),
                     None if later_started => Some(("interrupted".to_owned(), None)),
+                    // The shim refused the model step and the host went idle without
+                    // an answer: the run ends with the refusal, by code.
+                    None if state == host::HostState::Idle && refusal_error.is_some() => {
+                        refusal_reported = true;
+                        Some(("error".to_owned(), refusal_error.clone()))
+                    }
                     _ => None,
                 }
             } else {
@@ -562,7 +602,7 @@ impl Runner {
             if unchanged.as_ref().is_some_and(|u| {
                 u.observed_rows == session.observed_rows && u.launches == session.launches
             }) {
-                return Ok(());
+                return Ok(replaced);
             }
         }
         #[cfg(feature = "runner-crash-hooks")]
@@ -580,6 +620,12 @@ impl Runner {
             }
             Ok(())
         })?;
+        if refusal_reported {
+            // The refusal has ended its run; a later run must not end from it.
+            if let Some(compaction) = self.compaction() {
+                compaction.set_step_refusal(session_ref, None);
+            }
+        }
         // This transaction is where ingested host rows become durable: a tool call's
         // result (on its finished row) and a run's terminal state. The runner observes
         // the host, so one transaction can carry both when the host finished quickly.
@@ -592,21 +638,20 @@ impl Runner {
                 super::crash_hook::reached(cortexkit_role_llm_runner::points::TERMINAL);
             }
         }
-        Ok(())
+        Ok(replaced)
     }
 
     /// When the lineage expires: wall-clock last activity plus its retention, and never
     /// while a run has not ended. `None` while it has not expired.
-    pub(super) fn expiry(&self, session: &SessionRecord) -> Option<u64> {
+    pub(super) fn expiry(&self, session_ref: &str, session: &SessionRecord) -> Option<u64> {
         let seconds = session.retention?;
-        let session_ref = self.session_ref_of(session);
-        let runs: Vec<RunRecord> = self.store.read(&session_ref, |tx| tx.runs()).ok()?;
+        let runs: Vec<RunRecord> = self.store.read(session_ref, |tx| tx.runs()).ok()?;
         if runs.iter().any(|r| {
             r.lineage == session.lineage && matches!(r.state.as_str(), "pending" | "active")
         }) {
             return None;
         }
-        let sends: Vec<SendRecord> = self.store.read(&session_ref, |tx| tx.sends()).ok()?;
+        let sends: Vec<SendRecord> = self.store.read(session_ref, |tx| tx.sends()).ok()?;
         if sends.iter().any(|s| {
             s.lineage == session.lineage
                 && s.state == SendState::Accepted
@@ -634,7 +679,7 @@ impl Runner {
     ) -> Result<(), Error> {
         let expired_at = session
             .expired_at
-            .or_else(|| self.expiry(&session))
+            .or_else(|| self.expiry(session_ref, &session))
             .unwrap_or_else(|| self.now());
         if session.expired_at.is_none() {
             session.expired_at = Some(expired_at);
@@ -661,6 +706,8 @@ impl Runner {
                 tx.erase_content()?;
                 Ok(())
             })?;
+            // Stored tag text and views are session content too.
+            self.erase_compaction(session_ref);
             // The tombstone and the content erasure are durable; the host's own copy
             // is not yet deleted.
             #[cfg(feature = "runner-crash-hooks")]
@@ -695,7 +742,7 @@ impl Runner {
             let Ok(Some(session)) = self.session(&session_ref) else {
                 continue;
             };
-            if session.expired_at.is_some() || self.expiry(&session).is_some() {
+            if session.expired_at.is_some() || self.expiry(&session_ref, &session).is_some() {
                 let _ = self.expire(&session_ref, session).await;
                 continue;
             }
@@ -750,7 +797,7 @@ impl Runner {
                 serde_json::from_value(value.clone()).map_err(|_| Refusal::invalid("from"))?
             }
         };
-        let session_ref = binding.session_ref();
+        let session_ref = binding.session_ref()?;
         if let Some(session) = self.session(&session_ref)? {
             if let Some(at) = session.expired_at {
                 return Err(Refusal::expired(at));

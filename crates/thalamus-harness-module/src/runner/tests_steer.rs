@@ -136,7 +136,7 @@ async fn steer_before_first_provider_request_joins_the_unconfirmed_native_run() 
         let runs: Vec<RunRecord> = f
             .runner
             .store
-            .read(&owner().session_ref(), |tx| tx.runs())
+            .read(&owner().session_ref().unwrap(), |tx| tx.runs())
             .unwrap();
         assert_eq!(runs.len(), 1);
         assert_eq!(f.host.session(|s| s.interrupts), 0);
@@ -190,7 +190,9 @@ async fn steer_after_final_step_starts_a_new_run_without_reopening_the_completed
 fn first_send(f: &Fixture) -> SendRecord {
     f.runner
         .store
-        .read(&owner().session_ref(), |tx| tx.sends::<SendRecord>())
+        .read(&owner().session_ref().unwrap(), |tx| {
+            tx.sends::<SendRecord>()
+        })
         .unwrap()
         .remove(0)
 }
@@ -262,7 +264,7 @@ async fn unknown_start_with_different_host_bytes_stays_pending() {
     let run: RunRecord = f
         .runner
         .store
-        .read(&owner().session_ref(), |tx| tx.run(&run_id))
+        .read(&owner().session_ref().unwrap(), |tx| tx.run(&run_id))
         .unwrap()
         .unwrap();
     assert_eq!(run.state, "pending");

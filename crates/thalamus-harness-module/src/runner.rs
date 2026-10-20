@@ -10,6 +10,7 @@
 //!
 //! What it declares is exactly what [`describe`] lists. A request for anything else is
 //! refused with the contract's own code, and a refusal writes nothing.
+pub(crate) mod compaction;
 mod core_relay;
 // Test-only crash points for the conformance kit; see the module's doc.
 #[cfg(feature = "runner-crash-hooks")]
@@ -81,6 +82,8 @@ pub const GROUPS: &[&str] = &[
     groups::RETENTION,
     groups::DELIVERY_ORDER,
     groups::RUN_TOOL_CALLS,
+    groups::TAGS,
+    groups::COMPACTION,
 ];
 
 /// The role ops served, which are exactly the ops of [`GROUPS`] plus the required ones.
@@ -96,13 +99,13 @@ pub const OPS: &[&str] = &[
     ops::SESSION_RETRACT,
     ops::SESSION_SUBSCRIBE,
     ops::RUN_TOOL_CALLS,
+    ops::SESSION_RESOLVE,
 ];
 
 /// Recognized role methods that must get a role refusal, not another management
 /// dialect's unknown-method reply. None is advertised until its group works.
 const UNSERVED_OPS: &[&str] = &[
     ops::SESSION_ADOPT,
-    ops::SESSION_RESOLVE,
     ops::SESSION_REFRESH,
     ops::SESSION_REFRESH_POLICY,
     ops::SESSION_FLUSH_PREFIX,
@@ -192,14 +195,26 @@ pub struct Binding {
     pub identity: BindIdentity,
     pub principal: Option<Principal>,
     pub stamp: Option<ScopeStamp>,
+    /// The role versions the consumer declared when it opened the route.
+    pub role_versions: Option<BTreeMap<String, String>>,
 }
 impl Binding {
-    pub fn session_ref(&self) -> String {
-        cortexkit_role_llm_runner::session_ref(
-            &self.identity.harness,
-            &self.identity.project_root.to_string_lossy(),
+    /// A compaction provider binds `runner` and names the session by the same
+    /// `(project_root, session)`; the session itself is keyed under `opencode`.
+    ///
+    /// Refused when the bound project root cannot be resolved: such a session has no
+    /// identity a provider could bind to.
+    pub fn session_ref(&self) -> Result<String, Refusal> {
+        let harness = if self.identity.harness == crate::compaction::RUNNER_BIND_HARNESS {
+            "opencode"
+        } else {
+            self.identity.harness.as_str()
+        };
+        Ok(cortexkit_role_llm_runner::session_ref(
+            harness,
+            &canonical_root(&self.identity.project_root)?,
             &self.identity.session,
-        )
+        ))
     }
     /// The caller's daemon-attested module identity. A `direct` or unverified caller
     /// has none and can never be a session's owner.
@@ -208,6 +223,31 @@ impl Binding {
             .as_ref()
             .filter(|p| matches!(p, Principal::Reserved { .. }))
     }
+}
+
+/// The project root as the daemon spells it on every route bind (`cortexkit-paths`'s
+/// project-root id, the daemon's own function). Every session identity shared with
+/// other modules (the session reference in reads, notices and provider routes) is
+/// computed from this spelling, so a session admitted as `/var/x` is the same session
+/// a provider reads as `/private/var/x`. What the host itself sees (its working
+/// directory and plugin binding) keeps the admitted spelling.
+///
+/// A root the function cannot resolve (a permission error, a symlink loop) or whose
+/// resolved spelling is not UTF-8 is refused, never passed on as given: the daemon
+/// could not canonicalize it for a bind either, so a session keyed under it would
+/// carry an identity no provider can bind to. The refusal is retryable, because a
+/// permission or filesystem fault can clear.
+pub fn canonical_root(root: &std::path::Path) -> Result<String, Refusal> {
+    let unresolved = |reason: &str| {
+        tracing::warn!(target: "runner", reason = "project_root_unresolved", detail = reason, "request refused: the project root cannot be resolved");
+        Refusal::transient("the session's project root cannot be resolved")
+    };
+    let id = cortexkit_paths::ProjectRootId::from_path_allowing_missing(root)
+        .map_err(|error| unresolved(&error.to_string()))?;
+    id.as_path()
+        .to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| unresolved("not_utf8"))
 }
 
 /// A session's owner principals: the attested principal of the route that admitted it,
@@ -282,6 +322,18 @@ pub(crate) struct SessionRecord {
     /// `expired` from then on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expired_at: Option<u64>,
+    /// The plan's compaction provider, its recorded Setup and the floors that reveal
+    /// lost tag or view records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction: Option<crate::compaction::service::SessionCompaction>,
+    /// How many times this admission's lineage was replaced; lineage ids the runner
+    /// mints after admission name it, so none repeats.
+    #[serde(default)]
+    pub lineage_generation: u64,
+    /// The model the host reported running this session's prompts with, recorded at
+    /// each launch. Absent when the host could not name one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_model: Option<crate::management::OpenModel>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -367,6 +419,8 @@ pub struct Runner {
     locks: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
     wake: Arc<tokio::sync::Notify>,
     clock: Clock,
+    compaction: std::sync::RwLock<Option<Arc<crate::compaction::service::Compaction>>>,
+    views: std::sync::RwLock<Option<Arc<dyn crate::compaction::consumer::Consumer>>>,
 }
 
 impl Runner {
@@ -405,7 +459,19 @@ impl Runner {
             locks: Mutex::new(BTreeMap::new()),
             wake,
             clock,
+            compaction: std::sync::RwLock::new(None),
+            views: std::sync::RwLock::new(None),
         }))
+    }
+    /// Host a compaction provider for sessions whose plan names one.
+    pub fn set_compaction(&self, compaction: Arc<crate::compaction::service::Compaction>) {
+        *self.compaction.write().unwrap_or_else(|p| p.into_inner()) = Some(compaction);
+    }
+    pub(crate) fn compaction(&self) -> Option<Arc<crate::compaction::service::Compaction>> {
+        self.compaction
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
     fn now(&self) -> u64 {
         (self.clock)()
@@ -445,6 +511,7 @@ impl Runner {
             return Err(Refusal::invalid("params"));
         }
         let text = |value: Value| Ok(value.to_string());
+        self.provider_route(binding, method)?;
         match method {
             ops::ROLE_DESCRIBE => text(describe()),
             ops::SESSION_BASELINE => text(self.baseline(binding, &params).await?),
@@ -459,6 +526,7 @@ impl Runner {
             ops::RUN_TOOL_CALLS => text(self.tool_calls(binding, &params).await?),
             ops::SESSION_HEAD => text(self.head(binding, &params).await?),
             ops::SESSION_READ => self.read(binding, &params).await,
+            ops::SESSION_RESOLVE => text(self.resolve(binding, &params).await?),
             DELETE_EXTENSION => text(self.delete(binding).await?),
             // Subscriptions stream; the wire serves them through `subscribe`.
             ops::SESSION_SUBSCRIBE => Err(Refusal::invalid("method")),
@@ -472,7 +540,7 @@ impl Runner {
 
     /// The bound session's record, after the caller passed the owner check.
     fn owned(&self, binding: &Binding) -> Result<Option<SessionRecord>, Refusal> {
-        let record = self.session(&binding.session_ref())?;
+        let record = self.session(&binding.session_ref()?)?;
         match &record {
             Some(record) if !record.owner.admits(binding) => {
                 Err(Refusal::not_owner(Some(&record.owner)))
@@ -497,7 +565,7 @@ impl Runner {
 
     /// The runner extension: retire the bound session and erase its private host history.
     async fn delete(&self, binding: &Binding) -> Result<Value, Refusal> {
-        let session_ref = binding.session_ref();
+        let session_ref = binding.session_ref()?;
         let _guard = self.lock(&session_ref).await;
         let Some(record) = self.owned(binding)? else {
             return Ok(json!({"ok": false, "error": "not_admitted"}));
@@ -506,6 +574,9 @@ impl Runner {
             Some(host) => self.host.delete(&record.key, &host.id).await,
             None => true,
         };
+        if deleted {
+            self.erase_compaction(&session_ref);
+        }
         Ok(json!({"ok": deleted}))
     }
 }

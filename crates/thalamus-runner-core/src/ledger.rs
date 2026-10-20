@@ -746,6 +746,83 @@ impl TagLedger {
             .swap(0, std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Move a session to a new lineage. Messages in `keep` were byte-identical in both
+    /// lineages, so they and their parts keep their tags under the new lineage; every
+    /// other message of the old lineage is forgotten with its parts and stored text.
+    /// The session's high-water mark is untouched, so no forgotten number comes back.
+    pub fn reset_lineage(
+        &self,
+        session: &str,
+        old_lineage: &str,
+        new_lineage: &str,
+        keep: &[String],
+    ) -> Result<(), TagError> {
+        require("session", session)?;
+        require("lineage", new_lineage)?;
+        let keep = serde_json::to_string(keep).expect("message ids are JSON strings");
+        self.store.with_conn_fenced(|tx| {
+            tx.execute(
+                "DELETE FROM runner_tag_part WHERE session_id=?1 AND mid IN \
+                 (SELECT mid FROM runner_tag_message WHERE session_id=?1 AND lineage=?2 \
+                  AND mid NOT IN (SELECT value FROM json_each(?3)))",
+                params![session, old_lineage, keep],
+            )?;
+            tx.execute(
+                "DELETE FROM runner_tag_message WHERE session_id=?1 AND lineage=?2 \
+                 AND mid NOT IN (SELECT value FROM json_each(?3))",
+                params![session, old_lineage, keep],
+            )?;
+            tx.execute(
+                "UPDATE runner_tag_message SET lineage=?3 WHERE session_id=?1 AND lineage=?2",
+                params![session, old_lineage, new_lineage],
+            )?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// Raise the session's high-water mark to at least `floor`, so the next number it
+    /// hands out is above every number it may have used before its records were lost.
+    pub fn raise_floor(&self, session: &str, floor: u64) -> Result<u64, TagError> {
+        require("session", session)?;
+        let floor = i64::try_from(floor).map_err(|_| TagError::NumbersExhausted {
+            session: session.to_string(),
+        })?;
+        let high: i64 = self.store.with_conn_fenced(|tx| {
+            tx.execute(
+                "INSERT OR IGNORE INTO runner_tag_session (session_id, high_water, next_ordinal) \
+                 VALUES (?1, 0, 1)",
+                params![session],
+            )?;
+            tx.execute(
+                "UPDATE runner_tag_session SET high_water=MAX(high_water, ?2) WHERE session_id=?1",
+                params![session, floor],
+            )?;
+            tx.query_row(
+                "SELECT high_water FROM runner_tag_session WHERE session_id=?1",
+                params![session],
+                |row| row.get(0),
+            )
+        })?;
+        Ok(high as u64)
+    }
+
+    /// Forget every tagged part of a session with its stored text, for a session whose
+    /// content is erased at retention expiry. The high-water mark stays, so a later
+    /// lineage of the same session never hands out a number used before.
+    pub fn erase_session(&self, session: &str) -> Result<(), TagError> {
+        self.store.with_conn_fenced(|tx| {
+            for table in ["runner_tag_part", "runner_tag_message"] {
+                tx.execute(
+                    &format!("DELETE FROM {table} WHERE session_id=?1"),
+                    params![session],
+                )?;
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
     /// The highest number the session has handed out, or 0 for a session with none.
     pub fn high_water(&self, session: &str) -> Result<u64, TagError> {
         let high: Option<i64> = self.store.with_read(|conn| {

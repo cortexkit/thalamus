@@ -80,6 +80,7 @@ fn owner() -> Binding {
         identity: BindIdentity::new("/Users/worker/projects/thalamus", "opencode", "ses_core_1"),
         principal: Some(core.clone()),
         stamp: Some(ScopeStamp::new(core, "agent-scope", 1, ScopeKind::Worker)),
+        role_versions: None,
     }
 }
 
@@ -227,10 +228,11 @@ fn role_describe_reply_is_pinned() {
         json!({
             "majors": [{"version": "llm-runner/v1", "ops": [
                 "role.describe", "session.baseline", "session.send", "session.read", "session.head",
-                "run.result", "run.status", "run.cancel", "session.retract", "session.subscribe", "run.tool_calls"
+                "run.result", "run.status", "run.cancel", "session.retract", "session.subscribe", "run.tool_calls",
+                "session.resolve"
             ], "stability": "alpha"}],
             "implementation_version": env!("CARGO_PKG_VERSION"),
-            "capabilities": ["transcript_reads", "run_ops", "run_status", "run_cancel", "queue", "steer", "interrupt", "retract", "streaming", "plans", "retention", "delivery_order", "run_tool_calls"],
+            "capabilities": ["transcript_reads", "run_ops", "run_status", "run_cancel", "queue", "steer", "interrupt", "retract", "streaming", "plans", "retention", "delivery_order", "run_tool_calls", "tags", "compaction"],
             "session_capabilities_from": "admission",
             "max_bytes": {"default": 1048576, "maximum": 3145728},
             "steer_receipt": "confirm",
@@ -241,8 +243,9 @@ fn role_describe_reply_is_pinned() {
 }
 
 /// `session.read {from_ordinal: 1}` after one send answered with text and one tool call.
-/// The envelope is the runner's; `message` is the fake host's row byte for byte.
-const PINNED_PAGE: &str = r#"{"lineage_id":"lin_f5b195d7e5942058995c14e9","messages":[{"ordinal":1,"mid":"msg_0004","role":"assistant","time":{"completed":4,"created":4},"written_at":4,"tool_calls":[{"tool_call_id":"call_read_1","indeterminate":false}],"run":{"run_id":"run_4105939e9fed4565a08e83d9","episode":"1","final":true},"message":{"info":{"finish":"stop","id":"msg_0004","parentID":"msg_0003","role":"assistant","sessionID":"ses_fake1","time":{"completed":4,"created":4}},"parts":[{"id":"prt_4a","text":"Read it.","type":"text"},{"callID":"call_read_1","id":"prt_4b","state":{"input":{"filePath":"/x"},"output":"ok","status":"completed"},"tool":"read","type":"tool"}]}}],"head":{"sub_index":1,"wal_seq":3}}"#;
+/// The envelope is the runner's; `message` is the fake host's row byte for byte. Every
+/// part has a `tags` row; this runner hosts no compaction provider, so none is tagged.
+const PINNED_PAGE: &str = r#"{"lineage_id":"lin_f5b195d7e5942058995c14e9","messages":[{"ordinal":1,"mid":"msg_0004","role":"assistant","time":{"completed":4,"created":4},"written_at":4,"tool_calls":[{"tool_call_id":"call_read_1","indeterminate":false}],"run":{"run_id":"run_4105939e9fed4565a08e83d9","episode":"1","final":true},"tags":[{"part":"0"},{"part":"1"}],"message":{"info":{"finish":"stop","id":"msg_0004","parentID":"msg_0003","path":{"cwd":"/project","root":"/project"},"role":"assistant","sessionID":"ses_fake1","time":{"completed":4,"created":4}},"parts":[{"id":"prt_4a","text":"Read it.","type":"text"},{"callID":"call_read_1","id":"prt_4b","state":{"input":{"filePath":"/x"},"output":"ok","status":"completed"},"tool":"read","type":"tool"}]}}],"head":{"sub_index":1,"wal_seq":3}}"#;
 
 #[tokio::test]
 async fn request_and_reply_vectors_are_pinned() {

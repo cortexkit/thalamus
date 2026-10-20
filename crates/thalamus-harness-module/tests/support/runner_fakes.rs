@@ -210,6 +210,11 @@ pub struct FakeSession {
     pub interrupts: u32,
     /// Fake model steps explicitly begun or answered, not native prompt handoffs.
     pub model_requests: usize,
+    /// Native compaction markers the runner stored, as message pairs.
+    pub markers: Vec<Vec<Value>>,
+    /// The model this host runs prompts with; OpenCode records it, with the agent, on
+    /// every user message.
+    pub model: Option<OpenModel>,
 }
 
 /// A private host. A prompt landing at idle starts a turn that stays busy until the
@@ -228,6 +233,12 @@ pub struct FakeHost {
     pub defer_next_landing: Mutex<bool>,
     pub defer_next_user_write: Mutex<bool>,
     pub ceiling: Mutex<Option<cortexkit_role_llm_runner::errors::ContextCeilingDetail>>,
+    /// The model the host runs a launch with when the launch names none, as a private
+    /// host's configured default would; `None` models a host with no default.
+    pub default_model: Mutex<Option<OpenModel>>,
+    /// The window and output limit the host reports for any model; `None` models a
+    /// host that knows no window.
+    pub limits: Mutex<Option<(u64, Option<u64>)>>,
 }
 
 impl FakeHost {
@@ -243,6 +254,8 @@ impl FakeHost {
             defer_next_landing: Mutex::new(false),
             defer_next_user_write: Mutex::new(false),
             ceiling: Mutex::new(None),
+            default_model: Mutex::new(None),
+            limits: Mutex::new(None),
         })
     }
     fn tick(&self) -> u64 {
@@ -289,7 +302,7 @@ impl FakeHost {
             parts.push(json!({"id": format!("prt_{n}b"), "type": "tool", "callID": call, "tool": "read", "state": {"status": "completed", "input": {"filePath": "/x"}, "output": "ok"}}));
         }
         s.rows.push(
-            json!({"info": {"id": format!("msg_{n:04}"), "sessionID": s.native, "role": "assistant", "parentID": parent, "finish": "stop", "time": {"created": n, "completed": n}}, "parts": parts})
+            json!({"info": {"id": format!("msg_{n:04}"), "sessionID": s.native, "role": "assistant", "parentID": parent, "finish": "stop", "path": {"cwd": "/project", "root": "/project"}, "time": {"created": n, "completed": n}}, "parts": parts})
                 .to_string(),
         );
         s.busy = false;
@@ -331,6 +344,10 @@ impl Host for FakeHost {
             .as_ref()
             .map(|n| n.0.clone())
             .unwrap_or_else(|| format!("ses_fake{n}"));
+        let model = launch
+            .model
+            .clone()
+            .or_else(|| self.default_model.lock().unwrap().clone());
         {
             let mut sessions = self.sessions.lock().unwrap();
             // A relaunch resumes the same native history in a new host session.
@@ -344,6 +361,7 @@ impl Host for FakeHost {
                 FakeSession {
                     native: native.clone(),
                     rows,
+                    model: model.clone(),
                     ..FakeSession::default()
                 },
             );
@@ -368,6 +386,7 @@ impl Host for FakeHost {
             })
             .collect();
         Ok(Launched {
+            model,
             session: SessionHandle {
                 id: SessionId(id),
                 host: HostHandle {
@@ -433,7 +452,12 @@ impl Host for FakeHost {
             }
         };
         let landed = ledger.transition(&id, outcome, now).unwrap();
-        let row = json!({"info": {"id": message.0, "sessionID": s.native, "role": "user", "time": {"created": n}}, "parts": [{"id": format!("prt_{n}"), "messageID":message.0, "sessionID":s.native, "type": "text", "text": request.text}]}).to_string();
+        let mut row = json!({"info": {"id": message.0, "sessionID": s.native, "role": "user", "time": {"created": n}}, "parts": [{"id": format!("prt_{n}"), "messageID":message.0, "sessionID":s.native, "type": "text", "text": request.text}]});
+        if let Some(model) = &s.model {
+            row["info"]["agent"] = json!("build");
+            row["info"]["model"] = json!({"providerID": model.provider, "modelID": model.id});
+        }
+        let row = row.to_string();
         if std::mem::take(&mut *self.defer_next_user_write.lock().unwrap()) {
             s.pending_user_rows.push(row);
         } else {
@@ -502,6 +526,28 @@ impl Host for FakeHost {
             s.rows.clear();
         }
         true
+    }
+
+    /// Stores the marker as the host's own rows, as OpenCode's history then shows them.
+    async fn write_marker(
+        &self,
+        _key: &str,
+        session: &SessionId,
+        messages: &[Value],
+    ) -> Result<(), super::hm::Error> {
+        let mut sessions = self.sessions.lock().unwrap();
+        let s = sessions.get_mut(&session.0).ok_or("no session")?;
+        s.rows.extend(messages.iter().map(Value::to_string));
+        s.markers.push(messages.to_vec());
+        Ok(())
+    }
+    async fn model_limits(
+        &self,
+        _key: &str,
+        _session: &SessionId,
+        _model: &OpenModel,
+    ) -> Result<Option<(u64, Option<u64>)>, super::hm::Error> {
+        Ok(*self.limits.lock().unwrap())
     }
 }
 

@@ -56,6 +56,8 @@ pub struct PlanSpec {
     pub composition_digest: String,
     /// The plan's identity: SHA-256 over its JCS bytes as received.
     pub identity: String,
+    /// The session's compaction provider, with the members Setup passes verbatim.
+    pub compaction: Option<crate::compaction::service::Item>,
 }
 
 /// What a plan admits to: the joined system text, one module-named native-tool
@@ -174,9 +176,50 @@ fn composed(composition: &Map<String, Value>) -> Result<BTreeMap<String, Tools>,
     Ok(out)
 }
 
+/// The plan's `compaction_item`: `{provider, preset?, params?}`, carried verbatim.
+fn compaction_item(
+    plan: &Map<String, Value>,
+    composition: &Map<String, Value>,
+    render_tags: bool,
+) -> Result<Option<crate::compaction::service::Item>, Refusal> {
+    let field = cortexkit_role_llm_runner::compaction::PLAN_COMPACTION_ITEM_FIELD;
+    let Some(item) = plan.get("compaction_item").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let object = item.as_object().ok_or_else(|| invalid(field))?;
+    if let Some(name) = object
+        .keys()
+        .find(|k| !matches!(k.as_str(), "provider" | "preset" | "params"))
+    {
+        return Err(invalid(format!("{field}.{name}")));
+    }
+    let provider = object
+        .get("provider")
+        .and_then(Value::as_str)
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| invalid(format!("{field}.provider")))?;
+    let preset = match object.get("preset") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(preset)) => Some(preset.clone()),
+        Some(_) => return Err(invalid(format!("{field}.preset"))),
+    };
+    let params = match object.get("params") {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(params)) => params.clone(),
+        Some(_) => return Err(invalid(format!("{field}.params"))),
+    };
+    Ok(Some(crate::compaction::service::Item {
+        provider: provider.into(),
+        preset,
+        params,
+        composition: composition.clone(),
+        render_tags,
+    }))
+}
+
 impl PlanSpec {
     /// Decode `plan` and make every check that needs no provider. `compaction_declared`
-    /// is whether this runner declares the `compaction` group; it never does yet.
+    /// is whether this runner hosts a compaction provider for the session.
     pub fn decode(plan: &Map<String, Value>, compaction_declared: bool) -> Result<Self, Refusal> {
         const MEMBERS: &[&str] = &[
             "tool_items",
@@ -197,13 +240,23 @@ impl PlanSpec {
             .get("composition")
             .and_then(Value::as_object)
             .ok_or_else(|| invalid("plan.composition"))?;
-        // This runner never calls a compaction provider, so a plan naming one is refused
-        // in either spelling (`compaction_item` or `composition.compaction`).
+        // Without a compaction service a plan naming a provider is refused in either
+        // spelling (`compaction_item` or `composition.compaction`).
         let carries_compaction = plan.get("compaction_item").is_some_and(|v| !v.is_null())
             || composition.contains_key("compaction");
         if carries_compaction && !compaction_declared {
             return Err(invalid(
                 cortexkit_role_llm_runner::compaction::PLAN_COMPACTION_ITEM_FIELD,
+            ));
+        }
+        let render_tags =
+            cortexkit_role_llm_runner::tags::plan_render_tags(plan).map_err(invalid)?;
+        let compaction = compaction_item(plan, composition, render_tags)?;
+        // Tags are rendered by the compaction engine's plan; a session without a
+        // compaction provider has nothing that would render them.
+        if render_tags && compaction.is_none() {
+            return Err(invalid(
+                cortexkit_role_llm_runner::tags::PLAN_RENDER_TAGS_FIELD,
             ));
         }
         let steps = plan
@@ -240,6 +293,7 @@ impl PlanSpec {
             composition: composition.clone(),
             composition_digest: computed,
             identity: identity(plan)?,
+            compaction,
         })
     }
 

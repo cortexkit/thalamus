@@ -1,0 +1,781 @@
+//! The runner's half of hosting a compaction provider for OpenCode sessions: Setup
+//! before the first model call, tags and advance notices after each transcript
+//! write, `view_ready` intake, the model-step boundary the shim calls, OpenCode's
+//! native marker, lost runner state, and provider reads.
+use super::*;
+use crate::compaction::{
+    opencode::{self, WrittenMarker},
+    service::{Lineage, LostFloors, SetupFailure, SetupInput, StepInput, StepOutcome},
+};
+
+/// A lineage id that names its generation, so a session continued above a proven
+/// generation floor can never repeat an id announced before.
+pub(super) fn lineage_id(session_ref: &str, generation: u64) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(format!("{session_ref}:lineage:{generation}"));
+    let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+    format!("lin_g{generation}_{hex}")
+}
+use cortexkit_role_llm_runner::tags::{ResolveReply, ResolveRequest};
+
+/// The `role_versions` entry every provider's read route must declare for this role.
+pub const RUNNER_ROLE: &str = "llm-runner";
+pub const RUNNER_ROLE_VERSION: &str = "v1";
+
+/// The ops a compaction provider may call on its `runner`-bound route.
+const PROVIDER_OPS: &[&str] = &[
+    ops::ROLE_DESCRIBE,
+    ops::SESSION_READ,
+    ops::SESSION_HEAD,
+    ops::SESSION_RESOLVE,
+];
+
+/// A stored transcript entry that cannot be read back as an OpenCode message with an
+/// id, a role and a parts array. Tags, advance notices and views address entries by
+/// message id and part index, so such an entry is never replaced by a placeholder: the
+/// read, step or notice that needed it is refused, and a later attempt retries.
+#[derive(Debug)]
+pub struct UnreadableEntry {
+    pub ordinal: u64,
+    pub problem: &'static str,
+}
+
+impl std::fmt::Display for UnreadableEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "stored transcript entry {} is unreadable: {}",
+            self.ordinal, self.problem
+        )
+    }
+}
+
+impl std::error::Error for UnreadableEntry {}
+
+/// One stored entry, checked: the host message the runner first saw at `ordinal`.
+pub(super) fn entry(ordinal: u64, text: &str) -> Result<Value, UnreadableEntry> {
+    let unreadable = |problem| UnreadableEntry { ordinal, problem };
+    let message: Value = serde_json::from_str(text).map_err(|_| unreadable("not_json"))?;
+    if message["info"]["id"].as_str().is_none_or(str::is_empty) {
+        return Err(unreadable("message_id_missing"));
+    }
+    if !message["info"]["role"].is_string() {
+        return Err(unreadable("role_missing"));
+    }
+    if !message["parts"].is_array() {
+        return Err(unreadable("parts_missing"));
+    }
+    Ok(message)
+}
+
+/// Every stored entry of a lineage, in ordinal order, or the first that cannot be read.
+pub(super) fn entries(history: &[String]) -> Result<Vec<(u64, Value)>, UnreadableEntry> {
+    history
+        .iter()
+        .enumerate()
+        .map(|(ordinal, text)| Ok((ordinal as u64, entry(ordinal as u64, text)?)))
+        .collect()
+}
+
+/// The model the session's host runs its prompts with: the model the send named,
+/// else the one the host reported at launch.
+fn running_model(session: &SessionRecord) -> Option<&crate::management::OpenModel> {
+    session
+        .launch
+        .model
+        .as_ref()
+        .or(session.host_model.as_ref())
+}
+
+/// The session's lineage as the compaction service reads it.
+fn lineage_of<'a>(
+    session_ref: &'a str,
+    session: &'a SessionRecord,
+    entries: &'a [(u64, Value)],
+) -> Lineage<'a> {
+    Lineage {
+        session_ref,
+        lineage: &session.lineage,
+        entries,
+        model: running_model(session).map(|m| (m.provider.as_str(), m.id.as_str())),
+    }
+}
+
+impl Runner {
+    /// A `runner`-bound route belongs to a session's compaction provider: it may read,
+    /// and nothing else, and only when the daemon attested that provider and the route
+    /// declared the runner role.
+    pub(super) fn provider_route(&self, binding: &Binding, method: &str) -> Result<(), Refusal> {
+        if binding.identity.harness != crate::compaction::RUNNER_BIND_HARNESS {
+            return Ok(());
+        }
+        if method == ops::ROLE_DESCRIBE {
+            return Ok(());
+        }
+        let module = match &binding.principal {
+            Some(Principal::Reserved { module_id }) => module_id.clone(),
+            _ => return Err(Refusal::not_owner(None)),
+        };
+        let declared = binding
+            .role_versions
+            .as_ref()
+            .and_then(|v| v.get(RUNNER_ROLE))
+            .is_some_and(|v| v == RUNNER_ROLE_VERSION);
+        let session = self.session(&binding.session_ref()?)?;
+        let provider = session
+            .as_ref()
+            .and_then(|s| s.compaction.as_ref())
+            .map(|c| c.item.provider.as_str());
+        if !PROVIDER_OPS.contains(&method)
+            || !declared
+            || provider.is_some_and(|p| p != module)
+            || (session.is_some() && provider.is_none())
+        {
+            return Err(Refusal::not_owner(session.as_ref().map(|s| &s.owner)));
+        }
+        Ok(())
+    }
+
+    /// Run Setup when the session has a compaction provider and no recorded answer.
+    /// The answer is written with the session in the caller's transaction.
+    pub(super) async fn ensure_setup(
+        &self,
+        session_ref: &str,
+        session: &mut SessionRecord,
+    ) -> Result<(), SetupFailure> {
+        let Some(record) = session.compaction.as_ref().filter(|c| c.setup.is_none()) else {
+            return Ok(());
+        };
+        let Some(compaction) = self.compaction() else {
+            return Err(SetupFailure {
+                code: errors::provider_codes::COMPACTION_UNAVAILABLE.into(),
+                reason: "the compaction service is not running".into(),
+                provider_code: None,
+            });
+        };
+        let refused = |reason: &str, detail: &str| {
+            tracing::warn!(target: "compaction", reason = detail, "Setup not sent: {reason}");
+            SetupFailure {
+                code: errors::provider_codes::COMPACTION_UNAVAILABLE.into(),
+                reason: reason.into(),
+                provider_code: None,
+            }
+        };
+        // The model Setup names is the one OpenCode runs: the send's own model, else
+        // the host's configured default (`Manager::effective_model`, which the host's
+        // private config names and the OpenCode 1 runner puts on every prompt).
+        let Some(running) = running_model(session).cloned() else {
+            return Err(refused(
+                "the session's model is unknown: the send named none and the host has no configured default",
+                "setup_model_unknown",
+            ));
+        };
+        let model = format!("{}/{}", running.provider, running.id);
+        // The window and output limit Setup reports are OpenCode's own for that model,
+        // the same `limit` the shim later reports at each step. A host that knows no
+        // window leaves Setup without one; the provider decides what that means.
+        if let Some(host) = &session.host {
+            match self
+                .host
+                .model_limits(&session.key, &host.id, &running)
+                .await
+            {
+                Ok(Some((window, output))) => compaction.limits(session_ref, Some(window), output),
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(target: "compaction", reason = "setup_limits_unreadable", error = %error, "model limits not read");
+                    return Err(refused(
+                        "the host's model limits cannot be read",
+                        "setup_limits_unreadable",
+                    ));
+                }
+            }
+        }
+        let newest = match session.history.len().checked_sub(1) {
+            None => None,
+            Some(ordinal) => {
+                let message = entry(ordinal as u64, &session.history[ordinal])
+                    .map_err(|error| refused(&error.to_string(), "setup_newest_unreadable"))?;
+                Some(crate::compaction::contract::lineage::MessageRef {
+                    ordinal: ordinal as u64,
+                    mid: message["info"]["id"]
+                        .as_str()
+                        .expect("entry() checked the id")
+                        .into(),
+                })
+            }
+        };
+        let project_root = canonical_root(std::path::Path::new(&session.project_root))
+            .map_err(|refusal| refused(&refusal.message, "setup_project_root_unresolved"))?;
+        let setup = compaction
+            .setup(
+                record,
+                SetupInput {
+                    session_ref,
+                    session: &session.session,
+                    project_root: &project_root,
+                    model: &model,
+                    variant: session.launch.variant.as_deref(),
+                    // The runner mints the lineage at admission and its reads report it
+                    // from then on, so it exists before anything is written: Setup names
+                    // the lineage every notice will carry.
+                    lineage: Some(session.lineage.as_str()),
+                    newest,
+                },
+            )
+            .await?;
+        if let Some(record) = session.compaction.as_mut() {
+            record.setup = Some(setup);
+        }
+        Ok(())
+    }
+
+    /// After the transcript moved: carry tags across a lineage change, detect lost
+    /// runner state, tag and announce new entries, and write a due native marker.
+    /// Callers hold the session's lock.
+    pub(super) async fn compaction_observed(
+        &self,
+        session_ref: &str,
+        changed: Option<(String, Vec<String>)>,
+    ) -> Result<(), Error> {
+        let Some(compaction) = self.compaction() else {
+            return Ok(());
+        };
+        let Some(mut session) = self.session(session_ref).map_err(|r| r.message)? else {
+            return Ok(());
+        };
+        let Some(mut record) = session.compaction.clone() else {
+            return Ok(());
+        };
+        if session.expired_at.is_some() {
+            return Ok(());
+        }
+        let current = entries(&session.history)?;
+        let old = changed
+            .as_ref()
+            .map(|(_, history)| entries(history))
+            .transpose()?;
+        let mut lineage_moved = false;
+        if let Some((old_lineage, _)) = &changed {
+            let keep: Vec<String> = old
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .zip(&current)
+                .take_while(|(a, b)| a.1 == b.1)
+                .filter_map(|(a, _)| a.1["info"]["id"].as_str().map(str::to_owned))
+                .collect();
+            compaction.lineage_changed(session_ref, old_lineage, &session.lineage, &keep)?;
+        } else if compaction.state_lost(session_ref, &record)? {
+            // The runner's own session record proves these floors. One ingest may have
+            // handed out tags after the tag floor was last recorded, hence the jump.
+            let floors = LostFloors {
+                tag: record
+                    .tag_floor
+                    .saturating_add(crate::compaction::service::LOST_TAG_JUMP),
+                notice_seq: record.notice_floor,
+                lineage_generation: session.lineage_generation,
+            };
+            self.lost(session_ref, &mut session, &mut record, &floors)?;
+            lineage_moved = true;
+        }
+        let descent = changed
+            .as_ref()
+            .zip(old.as_deref())
+            .map(|((lineage, _), old)| (lineage.as_str(), old));
+        compaction
+            .ingest(
+                lineage_of(session_ref, &session, &current),
+                &mut record,
+                descent,
+            )
+            .await?;
+        if let Some(host) = &session.host {
+            if matches!(
+                self.host.state(&session.key, &host.id).await,
+                Ok((host::HostState::Idle, _))
+            ) {
+                self.write_marker(session_ref, &session, &current).await?;
+            }
+        }
+        if lineage_moved || session.compaction.as_ref() != Some(&record) {
+            session.compaction = Some(record);
+            let now = self.now();
+            self.store
+                .write(session_ref, |tx| tx.put_session(&session, now))?;
+        }
+        Ok(())
+    }
+
+    /// Continue a session whose runner records were lost or rolled back, strictly above
+    /// floors the caller proved were published before: tag numbers, notice sequence
+    /// numbers (so no `<session_ref>:advanced:<seq>` id repeats), and the lineage
+    /// generation (so no lineage id repeats). The new lineage claims no descent and no
+    /// truncation; the session renders Setup's initial message until a newer view.
+    pub async fn continue_after_loss(
+        &self,
+        session_ref: &str,
+        floors: LostFloors,
+    ) -> Result<(), Error> {
+        let _guard = self.lock(session_ref).await;
+        let Some(mut session) = self.session(session_ref).map_err(|r| r.message)? else {
+            return Ok(());
+        };
+        let Some(mut record) = session.compaction.clone() else {
+            return Ok(());
+        };
+        self.lost(session_ref, &mut session, &mut record, &floors)?;
+        session.compaction = Some(record);
+        let now = self.now();
+        self.store
+            .write(session_ref, |tx| tx.put_session(&session, now))?;
+        self.compaction_observed(session_ref, None).await
+    }
+
+    fn lost(
+        &self,
+        session_ref: &str,
+        session: &mut SessionRecord,
+        record: &mut crate::compaction::service::SessionCompaction,
+        floors: &LostFloors,
+    ) -> Result<(), Error> {
+        let compaction = self.compaction().ok_or("compaction service missing")?;
+        compaction.continue_after_loss(session_ref, floors, record)?;
+        let generation = session
+            .lineage_generation
+            .max(floors.lineage_generation)
+            .saturating_add(1);
+        session.lineage_generation = generation;
+        self.move_lineage(session_ref, session, lineage_id(session_ref, generation))
+    }
+
+    /// Move the session to a new lineage id, keeping its stored entries: the host's
+    /// history did not change, only the runner's records of it were lost.
+    fn move_lineage(
+        &self,
+        session_ref: &str,
+        session: &mut SessionRecord,
+        lineage: String,
+    ) -> Result<(), Error> {
+        let old = std::mem::replace(&mut session.lineage, lineage);
+        let now = self.now();
+        let new = session.lineage.clone();
+        self.store.write(session_ref, |tx| {
+            for mut send in tx.sends::<SendRecord>()? {
+                if send.lineage == old {
+                    send.lineage = new.clone();
+                    tx.put_send(&send.send_id.clone(), &send)?;
+                }
+            }
+            for mut run in tx.runs::<RunRecord>()? {
+                if run.lineage == old {
+                    run.lineage = new.clone();
+                    tx.put_run(&run.run_id.clone(), &run)?;
+                }
+            }
+            tx.put_session(&*session, now)?;
+            tx.event(json!({"event": "lineage_changed", "lineage_id": new}));
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// Write OpenCode's native compaction marker once the view naming the cut applied,
+    /// and record its outcome for the next notice.
+    async fn write_marker(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        current: &[(u64, Value)],
+    ) -> Result<(), Error> {
+        let Some(compaction) = self.compaction() else {
+            return Ok(());
+        };
+        let Some((version, cut_id, through)) = compaction.marker_due(session_ref)? else {
+            return Ok(());
+        };
+        let Some(host) = &session.host else {
+            return Ok(());
+        };
+        let tail = current
+            .get(through as usize + 1)
+            .and_then(|(_, m)| m["info"]["id"].as_str())
+            .map(str::to_owned);
+        let Some(mut record) = session.compaction.clone() else {
+            return Ok(());
+        };
+        let pair = opencode::marker_pair(current, &host.native_id.0, tail.as_deref(), self.now());
+        // A marker that could not be built or stored is reported as not written; the
+        // provider's view still applies through the shim either way.
+        let written = match pair {
+            Some((compaction_message, summary)) => {
+                let written = WrittenMarker {
+                    through_ordinal: through,
+                    compaction_mid: compaction_message["info"]["id"]
+                        .as_str()
+                        .expect("marker_pair writes the compaction id")
+                        .to_owned(),
+                    summary_mid: summary["info"]["id"]
+                        .as_str()
+                        .expect("marker_pair writes the summary id")
+                        .to_owned(),
+                    tail_mid: tail,
+                };
+                match self
+                    .host
+                    .write_marker(&session.key, &host.id, &[compaction_message, summary])
+                    .await
+                {
+                    Ok(()) => Some(written),
+                    Err(error) => {
+                        tracing::warn!(target: "compaction", reason = "marker_write_failed", error = %error, "native compaction marker not written");
+                        None
+                    }
+                }
+            }
+            None => {
+                tracing::warn!(target: "compaction", reason = "marker_unbuildable", "the transcript names no agent, model or path for a native marker");
+                None
+            }
+        };
+        compaction.marker_written(session_ref, version, &cut_id, written)?;
+        compaction
+            .ingest(lineage_of(session_ref, session, current), &mut record, None)
+            .await
+    }
+
+    /// The model-step boundary for a runner-managed shim step. The session lock is
+    /// held only to bring the transcript up to date; a ceiling hold waits without it,
+    /// so reads and status calls continue during the hold.
+    pub async fn compaction_step(&self, session_ref: &str) -> StepOutcome {
+        // OpenCode records nothing for a model step the shim refused, so the run would
+        // stay active. The reason is recorded for the next observation to end the run.
+        // It is recorded before the step, too: a step whose caller went away (the
+        // plugin's connection closed during a hold, or the module stopped) is dropped
+        // mid-way and never returns.
+        let compaction = self.compaction();
+        if let Some(compaction) = &compaction {
+            compaction.set_step_refusal(session_ref, Some("step_abandoned"));
+        }
+        let outcome = self.compaction_step_inner(session_ref).await;
+        if let Some(compaction) = &compaction {
+            let refused = match &outcome {
+                StepOutcome::Unavailable(reason) => Some(*reason),
+                // A sent step needs no refusal; a ceiling refusal ends the run itself.
+                StepOutcome::Send(_) | StepOutcome::Ceiling(_) => None,
+            };
+            compaction.set_step_refusal(session_ref, refused);
+        }
+        outcome
+    }
+
+    async fn compaction_step_inner(&self, session_ref: &str) -> StepOutcome {
+        let Some(compaction) = self.compaction() else {
+            return StepOutcome::Unavailable("compaction_service_missing");
+        };
+        self.drain_views().await;
+        let session = {
+            let _guard = self.lock(session_ref).await;
+            self.observe_locked(session_ref).await;
+            match self.session(session_ref) {
+                Ok(Some(session)) => session,
+                Ok(None) => return StepOutcome::Unavailable("session_missing"),
+                Err(refusal) => {
+                    tracing::warn!(target: "compaction", reason = "session_unreadable", error = %refusal.message, "model step refused");
+                    return StepOutcome::Unavailable("session_unreadable");
+                }
+            }
+        };
+        let Some(mut record) = session.compaction.clone() else {
+            // No provider: the history goes out as written.
+            return StepOutcome::Send(crate::compaction::service::Rendered {
+                version: 0,
+                edits: vec![],
+            });
+        };
+        let current = match entries(&session.history) {
+            Ok(current) => current,
+            Err(error) => {
+                tracing::warn!(target: "compaction", reason = "transcript_unreadable", error = %error, "model step refused");
+                return StepOutcome::Unavailable("transcript_unreadable");
+            }
+        };
+        let project_root = match canonical_root(std::path::Path::new(&session.project_root)) {
+            Ok(root) => root,
+            Err(_) => return StepOutcome::Unavailable("project_root_unresolved"),
+        };
+        let outcome = compaction
+            .step(
+                StepInput {
+                    lin: lineage_of(session_ref, &session, &current),
+                    project_root: &project_root,
+                },
+                &mut record,
+            )
+            .await;
+        if session.compaction.as_ref() != Some(&record) {
+            let _guard = self.lock(session_ref).await;
+            if let Ok(Some(mut latest)) = self.session(session_ref) {
+                if let Some(stored) = latest.compaction.as_mut() {
+                    stored.applied_floor = stored.applied_floor.max(record.applied_floor);
+                    let now = self.now();
+                    // The floor only sharpens lost-state detection; the view itself is
+                    // already durable in the engine, so a failed write costs no view.
+                    if let Err(error) = self
+                        .store
+                        .write(session_ref, |tx| tx.put_session(&latest, now))
+                    {
+                        tracing::warn!(target: "compaction", reason = "applied_floor_unrecorded", error = %error, "applied view floor not recorded");
+                    }
+                }
+            }
+        }
+        if matches!(outcome, StepOutcome::Ceiling(_)) {
+            // The service recorded the ceiling refusal; observing now ends the run
+            // `context_ceiling` without waiting for the next poll.
+            self.observe(session_ref).await;
+        }
+        outcome
+    }
+
+    /// The ceiling refusal recorded for the session, if one stands.
+    pub(super) fn compaction_ceiling(
+        &self,
+        session_ref: &str,
+    ) -> Option<cortexkit_role_llm_runner::errors::ContextCeilingDetail> {
+        self.compaction()?.ceiling(session_ref)
+    }
+
+    /// The model's limits, as the host's system hook reported them.
+    pub fn compaction_limits(&self, session_ref: &str, window: Option<u64>, output: Option<u64>) {
+        if let Some(compaction) = self.compaction() {
+            compaction.limits(session_ref, window, output);
+        }
+    }
+
+    /// `session.resolve`: a tag's exact stored content.
+    pub(super) async fn resolve(
+        &self,
+        binding: &Binding,
+        params: &Value,
+    ) -> Result<Value, Refusal> {
+        let request: ResolveRequest = decode_strict(params, &["tag", "range"])?;
+        let number = request
+            .number()
+            .map_err(|_| Refusal::invalid(cortexkit_role_llm_runner::tags::TAG_FIELD))?;
+        let Some(session) = self.readable(binding).await? else {
+            return Err(Refusal::invalid(cortexkit_role_llm_runner::tags::TAG_FIELD));
+        };
+        let compaction = self
+            .compaction()
+            .ok_or_else(|| Refusal::transient("tags are unavailable"))?;
+        let tag = thalamus_runner_core::Tag::new(number)
+            .map_err(|_| Refusal::invalid(cortexkit_role_llm_runner::tags::TAG_FIELD))?;
+        let range = request
+            .range
+            .as_ref()
+            .map(|r| r.start as usize..r.end as usize);
+        let resolved = match compaction
+            .ledger()
+            .resolve(&binding.session_ref()?, tag, range)
+        {
+            Ok(resolved) => resolved,
+            Err(thalamus_runner_core::TagError::RangeOutOfBounds { .. }) => {
+                return Err(Refusal::invalid(
+                    cortexkit_role_llm_runner::tags::RANGE_FIELD,
+                ))
+            }
+            Err(_) => return Err(Refusal::invalid(cortexkit_role_llm_runner::tags::TAG_FIELD)),
+        };
+        if resolved.lineage != session.lineage {
+            return Err(Refusal::invalid(cortexkit_role_llm_runner::tags::TAG_FIELD));
+        }
+        let ordinal = session
+            .history
+            .iter()
+            .position(|m| {
+                serde_json::from_str::<Value>(m)
+                    .ok()
+                    .is_some_and(|m| m["info"]["id"] == resolved.row.mid.as_str())
+            })
+            .ok_or_else(|| Refusal::invalid(cortexkit_role_llm_runner::tags::TAG_FIELD))?;
+        let mut reply = ResolveReply::new(
+            request.tag.clone(),
+            ordinal as u64,
+            resolved.row.mid.clone(),
+            resolved.row.part.to_string(),
+            resolved.text,
+        );
+        if let Some(range) = request.range {
+            reply = reply.with_range(range);
+        }
+        Ok(serde_json::to_value(reply).expect("resolve reply is JSON"))
+    }
+
+    /// Erase the session's compaction records with its content.
+    pub(super) fn erase_compaction(&self, session_ref: &str) {
+        if let Some(compaction) = self.compaction() {
+            if let Err(error) = compaction.erase(session_ref) {
+                tracing::warn!(target: "compaction", reason = "erase_failed", error = %error, "compaction records were not erased");
+            }
+        }
+    }
+
+    /// Take one `view_ready` event: fetch and store its view for the session the event
+    /// names, against the transcript the runner holds. The session lock is not needed:
+    /// the engine re-checks the prefix at the boundary that applies the view.
+    pub async fn compaction_deliver(&self, delivery: &dyn crate::compaction::consumer::Delivery) {
+        let Some(compaction) = self.compaction() else {
+            return;
+        };
+        let session_ref = delivery.ready().session_ref.clone();
+        // Only a session the runner positively does not hold drops the event. A session
+        // it cannot read right now leaves the event unacknowledged for redelivery.
+        let held = match self.session(&session_ref) {
+            Ok(session) => session.filter(|s| s.compaction.is_some()),
+            Err(refusal) => {
+                tracing::warn!(target: "compaction", reason = "view_ready_session_unreadable", error = %refusal.message, "view_ready left for redelivery");
+                return;
+            }
+        };
+        let result = match &held {
+            Some(session) => {
+                let provider = &session
+                    .compaction
+                    .as_ref()
+                    .expect("filtered on a compaction record")
+                    .item
+                    .provider;
+                let current = match entries(&session.history) {
+                    Ok(current) => current,
+                    Err(error) => {
+                        tracing::warn!(target: "compaction", reason = "view_ready_transcript_unreadable", error = %error, "view_ready left for redelivery");
+                        return;
+                    }
+                };
+                let project_root = match canonical_root(std::path::Path::new(&session.project_root))
+                {
+                    Ok(root) => root,
+                    Err(_) => return,
+                };
+                compaction
+                    .receive(
+                        delivery,
+                        Some((
+                            lineage_of(&session_ref, session, &current),
+                            provider.as_str(),
+                            &project_root,
+                        )),
+                    )
+                    .await
+            }
+            None => compaction.receive(delivery, None).await,
+        };
+        if let Err(error) = result {
+            tracing::warn!(target: "compaction", reason = "view_ready_failed", error = %error, "view_ready left for redelivery");
+        }
+    }
+
+    /// Take every `view_ready` event already waiting, so a step boundary renders the
+    /// newest announced view even if the background consumer missed or lags it.
+    async fn drain_views(&self) {
+        let consumer = self.views.read().unwrap_or_else(|p| p.into_inner()).clone();
+        let Some(consumer) = consumer else {
+            return;
+        };
+        for _ in 0..64 {
+            match consumer.next().await {
+                Ok(Some(delivery)) => self.compaction_deliver(delivery.as_ref()).await,
+                _ => return,
+            }
+        }
+    }
+
+    /// Republish every recorded notice, after a restart or a bus reconnect.
+    pub async fn compaction_republish(&self) {
+        let Some(compaction) = self.compaction() else {
+            return;
+        };
+        // Every write also publishes what is recorded, so a store that cannot list
+        // its sessions now only delays republication until the next write or reconnect.
+        let session_refs = match self.store.session_refs() {
+            Ok(session_refs) => session_refs,
+            Err(error) => {
+                tracing::warn!(target: "compaction", reason = "republish_sessions_unreadable", error = %error, "recorded notices not republished");
+                return;
+            }
+        };
+        for session_ref in session_refs {
+            compaction.republish(&session_ref).await;
+        }
+    }
+
+    /// Consume `view_ready` events until the runner is gone. A failed pull reconnects
+    /// after a pause; the broker redelivers anything unacknowledged, and every step
+    /// boundary also drains, so a missed event costs latency, never correctness.
+    pub fn spawn_view_consumer(
+        self: &Arc<Self>,
+        consumer: Arc<dyn crate::compaction::consumer::Consumer>,
+    ) -> tokio::task::JoinHandle<()> {
+        *self.views.write().unwrap_or_else(|p| p.into_inner()) = Some(consumer.clone());
+        let runner = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut reconnect = true;
+            loop {
+                let Some(runner) = runner.upgrade() else {
+                    return;
+                };
+                if reconnect {
+                    runner.compaction_republish().await;
+                    reconnect = false;
+                }
+                match consumer.next().await {
+                    Ok(Some(delivery)) => runner.compaction_deliver(delivery.as_ref()).await,
+                    Ok(None) => {}
+                    Err(_) => {
+                        reconnect = true;
+                        drop(runner);
+                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    }
+                }
+            }
+        })
+    }
+}
+
+/// The shim's step hook over a runner it does not keep alive.
+pub struct Steps(pub std::sync::Weak<Runner>);
+
+#[async_trait::async_trait]
+impl crate::bridge::shim::StepHook for Steps {
+    async fn step(&self, session_ref: &str) -> Result<crate::bridge::shim::View, &'static str> {
+        let runner = self.0.upgrade().ok_or("runner_gone")?;
+        match runner.compaction_step(session_ref).await {
+            StepOutcome::Send(rendered) => Ok((rendered.version, Arc::new(rendered.edits))),
+            StepOutcome::Ceiling(_) => Err("context_ceiling"),
+            StepOutcome::Unavailable(reason) => Err(reason),
+        }
+    }
+    fn limits(&self, session_ref: &str, window: Option<u64>, output: Option<u64>) {
+        if let Some(runner) = self.0.upgrade() {
+            runner.compaction_limits(session_ref, window, output);
+        }
+    }
+    fn budget_ms(&self, session_ref: &str) -> u64 {
+        // A session the runner cannot read gets the longest hold the contract allows:
+        // a budget shorter than the hold would end the step before the hold does.
+        let wait = match self.0.upgrade().map(|runner| runner.session(session_ref)) {
+            Some(Ok(session)) => session
+                .and_then(|session| session.compaction)
+                .and_then(|c| c.setup)
+                .and_then(|setup| setup.ceiling)
+                .map_or(0, |ceiling| ceiling.wait_ms),
+            Some(Err(_)) => crate::compaction::contract::ceiling::MAX_CEILING_WAIT_MS,
+            None => 0,
+        };
+        // A model-change ride may precede the hold; both fit inside the budget.
+        crate::compaction::service::STEP_BASE_MS
+            + crate::compaction::contract::ride::MAX_REWRITE_RIDE_DEADLINE_MS
+            + wait
+    }
+}

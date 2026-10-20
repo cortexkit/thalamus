@@ -114,10 +114,42 @@ pub(crate) fn manifest_declaring(
                 optional: vec![],
             },
         }))
+        // The compaction advance notice (`compaction.advanced`) is published on its
+        // contract subject but not declared here: manifest event names admit no dots,
+        // and a module needs no declaration to publish under its own prefix.
         .events(Some(crate::session_events::EVENT_NAMES.iter().map(|name| EventDeclaration::new(*name, 1).with_headers(vec!["session_ref".into()])).collect()))
         .provenance(Some(cli::provenance(nonce)))
         .build()
 }
+/// Host compaction providers for runner sessions: provider routes, advance notices
+/// and `view_ready` intake on the module's bus connection, and the shim's step hook.
+fn start_compaction(
+    runner: &Arc<crate::runner::Runner>,
+    manager: &Arc<crate::opencode::Manager>,
+    store: &Arc<cortexkit_store::SqliteStore>,
+    bus: Arc<crate::session_events::live::LiveBus>,
+    connection_file: std::path::PathBuf,
+) {
+    let routes = crate::compaction::client::SubcRoutes::new(connection_file);
+    match crate::compaction::service::Compaction::open(
+        store.clone(),
+        Arc::new(routes),
+        bus.clone(),
+        Arc::new(|| crate::now().0),
+    ) {
+        Ok(compaction) => {
+            runner.set_compaction(compaction);
+            runner.spawn_view_consumer(bus);
+            manager.set_step_hook(Arc::new(crate::runner::compaction::Steps(Arc::downgrade(
+                runner,
+            ))));
+        }
+        Err(error) => {
+            tracing::error!(target: "compaction", reason = "compaction_store_unavailable", error = %error, "compaction providers are not hosted");
+        }
+    }
+}
+
 fn flags() -> Flags {
     Flags::new(false, Priority::Passive, false)
 }
@@ -323,11 +355,16 @@ async fn run_inner(
                 client.clone(),
                 health.clone(),
             );
+            // Session events and compaction notices share one renewable bus credential.
+            let bus = Arc::new(crate::session_events::live::LiveBus::new(
+                connection_file_path.clone(),
+                root.clone(),
+            ));
             if let Some(events) = manager
                 .as_ref()
                 .and_then(|manager| manager.session_events.as_ref())
             {
-                events.start(connection_file_path, root);
+                events.start_with_bus(bus.clone());
                 observe(events.clone());
             }
             let runner = match (&manager, opencode1) {
@@ -346,6 +383,9 @@ async fn run_inner(
                         tracing::error!(target: "runner", reason = "runner_store_unavailable", "llm-runner surface disabled");
                     })
                     .ok()
+                    .inspect(|runner| {
+                        start_compaction(runner, manager, &store, bus.clone(), connection_file_path.clone())
+                    })
                 }
                 _ => None,
             };
@@ -538,6 +578,10 @@ async fn serve_with_participant<R: AsyncRead + Unpin>(
             Option<subc_protocol::BindIdentity>,
         ),
     >::new();
+    // The role versions each route's consumer declared at route.bind, kept beside
+    // `routes` under the same key.
+    let mut role_versions =
+        std::collections::BTreeMap::<(u16, u32), std::collections::BTreeMap<String, String>>::new();
     let (work_tx, mut work_rx) = mpsc::channel::<Job>(QUEUE_CAPACITY);
     let egress = tx.clone();
     let worker_health = health.clone();
@@ -685,6 +729,14 @@ async fn serve_with_participant<R: AsyncRead + Unpin>(
                                         routes.retain(|(bound_channel, _), _| {
                                             *bound_channel != channel
                                         });
+                                        role_versions.retain(|(bound_channel, _), _| {
+                                            *bound_channel != channel
+                                        });
+                                        if let Ok(versions) =
+                                            serde_json::from_value(body["role_versions"].clone())
+                                        {
+                                            role_versions.insert((channel, epoch), versions);
+                                        }
                                         routes.insert(
                                             (channel, epoch),
                                             (
@@ -807,6 +859,9 @@ async fn serve_with_participant<R: AsyncRead + Unpin>(
                         stamp: binding
                             .as_ref()
                             .and_then(|(_, _, _, stamp, _)| stamp.clone()),
+                        role_versions: role_versions
+                            .get(&(frame.header.channel, frame.header.epoch))
+                            .cloned(),
                     };
                     let egress = tx.clone();
                     if method == cortexkit_role_llm_runner::ops::SESSION_SUBSCRIBE {

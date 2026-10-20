@@ -471,3 +471,107 @@ fn arbitrary_part_and_insertion_edits_round_trip() {
     )
     .is_err());
 }
+
+/// One model-limits report: the session reference, window and output limit.
+type Limits = (String, Option<u64>, Option<u64>);
+
+/// A runner step boundary that answers from a script and records what it was asked.
+#[derive(Default)]
+struct ScriptedSteps {
+    answer: Mutex<Option<Result<View, &'static str>>>,
+    /// How long each step waits before answering, as a ride or ceiling hold would.
+    delay: Mutex<Option<std::time::Duration>>,
+    calls: Mutex<Vec<String>>,
+    limits: Mutex<Vec<Limits>>,
+}
+#[async_trait::async_trait]
+impl StepHook for ScriptedSteps {
+    async fn step(&self, session_ref: &str) -> Result<View, &'static str> {
+        self.calls.lock().unwrap().push(session_ref.to_owned());
+        let delay = *self.delay.lock().unwrap();
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
+        self.answer.lock().unwrap().clone().unwrap()
+    }
+    fn limits(&self, session_ref: &str, window: Option<u64>, output: Option<u64>) {
+        self.limits
+            .lock()
+            .unwrap()
+            .push((session_ref.to_owned(), window, output));
+    }
+    fn budget_ms(&self, _: &str) -> u64 {
+        340_000
+    }
+}
+
+#[tokio::test]
+async fn runner_step_hook_renders_the_final_page_and_its_refusal_blocks_the_send() {
+    let (bridge, launch, _) = managed("shim-step-hook").await;
+    launch.set_runner_session(Some("runner-ref"));
+    let steps = Arc::new(ScriptedSteps::default());
+    bridge.set_step_hook(steps.clone());
+    let edits = vec![Edit::Prepend {
+        mid: "m1".into(),
+        part: 0,
+        text: "§1§ ".into(),
+        field: Field::Text,
+    }];
+    *steps.answer.lock().unwrap() = Some(Ok((7, Arc::new(edits.clone()))));
+    let (_, shake) = post(&bridge.url, &launch.token, HANDSHAKE, envelope(SESSION)).await;
+    assert_eq!(shake["step_budget_ms"], 340_000);
+    let (status, reply) = post(
+        &bridge.url,
+        &launch.token,
+        STEP,
+        step(none(), true, vec![message("m1")], Value::Null),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(reply["view"]["view_version"], 7);
+    assert_eq!(
+        reply["view"]["edits"],
+        serde_json::to_value(&edits).unwrap()
+    );
+    assert_eq!(steps.calls.lock().unwrap().as_slice(), ["runner-ref"]);
+    *steps.answer.lock().unwrap() = Some(Err("context_ceiling"));
+    let (status, reply) = post(
+        &bridge.url,
+        &launch.token,
+        STEP,
+        step(after(&reply["cursor"]), false, vec![], json!(7)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(reply["reason"], "context_ceiling");
+    let mut system = envelope(SESSION);
+    system["model"] = json!("anthropic/claude");
+    system["host_system"] = json!("Host");
+    system["limits"] = json!({"context": 200000});
+    post(&bridge.url, &launch.token, SYSTEM, system).await;
+    assert_eq!(
+        steps.limits.lock().unwrap().as_slice(),
+        [("runner-ref".to_owned(), Some(200_000), None)]
+    );
+}
+
+#[tokio::test]
+async fn a_runner_step_held_past_two_seconds_still_gets_its_reply() {
+    // A step may wait for a compaction ride or a ceiling hold; the bridge must not cut
+    // the plugin's connection while it waits.
+    let (bridge, launch, _) = managed("shim-step-held").await;
+    launch.set_runner_session(Some("runner-ref"));
+    let steps = Arc::new(ScriptedSteps::default());
+    *steps.delay.lock().unwrap() = Some(std::time::Duration::from_millis(2_500));
+    *steps.answer.lock().unwrap() = Some(Ok((1, Arc::new(vec![]))));
+    bridge.set_step_hook(steps.clone());
+    let (status, reply) = post(
+        &bridge.url,
+        &launch.token,
+        STEP,
+        step(none(), true, vec![message("m1")], Value::Null),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["view"]["view_version"], 1);
+}

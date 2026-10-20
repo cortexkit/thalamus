@@ -271,7 +271,11 @@ impl Bridge {
                          accepted = listener.accept(), if connections.len() < 64 => {
                              let Ok((stream, _)) = accepted else { break; };
                              let state = shared.clone();
-            let native = state.launches.lock().ok().is_some_and(|launches| launches.values().any(|launch| launch.lock().ok().is_some_and(|s| s.native_tools.is_some() || s.ui_route.is_some())));
+            // Native tool calls, UI routes and a runner-managed session's model steps (a
+            // step may wait for a compaction ride or a ceiling hold) hold a request for
+            // as long as their own budget allows, so their connections are not cut at
+            // two seconds.
+            let native = state.launches.lock().ok().is_some_and(|launches| launches.values().any(|launch| launch.lock().ok().is_some_and(|s| s.native_tools.is_some() || s.ui_route.is_some() || s.runner_managed)));
                              connections.spawn(async move {
                                 let service = service_fn(move |request| exchange(state.clone(), request));
                                  let mut builder = hyper::server::conn::http1::Builder::new();
@@ -333,6 +337,10 @@ impl Bridge {
     /// view until a source is set.
     pub fn set_view_source(&self, views: Arc<dyn shim::ViewSource>) {
         self.state.shim.set_views(views);
+    }
+    /// Route every runner-managed model step through the runner's step boundary.
+    pub fn set_step_hook(&self, steps: Arc<dyn shim::StepHook>) {
+        self.state.shim.set_steps(steps);
     }
     pub fn revoke(&self, launch: &Launch) {
         launch.revoke();

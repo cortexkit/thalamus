@@ -485,3 +485,50 @@ fn part_digest_is_sha256_hex() {
     );
     assert_ne!(part_digest("a"), part_digest("b"));
 }
+
+#[test]
+fn lineage_reset_keeps_shared_prefix_tags_and_never_reuses_numbers() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = open(dir.path());
+    let kept = Part::text("m1", 0, "kept");
+    let edited = Part::text("m2", 0, "old text");
+    assert_eq!(number(assign(&ledger, "s", &kept).unwrap()), 1);
+    assert_eq!(number(assign(&ledger, "s", &edited).unwrap()), 2);
+    ledger
+        .reset_lineage("s", "lineage-1", "lineage-2", &["m1".to_owned()])
+        .unwrap();
+    // The byte-identical message keeps its number under the new lineage.
+    assert_eq!(
+        number(ledger.assign("s", "lineage-2", kept.new_part()).unwrap()),
+        1
+    );
+    // The changed message is a new part and never gets its old number back.
+    let changed = Part::text("m2", 0, "new text");
+    assert_eq!(
+        number(ledger.assign("s", "lineage-2", changed.new_part()).unwrap()),
+        3
+    );
+    assert!(matches!(
+        ledger.resolve("s", Tag::new(2).unwrap(), None),
+        Err(TagError::UnknownTag { .. })
+    ));
+}
+
+#[test]
+fn raised_floor_and_erasure_keep_numbers_above_everything_handed_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = open(dir.path());
+    assert_eq!(ledger.raise_floor("fresh", 40).unwrap(), 40);
+    assert_eq!(
+        number(assign(&ledger, "fresh", &Part::text("m1", 0, "a")).unwrap()),
+        41
+    );
+    // A lower floor never lowers the mark.
+    assert_eq!(ledger.raise_floor("fresh", 3).unwrap(), 41);
+    ledger.erase_session("fresh").unwrap();
+    assert!(ledger.all_message_tags("fresh").unwrap().is_empty());
+    assert_eq!(
+        number(assign(&ledger, "fresh", &Part::text("m1", 0, "a")).unwrap()),
+        42
+    );
+}

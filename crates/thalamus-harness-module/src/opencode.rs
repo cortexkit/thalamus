@@ -249,6 +249,36 @@ impl std::fmt::Display for Refusal {
 }
 impl std::error::Error for Refusal {}
 impl Manager {
+    /// The model a private OpenCode host runs every prompt with: the model the open
+    /// request named, else the `model` of the module's configured provider settings.
+    /// The host's private config then names it, and the OpenCode 1 runner puts it on
+    /// every prompt it sends. `None` when neither names
+    /// one; OpenCode would then pick a model the module cannot know.
+    pub(crate) fn effective_model(
+        &self,
+        requested: Option<&crate::management::OpenModel>,
+    ) -> Option<crate::management::OpenModel> {
+        requested.cloned().or_else(|| {
+            let providers = self
+                .config
+                .opencode2
+                .as_ref()
+                .map_or(&self.config.providers, |c| &c.providers);
+            providers
+                .get("model")
+                .and_then(Value::as_str)
+                .and_then(|s| s.split_once('/'))
+                .map(|(provider, id)| crate::management::OpenModel {
+                    provider: provider.into(),
+                    id: id.into(),
+                })
+        })
+    }
+
+    /// Route runner-managed model steps through the runner's compaction boundary.
+    pub fn set_step_hook(&self, steps: Arc<dyn crate::bridge::shim::StepHook>) {
+        self.bridge.set_step_hook(steps);
+    }
     #[cfg(test)]
     pub(crate) fn reopen_runner_system_store(&self) {
         self.bridge.reopen_system_store();
@@ -656,21 +686,7 @@ impl Manager {
             launch.select(Lane::Pi, self.ledger.clone());
         }
         let current: Arc<dyn runner::Currentness> = Arc::new(Current(self.core.clone()));
-        let effective_model = model.cloned().or_else(|| {
-            let providers = self
-                .config
-                .opencode2
-                .as_ref()
-                .map_or(&self.config.providers, |c| &c.providers);
-            providers
-                .get("model")
-                .and_then(Value::as_str)
-                .and_then(|s| s.split_once('/'))
-                .map(|(provider, id)| crate::management::OpenModel {
-                    provider: provider.into(),
-                    id: id.into(),
-                })
-        });
+        let effective_model = self.effective_model(model);
         let (mut host, runner, opened, lane) = if pi {
             let config = self.config.pi.as_ref().ok_or(Refusal::NoAdapter)?;
             let project = project_root.ok_or(Refusal::UnsupportedPolicy)?;
@@ -816,6 +832,9 @@ impl Manager {
                 native_tools: offered,
                 mc_ui: self.config.mc_ui.enabled,
                 disabled_builtins: Vec::new(),
+                // A runner-managed session's history belongs to the runner and its
+                // compaction provider: OpenCode must never summarize or prune it.
+                own_compaction: runner_session_ref.is_some(),
             };
             let result = host::start_managed(host_config, bridge_config).await;
             let host = match result {
@@ -1176,6 +1195,81 @@ impl Manager {
             .filter(|live| live.session.id == *session)
             .ok_or(ReadError::NotAdmitted)?;
         live.runner.read_history(&live.session, cursor, limit).await
+    }
+
+    /// Write messages into the private OpenCode host's own store, for the native
+    /// compaction marker. Only for the session `caller` opened and still holds. The
+    /// host names its database after its release channel, so the database is the one
+    /// whose `session` table holds this session.
+    pub(crate) async fn store_host_messages(
+        &self,
+        caller: &str,
+        session: &SessionId,
+        messages: &[serde_json::Value],
+    ) -> Result<(), crate::Error> {
+        let (directory, native) = {
+            let owned = self.slot(caller).await;
+            let slot = owned.lock().await;
+            let live = slot
+                .as_ref()
+                .filter(|live| live.session.id == *session)
+                .ok_or("marker_session_not_held")?;
+            let Host::Opencode(host) = &live.host else {
+                return Err("marker_host_not_opencode".into());
+            };
+            let record = host.record().ok_or("marker_host_record")?;
+            (
+                record.state_dir.join("data").join("opencode"),
+                live.session.native_id.0.clone(),
+            )
+        };
+        let messages = messages.to_vec();
+        tokio::task::spawn_blocking(move || -> Result<(), crate::Error> {
+            for entry in std::fs::read_dir(&directory)? {
+                let path = entry?.path();
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default();
+                if !(name.starts_with("opencode") && name.ends_with(".db")) {
+                    continue;
+                }
+                let holds = rusqlite::Connection::open(&path)
+                    .and_then(|conn| {
+                        conn.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM session WHERE id=?1)",
+                            [&native],
+                            |row| row.get::<_, bool>(0),
+                        )
+                    })
+                    .unwrap_or(false);
+                if holds {
+                    return crate::compaction::opencode::store_messages(&path, &messages);
+                }
+            }
+            Err("marker_database_not_found".into())
+        })
+        .await?
+    }
+
+    /// The limits OpenCode resolved for `model` in the private host of the session
+    /// `caller` opened and still holds.
+    pub(crate) async fn model_limits(
+        &self,
+        caller: &str,
+        session: &SessionId,
+        model: &crate::management::OpenModel,
+    ) -> Result<Option<(u64, Option<u64>)>, crate::Error> {
+        let owned = self.slot(caller).await;
+        let slot = owned.lock().await;
+        let live = slot
+            .as_ref()
+            .filter(|live| live.session.id == *session)
+            .ok_or("model_limits_session_not_held")?;
+        match &live.runner {
+            Runner::V1(runner) => Ok(runner.model_limits(&model.provider, &model.id).await?),
+            _ => Err("model_limits_unsupported_host".into()),
+        }
     }
 
     /// The OpenCode message rows of `caller`'s session, each exactly as the host returned

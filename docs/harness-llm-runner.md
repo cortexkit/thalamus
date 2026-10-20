@@ -20,16 +20,18 @@ The older `harness.*` management ops still work unchanged beside this surface.
 | Member | Value |
 |---|---|
 | major | `llm-runner/v1`, stability `alpha` |
-| ops | `role.describe`, `session.baseline`, `session.send`, `session.read`, `session.head`, `run.result`, `run.status`, `run.cancel`, `session.retract`, `session.subscribe`, `run.tool_calls` |
-| capabilities | `transcript_reads`, `run_ops`, `run_status`, `run_cancel`, `queue`, `steer`, `interrupt`, `retract`, `streaming`, `plans`, `retention`, `delivery_order`, `run_tool_calls` |
+| ops | `role.describe`, `session.baseline`, `session.send`, `session.read`, `session.head`, `run.result`, `run.status`, `run.cancel`, `session.retract`, `session.subscribe`, `run.tool_calls`, `session.resolve` |
+| capabilities | `transcript_reads`, `run_ops`, `run_status`, `run_cancel`, `queue`, `steer`, `interrupt`, `retract`, `streaming`, `plans`, `retention`, `delivery_order`, `run_tool_calls`, `tags`, `compaction` |
 | `session_capabilities_from` | `admission` |
 | `max_bytes` | default 1 MiB, maximum 3 MiB |
 | `steer_receipt` | `confirm`: a steer counts as delivered only once the host's own history shows it |
 | `retention` | `max_seconds` 31,536,000 (one year), `delete_within_ms` 300,000 |
 | `extensions` | `["harness.delete"]`. This is not part of the role. On a session route, `harness.delete` with no `session` param deletes the bound session and its private host history, and only its owner may call it. |
 
-Not declared, and therefore refused: `compaction`, `session_change`,
-`adopt`, `structured_output`, `input_token_cap`, `model_view`, `tags` and `dispatch_attribution`.
+Not declared, and therefore refused: `session_change`,
+`adopt`, `structured_output`, `input_token_cap`, `model_view` and `dispatch_attribution`.
+`compaction` is declared together with the `tags` group it requires (see
+[Hosting a compaction provider](#hosting-a-compaction-provider)).
 Hooks (step transforms) and the `fetch-plan-optional-tools/v1` token are not declared
 either. `run.cancel` lists no `at` points, so every cancellation happens now.
 
@@ -121,7 +123,9 @@ Every refusal is an ERROR body `{code, message, detail?}` and writes nothing.
 | `invalid_params` | A per-send member the runner cannot honour yet: `budget`, `stop_when`, `tool_choice`, `finalize_at_tool_calls`, `finalize_text`, `generation`, `keep_warm`, `cache`, `prompt_blocks`, `one_shot`, `auth`, `on_restart`, `structured_output`, `tools`, `context_management` | `field` |
 | `invalid_params` | `model`, `system`, `agent`, `permissions` or `disabled_builtins` on a later send that differs from the value frozen at admission, or a malformed one at admission | `field` |
 | `invalid_params` | `retention` that is zero, longer than the frozen value, sent to a session admitted without one, or above the maximum | `field`, plus `max_seconds` when it is above the maximum |
-| `invalid_params` | A plan's `compaction_item` or `composition.compaction` (no `compaction` group) | `field: "plan.compaction_item"` |
+| `invalid_params` | A plan's `compaction_item` or `composition.compaction` when the module runs no compaction service, or a malformed item | `field: "plan.compaction_item"` (or its member) |
+| `invalid_params` | `render_tags: true` in a plan without a `compaction_item`: only the compaction plan renders tags | `field: "plan.render_tags"` |
+| `context_ceiling` | A send while the session's last model step was refused at the context ceiling and no newer view has arrived | `window`, `size`, `cause` |
 | `invalid_params` | A non-empty `step_transform_items` (no hooks) | `field: "plan.step_transform_items"` |
 | `invalid_params` | An optional tool item, a literal `optional: false`, an unknown item member, or a duplicate provider in one list | `field`, naming the item or the list |
 | `invalid_params` | A composition that is not canonical or does not list exactly the plan's providers | `field: "plan.composition"` |
@@ -155,7 +159,9 @@ Each `session.read` entry is one OpenCode message row. The runner fills the enve
 `role`, `written_at` (Unix milliseconds), `delivered_as` for ordered sends,
 `time` (a legacy extension), `tool_calls` (each with `tool_call_id` set to the part's `callID`), and
 `run` (`run_id`, `episode`, `final`) when the runner wrote the user message the row
-answers. `message` is the finished host row as first ingested into the runner's durable
+answers, and `tags`: one `{part, tag?}` row per part, keyed by the part's index, with
+the part's durable `§N§` tag on text parts and finished tool outputs of sessions that
+host a compaction provider. `message` is the finished host row as first ingested into the runner's durable
 journal, not a fresh projection of mutable host history. Unfinished assistant rows
 are withheld, native summary rows are excluded, and a host edit/revert that changes
 stored model content starts a new lineage. `origin` is deliberately absent: 0.3.0
@@ -163,6 +169,81 @@ defers origins and attestation.
 
 A page also carries `lineage_id`, `next_from_ordinal` when more rows follow, and
 `head`, the last durable stream event.
+
+## Hosting a compaction provider
+
+A plan's `compaction_item` (`{provider, preset?, params?}`) names the session's
+`compaction-provider/v1` module. The runner's side, in `runner/compaction.rs` and
+`compaction/`:
+
+- **Setup** runs before the first model call (the first send's prompt is not handed to
+  the host until it answers) and again on every send until an answer is recorded. The
+  provider's `role.describe` must list every required op first. `harness` is
+  `opencode`; `preset`, `params` and the plan's `composition` pass verbatim, except that
+  the runner declares `params.serializer_profile: "opencode-aisdk"` (a plan naming
+  another profile is refused before Setup, and a provider echoing another profile fails
+  Setup). `model` is the model OpenCode runs the session with: the send's model, else the
+  host's configured default (`Manager::effective_model`); with neither, Setup is not sent
+  and the run ends `compaction_unavailable`. `context_window` and `output_limit` are the
+  limits OpenCode itself resolved for that model (`GET /config/providers`); a host that
+  knows none sends none. `lineage_id` names the lineage the runner minted at admission,
+  even before anything is written, since its reads already report it. A
+  `refuse` ends the run `error` with the role code as `provider_code` and the provider's
+  own code as `provider_detail_code`; no answer ends it with `compaction_unavailable`.
+- **Tags and notices.** After every durable transcript write the runner tags each new
+  entry's text parts and finished tool outputs in the tag ledger, records an advance
+  notice in the views engine, and then publishes it on
+  `ck.{acct}.event.thalamus-harness.compaction.advanced.v1` over the module's shared bus
+  connection. `through_digest` is the content digest of the entry's `message` exactly as
+  `session.read` serves it. Both steps are idempotent and repeat at the next
+  observation, so a crash between the write and either one is finished later; a notice
+  recorded while the bus is down is republished with its sequence number. The event is
+  not declared in the module manifest: manifest event names admit no dots, and a module
+  needs no declaration to publish under its own prefix.
+- **Views.** `view_ready` events from the session's own provider are pulled from the
+  module's pre-provisioned durable consumer, fetched with `view.get`, checked and stored
+  by the views engine before acknowledgement. The consumer reconnects after a failure,
+  republishes recorded notices, and every model step drains waiting events first.
+- **The model step** (the shim's final page) applies the newest stored view, rides on a
+  model change (10 s), and holds at the ceiling: a `ceiling` ride, then re-checks until
+  a smaller view applies or Setup's `wait_ms` ends, with `run.status` reporting
+  `context_ceiling_wait`. A refused step ends the run `context_ceiling`. The model's
+  window comes from OpenCode's system hook. The size the ceiling compares is the message
+  text estimate plus what the provider's measured usage showed the text leaves out (the
+  system prompt, tool definitions and framing), learned from the last request's usage, so
+  no request over the window is sent. A step the module refuses for any other reason, or
+  one dropped mid-hold because its caller went away, is recorded, and the run ends
+  `error` with `compaction_unavailable` once the host is idle without an answer: OpenCode
+  itself records nothing for a refused step. After OpenCode records a
+  `ContextOverflowError` the next step's ceiling ride carries `overflow`, with
+  `reported_limit_tokens` only when the provider's text states the limit. The shim's
+  step budget is the base 30 s plus a ride and `wait_ms`. The shim's request turns off
+  Bun's own 300 s fetch timeout, and the bridge keeps a runner-managed session's
+  connections open for as long as the step takes.
+- **Native marker.** Once a view with a `cut` has applied, the runner writes OpenCode's
+  compaction pair (a user message with a `compaction` part whose `tail_start_id` names
+  the first message after the cut, and its finished summary) into the private host's
+  store while the host is idle, and reports the outcome on the next notice. The pair is
+  never a transcript entry, and later steps drop it from the request and place the
+  summary before the retained tail. Runner-managed hosts run with
+  `compaction: {auto: false, prune: false}`.
+- **Provider reads.** The provider reads on a route bound with harness `runner` and the
+  same project root and session; only `session.read`, `session.head`, `session.resolve`
+  and `role.describe` are served there, and only to the session's own provider when the
+  route declared `role_versions: {"llm-runner": "v1"}`; there is no exception for a
+  provider that declares none. Session references shared with
+  the provider use the daemon's canonical project root (`cortexkit-paths`); the host
+  keeps the admitted spelling. A root that cannot be resolved is refused (retryable),
+  never passed on as given. A page whose stored entry or tags cannot be read is refused
+  as retryable rather than served with the entry or its tags missing.
+- **Lost runner state.** When the tag or view records are behind the floors the session
+  record kept, or when a caller proves floors after a restore
+  (`Runner::continue_after_loss`), the session continues on a new lineage whose id names
+  a generation above the floor, with tag numbers and notice sequence numbers above the
+  proven floors, no `descends_from` and no `revert_below`, rendering Setup's initial
+  message until a newer view applies.
+- **Deletion and expiry** erase the session's tags (keeping its high-water mark), views,
+  notices and compaction state.
 
 ## Event stream
 
@@ -177,7 +258,9 @@ change signal, which the writer raises after each commit that appends events.
 ## Storage and rollback
 
 Runner records live in a store namespace of their own, `harness_runner` (version 2),
-which `--migration-chains` reports. A build that predates it ignores the namespace, so
+which `--migration-chains` reports. Compaction adds three new chains, each at version
+1: `harness_compaction` (per-session step state), `runner_compaction` (the views
+engine) and `runner_tags` (the tag ledger); a build without them ignores them. A build that predates it ignores the namespace, so
 rolling back to such a build keeps the store openable.
 Version 2 adds the frozen host prefix in its own table, so changing run records
 does not rewrite that text. A version-1 runner is not a rollback for version 2.
@@ -211,14 +294,14 @@ the member, before any send is recorded. There is no generic fallback to `queue`
 | `queue` | served | Next idle turn |
 | `interrupt` | served | Durable send, cancellation, next turn |
 | `plans` | served | Frozen scoped tools/system text and named senders/templates |
-| `compaction` | later | Async Setup, advances and applied views are served with the views wiring; `plan.compaction_item` currently refused |
+| `compaction` | **served** | Setup, advance notices, `view_ready` intake and applied views; see [Hosting a compaction provider](#hosting-a-compaction-provider) |
 | `session_change` | refused | Refresh/fold policy is not wired |
 | `retention` | served | Whole-lineage deletion, including the ingest journal and template text |
 | `retract` | served | Pending sends can be withdrawn |
 | `input_token_cap` | refused | `budget` is refused; no invented token estimate |
 | `structured_output` | refused | `structured_output` is refused |
 | `adopt` | later | Served with the host-start head plan; `session.adopt` currently refuses `invalid_params` naming `method` |
-| `tags` | later | Served with the views wiring; `plan.render_tags: true` refuses naming `plan.render_tags` |
+| `tags` | **served** | Tags are rendered by the compaction plan and served in reads; `plan.render_tags: true` without a `compaction_item` refuses naming `plan.render_tags` |
 | `run_tool_calls` | served | Durable `run.tool_calls` pages with host arguments, outcome and stored JSON result size |
 | `delivery_order` | served | Ordered lists, pending sends, sender grants, dedupe/expiry and typed templates |
 

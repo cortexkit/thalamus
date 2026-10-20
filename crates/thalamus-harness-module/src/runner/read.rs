@@ -35,6 +35,9 @@ pub(super) struct Row {
     pub error: Option<Value>,
     pub completed: bool,
     pub summary: bool,
+    /// OpenCode's native compaction record: a summary or the user message carrying a
+    /// `compaction` part.
+    pub marker: bool,
     pub text: Vec<String>,
     pub tool_calls: Vec<String>,
 }
@@ -54,6 +57,7 @@ pub(super) fn parse_rows(raw: Vec<Box<RawValue>>) -> Vec<Row> {
                 error: info.get("error").cloned(),
                 completed: info["time"]["completed"].is_number(),
                 summary: info["summary"] == true,
+                marker: crate::compaction::opencode::marker(&value),
                 text: parts
                     .iter()
                     .filter(|p| p["type"] == "text")
@@ -133,6 +137,8 @@ struct Entry<'a> {
     tool_calls: Vec<ToolCallAttribution>,
     #[serde(skip_serializing_if = "Option::is_none")]
     run: Option<RunAttribution>,
+    /// One `{part, tag}` row per part, tagged or not. A part's tag never changes.
+    tags: Vec<cortexkit_role_llm_runner::tags::PartTag>,
     message: &'a RawValue,
 }
 
@@ -140,11 +146,10 @@ impl Runner {
     /// Host message ids the runner delivered, mapped to the run each belongs to.
     pub(super) fn delivered_messages(
         &self,
+        session_ref: &str,
         session: &SessionRecord,
     ) -> Result<BTreeMap<String, String>, Refusal> {
-        let sends: Vec<SendRecord> = self
-            .store
-            .read(&self.session_ref_of(session), |tx| tx.sends())?;
+        let sends: Vec<SendRecord> = self.store.read(session_ref, |tx| tx.sends())?;
         let ledger = self
             .ledger
             .lock()
@@ -160,22 +165,20 @@ impl Runner {
         Ok(messages)
     }
 
-    pub(super) fn session_ref_of(&self, session: &SessionRecord) -> String {
-        cortexkit_role_llm_runner::session_ref(
-            &session.harness,
-            &session.project_root,
-            &session.session,
-        )
-    }
-
     /// The current lineage for a read, or the refusal a read of it gets.
-    async fn readable(&self, binding: &Binding) -> Result<Option<SessionRecord>, Refusal> {
-        let session_ref = binding.session_ref();
+    pub(super) async fn readable(
+        &self,
+        binding: &Binding,
+    ) -> Result<Option<SessionRecord>, Refusal> {
+        let session_ref = binding.session_ref()?;
         self.observe(&session_ref).await;
         let Some(session) = self.session(&session_ref)? else {
             return Ok(None);
         };
-        if let Some(at) = session.expired_at.or_else(|| self.expiry(&session)) {
+        if let Some(at) = session
+            .expired_at
+            .or_else(|| self.expiry(&session_ref, &session))
+        {
             return Err(Refusal::expired(at));
         }
         Ok(Some(session))
@@ -224,7 +227,7 @@ impl Runner {
                 None,
             ));
         }
-        let session_ref = binding.session_ref();
+        let session_ref = binding.session_ref()?;
         let head = self.store.last_cursor(&session_ref)?;
         let rows = self.rows(&session).await?;
         let sends: Vec<SendRecord> = self.store.read(&session_ref, |tx| tx.sends())?;
@@ -248,7 +251,7 @@ impl Runner {
                 }
             }
         }
-        let messages = self.delivered_messages(&session)?;
+        let messages = self.delivered_messages(&session_ref, &session)?;
         let runs: Vec<RunRecord> = self.store.read(&session_ref, |tx| tx.runs())?;
         let attribution = attribute(&rows, &messages);
         let finals: BTreeMap<String, usize> = runs
@@ -266,8 +269,28 @@ impl Runner {
             .max_bytes
             .unwrap_or(MAX_BYTES_DEFAULT)
             .min(MAX_BYTES_MAXIMUM) as usize;
-        let encode = |index: usize| -> String {
+        let compaction = self.compaction();
+        // An entry whose stored bytes or tags cannot be read refuses the whole page as
+        // retryable: a provider must never see an entry with its tags missing.
+        let unreadable = |index: usize, problem: &str| {
+            tracing::warn!(target: "runner", reason = "read_entry_unreadable", ordinal = index, problem, "session.read page refused");
+            Refusal::transient("a transcript entry cannot be read right now")
+        };
+        let encode = |index: usize| -> Result<String, Refusal> {
             let row = &rows[index];
+            if row.id.is_empty() {
+                return Err(unreadable(index, "message_id_missing"));
+            }
+            let message: Value =
+                serde_json::from_str(row.raw.get()).map_err(|_| unreadable(index, "not_json"))?;
+            let tags = match &compaction {
+                Some(compaction) => compaction
+                    .part_tags(&session_ref, &message)
+                    .map_err(|error| unreadable(index, &error.to_string()))?,
+                None => (0..message["parts"].as_array().map_or(0, Vec::len))
+                    .map(|i| cortexkit_role_llm_runner::tags::PartTag::untagged(i.to_string()))
+                    .collect(),
+            };
             let run = attribution[index].as_ref().map(|run_id| RunAttribution {
                 run_id: run_id.clone(),
                 episode: "1".into(),
@@ -290,9 +313,10 @@ impl Runner {
                     .map(ToolCallAttribution::new)
                     .collect(),
                 run,
+                tags,
                 message: &row.raw,
             })
-            .expect("page entry is JSON")
+            .map_err(|_| unreadable(index, "entry_not_json"))
         };
         let start = match mode {
             ReadMode::Tail => None,
@@ -315,7 +339,7 @@ impl Runner {
         match start {
             Some(start) => {
                 for index in start..rows.len() {
-                    let entry = encode(index);
+                    let entry = encode(index)?;
                     if picked.len() == limit || !fits(bytes, &entry, picked.len()) {
                         break;
                     }
@@ -325,7 +349,7 @@ impl Runner {
             }
             None => {
                 for index in (0..rows.len()).rev() {
-                    let entry = encode(index);
+                    let entry = encode(index)?;
                     if picked.len() == limit || !fits(bytes, &entry, picked.len()) {
                         break;
                     }
@@ -375,7 +399,7 @@ impl Runner {
         let Some(session) = self.readable(binding).await? else {
             return Ok(serde_json::to_value(HeadMeta::no_lineage()).expect("head is JSON"));
         };
-        let session_ref = binding.session_ref();
+        let session_ref = binding.session_ref()?;
         let mut meta = HeadMeta::new(&session.lineage, session.last_activity);
         if session.observed_rows > 0 {
             meta = meta.with_last_ordinal(session.observed_rows - 1);
@@ -415,7 +439,7 @@ impl Runner {
         let Some(session) = self.readable(binding).await? else {
             return Ok(json!({"state": "unknown"}));
         };
-        let session_ref = binding.session_ref();
+        let session_ref = binding.session_ref()?;
         let Some(run_id) = request.run_id else {
             // The optional session-level form, in this runner's own schema.
             let state = match &session.host {
@@ -437,7 +461,14 @@ impl Runner {
         } else {
             run.state.as_str()
         };
-        let mut status = RunStatus::new(state);
+        let waiting = (state == "active")
+            .then(|| self.compaction().and_then(|c| c.waiting(&session_ref)))
+            .flatten();
+        let mut status = match waiting {
+            // The model step is held at the ceiling while a view is awaited.
+            Some(waiting) => RunStatus::context_ceiling_wait(waiting.deadline_ms),
+            None => RunStatus::new(state),
+        };
         status.context_ceiling = run.context_ceiling.clone();
         if let Some(reason) = &run.reason {
             status = status.with_reason(RunReason::from(reason.clone()));
@@ -466,7 +497,8 @@ impl Runner {
         let mut value = serde_json::to_value(status).expect("run status is JSON");
         if run.terminal() {
             if let Ok(rows) = self.rows(&session).await {
-                let attribution = attribute(&rows, &self.delivered_messages(&session)?);
+                let attribution =
+                    attribute(&rows, &self.delivered_messages(&session_ref, &session)?);
                 if let Some(last) = rows
                     .iter()
                     .zip(&attribution)
@@ -490,7 +522,7 @@ impl Runner {
         let request: RunResultRequest = decode_strict(params, &["run_id"])?;
         let unknown = || Refusal::new(errors::UNKNOWN_RUN, "the session has no such run", None);
         let session = self.readable(binding).await?.ok_or_else(unknown)?;
-        let session_ref = binding.session_ref();
+        let session_ref = binding.session_ref()?;
         let run = self
             .run_in(&session_ref, &session, &request.run_id)?
             .ok_or_else(unknown)?;
@@ -513,7 +545,7 @@ impl Runner {
         }
         if run.state == "completed" {
             let rows = self.rows(&session).await?;
-            let attribution = attribute(&rows, &self.delivered_messages(&session)?);
+            let attribution = attribute(&rows, &self.delivered_messages(&session_ref, &session)?);
             let index = rows
                 .iter()
                 .zip(&attribution)

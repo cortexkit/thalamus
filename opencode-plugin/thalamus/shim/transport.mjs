@@ -24,6 +24,10 @@ export async function shimExchange(settings, path, request, body, deadline, now 
         method: "POST",
         redirect: "error",
         signal: controller.signal,
+        // Bun, which runs OpenCode, ends any fetch after 300 s by default, but a model
+        // step may hold longer (a compaction ride plus a ceiling wait of up to 300 s).
+        // The step's own deadline above bounds it instead. Node ignores the member.
+        timeout: false,
         headers: {
           Authorization: `Bearer ${settings.token}`,
           "Content-Type": "application/json",

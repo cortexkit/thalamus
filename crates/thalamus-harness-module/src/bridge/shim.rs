@@ -106,6 +106,18 @@ pub trait ViewSource: Send + Sync {
     fn current(&self, session: &str) -> View;
 }
 
+/// The model-step boundary of a runner-managed session: the runner applies the newest
+/// acceptable view, may hold the step at the context ceiling, and returns the edits the
+/// shim applies. An `Err` names why the step must not be sent.
+#[async_trait::async_trait]
+pub trait StepHook: Send + Sync {
+    async fn step(&self, session_ref: &str) -> Result<View, &'static str>;
+    /// The model's context window and output limit, as OpenCode's system hook saw them.
+    fn limits(&self, session_ref: &str, window: Option<u64>, output: Option<u64>);
+    /// How long the shim may wait for one model step, ceiling hold included.
+    fn budget_ms(&self, session_ref: &str) -> u64;
+}
+
 /// The default view: the host's messages unchanged.
 pub struct IdentityView;
 
@@ -269,6 +281,7 @@ pub(crate) struct Shim {
     store: Option<Arc<SqliteStore>>,
     journal: Mutex<Option<Arc<Journal>>>,
     views: std::sync::RwLock<Arc<dyn ViewSource>>,
+    steps: std::sync::RwLock<Option<Arc<dyn StepHook>>>,
     system_store: Mutex<Option<crate::runner::store::Store>>,
 }
 
@@ -282,12 +295,21 @@ impl Shim {
             store,
             journal: Mutex::new(None),
             views: std::sync::RwLock::new(Arc::new(IdentityView)),
+            steps: std::sync::RwLock::new(None),
             system_store: Mutex::new(None),
         }
     }
 
     pub(crate) fn set_views(&self, views: Arc<dyn ViewSource>) {
         *self.views.write().expect("shim views") = views;
+    }
+
+    pub(crate) fn set_steps(&self, steps: Arc<dyn StepHook>) {
+        *self.steps.write().expect("shim steps") = Some(steps);
+    }
+
+    fn steps(&self) -> Option<Arc<dyn StepHook>> {
+        self.steps.read().expect("shim steps").clone()
     }
 
     fn compose_system(
@@ -428,6 +450,10 @@ pub(super) async fn exchange(
         if model.is_empty() || host.is_empty() {
             return invalid();
         }
+        if let Some(steps) = shim.steps() {
+            let limit = |name: &str| value["limits"][name].as_u64().filter(|n| *n > 0);
+            steps.limits(&session_ref, limit("context"), limit("output"));
+        }
         let model = model.to_owned();
         let host = host.to_owned();
         let shim = shim.clone();
@@ -457,6 +483,9 @@ pub(super) async fn exchange(
             let (version, _) = shim.views().current(&session);
             reply["cursor"] = cursor_json(&cursor, version);
             reply["max_body_bytes"] = json!(MAX_BODY_BYTES);
+            if let (Some(steps), Some(session_ref)) = (shim.steps(), session_ref.as_deref()) {
+                reply["step_budget_ms"] = json!(steps.budget_ms(session_ref));
+            }
         }
         STEP => {
             let (Some(entries), Some((mid, hash)), Some(reset), Some(last)) = (
@@ -484,7 +513,25 @@ pub(super) async fn exchange(
             let Ok(Ok(ingested)) = ingested else {
                 return unavailable();
             };
-            let (version, edits) = shim.views().current(&session);
+            let step = match (shim.steps(), session_ref.as_deref()) {
+                (Some(steps), Some(session_ref)) if last => {
+                    if matches!(ingested, Ingested::Mismatch(_)) {
+                        None
+                    } else {
+                        match steps.step(session_ref).await {
+                            Ok(view) => Some(view),
+                            Err(reason) => {
+                                return response(
+                                    StatusCode::SERVICE_UNAVAILABLE,
+                                    json!({"error":"shim_unavailable","reason":reason}),
+                                )
+                            }
+                        }
+                    }
+                }
+                _ => None,
+            };
+            let (version, edits) = step.unwrap_or_else(|| shim.views().current(&session));
             match ingested {
                 Ingested::Mismatch(cursor) => {
                     reply["accepted"] = json!(false);

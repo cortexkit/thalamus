@@ -739,6 +739,69 @@ impl Engine {
 }
 
 impl Engine {
+    /// Erase every record of the session's views, decisions, events and notices, for a
+    /// session whose content is deleted. Consumes the engine: its cache describes them.
+    pub fn erase(self) -> Result<(), Error> {
+        self.store.with_conn_fenced(|conn| {
+            for table in [
+                "runner_compaction_state",
+                "runner_compaction_view",
+                "runner_compaction_applied",
+                "runner_compaction_pending",
+                "runner_compaction_decision",
+                "runner_compaction_strip",
+                "runner_compaction_lineage",
+                "runner_compaction_event",
+                "runner_compaction_notice",
+            ] {
+                conn.execute(
+                    &format!("DELETE FROM {table} WHERE session=?1"),
+                    [&self.session],
+                )?;
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+    /// The view the next step renders, if one applied: its version and cut.
+    pub fn applied(&self) -> Option<(u64, Option<ViewCut>)> {
+        let cache = self.cache.lock().unwrap();
+        cache
+            .applied
+            .as_ref()
+            .map(|view| (view.view_version, view.cut.clone()))
+    }
+    /// A stored view that has not applied yet: it waits for the next step boundary.
+    pub fn pending(&self) -> Option<(u64, Option<ViewCut>)> {
+        let cache = self.cache.lock().unwrap();
+        cache
+            .pending
+            .as_ref()
+            .map(|view| (view.view_version, view.cut.clone()))
+    }
+    /// The highest view version this session has applied, discarded or refused.
+    pub fn high_water(&self) -> u64 {
+        self.cache.lock().unwrap().scalar.high_water
+    }
+    /// The sequence number of the newest recorded notice, 0 before the first.
+    pub fn seq(&self) -> u64 {
+        self.cache.lock().unwrap().scalar.seq
+    }
+    /// Continue notice numbering above `floor`, a sequence number a caller proved was
+    /// already published. A bus deduplicates notices by id, so a reused number after
+    /// lost records would make the new notice vanish as a duplicate.
+    pub fn raise_seq(&self, floor: u64) -> Result<(), Error> {
+        let mut cache = self.cache.lock().unwrap();
+        if cache.scalar.seq >= floor {
+            return Ok(());
+        }
+        let mut scalar = cache.scalar.clone();
+        scalar.seq = floor;
+        self.store
+            .with_conn_fenced(|conn| write_scalar(conn, &self.session, &scalar))?;
+        cache.scalar = scalar;
+        Ok(())
+    }
     pub fn marker_outcome(
         &self,
         version: u64,

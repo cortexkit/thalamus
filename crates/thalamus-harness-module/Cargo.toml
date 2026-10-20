@@ -30,6 +30,7 @@ thalamus-harness = { path = "../thalamus-harness" }
 thalamus-harness-opencode = { path = "../thalamus-harness-opencode" }
 thalamus-harness-pi = { path = "../thalamus-harness-pi" }
 thalamus-harness-claude = { path = "../thalamus-harness-claude" }
+thalamus-runner-core = { path = "../thalamus-runner-core" }
 uuid = { version = "1", features = ["v4", "serde"] }
 rand = { workspace = true }
 hyper = { workspace = true }
@@ -41,6 +42,7 @@ subc-transport = { workspace = true }
 subc-client-rs = { workspace = true }
 subc-os = { workspace = true }
 cortexkit-role-tool-provider = { workspace = true }
+cortexkit-paths = { workspace = true }
 cortexkit-bus-naming = "=0.2.0"
 cortexkit-bus-nats = "=0.3.0"
 async-nats = "=0.50.0"

@@ -1,6 +1,39 @@
 use super::*;
 use http_body_util::BodyExt;
 
+/// The limits a `/config/providers` listing gives `provider`/`model`.
+fn listed_limits(listing: &Value, provider: &str, model: &str) -> Option<(u64, Option<u64>)> {
+    let entry = listing["providers"]
+        .as_array()?
+        .iter()
+        .find(|p| p["id"] == provider)?;
+    let limit = &entry["models"][model]["limit"];
+    let context = limit["context"].as_u64().filter(|c| *c > 0)?;
+    Some((context, limit["output"].as_u64().filter(|o| *o > 0)))
+}
+
+#[cfg(test)]
+mod limit_tests {
+    #[test]
+    fn listed_limits_name_only_the_listed_model_and_a_positive_window() {
+        let listing = serde_json::json!({"providers": [
+            {"id": "fake", "models": {"m": {"limit": {"context": 12000, "output": 1000}}, "z": {"limit": {"context": 0}}}},
+            {"id": "other", "models": {"m": {"limit": {"context": 5}}}}
+        ]});
+        assert_eq!(
+            super::listed_limits(&listing, "fake", "m"),
+            Some((12000, Some(1000)))
+        );
+        assert_eq!(
+            super::listed_limits(&listing, "other", "m"),
+            Some((5, None))
+        );
+        assert_eq!(super::listed_limits(&listing, "fake", "z"), None);
+        assert_eq!(super::listed_limits(&listing, "fake", "missing"), None);
+        assert_eq!(super::listed_limits(&listing, "absent", "m"), None);
+    }
+}
+
 /// A stream generation fences frames still buffered by a disconnected reader.
 #[derive(Debug, Clone, Copy)]
 pub struct EventStamp {
@@ -8,6 +41,28 @@ pub struct EventStamp {
     pub sequence: u64,
 }
 impl Runner {
+    /// The context window and output limit OpenCode resolved for `provider`/`model`,
+    /// from its own provider listing (`GET /config/providers`, the same model object
+    /// whose `limit` OpenCode enforces). `None` when the host lists no such model or no
+    /// positive window; the module then has no window to report and never invents one.
+    pub async fn model_limits(
+        &self,
+        provider: &str,
+        model: &str,
+    ) -> Result<Option<(u64, Option<u64>)>, RunnerError> {
+        let value = self
+            .inner
+            .http
+            .json(
+                "GET",
+                "/config/providers",
+                None,
+                self.inner.options.http_timeout,
+            )
+            .await?
+            .ok_or(RunnerError::InvalidResponse)?;
+        Ok(listed_limits(&value, provider, model))
+    }
     pub async fn history(&self, handle: &SessionHandle) -> Result<Vec<Value>, RunnerError> {
         let lock = self.session(handle)?;
         let state = lock.lock().await;
