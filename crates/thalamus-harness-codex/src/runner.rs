@@ -448,13 +448,15 @@ impl Runner {
             conn.stop();
             return Err(error);
         }
+        let sequence_floor = self.sequence_floor(&handle)?;
         let mut checkpoint = saved.unwrap_or(Checkpoint {
             handle: handle.clone(),
-            sequence: self.sequence_floor(),
+            sequence: sequence_floor,
             active_turn: None,
             interrupting: None,
             locator: None,
         });
+        checkpoint.sequence = checkpoint.sequence.max(sequence_floor);
         checkpoint.locator = conn.locator();
         let (events, _) = broadcast::channel(1024);
         let session = Arc::new(Mutex::new(Session {

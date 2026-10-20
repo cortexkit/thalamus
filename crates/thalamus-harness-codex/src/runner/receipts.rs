@@ -9,8 +9,10 @@ const CHECKPOINT_KEY: &str = "codex-v1";
 pub(super) const CLIENT_ID_ENCODING: &str = "codex-client-user-message-id-v1";
 
 impl Runner {
-    pub(super) fn sequence_floor(&self) -> u64 {
-        self.ledger().adapter_sequence_floor()
+    pub(super) fn sequence_floor(&self, session: &SessionHandle) -> Result<u64, RunnerError> {
+        self.ledger()
+            .prepare_adapter_session(session, &HarnessIdentity::Codex, None)?;
+        Ok(self.ledger().adapter_sequence_floor_for(&session.id)?)
     }
     fn ledger(&self) -> MutexGuard<'_, Ledger> {
         lock(&self.inner.ledger)

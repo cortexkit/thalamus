@@ -45,6 +45,15 @@ impl Runner {
             self.reconcile_locked(&mut state).await?;
             return Ok(handle);
         }
+        self.inner
+            .ledger
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .prepare_adapter_session(
+                &handle,
+                &HarnessIdentity::Opencode,
+                self.inner.options.project_root.as_deref(),
+            )?;
         let saved = self
             .inner
             .ledger
@@ -76,7 +85,7 @@ impl Runner {
                     .ledger
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
-                    .adapter_sequence_floor(),
+                    .adapter_sequence_floor_for(&handle.id)?,
                 generation: 0,
                 ingress: 0,
                 epoch: u64::from(status == SessionStatus::Busy),

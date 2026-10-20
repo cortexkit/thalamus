@@ -1505,6 +1505,77 @@ async fn a_clean_sidecar_reopen_replays_harness_entries_without_scrubbing() {
     h.f.runner = runner;
     assert_eq!(h.read().await, before);
 }
+
+#[tokio::test]
+async fn a_moved_v1_session_never_renders_destination_tags() {
+    let mut h = hosted();
+    let mut plan = worker_plan();
+    plan["render_tags"] = json!(true);
+    plain_turn(&h, "rendered prompt", "first", Some(plan)).await;
+    let StepOutcome::Send(before) = h.step().await else {
+        panic!("no rendered step")
+    };
+    assert!(
+        before
+            .edits
+            .iter()
+            .any(|edit| matches!(edit, ShimEdit::Prepend { .. })),
+        "the positive control must actually render tags"
+    );
+    let record = h.f.runner.session(&h.session_ref()).unwrap().unwrap();
+    let host = record.host.unwrap();
+    let reference = cortexkit_role_llm_runner::session_ref(
+        &record.harness,
+        &record.project_root,
+        &host.native_id.0,
+    );
+    let other_root = cortexkit_role_llm_runner::session_ref(
+        &record.harness,
+        "/other/project",
+        &host.native_id.0,
+    );
+    h.f.store
+        .with_conn_fenced(|tx| {
+            thalamus_harness::high_water::mark_moved(tx, &host.id.0)?;
+            thalamus_harness::high_water::mark_moved_reference(tx, &other_root)
+        })
+        .unwrap();
+    let StepOutcome::Send(other) = h.step().await else {
+        panic!("no rendered step for the unmoved root")
+    };
+    assert!(
+        other
+            .edits
+            .iter()
+            .any(|edit| matches!(edit, ShimEdit::Prepend { .. })),
+        "event-number aliases must not broaden the tag restriction to another bind root"
+    );
+    h.f.store
+        .with_conn_fenced(|tx| thalamus_harness::high_water::mark_moved_reference(tx, &reference))
+        .unwrap();
+    let StepOutcome::Send(after) = h.step().await else {
+        panic!("no rendered step after move")
+    };
+    assert!(
+        !after
+            .edits
+            .iter()
+            .any(|edit| matches!(edit, ShimEdit::Prepend { .. })),
+        "v1 snapshots did not carry these tag addresses"
+    );
+    h.restart();
+    let StepOutcome::Send(restarted) = h.step().await else {
+        panic!("no rendered step after restart")
+    };
+    assert!(
+        !restarted
+            .edits
+            .iter()
+            .any(|edit| matches!(edit, ShimEdit::Prepend { .. })),
+        "restart must not clear the moved-session restriction"
+    );
+}
+
 #[tokio::test]
 async fn repeated_sidecar_loss_restores_never_validate_an_earlier_scrub_head() {
     let h = hosted();

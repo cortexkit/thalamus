@@ -30,6 +30,8 @@ impl Door for MemoryDoor {
 }
 struct Fixture {
     root: PathBuf,
+    // Weak so restart tests release the writer lease when they drop the ledger.
+    store: std::sync::Weak<cortexkit_store::SqliteStore>,
     ledger: crate::management::SharedLedger,
     record: SessionRecord,
     reference: Ref,
@@ -39,7 +41,7 @@ struct Fixture {
 impl Fixture {
     fn new(name: &str, held: bool) -> Self {
         let root = scratch::scratch(name);
-        let (_, ledger) = open(&root.join("ledger.db"));
+        let (store, ledger) = open(&root.join("ledger.db"));
         let record = SessionRecord {
             harness: HarnessIdentity::Pi,
             native_id: NativeSessionId("native-session".into()),
@@ -55,6 +57,7 @@ impl Fixture {
         let native = root.join("native-session.jsonl");
         let fixture = Self {
             root,
+            store: std::sync::Arc::downgrade(&store),
             ledger,
             record,
             reference,
@@ -889,5 +892,164 @@ fn native_readers_use_jsonl_headers_and_opencode_storage_not_arrival_markers() {
     assert_eq!(
         external_state(&files.read(&record, Some(&path)), &check),
         ExternalState::Ahead
+    );
+}
+
+#[test]
+fn activate_marks_moved_sessions_and_preserves_monotonic_event_numbers() {
+    use thalamus_harness::ledger::{HoldLimit, Ledger};
+    let (_source, door) = exported();
+    let receiver = Fixture::new("agent-data-move-floor", false);
+    let store = receiver.store.upgrade().unwrap();
+    let path = receiver.root.join("ledger.db");
+    let handle = crate::high_water::open(store.clone(), &path).unwrap();
+    *receiver.ledger.lock().unwrap() = Ledger::open(store.clone(), HoldLimit(60_000))
+        .unwrap()
+        .with_high_water(handle.clone());
+    receiver
+        .ledger
+        .lock()
+        .unwrap()
+        .save_adapter_checkpoint(
+            "pi",
+            &receiver.session,
+            &json!({"sequence":2,"turn":"unchanged"}),
+        )
+        .unwrap();
+    receiver.call(Op::Import, &door).unwrap();
+    assert!(
+        !store
+            .with_read(|conn| thalamus_harness::high_water::is_moved(conn, &receiver.session.0))
+            .unwrap(),
+        "staging is not activation"
+    );
+    receiver.messages(2);
+    let earliest = thalamus_high_water::now_ms();
+    receiver.call(Op::Activate, &door).unwrap();
+    assert!(store
+        .with_read(|conn| thalamus_harness::high_water::is_moved(conn, &receiver.session.0))
+        .unwrap());
+    assert!(
+        store
+            .with_read(|conn| thalamus_harness::high_water::is_moved_reference(
+                conn,
+                &receiver.reference.r#ref
+            ))
+            .unwrap(),
+        "activation must retain a stable bind-reference marker too"
+    );
+    let mut ledger = receiver.ledger.lock().unwrap();
+    let restored: Value = ledger
+        .adapter_checkpoint("pi", &receiver.session)
+        .unwrap()
+        .unwrap();
+    let sequence = restored["sequence"].as_u64().unwrap();
+    assert!(
+        sequence >= earliest,
+        "an earlier local checkpoint must not repeat the source's event ids"
+    );
+    assert_eq!(restored["turn"], "unchanged");
+    let absent: Option<Value> = ledger
+        .adapter_checkpoint("other-adapter", &receiver.session)
+        .unwrap();
+    assert!(absent.is_none());
+    assert!(
+        ledger
+            .adapter_sequence_floor_for(&receiver.session)
+            .unwrap()
+            >= earliest,
+        "an absent imported checkpoint must also start at the clock"
+    );
+    ledger
+        .save_adapter_checkpoint(
+            "pi",
+            &receiver.session,
+            &json!({"sequence":sequence+1,"turn":"unchanged"}),
+        )
+        .unwrap();
+    let clock: u64 = store
+        .with_read(|conn| {
+            conn.query_row(
+                "SELECT value FROM high_water_clock WHERE family='session_event'",
+                [],
+                |r| r.get(0),
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        clock,
+        sequence + 1,
+        "the imported gap and next event must count in the checkpoint transaction"
+    );
+    let alias = thalamus_harness::SessionHandle {
+        id: SessionId("pi:native-session@new-host".into()),
+        host: thalamus_harness::HostHandle {
+            id: thalamus_harness::HostId("new-host".into()),
+            harness: HarnessIdentity::Pi,
+        },
+        native_id: receiver.record.native_id.clone(),
+    };
+    assert_ne!(alias.id, receiver.session);
+    ledger
+        .prepare_adapter_session(&alias, &HarnessIdentity::Pi, None)
+        .unwrap();
+    assert!(
+        ledger.adapter_sequence_floor_for(&alias.id).unwrap() >= earliest,
+        "native identity must inherit the move floor before manager registration"
+    );
+    let unrelated = thalamus_harness::SessionHandle {
+        id: SessionId("unrelated-local".into()),
+        native_id: NativeSessionId("unrelated-native".into()),
+        ..alias.clone()
+    };
+    ledger
+        .prepare_adapter_session(&unrelated, &HarnessIdentity::Pi, None)
+        .unwrap();
+    assert_eq!(
+        ledger.adapter_sequence_floor_for(&unrelated.id).unwrap(),
+        0,
+        "another native session must not inherit the marker"
+    );
+    let known_other_root = thalamus_harness::SessionHandle {
+        id: SessionId("known-other-root".into()),
+        ..alias.clone()
+    };
+    ledger
+        .prepare_adapter_session(
+            &known_other_root,
+            &HarnessIdentity::Pi,
+            Some("/not/the/imported/root"),
+        )
+        .unwrap();
+    assert_eq!(
+        ledger
+            .adapter_sequence_floor_for(&known_other_root.id)
+            .unwrap(),
+        0,
+        "a known root must use its exact bind reference"
+    );
+    ledger
+        .register_agent_session(&alias.id, &receiver.record, Some(&receiver.native))
+        .unwrap();
+    let remapped = SessionId("registered-new-local-handle".into());
+    ledger
+        .register_agent_session(&remapped, &receiver.record, Some(&receiver.native))
+        .unwrap();
+    assert!(
+        ledger.adapter_sequence_floor_for(&remapped).unwrap() >= earliest,
+        "register_agent_session must carry the marker through local-id remapping"
+    );
+    drop(ledger);
+    handle.close().unwrap();
+    let reopened = crate::high_water::open(store.clone(), &path).unwrap();
+    assert!(
+        !reopened.report().scrubbed,
+        "an agent move is not a store rewind"
+    );
+    assert!(
+        store
+            .with_read(|conn| thalamus_harness::high_water::is_moved(conn, &receiver.session.0))
+            .unwrap(),
+        "the v1 tag restriction must survive a restart"
     );
 }

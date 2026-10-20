@@ -333,6 +333,9 @@ impl Ledger {
                 let old = locals(tx).map_err(|_| LedgerError::Sqlite(rusqlite::Error::InvalidQuery))?.into_iter().find(|old| old.reference().as_ref() == Some(&reference) && old.session != *session);
                 if let Some(old) = old {
                     writable(tx, &old.session)?;
+                    if crate::high_water::is_moved(tx, &old.session.0)? {
+                        crate::high_water::mark_moved(tx, &session.0)?;
+                    }
                     let receipts = {
                         let mut q = tx.prepare("SELECT receipt FROM harness_delivery WHERE session=?1 ORDER BY rowid")?;
                         let rows = q.query_map([&old.session.0], |r| r.get::<_, String>(0))?;
@@ -1189,6 +1192,8 @@ fn execute(
                     tx.execute("INSERT INTO harness_emulated_steer(delivery_id,session,host_sequence,record) VALUES (?1,?2,?3,?4)", params![steer.delivery_id.0, session.0, steer.anchor.host_sequence, serde_json::to_string(&steer)?])?;
                 }
                 tx.execute("INSERT INTO harness_agent_session(session,record,baseline) VALUES (?1,?2,?3) ON CONFLICT(session) DO UPDATE SET record=excluded.record,baseline=excluded.baseline", params![session.0, serde_json::to_string(&snapshot.record)?, item.bytes])?;
+                crate::high_water::mark_moved(tx, &session.0)?;
+                crate::high_water::mark_moved_reference(tx, &item.session_ref)?;
                 tx.execute(
                     "DELETE FROM harness_agent_fence WHERE session=?1",
                     [&session.0],

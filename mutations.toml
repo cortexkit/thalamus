@@ -10394,6 +10394,153 @@ package = "thalamus-harness-module"
 target = "--lib"
 expect_red = ["runner::tests::compaction_tests::sidecar_restore_preserves_tags_and_advances_every_counter_and_epoch"]
 select = "expected"
+
+[[control]]
+id = "high-water-v1-activate-marks-moved-session"
+guards = "Only successful activation marks a v1 moved session durably; staging alone cannot restrict local traffic."
+file = "crates/thalamus-harness/src/agent_data.rs"
+old = '''                crate::high_water::mark_moved(tx, &session.0)?;
+                crate::high_water::mark_moved_reference(tx, &item.session_ref)?;'''
+new = '''                let _ = &session.0; // NON-VACUITY BREAK: activation forgets the missing counters
+                crate::high_water::mark_moved_reference(tx, &item.session_ref)?;'''
+test_file = "crates/thalamus-harness-module/src/agent_data_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["agent_data_tests::activate_marks_moved_sessions_and_preserves_monotonic_event_numbers"]
+select = "expected"
+
+[[control]]
+id = "high-water-v1-missing-checkpoint-starts-at-clock"
+guards = "An imported session with no local adapter checkpoint starts its event sequence at the clock instead of zero."
+file = "crates/thalamus-harness/src/ledger.rs"
+old = '''            self.adapter_sequence_floor()
+                .max(thalamus_high_water::now_ms())'''
+new = '''            self.adapter_sequence_floor() // NON-VACUITY BREAK: ignore the source's untransferred event ids'''
+test_file = "crates/thalamus-harness-module/src/agent_data_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["agent_data_tests::activate_marks_moved_sessions_and_preserves_monotonic_event_numbers"]
+select = "expected"
+
+[[control]]
+id = "high-water-v1-existing-checkpoint-starts-at-clock"
+guards = "Returning to a destination with an older local checkpoint cannot repeat source event ids."
+file = "crates/thalamus-harness/src/ledger.rs"
+old = 'let next = old.max(handle.floor(crate::high_water::SESSION_EVENT.name)).max(thalamus_high_water::now_ms());'
+new = 'let next = old.max(handle.floor(crate::high_water::SESSION_EVENT.name)); // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-module/src/agent_data_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["agent_data_tests::activate_marks_moved_sessions_and_preserves_monotonic_event_numbers"]
+select = "expected"
+
+[[control]]
+id = "high-water-v1-moved-checkpoint-jump-is-counted"
+guards = "A move-induced event-number jump is reserved and counted in the checkpoint's transaction, so later restores also cover it."
+file = "crates/thalamus-harness/src/ledger.rs"
+old = 'handle.admit(tx, crate::high_water::SESSION_EVENT.name, next - old)'
+new = 'handle.admit(tx, crate::high_water::SESSION_EVENT.name, 0) /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/agent_data_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["agent_data_tests::activate_marks_moved_sessions_and_preserves_monotonic_event_numbers"]
+select = "expected"
+
+[[control]]
+id = "high-water-v1-moved-tags-never-rendered"
+guards = "A v1 snapshot carried no tag ledger; older local addresses and newly assigned destination tags must not be rendered."
+file = "crates/thalamus-harness-module/src/runner.rs"
+old = 'if self.store.moved_tags(&reference)? {'
+new = 'if false && self.store.moved_tags(&reference)? { // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-module/src/runner/tests_compaction.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::compaction_tests::a_moved_v1_session_never_renders_destination_tags"]
+select = "expected"
+
+[[control]]
+id = "high-water-v1-stable-bind-marker"
+guards = "An imported session retains a stable reference independent of any destination adapter handle."
+file = "crates/thalamus-harness/src/agent_data.rs"
+old = 'crate::high_water::mark_moved_reference(tx, &item.session_ref)?;'
+new = 'let _ = &item.session_ref; // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-module/src/agent_data_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["agent_data_tests::activate_marks_moved_sessions_and_preserves_monotonic_event_numbers"]
+select = "expected"
+
+[[control]]
+id = "high-water-v1-alias-before-first-event"
+guards = "Adapter-local ids inherit the move floor before checkpoint initialization, not after manager registration."
+file = "crates/thalamus-harness/src/ledger.rs"
+old = 'crate::high_water::mark_moved(tx, &session.id.0)?;'
+new = 'let _ = &session.id.0; // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-module/src/agent_data_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["agent_data_tests::activate_marks_moved_sessions_and_preserves_monotonic_event_numbers"]
+select = "expected"
+
+[[control]]
+id = "high-water-v1-register-preserves-move-marker"
+guards = "Registering the same bind reference under a new local handle carries its event-number restriction."
+file = "crates/thalamus-harness/src/agent_data.rs"
+old = 'if crate::high_water::is_moved(tx, &old.session.0)? {'
+new = 'if false && crate::high_water::is_moved(tx, &old.session.0)? { // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-module/src/agent_data_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["agent_data_tests::activate_marks_moved_sessions_and_preserves_monotonic_event_numbers"]
+select = "expected"
+
+[[control]]
+id = "high-water-v1-rootless-alias-requires-native-id"
+guards = "The conservative rootless match is still limited to the same harness and native session, not every moved session."
+file = "crates/thalamus-harness/src/ledger.rs"
+old = 'record.native_id == session.native_id'
+new = 'true /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/agent_data_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["agent_data_tests::activate_marks_moved_sessions_and_preserves_monotonic_event_numbers"]
+select = "expected"
+
+[[control]]
+id = "high-water-v1-known-root-uses-exact-reference"
+guards = "An adapter with an explicit project root matches that exact imported bind reference."
+file = "crates/thalamus-harness/src/ledger.rs"
+old = 'let records = if let Some(root) = project_root {'
+new = 'let records = if let Some(root) = project_root.filter(|_| false) { // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-module/src/agent_data_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["agent_data_tests::activate_marks_moved_sessions_and_preserves_monotonic_event_numbers"]
+select = "expected"
+
+[[control]]
+id = "high-water-v1-tags-require-exact-bind-reference"
+guards = "A conservative event-number alias cannot suppress tags for another project root with the same native id."
+file = "crates/thalamus-harness-module/src/runner/store.rs"
+old = 'thalamus_harness::high_water::is_moved_reference(conn, reference)'
+new = '''conn.query_row("SELECT EXISTS(SELECT 1 FROM high_water_affected WHERE owner='agent-move-ref-v1')", [], |r| r.get(0)) /* NON-VACUITY BREAK */'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_compaction.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::compaction_tests::a_moved_v1_session_never_renders_destination_tags"]
+select = "expected"
+
 [[control]]
 id = "high-water-stream-epoch-survives-repeated-sidecar-loss"
 guards = "Every scrub mints a fresh opaque epoch even when the same restored backup repeats generation and clock history."

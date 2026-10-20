@@ -470,6 +470,8 @@ impl Runner {
                 return Err(RunnerError::NotAdmitted);
             }
         }
+        self.ledger()
+            .prepare_adapter_session(&handle, &HarnessIdentity::Pi, None)?;
         let saved = self
             .ledger()
             .adapter_checkpoint::<Checkpoint>(CHECKPOINT_KEY, &handle.id)?;
@@ -488,7 +490,7 @@ impl Runner {
             }
             None => Checkpoint {
                 handle: handle.clone(),
-                sequence: self.ledger().adapter_sequence_floor(),
+                sequence: self.ledger().adapter_sequence_floor_for(&handle.id)?,
                 epoch: 0,
                 turn_open: false,
                 turn_start_cursor: None,

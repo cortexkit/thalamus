@@ -49,6 +49,11 @@ impl Runner {
             self.reconcile_locked(&mut state).await?;
             return Ok(handle);
         }
+        self.ledger().prepare_adapter_session(
+            &handle,
+            &HarnessIdentity::Opencode,
+            self.inner.options.project_root.as_deref(),
+        )?;
         let saved = self
             .ledger()
             .adapter_checkpoint::<Checkpoint>(CHECKPOINT_KEY, &handle.id)?;
@@ -65,7 +70,7 @@ impl Runner {
             let history = self.read_history(&handle, None).await?;
             Checkpoint {
                 handle: handle.clone(),
-                sequence: self.ledger().adapter_sequence_floor(),
+                sequence: self.ledger().adapter_sequence_floor_for(&handle.id)?,
                 generation: 0,
                 ingress: 0,
                 epoch: 0,

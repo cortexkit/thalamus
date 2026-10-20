@@ -276,6 +276,20 @@ text part with any `metadata` (OpenCode 1.18.35 keeps the provider's metadata th
 `session/message-v2.ts:288-294`) renders as stored. The choice for each model text
 part is fixed at its first render.
 
+An activated version-one agent-data snapshot carries neither the source's tag ledger
+nor its adapter checkpoint. The destination therefore suppresses tag rendering for
+that moved session, including an older local admission whose plan requested tags.
+The durable restriction survives restarts until a later snapshot format can carry
+the source's tag ledger and adapter checkpoint; the frozen plan identity and snapshot
+format are unchanged.
+The tag restriction uses the exact bind reference, not a destination-local handle.
+Adapters resolve new local handles before checkpoint initialization; without a root,
+any imported record with the same harness/native id conservatively supplies the event
+floor. That may skip extra event numbers, which the session-event contract permits,
+but cannot cause reuse. Adapter event sequences start at least at the current clock
+(and never below an older local checkpoint), with that jump reserved and counted in
+the checkpoint transaction.
+
 ## Hosting a compaction provider
 
 A plan's `compaction_item` (`{provider, preset?, params?}`) names the session's

@@ -657,7 +657,25 @@ impl Runner {
     }
 
     fn session(&self, session_ref: &str) -> Result<Option<SessionRecord>, Refusal> {
-        Ok(self.store.read(session_ref, |tx| tx.session())?)
+        let mut record = self
+            .store
+            .read(session_ref, |tx| tx.session::<SessionRecord>())?;
+        if let Some(record) = &mut record {
+            if let Some(host) = &record.host {
+                // A version-one move did not carry the source's tag ledger. Tags
+                // assigned on this destination, including older local rows, cannot
+                // establish which addresses the model already saw on the source.
+                let reference = cortexkit_role_llm_runner::session_ref(
+                    &record.harness,
+                    &record.project_root,
+                    &host.native_id.0,
+                );
+                if self.store.moved_tags(&reference)? {
+                    record.render_tags = false;
+                }
+            }
+        }
+        Ok(record)
     }
 
     /// The bound session's record, after the caller passed the owner check.

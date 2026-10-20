@@ -319,14 +319,16 @@ impl Runner {
                     {
                         return Err(RunnerError::NotAdmitted);
                     }
+                    let handle = SessionHandle {
+                        id: SessionId(format!("omp:{:032x}", rand::random::<u128>())),
+                        host: host.clone(),
+                        native_id,
+                    };
+                    let sequence = self.ledger().adapter_sequence_floor_for(&handle.id)?;
                     Checkpoint {
-                        handle: SessionHandle {
-                            id: SessionId(format!("omp:{:032x}", rand::random::<u128>())),
-                            host: host.clone(),
-                            native_id,
-                        },
+                        handle,
                         native,
-                        sequence: self.ledger().adapter_sequence_floor(),
+                        sequence,
                         epoch: 0,
                         turn_open: false,
                         busy: !observed.quiescent(),
@@ -344,13 +346,19 @@ impl Runner {
             Ok((checkpoint, observed))
         }
         .await;
-        let (checkpoint, observed) = match initialized {
+        let (mut checkpoint, observed) = match initialized {
             Ok(v) => v,
             Err(e) => {
                 rpc.shutdown().await;
                 return Err(e);
             }
         };
+        self.ledger()
+            .prepare_adapter_session(&checkpoint.handle, &HarnessIdentity::Omp, None)?;
+        checkpoint.sequence = checkpoint.sequence.max(
+            self.ledger()
+                .adapter_sequence_floor_for(&checkpoint.handle.id)?,
+        );
         let handle = checkpoint.handle.clone();
         let (sender, _) = broadcast::channel(1024);
         let mut state = Session {

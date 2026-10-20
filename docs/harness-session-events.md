@@ -81,7 +81,12 @@ all four kinds, and may skip numbers (adapter events that publish nothing still 
 redelivered event carries the same `seq` as the first delivery, so a consumer can drop
 duplicates by `(session_ref, seq)`. Events of different sessions are not ordered against each
 other. The adapters keep the counter in their durable session checkpoint, so it continues to
-increase when a session is resumed after the harness module restarts.
+increase when a session is resumed after the harness module restarts. A version-one
+agent-data move does not carry the checkpoint, so the destination uses a clock floor
+rather than guessing the source's last number. If an adapter has no project root
+at initialization, matching any imported record with the same harness and native id
+may conservatively skip additional numbers; missing that match could silently reuse
+event-bus ids. This does not promise contiguous delivery or numbering.
 
 ### `turn_started`
 

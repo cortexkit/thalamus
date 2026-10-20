@@ -367,6 +367,11 @@ impl Store {
             .as_ref()
             .map_or(0, |h| h.floor(thalamus_high_water::LINEAGES.name))
     }
+    pub fn moved_tags(&self, reference: &str) -> Result<bool, Error> {
+        Ok(self
+            .db
+            .with_read(|conn| thalamus_harness::high_water::is_moved_reference(conn, reference))?)
+    }
     fn sender(&self, session_ref: &str) -> watch::Sender<u64> {
         self.signals
             .lock()
