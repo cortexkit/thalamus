@@ -218,6 +218,17 @@ impl Runner {
             return reply;
         }
         let mut reply = match run {
+            // A send that starts its own run has started once the host has it, even
+            // before the landing is confirmed: `active` with its run, and `delivered`
+            // absent until the receipt confirms it (absent means not yet confirmed on
+            // this `confirm` runner). `pending` is only for a send still waiting in the
+            // ledger behind another run, which a retract can still withdraw.
+            Some(run)
+                if run.state == "pending" && run.send_id == send.send_id && self.handed(send) =>
+            {
+                SendReply::new(cortexkit_role_llm_runner::send::states::ACTIVE)
+                    .with_run_id(&run.run_id)
+            }
             Some(run) if run.state == "pending" => {
                 SendReply::new(cortexkit_role_llm_runner::send::states::PENDING)
                     .with_submission_id(Self::submission_id(send))
@@ -237,6 +248,23 @@ impl Runner {
             reply = reply.with_baseline(session.baseline.clone());
         }
         serde_json::to_value(reply).expect("send reply is JSON")
+    }
+
+    /// Whether the send's prompt has left the ledger for the host: handed over, landed
+    /// or in doubt. A send the ledger still holds (behind a running turn) has not.
+    fn handed(&self, send: &SendRecord) -> bool {
+        self.ledger
+            .lock()
+            .ok()
+            .and_then(|ledger| ledger.record(&DeliveryId(send.delivery_id.clone())).ok()?)
+            .is_some_and(|receipt| {
+                matches!(
+                    receipt.state,
+                    ReceiptState::HandedToHost
+                        | ReceiptState::OutcomeUnknown
+                        | ReceiptState::Landed { .. }
+                )
+            })
     }
 
     pub(super) fn delivery_request(
@@ -1034,6 +1062,11 @@ impl Runner {
             let id = DeliveryId(send.delivery_id.clone());
             match ledger.record(&id) {
                 Ok(None) => Ok(()),
+                // Only a prompt still waiting in the ledger can be withdrawn; once the
+                // host has it, the host may already be running it.
+                Ok(Some(receipt)) if receipt.state != ReceiptState::Accepted => {
+                    return Ok(json!("already_started"));
+                }
                 Ok(Some(_)) => ledger
                     .transition(
                         &id,

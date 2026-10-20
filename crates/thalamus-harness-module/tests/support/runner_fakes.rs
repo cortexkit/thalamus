@@ -232,6 +232,9 @@ pub struct FakeHost {
     pub next: Mutex<u64>,
     pub defer_next_landing: Mutex<bool>,
     pub defer_next_user_write: Mutex<bool>,
+    /// Leave the next handoff at `handed_to_host`, as a native POST still in flight
+    /// leaves it: the prompt is written, its landing not yet confirmed.
+    pub hold_next_handoff: Mutex<bool>,
     pub ceiling: Mutex<Option<cortexkit_role_llm_runner::errors::ContextCeilingDetail>>,
     /// The model the host runs a launch with when the launch names none, as a private
     /// host's configured default would; `None` models a host with no default.
@@ -253,6 +256,7 @@ impl FakeHost {
             next: Mutex::new(0),
             defer_next_landing: Mutex::new(false),
             defer_next_user_write: Mutex::new(false),
+            hold_next_handoff: Mutex::new(false),
             ceiling: Mutex::new(None),
             default_model: Mutex::new(None),
             limits: Mutex::new(None),
@@ -451,7 +455,11 @@ impl Host for FakeHost {
                 },
             }
         };
-        let landed = ledger.transition(&id, outcome, now).unwrap();
+        let landed = if std::mem::take(&mut *self.hold_next_handoff.lock().unwrap()) {
+            ledger.record(&id).unwrap().unwrap()
+        } else {
+            ledger.transition(&id, outcome, now).unwrap()
+        };
         let mut row = json!({"info": {"id": message.0, "sessionID": s.native, "role": "user", "time": {"created": n}}, "parts": [{"id": format!("prt_{n}"), "messageID":message.0, "sessionID":s.native, "type": "text", "text": request.text}]});
         if let Some(model) = &s.model {
             row["info"]["agent"] = json!("build");

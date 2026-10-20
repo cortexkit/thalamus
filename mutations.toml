@@ -10898,3 +10898,33 @@ expect_red = ["runner::tests::run_limits::max_steps_ends_the_run_at_the_step_pas
 select = "expected"
 timeout_s = 600
 build_timeout_s = 1800
+
+[[control]]
+id = "llm-runner-started-send-answers-active"
+guards = "A send that starts its own run answers active with its run_id once the host has the prompt, never pending, with delivered absent until the landing is confirmed."
+file = "crates/thalamus-harness-module/src/runner/send.rs"
+old = """                if run.state == "pending" && run.send_id == send.send_id && self.handed(send) =>"""
+new = """                if run.state == "pending" && run.send_id == send.send_id && false => // NON-VACUITY BREAK"""
+test_file = "crates/thalamus-harness-module/src/runner/tests_steer.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::steer_races::a_cold_start_send_answers_active_and_a_retract_cannot_withdraw_it"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "llm-runner-retract-never-withdraws-a-handed-send"
+guards = "A retract of a send the host already has answers already_started and leaves the send and its receipt as they were."
+file = "crates/thalamus-harness-module/src/runner/send.rs"
+old = """                Ok(Some(receipt)) if receipt.state != ReceiptState::Accepted => {"""
+new = """                Ok(Some(receipt)) if false && receipt.state != ReceiptState::Accepted => { // NON-VACUITY BREAK"""
+test_file = "crates/thalamus-harness-module/src/runner/tests_steer.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::steer_races::a_cold_start_send_answers_active_and_a_retract_cannot_withdraw_it"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800

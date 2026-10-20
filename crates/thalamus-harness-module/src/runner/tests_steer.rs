@@ -215,14 +215,71 @@ async fn uncertain_start() -> (Fixture, Value, String, u64) {
         .call(&owner(), "session.send", params.clone())
         .await
         .unwrap();
-    assert_eq!(reply["state"], "pending", "{reply}");
+    // The host has the prompt, so the run has started: `active` with its run, and no
+    // `delivered` until the landing is confirmed.
+    assert_eq!(reply["state"], "active", "{reply}");
+    assert!(reply.get("delivered").is_none(), "{reply}");
     let record = first_send(&f);
+    assert_eq!(reply["run_id"], record.run_id.as_str());
     let deadline = record
         .reconcile_deadline_ms
         .expect("uncertain native handoff needs a durable deadline");
     assert_eq!(deadline, f.clock.load(Ordering::SeqCst) + 120_000);
     assert_eq!(first_receipt(&f).state, ReceiptState::OutcomeUnknown);
     (f, params, record.run_id, deadline)
+}
+
+#[tokio::test]
+async fn a_cold_start_send_answers_active_and_a_retract_cannot_withdraw_it() {
+    let f = fixture();
+    // The native POST is still in flight: the host has the prompt, its landing is not
+    // yet confirmed.
+    *f.host.hold_next_handoff.lock().unwrap() = true;
+    let params = send("Say hello.", "real-1");
+    let reply = f
+        .call(&owner(), "session.send", params.clone())
+        .await
+        .unwrap();
+    assert_eq!(first_receipt(&f).state, ReceiptState::HandedToHost);
+    // The run has started: `active` with its run, and no `delivered` until confirmed.
+    assert_eq!(reply["state"], "active", "{reply}");
+    assert!(reply.get("delivered").is_none(), "{reply}");
+    let run_id = first_send(&f).run_id;
+    assert_eq!(reply["run_id"], run_id.as_str());
+    // A retract cannot withdraw a prompt the host may already be running.
+    let submission = first_send(&f).send_id;
+    let retract = f
+        .call(
+            &owner(),
+            "session.retract",
+            json!({"submission_id": submission}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(retract, "already_started");
+    assert_eq!(first_receipt(&f).state, ReceiptState::HandedToHost);
+    assert_eq!(first_send(&f).state, SendState::Accepted);
+    // Once the host confirms the landing, the same send reports it.
+    let message = first_receipt(&f).host_metadata.unwrap().message_id;
+    f.ledger
+        .lock()
+        .unwrap()
+        .transition(
+            &DeliveryId(first_send(&f).delivery_id),
+            ReceiptState::Landed {
+                via: thalamus_harness::contract::LandedVia::Native,
+                evidence: thalamus_harness::ledger::LandedEvidence::HostHistory {
+                    message_id: message,
+                },
+            },
+            thalamus_harness::ledger::Timestamp(f.clock.load(Ordering::SeqCst)),
+        )
+        .unwrap();
+    let reply = f.call(&owner(), "session.send", params).await.unwrap();
+    assert_eq!(reply["state"], "active", "{reply}");
+    assert_eq!(reply["run_id"], run_id.as_str());
+    assert_eq!(reply["delivered"]["as"], "turn", "{reply}");
+    assert_eq!(reply["delivered"]["ref"], run_id.as_str(), "{reply}");
 }
 
 #[tokio::test]
@@ -260,7 +317,9 @@ async fn unknown_start_with_different_host_bytes_stays_pending() {
         *row = value.to_string();
     }
     let reply = f.call(&owner(), "session.send", params).await.unwrap();
-    assert_eq!(reply["state"], "pending");
+    // The run record stays unconfirmed; the reply names the run with no `delivered`.
+    assert_eq!(reply["state"], "active");
+    assert!(reply.get("delivered").is_none(), "{reply}");
     let run: RunRecord = f
         .runner
         .store

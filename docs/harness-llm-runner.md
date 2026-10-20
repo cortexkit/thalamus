@@ -93,6 +93,11 @@ gets `transient`.
   merely queued prompt with no native handoff is not joinable.
 - **Restarts.** After a module restart, the next operation relaunches the session's host
   on the same native OpenCode session.
+- **Starting sends.** A send that starts its own run answers `active` with its `run_id`
+  as soon as the host has the prompt, before the landing is confirmed; `delivered` stays
+  absent until the receipt confirms it. Only a send still waiting in the module behind
+  another run answers `pending`, and only such a send can be retracted: a retract of a
+  send the host already has answers `already_started`.
 
 ## Run limits
 
