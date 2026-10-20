@@ -22,6 +22,8 @@
 mod common;
 #[path = "support/evidence.rs"]
 mod evidence;
+#[path = "support/fake_mc_catalog.rs"]
+mod fake_mc_catalog;
 #[path = "support/orphan_sweep.rs"]
 mod orphan_sweep;
 #[path = "support/pinned_daemon.rs"]
@@ -681,10 +683,24 @@ impl ModuleHandler for MockTransform {
         }
         // Role ops keep their role's envelope: `tool.catalog` is a named request,
         // `{name, arguments}`, and compaction-provider ops are `{method, params}`.
+        // The tool-provider role answers as ck-mc does: its describe advertises the
+        // compacting preflight, and its catalog serves that preflight and refuses a
+        // preflight carrying a composition or a composed request whose tools differ
+        // from those served.
+        if req["name"] == cortexkit_role_tool_provider::ops::ROLE_DESCRIBE {
+            return HandlerOutcome::Response(
+                serde_json::to_vec(&fake_mc_catalog::tool_describe(true)).unwrap(),
+            );
+        }
         if req["name"] == cortexkit_role_tool_provider::ops::TOOL_CATALOG {
-            if let Some(answer) = self.role_answer("tool.catalog", &req["arguments"]) {
-                return HandlerOutcome::Response(serde_json::to_vec(&answer).unwrap());
-            }
+            return match fake_mc_catalog::answer(MOCK_TRANSFORM_ID, &req["arguments"]) {
+                Ok(answer) => HandlerOutcome::Response(serde_json::to_vec(&answer).unwrap()),
+                Err(refusal) => HandlerOutcome::ErrorWithDetail {
+                    code: refusal.code.into(),
+                    message: refusal.message,
+                    detail: serde_json::json!({ "field": refusal.field }),
+                },
+            };
         }
         if let Some(method) = req
             .get("method")
@@ -705,21 +721,9 @@ impl ModuleHandler for MockTransform {
 impl MockTransform {
     /// Setup records a synthetic head; later fitting requests need no provider RPC.
     fn role_answer(&self, method: &str, params: &serde_json::Value) -> Option<serde_json::Value> {
-        use cortexkit_role_tool_provider::catalog::{composition_digest, system_text_digest};
         Some(match method {
             "role.describe" => {
                 serde_json::json!({"majors":[{"version":"compaction-provider/v1","ops":["role.describe","compaction.setup","compaction.ride","view.get"]}],"implementation_version":"async-mock","capabilities":[],"serializer_profiles":["anthropic-messages"]})
-            }
-            "tool.catalog" => {
-                let mut answer =
-                    serde_json::json!({"generation":"1","catalog_digest":"mock","tools":[]});
-                if params.get("system_text").is_some() {
-                    let text = "Async context guidance.";
-                    let digest = composition_digest(&params["composition"]).unwrap();
-                    answer["composition_digest"] = digest.clone().into();
-                    answer["system_text"] = serde_json::json!({"text":text,"item_digest":system_text_digest(text),"preflight_digest":"mock","composition_digest":digest,"tool_names":[]});
-                }
-                answer
             }
             "compaction.setup" => {
                 self.transform_seen.lock().unwrap().push(params.clone());

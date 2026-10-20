@@ -24,6 +24,45 @@ pub fn classify_describe(bytes: &[u8]) -> AttachCheck {
         Err(error) => AttachCheck::Structural(error.to_string()),
     }
 }
+/// The tool-provider capability by which a provider says it answers a catalog
+/// preflight carrying `params.compacting: true` with its compacting tools and text.
+/// The contract keeps `composition` off a preflight, so without this the gateway
+/// could learn only the non-compacting tools, and a composed request naming the
+/// session's compaction provider would list tools the provider does not serve.
+pub const COMPACTING_PREFLIGHT_CAPABILITY: &str = "compacting-preflight/v1";
+
+/// Classify the provider's answer to the tool-provider `role.describe`, which is
+/// asked as the named request `{name: "role.describe", arguments: {}}`. The answer
+/// must describe `tool-provider/v1` with
+/// its required ops and advertise [`COMPACTING_PREFLIGHT_CAPABILITY`]. A provider
+/// without that capability is refused as structural: there is no non-compacting
+/// path to fall back to.
+pub fn classify_tool_describe(bytes: &[u8]) -> AttachCheck {
+    let value = match serde_json::from_slice::<serde_json::Value>(bytes) {
+        Ok(value) => value,
+        Err(error) => {
+            return AttachCheck::Structural(format!(
+                "tool-provider role.describe invalid JSON: {error}"
+            ))
+        }
+    };
+    let describe = match cortexkit_role_tool_provider::describe::check_describe(&value) {
+        Ok(describe) => describe,
+        Err(problems) => {
+            return AttachCheck::Structural(format!("tool-provider role.describe: {problems:?}"))
+        }
+    };
+    if !describe
+        .capabilities
+        .iter()
+        .any(|capability| capability == COMPACTING_PREFLIGHT_CAPABILITY)
+    {
+        return AttachCheck::Structural(format!(
+            "compaction_unavailable: missing tool-provider capability {COMPACTING_PREFLIGHT_CAPABILITY}"
+        ));
+    }
+    AttachCheck::Ok
+}
 #[cfg(all(feature = "replay-harness", not(debug_assertions)))]
 compile_error!("replay-harness instrumentation must not ship in a release gateway");
 
@@ -82,6 +121,24 @@ mod tests {
             };
             assert_eq!(linked, version, "{name} as linked by thalamus-module");
         }
+    }
+
+    #[test]
+    fn tool_provider_admission_requires_the_compacting_preflight_capability() {
+        let advertised = serde_json::json!({"majors":[{"version":"tool-provider/v1","ops":["role.describe","tool.catalog"],"stability":"alpha"}],"implementation_version":"mc-async","capabilities":[COMPACTING_PREFLIGHT_CAPABILITY]});
+        assert_eq!(
+            classify_tool_describe(&serde_json::to_vec(&advertised).unwrap()),
+            AttachCheck::Ok
+        );
+        let mut without = advertised;
+        without["capabilities"] = serde_json::json!([]);
+        assert_eq!(
+            classify_tool_describe(&serde_json::to_vec(&without).unwrap()),
+            AttachCheck::Structural(
+                "compaction_unavailable: missing tool-provider capability compacting-preflight/v1"
+                    .into()
+            )
+        );
     }
 
     #[test]

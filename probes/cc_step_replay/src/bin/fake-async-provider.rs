@@ -17,6 +17,14 @@ impl ModuleHandler for Provider {
         // compaction-provider ops are `{method, params}`. A `tool.catalog` sent as
         // a method is refused here the way Magic Context refuses it.
         let (name, p) = match (op.get("name"), op.get("method")) {
+            // The tool-provider describe advertises the compacting preflight the
+            // gateway requires at attach.
+            (Some(name), None) if name == "role.describe" => {
+                return HandlerOutcome::Response(
+                    serde_json::to_vec(&json!({"majors":[{"version":"tool-provider/v1","ops":["role.describe","tool.catalog"],"stability":"alpha"}],"implementation_version":"fake-0.3.1","capabilities":["compacting-preflight/v1"]}))
+                        .unwrap(),
+                )
+            }
             (Some(name), None) if name == "tool.catalog" => ("tool.catalog", &op["arguments"]),
             (None, Some(method)) if method != "tool.catalog" => {
                 (method.as_str().unwrap_or(""), &op["params"])
@@ -34,7 +42,9 @@ impl ModuleHandler for Provider {
             }
             "tool.catalog" => {
                 let mut answer = json!({"generation":"1","catalog_digest":"fixture","tools":[]});
-                if p.get("system_text").is_some() {
+                // Only the composed request carries a composition; the preflight's
+                // text item is not needed by the gateway.
+                if p.get("system_text").is_some() && p.get("composition").is_some() {
                     let digest = composition_digest(&p["composition"]).unwrap();
                     answer["composition_digest"] = digest.clone().into();
                     answer["system_text"] = json!({"text":"Private async compaction fixture.","item_digest":system_text_digest("Private async compaction fixture."),"preflight_digest":"fixture","composition_digest":digest,"tool_names":[]});

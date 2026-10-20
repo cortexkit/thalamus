@@ -8745,8 +8745,10 @@ build_timeout_s = 1800
 id = "cc-async-catalog-preflight-uses-the-session-preset"
 guards = "A worker's preflight asks for the worker preset, so the composition lists the tools the composed request serves."
 file = "crates/thalamus-module/src/async_compaction/session.rs"
-old = '.catalog(&CatalogRequest::new(serde_json::Map::new()).with_preset(preset))'
-new = '.catalog(&CatalogRequest::new(serde_json::Map::new()).with_preset(HEAD_GUIDANCE_PRESET)) /* NON-VACUITY BREAK */'
+old = '''                    .with_preset(preset)
+                    .with_system_text(SystemTextItem {'''
+new = '''                    .with_preset(HEAD_GUIDANCE_PRESET) /* NON-VACUITY BREAK */
+                    .with_system_text(SystemTextItem {'''
 test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
 runner = "cargo"
 package = "thalamus-module"
@@ -8758,15 +8760,57 @@ build_timeout_s = 1800
 
 [[control]]
 id = "cc-async-composition-declares-compaction"
-guards = "The catalog composition names the compaction provider, so the provider serves its compacting tools and text."
+guards = "The composed catalog request names the compaction provider, so the provider serves its compacting tools and text."
 file = "crates/thalamus-module/src/async_compaction/session.rs"
-old = '"compaction":{"provider":module},'
-new = '/* NON-VACUITY BREAK */'
+old = '{"compaction":{"provider":module},"providers"'
+new = '{/* NON-VACUITY BREAK */"providers"'
 test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
 runner = "cargo"
 package = "thalamus-module"
 target = "--bin ck-thalamus"
 expect_red = ["cc_step_lane::tests::worker_guidance_uses_native_model_and_plain_catalog_names"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-async-preflight-asks-for-compacting-tools"
+guards = "The catalog preflight carries params.compacting: true (and in its text item), so the provider lists its compacting tools and the composed request can name them; without it the composed request lists the non-compacting tools and is refused."
+file = "crates/thalamus-module/src/async_compaction/session.rs"
+old = '''                &CatalogRequest::new(compacting.clone())
+                    .with_preset(preset)
+                    .with_system_text(SystemTextItem {
+                        preset: preset.into(),
+                        params: compacting.clone(),
+                    }),'''
+new = '''                &CatalogRequest::new(serde_json::Map::new()) /* NON-VACUITY BREAK */
+                    .with_preset(preset)
+                    .with_system_text(SystemTextItem {
+                        preset: preset.into(),
+                        params: serde_json::Map::new(),
+                    }),'''
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::compacting_preflight_lets_ctx_reduce_reach_the_authority_gate"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-async-attach-requires-compacting-preflight"
+guards = "Attach refuses, as structural, a provider whose tool-provider role.describe does not advertise compacting-preflight/v1; there is no non-compacting fallback."
+file = "crates/thalamus-module/src/attach_check.rs"
+old = '''    if !describe
+        .capabilities'''
+new = '''    if false && !describe /* NON-VACUITY BREAK */
+        .capabilities'''
+test_file = "crates/thalamus-module/src/attach_check.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["attach_check::tests::tool_provider_admission_requires_the_compacting_preflight_capability", "cc_step_lane::tests::attach_requires_the_compacting_preflight_capability"]
 select = "expected"
 timeout_s = 600
 build_timeout_s = 1800

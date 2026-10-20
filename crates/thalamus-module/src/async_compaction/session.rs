@@ -334,8 +334,26 @@ impl Session {
         } else {
             HEAD_GUIDANCE_PRESET
         };
+        // The provider this gateway sets up compaction with is the session's
+        // compaction provider, and both fetches say so: a provider serves its
+        // compacting tools (such as ctx_reduce) and text only to a session that
+        // compacts. The tool-provider contract keeps `composition` off a preflight,
+        // so the preflight asks through the provider's own `compacting` param, which
+        // attach requires the provider to support (`compacting-preflight/v1`). Its
+        // answer lists the compacting tools the composed request below must name,
+        // and the composed request carries the same param so the two always agree.
+        let compacting: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_value(serde_json::json!({ "compacting": true }))
+                .map_err(|e| Error(e.to_string()))?;
         let offered = provider
-            .catalog(&CatalogRequest::new(serde_json::Map::new()).with_preset(preset))
+            .catalog(
+                &CatalogRequest::new(compacting.clone())
+                    .with_preset(preset)
+                    .with_system_text(SystemTextItem {
+                        preset: preset.into(),
+                        params: compacting.clone(),
+                    }),
+            )
             .await
             .map_err(|e| Error(format!("guidance_unavailable: {e}")))?;
         let mut names: Vec<String> = offered.tools.iter().map(|t| t.name.clone()).collect();
@@ -350,22 +368,18 @@ impl Session {
             .iter()
             .map(|t| serde_json::json!({"name":t.name,"capabilities":t.capabilities}))
             .collect();
-        // The provider this gateway sets up compaction with is the session's
-        // compaction provider, and the composition says so: a provider serves its
-        // compacting tools (such as ctx_reduce) and text only to a composition that
-        // names it under `compaction`.
         let composition: serde_json::Map<String,serde_json::Value> = serde_json::from_value(serde_json::json!({"compaction":{"provider":module},"providers":[{"provider":module,"tools":tools}],"step_transform_items":[]})).map_err(|e| Error(e.to_string()))?;
         let expected = composition_digest(&serde_json::Value::Object(composition.clone()))
             .map_err(|e| Error(e.to_string()))?;
-        let request = CatalogRequest::new(serde_json::Map::new())
+        let request = CatalogRequest::new(compacting.clone())
             .with_preset(preset)
             .with_composition(composition.clone())
             .with_system_text(SystemTextItem {
                 preset: preset.into(),
                 params: serde_json::from_value(if worker {
-                    serde_json::json!({"model":model})
+                    serde_json::json!({"model":model,"compacting":true})
                 } else {
-                    serde_json::json!({})
+                    serde_json::json!({"compacting":true})
                 })
                 .map_err(|e| Error(e.to_string()))?,
             });

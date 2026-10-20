@@ -1429,7 +1429,9 @@ where
                         let consumer = Arc::clone(&consumer);
                         let target = target.clone();
                         let probe_root = probe_root.clone();
-                        async move { fetch_and_classify_attach(&consumer, &target, &probe_root).await }
+                        async move {
+                            fetch_and_classify_attach(consumer.as_ref(), &target, &probe_root).await
+                        }
                     },
                 );
             }
@@ -1594,7 +1596,7 @@ async fn install_pipeline(
                 attach_check: None,
             })?,
     );
-    let attach = fetch_and_classify_attach(&consumer, target, &config.state_dir).await;
+    let attach = fetch_and_classify_attach(consumer.as_ref(), target, &config.state_dir).await;
     if let AttachCheck::Structural(reason) = &attach {
         return Err(InstallFailure::structural_attach(reason, attach.clone()));
     }
@@ -1801,18 +1803,52 @@ fn structural_attach_call_error(error: &CallError) -> Option<String> {
 /// Discovery checks protocol operations and the native message schema before
 /// any session content is routed. An unavailable peer can recover through the
 /// bounded background recheck; an answered incompatible description fails closed.
+///
+/// Two descriptions are read, one per role, each in its role's request shape: the
+/// compaction-provider request (`{method, params}`) answers with operations and the
+/// message schema, and the tool-provider request (`{name, arguments}`) with the compacting
+/// preflight the guidance fetch depends on.
 async fn fetch_and_classify_attach(
-    consumer: &Arc<SubcConsumer>,
+    consumer: &dyn async_compaction::provider::Transport,
     target: &str,
     probe_root: &std::path::Path,
 ) -> AttachCheck {
-    let body = match serde_json::to_vec(&async_compaction::contract::OpRequest::new(
+    let compaction = match serde_json::to_vec(&async_compaction::contract::OpRequest::new(
         "role.describe",
         json!({}),
     )) {
         Ok(body) => body,
         Err(error) => return AttachCheck::Structural(format!("role.describe encoding: {error}")),
     };
+    let check = describe_attach(consumer, target, probe_root, compaction, |bytes| {
+        attach_check::classify_describe(bytes)
+    })
+    .await;
+    if check != AttachCheck::Ok {
+        return check;
+    }
+    let tool = match serde_json::to_vec(&json!({
+        "name": cortexkit_role_tool_provider::ops::ROLE_DESCRIBE,
+        "arguments": {},
+    })) {
+        Ok(body) => body,
+        Err(error) => return AttachCheck::Structural(format!("role.describe encoding: {error}")),
+    };
+    describe_attach(consumer, target, probe_root, tool, |bytes| {
+        attach_check::classify_tool_describe(bytes)
+    })
+    .await
+}
+
+/// One `role.describe` call on the provider's tool route, retried while the peer
+/// is unreachable and classified once it answers.
+async fn describe_attach(
+    consumer: &dyn async_compaction::provider::Transport,
+    target: &str,
+    probe_root: &std::path::Path,
+    body: Vec<u8>,
+    classify: impl Fn(&[u8]) -> AttachCheck,
+) -> AttachCheck {
     let target = RouteTarget::ToolProvider {
         module_id: target.into(),
     };
@@ -1839,7 +1875,7 @@ async fn fetch_and_classify_attach(
             )
             .await
         {
-            Ok(bytes) => return attach_check::classify_describe(&bytes),
+            Ok(bytes) => return classify(&bytes),
             Err(error) => {
                 if let Some(reason) = structural_attach_call_error(&error) {
                     return AttachCheck::Structural(reason);

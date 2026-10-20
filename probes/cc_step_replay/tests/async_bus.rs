@@ -318,6 +318,13 @@ async fn check(real_mc: bool) {
             if s["transform_installed"] == true {
                 break s;
             }
+            // A refused attach never installs the transform; name the refusal now
+            // instead of waiting out the deadline.
+            assert_ne!(
+                s["attach_check"]["status"], "structural",
+                "attach refused: {}",
+                s["attach_check"]["detail"]
+            );
             sleep(Duration::from_millis(25)).await;
         }
     })

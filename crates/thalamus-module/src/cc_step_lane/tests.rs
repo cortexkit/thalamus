@@ -13,6 +13,8 @@ use contract::{
 include!("test_fixture.rs");
 #[path = "completion_tests.rs"]
 mod completion_tests;
+#[path = "../../tests/support/fake_mc_catalog.rs"]
+mod fake_mc_catalog;
 const MAX_TOKENS: u64 = 1000;
 const HELLO: &str = r#"[{"role":"user","content":"hello"}]"#;
 const HELLO_NEXT: &str = r#"[{"role":"user","content":"hello"},{"role":"assistant","content":"hi"},{"role":"user","content":"next"}]"#;
@@ -25,6 +27,19 @@ struct FakeMc {
     views: Mutex<BTreeMap<u64, CompactionView>>,
     ride: Mutex<Option<CompactionView>>,
     ceiling: Mutex<Option<Value>>,
+    /// The tools the last composed catalog answer admitted, which ck-mc's authority
+    /// gate checks a `ctx_*` tool call against.
+    admitted: Mutex<Option<BTreeSet<String>>>,
+    /// Answer the tool-provider `role.describe` without `compacting-preflight/v1`,
+    /// as a Magic Context build that predates it does.
+    no_compacting_preflight: AtomicBool,
+}
+fn refused(refusal: fake_mc_catalog::Refusal) -> CallError {
+    CallError::Module(subc_protocol::ErrorBody {
+        code: refusal.code.into(),
+        message: refusal.message,
+        detail: Some(json!({ "field": refusal.field })),
+    })
 }
 #[async_trait]
 impl Transport for FakeMc {
@@ -50,14 +65,14 @@ impl Transport for FakeMc {
         // `{name, arguments}`, and compaction-provider ops are `{method, params}`.
         // A provider routes on the member its role defines, so an op in the other
         // role's envelope is a request it does not recognize.
-        let (name, p) = match (op.get("name"), op.get("method")) {
+        let (named, name, p) = match (op.get("name"), op.get("method")) {
             (Some(name), None) => {
                 let name = name.as_str().unwrap();
-                assert_eq!(
-                    name, "tool.catalog",
-                    "only tool-provider ops are named requests"
+                assert!(
+                    name == "tool.catalog" || name == "role.describe" || name.starts_with("ctx_"),
+                    "only tool-provider ops and tool calls are named requests"
                 );
-                (name, &op["arguments"])
+                (true, name, &op["arguments"])
             }
             (None, Some(method)) => {
                 let method = method.as_str().unwrap();
@@ -65,37 +80,29 @@ impl Transport for FakeMc {
                     method, "tool.catalog",
                     "tool.catalog must be a named request"
                 );
-                (method, &op["params"])
+                (false, method, &op["params"])
             }
             _ => panic!("unrecognized request shape: {op}"),
         };
         let value = match name {
+            "role.describe" if named => {
+                fake_mc_catalog::tool_describe(!self.no_compacting_preflight.load(Ordering::SeqCst))
+            }
             "role.describe" => {
                 json!({"majors":[{"version":"compaction-provider/v1","ops":["role.describe","compaction.setup","view.get","compaction.ride"]}],"implementation_version":"fake-async","capabilities":[],"serializer_profiles":["anthropic-messages"]})
             }
             "tool.catalog" => {
-                use cortexkit_role_tool_provider::catalog::{
-                    composition_digest, system_text_digest,
-                };
-                // Absent means the default preset, and a text item must name the
-                // tool item's preset, as Magic Context requires.
-                let preset = p["preset"].as_str().unwrap_or("head");
-                if let Some(text) = p["system_text"]["preset"].as_str() {
-                    if text != preset {
-                        return Err(CallError::Module(subc_protocol::ErrorBody {
-                            code: "invalid_request".into(),
-                            message: "system_text.preset differs from the tool item's".into(),
-                            detail: None,
-                        }));
-                    }
-                }
-                let mut answer = json!({"generation":"1","catalog_digest":"catalog","tools":[{"name":"context_read","input_schema":{"type":"object"},"schema_digest":"a".repeat(64),"semantics":1,"capabilities":[]}]});
-                if p.get("system_text").is_some() {
-                    let digest = composition_digest(&p["composition"]).unwrap();
-                    answer["composition_digest"] = digest.clone().into();
-                    answer["system_text"] = json!({"preflight_digest":"preflight","text":"Async context guidance.","item_digest":system_text_digest("Async context guidance."),"tool_names":["context_read"],"composition_digest":digest});
+                let answer =
+                    fake_mc_catalog::answer(fake_mc_catalog::MODULE, p).map_err(refused)?;
+                if let Some(tools) = fake_mc_catalog::admitted(fake_mc_catalog::MODULE, p) {
+                    *self.admitted.lock().unwrap() = Some(tools);
                 }
                 answer
+            }
+            tool if tool.starts_with("ctx_") => {
+                fake_mc_catalog::gate(self.admitted.lock().unwrap().as_ref(), tool)
+                    .map_err(refused)?;
+                json!({"content":[{"type":"text","text":"queued"}],"isError":false})
             }
             "compaction.setup" => {
                 let mut value = json!({"answer":"ready","request_id":p["request_id"],"serializer_profile":if self.bad_echo.load(Ordering::SeqCst){"wrong"}else{"anthropic-messages"},"initial":{"compaction_id":"head","version":1,"range":{"from":0,"to":0},"replacement":[]}});
@@ -500,17 +507,17 @@ async fn worker_guidance_uses_native_model_and_plain_catalog_names() {
     let calls = rig.mc.calls.lock().unwrap();
     let request = calls
         .iter()
-        .find(|op| op["name"] == "tool.catalog" && op["arguments"].get("system_text").is_some())
+        .find(|op| op["name"] == "tool.catalog" && op["arguments"].get("composition").is_some())
         .unwrap();
     assert_eq!(request["arguments"]["system_text"]["preset"], "worker");
     assert_eq!(request["arguments"]["preset"], "worker");
     assert_eq!(
         request["arguments"]["system_text"]["params"],
-        json!({"model":"claude-sonnet-5"})
+        json!({"model":"claude-sonnet-5","compacting":true})
     );
     assert_eq!(
         request["arguments"]["composition"]["providers"][0]["tools"][0]["name"],
-        "context_read"
+        "ctx_expand"
     );
     assert_eq!(
         request["arguments"]["composition"]["compaction"],
@@ -518,14 +525,121 @@ async fn worker_guidance_uses_native_model_and_plain_catalog_names() {
     );
     let preflight = calls
         .iter()
-        .find(|op| op["name"] == "tool.catalog" && op["arguments"].get("system_text").is_none())
+        .find(|op| op["name"] == "tool.catalog" && op["arguments"].get("composition").is_none())
         .unwrap();
     assert_eq!(preflight["arguments"]["preset"], "worker");
+    assert_eq!(
+        preflight["arguments"]["params"],
+        json!({"compacting": true})
+    );
     let setup = calls
         .iter()
         .find(|op| op["method"] == "compaction.setup")
         .unwrap();
     assert_eq!(setup["params"]["session"], "step-session/worker-a");
+}
+/// Calls the fake provider the way subc-mcp delivers a model's tool call to it.
+async fn tool_call(mc: &FakeMc, body: Value) -> Result<Value, CallError> {
+    let options = CallOptions {
+        role_versions: Some(
+            [("compaction-provider".into(), "v1".into())]
+                .into_iter()
+                .collect(),
+        ),
+        ..CallOptions::default()
+    };
+    let bytes = Transport::call(
+        mc,
+        RouteTarget::ToolProvider {
+            module_id: fake_mc_catalog::MODULE.into(),
+        },
+        BindIdentity::new(project(), "runner", "step-session"),
+        serde_json::to_vec(&body).unwrap(),
+        options,
+    )
+    .await?;
+    Ok(serde_json::from_slice(&bytes).unwrap())
+}
+/// Magic Context serves ctx_reduce only to a session whose catalog it admitted as
+/// compacting, and admits a composed request only if it lists exactly the tools
+/// the request serves. So the preflight asks for the compacting tools with
+/// `params.compacting` (it may not carry a composition), the composed request
+/// lists the five tool names that preflight returned, and ctx_reduce then passes the
+/// provider's authority gate.
+#[tokio::test]
+async fn compacting_preflight_lets_ctx_reduce_reach_the_authority_gate() {
+    let rig = rig().await;
+    let reduce = json!({"name": "ctx_reduce", "arguments": {"drop": "1"}});
+    assert!(
+        tool_call(&rig.mc, reduce.clone()).await.is_err(),
+        "the gate refuses ctx_reduce before any compacting catalog is admitted"
+    );
+    assert!(rig.turn(HELLO_NEXT).await.starts_with("HTTP/1.1 200"));
+    {
+        let calls = rig.mc.calls.lock().unwrap();
+        let catalogs: Vec<_> = calls
+            .iter()
+            .filter(|op| op["name"] == "tool.catalog")
+            .collect();
+        assert_eq!(catalogs.len(), 2);
+        assert_eq!(
+            catalogs[0]["arguments"],
+            json!({
+                "preset": "head",
+                "params": {"compacting": true},
+                "system_text": {"preset": "head", "params": {"compacting": true}}
+            })
+        );
+        let composed = &catalogs[1]["arguments"];
+        assert_eq!(composed["params"], json!({"compacting": true}));
+        assert_eq!(
+            composed["system_text"]["params"],
+            json!({"compacting": true})
+        );
+        assert_eq!(
+            composed["composition"]["compaction"],
+            json!({"provider": "magic-context"})
+        );
+        let listed: Vec<_> = composed["composition"]["providers"][0]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                "ctx_expand",
+                "ctx_memory",
+                "ctx_note",
+                "ctx_reduce",
+                "ctx_search"
+            ]
+        );
+    }
+    let answer = tool_call(&rig.mc, reduce)
+        .await
+        .expect("ctx_reduce passes the authority gate");
+    assert_eq!(answer["isError"], false);
+}
+/// The guidance fetch depends on the compacting preflight, so attach requires the
+/// provider to advertise it and refuses a provider without it as structural.
+#[tokio::test]
+async fn attach_requires_the_compacting_preflight_capability() {
+    let mc = FakeMc::default();
+    let root = std::env::temp_dir();
+    assert_eq!(
+        crate::fetch_and_classify_attach(&mc, fake_mc_catalog::MODULE, &root).await,
+        crate::attach_check::AttachCheck::Ok
+    );
+    mc.no_compacting_preflight.store(true, Ordering::SeqCst);
+    assert_eq!(
+        crate::fetch_and_classify_attach(&mc, fake_mc_catalog::MODULE, &root).await,
+        crate::attach_check::AttachCheck::Structural(
+            "compaction_unavailable: missing tool-provider capability compacting-preflight/v1"
+                .into()
+        )
+    );
 }
 #[tokio::test]
 async fn ordinary_reopen_replays_stored_tag_bytes_without_lost_state_recovery() {
