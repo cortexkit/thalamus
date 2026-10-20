@@ -187,11 +187,21 @@ fn launch_refusal(reply: Value, offered: &[(String, Vec<String>)]) -> Refusal {
         "bootstrap_unsupported" | "bootstrap_invalid" => {
             Refusal::invalid(reply["field"].as_str().unwrap_or("system"))
         }
-        "host_unavailable"
-        | "transport_unavailable"
-        | "host_lost"
-        | "session_gone"
-        | "startup_timeout" => Refusal::transient("the private host could not start"),
+        "host_lost" => Refusal::new(
+            &error,
+            "This session cannot continue because its host was lost; start a new session.",
+            Some(json!({"host_error": error})),
+        ),
+        "session_gone" => Refusal::new(
+            &error,
+            "This session cannot continue because its saved host session is unavailable; start a new session.",
+            Some(json!({"host_error": error})),
+        ),
+        "host_unavailable" | "transport_unavailable" | "startup_timeout" => Refusal::new(
+            errors::TRANSIENT,
+            "the private host could not start or be reached",
+            Some(json!({"host_error": error})),
+        ),
         _ => Refusal::new(&error, "the private host refused the session", Some(reply)),
     }
 }

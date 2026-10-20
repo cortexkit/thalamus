@@ -1101,15 +1101,55 @@ async fn a_transient_observation_relaunch_does_not_retire_the_session() {
 
 #[tokio::test]
 async fn a_fresh_startup_timeout_is_a_retryable_role_refusal() {
+    let refusal = fresh_launch_refusal("startup_timeout", "fresh-timeout").await;
+    assert_host_refusal(&refusal, "startup_timeout", "transient", true);
+}
+
+#[tokio::test]
+async fn a_fresh_host_unavailable_is_a_retryable_role_refusal() {
+    let refusal = fresh_launch_refusal("host_unavailable", "fresh-host-unavailable").await;
+    assert_host_refusal(&refusal, "host_unavailable", "transient", true);
+}
+
+#[tokio::test]
+async fn a_fresh_transport_unavailable_is_a_retryable_role_refusal() {
+    let refusal =
+        fresh_launch_refusal("transport_unavailable", "fresh-transport-unavailable").await;
+    assert_host_refusal(&refusal, "transport_unavailable", "transient", true);
+}
+
+#[tokio::test]
+async fn a_fresh_host_lost_is_a_terminal_role_refusal() {
+    let refusal = fresh_launch_refusal("host_lost", "fresh-host-lost").await;
+    assert_host_refusal(&refusal, "host_lost", "host_lost", false);
+}
+
+#[tokio::test]
+async fn a_fresh_session_gone_is_a_terminal_role_refusal() {
+    let refusal = fresh_launch_refusal("session_gone", "fresh-session-gone").await;
+    assert_host_refusal(&refusal, "session_gone", "session_gone", false);
+}
+
+async fn fresh_launch_refusal(host_error: &str, send_id: &str) -> Refusal {
     let f = fixture();
-    *f.host.refuse.lock().unwrap() = Some(json!({"error":"startup_timeout"}));
+    *f.host.refuse.lock().unwrap() = Some(json!({"error":host_error}));
     let refusal = f
-        .call(&owner(), "session.send", send("hello", "fresh-timeout"))
+        .call(&owner(), "session.send", send("hello", send_id))
         .await
         .unwrap_err();
-    assert_eq!(refusal.code, "transient");
-    assert!(cortexkit_role_llm_runner::errors::is_retryable(
-        &refusal.code
-    ));
     assert_eq!(f.sessions_written(), 0);
+    refusal
+}
+
+fn assert_host_refusal(refusal: &Refusal, host_error: &str, code: &str, retryable: bool) {
+    assert_eq!(refusal.code, code);
+    assert_eq!(refusal.detail, Some(json!({"host_error":host_error})));
+    assert_eq!(
+        cortexkit_role_llm_runner::errors::is_retryable(&refusal.code),
+        retryable
+    );
+    if !retryable {
+        assert!(refusal.message.contains("cannot continue"));
+        assert!(refusal.message.contains("new session"));
+    }
 }

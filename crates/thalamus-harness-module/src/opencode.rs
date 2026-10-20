@@ -245,6 +245,32 @@ fn host_refusal(error: host::HostError) -> Refusal {
         _ => Refusal::HostUnavailable,
     }
 }
+
+fn host_error_code(error: &host::HostError) -> &'static str {
+    match error {
+        host::HostError::ReadinessFailed { cause, .. } => host_error_code(cause),
+        host::HostError::BootstrapUnsupported(_) => "bootstrap_unsupported",
+        host::HostError::InvalidRecord(_) => "invalid_inventory",
+        host::HostError::InvalidLaunch(_) => "host_configuration_invalid",
+        host::HostError::VersionRefused(_) => "host_version_unsupported",
+        host::HostError::UnsupportedPlatform => "no_adapter",
+        host::HostError::StartupTimeout => "startup_timeout",
+        _ => "host_unavailable",
+    }
+}
+
+fn open_session_error_code(error: OpenSessionError) -> &'static str {
+    match error {
+        OpenSessionError::RunnerUnsupported => "runner_unsupported",
+        OpenSessionError::HostBusy => "host_busy",
+        OpenSessionError::HostGone => "host_gone",
+        OpenSessionError::NotAdmitted => "not_admitted",
+        OpenSessionError::InvalidLaunchPlan => "invalid_launch_plan",
+        OpenSessionError::ProjectRootNotApplied => "project_root_not_applied",
+        OpenSessionError::TransportUnavailable => "transport_unavailable",
+    }
+}
+
 impl Manager {
     /// The model a private OpenCode host runs every prompt with: the model the open
     /// request named, else the `model` of the module's configured provider settings.
@@ -625,6 +651,18 @@ impl Manager {
                 Ok(host) => host,
                 Err(error) => {
                     self.bridge.revoke(&launch);
+                    let host_log_path = match &error {
+                        host::HostError::ReadinessFailed { log_path, .. } => Some(log_path),
+                        _ => None,
+                    };
+                    tracing::warn!(
+                        target: "host",
+                        reason = "private_host_start_failed",
+                        code = host_error_code(&error),
+                        error = %error,
+                        host_log_path = ?host_log_path,
+                        "private host failed to start"
+                    );
                     self.health.host_for(
                         caller,
                         Some(format!("private host startup failed: {error}")),
@@ -817,7 +855,16 @@ impl Manager {
             }
             Err(error) => {
                 self.bridge.revoke(&launch);
+                let host_log_path = host.log_path();
                 let _ = host.shutdown().await;
+                tracing::warn!(
+                    target: "host",
+                    reason = "private_host_reach_failed",
+                    code = open_session_error_code(error),
+                    error = %error,
+                    host_log_path = ?host_log_path,
+                    "private host session could not be reached"
+                );
                 self.health
                     .bridge_for(caller, Some("plugin admission not recorded".into()));
                 Err(if native.is_some() && error == OpenSessionError::HostGone {

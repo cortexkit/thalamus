@@ -9515,8 +9515,39 @@ build_timeout_s = 1800
 id = "harness-fresh-startup-timeout-is-retryable"
 guards = "The preserved manager startup_timeout code remains a retryable transient refusal on fresh admission"
 file = "crates/thalamus-harness-module/src/runner/send.rs"
-old = '''        | "startup_timeout" => Refusal::transient("the private host could not start"),'''
-new = '''        => Refusal::transient("the private host could not start"), // NON-VACUITY BREAK: startup_timeout falls through as a nonretryable custom code'''
+old = '''        "host_unavailable" | "transport_unavailable" | "startup_timeout" => Refusal::new(
+            errors::TRANSIENT,
+            "the private host could not start or be reached",
+            Some(json!({"host_error": error})),
+        ),'''
+new = '''        "host_unavailable" | "transport_unavailable" => Refusal::new(
+            errors::TRANSIENT,
+            "the private host could not start or be reached",
+            Some(json!({"host_error": error})),
+        ), // NON-VACUITY BREAK: startup_timeout falls through as a nonretryable custom code'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_recovery.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::recovery::a_fresh_startup_timeout_is_a_retryable_role_refusal"]
+select = "expected"
+timeout_s = 900
+build_timeout_s = 1800
+
+[[control]]
+id = "harness-host-refusal-detail-is-preserved"
+guards = "Host failure refusals retain the source host code in their detail"
+file = "crates/thalamus-harness-module/src/runner/send.rs"
+old = '''        "host_unavailable" | "transport_unavailable" | "startup_timeout" => Refusal::new(
+            errors::TRANSIENT,
+            "the private host could not start or be reached",
+            Some(json!({"host_error": error})),
+        ),'''
+new = '''        "host_unavailable" | "transport_unavailable" | "startup_timeout" => Refusal::new(
+            errors::TRANSIENT,
+            "the private host could not start or be reached",
+            None, // NON-VACUITY BREAK: drop the original host error code
+        ),'''
 test_file = "crates/thalamus-harness-module/src/runner/tests_recovery.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
