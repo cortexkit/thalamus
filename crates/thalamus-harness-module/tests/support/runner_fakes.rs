@@ -204,6 +204,9 @@ pub struct FakeSession {
     pub native: String,
     pub rows: Vec<String>,
     pub pending_user_rows: Vec<String>,
+    /// Complete user rows whose visible copy still lacks its parts, as OpenCode shows a
+    /// user message between writing it and writing its parts.
+    pub unfinished_user_rows: Vec<String>,
     pub busy: bool,
     pub ended: bool,
     pub deleted: bool,
@@ -235,6 +238,9 @@ pub struct FakeHost {
     /// Leave the next handoff at `handed_to_host`, as a native POST still in flight
     /// leaves it: the prompt is written, its landing not yet confirmed.
     pub hold_next_handoff: Mutex<bool>,
+    /// Show the next delivered user row without its parts until
+    /// [`FakeHost::finish_user_rows`].
+    pub half_write_next_user_row: Mutex<bool>,
     /// The run limits the host enforces: all three, unless a test takes them away.
     pub run_limits: Mutex<RunLimitSupport>,
     pub ceiling: Mutex<Option<cortexkit_role_llm_runner::errors::ContextCeilingDetail>>,
@@ -259,6 +265,7 @@ impl FakeHost {
             defer_next_landing: Mutex::new(false),
             defer_next_user_write: Mutex::new(false),
             hold_next_handoff: Mutex::new(false),
+            half_write_next_user_row: Mutex::new(false),
             run_limits: Mutex::new(RunLimitSupport {
                 no_tools: true,
                 max_output_tokens: true,
@@ -300,6 +307,21 @@ impl FakeHost {
             .unwrap()
             .rows
             .push(row.to_owned());
+    }
+    /// Write the parts of every half-written user row, in place.
+    pub fn finish_user_rows(&self) {
+        let id = self.only();
+        let mut sessions = self.sessions.lock().unwrap();
+        let s = sessions.get_mut(&id).unwrap();
+        for full in std::mem::take(&mut s.unfinished_user_rows) {
+            let mid = serde_json::from_str::<Value>(&full).unwrap()["info"]["id"].clone();
+            let row = s
+                .rows
+                .iter_mut()
+                .find(|r| serde_json::from_str::<Value>(r).unwrap()["info"]["id"] == mid)
+                .unwrap();
+            *row = full;
+        }
     }
     /// End the running turn with an assistant answer, optionally with a tool call.
     pub fn answer(&self, session: &str, text: &str, tool_call: Option<&str>) {
@@ -474,6 +496,14 @@ impl Host for FakeHost {
         if let Some(model) = &s.model {
             row["info"]["agent"] = json!("build");
             row["info"]["model"] = json!({"providerID": model.provider, "modelID": model.id});
+        }
+        if std::mem::take(&mut *self.half_write_next_user_row.lock().unwrap()) {
+            let mut visible = row.clone();
+            visible["parts"] = json!([]);
+            s.unfinished_user_rows.push(row.to_string());
+            s.rows.push(visible.to_string());
+            s.busy = true;
+            return Ok(landed);
         }
         let row = row.to_string();
         if std::mem::take(&mut *self.defer_next_user_write.lock().unwrap()) {

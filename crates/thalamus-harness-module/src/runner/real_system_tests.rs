@@ -198,7 +198,17 @@ async fn real_opencode1_frozen_system_and_fail_closed() {
         .iter()
         .filter_map(system)
         .collect();
-    assert_eq!(texts, [expected.as_str(), expected.as_str()]);
+    // Any lineage change so far re-freezes the host prefix; name what caused it.
+    let changes = super::events::lineage_diagnostics::of(&binding.session_ref().unwrap());
+    eprintln!(
+        "LINEAGE_CHANGES {}",
+        serde_json::to_string(&changes).unwrap()
+    );
+    assert_eq!(
+        texts,
+        [expected.as_str(), expected.as_str()],
+        "lineage changes: {changes:?}"
+    );
     drop(runner);
     manager.reopen_runner_system_store();
     runner = Runner::new(store.clone(), ledger, manager.clone(), None).unwrap();

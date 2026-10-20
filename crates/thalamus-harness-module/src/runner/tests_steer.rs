@@ -282,6 +282,58 @@ async fn a_cold_start_send_answers_active_and_a_retract_cannot_withdraw_it() {
     assert_eq!(reply["delivered"]["ref"], run_id.as_str(), "{reply}");
 }
 
+/// The session's durable events, in order.
+fn events(f: &Fixture) -> Vec<Value> {
+    f.store
+        .with_conn(|c| {
+            let mut statement = c.prepare(
+                "SELECT event FROM harness_runner_event WHERE session_ref=?1 ORDER BY wal_seq, sub_index",
+            )?;
+            let rows = statement
+                .query_map([owner().session_ref().unwrap()], |r| r.get::<_, String>(0))?
+                .map(|e| serde_json::from_str(&e.unwrap()).unwrap())
+                .collect();
+            Ok(rows)
+        })
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_half_written_user_row_is_ingested_only_once_its_parts_are_written() {
+    let f = fixture();
+    // OpenCode has written the user message but not yet its part, and the native POST
+    // has not returned.
+    *f.host.hold_next_handoff.lock().unwrap() = true;
+    *f.host.half_write_next_user_row.lock().unwrap() = true;
+    f.call(&owner(), "session.send", send("Say hello.", "real-1"))
+        .await
+        .unwrap();
+    let page = f.call(&owner(), "session.read", json!({})).await.unwrap();
+    assert_eq!(
+        page["messages"].as_array().map(Vec::len),
+        Some(0),
+        "a user row without its parts was taken into the transcript: {page}"
+    );
+    f.host.finish_user_rows();
+    let page = f.call(&owner(), "session.read", json!({})).await.unwrap();
+    assert_eq!(page["messages"].as_array().map(Vec::len), Some(1), "{page}");
+    assert_eq!(
+        page["messages"][0]["message"]["parts"][0]["text"], "Say hello.",
+        "{page}"
+    );
+    // The row was first seen complete: one message event, and the lineage never moved.
+    let events = events(&f);
+    assert_eq!(
+        events.iter().filter(|e| e["event"] == "message").count(),
+        1,
+        "{events:?}"
+    );
+    assert!(
+        events.iter().all(|e| e["event"] != "lineage_changed"),
+        "{events:?}"
+    );
+}
+
 #[tokio::test]
 async fn unknown_start_is_confirmed_from_byte_identical_host_history() {
     let f = fixture();

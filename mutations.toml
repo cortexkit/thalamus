@@ -9978,8 +9978,8 @@ build_timeout_s = 1800
 id = "llm-runner030-read-finished-only"
 guards = "Streaming assistant messages cannot escape through stable session.read entries."
 file = "crates/thalamus-harness-module/src/runner/events.rs"
-old = '.take_while(|r| r.role != "assistant" || r.completed)'
-new = '.take_while(|_| true) /* NON-VACUITY BREAK */'
+old = '                    "assistant" => r.completed,'
+new = '                    "assistant" => true, /* NON-VACUITY BREAK */'
 test_file = "crates/thalamus-harness-module/src/runner/tests_030.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
@@ -10955,6 +10955,21 @@ runner = "cargo"
 package = "thalamus-harness-module"
 target = "--lib"
 expect_red = ["runner::tests::run_limits::a_limit_the_host_cannot_enforce_is_refused_by_name_and_never_run", "runner::tests::run_limits::a_session_that_froze_limits_runs_nothing_once_they_cannot_be_enforced"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "llm-runner-half-written-user-row-held"
+guards = "A user row OpenCode is still writing (its message stored, its parts not yet) is not taken into the transcript; its first-seen bytes are the complete row."
+file = "crates/thalamus-harness-module/src/runner/events.rs"
+old = """                    "user" => user_row_complete(r, rows, &receipts, &host.native_id.0, state),"""
+new = """                    "user" => true, // NON-VACUITY BREAK: take user rows as soon as they appear"""
+test_file = "crates/thalamus-harness-module/src/runner/tests_steer.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::steer_races::a_half_written_user_row_is_ingested_only_once_its_parts_are_written"]
 select = "expected"
 timeout_s = 600
 build_timeout_s = 1800

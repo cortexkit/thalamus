@@ -48,6 +48,120 @@ fn history_confirms(receipt: &Receipt, native_id: &str, rows: &[Row]) -> bool {
     })
 }
 
+/// Whether a user row is completely written, so its first-seen bytes are final.
+///
+/// OpenCode 1.18.35 writes a user message as two kinds of record: the message first,
+/// then each part (`createUserMessage`, packages/opencode/src/session/prompt.ts:1046-1047,
+/// each a separate `MessageUpdated` / `PartUpdated` event, session/session.ts:629-643).
+/// A history read between them returns the message with none or only some of its parts,
+/// and user rows carry no completion time. A row is taken as complete when:
+/// - the runner delivered it, and it holds exactly the delivered part, byte for byte
+///   (the same check that confirms a landing);
+/// - an assistant row answers it: OpenCode writes the parts before its loop starts the
+///   step that answers them;
+/// - or it is not the runner's, has parts, and the host is idle, so nothing is still
+///   writing it.
+fn user_row_complete(
+    row: &Row,
+    rows: &[Row],
+    receipts: &BTreeMap<String, Receipt>,
+    native_id: &str,
+    state: host::HostState,
+) -> bool {
+    if rows
+        .iter()
+        .any(|r| r.role == "assistant" && r.parent.as_deref() == Some(row.id.as_str()))
+    {
+        return true;
+    }
+    if let Some(receipt) = receipts.get(&row.id) {
+        return history_confirms(receipt, native_id, std::slice::from_ref(row));
+    }
+    let value: Value = serde_json::from_str(row.raw.get()).unwrap_or(Value::Null);
+    state == host::HostState::Idle && value["parts"].as_array().is_some_and(|p| !p.is_empty())
+}
+
+/// Test-only record of what made the runner start a new lineage: the first stored row
+/// that no longer matches the host, with its first-seen and current bytes summarised.
+#[cfg(test)]
+pub(crate) mod lineage_diagnostics {
+    use super::*;
+    use sha2::Digest;
+    use std::sync::Mutex;
+
+    static CHANGES: Mutex<Vec<(String, Value)>> = Mutex::new(Vec::new());
+
+    fn summary(value: &Value) -> Value {
+        let text = value.to_string();
+        json!({
+            "len": text.len(),
+            "sha256": format!("{:x}", sha2::Sha256::digest(text.as_bytes())),
+            "parts": value["parts"].as_array().map(Vec::len),
+        })
+    }
+
+    /// The JSON paths (keys, and part indexes) whose values differ between two rows.
+    fn differing(old: &Value, new: &Value, path: String, out: &mut Vec<String>) {
+        match (old, new) {
+            (Value::Object(a), Value::Object(b)) => {
+                let keys: BTreeSet<&String> = a.keys().chain(b.keys()).collect();
+                for key in keys {
+                    let (x, y) = (
+                        a.get(key).unwrap_or(&Value::Null),
+                        b.get(key).unwrap_or(&Value::Null),
+                    );
+                    if x != y {
+                        differing(x, y, format!("{path}.{key}"), out);
+                    }
+                }
+            }
+            (Value::Array(a), Value::Array(b)) if a.len() == b.len() => {
+                for (i, (x, y)) in a.iter().zip(b).enumerate() {
+                    if x != y {
+                        differing(x, y, format!("{path}[{i}]"), out);
+                    }
+                }
+            }
+            _ => out.push(path),
+        }
+    }
+
+    pub(crate) fn record(session_ref: &str, stored: &[Value], finished: &[&Row]) {
+        for (index, old) in stored.iter().enumerate() {
+            let new = finished
+                .get(index)
+                .map(|row| serde_json::from_str::<Value>(row.raw.get()).unwrap_or(Value::Null));
+            let Some(new) = new else {
+                CHANGES.lock().unwrap().push((
+                    session_ref.to_owned(),
+                    json!({"index": index, "mid": old["info"]["id"], "first_seen": summary(old), "current": null}),
+                ));
+                return;
+            };
+            if old["info"]["id"] != new["info"]["id"] || old["parts"] != new["parts"] {
+                let mut keys = Vec::new();
+                differing(old, &new, String::new(), &mut keys);
+                CHANGES.lock().unwrap().push((
+                    session_ref.to_owned(),
+                    json!({"index": index, "mid": old["info"]["id"], "current_mid": new["info"]["id"], "role": old["info"]["role"], "first_seen": summary(old), "current": summary(&new), "differing": keys}),
+                ));
+                return;
+            }
+        }
+    }
+
+    /// Every lineage change recorded for `session_ref`.
+    pub(crate) fn of(session_ref: &str) -> Vec<Value> {
+        CHANGES
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(s, _)| s == session_ref)
+            .map(|(_, v)| v.clone())
+            .collect()
+    }
+}
+
 /// One open `session.subscribe`: the session it follows, the last event it served, and
 /// the session's change signal.
 #[derive(Clone, Debug)]
@@ -452,12 +566,27 @@ impl Runner {
             if session.history.is_empty() {
                 session.observed_rows = 0;
             }
+            // The receipts of this lineage's deliveries, by the host message id each
+            // was written under, to tell when a delivered user row is complete.
+            let receipts: BTreeMap<String, Receipt> = {
+                let ledger = self.ledger.lock().map_err(|_| "ledger mutex poisoned")?;
+                sends
+                    .iter()
+                    .filter(|s| s.lineage == session.lineage)
+                    .filter_map(|s| ledger.record(&DeliveryId(s.delivery_id.clone())).ok()?)
+                    .filter_map(|r| Some((r.host_metadata.as_ref()?.message_id.0.clone(), r)))
+                    .collect()
+            };
             // OpenCode's native compaction records are host bookkeeping the runner
             // writes; they are never transcript entries.
             let finished: Vec<_> = rows
                 .iter()
                 .filter(|r| !r.summary && !r.marker)
-                .take_while(|r| r.role != "assistant" || r.completed)
+                .take_while(|r| match r.role.as_str() {
+                    "assistant" => r.completed,
+                    "user" => user_row_complete(r, rows, &receipts, &host.native_id.0, state),
+                    _ => true,
+                })
                 .collect();
             // The history holds the host's finished rows in order, with the runner's own
             // entries for sends delivered with a tool result between them; only the
@@ -476,6 +605,10 @@ impl Runner {
                 old["info"]["id"] != new["info"]["id"] || old["parts"] != new["parts"]
             });
             let host_rows = if changed { 0 } else { stored.len() };
+            #[cfg(test)]
+            if changed {
+                lineage_diagnostics::record(session_ref, &stored, &finished);
+            }
             if changed {
                 // An edit or revert that reaches the model starts a new lineage;
                 // already returned bytes must never change under an old cursor.

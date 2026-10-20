@@ -275,7 +275,9 @@ async fn request_and_reply_vectors_are_pinned() {
     assert_eq!(page, PINNED_PAGE, "the page bytes changed");
     // A row the runner did not write (a person's own turn), in key order, spacing and
     // number spelling no JSON re-encoder keeps: it comes back byte for byte, with no run.
-    let raw = r#"{ "parts": [], "info": {"sessionID": "ses_fake1", "role": "user", "id": "msg_9999", "time": {"created": 1.50e3}} }"#;
+    // It has its part: a user row with none may be one OpenCode is still writing, and is
+    // not taken until it is answered or has parts at idle.
+    let raw = r#"{ "parts": [{"type": "text", "text": "mine"}], "info": {"sessionID": "ses_fake1", "role": "user", "id": "msg_9999", "time": {"created": 1.50e3}} }"#;
     s.host.push_raw(raw);
     let typed = s
         .runner

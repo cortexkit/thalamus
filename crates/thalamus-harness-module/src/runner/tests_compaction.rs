@@ -374,9 +374,11 @@ async fn an_unreadable_stored_entry_refuses_reads_and_steps_instead_of_standing_
         h.f.call(&owner(), "session.send", send("second", "second"))
             .await
             .unwrap();
-    // A stored entry with no message id: tags, notices and views are keyed on it.
+    // A stored entry with no message id: tags, notices and views are keyed on it. It is
+    // a finished assistant row, so it is taken at once; a user row the runner did not
+    // deliver waits until it is answered or the host is idle.
     h.f.host.push_raw(
-        r#"{"info":{"role":"user","time":{"created":99}},"parts":[{"type":"text","text":"no id"}]}"#,
+        r#"{"info":{"role":"assistant","time":{"created":99,"completed":99}},"parts":[{"type":"text","text":"no id"}]}"#,
     );
     let error =
         h.f.call(&owner(), "session.read", json!({}))

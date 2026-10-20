@@ -93,6 +93,12 @@ gets `transient`.
   merely queued prompt with no native handoff is not joinable.
 - **Restarts.** After a module restart, the next operation relaunches the session's host
   on the same native OpenCode session.
+- **User rows.** OpenCode 1 stores a user message before its parts, and a user row
+  carries no completion time, so the runner takes a user row into the transcript only
+  once it is complete: a row the runner delivered when it holds exactly the delivered
+  part, byte for byte; any row once an assistant row answers it; another row once it
+  has parts and the host is idle. A read never serves a user row's first-seen bytes
+  before its parts are written.
 - **Starting sends.** A send that starts its own run answers `active` with its `run_id`
   as soon as the host has the prompt, before the landing is confirmed; `delivered` stays
   absent until the receipt confirms it. Only a send still waiting in the module behind
