@@ -496,7 +496,8 @@ impl Runner {
         }
         let rows = self.rows(&session).await?;
         let attribution = attribute(&rows, &self.delivered_messages(&session_ref, &session)?);
-        // The same computation as `run.result`'s, so both answer the same usage.
+        // `run.result` builds its usage with this same `run_usage` call over the same rows,
+        // so a run's status and its result always report identical token counts.
         status = status.with_usage(super::usage::run_usage(&rows, &attribution, &run.run_id));
         let mut value = serde_json::to_value(status).expect("run status is JSON");
         if run.terminal() {
