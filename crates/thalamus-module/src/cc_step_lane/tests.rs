@@ -114,10 +114,15 @@ impl Transport for FakeMc {
             "view.get" => {
                 json!({"answer":"view","view":self.views.lock().unwrap().get(&p["view_version"].as_u64().unwrap()).unwrap()})
             }
-            "compaction.ride" => match self.ride.lock().unwrap().take() {
-                Some(view) => json!({"answer":"view","view":view}),
-                None => json!({"answer":"nothing"}),
-            },
+            "compaction.ride" => {
+                // A real ride is a round trip to the provider and is never answered on
+                // its first poll. Yield once so the caller sees it pending, as it would.
+                tokio::task::yield_now().await;
+                match self.ride.lock().unwrap().take() {
+                    Some(view) => json!({"answer":"view","view":view}),
+                    None => json!({"answer":"nothing"}),
+                }
+            }
             method => panic!("retired or unknown role operation {method}"),
         };
         Ok(serde_json::to_vec(&value).unwrap())
@@ -823,4 +828,81 @@ async fn missed_view_ready_costs_only_a_ceiling_ride_not_unmanaged_forwarding() 
         .unwrap()
         .iter()
         .any(|op| op["method"] == "compaction.ride"));
+}
+
+/// `Notify` stores one permit for a notification nobody was waiting on, so a
+/// view_ready intake that happened between turns leaves a wake behind. A ride
+/// must not take that stale wake as "a view arrived" and drop itself: here no
+/// view arrives on the bus, so only the ride can supply one.
+#[tokio::test]
+async fn stale_ready_wake_does_not_cancel_a_ceiling_ride() {
+    let rig = rig().await;
+    *rig.mc.ceiling.lock().unwrap() = Some(json!({"at_share":0.9,"wait_ms":100}));
+    let messages=serde_json::to_string(&json!([{"role":"user","content":"history ".repeat(10000)},{"role":"assistant","content":"hi"},{"role":"user","content":"next"}])).unwrap();
+    assert!(rig.turn(&messages).await.starts_with("HTTP/1.1 200"));
+    let view = rig.fold(1).await;
+    *rig.mc.ride.lock().unwrap() = Some(view);
+    let counted = thalamus_core::counted_request_bytes(&rig.provider.bodies.lock().unwrap()[0]);
+    rig.usage.record_with_counted_bytes(
+        "step-session",
+        thalamus_core::TransformUsage {
+            current_total_input_tokens: 1000,
+            context_limit_tokens: 200000,
+        },
+        2,
+        999,
+        true,
+        Some(counted),
+    );
+    // An earlier intake's wake, with no turn waiting for it.
+    rig.runtime().await.ready.notify_one();
+    let mut input = completion_tests::input();
+    input.body = body(&messages);
+    input.wire_message_count = 3;
+    input.geometry.usable_hard = 100;
+    let result = super::turn::apply(&rig.inner, &input).await;
+    let thalamus_core::TransformOutcome::Rewritten(bytes) = &result.outcome else {
+        panic!("{:?}", result.outcome)
+    };
+    assert!(String::from_utf8_lossy(bytes).contains("compact head"));
+    assert_eq!(
+        rig.runtime()
+            .await
+            .session
+            .applied_view()
+            .unwrap()
+            .view_version,
+        1
+    );
+}
+
+/// The same stale wake must not drop a model-change ride either.
+#[tokio::test]
+async fn stale_ready_wake_does_not_cancel_a_model_change_ride() {
+    let rig = rig().await;
+    assert!(rig.turn(HELLO_NEXT).await.starts_with("HTTP/1.1 200"));
+    let view = rig.fold(1).await;
+    *rig.mc.ride.lock().unwrap() = Some(view);
+    rig.runtime().await.ready.notify_one();
+    let mut input = completion_tests::input();
+    input.body = String::from_utf8(body(HELLO_NEXT))
+        .unwrap()
+        .replace("claude-sonnet-5", "claude-haiku-4-5")
+        .into_bytes();
+    input.wire_message_count = 3;
+    let result = super::turn::apply(&rig.inner, &input).await;
+    let thalamus_core::TransformOutcome::Rewritten(bytes) = &result.outcome else {
+        panic!("{:?}", result.outcome)
+    };
+    assert!(rig
+        .mc
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|op| op["method"] == "compaction.ride"));
+    assert!(
+        String::from_utf8_lossy(bytes).contains("compact head"),
+        "the ride's view must be applied to the request that rode"
+    );
 }

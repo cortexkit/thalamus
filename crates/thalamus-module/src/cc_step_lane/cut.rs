@@ -218,7 +218,14 @@ async fn try_cut(
         return Err("hook_deadline".into());
     }
     let ride = RideRequest::new(&runtime.reference, RideCause::Ceiling, wait);
-    let response = tokio::select! {biased; result=RideCall::call(runtime.provider.as_ref(),ride)=>Some(result),_=runtime.ready.notified()=>None,_=tokio::time::sleep_until(deadline)=>None};
+    let response = tokio::select! {
+        biased;
+        ended = turn::ride_until_delivered(&runtime, RideCall::call(runtime.provider.as_ref(), ride)) => match ended {
+            turn::RideEnd::Answered(result) => Some(result),
+            turn::RideEnd::Delivered => None,
+        },
+        _ = tokio::time::sleep_until(deadline) => None,
+    };
     let unavailable = matches!(response, Some(Err(_)));
     if let Some(Ok(contract::ride::RideAnswer::View { view })) = response {
         runtime

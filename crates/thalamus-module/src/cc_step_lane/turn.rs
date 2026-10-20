@@ -527,6 +527,40 @@ fn provider_context(
 /// The contract hashes the native message, not its read-entry envelope or tags.
 /// Use the read surface's first-admitted body builder so notices cannot drift from
 /// the bytes a compaction provider reads, including cache stripping and JSON numbers.
+/// How a ride ended: the provider answered it, or a view_ready intake staged a
+/// newer view while it was running.
+pub(crate) enum RideEnd<T> {
+    Answered(T),
+    Delivered,
+}
+
+/// Await a ride, ending it early only when a view_ready intake staged a view newer
+/// than the one staged when the ride began.
+///
+/// `RuntimeSession::ready` is a `Notify`, which keeps one permit for a notification
+/// no task was waiting on, so a wake can be left over from an intake before this
+/// ride started. Each wake is checked against the staged view version; a stale one
+/// is consumed and the ride keeps running, so it never drops a ride the provider is
+/// still answering.
+pub(crate) async fn ride_until_delivered<T>(
+    runtime: &RuntimeSession,
+    ride: impl std::future::Future<Output = T>,
+) -> RideEnd<T> {
+    let staged = runtime.session.pending_version();
+    tokio::pin!(ride);
+    loop {
+        tokio::select! {
+            biased;
+            answer = &mut ride => return RideEnd::Answered(answer),
+            _ = runtime.ready.notified() => {
+                if runtime.session.pending_version() > staged {
+                    return RideEnd::Delivered;
+                }
+            }
+        }
+    }
+}
+
 pub(crate) fn notice_message(source: &SourceMessage) -> Result<Value, async_compaction::Error> {
     crate::runner_read::message_value(source, "", source.ordinal)
         .map_err(|_| async_compaction::Error("immutable read message unavailable".into()))
@@ -926,12 +960,28 @@ async fn run(
         if let Ok(thalamus_runner_core::compaction::rides::Action::Ride(request)) =
             machine.rewrite_with_budget(&clock, cause, wait)
         {
-            let view = tokio::select! { biased; view=machine.ride(&clock,runtime.provider.as_ref(),request)=>view, _=runtime.ready.notified()=>None };
-            tracing::info!(
-                cause = %label,
-                view_version = ?view.as_ref().map(|view| view.view_version),
-                "rewrite ride finished"
-            );
+            let ended = ride_until_delivered(
+                runtime,
+                machine.ride(&clock, runtime.provider.as_ref(), request),
+            )
+            .await;
+            let view = match ended {
+                RideEnd::Answered(view) => {
+                    tracing::info!(
+                        cause = %label,
+                        view_version = ?view.as_ref().map(|view| view.view_version),
+                        "rewrite ride answered"
+                    );
+                    view
+                }
+                RideEnd::Delivered => {
+                    tracing::info!(
+                        cause = %label,
+                        "rewrite ride ended by a view delivered over the bus"
+                    );
+                    None
+                }
+            };
             if let Some(view) = view {
                 runtime.session.intake(
                     &contract::notice::ViewReady::for_view(&view),
@@ -972,7 +1022,24 @@ async fn run(
     if let Action::Ride(request) = initial {
         let already = machine.poll(&clock, estimate, input.geometry.usable_hard, version);
         if already != Action::Send {
-            let view = tokio::select! { biased; view=machine.ride(&clock,runtime.provider.as_ref(),request)=>view, _=runtime.ready.notified()=>None };
+            let ended = ride_until_delivered(
+                runtime,
+                machine.ride(&clock, runtime.provider.as_ref(), request),
+            )
+            .await;
+            let view = match ended {
+                RideEnd::Answered(view) => {
+                    tracing::info!(
+                        view_version = ?view.as_ref().map(|view| view.view_version),
+                        "ceiling ride answered"
+                    );
+                    view
+                }
+                RideEnd::Delivered => {
+                    tracing::info!("ceiling ride ended by a view delivered over the bus");
+                    None
+                }
+            };
             if let Some(view) = view {
                 runtime.session.intake(
                     &contract::notice::ViewReady::for_view(&view),

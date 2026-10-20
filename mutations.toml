@@ -8829,3 +8829,18 @@ expect_red = ["mid::store::tests::resumed_old_request_re_resolves_before_atomic_
 select = "expected"
 timeout_s = 600
 build_timeout_s = 1800
+
+[[control]]
+id = "cc-async-stale-ready-wake-keeps-the-ride"
+guards = "A wake left in the ready Notify by an earlier view_ready intake does not drop a ride; only a newly staged view ends it early."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = 'if runtime.session.pending_version() > staged {'
+new = 'if true || runtime.session.pending_version() > staged { /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::stale_ready_wake_does_not_cancel_a_ceiling_ride", "cc_step_lane::tests::stale_ready_wake_does_not_cancel_a_model_change_ride"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
