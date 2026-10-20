@@ -24,6 +24,7 @@ pub struct StepStats {
     missing_tools: AtomicU64,
     native_cuts: AtomicU64,
     native_declines: AtomicU64,
+    last_setup_refusal: Mutex<Option<crate::async_compaction::SetupRefusal>>,
 }
 impl StepStats {
     pub(super) fn native_cut(&self, applied: bool) {
@@ -67,6 +68,15 @@ impl StepStats {
             }
         }
     }
+    /// The typed refusal from the most recent turn's Setup attempt, cleared by a
+    /// turn whose Setup was not refused, so status names why the last turn
+    /// could not set up without parsing the provider's reason text.
+    pub(super) fn setup_refusal(&self, refusal: Option<crate::async_compaction::SetupRefusal>) {
+        *self
+            .last_setup_refusal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = refusal;
+    }
     pub(super) fn missing_tools(&self, count: usize) {
         if count > 0 {
             self.missing_tool_turns.fetch_add(1, Ordering::Relaxed);
@@ -82,6 +92,6 @@ pub(crate) fn snapshot(mids: &MidStore, stats: &StepStats) -> Result<Value, Stri
         rows.collect::<Result<Vec<_>,_>>()
     }).map_err(|e|e.to_string())?;
     Ok(
-        json!({"contract":"async_compaction/v1","lineages":lineages,"diagnostic_scope":"current_boot","completions":stats.completions.lock().unwrap_or_else(|e|e.into_inner()).clone(),"view_refused_by_reason":stats.view_refused.lock().unwrap_or_else(|e|e.into_inner()).clone(),"native_cuts_applied":stats.native_cuts.load(Ordering::Relaxed),"native_cuts_declined":stats.native_declines.load(Ordering::Relaxed),"catalog_tool_missing_turns":stats.missing_tool_turns.load(Ordering::Relaxed),"catalog_tool_missing_total":stats.missing_tools.load(Ordering::Relaxed)}),
+        json!({"contract":"async_compaction/v1","lineages":lineages,"diagnostic_scope":"current_boot","completions":stats.completions.lock().unwrap_or_else(|e|e.into_inner()).clone(),"view_refused_by_reason":stats.view_refused.lock().unwrap_or_else(|e|e.into_inner()).clone(),"native_cuts_applied":stats.native_cuts.load(Ordering::Relaxed),"native_cuts_declined":stats.native_declines.load(Ordering::Relaxed),"catalog_tool_missing_turns":stats.missing_tool_turns.load(Ordering::Relaxed),"catalog_tool_missing_total":stats.missing_tools.load(Ordering::Relaxed),"last_setup_refusal":*stats.last_setup_refusal.lock().unwrap_or_else(|e|e.into_inner())}),
     )
 }

@@ -871,10 +871,13 @@ async fn run(
     });
     setup.context_window = Some(input.geometry.usable_hard);
     setup.output_limit = original["max_tokens"].as_u64();
-    runtime
+    let setup_outcome = runtime
         .session
         .setup(runtime.provider.as_ref(), &setup, lane.budgets.attach)
-        .await?;
+        .await;
+    lane.step_stats
+        .setup_refusal(runtime.session.last_setup_refusal());
+    setup_outcome?;
     if !side && !truncated {
         let envelope = thalamus_core::replace_messages_array(&input.body, &[])
             .map_err(|e| unavailable(e.to_string()))?;

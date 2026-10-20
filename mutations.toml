@@ -8844,3 +8844,19 @@ expect_red = ["cc_step_lane::tests::stale_ready_wake_does_not_cancel_a_ceiling_r
 select = "expected"
 timeout_s = 600
 build_timeout_s = 1800
+
+[[control]]
+id = "cc-async-status-names-the-setup-refusal"
+guards = "Status reports the last turn's Setup refusal by its typed code and provider code, so a caller can wait out only the provider's not-ready refusal."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = '''    lane.step_stats
+        .setup_refusal(runtime.session.last_setup_refusal());'''
+new = '''    let _ = runtime.session.last_setup_refusal(); /* NON-VACUITY BREAK */'''
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::status_reports_the_last_setup_refusal_by_its_typed_codes"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800

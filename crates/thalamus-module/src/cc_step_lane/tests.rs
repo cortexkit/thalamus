@@ -23,6 +23,8 @@ const HELLO_NEXT: &str = r#"[{"role":"user","content":"hello"},{"role":"assistan
 struct FakeMc {
     down: AtomicBool,
     bad_echo: AtomicBool,
+    /// When set, Setup is refused with this `(code, provider_code)`.
+    setup_refusal: Mutex<Option<(String, Option<String>)>>,
     calls: Mutex<Vec<Value>>,
     views: Mutex<BTreeMap<u64, CompactionView>>,
     ride: Mutex<Option<CompactionView>>,
@@ -105,6 +107,13 @@ impl Transport for FakeMc {
                 json!({"content":[{"type":"text","text":"queued"}],"isError":false})
             }
             "compaction.setup" => {
+                if let Some((code, provider_code)) = self.setup_refusal.lock().unwrap().clone() {
+                    let mut refusal = json!({"answer":"refuse","request_id":p["request_id"],"code":code,"reason":"refused by the fake provider"});
+                    if let Some(provider_code) = provider_code {
+                        refusal["provider_code"] = json!(provider_code);
+                    }
+                    return Ok(serde_json::to_vec(&refusal).unwrap());
+                }
                 let mut value = json!({"answer":"ready","request_id":p["request_id"],"serializer_profile":if self.bad_echo.load(Ordering::SeqCst){"wrong"}else{"anthropic-messages"},"initial":{"compaction_id":"head","version":1,"range":{"from":0,"to":0},"replacement":[]}});
                 if let Some(ceiling) = self.ceiling.lock().unwrap().clone() {
                     value["ceiling"] = ceiling;
@@ -905,4 +914,26 @@ async fn stale_ready_wake_does_not_cancel_a_model_change_ride() {
         String::from_utf8_lossy(bytes).contains("compact head"),
         "the ride's view must be applied to the request that rode"
     );
+}
+
+/// Status names the last turn's Setup refusal by its typed codes, so a caller
+/// waiting out a provider that is still starting can tell that refusal from any
+/// other without parsing the provider's reason text. A turn whose Setup is not
+/// refused clears it.
+#[tokio::test]
+async fn status_reports_the_last_setup_refusal_by_its_typed_codes() {
+    let rig = rig().await;
+    *rig.mc.setup_refusal.lock().unwrap() =
+        Some(("provider_busy".into(), Some("bus_not_ready".into())));
+    let refused = rig.turn(HELLO).await;
+    assert!(refused.starts_with("HTTP/1.1 503"), "{refused}");
+    let status = super::status::snapshot(&rig.mids, &rig.inner.step_stats).unwrap();
+    assert_eq!(
+        status["last_setup_refusal"],
+        json!({"code": "provider_busy", "provider_code": "bus_not_ready"})
+    );
+    *rig.mc.setup_refusal.lock().unwrap() = None;
+    assert!(rig.turn(HELLO).await.starts_with("HTTP/1.1 200"));
+    let status = super::status::snapshot(&rig.mids, &rig.inner.step_stats).unwrap();
+    assert!(status["last_setup_refusal"].is_null(), "{status}");
 }

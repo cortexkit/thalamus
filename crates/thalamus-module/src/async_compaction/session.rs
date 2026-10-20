@@ -75,6 +75,16 @@ pub struct Session {
     engine: Engine,
     tags: TagLedger,
     setup_lock: tokio::sync::Mutex<()>,
+    last_setup_refusal: std::sync::Mutex<Option<SetupRefusal>>,
+}
+
+/// The typed fields of a provider's Setup refusal: the contract's code and the
+/// provider's own code, when it sends one (Magic Context says `bus_not_ready`
+/// while its compaction bus is still connecting).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct SetupRefusal {
+    pub code: String,
+    pub provider_code: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -259,6 +269,14 @@ impl Session {
     }
     pub fn applied_view(&self) -> Option<Arc<CompactionView>> {
         self.engine.applied_view()
+    }
+    /// The refusal from this session's most recent Setup attempt, or `None` when
+    /// that attempt was not refused (or no attempt was needed).
+    pub fn last_setup_refusal(&self) -> Option<SetupRefusal> {
+        self.last_setup_refusal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
     pub fn pending_version(&self) -> Option<u64> {
         self.engine.pending_version()
@@ -466,6 +484,7 @@ impl Session {
             engine,
             tags,
             setup_lock: tokio::sync::Mutex::new(()),
+            last_setup_refusal: std::sync::Mutex::new(None),
         })
     }
 
@@ -478,6 +497,10 @@ impl Session {
         budget: Duration,
     ) -> Result<SetupAnswer, Error> {
         let _setup = self.setup_lock.lock().await;
+        *self
+            .last_setup_refusal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         if let Some(answer) = self.recorded_setup()? {
             return Ok(answer);
         }
@@ -505,9 +528,22 @@ impl Session {
             initial, ceiling, ..
         } = &answer
         else {
-            let SetupAnswer::Refuse { code, reason, .. } = &answer else {
+            let SetupAnswer::Refuse {
+                code,
+                reason,
+                provider_code,
+                ..
+            } = &answer
+            else {
                 unreachable!()
             };
+            *self
+                .last_setup_refusal
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(SetupRefusal {
+                code: code.as_str().to_string(),
+                provider_code: provider_code.clone(),
+            });
             return Err(Error(format!("{}: {reason}", code.as_str())));
         };
         super::check_setup_echo(&serde_json::from_slice(&wire).map_err(|e| Error(e.to_string()))?)?;
