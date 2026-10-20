@@ -192,6 +192,30 @@ early-return pass. The live test fails when any kit case fails or no named real 
 occurred. A failed run keeps its private scratch root (daemon, module and OpenCode
 logs, stores) under `.scratch/run-*` and prints its path.
 
+## Scripted compaction and model-input capture
+
+For the kit's compaction cases the rig runs a scripted compaction provider: the
+`conformance-compaction` module (`src/provider.rs`) answers `role.describe`, and
+answers `compaction.setup` from the case's `install_compaction_setup` script, held in
+the test process (`tests/support/model.rs`); `Unavailable` fails the call without an
+answer. Every Setup call's `request_id` is recorded there, outside the runner. A
+session with a scripted provider has its plan name it, and its model answers are held
+until `release_compaction_model`.
+
+`compaction_observation.model_inputs` comes from the runner itself: with the
+test-only `runner-crash-hooks` feature, each compacted model step records the
+model-view entries it rendered (`src/compaction/model_capture.rs` in the module),
+each with the ordinal and message id, or the Setup CompactionMessage and range, it
+was rendered from, into `crash/runner-model-inputs.jsonl`. It is what the runner sent
+to OpenCode, not the bytes the provider received; a step under an applied view is not
+recorded, since a 0.3.1 view's replacements name no CompactionMessage. A build
+without the feature contains none of this code (`tests/runner_crash_hooks.rs`).
+
+Run on 2026-10-20 with daemon 481b9d4a and stock OpenCode 1.18.35 (kit 0.7.1):
+**54 PASS, 5 FAIL, 43 SKIP, 7 N/A**. All seven tags cases and
+`compaction_unavailable_distinct_from_refuse` pass. The five failures are the ones
+listed under Status and checks below.
+
 ## Live compaction run (Magic Context)
 
 `live_compaction_with_magic_context` (`tests/compaction_live.rs`, opt-in, Mac only) runs

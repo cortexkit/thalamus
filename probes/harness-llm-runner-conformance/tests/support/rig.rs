@@ -112,6 +112,44 @@ pub struct Subject {
     provider: PathBuf,
     opencode: PathBuf,
     repo: PathBuf,
+    /// The state root of the instance last started, where the runner's test-only
+    /// model-input capture writes.
+    root: Mutex<Option<PathBuf>>,
+}
+
+/// The scripted compaction provider module the plans of compaction cases name.
+const COMPACTION_PROVIDER: &str = "conformance-compaction";
+
+/// The kit's scripted Setup answer as compaction-provider/v1 JSON, its replacement
+/// texts translated to OpenCode user messages; `None` fails the call.
+fn setup_answer(setup: &cortexkit_role_llm_runner_conformance::CompactionSetup) -> Option<Value> {
+    use cortexkit_role_llm_runner_conformance::CompactionSetup;
+    match setup {
+        CompactionSetup::Unavailable => None,
+        CompactionSetup::Ready(message) => Some(json!({
+            "answer": "ready",
+            "initial": {
+                "compaction_id": message.compaction_id,
+                "version": message.version,
+                "range": {"from": message.from, "to": message.to},
+                "replacement": message.replacement.iter().map(|text| json!({
+                    "info": {"role": "user"},
+                    "parts": [{"type": "text", "text": text}]
+                })).collect::<Vec<_>>()
+            }
+        })),
+        CompactionSetup::Refuse {
+            code,
+            reason,
+            provider_code,
+        } => {
+            let mut answer = json!({"answer": "refuse", "code": code.as_str(), "reason": reason});
+            if let Some(provider_code) = provider_code {
+                answer["provider_code"] = json!(provider_code);
+            }
+            Some(answer)
+        }
+    }
 }
 impl Subject {
     pub fn new() -> Self {
@@ -169,6 +207,7 @@ impl Subject {
             provider,
             opencode,
             repo,
+            root: Mutex::new(None),
         }
     }
     fn model(&self, session: &str) -> String {
@@ -180,6 +219,7 @@ impl Subject {
     }
     async fn launch(&self, root: &Path) -> Result<Instance, HarnessError> {
         private_dir(root)?;
+        *self.root.lock().unwrap() = Some(root.to_path_buf());
         for name in [
             "home",
             "config",
@@ -218,6 +258,7 @@ impl Subject {
                 "conformance-stranger":{"program":self.provider,"reserved":true,"args":[],"env":owner_env("conformance-stranger")},
                 "conformance-sender":{"program":self.provider,"reserved":true,"args":[],"env":owner_env("conformance-sender")},
                 "conformance-tools":{"program":self.provider,"reserved":true,"args":[],"env":{"CONFORMANCE_MODEL_ADDRESS":self.model.address,"CONFORMANCE_WIRE_LOG":root.join("provider-wire.jsonl")}},
+                "conformance-compaction":{"program":self.provider,"reserved":true,"args":[],"env":{"CONFORMANCE_MODEL_ADDRESS":self.model.address}},
                 "thalamus-harness":{"program":self.harness,"reserved":true,"args":[],"env":{"THALAMUS_HARNESS_CONFIG":harness_config,"THALAMUS_RUNNER_CRASH_DIR":root.join("crash")}}
             }}),
         )?;
@@ -406,10 +447,121 @@ impl LlmRunnerSubject for Subject {
     }
     fn send_fields(&self, session: &str, first: bool) -> Map<String, Value> {
         if first {
-            json!({"model":{"provider":"conformance","model":self.model(session)},"plan":self.plan()}).as_object().unwrap().clone()
+            let mut plan = self.plan();
+            // A session the case gave a scripted compaction provider names it.
+            if self
+                .model
+                .shared
+                .0
+                .lock()
+                .unwrap()
+                .compaction
+                .contains_key(session)
+            {
+                plan["compaction_item"] = json!({"provider": COMPACTION_PROVIDER});
+            }
+            json!({"model":{"provider":"conformance","model":self.model(session)},"plan":plan})
+                .as_object()
+                .unwrap()
+                .clone()
         } else {
             Map::new()
         }
+    }
+    async fn install_compaction_setup(
+        &self,
+        session: &str,
+        setup: cortexkit_role_llm_runner_conformance::CompactionSetup,
+    ) -> Result<(), HarnessError> {
+        let mut state = self.model.shared.0.lock().unwrap();
+        state
+            .compaction
+            .entry(session.to_owned())
+            .or_default()
+            .answer = setup_answer(&setup);
+        Ok(())
+    }
+    async fn release_compaction_model(&self, session: &str) -> Result<(), HarnessError> {
+        let target = {
+            let mut state = self.model.shared.0.lock().unwrap();
+            let script = state
+                .compaction
+                .get_mut(session)
+                .ok_or_else(|| error("no scripted compaction provider for this session"))?;
+            script.released += 1;
+            self.model.shared.1.notify_all();
+            script.released
+        };
+        // Return once the held request has arrived and been released to its answer.
+        tokio::time::timeout(Duration::from_secs(120), async {
+            while self
+                .model
+                .shared
+                .0
+                .lock()
+                .unwrap()
+                .compaction
+                .get(session)
+                .is_some_and(|script| script.answered < target)
+            {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .map_err(|_| error("the held model request never arrived"))?;
+        Ok(())
+    }
+    async fn compaction_observation(
+        &self,
+        session: &str,
+    ) -> Result<cortexkit_role_llm_runner_conformance::CompactionObservation, HarnessError> {
+        let calls = self
+            .model
+            .shared
+            .0
+            .lock()
+            .unwrap()
+            .compaction
+            .get(session)
+            .map(|script| script.calls.clone())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|request_id| cortexkit_role_llm_runner_conformance::CompactionCall { request_id })
+            .collect();
+        // The model inputs are the runner's own record of what it rendered for each
+        // step (its test-only capture), read from the instance's crash directory.
+        let root = self
+            .root
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| error("no instance started"))?;
+        let project = std::fs::canonicalize(root.join("project")).map_err(error)?;
+        let session_ref = cortexkit_role_llm_runner::session_ref(
+            "opencode",
+            project
+                .to_str()
+                .ok_or_else(|| error("project root is not UTF-8"))?,
+            session,
+        );
+        let record = match std::fs::read_to_string(root.join("crash/runner-model-inputs.jsonl")) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(error(e)),
+        };
+        let mut model_inputs = Vec::new();
+        for line in record.lines() {
+            let value: Value = serde_json::from_str(line).map_err(error)?;
+            if value["session_ref"] == session_ref.as_str() {
+                model_inputs.push(serde_json::from_value(value["entries"].clone()).map_err(error)?);
+            }
+        }
+        Ok(
+            cortexkit_role_llm_runner_conformance::CompactionObservation {
+                calls,
+                model_inputs,
+            },
+        )
     }
     fn tool_provider_module(&self) -> String {
         "conformance-tools".into()

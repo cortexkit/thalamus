@@ -1,15 +1,21 @@
-//! Supervised scope owners and the scripted tool provider for the private daemon.
+//! Supervised scope owners, the scripted tool provider and the scripted compaction
+//! provider for the private daemon.
 use serde_json::{json, Value};
 use std::{path::PathBuf, time::Duration};
 use subc_protocol::{Flags, Frame, FrameType, Priority};
 use subc_transport::{authenticate_client, connection_file, read_frame, write_frame};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-async fn tool(arguments: Value) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+/// POST `body` to the test process's scripted model server at `path`. Returns whether
+/// it answered 200, and its JSON body.
+async fn post(
+    path: &str,
+    body: &Value,
+) -> Result<(bool, Value), Box<dyn std::error::Error + Send + Sync>> {
     let address = std::env::var("CONFORMANCE_MODEL_ADDRESS")?;
     let mut stream = tokio::net::TcpStream::connect(&address).await?;
-    let body = serde_json::to_vec(&arguments)?;
-    stream.write_all(format!("POST /tool HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes()).await?;
+    let body = serde_json::to_vec(body)?;
+    stream.write_all(format!("POST {path} HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes()).await?;
     stream.write_all(&body).await?;
     let mut response = Vec::new();
     stream.read_to_end(&mut response).await?;
@@ -17,7 +23,35 @@ async fn tool(arguments: Value) -> Result<Value, Box<dyn std::error::Error + Sen
         .windows(4)
         .position(|p| p == b"\r\n\r\n")
         .ok_or("missing HTTP headers")?;
-    Ok(serde_json::from_slice(&response[boundary + 4..])?)
+    let ok = response.starts_with(b"HTTP/1.1 200") || response.starts_with(b"HTTP/1.0 200");
+    Ok((ok, serde_json::from_slice(&response[boundary + 4..])?))
+}
+
+async fn tool(arguments: Value) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+    Ok(post("/tool", &arguments).await?.1)
+}
+
+/// The scripted compaction provider's answer to one request on its route, or `None`
+/// when the call must fail without an answer.
+async fn compaction(body: &Value) -> Option<Value> {
+    match body["method"].as_str()? {
+        "role.describe" => Some(json!({
+            "majors": [{"version": "compaction-provider/v1",
+                "ops": ["role.describe", "compaction.setup", "view.get", "compaction.ride"]}],
+            "implementation_version": "conformance-scripted",
+            "capabilities": []
+        })),
+        "compaction.setup" => match post("/compaction/setup", &body["params"]).await {
+            Ok((true, answer)) => Some(answer),
+            _ => None,
+        },
+        // No views are announced, so a view request names none, and a ride brings none.
+        "view.get" => {
+            Some(json!({"answer": "refuse", "code": "unknown_version", "reason": "no views"}))
+        }
+        "compaction.ride" => Some(json!({"answer": "nothing"})),
+        _ => None,
+    }
 }
 
 #[tokio::main]
@@ -35,7 +69,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         tokio::net::TcpStream::connect((endpoint.host.as_str(), endpoint.port)).await?;
     authenticate_client(&mut stream, &config, Duration::from_secs(3)).await?;
     let flags = Flags::new(false, Priority::Interactive, false);
-    let provides = if id == "conformance-tools" {
+    let provides = if id == "conformance-compaction" {
+        json!([{"role":"tool_provider","tools":[],"identity_scope":[],"concurrency":"module_managed","emits_push":false,"sub_supervises":false}])
+    } else if id == "conformance-tools" {
         json!([{"role":"tool_provider","tools":[{"name":"conformance_echo","execution_mode":"pure","schema":{"type":"object"}}],"identity_scope":[],"concurrency":"module_managed","emits_push":false,"sub_supervises":false}])
     } else {
         json!([])
@@ -57,7 +93,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if ack.header.ty != FrameType::HelloAck {
         return Err(format!("HELLO refused: {:?}", ack.header.ty).into());
     }
-    if id != "conformance-tools" {
+    // Every module but the two providers is a scope owner.
+    let owner = !matches!(id.as_str(), "conformance-tools" | "conformance-compaction");
+    if owner {
         let sync = json!({"op":"scope.sync","generation":1,"scopes":[{"ref":"conformance","scope_epoch":1,"kind":"head","carriers":[{"principal":{"kind":"reserved","module_id":"thalamus-harness"},"targets":["conformance-tools"]}]}]});
         write_frame(
             &mut stream,
@@ -75,10 +113,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (mut reader, writer) = stream.into_split();
     let writer = std::sync::Arc::new(tokio::sync::Mutex::new(writer));
     while let Some(request) = read_frame(&mut reader).await? {
-        if request.header.ty == FrameType::Response
-            && request.header.corr == 2
-            && id != "conformance-tools"
-        {
+        if request.header.ty == FrameType::Response && request.header.corr == 2 && owner {
             let response: Value = serde_json::from_slice(&request.body)?;
             if response["results"][0]["outcome"] != "created" {
                 return Err(format!("scope sync failed: {response}").into());
@@ -115,16 +150,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             continue;
         }
         let writer = writer.clone();
+        let id = id.clone();
         // A held tool call must not block route binds, health checks or sibling calls.
         tokio::spawn(async move {
             let body: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
-            let ty = if request.header.ty == FrameType::Ping {
+            let mut ty = if request.header.ty == FrameType::Ping {
                 FrameType::Pong
             } else {
                 FrameType::Response
             };
             let response = if ty == FrameType::Pong {
                 json!(null)
+            } else if body.get("method").is_some() && id == "conformance-compaction" {
+                // A call the script makes unavailable fails without an answer.
+                match compaction(&body).await {
+                    Some(answer) => answer,
+                    None => {
+                        ty = FrameType::Error;
+                        json!({"code":"unavailable","message":"scripted compaction provider unavailable"})
+                    }
+                }
             } else if body["op"] == "route.bind" {
                 json!({"op":"route.bind"})
             } else if body["op"] == "health.check" {

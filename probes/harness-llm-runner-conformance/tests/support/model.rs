@@ -14,6 +14,19 @@ pub struct State {
     pub counts: BTreeMap<String, usize>,
     pub released: Vec<String>,
     pub requests: Vec<Value>,
+    /// The scripted compaction provider of each session that has one, by session.
+    pub compaction: BTreeMap<String, CompactionScript>,
+}
+
+/// One session's scripted compaction provider: the Setup answer it gives (`None`
+/// fails the call without an answer), the Setup calls it received, and how many
+/// held model answers the case has released.
+#[derive(Default)]
+pub struct CompactionScript {
+    pub answer: Option<Value>,
+    pub calls: Vec<String>,
+    pub released: usize,
+    pub answered: usize,
 }
 pub type Shared = Arc<(Mutex<State>, Condvar)>;
 
@@ -120,7 +133,26 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
     let mut bytes = Vec::new();
     request.as_reader().read_to_end(&mut bytes).unwrap();
     let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-    let answer = if request.url() == "/tool" {
+    let answer = if request.url() == "/compaction/setup" {
+        // The scripted provider's Setup: record the call, then answer as configured.
+        let mut state = shared.0.lock().unwrap();
+        let session = body["session"].as_str().unwrap_or_default().to_owned();
+        match state.compaction.get_mut(&session) {
+            None => Err(format!("no scripted compaction provider for {session:?}")),
+            Some(script) => {
+                let request_id = body["request_id"].as_str().unwrap_or_default().to_owned();
+                script.calls.push(request_id.clone());
+                match &script.answer {
+                    None => Err("scripted compaction provider unavailable".into()),
+                    Some(answer) => {
+                        let mut answer = answer.clone();
+                        answer["request_id"] = json!(request_id);
+                        Ok((answer.to_string(), "application/json"))
+                    }
+                }
+            }
+        }
+    } else if request.url() == "/tool" {
         let key = body.to_string();
         let mut state = shared.0.lock().unwrap();
         *state.counts.entry(key.clone()).or_default() += 1;
@@ -149,7 +181,33 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
     } else {
         let mut state = shared.0.lock().unwrap();
         state.requests.push(body.clone());
-        match state.scripts.get(body["model"].as_str().unwrap_or("")) {
+        let model = body["model"].as_str().unwrap_or("").to_owned();
+        let session = state
+            .sessions
+            .iter()
+            .find(|(_, id)| **id == model)
+            .map(|(session, _)| session.clone());
+        // A session with a scripted compaction provider holds every model answer
+        // until the case releases it.
+        if let Some(session) = session.filter(|s| state.compaction.contains_key(s)) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(120);
+            loop {
+                let script = state.compaction.get_mut(&session).unwrap();
+                if script.released > script.answered {
+                    script.answered += 1;
+                    break;
+                }
+                if std::time::Instant::now() >= deadline {
+                    break;
+                }
+                state = shared
+                    .1
+                    .wait_timeout(state, Duration::from_millis(100))
+                    .unwrap()
+                    .0;
+            }
+        }
+        match state.scripts.get(&model) {
             None => Err(format!("unknown scripted model: {}", body["model"])),
             Some(script) => select(script, &body).map(|turn| {
                 let mut payload = String::new();
