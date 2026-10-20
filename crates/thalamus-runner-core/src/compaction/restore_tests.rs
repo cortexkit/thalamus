@@ -91,7 +91,9 @@ fn deficit(high_water: &HighWater, family: &str) -> Deficit {
         .deficit
 }
 
-/// The module's side of a lost session, recorded.
+/// Stands in for the module in these tests: it records each session the scrub reports as
+/// having lost runner state, and can be told to fail the next report the way an
+/// unavailable host would.
 #[derive(Default)]
 struct Transition {
     lost: Vec<LostSession>,

@@ -12,13 +12,15 @@ use rusqlite::{params, OptionalExtension};
 use super::*;
 use crate::sidecar::{self, Found, State};
 
-/// A family read by a model in the real modules: a fixed jump when the loss is unbounded.
+/// Stands in for a family whose numbers a model reads, like the real modules' tag
+/// numbers: when the loss can't be bounded, its counters jump by a fixed amount.
 const TAGS: Family = Family {
     name: "tags",
     block: 8,
     unbounded: Unbounded::Jump(1_000),
 };
-/// A gap-tolerant family: the wall-clock rule when the loss is unbounded.
+/// Stands in for a family whose readers tolerate gaps, like event sequence numbers: when
+/// the loss can't be bounded, its counters move to a floor taken from the wall clock.
 const SEQ: Family = Family {
     name: "seq",
     block: 16,

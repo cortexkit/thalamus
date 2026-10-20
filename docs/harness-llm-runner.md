@@ -372,7 +372,8 @@ A plan's `compaction_item` (`{provider, preset?, params?}`) names the session's
 `session.subscribe` streams durable events from the module store as STREAM_DATA frames:
 `admitted`, `send_accepted`, `delivered`, `run_started`, `run_ended`, `message`,
 `retracted`, `adopted` and `landed_late`. Each event carries `kind: "control"` and a `cursor` of the
-form `{wal_seq, sub_index, epoch?}`. Before any scrub, the epoch is absent and old
+form `{wal_seq, sub_index, epoch?}`. Until the module first repairs a restored store
+(a scrub, described under "Storage and rollback" below), the epoch is absent and old
 heads remain valid across ordinary restarts. Every scrub creates a fresh OS-random
 128-bit epoch, encoded as a hexadecimal string and committed in the durable scrub
 row. Normal restarts reuse that token. The random token does not derive from the
@@ -388,14 +389,22 @@ change signal, which the writer raises after each commit that appends events.
 
 ## Storage and rollback
 
+When the module finds at startup that an older copy of its database was restored, it
+runs a scrub: one transaction that raises every affected counter past the numbers the
+store could have handed out, discards views the model may already have seen past,
+drops restored notices instead of re-sending them, and lists each affected session.
+The module then moves each listed session to a fresh history line before it relaunches
+any host.
+
 The harness registers a `runner_event_log` clock in the independent `high_water`
 namespace. Each non-empty event batch increments it in the same transaction that
-appends its WAL rows, with 4,096-number reservations and no extra transaction or
+appends its event-log rows, with 4,096-number reservations and no extra transaction or
 sidecar I/O while the block has room. When an older database copy replaces the live
-file by rename, this detects the shorter event stream even when every other counter
-is unchanged; an identical latest copy does not scrub.
-The WAL positions themselves are fenced by the opaque epoch, not by diagnostic
-`generation` numbers.
+file by rename, this clock catches the shorter event stream even when every other
+counter is unchanged. A copy of the latest state triggers no scrub. Event-log cursors
+are tied to the random epoch described above, not to the store's diagnostic
+`generation` number, so a cursor taken before a restore can never resume in the
+restored stream.
 
 **Restore guarantee and unbounded-loss exception.** With a usable sidecar, exact or
 reserved-block recovery moves counters beyond the values the store could have handed

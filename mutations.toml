@@ -10012,7 +10012,7 @@ expect_red = ["tests::an_in_place_copy_from_an_earlier_run_is_caught_by_the_gene
 
 [[control]]
 id = "high-water-marker-without-sidecar-is-unbounded"
-guards = "A store that has lived with a sidecar and is opened without a usable one takes the unbounded scrub."
+guards = "A store that has lived with a sidecar and is opened without a usable one gets the scrub for an unbounded loss: the best-effort jumps and floors."
 file = "crates/thalamus-high-water/src/classify.rs"
 old = '''            Some(_) => (Case::SidecarLost, Deficit::Unbounded),'''
 new = '''            Some(_) => (Case::FirstRun, Deficit::Exact(0)), // NON-VACUITY BREAK: a lost sidecar looks like a first run'''
@@ -10254,7 +10254,7 @@ expect_red = ["compaction::restore_tests::a_backup_renamed_over_a_running_store_
 
 [[control]]
 id = "runner-scrub-lists-lost-sessions"
-guards = "Every session the scrub repaired is listed for the module's runner-state-lost transition."
+guards = "Every session the scrub repaired is listed, so the module moves it to a fresh history line."
 file = "crates/thalamus-runner-core/src/high_water.rs"
 old = '''        scrub.mark_affected(tx, OWNER, session)?;'''
 new = '''        let _ = (OWNER, session); // NON-VACUITY BREAK: nothing is listed'''
@@ -10293,7 +10293,7 @@ select = "expected"
 
 [[control]]
 id = "gateway-high-water-restored-lineage-clock"
-guards = "Gateway forks count generation growth before commit, so no history-line identity repeats after restore."
+guards = "Each new gateway history line is counted on the store's clock before it commits, so no history-line id repeats after a restore."
 file = "crates/thalamus-core/src/cc_step_state/store.rs"
 old = 'fork.saturating_sub(head.fork),'
 new = '0, /* NON-VACUITY BREAK */'
@@ -10345,7 +10345,7 @@ select = "expected"
 
 [[control]]
 id = "harness-high-water-restored-lineage-clock"
-guards = "Harness history-line generation growth is reserved and counted with the session write."
+guards = "Each new harness history line is reserved and counted in the same transaction as its session write, so no history-line id repeats after a restore."
 file = "crates/thalamus-harness-module/src/runner/store.rs"
 old = '.admit(self.tx, thalamus_high_water::LINEAGES.name, count)'
 new = '.admit(self.tx, thalamus_high_water::LINEAGES.name, std::cmp::min(count, 0_u64)) /* NON-VACUITY BREAK */'
@@ -10358,7 +10358,7 @@ select = "expected"
 
 [[control]]
 id = "harness-high-water-restored-session-event-clock"
-guards = "Adapter checkpoints count sequence growth with the save, so restore cannot reuse an event id."
+guards = "Saving a session's event position counts its sequence growth in the same transaction, so a restore can't reuse an event number."
 file = "crates/thalamus-harness/src/ledger.rs"
 old = 'handle.admit(tx, crate::high_water::SESSION_EVENT.name, count)'
 new = 'handle.admit(tx, crate::high_water::SESSION_EVENT.name, 0) /* NON-VACUITY BREAK */'
@@ -10371,7 +10371,7 @@ select = "expected"
 
 [[control]]
 id = "harness-high-water-preserves-surviving-tags"
-guards = "Restore repair keeps surviving part tags; genuinely missing tag state retains the full-reset path."
+guards = "After a restore, message parts whose tags survived keep them; only a session whose tag state is genuinely missing is reset in full."
 file = "crates/thalamus-harness-module/src/runner/compaction.rs"
 old = '.retain_after_restore(&lost.session, &lineage, lost.tag_floor)?;'
 new = '.reset_after_state_loss(&lost.session, lost.tag_floor)?; // NON-VACUITY BREAK'
@@ -10384,7 +10384,7 @@ select = "expected"
 
 [[control]]
 id = "harness-high-water-stale-stream-epoch"
-guards = "A cursor from before a rewind is an unknown attach point, never a guessed restored-stream position."
+guards = "An event-log cursor from before a restore is refused, never resumed at a guessed position in the restored stream."
 file = "crates/thalamus-harness-module/src/runner/events.rs"
 old = 'cursor.epoch != self.store.epoch() || last.is_none_or(|last| cursor > last)'
 new = 'false || last.is_none_or(|last| cursor > last) /* NON-VACUITY BREAK */'
@@ -10397,7 +10397,7 @@ select = "expected"
 
 [[control]]
 id = "high-water-v1-activate-marks-moved-session"
-guards = "Only successful activation marks a v1 moved session durably; staging alone cannot restrict local traffic."
+guards = "A session moved from another Mac in the current move format, which carries no counters, is marked only once its activation succeeds; a staged move alone can't restrict local traffic."
 file = "crates/thalamus-harness/src/agent_data.rs"
 old = '''                crate::high_water::mark_moved(tx, &session.0)?;
                 crate::high_water::mark_moved_reference(tx, &item.session_ref)?;'''
@@ -10412,7 +10412,7 @@ select = "expected"
 
 [[control]]
 id = "high-water-v1-missing-checkpoint-starts-at-clock"
-guards = "An imported session with no local adapter checkpoint starts its event sequence at the clock instead of zero."
+guards = "An imported session with no saved local event position starts its event numbers at the store's clock instead of zero."
 file = "crates/thalamus-harness/src/ledger.rs"
 old = '''            self.adapter_sequence_floor()
                 .max(thalamus_high_water::now_ms())'''
@@ -10426,7 +10426,7 @@ select = "expected"
 
 [[control]]
 id = "high-water-v1-existing-checkpoint-starts-at-clock"
-guards = "Returning to a destination with an older local checkpoint cannot repeat source event ids."
+guards = "A session that moves back to a Mac holding an older saved event position can't repeat event numbers the other Mac already used."
 file = "crates/thalamus-harness/src/ledger.rs"
 old = 'let next = old.max(handle.floor(crate::high_water::SESSION_EVENT.name)).max(thalamus_high_water::now_ms());'
 new = 'let next = old.max(handle.floor(crate::high_water::SESSION_EVENT.name)); // NON-VACUITY BREAK'
@@ -10439,7 +10439,7 @@ select = "expected"
 
 [[control]]
 id = "high-water-v1-moved-checkpoint-jump-is-counted"
-guards = "A move-induced event-number jump is reserved and counted in the checkpoint's transaction, so later restores also cover it."
+guards = "The event-number jump a move causes is reserved and counted in the same transaction that saves the event position, so later restores also cover it."
 file = "crates/thalamus-harness/src/ledger.rs"
 old = 'handle.admit(tx, crate::high_water::SESSION_EVENT.name, next - old)'
 new = 'handle.admit(tx, crate::high_water::SESSION_EVENT.name, 0) /* NON-VACUITY BREAK */'
@@ -10452,7 +10452,7 @@ select = "expected"
 
 [[control]]
 id = "high-water-v1-moved-tags-never-rendered"
-guards = "A v1 snapshot carried no tag ledger; older local addresses and newly assigned destination tags must not be rendered."
+guards = "The current move format carries no tag ledger, so a moved session shows the model no tags: neither old local ones nor ones assigned after the move."
 file = "crates/thalamus-harness-module/src/runner.rs"
 old = 'if self.store.moved_tags(&reference)? {'
 new = 'if false && self.store.moved_tags(&reference)? { // NON-VACUITY BREAK'
@@ -10465,7 +10465,7 @@ select = "expected"
 
 [[control]]
 id = "high-water-v1-stable-bind-marker"
-guards = "An imported session retains a stable reference independent of any destination adapter handle."
+guards = "An imported session is marked by its stable session reference, not by the receiving Mac's local handle for it."
 file = "crates/thalamus-harness/src/agent_data.rs"
 old = 'crate::high_water::mark_moved_reference(tx, &item.session_ref)?;'
 new = 'let _ = &item.session_ref; // NON-VACUITY BREAK'
@@ -10478,7 +10478,7 @@ select = "expected"
 
 [[control]]
 id = "high-water-v1-alias-before-first-event"
-guards = "Adapter-local ids inherit the move floor before checkpoint initialization, not after manager registration."
+guards = "A moved session's local id takes the move's event-number floor before its first event position is saved, not later when the session registers."
 file = "crates/thalamus-harness/src/ledger.rs"
 old = 'crate::high_water::mark_moved(tx, &session.id.0)?;'
 new = 'let _ = &session.id.0; // NON-VACUITY BREAK'
@@ -10491,7 +10491,7 @@ select = "expected"
 
 [[control]]
 id = "high-water-v1-register-preserves-move-marker"
-guards = "Registering the same bind reference under a new local handle carries its event-number restriction."
+guards = "Registering a moved session under a new local handle keeps its event-number floor."
 file = "crates/thalamus-harness/src/agent_data.rs"
 old = 'if crate::high_water::is_moved(tx, &old.session.0)? {'
 new = 'if false && crate::high_water::is_moved(tx, &old.session.0)? { // NON-VACUITY BREAK'
@@ -10504,7 +10504,7 @@ select = "expected"
 
 [[control]]
 id = "high-water-v1-rootless-alias-requires-native-id"
-guards = "The conservative rootless match is still limited to the same harness and native session, not every moved session."
+guards = "For harnesses that don't know the project folder at startup, a moved session is matched by harness and native session id, never applied to every moved session."
 file = "crates/thalamus-harness/src/ledger.rs"
 old = 'record.native_id == session.native_id'
 new = 'true /* NON-VACUITY BREAK */'
@@ -10517,7 +10517,7 @@ select = "expected"
 
 [[control]]
 id = "high-water-v1-known-root-uses-exact-reference"
-guards = "An adapter with an explicit project root matches that exact imported bind reference."
+guards = "When the harness knows the project folder, a moved session is matched by its exact session reference."
 file = "crates/thalamus-harness/src/ledger.rs"
 old = 'let records = if let Some(root) = project_root {'
 new = 'let records = if let Some(root) = project_root.filter(|_| false) { // NON-VACUITY BREAK'
@@ -10530,7 +10530,7 @@ select = "expected"
 
 [[control]]
 id = "high-water-v1-tags-require-exact-bind-reference"
-guards = "A conservative event-number alias cannot suppress tags for another project root with the same native id."
+guards = "The broad match by harness and native id moves event numbers only; it can't hide tags for a session in another project folder with the same native id."
 file = "crates/thalamus-harness-module/src/runner/store.rs"
 old = 'thalamus_harness::high_water::is_moved_reference(conn, reference)'
 new = '''conn.query_row("SELECT EXISTS(SELECT 1 FROM high_water_affected WHERE owner='agent-move-ref-v1')", [], |r| r.get(0)) /* NON-VACUITY BREAK */'''
@@ -10543,7 +10543,7 @@ select = "expected"
 
 [[control]]
 id = "high-water-stream-epoch-survives-repeated-sidecar-loss"
-guards = "Every scrub mints a fresh opaque epoch even when the same restored backup repeats generation and clock history."
+guards = "Every scrub draws a fresh random epoch, so restoring the same backup twice can't make an old event-log cursor valid again."
 file = "crates/thalamus-high-water/src/handle.rs"
 old = 'Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())'
 new = 'Ok("0".repeat(32)) // NON-VACUITY BREAK: every scrub repeats its token'
@@ -10556,7 +10556,7 @@ select = "expected"
 
 [[control]]
 id = "high-water-failed-close-permanently-seals"
-guards = "A closed value visible after rename cannot be followed by allocations, even when directory sync failed."
+guards = "Once the clean-stop record is in place, nothing more is handed out, even if flushing its directory failed."
 file = "crates/thalamus-high-water/src/handle.rs"
 old = 'inner.closed = true;'
 new = 'inner.closed |= false; // NON-VACUITY BREAK: failed close leaves admission open'
@@ -10569,7 +10569,7 @@ select = "expected"
 
 [[control]]
 id = "high-water-counts-every-writer-replacement"
-guards = "The write metric counts two real replacements in one transaction rather than one changed-inode turn."
+guards = "The sidecar-write metric counts each file replacement, including two in one transaction."
 file = "crates/thalamus-high-water/src/sidecar.rs"
 old = 'writer.replacements.fetch_add(1, Ordering::Relaxed);'
 new = 'writer.replacements.fetch_add(0, Ordering::Relaxed); // NON-VACUITY BREAK'
@@ -10582,7 +10582,7 @@ select = "expected"
 
 [[control]]
 id = "harness-high-water-event-log-batches-counted"
-guards = "An older event stream must trigger a scrub even when all other registered allocation clocks agree."
+guards = "A restored older event log triggers a scrub even when every other counter matches."
 file = "crates/thalamus-harness-module/src/runner/store.rs"
 old = '.admit(self.tx, crate::high_water::EVENT_LOG.name, 1)'
 new = '.admit(self.tx, crate::high_water::EVENT_LOG.name, 0) /* NON-VACUITY BREAK */'
@@ -10595,7 +10595,7 @@ select = "expected"
 
 [[control]]
 id = "harness-high-water-restore-before-startup-relaunch"
-guards = "Restored runner sessions settle their repaired floors and fresh no-descent history line before restart recovery can relaunch a host."
+guards = "After a restore, each repaired session gets its raised counters and a fresh, unlinked history line before restart recovery can relaunch any host."
 file = "crates/thalamus-harness-module/src/wire.rs"
 old = '''    thalamus_runner_core::high_water::settle_lost_sessions(
         store,

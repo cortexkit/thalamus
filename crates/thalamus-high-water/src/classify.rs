@@ -7,7 +7,11 @@ use std::collections::BTreeMap;
 use crate::sidecar::{Body, FileId, State};
 use crate::Family;
 
-/// The store's marker row.
+/// The identity row the check keeps inside the store itself. `store_uuid` is minted the
+/// first time the check opens this store and never changes; `generation` rises on every
+/// open. The sidecar records both, so a sidecar naming another `store_uuid` belongs to a
+/// different store, and a store whose `generation` is behind the sidecar's is a copy
+/// from an earlier run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Marker {
     pub store_uuid: String,
@@ -143,7 +147,8 @@ fn exact(clock: u64, closed: u64, lagged: &mut bool) -> Deficit {
     Deficit::Exact(0)
 }
 
-/// The deficit when only the reservation bounds what was handed out.
+/// The deficit after an unclean stop, when no clean-stop record exists and the latest
+/// reservation's end is the only bound on what the run handed out.
 fn bounded(clock: u64, reserved_end: u64, lagged: &mut bool) -> Deficit {
     if clock < reserved_end {
         return Deficit::Bound(reserved_end - clock);

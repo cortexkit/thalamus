@@ -20,17 +20,15 @@
 //!    `store.db` file and this boot's identity, and classifies what happened since the
 //!    last run ([`Case`]), with each family's deficit: how many numbers it could have
 //!    handed out that the store no longer remembers.
-//! 2. [`Opening::finish`] runs the scrub when there is a deficit, as one fenced
-//!    transaction. With usable sidecar evidence, repair raises counters beyond the
-//!    values the store could have handed out. Losing that evidence leaves only the
-//!    configured best-effort jumps/floors, which cannot prove numeric non-reuse.
-//!    Fresh reservations are written before anything can allocate through
+//! 2. [`Opening::finish`] runs the scrub when there is a deficit: one fenced
+//!    transaction that repairs the store before anything can use it. With usable
+//!    sidecar evidence, the repair raises every affected counter beyond the values the
+//!    store could have handed out. Without that evidence, only the configured
+//!    best-effort jumps and floors remain, and those can't prove that no number is
+//!    reused. Fresh reservations are written before anything can allocate through
 //!    [`HighWater::admit`] inside the caller's transaction.
 //!
 //! [`HighWater::close`] records the exact clocks at a clean stop.
-//!
-//! The design, with every case and the reasons for each rule, is in
-//! `.cortexkit/internal-docs/designs/store-high-water-sidecar.md`.
 
 mod boot;
 mod classify;
