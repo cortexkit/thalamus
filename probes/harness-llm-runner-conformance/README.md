@@ -219,6 +219,15 @@ to OpenCode, not the bytes the provider received; a step under an applied view i
 recorded, since a 0.3.1 view's replacements name no CompactionMessage. A build
 without the feature contains none of this code (`tests/runner_crash_hooks.rs`).
 
+Capture lookup follows the instance used to open each session's route. The kit
+keeps its main instance alive while restart cases launch separate instances, so
+the most recently launched instance is not necessarily the one serving a session.
+Each observation appends `compaction-observations.jsonl` beside that session's
+instance state, recording its session reference, Setup request IDs, Setup-call
+count and model-input count separately. The kit uses one failure message for
+either incorrect count; these records distinguish a missing Setup retry from a
+capture lookup failure.
+
 Run on 2026-10-20 with daemon 481b9d4a and stock OpenCode 1.18.35, kit 0.8.3 and
 runner contract 0.3.4 (118 cases): **62 PASS, 4 FAIL, 46 SKIP, 6 N/A**. All seven tags
 cases, the four run-limit cases, the three `run_tool_calls` cases,
@@ -228,8 +237,10 @@ naming `tool_result` first goes out appended to the next tool result OpenCode se
 `crash_at_Admitted` and `crash_at_SendRecorded`, for the cause in the table under
 Status and checks below; `delivery_order_steer_receipt_durable_across_restart`, where a
 steer sent while a run waits on a held tool call answers `active` instead of `pending`;
-and `compaction_unavailable_distinct_from_refuse`, where the session doesn't retry
-compaction Setup after the provider's first answer failed or refused.
+and `compaction_unavailable_distinct_from_refuse`, where the adapter read model-input
+captures from a restart case's instance instead of the session's main instance.
+The latter was an observation bug: Setup was retried, but the wrong capture file
+and project-root-derived session reference made the adapter report no model input.
 
 ## Live compaction run (Magic Context)
 

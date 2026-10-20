@@ -9525,3 +9525,18 @@ expect_red = ["runner::tests::recovery::a_fresh_startup_timeout_is_a_retryable_r
 select = "expected"
 timeout_s = 900
 build_timeout_s = 1800
+
+[[control]]
+id = "conformance-capture-follows-routed-instance"
+guards = "Compaction observations read the session's own instance even after another instance launches."
+file = "probes/harness-llm-runner-conformance/tests/support/compaction_capture.rs"
+old = ".get(*instance)"
+new = ".last().filter(|_| { let _ = instance; true }) /* NON-VACUITY BREAK */"
+test_file = "probes/harness-llm-runner-conformance/tests/support/compaction_capture.rs"
+runner = "command"
+command = ["cargo", "test", "--locked", "--manifest-path", "probes/harness-llm-runner-conformance/Cargo.toml", "--test", "live", "-j", "4", "{test}", "--", "--exact"]
+list_command = ["python3", "-c", "import json,subprocess,sys; result=subprocess.run(['cargo','test','--locked','--manifest-path','probes/harness-llm-runner-conformance/Cargo.toml','--test','live','-j','4',sys.argv[1],'--','--list','--exact'],text=True,stdout=subprocess.PIPE); result.check_returncode(); print(json.dumps([line.removesuffix(': test') for line in result.stdout.splitlines() if line.endswith(': test')]))", "{test}"]
+test_count_pattern = "running {count} test"
+expect_red = ["rig::capture::tests::observing_a_session_uses_its_routed_instance_after_another_launch"]
+timeout_s = 600
+build_timeout_s = 1800

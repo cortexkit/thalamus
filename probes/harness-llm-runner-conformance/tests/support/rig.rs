@@ -1,5 +1,7 @@
 pub use super::crash::private_dir;
 use super::{crash, model, native, route};
+#[path = "compaction_capture.rs"]
+mod capture;
 use cortexkit_role_harness::{
     Harness, HarnessError, KillPoint, KillReport, PointDeclaration, RouteStamp, ScopeStamp, Trigger,
 };
@@ -114,9 +116,7 @@ pub struct Subject {
     provider: PathBuf,
     opencode: PathBuf,
     repo: PathBuf,
-    /// The state root of the instance last started, where the runner's test-only
-    /// model-input capture writes.
-    root: Mutex<Option<PathBuf>>,
+    captures: Mutex<capture::Captures>,
 }
 
 /// The scripted compaction provider module the plans of compaction cases name.
@@ -212,7 +212,7 @@ impl Subject {
             provider,
             opencode,
             repo,
-            root: Mutex::new(None),
+            captures: Mutex::new(capture::Captures::default()),
         }
     }
     fn model(&self, session: &str) -> String {
@@ -224,7 +224,6 @@ impl Subject {
     }
     async fn launch(&self, root: &Path) -> Result<Instance, HarnessError> {
         private_dir(root)?;
-        *self.root.lock().unwrap() = Some(root.to_path_buf());
         for name in [
             "home",
             "config",
@@ -308,6 +307,7 @@ impl Subject {
         for id in SCOPE_OWNERS {
             wait_file(&root.join(format!("{id}.json"))).await?;
         }
+        self.captures.lock().unwrap().launched(root);
         Ok(instance)
     }
     async fn bound(
@@ -329,7 +329,14 @@ impl Subject {
         .map_err(error)?;
         // The principal and scope in the bind are produced by the daemon, not injected into the runner.
         let request = json!({"op":"route.open","target":{"kind":"management_surface","module_id":"thalamus-harness"},"identity":{"project_root":instance.root.join("project"),"harness":"opencode","session":session},"consumer_identity":consumer,"scope":{"owner":{"kind":"reserved","module_id":id},"ref":"conformance","scope_epoch":1}});
-        route::Route::open(&instance.root.join("runtime/subc-connection.json"), request).await
+        let route =
+            route::Route::open(&instance.root.join("runtime/subc-connection.json"), request)
+                .await?;
+        self.captures
+            .lock()
+            .unwrap()
+            .routed(session, &instance.root)?;
+        Ok(route)
     }
 }
 
@@ -550,40 +557,7 @@ impl LlmRunnerSubject for Subject {
             .into_iter()
             .map(|request_id| cortexkit_role_llm_runner_conformance::CompactionCall { request_id })
             .collect();
-        // The model inputs are the runner's own record of what it rendered for each
-        // step (its test-only capture), read from the instance's crash directory.
-        let root = self
-            .root
-            .lock()
-            .unwrap()
-            .clone()
-            .ok_or_else(|| error("no instance started"))?;
-        let project = std::fs::canonicalize(root.join("project")).map_err(error)?;
-        let session_ref = cortexkit_role_llm_runner::session_ref(
-            "opencode",
-            project
-                .to_str()
-                .ok_or_else(|| error("project root is not UTF-8"))?,
-            session,
-        );
-        let record = match std::fs::read_to_string(root.join("crash/runner-model-inputs.jsonl")) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(e) => return Err(error(e)),
-        };
-        let mut model_inputs = Vec::new();
-        for line in record.lines() {
-            let value: Value = serde_json::from_str(line).map_err(error)?;
-            if value["session_ref"] == session_ref.as_str() {
-                model_inputs.push(serde_json::from_value(value["entries"].clone()).map_err(error)?);
-            }
-        }
-        Ok(
-            cortexkit_role_llm_runner_conformance::CompactionObservation {
-                calls,
-                model_inputs,
-            },
-        )
+        self.captures.lock().unwrap().observe(session, calls)
     }
     fn tool_provider_module(&self) -> String {
         "conformance-tools".into()
