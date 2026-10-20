@@ -10760,8 +10760,8 @@ build_timeout_s = 1800
 id = "opencode-async-compaction-abandoned-step-ends-run"
 guards = "A model step dropped mid-hold (its caller went away) leaves a recorded refusal, so its run ends once the host is idle instead of staying active."
 file = "crates/thalamus-harness-module/src/runner/compaction.rs"
-old = """            compaction.set_step_refusal(session_ref, Some("step_abandoned"));"""
-new = """            let _ = (compaction, session_ref); /* NON-VACUITY BREAK */"""
+old = """        if let Some(run_id) = run_id.clone() {"""
+new = """        if let Some(run_id) = run_id.clone().filter(|_| false) { /* NON-VACUITY BREAK */"""
 test_file = "crates/thalamus-harness-module/src/runner/tests_compaction.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
@@ -10797,6 +10797,36 @@ runner = "cargo"
 package = "thalamus-harness-module"
 target = "--lib"
 expect_red = ["runner::tests::compaction_tests::setup_names_the_hosts_own_model_and_refuses_when_no_model_is_known"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "opencode-async-compaction-measured-request-counts-cache-reads"
+guards = "The ceiling's measured request size is OpenCode's input plus cache reads and cache writes: OpenCode 1.18.35 stores input without the cached part, so dropping cache reads lets prompt-cached sessions under-count."
+file = "crates/thalamus-harness-module/src/compaction/opencode.rs"
+old = """        .checked_add(tokens["cache"]["read"].as_u64()?)?"""
+new = """        .checked_add(0)? /* NON-VACUITY BREAK */"""
+test_file = "crates/thalamus-harness-module/src/compaction/opencode_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["compaction::opencode::tests::a_reading_counts_cached_tokens_and_an_all_zero_row_is_no_reading", "runner::tests::compaction_tests::a_cache_heavy_reading_counts_cached_tokens_and_a_later_empty_row_changes_nothing"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "opencode-async-compaction-step-refusal-belongs-to-its-run"
+guards = "A recorded step refusal belongs to one run: once that run is no longer waiting, the record is dropped, so it can never end a later run."
+file = "crates/thalamus-harness-module/src/runner/events.rs"
+old = """        let refusal_live = refusal.as_ref().is_some_and(|refusal| {"""
+new = """        let refusal_live = refusal.is_some() || refusal.as_ref().is_some_and(|refusal| { /* NON-VACUITY BREAK */"""
+test_file = "crates/thalamus-harness-module/src/runner/tests_compaction.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::compaction_tests::a_refusal_left_from_one_run_never_ends_the_next_one"]
 select = "expected"
 timeout_s = 600
 build_timeout_s = 1800

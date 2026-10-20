@@ -157,16 +157,33 @@ impl Runner {
             Some(ceiling) => Some(ceiling),
             None => self.compaction_ceiling(session_ref),
         };
-        let refusal_error = self
+        // A refused model step ends only the run it belonged to. A record whose run is no
+        // longer waiting (it ended, or the lineage moved on) is dropped unused.
+        let refusal = self
             .compaction()
-            .and_then(|compaction| compaction.step_refusal(session_ref))
-            .map(|reason| {
+            .and_then(|compaction| compaction.step_refusal(session_ref));
+        let refusal_live = refusal.as_ref().is_some_and(|refusal| {
+            runs.iter().any(|r| {
+                r.run_id == refusal.run_id
+                    && r.lineage == session.lineage
+                    && matches!(r.state.as_str(), "active" | "pending")
+            })
+        });
+        if refusal.is_some() && !refusal_live {
+            if let Some(compaction) = self.compaction() {
+                compaction.set_step_refusal(session_ref, None);
+            }
+        }
+        let refusal_error = refusal.filter(|_| refusal_live).map(|refusal| {
+            (
+                refusal.run_id,
                 cortexkit_role_llm_runner::run::RunError::new(
                     "compaction",
-                    format!("the model step was refused: {reason}"),
+                    format!("the model step was refused: {}", refusal.reason),
                     errors::provider_codes::COMPACTION_UNAVAILABLE,
-                )
-            });
+                ),
+            )
+        });
         let mut refusal_reported = false;
         // Even an ended host may expose its persisted history. A failed read is not
         // an empty history and cannot prove that an uncertain POST never landed.
@@ -566,9 +583,16 @@ impl Runner {
                     None if later_started => Some(("interrupted".to_owned(), None)),
                     // The shim refused the model step and the host went idle without
                     // an answer: the run ends with the refusal, by code.
-                    None if state == host::HostState::Idle && refusal_error.is_some() => {
+                    None if state == host::HostState::Idle
+                        && refusal_error
+                            .as_ref()
+                            .is_some_and(|(run_id, _)| *run_id == run.run_id) =>
+                    {
                         refusal_reported = true;
-                        Some(("error".to_owned(), refusal_error.clone()))
+                        Some((
+                            "error".to_owned(),
+                            refusal_error.as_ref().map(|(_, error)| error.clone()),
+                        ))
                     }
                     _ => None,
                 }

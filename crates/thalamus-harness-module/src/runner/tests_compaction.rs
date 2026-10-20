@@ -13,7 +13,7 @@ use crate::compaction::{
         view::{CompactionView, ViewCut, ViewRange},
     },
     publisher,
-    service::{Compaction, LostFloors, Routes, StepOutcome},
+    service::{Compaction, LostFloors, Routes, StepOutcome, StepRefusal},
 };
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 
@@ -369,6 +369,11 @@ async fn an_unreadable_stored_entry_refuses_reads_and_steps_instead_of_standing_
     h.admit().await;
     h.read().await;
     assert!(matches!(h.step().await, StepOutcome::Send(_)));
+    // A run is waiting for its model step when the bad entry arrives.
+    let reply =
+        h.f.call(&owner(), "session.send", send("second", "second"))
+            .await
+            .unwrap();
     // A stored entry with no message id: tags, notices and views are keyed on it.
     h.f.host.push_raw(
         r#"{"info":{"role":"user","time":{"created":99}},"parts":[{"type":"text","text":"no id"}]}"#,
@@ -382,10 +387,13 @@ async fn an_unreadable_stored_entry_refuses_reads_and_steps_instead_of_standing_
         h.step().await,
         StepOutcome::Unavailable("transcript_unreadable")
     ));
-    // The refusal is recorded so the run it stopped can end.
+    // The refusal is recorded with the run it stopped, so that run can end.
     assert_eq!(
-        h.compaction().step_refusal(&h.session_ref()).as_deref(),
-        Some("transcript_unreadable")
+        h.compaction().step_refusal(&h.session_ref()),
+        Some(StepRefusal {
+            run_id: reply["run_id"].as_str().unwrap().into(),
+            reason: "transcript_unreadable".into(),
+        })
     );
 }
 
@@ -398,14 +406,57 @@ async fn a_refused_model_step_ends_its_run_once_the_host_goes_idle() {
             .await
             .unwrap();
     // The shim refused the step: OpenCode records no answer and goes idle.
-    h.compaction()
-        .set_step_refusal(&h.session_ref(), Some("compaction_step_failed"));
+    h.compaction().set_step_refusal(
+        &h.session_ref(),
+        Some(StepRefusal {
+            run_id: reply["run_id"].as_str().unwrap().into(),
+            reason: "compaction_step_failed".into(),
+        }),
+    );
     let id = h.f.host.only();
     h.f.host.sessions.lock().unwrap().get_mut(&id).unwrap().busy = false;
     let status = run_of(&h, &reply).await;
     assert_eq!(status["state"], "error", "{status}");
     assert_eq!(status["error"]["provider_code"], "compaction_unavailable");
     // The refusal is consumed: a later run does not end from it.
+    assert!(h.compaction().step_refusal(&h.session_ref()).is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refusal_left_from_one_run_never_ends_the_next_one() {
+    let mut h = hosted();
+    h.admit().await;
+    h.f.runner
+        .compaction_limits(&h.session_ref(), Some(30), None);
+    let first =
+        h.f.call(&owner(), "session.send", send("second", "second"))
+            .await
+            .unwrap();
+    // The module stops while run A's step holds: its `step_abandoned` record survives.
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(500), h.step())
+            .await
+            .is_err()
+    );
+    let recorded = h.compaction().step_refusal(&h.session_ref()).unwrap();
+    assert_eq!(recorded.run_id, first["run_id"].as_str().unwrap());
+    h.restart();
+    // Run A then finishes with an answer after all; run B starts and its host goes
+    // idle before answering.
+    h.f.host.answer(&h.f.host.only(), "late answer", None);
+    assert_eq!(run_of(&h, &first).await["state"], "completed");
+    let second =
+        h.f.call(&owner(), "session.send", send("third", "third"))
+            .await
+            .unwrap();
+    let id = h.f.host.only();
+    h.f.host.sessions.lock().unwrap().get_mut(&id).unwrap().busy = false;
+    let status = run_of(&h, &second).await;
+    assert_ne!(
+        status["state"], "error",
+        "run B ended from run A's refusal: {status}"
+    );
+    // The record belonged to a run that is no longer waiting; it is dropped.
     assert!(h.compaction().step_refusal(&h.session_ref()).is_none());
 }
 
@@ -617,6 +668,39 @@ async fn the_ceiling_counts_what_the_provider_measured_beyond_message_text() {
         .to_string(),
     );
     // The next request carries the same overhead: it reaches the ceiling.
+    let outcome = h.step().await;
+    assert!(matches!(outcome, StepOutcome::Ceiling(_)), "{outcome:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cache_heavy_reading_counts_cached_tokens_and_a_later_empty_row_changes_nothing() {
+    let h = hosted();
+    h.admit().await;
+    h.f.runner
+        .compaction_limits(&h.session_ref(), Some(1_000), None);
+    h.f.call(&owner(), "session.send", send("next", "second"))
+        .await
+        .unwrap();
+    assert!(matches!(h.step().await, StepOutcome::Send(_)));
+    let native = h.f.host.session(|s| s.native.clone());
+    let assistant = |id: &str, input: u64, read: u64, error: bool| {
+        let mut row = json!({"info": {"id": id, "sessionID": native, "role": "assistant", "finish": "stop",
+            "time": {"created": 9001, "completed": 9001},
+            "tokens": {"input": input, "output": 2, "reasoning": 0, "cache": {"read": read, "write": 0}}},
+            "parts": [{"id": format!("prt_{id}"), "type": "text", "text": "ok"}]});
+        if error {
+            row["info"]["error"] =
+                json!({"name": "MessageAbortedError", "data": {"message": "aborted"}});
+        }
+        row.to_string()
+    };
+    // A prompt-cached request: OpenCode stores only the uncached tail as `input`; the
+    // cache read is most of what the provider measured.
+    h.f.host.push_raw(&assistant("msg_9001", 20, 880, false));
+    let outcome = h.step().await;
+    assert!(matches!(outcome, StepOutcome::Ceiling(_)), "{outcome:?}");
+    // An aborted step's all-zero row is no reading: the learned overhead stands.
+    h.f.host.push_raw(&assistant("msg_9002", 0, 0, true));
     let outcome = h.step().await;
     assert!(matches!(outcome, StepOutcome::Ceiling(_)), "{outcome:?}");
 }

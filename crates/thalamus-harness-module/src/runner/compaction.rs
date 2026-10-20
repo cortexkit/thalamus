@@ -5,7 +5,7 @@
 use super::*;
 use crate::compaction::{
     opencode::{self, WrittenMarker},
-    service::{Lineage, LostFloors, SetupFailure, SetupInput, StepInput, StepOutcome},
+    service::{Lineage, LostFloors, SetupFailure, SetupInput, StepInput, StepOutcome, StepRefusal},
 };
 
 /// A lineage id that names its generation, so a session continued above a proven
@@ -448,19 +448,20 @@ impl Runner {
     /// held only to bring the transcript up to date; a ceiling hold waits without it,
     /// so reads and status calls continue during the hold.
     pub async fn compaction_step(&self, session_ref: &str) -> StepOutcome {
-        // OpenCode records nothing for a model step the shim refused, so the run would
-        // stay active. The reason is recorded for the next observation to end the run.
-        // It is recorded before the step, too: a step whose caller went away (the
+        // OpenCode records nothing for a model step the shim refused, so its run would
+        // stay active. The refusal is recorded with the run the step belongs to, for the
+        // next observation to end that run and no other. The inner step records
+        // `step_abandoned` before it starts, too: a step whose caller went away (the
         // plugin's connection closed during a hold, or the module stopped) is dropped
         // mid-way and never returns.
-        let compaction = self.compaction();
-        if let Some(compaction) = &compaction {
-            compaction.set_step_refusal(session_ref, Some("step_abandoned"));
-        }
-        let outcome = self.compaction_step_inner(session_ref).await;
-        if let Some(compaction) = &compaction {
+        let mut run_id = None;
+        let outcome = self.compaction_step_inner(session_ref, &mut run_id).await;
+        if let (Some(compaction), Some(run_id)) = (self.compaction(), run_id) {
             let refused = match &outcome {
-                StepOutcome::Unavailable(reason) => Some(*reason),
+                StepOutcome::Unavailable(reason) => Some(StepRefusal {
+                    run_id,
+                    reason: (*reason).to_owned(),
+                }),
                 // A sent step needs no refusal; a ceiling refusal ends the run itself.
                 StepOutcome::Send(_) | StepOutcome::Ceiling(_) => None,
             };
@@ -469,7 +470,29 @@ impl Runner {
         outcome
     }
 
-    async fn compaction_step_inner(&self, session_ref: &str) -> StepOutcome {
+    /// The run a model step of `session` belongs to: the newest of its lineage that
+    /// has started or is about to. `None` when no run is waiting for a model answer.
+    fn stepping_run(&self, session_ref: &str, session: &SessionRecord) -> Option<String> {
+        let runs: Vec<RunRecord> = match self.store.read(session_ref, |tx| tx.runs()) {
+            Ok(runs) => runs,
+            Err(error) => {
+                tracing::warn!(target: "compaction", reason = "runs_unreadable", error = %error, "the stepping run is unknown");
+                return None;
+            }
+        };
+        runs.into_iter()
+            .rev()
+            .find(|r| {
+                r.lineage == session.lineage && matches!(r.state.as_str(), "active" | "pending")
+            })
+            .map(|r| r.run_id)
+    }
+
+    async fn compaction_step_inner(
+        &self,
+        session_ref: &str,
+        run_id: &mut Option<String>,
+    ) -> StepOutcome {
         let Some(compaction) = self.compaction() else {
             return StepOutcome::Unavailable("compaction_service_missing");
         };
@@ -486,6 +509,16 @@ impl Runner {
                 }
             }
         };
+        *run_id = self.stepping_run(session_ref, &session);
+        if let Some(run_id) = run_id.clone() {
+            compaction.set_step_refusal(
+                session_ref,
+                Some(StepRefusal {
+                    run_id,
+                    reason: "step_abandoned".into(),
+                }),
+            );
+        }
         let Some(mut record) = session.compaction.clone() else {
             // No provider: the history goes out as written.
             return StepOutcome::Send(crate::compaction::service::Rendered {

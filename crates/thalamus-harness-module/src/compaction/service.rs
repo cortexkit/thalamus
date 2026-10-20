@@ -147,7 +147,7 @@ struct State {
     /// Why the last model step was refused, until a step goes out again. OpenCode
     /// records nothing for a refused step, so the runner ends the run from this.
     #[serde(default)]
-    step_refused: Option<String>,
+    refused_step: Option<StepRefusal>,
     /// The message-text estimate the last request went out under, and how many
     /// entries it held: the provider's measured usage for that request then shows
     /// what the estimate leaves out.
@@ -160,6 +160,14 @@ struct State {
     overhead: Option<u64>,
 }
 
+/// A model step the module refused, or one that started and never returned, and the
+/// run it belonged to. Only that run may end from it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepRefusal {
+    pub run_id: String,
+    pub reason: String,
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 struct Sent {
     text_tokens: u64,
@@ -168,14 +176,15 @@ struct Sent {
 
 impl State {
     /// Learn the overhead from the newest measured response to a request this runner
-    /// sent: its measured input minus the text estimate that request went out under.
+    /// sent: the whole request the provider measured minus the text estimate that
+    /// request went out under. A response without a real reading changes nothing; the
+    /// overhead learned before stands.
     fn learn_overhead(&mut self, entries: &[(u64, Value)]) {
-        let (Some(sent), Some((ordinal, input))) = (self.sent, opencode::measured_input(entries))
-        else {
+        let Some(sent) = self.sent else {
             return;
         };
-        if ordinal >= sent.entries {
-            self.overhead = Some(input.saturating_sub(sent.text_tokens));
+        if let Some((_, measured)) = opencode::measured_input(entries, sent.entries) {
+            self.overhead = Some(measured.saturating_sub(sent.text_tokens));
         }
     }
 
@@ -401,13 +410,13 @@ impl Compaction {
 
     /// Record that a model step was refused (`Some`), or that the refusal has been
     /// reported (`None`).
-    pub fn set_step_refusal(&self, session_ref: &str, reason: Option<&str>) {
+    pub fn set_step_refusal(&self, session_ref: &str, refusal: Option<StepRefusal>) {
         let Ok(mut state) = self.state(session_ref) else {
             tracing::warn!(target: "compaction", reason = "step_refusal_unrecorded", "compaction state unreadable");
             return;
         };
-        if state.step_refused.as_deref() != reason {
-            state.step_refused = reason.map(str::to_owned);
+        if state.refused_step != refusal {
+            state.refused_step = refusal;
             if let Err(error) = self.put_state(session_ref, &state) {
                 tracing::warn!(target: "compaction", reason = "step_refusal_unrecorded", error = %error, "step refusal not recorded");
             }
@@ -415,8 +424,8 @@ impl Compaction {
     }
 
     /// The reason the last model step was refused, while it stands.
-    pub fn step_refusal(&self, session_ref: &str) -> Option<String> {
-        self.state(session_ref).ok()?.step_refused
+    pub fn step_refusal(&self, session_ref: &str) -> Option<StepRefusal> {
+        self.state(session_ref).ok()?.refused_step
     }
 
     /// A ceiling refusal still standing for the session. A newer view clears it.
@@ -872,7 +881,7 @@ impl Compaction {
         // The request goes out: an overflow pause and a standing refusal are over.
         state.overflow = None;
         state.ceiling = None;
-        state.step_refused = None;
+        state.refused_step = None;
         state.step_model = Some(model);
         state.sent = Some(Sent {
             text_tokens: opencode::estimate(lin.entries, &plan),

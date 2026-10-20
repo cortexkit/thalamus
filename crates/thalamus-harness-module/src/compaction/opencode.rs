@@ -132,14 +132,32 @@ pub fn model_of(entries: &[(u64, Value)]) -> Option<(String, String)> {
     })
 }
 
+/// The whole request one assistant message measured, in tokens: OpenCode 1.18.35
+/// stores `tokens.input` as the provider's input minus cache reads and cache writes
+/// (`packages/opencode/src/session/session.ts:361-377`: AI SDK v6's `inputTokens`
+/// includes cached tokens for every provider), so the request is
+/// `input + cache.read + cache.write`. OpenCode records absent usage as 0, and aborted
+/// or failed steps carry all-zero tokens, so a total of 0 is no reading: `None`.
+fn request_tokens(message: &Value) -> Option<u64> {
+    let info = &message["info"];
+    (info["role"] == "assistant").then_some(())?;
+    let tokens = &info["tokens"];
+    let total = tokens["input"]
+        .as_u64()?
+        .checked_add(tokens["cache"]["read"].as_u64()?)?
+        .checked_add(tokens["cache"]["write"].as_u64()?)?;
+    (total > 0).then_some(total)
+}
+
 /// The newest finished assistant's measured usage, as `(input, cache_read,
-/// cache_write, output)`. `None` unless that message records all four counts: a
-/// missing count is not a measured zero, and an older message's usage is not the
-/// latest.
+/// cache_write, output)`, from the newest message that holds a reading (see
+/// [`request_tokens`]). `None` unless that message records all four counts: a missing
+/// count is not a measured zero.
 pub fn last_usage(entries: &[(u64, Value)]) -> Option<(u64, u64, u64, u64)> {
-    let (_, message) = entries.iter().rev().find(|(_, message)| {
-        message["info"]["role"] == "assistant" && message["info"]["tokens"]["input"].is_u64()
-    })?;
+    let (_, message) = entries
+        .iter()
+        .rev()
+        .find(|(_, message)| request_tokens(message).is_some())?;
     let tokens = &message["info"]["tokens"];
     Some((
         tokens["input"].as_u64()?,
@@ -149,13 +167,15 @@ pub fn last_usage(entries: &[(u64, Value)]) -> Option<(u64, u64, u64, u64)> {
     ))
 }
 
-/// The newest assistant message's measured input tokens, with its ordinal.
-pub fn measured_input(entries: &[(u64, Value)]) -> Option<(u64, u64)> {
-    entries.iter().rev().find_map(|(ordinal, message)| {
-        let info = &message["info"];
-        (info["role"] == "assistant").then_some(())?;
-        Some((*ordinal, info["tokens"]["input"].as_u64()?))
-    })
+/// The newest real reading of a whole request at or after ordinal `from`, as
+/// `(ordinal, tokens)`. Rows without a reading are skipped, so an aborted step's
+/// all-zero row never hides an earlier real one.
+pub fn measured_input(entries: &[(u64, Value)], from: u64) -> Option<(u64, u64)> {
+    entries
+        .iter()
+        .rev()
+        .take_while(|(ordinal, _)| *ordinal >= from)
+        .find_map(|(ordinal, message)| Some((*ordinal, request_tokens(message)?)))
 }
 
 /// What a context-overflow error stated. `limit` is set only when the provider's own
