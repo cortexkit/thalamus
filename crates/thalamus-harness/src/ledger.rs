@@ -65,8 +65,8 @@ pub enum DeliveryCaller {
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeliveryRequest {
-    /// The caller's delivery id (the llm-runner's carry the `llmr:` prefix), or the
-    /// module's tracking id for a provider delivery.
+    /// The caller's delivery id (ids the llm-runner assigns start with `llmr:`), or the
+    /// module's own tracking id for a tool provider's delivery.
     pub delivery_id: DeliveryId,
     pub session: SessionId,
     pub class: DeliveryClass,

@@ -140,7 +140,8 @@ impl Drop for Live {
     }
 }
 type Slot = Arc<Mutex<Option<Live>>>;
-/// The bridge lane name the private OpenCode 1 host's records carry.
+/// The lane name stored on every session record this manager writes, marking which
+/// host adapter owns it (OpenCode 1, through the module-launched host and its plugin).
 const LANE_NAME: &str = "v1";
 mod delete;
 mod open;
