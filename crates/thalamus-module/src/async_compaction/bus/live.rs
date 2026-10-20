@@ -122,7 +122,7 @@ impl LiveBus {
         });
         let nats = NatsConnection::connect(&credential.server_url, options, config)
             .await
-            .map_err(|_| "bus_connect")?;
+            .map_err(|e| format!("bus_connect: {e}"))?;
         Ok(Connection { credential, nats })
     }
     async fn maintain(&self, slot: &mut Option<Connection>) -> Result<(), String> {
@@ -161,7 +161,11 @@ async fn credential_rpc(
             },
         )
         .await
-        .map_err(|_| "credential_call")?;
+        .map_err(|e| match e {
+            // The module error code names the refusal; nothing from a credential body.
+            subc_client_rs::CallError::Module(error) => format!("credential_call: {}", error.code),
+            _ => "credential_call".to_string(),
+        })?;
     serde_json::from_slice::<Value>(&bytes)
         .map_err(|_| "credential_decode")?
         .get("result")
@@ -187,17 +191,17 @@ impl Bus for LiveBus {
             context
                 .publish_with_headers(publication.subject, headers, Vec::new().into())
                 .await
-                .map_err(|_| "bus_publish")?
+                .map_err(|e| format!("bus_publish: {e}"))?
                 .await
-                .map_err(|_| "bus_ack")?;
+                .map_err(|e| format!("bus_ack: {e}"))?;
             Ok(())
         })
         .await
-        .unwrap_or(Err("bus_publish_timeout"));
+        .unwrap_or_else(|_| Err("bus_publish_timeout".to_string()));
         if result.is_err() {
             *slot = None;
         }
-        result.map_err(str::to_string)
+        result
     }
     async fn receive(&self) -> Result<Option<Delivery>, String> {
         let mut slot = self.connection.lock().await;
@@ -207,25 +211,25 @@ impl Bus for LiveBus {
             AccountNames::derive(&connection.credential.acct).map_err(|_| "bus_account")?;
         let context = async_nats::jetstream::new(connection.nats.client());
         tracing::debug!(stream=%account.streams().event, durable=DURABLE, "binding provisioned compaction consumer");
-        let stream = context
-            .get_stream(account.streams().event.clone())
+        // Bind the durable by name only. A module credential may read its own
+        // consumer (`$JS.API.CONSUMER.INFO.<stream>.<durable>`) but not the stream's
+        // info, so looking the stream up first is refused by the server's
+        // permissions and no view_ready is ever fetched.
+        let consumer: async_nats::jetstream::consumer::PullConsumer = context
+            .get_consumer_from_stream(DURABLE, &account.streams().event)
             .await
-            .map_err(|_| "bus_stream")?;
-        let consumer: async_nats::jetstream::consumer::PullConsumer = stream
-            .get_consumer(DURABLE)
-            .await
-            .map_err(|_| "bus_durable")?;
+            .map_err(|e| format!("bus_consumer_bind: {e}"))?;
         let mut messages = consumer
             .fetch()
             .max_messages(1)
             .expires(Duration::from_secs(1))
             .messages()
             .await
-            .map_err(|_| "bus_receive")?;
+            .map_err(|e| format!("bus_consumer_fetch: {e}"))?;
         let Some(message) = messages.next().await else {
             return Ok(None);
         };
-        let message = message.map_err(|_| "bus_receive")?;
+        let message = message.map_err(|e| format!("bus_consumer_message: {e}"))?;
         let receipt = message
             .info()
             .map_err(|_| "bus_message_info")?
@@ -257,7 +261,10 @@ impl Bus for LiveBus {
     async fn ack(&self, receipt: &str) -> Result<(), String> {
         let mut pending = self.pending.lock().await;
         let message = pending.get(receipt).ok_or("bus_ack_unknown")?;
-        message.double_ack().await.map_err(|_| "bus_ack")?;
+        message
+            .double_ack()
+            .await
+            .map_err(|e| format!("bus_ack: {e}"))?;
         pending.remove(receipt);
         Ok(())
     }

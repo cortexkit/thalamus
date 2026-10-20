@@ -23,8 +23,13 @@ use tokio::{
 };
 
 const LIMIT: Duration = Duration::from_secs(60);
+/// Every log segment under the proof's private root: the gateway's (written to
+/// `<state dir>/../logs`, a sibling of `AIPROXY_STATE_DIR`) and the provider's,
+/// staged or fake. The gateway runs at `CK_LOG=debug`, where the NATS client's own
+/// debug lines would fill any tail, so only lines at info and above are kept, plus
+/// the gateway's debug record of each catalog request's exact bytes.
 fn gateway_logs(root: &Path) -> String {
-    let mut pending = vec![root.join("state")];
+    let mut pending = vec![root.to_path_buf()];
     let mut result = String::new();
     while let Some(path) = pending.pop() {
         if path.is_dir() {
@@ -33,17 +38,17 @@ fn gateway_logs(root: &Path) -> String {
             }
         } else if path.extension().is_some_and(|extension| extension == "log") {
             if let Ok(text) = std::fs::read_to_string(&path) {
+                let kept: Vec<_> = text
+                    .lines()
+                    .filter(|line| {
+                        line.contains("tool.catalog request")
+                            || !(line.contains(" DEBUG ") || line.contains(" TRACE "))
+                    })
+                    .collect();
                 result.push_str(&format!(
                     "\n{}:\n{}",
                     path.display(),
-                    text.lines()
-                        .rev()
-                        .take(60)
-                        .collect::<Vec<_>>()
-                        .into_iter()
-                        .rev()
-                        .collect::<Vec<_>>()
-                        .join("\n")
+                    kept[kept.len().saturating_sub(80)..].join("\n")
                 ));
             }
         }
@@ -79,7 +84,10 @@ async fn status(consumer: &SubcConsumer, root: &Path) -> Value {
     serde_json::from_slice::<Value>(&bytes).unwrap()["result"].clone()
 }
 async fn request(addr: &str, root: &Path) -> String {
-    let body=json!({"model":"claude-sonnet-5","max_tokens":1000,"system":[{"type":"text","text":format!("Primary working directory: {}",root.display())}],"messages":[{"role":"user","content":"hello private bus"}]}).to_string();
+    request_with_model(addr, root, "claude-sonnet-5").await
+}
+async fn request_with_model(addr: &str, root: &Path, model: &str) -> String {
+    let body=json!({"model":model,"max_tokens":1000,"system":[{"type":"text","text":format!("Primary working directory: {}",root.display())}],"messages":[{"role":"user","content":"hello private bus"}]}).to_string();
     let mut stream = TcpStream::connect(addr).await.unwrap();
     stream.write_all(format!("POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nX-Claude-Code-Session-Id: bus-session\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
     let mut response = Vec::new();
@@ -316,7 +324,25 @@ async fn check(real_mc: bool) {
     .await
     .unwrap();
     let addr = ready["bound_addr"].as_str().unwrap();
-    let response = request(addr, root.path()).await;
+    let mut response = request(addr, root.path()).await;
+    if real_mc {
+        // Magic Context connects its compaction bus in the background after it
+        // registers, and refuses Setup as `provider_busy` until then. The gateway
+        // answers that turn with a retryable 503, which Claude Code retries. Only
+        // that exact refusal is waited out; any other refusal fails below.
+        const NOT_READY: &str = "provider_busy: Async compaction bus not ready";
+        timeout(LIMIT, async {
+            while !response.starts_with("HTTP/1.1 200")
+                && status(&consumer, daemon.root()).await["transform"]["last_unavailable_reason"]
+                    == NOT_READY
+            {
+                sleep(Duration::from_millis(100)).await;
+                response = request(addr, root.path()).await;
+            }
+        })
+        .await
+        .expect("Magic Context's compaction bus became ready");
+    }
     assert!(
         response.starts_with("HTTP/1.1 200"),
         "{response}\nstatus={}\n{}\n{}",
@@ -351,15 +377,7 @@ async fn check(real_mc: bool) {
         durable.info().await.unwrap()
     );
     if real_mc {
-        check_real_view(
-            &consumer,
-            &daemon,
-            &mut view_events,
-            addr,
-            root.path(),
-            &notice,
-        )
-        .await;
+        check_real_view(&daemon, &mut view_events, addr, root.path(), &notice).await;
         consumer.close().await;
         return;
     }
@@ -432,52 +450,19 @@ async fn check(real_mc: bool) {
 }
 
 async fn check_real_view(
-    consumer: &SubcConsumer,
     daemon: &PrivateDaemon,
     events: &mut async_nats::Subscriber,
     addr: &str,
     root: &Path,
     notice: &AdvanceNotice,
 ) {
-    use cortexkit_role_compaction_provider::ride::{RideAnswer, RideCause, RideRequest};
-    let options = CallOptions {
-        timeout: Duration::from_secs(5),
-        role_versions: Some(
-            [("compaction-provider".into(), "v1".into())]
-                .into_iter()
-                .collect(),
-        ),
-        ..Default::default()
-    };
-    let view = timeout(LIMIT, async {
-        loop {
-            let request = RideRequest::new(&notice.session_ref, RideCause::Ceiling, 1000);
-            let bytes = consumer
-                .call(
-                    RouteTarget::ToolProvider {
-                        module_id: "magic-context".into(),
-                    },
-                    BindIdentity::new(root, "runner", "bus-session"),
-                    json!({"method":"compaction.ride","params":request})
-                        .to_string()
-                        .into_bytes(),
-                    options.clone(),
-                )
-                .await
-                .expect("real compaction ride");
-            match serde_json::from_slice::<RideAnswer>(&bytes).expect("0.3.1 ride answer") {
-                RideAnswer::View { view } => break view,
-                RideAnswer::Nothing => sleep(Duration::from_millis(50)).await,
-                _ => panic!("unexpected 0.3.1 ride answer"),
-            }
-        }
-    })
-    .await
-    .expect("Magic Context prepares a view from the admitted read entry");
-    view.check().unwrap();
-    assert_eq!(view.session_ref, notice.session_ref);
-    assert_eq!(view.lineage_id, notice.lineage_id);
-    timeout(LIMIT, async {
+    // Magic Context answers compaction ops only to the runner that owns the
+    // conversation, the gateway's reserved principal, so this probe cannot ride
+    // for itself. A model change makes the gateway ride on the next request, and
+    // Magic Context announces the view that ride publishes.
+    let response = request_with_model(addr, root, "claude-haiku-4-5").await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let ready = timeout(LIMIT, async {
         loop {
             let event = events.next().await.unwrap();
             assert!(event.payload.is_empty());
@@ -489,18 +474,26 @@ async fn check_real_view(
                 .map(|(k, v)| (k.to_string(), v[0].to_string()))
                 .collect();
             let ready = ViewReady::from_headers(&headers).unwrap();
-            if ready.view_version == view.view_version {
-                assert_eq!(ready.digest, view.digest);
-                break;
+            if ready.session_ref == notice.session_ref {
+                assert_eq!(headers["Nats-Msg-Id"], ready.message_id());
+                break ready;
             }
         }
     })
     .await
-    .expect("real view_ready claim check");
+    .unwrap_or_else(|error| {
+        panic!(
+            "no real view_ready for the gateway's session: {error}\n{}\n{}",
+            gateway_logs(root),
+            daemon.log_text()
+        )
+    });
     let database = daemon.data_home.join("cortexkit/thalamus/store.db");
     timeout(LIMIT, async {
         loop {
-            assert!(request(addr, root).await.starts_with("HTTP/1.1 200"));
+            assert!(request_with_model(addr, root, "claude-haiku-4-5")
+                .await
+                .starts_with("HTTP/1.1 200"));
             let applied = {
                 use rusqlite::OptionalExtension;
                 let connection = rusqlite::Connection::open_with_flags(
@@ -517,7 +510,8 @@ async fn check_real_view(
                     .optional()
                     .unwrap()
             };
-            if applied.is_some_and(|version| version.parse::<u64>().unwrap() >= view.view_version) {
+            if applied.is_some_and(|version| version.parse::<u64>().unwrap() >= ready.view_version)
+            {
                 break;
             }
             sleep(Duration::from_millis(25)).await;

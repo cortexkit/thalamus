@@ -335,7 +335,34 @@ pub(crate) fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
+/// The last failure reason seen on one bus path. A new failure reason is logged
+/// at `warn` with its cause, repeats of it at `debug`, and the recovery at `info`,
+/// so a persistent failure names itself without a warning every loop.
+#[derive(Default)]
+struct BusHealth(Option<String>);
+impl BusHealth {
+    fn failed(&mut self, path: &'static str, reason: &str) {
+        if self.0.as_deref() == Some(reason) {
+            tracing::debug!(path, reason, "compaction bus still failing");
+        } else {
+            tracing::warn!(
+                path,
+                reason,
+                "compaction bus failing; a ceiling ride remains the fallback"
+            );
+            self.0 = Some(reason.to_string());
+        }
+    }
+    fn ok(&mut self, path: &'static str) {
+        if let Some(reason) = self.0.take() {
+            tracing::info!(path, previous = %reason, "compaction bus recovered");
+        }
+    }
+}
+
 async fn bus_worker(weak: Weak<LaneInner>) {
+    let mut intake = BusHealth::default();
+    let mut publish = BusHealth::default();
     loop {
         let Some(lane) = weak.upgrade() else {
             return;
@@ -360,12 +387,18 @@ async fn bus_worker(weak: Weak<LaneInner>) {
             {
                 continue;
             }
-            let _ = runtime.session.publish_pending(lane.bus.as_ref()).await;
+            match runtime.session.publish_pending(lane.bus.as_ref()).await {
+                Ok(_) => publish.ok("advance_notice_publish"),
+                Err(error) => publish.failed("advance_notice_publish", &error.to_string()),
+            }
         }
         let delivery = match lane.bus.receive().await {
-            Ok(delivery) => delivery,
+            Ok(delivery) => {
+                intake.ok("view_ready_intake");
+                delivery
+            }
             Err(error) => {
-                tracing::debug!(reason=%error, "compaction notification intake unavailable; a ceiling ride remains the fallback");
+                intake.failed("view_ready_intake", &error);
                 None
             }
         };
@@ -380,6 +413,7 @@ async fn bus_worker(weak: Weak<LaneInner>) {
                         }
                     }
                     Ok(None) => {
+                        tracing::info!(session_ref=%ready.session_ref, view_version=ready.view_version, "view_ready for a session this gateway does not hold; acknowledged and dropped");
                         let _ = lane.bus.ack(&delivery.receipt).await;
                     }
                     Err(error) => {
@@ -387,6 +421,7 @@ async fn bus_worker(weak: Weak<LaneInner>) {
                     }
                 }
             } else {
+                tracing::info!(receipt=%delivery.receipt, "compaction event without view_ready headers; acknowledged and dropped");
                 let _ = lane.bus.ack(&delivery.receipt).await;
             }
         }

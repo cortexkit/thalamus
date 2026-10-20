@@ -919,12 +919,19 @@ async fn run(
     let mut machine = runtime.session.ceiling_machine(budget, sent_ttl)?;
     for cause in rewrites.into_iter().take(1) {
         let Some(wait) = budget.pause_ms(10_000) else {
+            tracing::info!(cause = ?cause, "rewrite ride skipped: request deadline exhausted");
             break;
         };
+        let label = format!("{cause:?}");
         if let Ok(thalamus_runner_core::compaction::rides::Action::Ride(request)) =
             machine.rewrite_with_budget(&clock, cause, wait)
         {
             let view = tokio::select! { biased; view=machine.ride(&clock,runtime.provider.as_ref(),request)=>view, _=runtime.ready.notified()=>None };
+            tracing::info!(
+                cause = %label,
+                view_version = ?view.as_ref().map(|view| view.view_version),
+                "rewrite ride finished"
+            );
             if let Some(view) = view {
                 runtime.session.intake(
                     &contract::notice::ViewReady::for_view(&view),
