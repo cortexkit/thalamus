@@ -1,8 +1,8 @@
 # The harness module as an `llm-runner/v1` runner (OpenCode 1)
 
 `ck-thalamus-harness` serves the CortexKit `llm-runner/v1` role
-(`cortexkit-role-llm-runner` **=0.3.0**, published from commons
-`737490bbe9ee15f3c69c5781e461e6ef4e795dde`) for sessions it runs in a private OpenCode 1
+(`cortexkit-role-llm-runner` **=0.3.2**, published from commons
+`541c13f9d0ec816de6c48abf7fa33de8deb66612`) for sessions it runs in a private OpenCode 1
 host. A consumer drives these sessions exactly as it drives any other runner: every op
 is a `{method, params}` request on a session-bound management route to
 `thalamus-harness`. The session is the route bind's `(harness, project_root, session)`.
@@ -21,7 +21,7 @@ The older `harness.*` management ops still work unchanged beside this surface.
 |---|---|
 | major | `llm-runner/v1`, stability `alpha` |
 | ops | `role.describe`, `session.baseline`, `session.send`, `session.read`, `session.head`, `run.result`, `run.status`, `run.cancel`, `session.retract`, `session.subscribe`, `run.tool_calls`, `session.resolve` |
-| capabilities | `transcript_reads`, `run_ops`, `run_status`, `run_cancel`, `queue`, `steer`, `interrupt`, `retract`, `streaming`, `plans`, `retention`, `delivery_order`, `run_tool_calls`, `tags`, `compaction` |
+| capabilities | `transcript_reads`, `run_ops`, `run_status`, `run_cancel`, `queue`, `steer`, `interrupt`, `retract`, `streaming`, `plans`, `retention`, `delivery_order`, `run_tool_calls`, `run_usage`, `tags`, `compaction` |
 | `session_capabilities_from` | `admission` |
 | `max_bytes` | default 1 MiB, maximum 3 MiB |
 | `steer_receipt` | `confirm`: a steer counts as delivered only once the host's own history shows it |
@@ -327,7 +327,8 @@ the member, before any send is recorded. There is no generic fallback to `queue`
 | `structured_output` | refused | `structured_output` is refused |
 | `adopt` | later | Served with the host-start head plan; `session.adopt` currently refuses `invalid_params` naming `method` |
 | `tags` | **served** | Every session's text parts and finished tool outputs are tagged in the shared tag ledger and served in reads and `session.resolve`; `plan.render_tags: true` renders them with or without a compaction provider (see [Tags](#tags)) |
-| `run_tool_calls` | served | Durable `run.tool_calls` pages with host arguments, outcome and stored JSON result size |
+| `run_tool_calls` | served | Durable `run.tool_calls` pages with host arguments, outcome, stored JSON result size and the serving module as `dispatched_to`; a call the host is still running is `indeterminate` |
+| `run_usage` | served | `usage` on `run.result` and `run.status`, from OpenCode's stored token counts (see [Run usage](#run-usage)) |
 | `delivery_order` | served | Ordered lists, pending sends, sender grants, dedupe/expiry and typed templates |
 
 | Landing mode | Status now | Meaning |
@@ -368,10 +369,26 @@ participate in send identity.
 `run.tool_calls {run_id, after?, limit?}` returns calls in host part/step order. A
 repeated model call ID is not used as the call's unique position. `args` is the host's
 stored JSON input without truncation or tag rewriting. Completed/error host states
-map to `succeeded`/`failed`; an unfinished native state is an open `pending` outcome,
-not invented dispatch evidence. `result_bytes` counts the JSON encoding of the stored
-`output` or `error` value, absent when none exists. Host dispatch evidence is not
-invented: `call_key` and `dispatched_to` remain absent when unknown. The default/maximum count limits are 50/500 calls; pages stop at 1 MiB of call
+map to `succeeded`/`failed`; an unfinished native state in a finished row is an open
+`pending` outcome, not invented dispatch evidence. `result_bytes` counts the JSON
+encoding of the stored `output` or `error` value, absent when none exists.
+
+A call in the assistant row OpenCode is still writing (its step has not finished, so
+the row is not in the transcript yet) is listed as `indeterminate`, with no
+`result_bytes`, at the ordinal that row will take; this holds even when the host
+already has the call's result, because the runner's record does not. Only the row's
+leading parts that OpenCode handed to their tool (`running`, `completed` or `error`)
+are listed: a part the model is still writing can change its arguments, and a listed
+call's place and arguments never change. Once the finished row is ingested the same
+calls read `succeeded` or `failed` with their result size.
+
+`dispatched_to` is the module of the session's native-tool registration that serves
+the call's tool name, for a call OpenCode handed to its tool: the module's native-tool
+lane routes every call of a registered name to that module. A call to one of
+OpenCode's own tools, or one never handed to its tool, has no `dispatched_to`.
+`call_key` stays absent: the host exposes no dispatch key.
+
+The default/maximum count limits are 50/500 calls; pages stop at 1 MiB of call
 JSON. One oversized call is returned whole if it fits a 4 MiB transport frame;
 otherwise `reply_too_large` names that call. A cursor must have been issued for
 the same run. Invalid `after`/zero `limit` refuse by those field names.
@@ -387,6 +404,31 @@ not-executed results for pending calls, not a provider's overflow error. Provide
 failures retain the error path. This seam does not implement an async wait:
 0.3.0's future `context_ceiling_wait` is **active**, not paused, and requires a durable
 stream/head reason and status deadline while the views engine waits for a view.
+
+### Run usage
+
+`run.result` and `run.status` carry `usage` (contract §6.4) for every run, counted from
+the completed OpenCode assistant rows the run owns: each row is one model step, under
+its `providerID`, `modelID` and `variant` in `by_model`. OpenCode 1.18.35 stores
+`tokens: {input, output, reasoning, cache: {read, write}}` on each row, filled by
+`Session.getUsage` (`packages/opencode/src/session/session.ts:338-377`):
+
+| `usage` field | From the row | Why |
+|---|---|---|
+| `input_tokens` | `tokens.input` | OpenCode already subtracts cache reads and writes from the provider's input count; §6.4 and §9.3 keep input, cache-read and cache-write as separate counts |
+| `cached_input_tokens` | `tokens.cache.read` | |
+| `cache_write_tokens` | `tokens.cache.write` | |
+| `output_tokens` | `tokens.output + tokens.reasoning` | OpenCode subtracts reasoning from the provider's output count; this restores the provider's own count |
+| `reasoning_tokens` | `tokens.reasoning` | |
+
+OpenCode stores every count the provider did not report as `0`, and an aborted or
+failed step as all zeros, so a stored `0` cannot be told from "not reported". A count
+is therefore a reading only above zero: a zero adds to no total, a step whose counts
+are all zero counts in `unreported_steps`, and a total is absent until some step
+reports it (reasoning is absent unless a step reported reasoning). A provider's genuine
+`0` reads as "not known", which §6.4 allows; a total no step reported is never written
+as `0`, which §6.4 forbids. A run with no completed step reports
+`{"steps": 0, "unreported_steps": 0, "by_model": []}`.
 
 ## Published conformance kit 0.7.0: integration handoff
 
@@ -496,9 +538,10 @@ real external adapter described above; no passed/failed live verdict is claimed.
 | `tags_resolve_unknown_tag_refused` | passed live | 481b9d4a run, see the conformance README |
 | `tags_resolve_range_refused` | passed live | 481b9d4a run, see the conformance README |
 | `tags_model_written_tags_stored_verbatim` | passed live | 481b9d4a run, see the conformance README |
-| `run_tool_calls_listed_in_dispatch_order` | unverified | Real daemon route; scripted model and conformance_echo provider; three ordered calls with exact args/results; provider attribution must be observed, not guessed |
-| `run_tool_calls_unknown_run_refused` | unverified | Real daemon route; scripted model and conformance_echo provider |
-| `run_tool_calls_indeterminate_until_result` | unverified | Real daemon route; scripted model and conformance_echo provider; held native tool; actual dispatch-intent/outcome evidence (not yet exposed) |
+| `run_tool_calls_listed_in_dispatch_order` | passed live | 481b9d4a run with kit 0.8.1, see the conformance README; `dispatched_to` comes from the session's native-tool registrations |
+| `run_tool_calls_unknown_run_refused` | passed live | 481b9d4a run with kit 0.8.1, see the conformance README |
+| `run_tool_calls_indeterminate_until_result` | passed live | 481b9d4a run with kit 0.8.1, see the conformance README; the held call is listed from the row the host is still writing |
+| `run_usage_counts_reported_steps` | passed live | 481b9d4a run with kit 0.8.1, see the conformance README; the case's session runs on the rig's Anthropic-protocol provider, the one that carries cache-write counts |
 | `run_context_ceiling_wait_is_not_a_stall` | not applicable | Ceiling waiting is served with views wiring; HoldContextCeiling is not available |
 | `delivery_order_never_starts_a_run` | unverified | Real daemon route; scripted model and conformance_echo provider; plan_sender/send_fields_with_plan; native boundary observations, turn_system_supported=false |
 | `delivery_order_first_possible_mode` | unverified | Real daemon route; scripted model and conformance_echo provider; plan_sender/send_fields_with_plan; native boundary observations, turn_system_supported=false |

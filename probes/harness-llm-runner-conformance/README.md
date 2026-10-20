@@ -1,18 +1,18 @@
 # Harness llm-runner private-daemon conformance
 
 `real_runner_conformance` is an opt-in Mac integration test of the published
-`cortexkit-role-llm-runner-conformance = 0.7.1` kit against the real
+`cortexkit-role-llm-runner-conformance = 0.8.1` kit against the real
 `ck-thalamus-harness` process and stock OpenCode **1.18.35**. It is not a CI job.
 The kit is a dev-dependency of this separate workspace, with its own lockfile;
 its SUBC 0.32 / runner 0.3 contracts do not change the production workspace pins.
 The module is consumed by path with its opt-in `test-support` and
 `runner-crash-hooks` features. The binary uses the module's actual `src/main.rs`,
 not a replacement wire server. The kit and runner contract are pinned exactly
-(`=0.7.1`, `=0.3.0`; 0.7.1 gives sibling tool calls distinct ids); adding them to the root workspace would bring SUBC 0.32 beside
+(`=0.8.1`, `=0.3.2`; 0.8.x needs llm-runner ^0.3.1); adding them to the root workspace would bring SUBC 0.32 beside
 production's 0.31 graph and break the production lock/daemon invariant checked by
 `probes/pin_reachability.py`.
 
-The `inventory` example prints all 109 published cases with their requirements,
+The `inventory` example prints all 110 published cases with their requirements,
 read from the kit's own `CASES`:
 
 ```sh
@@ -44,6 +44,14 @@ inventing answers. A bounded catalog of 1,024 distinct model IDs associates each
 kit session with its script, including across restarts. It selects the turn by
 the count of assistant messages in the actual incoming history, not by request
 count. Text, reasoning and tool-call parts retain their content and order.
+A session whose script reports usage (`run_usage_counts_reported_steps`) runs on a
+second OpenCode provider, `conformance-anthropic` (`@ai-sdk/anthropic`), served by the
+same loopback over the Anthropic Messages protocol (`anthropic_events` in
+`tests/support/model.rs`): the OpenAI-compatible protocol has no cache-write count
+(`@ai-sdk/openai-compatible` leaves `cacheWrite` undefined), so only the Anthropic
+protocol carries every scripted count to OpenCode. Usage rides as Anthropic reports
+it: uncached `input_tokens`, `cache_read_input_tokens` and
+`cache_creation_input_tokens` on `message_start`, `output_tokens` on `message_delta`.
 The separately supervised `conformance-tools` module serves `conformance_echo`:
 actual arguments select the scripted result, invocations are counted at the
 provider boundary, and held calls wait for explicit release. Scripts, counters
@@ -211,10 +219,13 @@ to OpenCode, not the bytes the provider received; a step under an applied view i
 recorded, since a 0.3.1 view's replacements name no CompactionMessage. A build
 without the feature contains none of this code (`tests/runner_crash_hooks.rs`).
 
-Run on 2026-10-20 with daemon 481b9d4a and stock OpenCode 1.18.35 (kit 0.7.1):
-**54 PASS, 5 FAIL, 43 SKIP, 7 N/A**. All seven tags cases and
-`compaction_unavailable_distinct_from_refuse` pass. The five failures are the ones
-listed under Status and checks below.
+Run on 2026-10-20 with daemon 481b9d4a and stock OpenCode 1.18.35, kit 0.8.1 and
+runner contract 0.3.2 (110 cases): **57 PASS, 3 FAIL, 43 SKIP, 7 N/A**. All seven tags
+cases, `compaction_unavailable_distinct_from_refuse`, the three `run_tool_calls` cases
+and `run_usage_counts_reported_steps` pass. The three failures are `crash_at_Admitted`,
+`crash_at_SendRecorded` and `delivery_order_first_possible_mode`, for the causes in the
+table under Status and checks below. The previous run (kit 0.7.1, 109 cases) was 54
+PASS, 5 FAIL, 43 SKIP, 7 N/A.
 
 ## Live compaction run (Magic Context)
 
@@ -265,14 +276,13 @@ preflight passes (two model requests, one echo invocation, scripted result in th
 second request). Of 109 cases: **46 PASS, 5 FAIL, 50 SKIP, 8 N/A**. Four named real
 kills were recorded (`Admitted`, `SendRecorded`, `ToolResultRecorded`, `Terminal`, each
 `fault_hook_then_process_kill`), each followed by a same-root restart. The suite
-**fails** on the five cases below; every one is a runner or host behaviour, not a rig
+**fails** on the cases below (the table lists the three that still fail as of the
+kit 0.8.1 run above); every one is a runner or host behaviour, not a rig
 defect:
 
 | Case | Kit output | Cause |
 |---|---|---|
 | `crash_at_Admitted`, `crash_at_SendRecorded` | the run did not end within 400 polls | After the restart the module refuses to reopen the OpenCode session (`harness_launch` refused with `resume_unsupported`), so the accepted-but-never-delivered send is never handed over and its run stays `pending` |
-| `run_tool_calls_listed_in_dispatch_order` | run.tool_calls listed 2 calls, the run made 3 | The case gives two sibling calls the same model call id. OpenCode stored one tool part for that id (the second call's input) and dispatched only one of them: the provider saw two of the three calls |
-| `run_tool_calls_indeterminate_until_result` | while its call is held, run.tool_calls lists [] | The runner withholds unfinished host rows, so a held call is not listed |
 | `delivery_order_first_possible_mode` | the send naming tool_result first records delivery steer | OpenCode 1 cannot land a prompt as a tool result; the runner falls through to steer |
 
 The 50 skips name what is missing: groups the runner does not advertise (adopt,
