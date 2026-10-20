@@ -59,17 +59,15 @@ impl Drop for Managed {
     }
 }
 fn fake_config(root: &std::path::Path, bridge: bool) -> Config {
-    use std::os::unix::fs::PermissionsExt;
     let executable = root.join("opencode");
-    fs::write(
+    crate::tests::executable_fixture::write_fixture_executable(
         &executable,
-        include_str!("../../thalamus-harness-opencode/src/host/fake_opencode.py").replace(
+        &include_str!("../../thalamus-harness-opencode/src/host/fake_opencode.py").replace(
             r#"result = {"id": "ses_fake"}"#,
             r#"result = {"id": "ses_fake", "directory": self.headers.get("x-opencode-directory")}"#,
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        || {},
+    );
     fs::write(
         root.join("options.json"),
         json!({"bridge":bridge}).to_string(),

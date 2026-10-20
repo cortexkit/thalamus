@@ -1166,7 +1166,6 @@ async fn real_opencode1_llm_runner_session() {
 /// prompt's `variant`, beside its model, on every send.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_send_model_variant_reaches_every_opencode_prompt() {
-    use std::os::unix::fs::PermissionsExt;
     let root = crate::tests::scratch::scratch("runner-variant");
     let (store, ledger) = crate::tests::open(&root.join("store.db"));
     let executable = root.join("opencode");
@@ -1187,8 +1186,7 @@ async fn the_send_model_variant_reaches_every_opencode_prompt() {
             r#"result = {"id": "ses_fake"}"#,
             r#"result = {"id": "ses_fake", "directory": self.headers.get("x-opencode-directory")}"#,
         );
-    std::fs::write(&executable, fake).unwrap();
-    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    crate::tests::executable_fixture::write_fixture_executable(&executable, &fake, || {});
     std::fs::write(
         root.join("options.json"),
         json!({"bridge": true}).to_string(),
