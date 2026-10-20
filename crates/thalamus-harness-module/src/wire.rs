@@ -29,6 +29,13 @@ use tokio::{
 const HELLO_TIMEOUT: Duration = Duration::from_secs(30);
 const QUEUE_CAPACITY: usize = 64;
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
+/// The llm-runner contract's transport frame limit, 4,194,304 bytes including the
+/// 21-byte frame header (CONTRACT.md §2 and §12, where the same limit bounds replies).
+/// It is the only limit on a runner operation's request: a `session.send` carries its
+/// prompt and system text whole, and Magic Context's historian system prompt alone is
+/// about 63 KB, so the 64 KiB cap above, meant for management requests, does not
+/// apply to runner operations.
+pub(crate) const RUNNER_FRAME_LIMIT: usize = 4_194_304;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 const DECLARE_AGENT_DATA: bool = true;
@@ -821,7 +828,14 @@ async fn serve_with_participant<R: AsyncRead + Unpin>(
                     });
                     continue;
                 }
-                if let Some((method, params)) = runner_operation(&frame) {
+                if let Some(operation) = runner_operation(&frame) {
+                    let (method, params) = match operation {
+                        Ok(operation) => operation,
+                        Err(refusal) => {
+                            send(tx, refusal_frame(&frame, &refusal)?).await?;
+                            continue;
+                        }
+                    };
                     while runner_jobs.try_join_next().is_some() {}
                     subscriptions.retain(|_, handle| !handle.is_finished());
                     let Some(runner) = runner.clone() else {
@@ -933,18 +947,35 @@ async fn serve_with_participant<R: AsyncRead + Unpin>(
 }
 
 /// The method and params of a request this module's `llm-runner/v1` surface serves.
-fn runner_operation(frame: &Frame) -> Option<(String, serde_json::Value)> {
-    if frame.body.len() > MAX_REQUEST_BYTES {
+/// The runner operation a request frame carries, decided by its method and never by
+/// its size, so a large runner request is never answered by the management parser.
+/// `None` when the frame is not a runner operation. A runner operation whose frame is
+/// above [`RUNNER_FRAME_LIMIT`] is refused `invalid_params`, naming its size and the
+/// limit; the transport closes a connection that sends such a frame before it gets
+/// here, so this only guards a transport that does not.
+pub(crate) fn runner_operation(
+    frame: &Frame,
+) -> Option<Result<(String, serde_json::Value), crate::runner::Refusal>> {
+    let mut body: serde_json::Value = serde_json::from_slice(&frame.body).ok()?;
+    let method = body.get("method")?.as_str()?.to_owned();
+    if !crate::runner::serves(&method, body.get("params")) {
         return None;
     }
-    let body: serde_json::Value = serde_json::from_slice(&frame.body).ok()?;
-    let method = body.get("method")?.as_str()?;
-    crate::runner::serves(method, body.get("params")).then(|| {
-        (
-            method.to_owned(),
-            body.get("params").cloned().unwrap_or(serde_json::json!({})),
-        )
-    })
+    let bytes = frame.body.len() + subc_protocol::HEADER_LEN;
+    if bytes > RUNNER_FRAME_LIMIT {
+        return Some(Err(crate::runner::Refusal::new(
+            cortexkit_role_llm_runner::errors::INVALID_PARAMS,
+            "the request exceeds the transport frame limit",
+            Some(
+                serde_json::json!({"field": "request", "bytes": bytes, "limit": RUNNER_FRAME_LIMIT}),
+            ),
+        )));
+    }
+    let params = body
+        .get_mut("params")
+        .map(serde_json::Value::take)
+        .unwrap_or(serde_json::json!({}));
+    Some(Ok((method, params)))
 }
 
 fn reply_text(request: &Frame, ty: FrameType, text: &str) -> Result<Frame, Error> {

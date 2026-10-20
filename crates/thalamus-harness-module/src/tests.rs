@@ -687,6 +687,67 @@ async fn control_stays_responsive_during_hung_core_and_correlates_replies() {
     drainer.abort();
 }
 
+/// A runner operation is routed by its method at any size the transport carries. A
+/// ~100 KB `session.send` (Magic Context's historian sends are larger than 64 KiB)
+/// reaches the runner surface, here unwired, rather than the management parser and its
+/// 64 KiB cap; a frame exactly at the llm-runner contract's 4,194,304-byte limit is
+/// still a runner request; one byte over it gets the runner's own refusal naming the
+/// size and the limit. A management request keeps the 64 KiB cap.
+#[tokio::test]
+async fn runner_requests_are_routed_by_method_up_to_the_contract_frame_limit() {
+    let (mut module, mut daemon) = tokio::io::duplex(1 << 20);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let control = tokio::spawn(async move {
+        wire::serve(&mut module, &tx, None, Arc::new(Health::default())).await
+    });
+    let send = |prompt: usize| serde_json::json!({"method":"session.send","params":{"prompt":"x".repeat(prompt),"send_id":"s"}});
+    // The prompt length that makes the whole frame, header included, exactly the limit.
+    let base = serde_json::to_vec(&send(0)).unwrap().len();
+    let at_limit = wire::RUNNER_FRAME_LIMIT - subc_protocol::HEADER_LEN - base;
+    let cases = [
+        (1, send(100_000)),
+        (
+            2,
+            serde_json::json!({"method":"harness.describe","params":{"pad":"x".repeat(100_000)}}),
+        ),
+        (3, send(at_limit)),
+        (4, send(at_limit + 1)),
+    ];
+    let mut answers = Vec::new();
+    for (corr, body) in cases {
+        let request = frame(2, corr, body);
+        let length = request.body.len() + subc_protocol::HEADER_LEN;
+        write_frame(&mut daemon, &request).await.unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.header.corr, corr);
+        assert_eq!(response.header.ty, FrameType::Error);
+        let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+        answers.push((length, body));
+    }
+    let unwired = |body: &serde_json::Value| {
+        body["code"] == "transient" && body["message"] == "the llm-runner surface is not available"
+    };
+    assert!(unwired(&answers[0].1), "{}", answers[0].1);
+    assert_eq!(answers[1].1["code"], "invalid_request");
+    assert_eq!(answers[1].1["message"], "request exceeds 64 KiB");
+    assert_eq!(answers[2].0, wire::RUNNER_FRAME_LIMIT);
+    assert!(unwired(&answers[2].1), "{}", answers[2].1);
+    assert_eq!(answers[3].0, 4_194_305);
+    assert_eq!(
+        answers[3].1,
+        serde_json::json!({
+            "code": "invalid_params",
+            "message": "the request exceeds the transport frame limit",
+            "detail": {"field": "request", "bytes": 4_194_305, "limit": 4_194_304},
+        })
+    );
+    drop(daemon);
+    assert!(control.await.unwrap().is_ok());
+}
+
 /// Entorhinal must discover the harness's agent-data service now that exports use Engram.
 #[test]
 fn manifest_announces_agent_data_with_all_harness_session_types() {

@@ -3311,6 +3311,33 @@ expect_red = ["agent_data_tests::activate_preserves_live_and_staged_state_on_loc
 expect_message = "called `Result::unwrap_err()` on an `Ok` value"
 
 [[control]]
+id = "harness-module-runner-ops-not-capped-at-64kib"
+guards = "A runner operation is routed by its method at any size up to the llm-runner frame limit; the management 64 KiB cap never refuses a large session.send"
+file = "crates/thalamus-harness-module/src/wire.rs"
+old = "    let bytes = frame.body.len() + subc_protocol::HEADER_LEN;"
+new = '''    if frame.body.len() > MAX_REQUEST_BYTES { return None; } // NON-VACUITY BREAK
+    let bytes = frame.body.len() + subc_protocol::HEADER_LEN;'''
+test_file = "crates/thalamus-harness-module/src/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["tests::runner_requests_are_routed_by_method_up_to_the_contract_frame_limit"]
+
+[[control]]
+id = "harness-module-runner-frame-limit-counts-header"
+guards = "The runner's request limit is the whole frame, the 21-byte header included, as the llm-runner contract states"
+file = "crates/thalamus-harness-module/src/wire.rs"
+old = "    let bytes = frame.body.len() + subc_protocol::HEADER_LEN;"
+new = "    let bytes = frame.body.len(); // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-module/src/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["tests::runner_requests_are_routed_by_method_up_to_the_contract_frame_limit"]
+
+[[control]]
 id = "harness-agent-data-announced-with-door"
 guards = "Discovery includes the harness agent-data/v1 participant and all three harness session kinds"
 file = "crates/thalamus-harness-module/src/wire.rs"
