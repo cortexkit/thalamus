@@ -1,8 +1,9 @@
 //! The per-send run limits this runner honours on OpenCode 1: `tools: []` (the session
 //! is offered no tools), `generation.max_output_tokens` (an output cap on every model
 //! request) and `stop_when.max_steps` (the run ends `max_steps` after that many model
-//! steps). They ride in a send's runner parameters, at the wire positions llm-runner
-//! 0.3.4 names for its `no_tools`, `max_output_tokens` and `max_steps` groups.
+//! steps). They ride in a send's runner parameters, as llm-runner 0.3.4 section 9.3.1
+//! defines them for its `no_tools`, `max_output_tokens` and `max_steps` groups. The
+//! runner declares each group only while it can enforce it ([`super::describe_with`]).
 //!
 //! All three are fixed when the session is admitted. `tools` is accepted only on the
 //! admitting send of a plan-less session, because OpenCode 1 can only deny tools for
@@ -13,10 +14,10 @@
 use super::read::Row;
 use super::*;
 
-/// The error text the OpenCode plugin gives a tool call it blocked before execution
-/// because the run reached its step limit: the call's never-executed result
-/// (llm-runner contract section 6, hard stops). It must match
-/// `NOT_EXECUTED` in `opencode-plugin/thalamus/shim/index.mjs`.
+/// The error text the OpenCode plugin puts on a tool call it blocked before execution
+/// because the run reached its step limit. The runner contract requires such a call to
+/// be recorded as never executed. It must match `NOT_EXECUTED` in
+/// `opencode-plugin/thalamus/shim/index.mjs`.
 pub(super) const NOT_EXECUTED: &str = "THALAMUS_TOOL_NOT_EXECUTED";
 
 /// The run limits a single send asks for: an output-token cap and a maximum number of
@@ -29,40 +30,47 @@ pub(super) struct RunParams {
     pub max_steps: Option<u64>,
 }
 
-/// A positive integer member of an object that may carry only that member, such as
-/// `generation.max_output_tokens`. Any other member is refused by its full name.
-fn only_positive(object: &Map<String, Value>, group: &str, name: &str) -> Result<u64, Refusal> {
-    let value = object.get(group).expect("caller checked presence");
-    let members = value
-        .as_object()
-        .ok_or_else(|| Refusal::invalid(group.to_owned()))?;
-    if let Some(other) = members.keys().find(|k| k.as_str() != name) {
-        return Err(Refusal::invalid(format!("{group}.{other}")));
+/// Refuse any member of `group` (`generation`, `stop_when`) other than the one limit
+/// this runner honours there, by its full name: `generation.temperature`, say.
+fn only_member(object: &Map<String, Value>, group: &str, name: &str) -> Result<(), Refusal> {
+    let other = object
+        .get(group)
+        .and_then(Value::as_object)
+        .and_then(|members| members.keys().find(|k| k.as_str() != name).cloned());
+    match other {
+        Some(other) => Err(Refusal::invalid(format!("{group}.{other}"))),
+        None => Ok(()),
     }
-    members
-        .get(name)
-        .and_then(Value::as_u64)
-        .filter(|n| *n > 0)
-        .ok_or_else(|| Refusal::invalid(format!("{group}.{name}")))
 }
 
-/// Decode the run limits a send names. A non-empty `tools` is still refused: this
-/// runner offers no per-send tool list, only "no tools at all".
+/// Decode the run limits a send names, through llm-runner 0.3.4's typed accessors
+/// (`SendRequest::no_tools`, `max_output_tokens`, `max_steps`), which read the members
+/// at their wire positions and name the offending field of a malformed one. A
+/// non-empty `tools` is still refused: this runner offers no per-send tool list, only
+/// "no tools at all". A null member is taken as absent, as for the send's other members.
 pub(super) fn parse(object: &Map<String, Value>) -> Result<RunParams, Refusal> {
-    let mut params = RunParams::default();
-    if let Some(tools) = object.get("tools").filter(|v| !v.is_null()) {
-        if !tools.as_array().is_some_and(Vec::is_empty) {
-            return Err(Refusal::invalid("tools"));
+    let mut request = cortexkit_role_llm_runner::send::SendRequest::new("", "");
+    for member in ["tools", "generation", "stop_when"] {
+        if let Some(value) = object.get(member).filter(|v| !v.is_null()) {
+            request
+                .runner_params
+                .insert(member.to_owned(), value.clone());
         }
-        params.no_tools = true;
     }
-    if object.get("generation").is_some_and(|v| !v.is_null()) {
-        params.max_output_tokens = Some(only_positive(object, "generation", "max_output_tokens")?);
-    }
-    if object.get("stop_when").is_some_and(|v| !v.is_null()) {
-        params.max_steps = Some(only_positive(object, "stop_when", "max_steps")?);
-    }
-    Ok(params)
+    let no_tools = match request.no_tools().map_err(Refusal::invalid)? {
+        Some(true) => true,
+        Some(false) => return Err(Refusal::invalid("tools")),
+        None => false,
+    };
+    let max_output_tokens = request.max_output_tokens().map_err(Refusal::invalid)?;
+    let max_steps = request.max_steps().map_err(Refusal::invalid)?;
+    only_member(&request.runner_params, "generation", "max_output_tokens")?;
+    only_member(&request.runner_params, "stop_when", "max_steps")?;
+    Ok(RunParams {
+        no_tools,
+        max_output_tokens,
+        max_steps,
+    })
 }
 
 /// Refuse with `invalid_params`, naming the field, any limit this host can't enforce,

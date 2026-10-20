@@ -369,7 +369,7 @@ version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dcb7ef8317fc81cf4b18cdabd204b83ad6aed21282ecd21fd60cac4c58c39cd1"
 dependencies = [
- "cortexkit-role-llm-runner 0.3.2",
+ "cortexkit-role-llm-runner 0.3.4",
  "serde",
  "serde_jcs",
  "serde_json",
@@ -390,9 +390,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-llm-runner"
-version = "0.3.2"
+version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b5f47122283d0d15b5962721bd508871414e0540be576559a64673252f35958"
+checksum = "ddd8d0b337a66b5a558860a6919d41407d505d6eb0f37c5e9528fc9006f1b009"
 dependencies = [
  "serde",
  "serde_jcs",
@@ -1809,7 +1809,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "cortexkit-role-agent-data",
- "cortexkit-role-llm-runner 0.3.2",
+ "cortexkit-role-llm-runner 0.3.4",
  "cortexkit-store",
  "http-body-util",
  "hyper",
@@ -1880,7 +1880,7 @@ dependencies = [
  "cortexkit-log",
  "cortexkit-paths",
  "cortexkit-role-agent-data",
- "cortexkit-role-llm-runner 0.3.2",
+ "cortexkit-role-llm-runner 0.3.4",
  "cortexkit-role-tool-provider",
  "cortexkit-store",
  "cortexkit-store-types",
@@ -1981,7 +1981,7 @@ dependencies = [
  "cortexkit-paths",
  "cortexkit-role-compaction-provider 0.2.2",
  "cortexkit-role-compaction-provider 0.3.1",
- "cortexkit-role-llm-runner 0.3.2",
+ "cortexkit-role-llm-runner 0.3.4",
  "cortexkit-role-step-transform-provider",
  "cortexkit-store",
  "cortexkit-store-types",
@@ -2015,7 +2015,7 @@ name = "thalamus-runner-core"
 version = "0.1.0"
 dependencies = [
  "cortexkit-role-compaction-provider 0.3.1",
- "cortexkit-role-llm-runner 0.3.2",
+ "cortexkit-role-llm-runner 0.3.4",
  "cortexkit-store",
  "rusqlite",
  "serde",

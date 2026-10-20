@@ -168,6 +168,23 @@ pub fn serves(method: &str, params: Option<&Value>) -> bool {
 
 /// The `role.describe` answer: a build-level description, the same for every session.
 pub fn describe() -> Value {
+    describe_with(host::RunLimitSupport::default())
+}
+
+/// `role.describe` for a runner whose host enforces the run limits in `limits`: each of
+/// the `no_tools`, `max_output_tokens` and `max_steps` groups is declared only while the
+/// host enforces it, so an owner never sends a limit that would be refused.
+pub fn describe_with(limits: host::RunLimitSupport) -> Value {
+    let mut capabilities: Vec<String> = GROUPS.iter().map(|g| (*g).to_owned()).collect();
+    for (group, enforced) in [
+        (groups::MAX_STEPS, limits.max_steps),
+        (groups::MAX_OUTPUT_TOKENS, limits.max_output_tokens),
+        (groups::NO_TOOLS, limits.no_tools),
+    ] {
+        if enforced {
+            capabilities.push(group.to_owned());
+        }
+    }
     let describe = cortexkit_role_llm_runner::describe::RoleDescribe::new(
         vec![Major::new(
             cortexkit_role_llm_runner::PROVIDES,
@@ -176,7 +193,7 @@ pub fn describe() -> Value {
         )],
         env!("CARGO_PKG_VERSION"),
     )
-    .with_capabilities(GROUPS.iter().map(|g| (*g).to_owned()).collect())
+    .with_capabilities(capabilities)
     .with_session_capabilities_from(groups::source::ADMISSION)
     .with_max_bytes(MAX_BYTES_DEFAULT, MAX_BYTES_MAXIMUM)
     .with_steer_receipt(cortexkit_role_llm_runner::describe::steer_receipt::CONFIRM)
@@ -563,7 +580,7 @@ impl Runner {
         let text = |value: Value| Ok(value.to_string());
         self.provider_route(binding, method)?;
         match method {
-            ops::ROLE_DESCRIBE => text(describe()),
+            ops::ROLE_DESCRIBE => text(describe_with(self.host.run_limit_support())),
             ops::SESSION_BASELINE => text(self.baseline(binding, &params).await?),
             ops::SESSION_SEND => text(self.send(binding, params).await?),
             ops::SESSION_ADOPT if GROUPS.contains(&groups::ADOPT) => {

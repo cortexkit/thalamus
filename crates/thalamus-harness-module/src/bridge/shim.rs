@@ -106,6 +106,9 @@ pub trait ViewSource: Send + Sync {
     fn current(&self, session: &str) -> View;
 }
 
+/// The largest integer a JavaScript number holds exactly (`Number.MAX_SAFE_INTEGER`).
+const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+
 /// Limits sent with a model-step reply: the output-token cap the plugin sets in
 /// `chat.params`, and whether the step is the run's last allowed one, whose tool calls
 /// the plugin blocks before they execute.
@@ -122,7 +125,11 @@ impl StepLimits {
         }
         let mut limits = json!({});
         if let Some(cap) = self.max_output_tokens {
-            limits["max_output_tokens"] = json!(cap);
+            // The plugin reads numbers as JavaScript doubles and refuses a cap that is
+            // not a safe integer. Any cap above 2^53 - 1 is far above every model's own
+            // output maximum, so it is sent as that largest safe integer: the effective
+            // cap (the smaller of the two) is the same.
+            limits["max_output_tokens"] = json!(cap.min(MAX_SAFE_INTEGER));
         }
         if self.final_step {
             limits["final_step"] = json!(true);

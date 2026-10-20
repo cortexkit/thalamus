@@ -603,6 +603,15 @@ async fn a_step_reply_carries_the_run_limits_and_a_step_past_the_limit_is_refuse
         reply["limits"],
         json!({"max_output_tokens": 300, "final_step": true})
     );
+    // A cap no JavaScript number holds exactly goes out as the largest safe integer.
+    assert_eq!(
+        StepLimits {
+            max_output_tokens: Some(u64::MAX),
+            final_step: false,
+        }
+        .to_json(),
+        Some(json!({"max_output_tokens": 9_007_199_254_740_991u64}))
+    );
     // A step past the run's limit is refused before the view is built, by reason.
     *steps.run_limits.lock().unwrap() = Some(Err("max_steps"));
     let before = steps.calls.lock().unwrap().len();

@@ -24,7 +24,7 @@ codex-conformance = []
 [dependencies]
 thalamus-core = { path = "../thalamus-core" }
 thalamus-runner-core = { path = "../thalamus-runner-core" }
-cortexkit-role-llm-runner = "=0.3.2"
+cortexkit-role-llm-runner = "=0.3.4"
 cortexkit-store = { workspace = true }
 rusqlite = { workspace = true }
 subc-protocol = { workspace = true }

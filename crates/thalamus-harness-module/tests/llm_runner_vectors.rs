@@ -273,10 +273,11 @@ async fn request_and_reply_vectors_are_pinned() {
         .await
         .unwrap();
     assert_eq!(page, PINNED_PAGE, "the page bytes changed");
-    // A row the runner did not write (a person's own turn), in key order, spacing and
-    // number spelling no JSON re-encoder keeps: it comes back byte for byte, with no run.
-    // It has its part: a user row with none may be one OpenCode is still writing, and is
-    // not taken until it is answered or has parts at idle.
+    // A row the runner didn't write (a person's own turn). Its key order, spacing and
+    // number spelling would all change if re-encoded, and it comes back byte for byte,
+    // with no run attached. It has a part, because a user row with no parts may be one
+    // OpenCode is still writing: the runner takes such a row only once it's been
+    // answered, or once it has parts while the session is idle.
     let raw = r#"{ "parts": [{"type": "text", "text": "mine"}], "info": {"sessionID": "ses_fake1", "role": "user", "id": "msg_9999", "time": {"created": 1.50e3}} }"#;
     s.host.push_raw(raw);
     let typed = s

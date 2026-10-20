@@ -212,3 +212,39 @@ async fn a_session_that_froze_limits_runs_nothing_once_they_cannot_be_enforced()
     assert_eq!(f.sessions_written(), written);
     assert_eq!(f.host.session(|s| s.model_requests), 1);
 }
+
+#[tokio::test]
+async fn describe_declares_each_run_limit_group_only_while_the_host_enforces_it() {
+    let f = fixture();
+    let groups = |value: &Value| -> Vec<String> {
+        cortexkit_role_llm_runner::describe::check_describe(value)
+            .expect("describe fails the consumer check");
+        let decoded: cortexkit_role_llm_runner::describe::RoleDescribe =
+            serde_json::from_value(value.clone()).unwrap();
+        [
+            cortexkit_role_llm_runner::capabilities::MAX_STEPS,
+            cortexkit_role_llm_runner::capabilities::MAX_OUTPUT_TOKENS,
+            cortexkit_role_llm_runner::capabilities::NO_TOOLS,
+        ]
+        .into_iter()
+        .filter(|g| decoded.declares(g))
+        .map(str::to_owned)
+        .collect()
+    };
+    let described = f.call(&owner(), "role.describe", json!({})).await.unwrap();
+    assert_eq!(
+        groups(&described),
+        ["max_steps", "max_output_tokens", "no_tools"]
+    );
+    // The step hook is gone: only `tools: []`, which the adapter applies at creation.
+    *f.host.run_limits.lock().unwrap() = crate::runner::host::RunLimitSupport {
+        no_tools: true,
+        max_output_tokens: false,
+        max_steps: false,
+    };
+    let described = f.call(&owner(), "role.describe", json!({})).await.unwrap();
+    assert_eq!(groups(&described), ["no_tools"]);
+    *f.host.run_limits.lock().unwrap() = Default::default();
+    let described = f.call(&owner(), "role.describe", json!({})).await.unwrap();
+    assert!(groups(&described).is_empty());
+}

@@ -3,7 +3,9 @@ use super::{crash, model, native, route};
 use cortexkit_role_harness::{
     Harness, HarnessError, KillPoint, KillReport, PointDeclaration, RouteStamp, ScopeStamp, Trigger,
 };
-use cortexkit_role_llm_runner_conformance::{Capability, LlmRunnerSubject, Script};
+use cortexkit_role_llm_runner_conformance::{
+    Capability, LlmRunnerSubject, ModelRequestObservation, Script, ToolResultObservation,
+};
 use cortexkit_test_support::ckdev_binary;
 use serde_json::{json, Map, Value};
 use std::{
@@ -411,6 +413,14 @@ impl LlmRunnerSubject for Subject {
         // The one fixture capability the rig implements: the provider holds a call
         // with `hold: true` until the case releases it.
         declared.insert(Capability::HoldToolCalls);
+        // The run-limit groups, which the module declares only while it enforces them:
+        // its compaction service opens in this rig, so its step hook is installed. Each
+        // case also checks the live `role.describe` before it sends a limit.
+        declared.extend([
+            Capability::MaxSteps,
+            Capability::MaxOutputTokens,
+            Capability::NoTools,
+        ]);
         declared
     }
     fn owner_stamp(&self) -> RouteStamp {
@@ -587,6 +597,41 @@ impl LlmRunnerSubject for Subject {
         session: &str,
     ) -> Result<cortexkit_role_llm_runner_conformance::AttributionFixture, HarnessError> {
         native::install_unattributed(&handle.root, session)
+    }
+    async fn model_requests(
+        &self,
+        session: &str,
+    ) -> Result<Vec<ModelRequestObservation>, HarnessError> {
+        Ok(model::observations(
+            &self.model.shared.0.lock().unwrap(),
+            session,
+        ))
+    }
+    async fn model_invocations(&self, session: &str) -> Result<usize, HarnessError> {
+        Ok(model::observations(&self.model.shared.0.lock().unwrap(), session).len())
+    }
+    fn not_executed_tool_result(
+        &self,
+        message: &Value,
+        tool_call_id: &str,
+    ) -> Option<ToolResultObservation> {
+        // OpenCode stores a call the plugin blocked at the step limit as an `error`
+        // tool part whose error text is the plugin's never-executed result.
+        let part = message["parts"]
+            .as_array()?
+            .iter()
+            .find(|p| p["type"] == "tool" && p["callID"] == tool_call_id)?;
+        match part["state"]["status"].as_str()? {
+            "error"
+                if part["state"]["error"]
+                    .as_str()
+                    .is_some_and(|e| e.contains("THALAMUS_TOOL_NOT_EXECUTED")) =>
+            {
+                Some(ToolResultObservation::new(false, "max_steps"))
+            }
+            "completed" | "error" => Some(ToolResultObservation::new(true, "")),
+            _ => None,
+        }
     }
     async fn tool_invocations(&self, arguments: &Value) -> usize {
         self.model

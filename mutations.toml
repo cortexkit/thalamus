@@ -10973,3 +10973,18 @@ expect_red = ["runner::tests::steer_races::a_half_written_user_row_is_ingested_o
 select = "expected"
 timeout_s = 600
 build_timeout_s = 1800
+
+[[control]]
+id = "llm-runner-run-limit-groups-declared-only-when-enforced"
+guards = "role.describe declares no_tools, max_output_tokens and max_steps only while the host enforces each, so an owner never sends a limit that would be refused."
+file = "crates/thalamus-harness-module/src/runner.rs"
+old = """        if enforced {"""
+new = """        if enforced || true { // NON-VACUITY BREAK: declare the groups regardless"""
+test_file = "crates/thalamus-harness-module/src/runner/tests_run_limits.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::run_limits::describe_declares_each_run_limit_group_only_while_the_host_enforces_it"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800

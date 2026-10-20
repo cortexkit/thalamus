@@ -241,7 +241,9 @@ pub struct FakeHost {
     /// Show the next delivered user row without its parts until
     /// [`FakeHost::finish_user_rows`].
     pub half_write_next_user_row: Mutex<bool>,
-    /// The run limits the host enforces: all three, unless a test takes them away.
+    /// The run limits this fake host enforces: the output-token cap, the step limit and
+    /// no tools. A test can take them away to check that limits the host can't enforce
+    /// are refused.
     pub run_limits: Mutex<RunLimitSupport>,
     pub ceiling: Mutex<Option<cortexkit_role_llm_runner::errors::ContextCeilingDetail>>,
     /// The model the host runs a launch with when the launch names none, as a private

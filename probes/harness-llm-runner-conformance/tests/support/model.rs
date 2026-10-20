@@ -1,4 +1,6 @@
-use cortexkit_role_llm_runner_conformance::{Script, ScriptedPart, ScriptedToolCall, ScriptedTurn};
+use cortexkit_role_llm_runner_conformance::{
+    ModelRequestObservation, Script, ScriptedPart, ScriptedToolCall, ScriptedTurn, ScriptedUsage,
+};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
@@ -59,6 +61,75 @@ pub fn install(shared: &Shared, session: &str, script: Script) {
     state.scripts.insert(id, script);
 }
 
+/// The request's output cap, as both OpenAI-compatible and Anthropic requests name it.
+pub fn output_cap(request: &Value) -> Option<u64> {
+    request["max_tokens"].as_u64()
+}
+
+/// The turn as the model answers a request capped at `cap` output tokens: when the
+/// scripted turn would report more, the answer is cut to `cap` words with `cap` output
+/// tokens and ends on the length limit, as a provider ends a capped answer. Returns the
+/// answer and whether it was cut.
+pub fn capped(turn: &ScriptedTurn, cap: Option<u64>) -> (ScriptedTurn, bool) {
+    let Some((cap, usage)) = cap.zip(turn.usage.as_ref()) else {
+        return (turn.clone(), false);
+    };
+    if usage.output_tokens <= cap {
+        return (turn.clone(), false);
+    }
+    let parts = turn
+        .parts
+        .iter()
+        .map(|part| match part {
+            ScriptedPart::Text(text) => ScriptedPart::Text(
+                text.split_whitespace()
+                    .take(cap as usize)
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            ),
+            other => other.clone(),
+        })
+        .collect();
+    let usage = ScriptedUsage::new(
+        usage.input_tokens,
+        usage.cache_read_tokens,
+        usage.cache_write_tokens,
+        cap,
+    );
+    (ScriptedTurn::new(parts).with_usage(usage), true)
+}
+
+/// What each model request for `session` carried: its output cap and the names of the
+/// tools it offered, in the order the model received them.
+pub fn observations(state: &State, session: &str) -> Vec<ModelRequestObservation> {
+    let Some(model) = state.sessions.get(session) else {
+        return Vec::new();
+    };
+    state
+        .requests
+        .iter()
+        .filter(|request| request["model"].as_str() == Some(model.as_str()))
+        .map(|request| {
+            let tools = request["tools"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|tool| {
+                    tool["function"]["name"]
+                        .as_str()
+                        .or_else(|| tool["name"].as_str())
+                        .map(str::to_owned)
+                })
+                .collect();
+            let observation = ModelRequestObservation::new(tools);
+            match output_cap(request) {
+                Some(cap) => observation.with_max_output_tokens(cap),
+                None => observation,
+            }
+        })
+        .collect()
+}
+
 pub fn select<'a>(script: &'a Script, request: &Value) -> Result<&'a ScriptedTurn, String> {
     let messages = request["messages"]
         .as_array()
@@ -70,7 +141,7 @@ pub fn select<'a>(script: &'a Script, request: &Value) -> Result<&'a ScriptedTur
         .ok_or_else(|| format!("script exhausted at assistant history index {index}"))
 }
 
-pub fn chunks(turn: &ScriptedTurn) -> Vec<Value> {
+pub fn chunks(turn: &ScriptedTurn, cut: bool) -> Vec<Value> {
     let mut chunks = Vec::new();
     let mut tool_index = 0;
     for part in &turn.parts {
@@ -85,7 +156,7 @@ pub fn chunks(turn: &ScriptedTurn) -> Vec<Value> {
         };
         chunks.push(json!({"id":"conformance","object":"chat.completion.chunk","created":1,"choices":[{"index":0,"delta":delta,"finish_reason":null}]}));
     }
-    let mut end = json!({"id":"conformance","object":"chat.completion.chunk","created":1,"choices":[{"index":0,"delta":{},"finish_reason":if tool_index > 0 {"tool_calls"} else {"stop"}}]});
+    let mut end = json!({"id":"conformance","object":"chat.completion.chunk","created":1,"choices":[{"index":0,"delta":{},"finish_reason":if cut {"length"} else if tool_index > 0 {"tool_calls"} else {"stop"}}]});
     if let Some(usage) = &turn.usage {
         end["usage"] = json!({"prompt_tokens":usage.input_tokens,"completion_tokens":usage.output_tokens,"total_tokens":usage.input_tokens + usage.output_tokens,"prompt_tokens_details":{"cached_tokens":usage.cache_read_tokens}});
     }
@@ -106,7 +177,7 @@ pub fn reports_usage(script: &Script) -> bool {
 /// uncached input and the cache reads and writes are separate counts on
 /// `message_start`, and `output_tokens` comes on `message_delta`. A turn without usage
 /// reports zero input and output, the fields the protocol requires.
-pub fn anthropic_events(turn: &ScriptedTurn) -> Vec<(&'static str, Value)> {
+pub fn anthropic_events(turn: &ScriptedTurn, cut: bool) -> Vec<(&'static str, Value)> {
     let mut usage = json!({"input_tokens": 0, "output_tokens": 0});
     let mut output = 0;
     if let Some(scripted) = &turn.usage {
@@ -158,7 +229,7 @@ pub fn anthropic_events(turn: &ScriptedTurn) -> Vec<(&'static str, Value)> {
     }
     events.push((
         "message_delta",
-        json!({"type":"message_delta","delta":{"stop_reason":if tools {"tool_use"} else {"end_turn"},"stop_sequence":null},"usage":{"output_tokens":output}}),
+        json!({"type":"message_delta","delta":{"stop_reason":if cut {"max_tokens"} else if tools {"tool_use"} else {"end_turn"},"stop_sequence":null},"usage":{"output_tokens":output}}),
     ));
     events.push(("message_stop", json!({"type":"message_stop"})));
     events
@@ -288,14 +359,16 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
         match state.scripts.get(&model) {
             None => Err(format!("unknown scripted model: {}", body["model"])),
             Some(script) => select(script, &body).map(|turn| {
+                let (turn, cut) = capped(turn, output_cap(&body));
+                let turn = &turn;
                 let mut payload = String::new();
                 if request.url().ends_with("/messages") {
-                    for (event, data) in anthropic_events(turn) {
+                    for (event, data) in anthropic_events(turn, cut) {
                         payload.push_str(&format!("event: {event}\ndata: {data}\n\n"));
                     }
                     return (payload, "text/event-stream");
                 }
-                for chunk in chunks(turn) {
+                for chunk in chunks(turn, cut) {
                     payload.push_str(&format!("data: {chunk}\n\n"));
                 }
                 payload.push_str("data: [DONE]\n\n");
@@ -348,7 +421,7 @@ fn codec_preserves_text_reasoning_tool_ids_arguments_and_missing_usage() {
             hold: false,
         }),
     ]);
-    let encoded = chunks(&turn);
+    let encoded = chunks(&turn, false);
     assert_eq!(encoded[0]["choices"][0]["delta"]["content"], " a ");
     assert_eq!(
         encoded[1]["choices"][0]["delta"]["reasoning_content"],
@@ -381,7 +454,7 @@ fn anthropic_codec_reports_every_scripted_count_and_keeps_part_order() {
     turn = turn.with_usage(cortexkit_role_llm_runner_conformance::ScriptedUsage::new(
         11, 101, 7, 13,
     ));
-    let events = anthropic_events(&turn);
+    let events = anthropic_events(&turn, false);
     let start = &events[0].1["message"]["usage"];
     assert_eq!(
         (
@@ -457,4 +530,22 @@ fn loopback_model_survives_idle_windows_and_executes_scripted_tool_results() {
     assert!(post("/tool", args.clone()).contains("exact-result"));
     assert_eq!(model.shared.0.lock().unwrap().counts[&args.to_string()], 1);
     assert_eq!(model.shared.0.lock().unwrap().requests.len(), 1);
+}
+
+#[test]
+fn a_capped_request_gets_a_cut_answer_reporting_at_most_the_cap() {
+    let turn = ScriptedTurn::new(vec![ScriptedPart::Text(
+        "one two three four five six seven".into(),
+    )])
+    .with_usage(ScriptedUsage::new(1, 0, 0, 7));
+    let (cut, was_cut) = capped(&turn, Some(3));
+    assert!(was_cut);
+    assert_eq!(cut.parts, vec![ScriptedPart::Text("one two three".into())]);
+    assert_eq!(cut.usage.as_ref().unwrap().output_tokens, 3);
+    let end = chunks(&cut, was_cut).pop().unwrap();
+    assert_eq!(end["choices"][0]["finish_reason"], "length");
+    assert_eq!(end["usage"]["completion_tokens"], 3);
+    // Under or without the cap, the scripted answer goes out whole.
+    assert_eq!(capped(&turn, Some(7)), (turn.clone(), false));
+    assert_eq!(capped(&turn, None), (turn.clone(), false));
 }
