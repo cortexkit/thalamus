@@ -257,18 +257,26 @@ async fn read_loop(
     events: mpsc::UnboundedSender<Value>,
 ) {
     let mut buffer = Vec::new();
+    let mut scan_from = 0;
     let mut chunk = vec![0u8; 64 * 1024];
     let outcome = loop {
         let read = match stdout.read(&mut chunk).await {
+            Ok(0) if !buffer.is_empty() => break RpcError::Protocol("EOF inside a record".into()),
             Ok(0) | Err(_) => break RpcError::Closed,
             Ok(read) => read,
         };
         buffer.extend_from_slice(&chunk[..read]);
         let mut start = 0;
         let mut failure = None;
-        while let Some(end) = buffer[start..].iter().position(|byte| *byte == b'\n') {
+        while let Some(end) = buffer[scan_from..].iter().position(|byte| *byte == b'\n') {
+            let end = scan_from + end - start;
+            if end > MAX_RECORD_BYTES {
+                failure = Some(RpcError::Protocol("record exceeds the size limit".into()));
+                break;
+            }
             let mut record = &buffer[start..start + end];
             start += end + 1;
+            scan_from = start;
             if let Some(stripped) = record.strip_suffix(b"\r") {
                 record = stripped;
             }
@@ -284,11 +292,16 @@ async fn read_loop(
             break error;
         }
         buffer.drain(..start);
+        // An incomplete record was already scanned; search only its newly received bytes.
+        scan_from = buffer.len();
         if buffer.len() > MAX_RECORD_BYTES {
             break RpcError::Protocol("record exceeds the size limit".into());
         }
     };
     inner.fail(outcome);
+    if let Some(mut writer) = inner.writer.lock().await.take() {
+        let _ = writer.shutdown().await;
+    }
 }
 
 fn dispatch(

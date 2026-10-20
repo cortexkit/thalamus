@@ -51,6 +51,8 @@ use thalamus_harness::process_identity as identity;
 /// measured (`.cortexkit/internal-docs/investigations/harness-pi-1.3.0.md`). The harness module
 /// reads this constant for the version the bridge extension must report at admission.
 pub const PINNED_VERSION: &str = "1.3.0";
+/// Runtime qualified with the managed Pi release, not a moving PATH launcher.
+pub const PINNED_NODE_VERSION: &str = "v24.21.0";
 /// Pi versions the version gate accepts: only the pinned release. Any other version, earlier
 /// measured releases included, is refused, because each release can change the behaviour the
 /// bridge's fences rely on.
@@ -379,6 +381,7 @@ pub struct PiHost {
     exit: watch::Receiver<Option<HostExit>>,
     stopped: bool,
     stop_requested: Arc<AtomicBool>,
+    ownership: Option<fs::File>,
     /// Device and inode of the token pipe's read end, so tests can prove the module kept no
     /// descriptor for it.
     #[cfg(test)]
@@ -439,7 +442,9 @@ impl PiHost {
         let record = self.record.clone();
         let record_path = self.record_path.clone();
         let stdin = self.stdin.clone();
+        let ownership = self.ownership.take();
         let step = tokio::task::spawn_blocking(move || {
+            let _ownership = ownership;
             let step = stop_recorded(&record, Some(&stdin))?;
             remove_record(&record_path)?;
             Ok::<_, HostError>(step)
@@ -467,12 +472,14 @@ impl Drop for PiHost {
         let record = self.record.clone();
         let record_path = self.record_path.clone();
         let stdin = self.stdin.clone();
+        let ownership = self.ownership.take();
         // Drop cannot await, and the ladder may wait out its grace periods, so it runs on its
         // own thread: the child is still stopped, and no async caller is blocked. A failed
         // stop leaves the durable record for the next owner's startup sweep.
         let _ = std::thread::Builder::new()
             .name("pi-host-stop".into())
             .spawn(move || {
+                let _ownership = ownership;
                 if stop_recorded(&record, Some(&stdin)).is_ok() {
                     let _ = remove_record(&record_path);
                 }
@@ -489,11 +496,35 @@ pub async fn start(
     session: SessionStart,
     bridge: BridgeLaunch,
 ) -> Result<(PiHost, PiStdio), HostError> {
+    start_with_policy(config, session, bridge, None).await
+}
+
+pub(crate) struct ManagedLaunch {
+    pub generation: u64,
+    pub exact_file: Option<PathBuf>,
+    pub ownership: fs::File,
+}
+
+pub(crate) async fn start_managed(
+    config: HostConfig,
+    session: SessionStart,
+    bridge: BridgeLaunch,
+    policy: ManagedLaunch,
+) -> Result<(PiHost, PiStdio), HostError> {
+    start_with_policy(config, session, bridge, Some(policy)).await
+}
+
+async fn start_with_policy(
+    config: HostConfig,
+    session: SessionStart,
+    bridge: BridgeLaunch,
+    policy: Option<ManagedLaunch>,
+) -> Result<(PiHost, PiStdio), HostError> {
     let deadline = tokio::time::Instant::now() + STARTUP_BUDGET;
     validate(&config, &session, &bridge)?;
     let prepared = tokio::time::timeout_at(
         deadline,
-        tokio::task::spawn_blocking(move || prepare(config, session, bridge)),
+        tokio::task::spawn_blocking(move || prepare_with_policy(config, session, bridge, policy)),
     )
     .await
     .map_err(|_| HostError::StartupTimeout)?
@@ -578,12 +609,15 @@ struct Prepared {
     arguments: Vec<String>,
     env: Vec<(&'static str, OsString)>,
     bridge: BridgeLaunch,
+    node_binary: Option<PathBuf>,
+    ownership: Option<fs::File>,
 }
 
-fn prepare(
+fn prepare_with_policy(
     config: HostConfig,
     session: SessionStart,
     mut bridge: BridgeLaunch,
+    policy: Option<ManagedLaunch>,
 ) -> Result<Prepared, HostError> {
     let owner = read_identity(std::process::id())?.ok_or_else(|| {
         HostError::Worker("the module's own process identity is unreadable".into())
@@ -598,8 +632,14 @@ fn prepare(
         ));
     }
     let node = fs::canonicalize(&config.node)?;
+    let node_binary = policy.as_ref().map(|_| node.clone());
+    if policy.is_some() && !fs::metadata(&node)?.is_file() {
+        return Err(HostError::InvalidLaunch(
+            "managed Node must be an explicit binary".into(),
+        ));
+    }
     let node_dir = if fs::metadata(&node)?.is_dir() {
-        node
+        node.clone()
     } else {
         node.parent()
             .ok_or_else(|| HostError::InvalidLaunch("Node has no parent directory".into()))?
@@ -620,7 +660,11 @@ fn prepare(
     private_dir(&config.session_dir)?;
     let session_dir = fs::canonicalize(&config.session_dir)?;
     let session_id = session.session_id().to_owned();
-    let headers = session_headers(&session_dir, &session_id)?;
+    let headers = if policy.is_some() {
+        Vec::new()
+    } else {
+        session_headers(&session_dir, &session_id)?
+    };
     match &session {
         // Pi resumes only a file whose header carries this id and this working directory;
         // without one it would create an empty session under the old id.
@@ -642,11 +686,18 @@ fn prepare(
     private_dir(&config.launch_dir)?;
     let launch_dir = fs::canonicalize(&config.launch_dir)?;
     let agent_dir = launch_dir.join("agent");
-    for name in ["home", "tmp", "agent"] {
+    for name in [
+        "home", "tmp", "agent", "config", "cache", "data", "state", "runtime",
+    ] {
         private_dir(&launch_dir.join(name))?;
     }
     write_private_json(&agent_dir.join("models.json"), &config.models)?;
-    write_private_json(&agent_dir.join("settings.json"), &settings_json(&config))?;
+    let settings = if policy.is_some() {
+        serde_json::json!({"compaction":{"enabled":false},"retry":{"enabled":false},"cacheWarming":"off","steeringMode":"all"})
+    } else {
+        settings_json(&config)
+    };
+    write_private_json(&agent_dir.join("settings.json"), &settings)?;
     let mut arguments = pi_arguments(
         &session_dir,
         &session_id,
@@ -667,7 +718,34 @@ fn prepare(
     if !config.disabled_builtins.is_empty() {
         arguments.extend(["--exclude-tools".into(), config.disabled_builtins.join(",")]);
     }
-    let env = private_env(&node_dir, &launch_dir)?;
+    let mut env = private_env(&node_dir, &launch_dir)?;
+    let mut ownership = None;
+    if let Some(policy) = policy {
+        ownership = Some(policy.ownership);
+        if let Some(path) = policy.exact_file {
+            arguments.splice(
+                4..6,
+                ["--session".into(), path.to_string_lossy().into_owned()],
+            );
+        }
+        env.extend([
+            (
+                "XDG_CONFIG_HOME",
+                launch_dir.join("config").into_os_string(),
+            ),
+            ("XDG_CACHE_HOME", launch_dir.join("cache").into_os_string()),
+            ("XDG_DATA_HOME", launch_dir.join("data").into_os_string()),
+            ("XDG_STATE_HOME", launch_dir.join("state").into_os_string()),
+            (
+                "XDG_RUNTIME_DIR",
+                launch_dir.join("runtime").into_os_string(),
+            ),
+            (
+                "THALAMUS_PI_LIFECYCLE_GENERATION",
+                policy.generation.to_string().into(),
+            ),
+        ]);
+    }
     Ok(Prepared {
         owner,
         executable,
@@ -680,6 +758,8 @@ fn prepare(
         arguments,
         env,
         bridge,
+        node_binary,
+        ownership,
     })
 }
 
@@ -773,7 +853,39 @@ async fn check_version(
     prepared: &Prepared,
     deadline: tokio::time::Instant,
 ) -> Result<String, HostError> {
-    let mut probe = tokio::process::Command::new(&prepared.executable);
+    if let Some(node) = &prepared.node_binary {
+        let mut probe = tokio::process::Command::new(node);
+        probe
+            .arg("--version")
+            .current_dir(prepared.launch_dir.join("home"))
+            .env_clear()
+            .envs(prepared.env.iter().map(|(k, v)| (k, v)))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let child = {
+            let _spawn_guard = SPAWN_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+            probe.spawn()?
+        };
+        let output = tokio::time::timeout_at(deadline, child.wait_with_output())
+            .await
+            .map_err(|_| HostError::StartupTimeout)??;
+        if !output.status.success()
+            || String::from_utf8_lossy(&output.stdout).trim() != PINNED_NODE_VERSION
+        {
+            return Err(HostError::VersionRefused("Node runtime".into()));
+        }
+    }
+    let mut probe = tokio::process::Command::new(
+        prepared
+            .node_binary
+            .as_ref()
+            .unwrap_or(&prepared.executable),
+    );
+    if prepared.node_binary.is_some() {
+        probe.arg(&prepared.executable);
+    }
     probe
         .arg("--version")
         .current_dir(prepared.launch_dir.join("home"))
@@ -842,7 +954,15 @@ fn spawn(prepared: Prepared, version: String) -> Result<(PiHost, PiStdio), HostE
             "standard descriptors are closed in the module".into(),
         ));
     }
-    let mut command = Command::new(&prepared.executable);
+    let mut command = Command::new(
+        prepared
+            .node_binary
+            .as_ref()
+            .unwrap_or(&prepared.executable),
+    );
+    if prepared.node_binary.is_some() {
+        command.arg(&prepared.executable);
+    }
     command
         .args(&prepared.arguments)
         .current_dir(&prepared.project_dir)
@@ -938,6 +1058,7 @@ fn spawn(prepared: Prepared, version: String) -> Result<(PiHost, PiStdio), HostE
         exit: exit_rx,
         stopped: false,
         stop_requested: Arc::new(AtomicBool::new(false)),
+        ownership: prepared.ownership,
         #[cfg(test)]
         token_pipe: token_pipe_id,
     };
@@ -1206,7 +1327,7 @@ fn random_hex(bytes: usize) -> String {
     buffer.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn private_dir(path: &Path) -> Result<(), HostError> {
+pub(crate) fn private_dir(path: &Path) -> Result<(), HostError> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     fs::create_dir_all(path)?;
     let metadata = fs::symlink_metadata(path)?;
@@ -1298,14 +1419,18 @@ fn is_our_record(path: &Path, record: &HostRecord) -> bool {
         && record.session_dir.is_absolute()
         && valid_session_id(&record.session_id)
         && session_dir.is_some()
-        && record.arguments.iter().map(String::as_str).take(6).eq([
+        && record.arguments.iter().map(String::as_str).take(4).eq([
             "--mode",
             "rpc",
             "--session-dir",
             session_dir.unwrap_or_default(),
-            "--session-id",
-            record.session_id.as_str(),
         ])
+        && (record.arguments.get(4).map(String::as_str) == Some("--session-id")
+            && record.arguments.get(5) == Some(&record.session_id)
+            || record.arguments.get(4).map(String::as_str) == Some("--session")
+                && record.arguments.get(5).is_some_and(|file| {
+                    Path::new(file).parent() == Some(record.session_dir.as_path())
+                }))
 }
 
 fn sweep_sync(inventory_dir: &Path) -> Result<SweepReport, HostError> {

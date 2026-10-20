@@ -15,3 +15,4 @@
 pub mod host;
 pub mod rpc;
 pub mod runner;
+pub mod supervised;

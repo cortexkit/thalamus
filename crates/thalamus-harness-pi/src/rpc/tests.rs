@@ -36,6 +36,54 @@ impl Far {
 const SECOND: Duration = Duration::from_secs(1);
 
 #[tokio::test]
+async fn oversized_records_with_or_without_lf_close_without_an_event() {
+    for terminated in [false, true] {
+        let mut bytes = b"{\"type\":\"probe\",\"text\":\"".to_vec();
+        bytes.resize(MAX_RECORD_BYTES, b'x');
+        bytes.extend_from_slice(b"\"}");
+        if terminated {
+            bytes.push(b'\n');
+        }
+        let (stdin, _far) = duplex(64);
+        let (client, mut events) = RpcClient::spawn(std::io::Cursor::new(bytes), stdin);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), events.next())
+                .await
+                .unwrap()
+                .is_none(),
+            "oversized record escaped as an event"
+        );
+        assert!(
+            matches!(client.closed(), Some(RpcError::Protocol(_))),
+            "oversize was not a protocol failure"
+        );
+    }
+}
+
+#[tokio::test]
+async fn truncated_eof_is_protocol_failure_and_closes_stdin() {
+    let (client, mut events, mut far) = pair();
+    far.say(b"{\"type\":\"unfinished").await;
+    far.stdout.shutdown().await.unwrap();
+    assert!(tokio::time::timeout(SECOND, events.next())
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        client.closed(),
+        Some(RpcError::Protocol("EOF inside a record".into()))
+    );
+    assert!(
+        tokio::time::timeout(SECOND, far.commands.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .is_none(),
+        "failed RPC kept stdin open"
+    );
+}
+
+#[tokio::test]
 async fn unicode_line_separators_stay_inside_one_record() {
     let (_client, mut events, mut far) = pair();
     // Raw U+2028 and U+2029 bytes inside a string, exactly as Pi writes them unescaped.

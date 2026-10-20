@@ -9540,3 +9540,374 @@ test_count_pattern = "running {count} test"
 expect_red = ["rig::capture::tests::observing_a_session_uses_its_routed_instance_after_another_launch"]
 timeout_s = 600
 build_timeout_s = 1800
+
+# The supervised Pi lane is lifecycle-only. Each select = "expected" row names
+# its failing test in expect_red, so an unrelated adapter test cannot count.
+
+[[control]]
+id = "pi-supervised-binding-before-probe"
+guards = "The harness discriminator and native binding are durable before any external action"
+file = "crates/thalamus-harness-pi/src/supervised.rs"
+old = 'persist_binding(&binding)?;'
+new = 'let _ = &binding; // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-pi/src/supervised/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-pi"
+target = "--lib"
+select = "expected"
+expect_red = ["supervised::tests::binding_precedes_external_actions_and_private_launch_is_isolated"]
+
+[[control]]
+id = "pi-supervised-binding-drift"
+guards = "A persisted harness or native configuration cannot change across restart"
+file = "crates/thalamus-harness-pi/src/supervised.rs"
+old = 'if previous != expected {'
+new = 'if false && previous != expected { // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-pi/src/supervised/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-pi"
+target = "--lib"
+select = "expected"
+expect_red = ["supervised::tests::binding_drift_refuses_before_restart_probe"]
+
+[[control]]
+id = "pi-supervised-exact-file"
+guards = "Flushed sessions reopen the exact validated file, never an ID search"
+file = "crates/thalamus-harness-pi/src/host.rs"
+old = '["--session".into(), path.to_string_lossy().into_owned()],'
+new = '["--session-id".into(), session_id.clone()], // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-pi/src/supervised/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-pi"
+target = "--lib"
+select = "expected"
+expect_red = ["supervised::tests::no_file_restarts_bound_id_and_one_file_reopens_exact_path"]
+
+[[control]]
+id = "pi-supervised-header-id"
+guards = "A session file whose header ID differs from the durable native binding is refused"
+file = "crates/thalamus-harness-pi/src/supervised.rs"
+old = 'if header["id"] != binding.native_session_id {'
+new = 'if false && header["id"] != binding.native_session_id { // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-pi/src/supervised/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-pi"
+target = "--lib"
+select = "expected"
+expect_red = ["supervised::tests::header_id_mismatch_is_refused_before_external_action"]
+
+[[control]]
+id = "pi-supervised-header-version"
+guards = "Only v3 native session headers may be reopened"
+file = "crates/thalamus-harness-pi/src/supervised.rs"
+old = '|| header["version"] != 3'
+new = '|| false // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-pi/src/supervised/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-pi"
+target = "--lib"
+select = "expected"
+expect_red = ["supervised::tests::corrupt_ambiguous_foreign_and_symlink_headers_are_refused"]
+
+[[control]]
+id = "pi-supervised-header-cwd"
+guards = "The resolved native header project must match the bound project"
+file = "crates/thalamus-harness-pi/src/supervised.rs"
+old = 'if fs::canonicalize(cwd).ok().as_ref() != Some(&binding.project_root) {'
+new = 'if false && fs::canonicalize(cwd).ok().as_ref() != Some(&binding.project_root) { // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-pi/src/supervised/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-pi"
+target = "--lib"
+select = "expected"
+expect_red = ["supervised::tests::corrupt_ambiguous_foreign_and_symlink_headers_are_refused"]
+
+[[control]]
+id = "pi-supervised-ambiguous-files"
+guards = "A private session directory with multiple files is never searched for a preferred file"
+file = "crates/thalamus-harness-pi/src/supervised.rs"
+old = 'if files.len() > 1 {'
+new = 'if false && files.len() > 1 { // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-pi/src/supervised/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-pi"
+target = "--lib"
+select = "expected"
+expect_red = ["supervised::tests::corrupt_ambiguous_foreign_and_symlink_headers_are_refused"]
+
+[[control]]
+id = "pi-supervised-node-pin"
+guards = "The managed runtime is pinned independently of the Pi CLI version"
+file = "crates/thalamus-harness-pi/src/host.rs"
+old = '|| String::from_utf8_lossy(&output.stdout).trim() != PINNED_NODE_VERSION'
+new = '|| false // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-pi/src/supervised/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-pi"
+target = "--lib"
+select = "expected"
+expect_red = ["supervised::tests::wrong_pi_and_node_versions_never_launch_rpc"]
+
+[[control]]
+id = "pi-supervised-private-warming-off"
+guards = "Global warming is disabled in the actual private settings written before launch"
+file = "crates/thalamus-harness-pi/src/host.rs"
+old = '"cacheWarming":"off"'
+new = '"cacheWarming":"streaming" /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-pi/src/supervised/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-pi"
+target = "--lib"
+select = "expected"
+expect_red = ["supervised::tests::binding_precedes_external_actions_and_private_launch_is_isolated"]
+
+[[control]]
+id = "pi-supervised-handshake-required"
+guards = "An RPC listener without the managed extension cannot be admitted"
+file = "crates/thalamus-harness-pi/src/supervised.rs"
+old = 'let result = driver.handshake(&mut events).await;'
+new = 'let _ = &mut events; let result = Ok::<(), Error>(()); // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-pi/src/supervised/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-pi"
+target = "--lib"
+select = "expected"
+expect_red = ["supervised::tests::extension_proof_is_required_before_admission"]
+
+[[control]]
+id = "pi-supervised-extension-version"
+guards = "A loaded extension must report the qualified version"
+file = "crates/thalamus-harness-pi/src/supervised.rs"
+old = '|| hello["version"] != EXTENSION_VERSION'
+new = '|| false // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-pi/src/supervised/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-pi"
+target = "--lib"
+select = "expected"
+expect_red = ["supervised::tests::extension_proof_is_required_before_admission"]
+
+[[control]]
+id = "pi-supervised-extension-generation"
+guards = "A stale generation cannot prove managed extension admission"
+file = "crates/thalamus-harness-pi/src/supervised.rs"
+old = '.and_then(|value| value.parse::<u64>().ok())'
+new = '.map(|_| self.binding.generation) /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-pi/src/supervised/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-pi"
+target = "--lib"
+select = "expected"
+expect_red = ["supervised::tests::extension_proof_is_required_before_admission"]
+
+[[control]]
+id = "pi-supervised-extension-capabilities"
+guards = "An incapable extension is refused even when its version is correct"
+file = "crates/thalamus-harness-pi/src/supervised.rs"
+old = 'if hello["capabilities"]'
+new = 'if false && hello["capabilities"] // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-pi/src/supervised/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-pi"
+target = "--lib"
+select = "expected"
+expect_red = ["supervised::tests::extension_proof_is_required_before_admission"]
+
+[[control]]
+id = "pi-supervised-effective-settings"
+guards = "Effective and global compaction retry warming and steering drift is refused"
+file = "crates/thalamus-harness-pi/src/supervised.rs"
+old = 'value["compaction"]["enabled"] == false'
+new = 'true || value["compaction"]["enabled"] == false // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-pi/src/supervised/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-pi"
+target = "--lib"
+select = "expected"
+expect_red = ["supervised::tests::effective_settings_drift_refuses_admission_and_global_drift_refuses_boundary"]
+
+[[control]]
+id = "pi-supervised-session-identity"
+guards = "RPC session identity must match the durable native binding"
+file = "crates/thalamus-harness-pi/src/supervised.rs"
+old = 'if state["sessionId"] != self.binding.native_session_id {'
+new = 'if false && state["sessionId"] != self.binding.native_session_id { // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-pi/src/supervised/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-pi"
+target = "--lib"
+select = "expected"
+expect_red = ["supervised::tests::extension_proof_is_required_before_admission"]
+
+[[control]]
+id = "pi-supervised-clear-before-abort"
+guards = "Queue clearing must complete before abort is sent"
+file = "crates/thalamus-harness-pi/src/supervised.rs"
+old = 'self.call(rpc::Command::ClearQueue).await?;'
+new = 'self.call(rpc::Command::GetState).await?; // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-pi/src/supervised/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-pi"
+target = "--lib"
+select = "expected"
+expect_red = ["supervised::tests::clear_is_acknowledged_before_abort_and_idle_is_required"]
+
+[[control]]
+id = "pi-supervised-abort-idle"
+guards = "An acknowledged abort alone is insufficient proof of idle"
+file = "crates/thalamus-harness-pi/src/supervised.rs"
+old = 'if state["isStreaming"] != false'
+new = 'if false // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-pi/src/supervised/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-pi"
+target = "--lib"
+select = "expected"
+expect_red = ["supervised::tests::clear_is_acknowledged_before_abort_and_idle_is_required"]
+
+[[control]]
+id = "pi-supervised-rpc-size"
+guards = "A complete oversized LF record cannot bypass the streaming buffer limit"
+file = "crates/thalamus-harness-pi/src/rpc.rs"
+old = 'if end > MAX_RECORD_BYTES {'
+new = 'if false && end > MAX_RECORD_BYTES { // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-pi/src/rpc/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-pi"
+target = "--lib"
+select = "expected"
+expect_red = ["rpc::tests::oversized_records_with_or_without_lf_close_without_an_event"]
+
+[[control]]
+id = "pi-supervised-rpc-truncated-eof"
+guards = "A truncated EOF is not treated as an orderly complete RPC stream"
+file = "crates/thalamus-harness-pi/src/rpc.rs"
+old = 'Ok(0) if !buffer.is_empty() => break RpcError::Protocol("EOF inside a record".into()),'
+new = 'Ok(0) if false && !buffer.is_empty() => break RpcError::Protocol("EOF inside a record".into()), // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-pi/src/rpc/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-pi"
+target = "--lib"
+select = "expected"
+expect_red = ["rpc::tests::truncated_eof_is_protocol_failure_and_closes_stdin"]
+
+[[control]]
+id = "pi-supervised-extension-no-turns"
+guards = "Lifecycle-only hooks abort even when Pi swallows extension exceptions"
+file = "pi-extension/thalamus/lifecycle.mjs"
+old = '''      // Pi catches hook exceptions and continues; an explicit abort is the fence.
+      ctx.abort();'''
+new = '''      // NON-VACUITY BREAK: a throw-only denial is swallowed by Pi.
+      throw new Error("denied");'''
+test_file = "crates/thalamus-harness-pi/src/supervised/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-pi"
+target = "--lib"
+select = "expected"
+expect_red = ["supervised::tests::extension_explicit_abort_fences_swallowed_exceptions"]
+
+[[control]]
+id = "pi-supervised-extension-settings"
+guards = "The extension must assert effective settings rather than trusting private-home isolation"
+file = "pi-extension/thalamus/lifecycle.mjs"
+old = 'return value?.compaction?.enabled === false && value?.retry?.enabled === false'
+new = 'return true || value?.compaction?.enabled === false && value?.retry?.enabled === false // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-pi/src/supervised/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-pi"
+target = "--lib"
+select = "expected"
+expect_red = ["supervised::tests::extension_checks_effective_and_global_settings"]
+
+[[control]]
+id = "pi-supervised-extension-token-close"
+guards = "The token descriptor is actually closed before managed admission, not merely removed from env"
+file = "pi-extension/thalamus/launch.mjs"
+old = '    closeSync(fd);'
+new = '    void closeSync; // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-pi/src/supervised/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-pi"
+target = "--lib"
+select = "expected"
+expect_red = ["supervised::tests::extension_closes_and_scrubs_token_descriptor"]
+
+[[control]]
+id = "pi-supervised-extension-scrub"
+guards = "Lifecycle and bridge variables are removed before any tool could inherit them"
+file = "pi-extension/thalamus/launch.mjs"
+old = 'if (key.startsWith(BRIDGE_PREFIX) || key.startsWith("THALAMUS_PI_")) delete env[key];'
+new = 'if (key.startsWith(BRIDGE_PREFIX)) delete env[key]; // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-pi/src/supervised/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-pi"
+target = "--lib"
+select = "expected"
+expect_red = ["supervised::tests::extension_closes_and_scrubs_token_descriptor"]
+
+[[control]]
+id = "pi-supervised-extension-auxiliary-veto"
+guards = "Lifecycle-only admission cannot enable native summarization or background cache refresh"
+file = "pi-extension/thalamus/lifecycle.mjs"
+old = 'pi.on("cache_warming_decision", () => ({ action: "stop" }));'
+new = 'pi.on("cache_warming_decision", () => undefined); // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-pi/src/supervised/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-pi"
+target = "--lib"
+select = "expected"
+expect_red = ["supervised::tests::extension_vetoes_auxiliary_model_paths"]
+
+[[control]]
+id = "pi-supervised-single-owner"
+guards = "A runner binding cannot have two concurrent Pi owners"
+file = "crates/thalamus-harness-pi/src/supervised.rs"
+old = 'libc::LOCK_EX | libc::LOCK_NB'
+new = 'libc::LOCK_UN /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-pi/src/supervised/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-pi"
+target = "--lib"
+select = "expected"
+expect_red = ["supervised::tests::binding_precedes_external_actions_and_private_launch_is_isolated"]
+
+[[control]]
+id = "pi-supervised-session-path"
+guards = "Pi cannot report a native session file outside its bound private session directory"
+file = "crates/thalamus-harness-pi/src/supervised.rs"
+old = 'file.parent() != Some(self.binding.session_dir.as_path())'
+new = 'false /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-pi/src/supervised/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-pi"
+target = "--lib"
+select = "expected"
+expect_red = ["supervised::tests::extension_proof_is_required_before_admission"]
+
+[[control]]
+id = "pi-supervised-boundary-settings"
+guards = "Global settings drift after admission is refused at the next lifecycle boundary"
+file = "crates/thalamus-harness-pi/src/supervised.rs"
+old = 'if !safe_settings(&settings)'
+new = 'if false /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-pi/src/supervised/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-pi"
+target = "--lib"
+select = "expected"
+expect_red = ["supervised::tests::effective_settings_drift_refuses_admission_and_global_drift_refuses_boundary"]
+
+[[control]]
+id = "pi-supervised-rpc-read-failure-closes-stdin"
+guards = "A malformed or truncated stdout stream closes the child's stdin instead of retaining a live unobserved child"
+file = "crates/thalamus-harness-pi/src/rpc.rs"
+old = '''    if let Some(mut writer) = inner.writer.lock().await.take() {
+        let _ = writer.shutdown().await;
+    }'''
+new = '''    // NON-VACUITY BREAK: leave stdin open after read failure.'''
+test_file = "crates/thalamus-harness-pi/src/rpc/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-pi"
+target = "--lib"
+select = "expected"
+expect_red = ["rpc::tests::truncated_eof_is_protocol_failure_and_closes_stdin"]

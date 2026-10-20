@@ -408,7 +408,7 @@ test("launch settings come from the token descriptor and leave no bridge variabl
   const taken = takeLaunchSettings(env, { readFd: (fd) => { read.push(fd); return TOKEN; } });
   assert.deepEqual(read, [9]);
   assert.deepEqual(taken, { settings: { origin: "http://127.0.0.1:4555", token: TOKEN, version: "1.3.0" } });
-  assert.deepEqual(Object.keys(env).sort(), ["PATH", "THALAMUS_PI_VERSION"]);
+  assert.deepEqual(Object.keys(env).sort(), ["PATH"]);
 });
 
 test("invalid launch settings are refused and still scrubbed", () => {

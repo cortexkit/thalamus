@@ -53,8 +53,11 @@ export function readTokenFd(fd) {
 export function takeLaunchSettings(env = process.env, { readFd = readTokenFd } = {}) {
   const origin = env.THALAMUS_BRIDGE_URL;
   const fdText = env.THALAMUS_BRIDGE_TOKEN_FD;
+  const version = env.THALAMUS_PI_VERSION;
+  const generation = env.THALAMUS_PI_LIFECYCLE_GENERATION;
+  const agentDir = env.PI_CODING_AGENT_DIR;
   for (const key of Object.keys(env)) {
-    if (key.startsWith(BRIDGE_PREFIX)) delete env[key];
+    if (key.startsWith(BRIDGE_PREFIX) || key.startsWith("THALAMUS_PI_")) delete env[key];
   }
   try {
     // Descriptors 0-2 are Pi's RPC stdio; reading or closing them would take Pi down.
@@ -62,9 +65,15 @@ export function takeLaunchSettings(env = process.env, { readFd = readTokenFd } =
       throw failure("invalid_launch_settings");
     }
     const token = validToken(readFd(Number(fdText)));
-    const version = env.THALAMUS_PI_VERSION;
     if (typeof version !== "string" || !version.trim()) throw failure("invalid_launch_settings");
-    return { settings: { origin: validOrigin(origin), token, version } };
+    const settings = { origin: validOrigin(origin), token, version };
+    if (generation !== undefined) {
+      if (!/^[1-9][0-9]{0,19}$/.test(generation) || typeof agentDir !== "string" || !agentDir.startsWith("/")) {
+        throw failure("invalid_launch_settings");
+      }
+      settings.lifecycle = { generation, agentDir };
+    }
+    return { settings };
   } catch {
     return { settings: undefined };
   }
