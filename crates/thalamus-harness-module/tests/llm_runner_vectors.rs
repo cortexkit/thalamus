@@ -232,7 +232,7 @@ fn role_describe_reply_is_pinned() {
                 "session.resolve"
             ], "stability": "alpha"}],
             "implementation_version": env!("CARGO_PKG_VERSION"),
-            "capabilities": ["transcript_reads", "run_ops", "run_status", "run_cancel", "queue", "steer", "interrupt", "retract", "streaming", "plans", "retention", "delivery_order", "run_tool_calls", "tags", "compaction"],
+            "capabilities": ["transcript_reads", "run_ops", "run_status", "run_cancel", "queue", "steer", "interrupt", "retract", "streaming", "plans", "retention", "delivery_order", "run_tool_calls", "run_usage", "tags", "compaction"],
             "session_capabilities_from": "admission",
             "max_bytes": {"default": 1048576, "maximum": 3145728},
             "steer_receipt": "confirm",
@@ -307,9 +307,13 @@ async fn request_and_reply_vectors_are_pinned() {
     )
     .await
     .unwrap();
+    // The fake host's answer row stores no token counts and names no model, as an
+    // OpenCode row whose provider reported no usage would read: one unreported step,
+    // and no total.
+    let usage = json!({"steps": 1, "unreported_steps": 1, "by_model": [{"provider": "", "model": "", "steps": 1, "unreported_steps": 1}]});
     assert_eq!(
         result,
-        json!({"run_id": run_id, "state": "completed", "final_message": {"ordinal": 1, "mid": mid, "text": "Read it."}})
+        json!({"run_id": run_id, "state": "completed", "final_message": {"ordinal": 1, "mid": mid, "text": "Read it."}, "usage": usage})
     );
     let status = call(
         &s.runner,
@@ -320,7 +324,7 @@ async fn request_and_reply_vectors_are_pinned() {
     .unwrap();
     assert_eq!(
         status,
-        json!({"state": "completed", "undelivered_steers": [], "final_step_finish_reason": "stop"})
+        json!({"state": "completed", "undelivered_steers": [], "usage": usage, "final_step_finish_reason": "stop"})
     );
     let reuse = call(&s.runner, &owner(), &send("Something else.", "snd_a"))
         .await

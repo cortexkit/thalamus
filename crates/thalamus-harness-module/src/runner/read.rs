@@ -494,20 +494,20 @@ impl Runner {
                 .collect();
             status = status.with_undelivered_steers(undelivered);
         }
+        let rows = self.rows(&session).await?;
+        let attribution = attribute(&rows, &self.delivered_messages(&session_ref, &session)?);
+        // The same computation as `run.result`'s, so both answer the same usage.
+        status = status.with_usage(super::usage::run_usage(&rows, &attribution, &run.run_id));
         let mut value = serde_json::to_value(status).expect("run status is JSON");
         if run.terminal() {
-            if let Ok(rows) = self.rows(&session).await {
-                let attribution =
-                    attribute(&rows, &self.delivered_messages(&session_ref, &session)?);
-                if let Some(last) = rows
-                    .iter()
-                    .zip(&attribution)
-                    .rev()
-                    .find(|(r, a)| a.as_deref() == Some(&run.run_id) && r.role == "assistant")
-                {
-                    if let Some(finish) = &last.0.finish {
-                        value["final_step_finish_reason"] = json!(finish);
-                    }
+            if let Some(last) = rows
+                .iter()
+                .zip(&attribution)
+                .rev()
+                .find(|(r, a)| a.as_deref() == Some(&run.run_id) && r.role == "assistant")
+            {
+                if let Some(finish) = &last.0.finish {
+                    value["final_step_finish_reason"] = json!(finish);
                 }
             }
         }
@@ -543,9 +543,10 @@ impl Runner {
         {
             result = result.with_error(error);
         }
+        let rows = self.rows(&session).await?;
+        let attribution = attribute(&rows, &self.delivered_messages(&session_ref, &session)?);
+        result = result.with_usage(super::usage::run_usage(&rows, &attribution, &run.run_id));
         if run.state == "completed" {
-            let rows = self.rows(&session).await?;
-            let attribution = attribute(&rows, &self.delivered_messages(&session_ref, &session)?);
             let index = rows
                 .iter()
                 .zip(&attribution)

@@ -10,6 +10,8 @@ mod fakes;
 mod steer_races;
 #[path = "tests_030.rs"]
 mod upgrade;
+#[path = "tests_usage.rs"]
+mod usage_and_tool_calls;
 
 use super::*;
 use fakes::*;

@@ -119,6 +119,9 @@ pub struct Subject {
 
 /// The scripted compaction provider module the plans of compaction cases name.
 const COMPACTION_PROVIDER: &str = "conformance-compaction";
+/// The OpenCode provider that reaches the loopback model over the Anthropic Messages
+/// protocol, for sessions whose script reports usage (`model::reports_usage`).
+const ANTHROPIC_PROVIDER: &str = "conformance-anthropic";
 
 /// The kit's scripted Setup answer as compaction-provider/v1 JSON, its replacement
 /// texts translated to OpenCode user messages; `None` fails the call.
@@ -248,7 +251,7 @@ impl Subject {
         let harness_config = root.join("harness.json");
         json_file(
             &harness_config,
-            &json!({"allowed_roots":[root.join("project")],"executable":self.opencode,"plugin":self.repo.join("opencode-plugin/thalamus/index.mjs"),"providers":{"enabled_providers":["conformance"],"provider":{"conformance":{"npm":"@ai-sdk/openai-compatible","name":"Conformance loopback","options":{"baseURL":format!("http://{}/v1",self.model.address),"apiKey":"unused"},"models":models}}},"native_tools":{"enabled":true,"connection_file":root.join("runtime/subc-connection.json"),"project_root":root.join("project")}}),
+            &json!({"allowed_roots":[root.join("project")],"executable":self.opencode,"plugin":self.repo.join("opencode-plugin/thalamus/index.mjs"),"providers":{"enabled_providers":["conformance",ANTHROPIC_PROVIDER],"provider":{"conformance":{"npm":"@ai-sdk/openai-compatible","name":"Conformance loopback","options":{"baseURL":format!("http://{}/v1",self.model.address),"apiKey":"unused"},"models":models},ANTHROPIC_PROVIDER:{"npm":"@ai-sdk/anthropic","name":"Conformance loopback (Anthropic protocol)","options":{"baseURL":format!("http://{}/v1",self.model.address),"apiKey":"unused"},"models":models}}},"native_tools":{"enabled":true,"connection_file":root.join("runtime/subc-connection.json"),"project_root":root.join("project")}}),
         )?;
         let owner_env = |id: &str| json!({"CONFORMANCE_IDENTITY":root.join(format!("{id}.json"))});
         json_file(
@@ -460,7 +463,15 @@ impl LlmRunnerSubject for Subject {
             {
                 plan["compaction_item"] = json!({"provider": COMPACTION_PROVIDER});
             }
-            json!({"model":{"provider":"conformance","model":self.model(session)},"plan":plan})
+            // A session whose script reports usage runs on the Anthropic-protocol
+            // provider, the one protocol that carries every scripted count.
+            let model = self.model(session);
+            let provider = if self.model.shared.0.lock().unwrap().reports_usage(&model) {
+                ANTHROPIC_PROVIDER
+            } else {
+                "conformance"
+            };
+            json!({"model":{"provider":provider,"model":model},"plan":plan})
                 .as_object()
                 .unwrap()
                 .clone()

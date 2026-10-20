@@ -1,14 +1,60 @@
 //! Neutral tool-call pages backed by the runner's ingested host records.
 use super::*;
-use cortexkit_role_llm_runner::tool_calls::{RunToolCall, ToolCallsPage, ToolCallsRequest};
+use cortexkit_role_llm_runner::tool_calls::{
+    outcomes, RunToolCall, ToolCallsPage, ToolCallsRequest,
+};
 
-pub(super) fn calls(row: &super::read::Row, ordinal: u64) -> Vec<RunToolCall> {
+fn tool_parts(row: &super::read::Row) -> Vec<Value> {
     let value: Value = serde_json::from_str(row.raw.get()).unwrap_or(Value::Null);
     value["parts"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|part| part["type"] == "tool")
+        .cloned()
+        .collect()
+}
+
+/// The module a tool part's call went to: the session's native-tool registration
+/// that serves the part's tool name. The module's native-tool lane routes every call
+/// of a registered name to that registration's module (`NativeTools::execute`); a
+/// name no registration serves is one of OpenCode's own tools, dispatched to no module.
+fn dispatched_to(part: &Value, registrations: &[Registration]) -> Option<String> {
+    let name = part["tool"].as_str()?;
+    registrations
+        .iter()
+        .find(|r| r.names.iter().any(|n| n == name))
+        .map(|r| r.module_id.clone())
+}
+
+/// Whether OpenCode handed the part's call to its tool. A `pending` part is still
+/// being written by the model (its input may still change); `running`, `completed`
+/// and `error` parts were dispatched.
+fn dispatched(part: &Value) -> bool {
+    matches!(
+        part["state"]["status"].as_str(),
+        Some("running" | "completed" | "error")
+    )
+}
+
+fn call(part: &Value, outcome: &str, ordinal: u64) -> RunToolCall {
+    RunToolCall::new(
+        part["callID"].as_str().unwrap_or_default(),
+        part["tool"].as_str().unwrap_or_default(),
+        part["state"].get("input").cloned().unwrap_or(Value::Null),
+        outcome,
+        ordinal,
+    )
+}
+
+/// The calls of a finished row the runner has ingested, at transcript `ordinal`.
+pub(super) fn calls(
+    row: &super::read::Row,
+    ordinal: u64,
+    registrations: &[Registration],
+) -> Vec<RunToolCall> {
+    tool_parts(row)
+        .iter()
         .map(|part| {
             let state = &part["state"];
             let (outcome, result) = match state["status"].as_str() {
@@ -18,15 +64,37 @@ pub(super) fn calls(row: &super::read::Row, ordinal: u64) -> Vec<RunToolCall> {
                 // native call is unknown, not proof that a provider executed it.
                 _ => ("pending", None),
             };
-            let mut call = RunToolCall::new(
-                part["callID"].as_str().unwrap_or_default(),
-                part["tool"].as_str().unwrap_or_default(),
-                state.get("input").cloned().unwrap_or(Value::Null),
-                outcome,
-                ordinal,
-            );
+            let mut call = call(part, outcome, ordinal);
             call.result_bytes =
                 result.map(|v| serde_json::to_vec(v).expect("stored result is JSON").len() as u64);
+            if dispatched(part) {
+                call.dispatched_to = dispatched_to(part, registrations);
+            }
+            call
+        })
+        .collect()
+}
+
+/// The calls the host has dispatched from the assistant row it is still writing, which
+/// becomes transcript `ordinal` once it finishes. The runner has not ingested that row,
+/// so none of its results is in the runner's record yet: each call is `indeterminate`
+/// with no stored result, even one whose result the host already holds, and turns
+/// `succeeded` or `failed` once the finished row is ingested at the same place.
+///
+/// Only the leading dispatched parts are listed: a part the model is still writing
+/// may change its arguments, and a listed call's place and arguments never change, so
+/// nothing after it is listed until it is dispatched.
+pub(super) fn unfinished_calls(
+    row: &super::read::Row,
+    ordinal: u64,
+    registrations: &[Registration],
+) -> Vec<RunToolCall> {
+    tool_parts(row)
+        .iter()
+        .take_while(|part| dispatched(part))
+        .map(|part| {
+            let mut call = call(part, outcomes::INDETERMINATE, ordinal);
+            call.dispatched_to = dispatched_to(part, registrations);
             call
         })
         .collect()

@@ -29,6 +29,7 @@ mod system_tests;
 #[cfg(test)]
 mod tests;
 mod tool_calls;
+mod usage;
 
 pub use core_relay::RunnerCore;
 pub use events::Subscription;
@@ -82,6 +83,7 @@ pub const GROUPS: &[&str] = &[
     groups::RETENTION,
     groups::DELIVERY_ORDER,
     groups::RUN_TOOL_CALLS,
+    groups::RUN_USAGE,
     groups::TAGS,
     groups::COMPACTION,
 ];

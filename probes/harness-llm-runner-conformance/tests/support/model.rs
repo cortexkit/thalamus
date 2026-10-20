@@ -30,6 +30,13 @@ pub struct CompactionScript {
 }
 pub type Shared = Arc<(Mutex<State>, Condvar)>;
 
+impl State {
+    /// Whether the script installed for scripted model `model` reports usage.
+    pub fn reports_usage(&self, model: &str) -> bool {
+        self.scripts.get(model).is_some_and(reports_usage)
+    }
+}
+
 pub fn model_id(state: &mut State, session: &str) -> String {
     if let Some(id) = state.sessions.get(session) {
         return id.clone();
@@ -84,6 +91,77 @@ pub fn chunks(turn: &ScriptedTurn) -> Vec<Value> {
     }
     chunks.push(end);
     chunks
+}
+
+/// Whether the script reports usage on any turn. Such a session runs on the
+/// Anthropic-protocol provider ([`anthropic_events`]): OpenAI-compatible usage has no
+/// cache-write count (`@ai-sdk/openai-compatible` leaves `cacheWrite` undefined), so
+/// only the Anthropic protocol carries every scripted count to OpenCode.
+pub fn reports_usage(script: &Script) -> bool {
+    script.turns.iter().any(|turn| turn.usage.is_some())
+}
+
+/// The turn as an Anthropic Messages stream: `(event, data)` pairs, each part one
+/// content block in order. Usage rides as Anthropic reports it: `input_tokens` is the
+/// uncached input and the cache reads and writes are separate counts on
+/// `message_start`, and `output_tokens` comes on `message_delta`. A turn without usage
+/// reports zero input and output, the fields the protocol requires.
+pub fn anthropic_events(turn: &ScriptedTurn) -> Vec<(&'static str, Value)> {
+    let mut usage = json!({"input_tokens": 0, "output_tokens": 0});
+    let mut output = 0;
+    if let Some(scripted) = &turn.usage {
+        usage = json!({"input_tokens": scripted.input_tokens, "cache_read_input_tokens": scripted.cache_read_tokens, "cache_creation_input_tokens": scripted.cache_write_tokens, "output_tokens": 0});
+        output = scripted.output_tokens;
+    }
+    let mut events = vec![(
+        "message_start",
+        json!({"type":"message_start","message":{"id":"msg_conformance","type":"message","role":"assistant","model":"conformance","content":[],"stop_reason":null,"stop_sequence":null,"usage":usage}}),
+    )];
+    let mut tools = false;
+    for (index, part) in turn.parts.iter().enumerate() {
+        let (block, deltas) = match part {
+            ScriptedPart::Text(text) => (
+                json!({"type":"text","text":""}),
+                vec![json!({"type":"text_delta","text":text})],
+            ),
+            ScriptedPart::Reasoning(text) => (
+                json!({"type":"thinking","thinking":""}),
+                vec![
+                    json!({"type":"thinking_delta","thinking":text}),
+                    json!({"type":"signature_delta","signature":"conformance"}),
+                ],
+            ),
+            ScriptedPart::ToolCall(call) => {
+                tools = true;
+                (
+                    json!({"type":"tool_use","id":call.tool_call_id,"name":call.tool,"input":{}}),
+                    vec![
+                        json!({"type":"input_json_delta","partial_json":call.arguments.to_string()}),
+                    ],
+                )
+            }
+        };
+        events.push((
+            "content_block_start",
+            json!({"type":"content_block_start","index":index,"content_block":block}),
+        ));
+        for delta in deltas {
+            events.push((
+                "content_block_delta",
+                json!({"type":"content_block_delta","index":index,"delta":delta}),
+            ));
+        }
+        events.push((
+            "content_block_stop",
+            json!({"type":"content_block_stop","index":index}),
+        ));
+    }
+    events.push((
+        "message_delta",
+        json!({"type":"message_delta","delta":{"stop_reason":if tools {"tool_use"} else {"end_turn"},"stop_sequence":null},"usage":{"output_tokens":output}}),
+    ));
+    events.push(("message_stop", json!({"type":"message_stop"})));
+    events
 }
 
 pub struct Model {
@@ -211,6 +289,12 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
             None => Err(format!("unknown scripted model: {}", body["model"])),
             Some(script) => select(script, &body).map(|turn| {
                 let mut payload = String::new();
+                if request.url().ends_with("/messages") {
+                    for (event, data) in anthropic_events(turn) {
+                        payload.push_str(&format!("event: {event}\ndata: {data}\n\n"));
+                    }
+                    return (payload, "text/event-stream");
+                }
                 for chunk in chunks(turn) {
                     payload.push_str(&format!("data: {chunk}\n\n"));
                 }
@@ -280,6 +364,57 @@ fn codec_preserves_text_reasoning_tool_ids_arguments_and_missing_usage() {
         "{\"x\":\"é\"}"
     );
     assert!(encoded.last().unwrap().get("usage").is_none());
+}
+
+#[test]
+fn anthropic_codec_reports_every_scripted_count_and_keeps_part_order() {
+    let mut turn = ScriptedTurn::new(vec![
+        ScriptedPart::Text("a".into()),
+        ScriptedPart::ToolCall(ScriptedToolCall {
+            tool_call_id: "id-1".into(),
+            tool: "conformance_echo".into(),
+            arguments: json!({"x":"é"}),
+            result: json!("unused"),
+            hold: false,
+        }),
+    ]);
+    turn = turn.with_usage(cortexkit_role_llm_runner_conformance::ScriptedUsage::new(
+        11, 101, 7, 13,
+    ));
+    let events = anthropic_events(&turn);
+    let start = &events[0].1["message"]["usage"];
+    assert_eq!(
+        (
+            start["input_tokens"].clone(),
+            start["cache_read_input_tokens"].clone(),
+            start["cache_creation_input_tokens"].clone()
+        ),
+        (json!(11), json!(101), json!(7))
+    );
+    let names: Vec<_> = events.iter().map(|(name, _)| *name).collect();
+    assert_eq!(
+        names,
+        [
+            "message_start",
+            "content_block_start",
+            "content_block_delta",
+            "content_block_stop",
+            "content_block_start",
+            "content_block_delta",
+            "content_block_stop",
+            "message_delta",
+            "message_stop"
+        ]
+    );
+    assert_eq!(events[2].1["delta"]["text"], "a");
+    assert_eq!(events[4].1["content_block"]["id"], "id-1");
+    assert_eq!(events[5].1["delta"]["partial_json"], "{\"x\":\"é\"}");
+    assert_eq!(events[7].1["usage"]["output_tokens"], 13);
+    assert_eq!(events[7].1["delta"]["stop_reason"], "tool_use");
+    assert!(reports_usage(&Script { turns: vec![turn] }));
+    assert!(!reports_usage(&Script {
+        turns: vec![ScriptedTurn::new(vec![])]
+    }));
 }
 
 #[test]

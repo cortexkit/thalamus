@@ -144,7 +144,9 @@ impl Runner {
         let closed_calls = |runs: &[RunRecord]| {
             runs.iter()
                 .flat_map(|r| &r.calls)
-                .filter(|c| c.outcome != "pending")
+                // A call with a result: neither unfinished in a finished row nor
+                // still running in the row the host is writing.
+                .filter(|c| c.outcome != "pending" && c.outcome != "indeterminate")
                 .count()
         };
         #[cfg(feature = "runner-crash-hooks")]
@@ -523,14 +525,50 @@ impl Runner {
         };
         let attribution = rows.as_ref().map(|rows| attribute(rows, &messages));
         if let (Some(rows), Some(attribution)) = (&rows, &attribution) {
+            // The assistant row the host is still writing comes right after the ingested
+            // history (ingestion stops at it), so it will take the next ordinal. A call
+            // the host is running sits there until its step finishes.
+            let unfinished = live_rows.as_ref().and_then(|live| {
+                live.iter()
+                    .filter(|r| !r.summary && !r.marker)
+                    .nth(rows.len())
+                    .filter(|r| r.role == "assistant" && !r.completed)
+            });
+            // Its run, by the rule `attribute` applies to an assistant row: its parent
+            // user row's run, or with no parent the run of the latest user row.
+            let unfinished_run = unfinished.and_then(|row| match &row.parent {
+                Some(parent) => messages.get(parent).cloned(),
+                None => rows
+                    .iter()
+                    .zip(attribution)
+                    .rev()
+                    .find(|(r, _)| r.role == "user")
+                    .and_then(|(_, run)| run.clone()),
+            });
             for run in runs.iter_mut().filter(|r| r.lineage == session.lineage) {
-                let calls: Vec<_> = rows
+                let mut calls: Vec<_> = rows
                     .iter()
                     .zip(attribution)
                     .enumerate()
                     .filter(|(_, (_, a))| a.as_deref() == Some(&run.run_id))
-                    .flat_map(|(ordinal, (row, _))| super::tool_calls::calls(row, ordinal as u64))
+                    .flat_map(|(ordinal, (row, _))| {
+                        super::tool_calls::calls(row, ordinal as u64, &session.registrations)
+                    })
                     .collect();
+                if let Some(row) =
+                    unfinished.filter(|_| unfinished_run.as_ref() == Some(&run.run_id))
+                {
+                    calls.extend(super::tool_calls::unfinished_calls(
+                        row,
+                        rows.len() as u64,
+                        &session.registrations,
+                    ));
+                }
+                // A listed call stays listed (§6.3). When the host's rows could not be
+                // read, the calls listed from its unfinished row are kept as they were.
+                if live_rows.is_none() && run.calls.len() > calls.len() {
+                    calls.extend(run.calls[calls.len()..].iter().cloned());
+                }
                 if run.calls != calls {
                     run.calls = calls;
                     changed_runs.insert(run.run_id.clone());

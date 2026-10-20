@@ -10862,3 +10862,63 @@ expect_red = ["runner::tests::compaction_tests::a_session_without_a_compaction_p
 select = "expected"
 timeout_s = 600
 build_timeout_s = 1800
+
+[[control]]
+id = "llm-runner-usage-zero-count-read-as-reported"
+guards = "OpenCode stores an unreported count as 0, so a zero input count is no reading: an all-zero step counts as unreported and a run whose steps reported nothing has no total."
+file = "crates/thalamus-harness-module/src/runner/usage.rs"
+old = """    usage.input_tokens = reading(&tokens["input"]);"""
+new = """    usage.input_tokens = reading(&tokens["input"]).or(Some(0)); // NON-VACUITY BREAK"""
+test_file = "crates/thalamus-harness-module/src/runner/tests_usage.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::usage_and_tool_calls::an_all_zero_step_counts_as_unreported_and_adds_to_no_total", "runner::tests::usage_and_tool_calls::a_run_with_no_reported_step_has_every_total_absent"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "llm-runner-tool-calls-dispatched-to-omitted"
+guards = "A call OpenCode handed to a native tool names the module whose registration serves that tool as dispatched_to."
+file = "crates/thalamus-harness-module/src/runner/tool_calls.rs"
+old = """            if dispatched(part) {"""
+new = """            if dispatched(part) && false { // NON-VACUITY BREAK"""
+test_file = "crates/thalamus-harness-module/src/runner/tests_usage.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::usage_and_tool_calls::dispatched_to_names_the_registered_module_and_nothing_for_host_tools"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "llm-runner-tool-calls-running-call-withheld"
+guards = "A call the host is still running is listed, as indeterminate with no stored result, before its step finishes."
+file = "crates/thalamus-harness-module/src/runner/tool_calls.rs"
+old = """        .take_while(|part| dispatched(part))"""
+new = """        .take_while(|_| false) // NON-VACUITY BREAK"""
+test_file = "crates/thalamus-harness-module/src/runner/tests_usage.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::usage_and_tool_calls::a_running_call_is_indeterminate_until_its_finished_row_is_ingested"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "llm-runner-tool-calls-running-call-read-as-succeeded"
+guards = "A call the host is still running reads indeterminate until its result is in the runner's record, never succeeded."
+file = "crates/thalamus-harness-module/src/runner/tool_calls.rs"
+old = """            let mut call = call(part, outcomes::INDETERMINATE, ordinal);"""
+new = """            let mut call = call(part, outcomes::SUCCEEDED, ordinal); // NON-VACUITY BREAK"""
+test_file = "crates/thalamus-harness-module/src/runner/tests_usage.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::usage_and_tool_calls::a_running_call_is_indeterminate_until_its_finished_row_is_ingested"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
