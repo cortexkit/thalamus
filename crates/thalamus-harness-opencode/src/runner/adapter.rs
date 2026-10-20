@@ -255,6 +255,19 @@ impl Adapter for Runner {
         if row["id"] != native_id.0 {
             return Err(ResumeSessionError::TransportUnavailable);
         }
+        if self
+            .inner
+            .options
+            .project_root
+            .as_ref()
+            .is_some_and(|root| {
+                !row["directory"]
+                    .as_str()
+                    .is_some_and(|actual| crate::same_project_root(root, actual))
+            })
+        {
+            return Err(ResumeSessionError::NotAdmitted);
+        }
         self.admit(host, native_id.clone())
             .await
             .map_err(|error| match error {

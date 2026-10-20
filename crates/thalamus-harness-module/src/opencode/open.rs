@@ -12,6 +12,50 @@ struct Recorded {
 }
 
 impl Manager {
+    pub(super) fn resume_locator(
+        &self,
+        caller: &str,
+        native: &NativeSessionId,
+    ) -> Result<delete::StoredSession, Refusal> {
+        let ledger = self
+            .ledger
+            .lock()
+            .map_err(|_| Refusal::TransportUnavailable)?;
+        let rows = ledger
+            .managed_sessions::<Option<delete::StoredSession>>(caller)
+            .map_err(|_| Refusal::TransportUnavailable)?;
+        let row = rows
+            .into_iter()
+            .find(|row| {
+                row.metadata
+                    .as_ref()
+                    .is_some_and(|stored| stored.session.native_id == *native)
+            })
+            .ok_or(Refusal::SessionGone)?;
+        let opens = ledger
+            .open_records::<Recorded>(Some(caller))
+            .map_err(|_| Refusal::TransportUnavailable)?;
+        if row.deleting
+            || opens
+                .iter()
+                .any(|open| open.session == row.session && open.metadata.ended.is_some())
+        {
+            return Err(Refusal::SessionClosed);
+        }
+        let stored = row.metadata.ok_or(Refusal::SessionGone)?;
+        let name = &stored.session.host.id.0;
+        let mut components = std::path::Path::new(name).components();
+        if stored.lane != LANE_NAME
+            || !name.starts_with("launch-")
+            || !matches!(components.next(), Some(std::path::Component::Normal(_)))
+            || components.next().is_some()
+            || stored.path != self.root.join(name)
+        {
+            return Err(Refusal::SessionGone);
+        }
+        Ok(stored)
+    }
+
     pub(super) async fn open_guard(&self, caller: &str) -> tokio::sync::OwnedMutexGuard<()> {
         self.open_locks
             .lock()
@@ -68,7 +112,49 @@ impl Manager {
                     l.session.id == row.session && l.launch.admitted(&l.session.native_id)
                 })
             {
-                row.metadata.reply["ended"] = json!("host_lost");
+                drop(live);
+                if params.native_id.is_some() {
+                    let resumed = self
+                        .open_session_with_event_stamp(
+                            caller,
+                            OpenOptions {
+                                session_id: Some(&row.session),
+                                bootstrap: Some(&params.bootstrap),
+                                native: params.native_id.as_ref(),
+                                scope: params.scope.as_ref(),
+                                project_root: Some(&root),
+                                model: params.model.as_ref(),
+                                native_tools: &params.native_tools,
+                                model_variant: params.model_variant.as_deref(),
+                                runner_session_ref: params.runner_session_ref.as_deref(),
+                                no_tools: params.no_tools,
+                            },
+                            stamp,
+                        )
+                        .await;
+                    row.metadata.reply = match resumed {
+                        Ok(session) => crate::management::open_reply(
+                            session,
+                            self.native_registrations(caller).await,
+                        ),
+                        Err(error) => {
+                            let retryable = error.retryable();
+                            let reply = refusal_reply(error);
+                            if !retryable {
+                                row.metadata.ended = Some(
+                                    reply["error"].as_str().unwrap_or("resume_refused").into(),
+                                );
+                            }
+                            reply
+                        }
+                    };
+                    self.ledger
+                        .lock()
+                        .map_err(|_| "ledger mutex poisoned")?
+                        .complete_open(caller, &row.open_id, &row.metadata)?;
+                } else {
+                    row.metadata.reply["ended"] = json!("host_lost");
+                }
             }
             return Ok(row.metadata.reply);
         }
@@ -88,7 +174,14 @@ impl Manager {
             .await
             .as_ref()
             .map(|l| l.session.id.clone());
-        let id = existing.unwrap_or_else(|| SessionId(format!("session:{}", uuid::Uuid::new_v4())));
+        let id = match (&existing, &params.native_id) {
+            (Some(id), _) => id.clone(),
+            (_, Some(native)) => match self.resume_locator(caller, native) {
+                Ok(stored) => stored.session.id,
+                Err(error) => return Ok(refusal_reply(error)),
+            },
+            _ => SessionId(format!("session:{}", uuid::Uuid::new_v4())),
+        };
         let mut recorded = Recorded {
             // A reservation is not an admitted native session. If startup dies here, do not
             // replay success or invent a session reference without a native id.
@@ -123,10 +216,13 @@ impl Manager {
                     crate::management::open_reply(session, self.native_registrations(caller).await);
             }
             Err(error) => {
+                let retryable_resume = params.native_id.is_some() && error.retryable();
                 recorded.reply = refusal_reply(error);
                 recorded.reply["session"] = json!({"id":id});
-                recorded.reply["ended"] = json!("host_lost");
-                recorded.ended = Some("host_lost".into());
+                if !retryable_resume {
+                    recorded.reply["ended"] = json!("host_lost");
+                    recorded.ended = Some("host_lost".into());
+                }
             }
         }
         self.ledger

@@ -107,6 +107,8 @@ pub trait Host: Send + Sync {
     ) -> Result<(HostState, Option<Usage>), ReadError>;
     /// Erase the session's private host history. True when it is gone.
     async fn delete(&self, key: &str, session: &SessionId) -> bool;
+    /// Stop the private process and remove its inventory, retaining native history.
+    async fn stop(&self, key: &str, session: &SessionId) -> Result<(), crate::Error>;
     /// Store host messages verbatim in the host's own history: OpenCode's native
     /// compaction marker. A host without one refuses.
     async fn write_marker(
@@ -205,6 +207,9 @@ impl Host for crate::opencode::Manager {
     }
     async fn delete(&self, key: &str, session: &SessionId) -> bool {
         crate::opencode::Manager::delete(self, key, session).await["ok"] == true
+    }
+    async fn stop(&self, key: &str, session: &SessionId) -> Result<(), crate::Error> {
+        self.stop_host(key, session).await
     }
     async fn write_marker(
         &self,

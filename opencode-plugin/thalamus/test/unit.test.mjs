@@ -25,6 +25,17 @@ function created(b, sessionID = "ses_test") {
   b.hooks.event({ event: { type: "session.created", properties: { info: { id: sessionID } } } });
 }
 
+test("a private resumed session is admitted before its first prompt without a created event", async (t) => {
+  const module = await moduleFor(t);
+  const b = bridge(module.url, { env: { ...envFor(module.url), THALAMUS_BRIDGE_RESUME_SESSION: "ses_test" } });
+  await b.initializeNativeTools();
+  const admissions = module.requests.filter((r) => r.path === "/bridge/v2/admit");
+  assert.equal(admissions.length, 1);
+  assert.equal(admissions[0].body.session_id, "ses_test");
+  await send(b);
+  assert.equal(module.requests.filter((r) => r.path === "/bridge/v2/admit").length, 1);
+});
+
 test("admission on session start authenticates all calls and leaves admitted history unchanged", async (t) => {
   const module = await moduleFor(t);
   const b = bridge(module.url);

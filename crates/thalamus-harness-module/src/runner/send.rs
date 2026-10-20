@@ -187,9 +187,11 @@ fn launch_refusal(reply: Value, offered: &[(String, Vec<String>)]) -> Refusal {
         "bootstrap_unsupported" | "bootstrap_invalid" => {
             Refusal::invalid(reply["field"].as_str().unwrap_or("system"))
         }
-        "host_unavailable" | "transport_unavailable" | "host_lost" | "session_gone" => {
-            Refusal::transient("the private host could not start")
-        }
+        "host_unavailable"
+        | "transport_unavailable"
+        | "host_lost"
+        | "session_gone"
+        | "startup_timeout" => Refusal::transient("the private host could not start"),
         _ => Refusal::new(&error, "the private host refused the session", Some(reply)),
     }
 }
@@ -762,6 +764,8 @@ impl Runner {
             lineage_generation: 0,
             host_model: launched.model,
             render_tags,
+            ended_reason: None,
+            crash_edits: vec![],
         };
         self.accept(
             session_ref,
@@ -790,6 +794,9 @@ impl Runner {
         fields: BTreeMap<String, String>,
         ordered: Option<delivery::OrderedSend>,
     ) -> Result<Value, Refusal> {
+        if let Some(reason) = &session.ended_reason {
+            return Err(Refusal::new("session_ended", reason, None));
+        }
         if let Some(plan) = object.get("plan").filter(|p| !p.is_null()) {
             let plan = plan.as_object().ok_or_else(|| Refusal::invalid("plan"))?;
             let sent = plan::identity(plan)?;
@@ -1015,6 +1022,7 @@ impl Runner {
                         context_ceiling: None,
                         calls: vec![],
                         call_cursors: BTreeMap::new(),
+                        calls_lineage_changed: false,
                         start_message: None,
                         steers: vec![],
                         cancel_requested: false,
@@ -1036,6 +1044,7 @@ impl Runner {
                         context_ceiling: None,
                         calls: vec![],
                         call_cursors: BTreeMap::new(),
+                        calls_lineage_changed: false,
                         start_message: None,
                         steers: vec![],
                         cancel_requested: false,

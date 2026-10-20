@@ -1,0 +1,449 @@
+//! Crash sealing removes never-dispatched calls from readable history and starts a
+//! new lineage. OpenCode embeds results in the original tool part; changing that
+//! part would rewrite an already read row.
+use super::*;
+use crate::bridge::shim::Edit;
+use serde_json::value::RawValue;
+
+#[derive(Debug)]
+pub(super) struct Failure {
+    pub reason: String,
+    pub permanent: bool,
+}
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+impl std::error::Error for Failure {}
+impl Failure {
+    pub(super) fn transient(reason: &str) -> Self {
+        Self {
+            reason: reason.into(),
+            permanent: false,
+        }
+    }
+    pub(super) fn refusal(reply: &Value) -> Self {
+        let reason = reply["error"]
+            .as_str()
+            .or_else(|| reply["ended"].as_str())
+            .unwrap_or("resume_unavailable");
+        let permanent = matches!(
+            reason,
+            "plan_stale"
+                | "session_closed"
+                | "session_gone"
+                | "closed"
+                | "invalid_inventory"
+                | "invalid_open_reply"
+                | "host_configuration_invalid"
+                | "host_version_unsupported"
+                | "project_root_not_allowed"
+                | "project_root_not_applied"
+                | "project_root_mismatch"
+                | "bootstrap_invalid"
+                | "bootstrap_unsupported"
+                | "unsupported_policy"
+                | "resume_unsupported"
+                | "no_adapter"
+                | "native_preset_invalid"
+                | "native_tool_name_collision"
+                | "scope_not_carrier"
+        );
+        Self {
+            reason: reason.into(),
+            permanent,
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! { static FILTER_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+pub(super) fn visible_rows(
+    session: &SessionRecord,
+    rows: Vec<Box<RawValue>>,
+) -> Vec<Box<RawValue>> {
+    visible_with(&session.crash_edits, rows)
+}
+
+fn visible_with(edits: &[Edit], rows: Vec<Box<RawValue>>) -> Vec<Box<RawValue>> {
+    if edits.is_empty() {
+        return rows;
+    }
+    rows.into_iter()
+        .filter_map(|row| {
+            #[cfg(test)]
+            FILTER_PARSES.with(|count| count.set(count.get() + 1));
+            let Ok(mut value) = serde_json::from_str::<Value>(row.get()) else {
+                return Some(row);
+            };
+            let Some(mid) = value["info"]["id"].as_str() else {
+                return Some(row);
+            };
+            if edits
+                .iter()
+                .any(|edit| matches!(edit, Edit::Drop { from_mid, .. } if from_mid == mid))
+            {
+                return None;
+            }
+            let removed: Vec<usize> = edits
+                .iter()
+                .filter_map(|edit| match edit {
+                    Edit::RemovePart { mid: target, part } if target == mid => Some(*part as usize),
+                    _ => None,
+                })
+                .collect();
+            if removed.is_empty() {
+                return Some(row);
+            }
+            if let Some(parts) = value["parts"].as_array_mut() {
+                let mut at = 0;
+                parts.retain(|_| {
+                    let keep = !removed.contains(&at);
+                    at += 1;
+                    keep
+                });
+            }
+            Some(RawValue::from_string(value.to_string()).expect("filtered JSON"))
+        })
+        .collect()
+}
+
+pub(super) fn hide_dropped(
+    session: &SessionRecord,
+    rendered: &mut crate::compaction::service::Rendered,
+) {
+    if session.crash_edits.is_empty() {
+        return;
+    }
+    // Engine edits address the filtered transcript; the shim still receives native
+    // part indexes, including the parts the crash seal removes from that request.
+    for edit in &mut rendered.edits {
+        let (mid, part) = match edit {
+            Edit::Prepend { mid, part, .. }
+            | Edit::Append { mid, part, .. }
+            | Edit::ReplaceText { mid, part, .. }
+            | Edit::RemovePart { mid, part }
+            | Edit::ReplacePart { mid, part, .. } => (mid, part),
+            _ => continue,
+        };
+        let mut removed: Vec<_> = session
+            .crash_edits
+            .iter()
+            .filter_map(|edit| match edit {
+                Edit::RemovePart { mid: target, part } if target == mid => Some(*part),
+                _ => None,
+            })
+            .collect();
+        removed.sort_unstable();
+        removed.dedup();
+        for removed in removed {
+            if removed <= *part {
+                *part += 1;
+            }
+        }
+    }
+    rendered.edits.extend(session.crash_edits.clone());
+    rendered.version = super::tool_result::version(&rendered.edits);
+}
+
+fn remap_calls(
+    run: &mut RunRecord,
+    old: &[String],
+    new: &[String],
+    dropped: &std::collections::BTreeSet<(String, String)>,
+    tail_mid: Option<&str>,
+) {
+    let old: Vec<Value> = old
+        .iter()
+        .map(|row| serde_json::from_str(row).unwrap_or(Value::Null))
+        .collect();
+    let mut positions: BTreeMap<String, u64> = new
+        .iter()
+        .enumerate()
+        .filter_map(|(ordinal, row)| {
+            let value: Value = serde_json::from_str(row).ok()?;
+            Some((value["info"]["id"].as_str()?.into(), ordinal as u64))
+        })
+        .collect();
+    if let Some(mid) = tail_mid {
+        positions.insert(mid.into(), new.len() as u64);
+    }
+    let mut calls = Vec::new();
+    let mut offsets = vec![0];
+    for call in &run.calls {
+        let mid = old
+            .get(call.ordinal as usize)
+            .and_then(|row| row["info"]["id"].as_str())
+            .or_else(|| {
+                (call.ordinal as usize == old.len())
+                    .then_some(tail_mid)
+                    .flatten()
+            });
+        let Some(mid) = mid else {
+            run.calls_lineage_changed = true;
+            return;
+        };
+        if !(call.outcome == "pending"
+            && dropped.contains(&(mid.into(), call.tool_call_id.clone())))
+        {
+            let Some(ordinal) = positions.get(mid) else {
+                run.calls_lineage_changed = true;
+                return;
+            };
+            let mut call = call.clone();
+            call.ordinal = *ordinal;
+            calls.push(call);
+        }
+        offsets.push(calls.len());
+    }
+    if run
+        .call_cursors
+        .values()
+        .any(|offset| *offset >= offsets.len())
+    {
+        run.calls_lineage_changed = true;
+        return;
+    }
+    for offset in run.call_cursors.values_mut() {
+        *offset = offsets[*offset];
+    }
+    run.calls = calls;
+}
+
+impl Runner {
+    pub(super) async fn seal_cut(
+        &self,
+        session_ref: &str,
+        session: &mut SessionRecord,
+    ) -> Result<(), Error> {
+        let Some(host) = &session.host else {
+            return Ok(());
+        };
+        let rows = match self.host.rows(&session.key, &host.id).await {
+            Ok(rows) => rows,
+            Err(_) if session.ended_reason.is_some() => return Ok(()),
+            Err(
+                error @ (thalamus_harness::read_surface::ReadError::SessionGone
+                | thalamus_harness::read_surface::ReadError::Unsupported
+                | thalamus_harness::read_surface::ReadError::InvalidLimit
+                | thalamus_harness::read_surface::ReadError::EntryTooLarge),
+            ) => {
+                self.host
+                    .stop(&session.key, &host.id)
+                    .await
+                    .map_err(|_| Failure::transient("host_cleanup_unavailable"))?;
+                let reason = match error {
+                    thalamus_harness::read_surface::ReadError::SessionGone => "session_gone",
+                    thalamus_harness::read_surface::ReadError::Unsupported => "history_unsupported",
+                    thalamus_harness::read_surface::ReadError::InvalidLimit => {
+                        "history_invalid_limit"
+                    }
+                    _ => "history_entry_too_large",
+                };
+                session.ended_reason = Some(reason.into());
+                self.store
+                    .write(session_ref, |tx| tx.put_session(session, self.now()))?;
+                return Ok(());
+            }
+            Err(_) => return Err(Failure::transient("recovery_history_unavailable").into()),
+        };
+        let dropped: Vec<Edit> = rows
+            .iter()
+            .filter_map(|row| {
+                let value: Value = serde_json::from_str(row.get()).ok()?;
+                if value["info"]["role"] != "assistant" {
+                    return None;
+                }
+                let mid = value["info"]["id"].as_str()?;
+                let parts = value["parts"].as_array()?;
+                let pending: Vec<_> = parts
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, part)| {
+                        part["type"] == "tool" && part["state"]["status"] == "pending"
+                    })
+                    .collect();
+                if pending.is_empty() {
+                    return None;
+                }
+                let dispatched_sibling = parts
+                    .iter()
+                    .any(|part| part["type"] == "tool" && part["state"]["status"] != "pending");
+                Some(if dispatched_sibling {
+                    pending
+                        .into_iter()
+                        .map(|(at, _)| Edit::RemovePart {
+                            mid: mid.into(),
+                            part: at as u32,
+                        })
+                        .collect::<Vec<_>>()
+                } else {
+                    vec![Edit::Drop {
+                        from_mid: mid.into(),
+                        through_mid: mid.into(),
+                    }]
+                })
+            })
+            .flatten()
+            .filter(|edit| !session.crash_edits.contains(edit))
+            .collect();
+        if dropped.is_empty() {
+            return Ok(());
+        }
+        let pending_mids: std::collections::BTreeSet<_> = dropped
+            .iter()
+            .filter_map(|edit| match edit {
+                Edit::Drop { from_mid, .. } => Some(from_mid.as_str()),
+                Edit::RemovePart { mid, .. } => Some(mid.as_str()),
+                _ => None,
+            })
+            .collect();
+        let sends: Vec<SendRecord> = self.store.read(session_ref, |tx| tx.sends())?;
+        let messages = {
+            let ledger = self.ledger.lock().map_err(|_| "ledger mutex poisoned")?;
+            let mut messages = BTreeMap::new();
+            for send in &sends {
+                if let Some(metadata) = ledger
+                    .record(&thalamus_harness::contract::DeliveryId(
+                        send.delivery_id.clone(),
+                    ))?
+                    .and_then(|receipt| receipt.host_metadata)
+                {
+                    messages.insert(metadata.message_id.0, send.run_id.clone());
+                }
+            }
+            messages
+        };
+        let dropped_calls: std::collections::BTreeSet<(String, String)> = rows
+            .iter()
+            .flat_map(|raw| {
+                let value: Value = serde_json::from_str(raw.get()).unwrap_or(Value::Null);
+                let mid = value["info"]["id"].as_str().unwrap_or_default();
+                value["parts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                    .filter_map(|(at, part)| {
+                        let removed = dropped.iter().any(|edit| match edit {
+                            Edit::Drop { from_mid, .. } => from_mid == mid,
+                            Edit::RemovePart { mid: target, part } => {
+                                target == mid && *part as usize == at
+                            }
+                            _ => false,
+                        });
+                        (removed && part["type"] == "tool" && part["state"]["status"] == "pending")
+                            .then(|| {
+                                part["callID"]
+                                    .as_str()
+                                    .map(|call| (mid.to_owned(), call.to_owned()))
+                            })
+                            .flatten()
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let host_rows = session
+            .history
+            .iter()
+            .filter(|raw| {
+                let value: Value = serde_json::from_str(raw).unwrap_or(Value::Null);
+                !crate::compaction::opencode::delivered_send(&value)
+            })
+            .count();
+        let old_native = super::read::parse_rows(visible_rows(session, rows.clone()));
+        let tail_mid = old_native
+            .iter()
+            .filter(|row| !row.marker && !row.summary)
+            .nth(host_rows)
+            .filter(|row| row.role == "assistant")
+            .filter(|row| {
+                !dropped
+                    .iter()
+                    .any(|edit| matches!(edit, Edit::Drop { from_mid, .. } if *from_mid == row.id))
+            })
+            .map(|row| row.id.clone());
+        let parsed = super::read::parse_rows(rows);
+        let attribution = super::read::attribute(&parsed, &messages);
+        let cut_runs: std::collections::BTreeSet<_> = parsed
+            .iter()
+            .zip(attribution)
+            .filter(|(row, _)| pending_mids.contains(row.id.as_str()))
+            .filter_map(|(_, run)| run)
+            .collect();
+        let old_lineage = session.lineage.clone();
+        let old_history = session.history.clone();
+        let old_written_at = session.written_at.clone();
+        let kept_times: Vec<u64> = old_history.iter().enumerate().filter_map(|(ordinal, row)| {
+            let value: Value = serde_json::from_str(row).unwrap_or(Value::Null);
+            if dropped.iter().any(|edit| matches!(edit, Edit::Drop { from_mid, .. } if value["info"]["id"] == *from_mid)) { return None; }
+            Some(old_written_at.get(ordinal).copied().unwrap_or_else(|| super::read::written_at(&value["info"]["time"], session.last_activity)))
+        }).collect();
+        // CONTRACT.md 0.3.2 §14 lines 2003–2010: a never-dispatched call may be
+        // dropped, including its assistant text, but rewriting history changes lineage.
+        session.lineage_generation += 1;
+        session.lineage = super::compaction::lineage_id(session_ref, session.lineage_generation);
+        let kept = visible_with(
+            &dropped,
+            session
+                .history
+                .iter()
+                .map(|s| RawValue::from_string(s.clone()).expect("stored JSON"))
+                .collect(),
+        );
+        session.crash_edits.extend(dropped);
+        session.history = kept.into_iter().map(|row| row.get().to_owned()).collect();
+        session.written_at = kept_times;
+        session.observed_rows = session.history.len() as u64;
+        let now = self.now();
+        self.store.write(session_ref, |tx| {
+            let mut runs: Vec<RunRecord> = tx.runs()?;
+            for run in runs.iter_mut().filter(|run| run.lineage == old_lineage) {
+                run.lineage = session.lineage.clone();
+                // A new lineage remaps retained calls and page offsets. If stored
+                // positions cannot be mapped, serve lineage_changed instead of an
+                // invented ordinal or an empty list (§4.2, §6.3 and §14).
+                remap_calls(run, &old_history, &session.history, &dropped_calls, tail_mid.as_deref());
+                if !run.terminal() && cut_runs.contains(&run.run_id) {
+                    run.state = "interrupted".into();
+                    run.reason = Some("runner_restarted".into());
+                    run.ended_at = Some(now);
+                    tx.event(json!({"event":"run_ended", "run_id":run.run_id, "state":run.state, "reason":run.reason}));
+                }
+                tx.put_run(&run.run_id, run)?;
+            }
+            for mut send in tx.sends::<SendRecord>()?.into_iter().filter(|send| send.lineage == old_lineage) {
+                send.lineage = session.lineage.clone();
+                tx.put_send(&send.send_id, &send)?;
+            }
+            tx.put_session(session, now)?;
+            tx.event(json!({"event":"lineage_changed", "lineage_id":session.lineage}));
+            Ok(())
+        })?;
+        self.compaction_observed(session_ref, Some((old_lineage, old_history)))
+            .await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_crash_edits_parse_no_rows_and_keep_the_original_allocation() {
+        FILTER_PARSES.with(|count| count.set(0));
+        let raw =
+            RawValue::from_string(" {\"info\":{\"id\":\"kept\"},\"parts\":[]} ".into()).unwrap();
+        let pointer = raw.get().as_ptr();
+        let rows = visible_with(&[], vec![raw]);
+        assert_eq!(
+            FILTER_PARSES.with(|count| count.get()),
+            0,
+            "the no-crash path parsed its rows"
+        );
+        assert_eq!(rows[0].get().as_ptr(), pointer);
+    }
+}

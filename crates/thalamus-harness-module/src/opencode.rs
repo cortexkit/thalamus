@@ -169,6 +169,11 @@ pub enum Refusal {
     NotAdmitted,
     UnsupportedPolicy,
     ResumeUnsupported,
+    SessionClosed,
+    InvalidInventory,
+    HostConfigurationInvalid,
+    HostVersionUnsupported,
+    StartupTimeout,
     HostUnavailable,
     SessionGone,
     TransportUnavailable,
@@ -201,6 +206,45 @@ impl std::fmt::Display for Refusal {
     }
 }
 impl std::error::Error for Refusal {}
+impl Refusal {
+    fn retryable(&self) -> bool {
+        !matches!(
+            self,
+            Self::ProjectRootNotAllowed
+                | Self::BootstrapUnsupported(_)
+                | Self::BootstrapInvalid(_)
+                | Self::NoAdapter
+                | Self::ProjectRootNotApplied
+                | Self::UnsupportedPolicy
+                | Self::ResumeUnsupported
+                | Self::SessionClosed
+                | Self::SessionGone
+                | Self::InvalidInventory
+                | Self::HostConfigurationInvalid
+                | Self::HostVersionUnsupported
+                | Self::ScopeNotCarrier
+                | Self::ProjectRootMismatch(_)
+                | Self::NativeTools(
+                    crate::native_tools::OpenSessionError::NativePresetInvalid { .. }
+                        | crate::native_tools::OpenSessionError::NativeToolNameCollision { .. }
+                        | crate::native_tools::OpenSessionError::ScopeNotCarrier
+                )
+        )
+    }
+}
+
+fn host_refusal(error: host::HostError) -> Refusal {
+    match error {
+        host::HostError::ReadinessFailed { cause, .. } => host_refusal(*cause),
+        host::HostError::BootstrapUnsupported(field) => Refusal::BootstrapUnsupported(field),
+        host::HostError::InvalidRecord(_) => Refusal::InvalidInventory,
+        host::HostError::InvalidLaunch(_) => Refusal::HostConfigurationInvalid,
+        host::HostError::VersionRefused(_) => Refusal::HostVersionUnsupported,
+        host::HostError::UnsupportedPlatform => Refusal::NoAdapter,
+        host::HostError::StartupTimeout => Refusal::StartupTimeout,
+        _ => Refusal::HostUnavailable,
+    }
+}
 impl Manager {
     /// The model a private OpenCode host runs every prompt with: the model the open
     /// request named, else the `model` of the module's configured provider settings.
@@ -429,9 +473,6 @@ impl Manager {
             self.refresh_scope(existing, scope).await;
             return Ok(existing.session.clone());
         }
-        if native.is_some() {
-            return Err(Refusal::ResumeUnsupported);
-        }
         let deadline = tokio::time::Instant::now() + host::STARTUP_BUDGET;
         self.health
             .host_for(caller, Some("private host starting".into()));
@@ -439,7 +480,18 @@ impl Manager {
         // launch failure until a successful admission clears it, but do not invent one here.
         // Name the state directory with separate randomness, not the bearer token: directory
         // paths appear in host logs and must not reveal the credential.
-        let name = format!("launch-{:016x}", rand::random::<u64>());
+        let resumed = match native {
+            Some(native) => Some(self.resume_locator(caller, native)?),
+            None => None,
+        };
+        let name = resumed
+            .as_ref()
+            .map(|stored| stored.session.host.id.0.clone())
+            .unwrap_or_else(|| format!("launch-{:016x}", rand::random::<u64>()));
+        let session_id = resumed
+            .as_ref()
+            .map(|stored| &stored.session.id)
+            .or(session_id);
         let provider = self.native_provider.as_ref().map(|provider| {
             project_root
                 .and_then(|root| provider.for_root(root))
@@ -507,6 +559,7 @@ impl Manager {
                 inventory_dir: self.root.join("hosts"),
             };
             let bridge_config = host::BridgeLaunch {
+                resume_session: native.map(|native| native.0.clone()),
                 system: bootstrap.and_then(|b| b.system.clone()),
                 plugin: plugin.clone(),
                 url: self.bridge.url.clone(),
@@ -563,7 +616,11 @@ impl Manager {
                 // compaction provider: OpenCode must never summarize or prune it.
                 own_compaction: runner_session_ref.is_some(),
             };
-            let result = host::start_managed(host_config, bridge_config).await;
+            let result = if resumed.is_some() {
+                host::resume_managed(host_config, bridge_config).await
+            } else {
+                host::start_managed(host_config, bridge_config).await
+            };
             let host = match result {
                 Ok(host) => host,
                 Err(error) => {
@@ -572,12 +629,7 @@ impl Manager {
                         caller,
                         Some(format!("private host startup failed: {error}")),
                     );
-                    return Err(match error {
-                        host::HostError::BootstrapUnsupported(field) => {
-                            Refusal::BootstrapUnsupported(field)
-                        }
-                        _ => Refusal::HostUnavailable,
-                    });
+                    return Err(host_refusal(error));
                 }
             };
             if host.lane() != host::HostLane::V1 {
@@ -631,7 +683,19 @@ impl Manager {
                 arguments: vec![],
                 permission_rules: if no_tools { vec!["*".into()] } else { vec![] },
             };
-            let opened = tokio::time::timeout_at(deadline, runner.0.open_session(&handle, &plan))
+            let opening = async {
+                match native {
+                    Some(native) => runner.0.resume_session(&handle, native).await.map_err(
+                        |error| match error {
+                            ResumeSessionError::NotAdmitted => OpenSessionError::NotAdmitted,
+                            ResumeSessionError::SessionGone => OpenSessionError::HostGone,
+                            _ => OpenSessionError::TransportUnavailable,
+                        },
+                    ),
+                    None => runner.0.open_session(&handle, &plan).await,
+                }
+            };
+            let opened = tokio::time::timeout_at(deadline, opening)
                 .await
                 .unwrap_or(Err(OpenSessionError::TransportUnavailable));
             (Host(Box::new(host)), runner, opened)
@@ -756,7 +820,9 @@ impl Manager {
                 let _ = host.shutdown().await;
                 self.health
                     .bridge_for(caller, Some("plugin admission not recorded".into()));
-                Err(if error == OpenSessionError::ProjectRootNotApplied {
+                Err(if native.is_some() && error == OpenSessionError::HostGone {
+                    Refusal::SessionGone
+                } else if error == OpenSessionError::ProjectRootNotApplied {
                     Refusal::ProjectRootNotApplied
                 } else if error == OpenSessionError::NotAdmitted {
                     Refusal::NotAdmitted
@@ -984,10 +1050,21 @@ impl Manager {
         for slot in slots {
             if let Some(mut live) = slot.lock().await.take() {
                 self.bridge.close_launch(&live.launch).await;
-                let _ = live.runner.close_session(&live.session).await;
+                // Explicit close records the session as closed; module teardown
+                // stops the host but leaves the retained session resumable.
                 let _ = live.host.shutdown().await;
             }
         }
+    }
+    pub(crate) async fn stop_host(&self, caller: &str, session: &SessionId) -> Result<(), Error> {
+        let slot = self.slot(caller).await;
+        let mut live = slot.lock().await;
+        if let Some(host) = live.as_mut().filter(|host| host.session.id == *session) {
+            self.bridge.close_launch(&host.launch).await;
+            host.host.shutdown().await?;
+            live.take();
+        }
+        Ok(())
     }
 }
 fn facts() -> HostFacts {

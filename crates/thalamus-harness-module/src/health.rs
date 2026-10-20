@@ -41,6 +41,7 @@ pub struct Health {
     /// The store whose writer fence [`Health::check_lease`] reads. Weak, so health never
     /// keeps the store, and with it the writer lease, alive.
     lease_store: RwLock<Weak<SqliteStore>>,
+    runner: RwLock<Weak<crate::runner::Runner>>,
 }
 
 impl Default for Health {
@@ -64,11 +65,15 @@ impl Default for Health {
                 session_events: None,
             }),
             lease_store: RwLock::new(Weak::new()),
+            runner: RwLock::new(Weak::new()),
         }
     }
 }
 
 impl Health {
+    pub(crate) fn runner(&self, runner: &Arc<crate::runner::Runner>) {
+        *self.runner.write().unwrap_or_else(|p| p.into_inner()) = Arc::downgrade(runner);
+    }
     pub fn session_events(&self, publisher: &std::sync::Arc<crate::session_events::Publisher>) {
         self.readiness
             .write()
@@ -241,6 +246,14 @@ impl Health {
         },"sessions":r.sessions,"observations":self.observed.load(Ordering::Relaxed)});
         if r.native_tools_configured {
             metrics["components"]["native_tools"] = json!({"configured":true,"offered":r.native_sessions.values().any(|s| s["offered"] == true),"sessions":r.native_sessions});
+        }
+        if let Some(runner) = self
+            .runner
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .upgrade()
+        {
+            metrics["recovery"] = runner.recovery_status();
         }
         if let Some(publisher) = r.session_events.as_ref().and_then(Weak::upgrade) {
             metrics["components"]["session_events"] = publisher.snapshot();

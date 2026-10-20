@@ -238,6 +238,11 @@ export function createBridge({ env = process.env, now = () => performance.now(),
       } catch {
         diagnostic("THALAMUS_NATIVE_TOOLS_FAILED", "catalog", undefined, "catalog_unavailable");
       }
+      // Resuming a stored session emits no session.created event. The private host
+      // names exactly the session whose admission the manager is waiting for.
+      if (env.THALAMUS_BRIDGE_RESUME_SESSION) {
+        await admit(env.THALAMUS_BRIDGE_RESUME_SESSION, now() + DEADLINE_MS);
+      }
     },
     async idle() {
       if (active) await new Promise((resolve) => waiters.push(resolve));

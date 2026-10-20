@@ -224,6 +224,11 @@ pub struct FakeSession {
 /// test answers it with [`FakeHost::answer`]; a steer lands at once; a queued prompt
 /// waits in the ledger while a turn runs.
 pub struct FakeHost {
+    pub relaunch_delay: Mutex<std::time::Duration>,
+    pub relaunching: std::sync::atomic::AtomicUsize,
+    pub peak_relaunching: std::sync::atomic::AtomicUsize,
+    pub relaunch_started: tokio::sync::Notify,
+    pub relaunch_order: Mutex<Vec<String>>,
     pub ledger: SharedLedger,
     pub provider: Option<Arc<FakeProvider>>,
     pub sessions: Mutex<BTreeMap<String, FakeSession>>,
@@ -232,6 +237,7 @@ pub struct FakeHost {
     pub launches: Mutex<Vec<Launch>>,
     /// The reply the next launch refuses with, if any.
     pub refuse: Mutex<Option<Value>>,
+    pub fail_next_rows: Mutex<Option<ReadError>>,
     pub next: Mutex<u64>,
     pub defer_next_landing: Mutex<bool>,
     pub defer_next_user_write: Mutex<bool>,
@@ -257,12 +263,18 @@ pub struct FakeHost {
 impl FakeHost {
     pub fn new(ledger: SharedLedger, provider: Option<Arc<FakeProvider>>) -> Arc<Self> {
         Arc::new(Self {
+            relaunch_delay: Mutex::default(),
+            relaunching: std::sync::atomic::AtomicUsize::new(0),
+            peak_relaunching: std::sync::atomic::AtomicUsize::new(0),
+            relaunch_started: tokio::sync::Notify::new(),
+            relaunch_order: Mutex::default(),
             ledger,
             provider,
             sessions: Mutex::default(),
             keys: Mutex::default(),
             launches: Mutex::default(),
             refuse: Mutex::default(),
+            fail_next_rows: Mutex::default(),
             next: Mutex::new(0),
             defer_next_landing: Mutex::new(false),
             defer_next_user_write: Mutex::new(false),
@@ -371,6 +383,27 @@ impl Host for FakeHost {
         launch: &Launch,
         _stamp: Option<&subc_protocol::scope::ScopeStamp>,
     ) -> Result<Launched, Value> {
+        if launch.native_id.is_some() {
+            self.relaunch_order
+                .lock()
+                .unwrap()
+                .push(launch.session_ref.clone());
+        }
+        let delay = *self.relaunch_delay.lock().unwrap();
+        if launch.native_id.is_some() && !delay.is_zero() {
+            use std::sync::atomic::Ordering;
+            struct Starting<'a>(&'a std::sync::atomic::AtomicUsize);
+            impl Drop for Starting<'_> {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+            let _starting = Starting(&self.relaunching);
+            let active = self.relaunching.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak_relaunching.fetch_max(active, Ordering::SeqCst);
+            self.relaunch_started.notify_waiters();
+            tokio::time::sleep(delay).await;
+        }
         if let Some(refusal) = self.refuse.lock().unwrap().take() {
             return Err(refusal);
         }
@@ -536,6 +569,9 @@ impl Host for FakeHost {
     }
 
     async fn rows(&self, key: &str, session: &SessionId) -> Result<Vec<Box<RawValue>>, ReadError> {
+        if let Some(error) = self.fail_next_rows.lock().unwrap().take() {
+            return Err(error);
+        }
         if self.keys.lock().unwrap().get(key) != Some(&session.0) {
             return Err(ReadError::NotAdmitted);
         }
@@ -576,6 +612,13 @@ impl Host for FakeHost {
             s.rows.clear();
         }
         true
+    }
+    async fn stop(&self, key: &str, session: &SessionId) -> Result<(), super::hm::Error> {
+        if let Some(host) = self.sessions.lock().unwrap().get_mut(&session.0) {
+            host.ended = true;
+        }
+        self.keys.lock().unwrap().remove(key);
+        Ok(())
     }
 
     /// Stores the marker as the host's own rows, as OpenCode's history then shows them.

@@ -277,7 +277,7 @@ async fn failed_host_start_does_not_report_a_failed_bridge_handshake() {
         Managed::new(Manager::new(config, root.0.clone(), ledger, health.clone()).unwrap());
     assert_eq!(
         open_plain(&manager, "caller", None).await,
-        Err(Refusal::HostUnavailable)
+        Err(Refusal::HostVersionUnsupported)
     );
     let (status, _, metrics) = health.report();
     assert_eq!(status, HealthStatus::Degraded);
@@ -458,7 +458,7 @@ async fn fake_host_bridge_and_runner_run_end_to_end() {
     );
     assert_eq!(
         open_plain(&manager, "new-scope", Some(&session.native_id)).await,
-        Err(Refusal::ResumeUnsupported)
+        Err(Refusal::SessionGone)
     );
     receipts(&manager, &session, &ledger).await;
     assert!(manager
@@ -489,6 +489,31 @@ async fn fake_host_bridge_and_runner_run_end_to_end() {
         .is_err());
     manager.shutdown().await;
     assert_eq!(fs::read_dir(root.0.join("hosts")).unwrap().count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn module_shutdown_preserves_the_native_session_for_resume() {
+    let root = Scratch(scratch::scratch("shutdown-retains-native-session"));
+    let (_, ledger) = open(&root.0.join("ledger.db"));
+    let manager = Managed::new(
+        Manager::new(
+            fake_config(&root.0, true),
+            root.0.clone(),
+            ledger.clone(),
+            Arc::new(Health::default()),
+        )
+        .unwrap(),
+    );
+    let session = open_plain(&manager, "owner", None).await.unwrap();
+    manager.shutdown().await;
+    let checkpoint: Value = ledger
+        .lock()
+        .unwrap()
+        .adapter_checkpoint("opencode-v1", &session.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(checkpoint["status"], "Idle");
+    assert!(root.0.join(&session.host.id.0).exists());
 }
 #[tokio::test]
 async fn missing_plugin_never_admits_or_dispatches_a_session() {
@@ -1414,7 +1439,7 @@ async fn delete_closes_open_session_and_erases_only_its_private_history() {
             )
             .await
             .unwrap_err(),
-        Refusal::ResumeUnsupported
+        Refusal::SessionGone
     );
     assert!(ledger
         .lock()
@@ -1471,7 +1496,7 @@ async fn real_private_host_delete_after_shutdown() {
             )
             .await
             .unwrap_err(),
-        Refusal::ResumeUnsupported
+        Refusal::SessionGone
     );
 }
 
@@ -1533,7 +1558,7 @@ async fn delete_closed_private_history_never_restarts_a_host() {
             )
             .await
             .unwrap_err(),
-        Refusal::ResumeUnsupported
+        Refusal::SessionGone
     );
 }
 
@@ -1652,4 +1677,159 @@ async fn run_limits_are_enforceable_only_with_an_enforcing_step_hook() {
             max_steps: true,
         }
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_recovery_plan_stops_the_host_and_removes_its_inventory() {
+    let root = Scratch(scratch::scratch("stale-recovery-host"));
+    let (store, ledger) = open(&root.0.join("ledger.db"));
+    let managed = Managed::new(
+        Manager::new(
+            fake_config(&root.0, true),
+            root.0.clone(),
+            ledger.clone(),
+            Arc::new(Health::default()),
+        )
+        .unwrap(),
+    );
+    let manager = managed.0.as_ref().unwrap().clone();
+    let runner = crate::runner::Runner::new(store.clone(), ledger, manager.clone(), None).unwrap();
+    let binding = crate::runner::Binding {
+        identity: subc_protocol::BindIdentity::new(&root.0, "opencode", "stale"),
+        principal: Some(subc_protocol::Principal::Reserved {
+            module_id: "prefrontal-core".into(),
+        }),
+        stamp: None,
+        role_versions: None,
+    };
+    runner
+        .dispatch(
+            &binding,
+            br#"{"method":"session.send","params":{"prompt":"hello","send_id":"stale"}}"#,
+        )
+        .await
+        .unwrap();
+    let key = format!("runner:{}:1", binding.session_ref().unwrap());
+    let (_, process, _) = manager.runner_test_endpoint(&key).await;
+    assert_eq!(fs::read_dir(root.0.join("hosts")).unwrap().count(), 1);
+    store
+        .with_conn(|conn| {
+            let raw: String = conn.query_row(
+                "SELECT record FROM harness_runner_session WHERE session_ref=?1",
+                [binding.session_ref().unwrap()],
+                |row| row.get(0),
+            )?;
+            let mut value: Value = serde_json::from_str(&raw).unwrap();
+            value["registrations"] =
+                json!([{"module_id":"missing", "preset":null,"names":["missing"],"dropped":[]}]);
+            conn.execute(
+                "UPDATE harness_runner_session SET record=?1 WHERE session_ref=?2",
+                [value.to_string(), binding.session_ref().unwrap()],
+            )
+        })
+        .unwrap();
+    runner.recover().await.unwrap();
+    let record: Value = store
+        .with_conn(|conn| {
+            let raw: String = conn.query_row(
+                "SELECT record FROM harness_runner_session WHERE session_ref=?1",
+                [binding.session_ref().unwrap()],
+                |row| row.get(0),
+            )?;
+            Ok(serde_json::from_str(&raw).unwrap())
+        })
+        .unwrap();
+    assert_eq!(record["ended_reason"], "plan_stale");
+    assert!(manager.slot(&key).await.lock().await.is_none());
+    assert_eq!(fs::read_dir(root.0.join("hosts")).unwrap().count(), 0);
+    assert!(
+        thalamus_harness::process_identity::read_identity(process.process.pid)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        process.state_dir.exists(),
+        "stopping a stale host erased retained native history"
+    );
+    manager.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_transient_resume_refusal_does_not_tombstone_its_open_record() {
+    let root = Scratch(scratch::scratch("retryable-resume-record"));
+    let (_, ledger) = open(&root.0.join("ledger.db"));
+    let manager = Managed::new(
+        Manager::new(
+            fake_config(&root.0, true),
+            root.0.clone(),
+            ledger.clone(),
+            Arc::new(Health::default()),
+        )
+        .unwrap(),
+    );
+    let session = manager
+        .open_session(
+            "owner",
+            OpenOptions {
+                project_root: Some(&root.0),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    manager
+        .slot("owner")
+        .await
+        .lock()
+        .await
+        .as_ref()
+        .unwrap()
+        .launch
+        .revoke();
+    let params = crate::management::OpenParams {
+        project_root: root.0.to_str().unwrap().into(),
+        model: None,
+        native_id: Some(session.native_id),
+        scope: None,
+        native_tools: vec![],
+        open_id: uuid::Uuid::new_v4(),
+        bootstrap: Default::default(),
+        model_variant: None,
+        runner_session_ref: None,
+        no_tools: false,
+    };
+    for _ in 0..2 {
+        let reply = manager.open_managed("owner", &params, None).await.unwrap();
+        assert_eq!(reply["error"], "not_admitted");
+        assert!(
+            reply.get("ended").is_none(),
+            "a retryable refusal was recorded as permanently ended"
+        );
+        let records = ledger
+            .lock()
+            .unwrap()
+            .open_records::<Value>(Some("owner"))
+            .unwrap();
+        assert!(records
+            .iter()
+            .all(|record| record.metadata.get("ended").is_none()));
+    }
+}
+
+#[test]
+fn host_refusal_keeps_permanent_inventory_errors_distinct_from_startup_timeouts() {
+    let invalid = host::HostError::ReadinessFailed {
+        cause: Box::new(host::HostError::InvalidRecord("bad inventory".into())),
+        log_path: PathBuf::from("unused"),
+    };
+    assert_eq!(host_refusal(invalid), Refusal::InvalidInventory);
+    assert!(!Refusal::InvalidInventory.retryable());
+    assert_eq!(
+        host_refusal(host::HostError::StartupTimeout),
+        Refusal::StartupTimeout
+    );
+    assert!(Refusal::StartupTimeout.retryable());
+    assert!(Refusal::TransportUnavailable.retryable());
+    assert!(!Refusal::SessionGone.retryable());
+    assert!(!Refusal::SessionClosed.retryable());
 }

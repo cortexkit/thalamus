@@ -91,8 +91,39 @@ gets `transient`.
   and the steer can start the next turn. A pending run already handed to its native
   host can be joined before its landing confirmation or first model request; a
   merely queued prompt with no native handoff is not joinable.
-- **Restarts.** After a module restart, the next operation relaunches the session's host
-  on the same native OpenCode session.
+- **Restarts.** The module serves daemon frames immediately and re-admits retained
+  sessions in the background, with at most four host relaunches in flight. Until a
+  session's recovery finishes, operations targeting that session wait for recovery.
+  Sessions with waiting operations take priority over unrequested sessions without
+  exceeding the four-host bound.
+  The wait uses the caller's deadline when supplied, otherwise a 30-second cap:
+  the wire protocol carries no operation deadline. Only an expired wait answers
+  retryable `transient` (contract 0.3.2 §12.1, lines 1850 and 1856–1858).
+  Health, `role.describe` and already-recovered or new sessions stay responsive.
+  Each failed session is logged as
+  `session_recovery_failed` and retried by the existing watcher without aborting
+  recovery of the other sessions. Transient launch or history-read failures remain
+  pending, with backoff from 5 seconds doubling to a 5-minute cap; health reports
+  their last named error and remaining retry delay. Expiry still applies to idle
+  sessions. Permanent policy, closed/gone-session or invalid-inventory refusals
+  retire the session by name. A stale-plan refusal first stops the newly admitted
+  host and removes its inventory, without erasing native history. Recovery reuses the private host's data
+  folder and native session id, checks the project root and frozen tool registrations,
+  and records a named session-ending reason if re-admission fails. Closed and deleted
+  sessions are not reopened. Recorded sends without a host receipt are handed over;
+  uncertain handoffs use the same history check and 120-second deadline described above.
+  Each resume writes an informational event before host I/O; it is not model input.
+- **Never-dispatched crash cuts.** A written but still-pending native tool call is
+  sealed using contract 0.3.2 §14's drop-and-new-lineage form (CONTRACT.md lines
+  2003–2010). One runner-store commit interrupts the affected run, removes the call
+  from the readable transcript and changes lineage. A row containing executed siblings
+  keeps those siblings and their results. OpenCode's stored parts are untouched:
+  frozen shim edits hide the dropped calls on every later model request. Reads naming
+  the old lineage refuse `lineage_changed`, and forgotten tags are not reused.
+  Completed runs retain their call lists and page cursors; retained call ordinals
+  and page offsets map into the new lineage. If stored positions cannot be mapped,
+  `run.tool_calls` refuses `lineage_changed` rather than inventing a position or
+  answering an empty list. Retained messages keep their durable `written_at`.
 - **User rows.** OpenCode 1 stores a user message before its parts, and a user row
   carries no completion time, so the runner takes a user row into the transcript only
   once it is complete: a row the runner delivered when it holds exactly the delivered
@@ -347,9 +378,12 @@ digests.
 The loopback-provider test `real_opencode1_frozen_system_and_fail_closed` runs
 against both OpenCode 1.18.35 builds using `THALAMUS_OPENCODE_BIN`. It restarts
 the runner and reopens the bridge's system-store handle while preserving the
-live host; a separate unit test closes and reopens SQLite. Neither proves a
-host relaunch after a full module-process restart: the existing manager still
-refuses cross-launch native-session resume.
+live host; a separate unit test closes and reopens SQLite. Full module-process
+restart coverage is separate: the conformance probe kills the real module at its
+named crash hooks, then restarts it on the same root. The unit crash-hook tests also
+reopen the killed child's store and require exactly one recovered prompt and an
+ended run.
+
 ## 0.3.0 capability and landing matrix
 
 Only the groups marked **served** appear in `role.describe`. A refused op gets

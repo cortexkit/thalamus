@@ -157,11 +157,31 @@ fn an_armed_point_stops_the_runner_right_after_its_durable_write() {
             ledger
                 .lock()
                 .unwrap()
-                .record(&DeliveryId(send.delivery_id))
+                .record(&DeliveryId(send.delivery_id.clone()))
                 .unwrap()
                 .is_none(),
             "{point}: the prompt reached the host after the cut"
         );
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let provider = FakeProvider::with_modules(&["aft", "prefrontal-core", "magic-context"]);
+            let host = FakeHost::new(ledger.clone(), Some(provider.clone()));
+            let clock = Arc::new(AtomicU64::new(1_000_001));
+            let runner = runner_on(&store, &ledger, &host, &provider, &clock);
+            runner.recover().await.unwrap();
+            host.answer(&host.only(), "resumed after SIGKILL", None);
+            runner.observe(&owner().session_ref().unwrap()).await;
+            let run: RunRecord = runner
+                .store
+                .read(&owner().session_ref().unwrap(), |tx| tx.run(&send.run_id))
+                .unwrap()
+                .unwrap();
+            assert_eq!(run.state, "completed", "{point}");
+            assert_eq!(
+                host.session(|s| s.rows.len()),
+                2,
+                "the send was replayed twice"
+            );
+        });
     }
 }
 

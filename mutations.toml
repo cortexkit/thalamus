@@ -6256,8 +6256,20 @@ filter = "session_events::tests"
 id = "harness-native-policy-fail-closed"
 guards = "An absent or empty native tool policy never falls back to a provider-wide default"
 file = "crates/thalamus-harness-module/src/opencode/open.rs"
-old = '''native_tools: &params.native_tools,'''
-new = '''native_tools: &serde_json::from_value::<Vec<crate::native_tools::Selection>>(serde_json::json!([{"module_id":"aft"}])).unwrap(), // NON-VACUITY BREAK'''
+old = '''session_id: Some(&id),
+                    bootstrap: Some(&params.bootstrap),
+                    native: params.native_id.as_ref(),
+                    scope: params.scope.as_ref(),
+                    project_root: Some(&root),
+                    model: params.model.as_ref(),
+                    native_tools: &params.native_tools,'''
+new = '''session_id: Some(&id),
+                    bootstrap: Some(&params.bootstrap),
+                    native: params.native_id.as_ref(),
+                    scope: params.scope.as_ref(),
+                    project_root: Some(&root),
+                    model: params.model.as_ref(),
+                    native_tools: &serde_json::from_value::<Vec<crate::native_tools::Selection>>(serde_json::json!([{"module_id":"aft"}])).unwrap(), // NON-VACUITY BREAK'''
 test_file = "crates/thalamus-harness-module/src/opencode_tests.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
@@ -7632,8 +7644,8 @@ build_timeout_s = 1800
 id = "llm-runner-unknown-start-ended-history-is-definitive"
 guards = "An ended host with readable history proving the start absent resolves HostExitedBeforeLanding."
 file = "crates/thalamus-harness-module/src/runner/events.rs"
-old = 'else if state == host::HostState::Ended && absent {'
-new = 'else if false && state == host::HostState::Ended && absent { /* NON-VACUITY BREAK */'
+old = 'else if (state == host::HostState::Ended || recovering) && absent {'
+new = 'else if false && (state == host::HostState::Ended || recovering) && absent { /* NON-VACUITY BREAK */'
 test_file = "crates/thalamus-harness-module/src/runner/tests_steer.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
@@ -9176,4 +9188,340 @@ target = "--lib"
 expect_red = ["usage_store::tests::non_streaming_response_without_input_tokens_is_not_a_reading"]
 select = "expected"
 timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "harness-runner-startup-resumes-idle-sessions"
+guards = "Startup re-admits retained idle sessions without waiting for a role read"
+file = "crates/thalamus-harness-module/src/runner/events.rs"
+old = "state.pending.extend(refs);"
+new = "state.pending.extend(refs.into_iter().take(0)); // NON-VACUITY BREAK: skip startup resume"
+test_file = "crates/thalamus-harness-module/src/runner/tests_recovery.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::recovery::startup_resumes_idle_sessions_before_any_read"]
+select = "expected"
+timeout_s = 900
+build_timeout_s = 1800
+
+[[control]]
+id = "harness-runner-recovered-send-cannot-stay-pending"
+guards = "An admitted send without a host receipt is handed over at startup, never left pending"
+file = "crates/thalamus-harness-module/src/runner/events.rs"
+old = "if send.lineage != session.lineage || send.state != SendState::Accepted {"
+new = "if recovering || send.lineage != session.lineage || send.state != SendState::Accepted { // NON-VACUITY BREAK: leave recovered sends pending"
+test_file = "crates/thalamus-harness-module/src/runner/tests_recovery.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::recovery::admitted_and_send_recorded_sends_are_recovered"]
+select = "expected"
+timeout_s = 900
+build_timeout_s = 1800
+
+[[control]]
+id = "harness-runner-crash-seal-hides-never-dispatched-call"
+guards = "A drop-and-new-lineage crash seal hides the never-dispatched native call from every later model request"
+file = "crates/thalamus-harness-module/src/runner/compaction.rs"
+old = "super::recovery::hide_dropped(&session, rendered);"
+new = "let _ = (&session, rendered); // NON-VACUITY BREAK: expose the sealed call to the model"
+test_file = "crates/thalamus-harness-module/src/runner/tests_recovery.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::recovery::undispatched_call_is_dropped_from_reads_and_every_later_model_view"]
+select = "expected"
+timeout_s = 900
+build_timeout_s = 1800
+
+[[control]]
+id = "harness-runner-shutdown-retains-live-session"
+guards = "Module teardown stops hosts without durably closing sessions that must resume"
+file = "crates/thalamus-harness-module/src/opencode.rs"
+old = '''// Explicit close records the session as closed; module teardown
+                // stops the host but leaves the retained session resumable.
+                let _ = live.host.shutdown().await;'''
+new = '''// NON-VACUITY BREAK: module teardown closes the retained native session
+                let _ = live.runner.close_session(&live.session).await;
+                let _ = live.host.shutdown().await;'''
+test_file = "crates/thalamus-harness-module/src/opencode_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["opencode::tests::module_shutdown_preserves_the_native_session_for_resume"]
+select = "expected"
+timeout_s = 900
+build_timeout_s = 1800
+
+[[control]]
+id = "harness-recovery-never-blocks-control"
+guards = "Slow retained-host recovery runs behind the frame loop so health answers within one second"
+file = "crates/thalamus-harness-module/src/wire.rs"
+old = "recovery_jobs.spawn(runner.background_recovery());"
+new = "runner.background_recovery().await; // NON-VACUITY BREAK: recover inline before reading daemon frames"
+test_file = "crates/thalamus-harness-module/src/runner/tests_recovery.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::recovery::wire_health_answers_during_slow_recovery_with_at_most_four_hosts"]
+select = "expected"
+timeout_s = 900
+build_timeout_s = 1800
+
+[[control]]
+id = "harness-recovery-errors-stay-per-session"
+guards = "A session store/replay error cannot abort recovery of other sessions or the control loop"
+file = "crates/thalamus-harness-module/src/runner/events.rs"
+old = '''tracing::warn!(target: "runner", reason = "session_recovery_failed", session_ref = %session_ref, error = %error, "session recovery will retry from the watcher");'''
+new = '''return Err(error); // NON-VACUITY BREAK: propagate a session error across the recovery pass'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_recovery.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::recovery::a_session_recovery_store_error_does_not_abort_other_sessions_or_control"]
+select = "expected"
+timeout_s = 900
+build_timeout_s = 1800
+
+[[control]]
+id = "harness-recovery-bounds-host-starts"
+guards = "At most four retained OpenCode hosts relaunch concurrently"
+file = "crates/thalamus-harness-module/src/runner/events.rs"
+old = "pub(super) const RECOVERY_CONCURRENCY: usize = 4;"
+new = "pub(super) const RECOVERY_CONCURRENCY: usize = 9; // NON-VACUITY BREAK: exceed the four-host launch bound"
+test_file = "crates/thalamus-harness-module/src/runner/tests_recovery.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::recovery::wire_health_answers_during_slow_recovery_with_at_most_four_hosts"]
+select = "expected"
+timeout_s = 900
+build_timeout_s = 1800
+
+[[control]]
+id = "harness-recovery-promotes-requested-session"
+guards = "An operation promotes its queued session ahead of unrequested recovery backlog and waits for its own result"
+file = "crates/thalamus-harness-module/src/runner/events.rs"
+old = "state.priority.push_back(session_ref.to_owned());"
+new = "let _ = session_ref; // NON-VACUITY BREAK: requested sessions never jump the recovery queue"
+test_file = "crates/thalamus-harness-module/src/runner/tests_recovery.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::recovery::requested_session_is_promoted_and_its_send_retry_waits_for_recovery"]
+select = "expected"
+timeout_s = 900
+build_timeout_s = 1800
+
+[[control]]
+id = "harness-recovery-respects-operation-deadline"
+guards = "Recovery waits return typed transient at the operation deadline, using thirty seconds when the wire supplies none"
+file = "crates/thalamus-harness-module/src/runner/events.rs"
+old = "tokio::time::timeout_at(deadline, async {"
+new = "tokio::time::timeout_at(deadline + std::time::Duration::from_secs(60), async { // NON-VACUITY BREAK: ignore the operation recovery deadline"
+test_file = "crates/thalamus-harness-module/src/runner/tests_recovery.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::recovery::recovery_wait_timeout_returns_transient_without_blocking_health"]
+select = "expected"
+timeout_s = 900
+build_timeout_s = 1800
+
+[[control]]
+id = "harness-recovery-transient-does-not-retire"
+guards = "A resume startup timeout remains pending for retry instead of permanently retiring its session"
+file = "crates/thalamus-harness-module/src/runner/events.rs"
+old = '''            if !failure.permanent {
+                return Err(failure.into());
+            }'''
+new = '''            if false { // NON-VACUITY BREAK: retire even retryable launch failures
+                return Err(failure.into());
+            }'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_recovery.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::recovery::a_transient_resume_timeout_retries_without_retiring_the_session"]
+select = "expected"
+timeout_s = 900
+build_timeout_s = 1800
+
+[[control]]
+id = "harness-recovery-stale-plan-stops-host"
+guards = "Refusing re-admission as plan_stale first stops the private host and removes its process inventory"
+file = "crates/thalamus-harness-module/src/runner/events.rs"
+old = '''            self.host
+                .stop(&session.key, &launched.session.id)
+                .await
+                .map_err(|_| super::recovery::Failure::transient("host_cleanup_unavailable"))?;'''
+new = '''            // NON-VACUITY BREAK: the refused private host remains running'''
+test_file = "crates/thalamus-harness-module/src/opencode_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["opencode::tests::stale_recovery_plan_stops_the_host_and_removes_its_inventory"]
+select = "expected"
+timeout_s = 900
+build_timeout_s = 1800
+
+[[control]]
+id = "harness-recovery-no-edit-fast-path"
+guards = "The normal no-crash-edits path returns native row allocations without JSON parsing"
+file = "crates/thalamus-harness-module/src/runner/recovery.rs"
+old = "if edits.is_empty() {"
+new = "if false && edits.is_empty() { // NON-VACUITY BREAK: parse every row even without crash edits"
+test_file = "crates/thalamus-harness-module/src/runner/recovery.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::recovery::tests::no_crash_edits_parse_no_rows_and_keep_the_original_allocation"]
+select = "expected"
+timeout_s = 900
+build_timeout_s = 1800
+
+[[control]]
+id = "harness-recovery-preserves-completed-call-pages"
+guards = "A crash seal preserves completed tool calls and remaps opaque page offsets into the new lineage"
+file = "crates/thalamus-harness-module/src/runner/recovery.rs"
+old = "remap_calls(run, &old_history, &session.history, &dropped_calls, tail_mid.as_deref());"
+new = "run.calls.clear(); run.call_cursors.clear(); // NON-VACUITY BREAK: erase completed calls and paging state"
+test_file = "crates/thalamus-harness-module/src/runner/tests_recovery.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::recovery::completed_tool_calls_and_page_cursors_survive_a_crash_seal"]
+select = "expected"
+timeout_s = 900
+build_timeout_s = 1800
+
+[[control]]
+id = "harness-recovery-preserves-written-time"
+guards = "A seal carries each retained row's durable written_at instead of inventing a recovery timestamp"
+file = "crates/thalamus-harness-module/src/runner/recovery.rs"
+old = "session.written_at = kept_times;"
+new = "let _ = kept_times; session.written_at = vec![self.now(); session.history.len()]; // NON-VACUITY BREAK: replace old observation times"
+test_file = "crates/thalamus-harness-module/src/runner/tests_recovery.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::recovery::completed_tool_calls_and_page_cursors_survive_a_crash_seal"]
+select = "expected"
+timeout_s = 900
+build_timeout_s = 1800
+
+[[control]]
+id = "harness-recovery-unmappable-call-refusal"
+guards = "Unmappable stored call positions are refused lineage_changed rather than returned at invented ordinals"
+file = "crates/thalamus-harness-module/src/runner/tool_calls.rs"
+old = "if run.calls_lineage_changed {"
+new = "if false && run.calls_lineage_changed { // NON-VACUITY BREAK: serve unmappable positions"
+test_file = "crates/thalamus-harness-module/src/runner/tests_recovery.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::recovery::unmappable_tool_call_positions_refuse_lineage_changed_instead_of_an_empty_page"]
+select = "expected"
+timeout_s = 900
+build_timeout_s = 1800
+
+[[control]]
+id = "harness-recovery-backoff-cap-and-expiry"
+guards = "Transient recovery backoff doubles from five seconds to a five-minute cap while idle retention still expires"
+file = "crates/thalamus-harness-module/src/runner/events.rs"
+old = ".min(300);"
+new = ".min(30); // NON-VACUITY BREAK: cap backoff prematurely"
+test_file = "crates/thalamus-harness-module/src/runner/tests_recovery.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::recovery::recovery_backoff_doubles_caps_and_never_prevents_idle_expiry"]
+select = "expected"
+timeout_s = 900
+build_timeout_s = 1800
+
+[[control]]
+id = "harness-recovery-transient-open-record"
+guards = "A retryable native resume refusal never tombstones its managed open id"
+file = "crates/thalamus-harness-module/src/opencode/open.rs"
+old = "if !retryable_resume {"
+new = "if true || !retryable_resume { // NON-VACUITY BREAK: make a transient resume refusal non-reopenable"
+test_file = "crates/thalamus-harness-module/src/opencode_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["opencode::tests::a_transient_resume_refusal_does_not_tombstone_its_open_record"]
+select = "expected"
+timeout_s = 900
+build_timeout_s = 1800
+
+[[control]]
+id = "harness-recovery-history-outage-stays-pending"
+guards = "An unavailable native history read remains retryable without setting a session-ending reason"
+file = "crates/thalamus-harness-module/src/runner/recovery.rs"
+old = '''            Err(_) => return Err(Failure::transient("recovery_history_unavailable").into()),'''
+new = '''            Err(_) => { // NON-VACUITY BREAK: retire on a temporary history outage
+                session.ended_reason = Some("recovery_history_unavailable".into());
+                self.store.write(session_ref, |tx| tx.put_session(session, self.now()))?;
+                return Ok(());
+            },'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_recovery.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::recovery::a_failed_recovery_history_read_retries_without_retiring_the_session"]
+select = "expected"
+timeout_s = 900
+build_timeout_s = 1800
+
+[[control]]
+id = "harness-recovery-observation-relaunch-bound"
+guards = "Normal missing-host observations cannot bypass the four-session relaunch bound"
+file = "crates/thalamus-harness-module/src/runner/events.rs"
+old = '''        let _slot = self
+            .relaunch_slots
+            .acquire()
+            .await
+            .map_err(|_| super::recovery::Failure::transient("recovery_shutdown"))?;'''
+new = '''        let _slot = (); // NON-VACUITY BREAK: observations bypass the shared relaunch-only permits'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_recovery.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::recovery::normal_observation_relaunches_share_the_four_host_bound"]
+select = "expected"
+timeout_s = 900
+build_timeout_s = 1800
+
+[[control]]
+id = "harness-recovery-transient-observation-keeps-session"
+guards = "A transient relaunch failure discovered by a normal observation stays retryable"
+file = "crates/thalamus-harness-module/src/runner/events.rs"
+old = '''                    if !failure.permanent {
+                        let error: Error = failure.into();'''
+new = '''                    if false { // NON-VACUITY BREAK: retire a transient observation failure
+                        let error: Error = failure.into();'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_recovery.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::recovery::a_transient_observation_relaunch_does_not_retire_the_session"]
+select = "expected"
+timeout_s = 900
+build_timeout_s = 1800
+
+[[control]]
+id = "harness-fresh-startup-timeout-is-retryable"
+guards = "The preserved manager startup_timeout code remains a retryable transient refusal on fresh admission"
+file = "crates/thalamus-harness-module/src/runner/send.rs"
+old = '''        | "startup_timeout" => Refusal::transient("the private host could not start"),'''
+new = '''        => Refusal::transient("the private host could not start"), // NON-VACUITY BREAK: startup_timeout falls through as a nonretryable custom code'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_recovery.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::recovery::a_fresh_startup_timeout_is_a_retryable_role_refusal"]
+select = "expected"
+timeout_s = 900
 build_timeout_s = 1800

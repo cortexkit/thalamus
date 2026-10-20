@@ -80,6 +80,9 @@ pub struct HostConfig {
 
 #[derive(Clone)]
 pub struct BridgeLaunch {
+    /// Re-admit the retained native session when the plugin starts: a GET does not
+    /// emit the session-created event that admits a fresh session.
+    pub resume_session: Option<String>,
     /// Appended instruction text, materialized in the private launch directory.
     pub system: Option<String>,
     /// On V1 the bridge entry file (`index.mjs`); on V2 the bridge directory, because OpenCode 2
@@ -309,11 +312,29 @@ pub async fn start_managed(
     start_managed_within(config, bridge, STARTUP_BUDGET).await
 }
 
+/// Restart an inventoried private host on its retained HOME/XDG tree. Credentials and
+/// configuration are fresh; only the host's native data survives the old process.
+pub async fn resume_managed(
+    config: HostConfig,
+    bridge: BridgeLaunch,
+) -> Result<HostHandle, HostError> {
+    start_managed_mode(config, bridge, STARTUP_BUDGET, true).await
+}
+
 /// `start_managed` under an explicit budget; tests shorten it to observe deadline refusals.
 async fn start_managed_within(
     config: HostConfig,
     bridge: BridgeLaunch,
     budget: Duration,
+) -> Result<HostHandle, HostError> {
+    start_managed_mode(config, bridge, budget, false).await
+}
+
+async fn start_managed_mode(
+    config: HostConfig,
+    bridge: BridgeLaunch,
+    budget: Duration,
+    resume: bool,
 ) -> Result<HostHandle, HostError> {
     let deadline = tokio::time::Instant::now() + budget;
     let probed = probe_version(&config, deadline).await?;
@@ -321,10 +342,11 @@ async fn start_managed_within(
     let plugin = fs::canonicalize(&bridge.plugin)?;
     let lane = probed.lane;
     let spawned = tokio::task::spawn_blocking(move || {
-        prepare_spawn_inner(
+        prepare_spawn_mode(
             config,
             probed,
             Some(bridge),
+            resume,
             #[cfg(test)]
             None,
         )
@@ -840,9 +862,26 @@ fn prepare_spawn_inner(
     bridge: Option<BridgeLaunch>,
     #[cfg(test)] initial_reader: Option<InitialIdentityReader>,
 ) -> Result<HostHandle, HostError> {
+    prepare_spawn_mode(
+        config,
+        probed,
+        bridge,
+        false,
+        #[cfg(test)]
+        initial_reader,
+    )
+}
+
+fn prepare_spawn_mode(
+    config: HostConfig,
+    probed: Probed,
+    bridge: Option<BridgeLaunch>,
+    resume: bool,
+    #[cfg(test)] initial_reader: Option<InitialIdentityReader>,
+) -> Result<HostHandle, HostError> {
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        let _ = (config, probed, bridge);
+        let _ = (config, probed, bridge, resume);
         return Err(HostError::UnsupportedPlatform);
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -853,8 +892,45 @@ fn prepare_spawn_inner(
         let owner = read_identity(std::process::id())?.ok_or(HostError::ChildExited)?;
         private_dir(&config.inventory_dir)?;
         sweep_sync(&config.inventory_dir)?;
-        // Reject an existing launch directory rather than reuse sessions or someone else's config.
-        fs::create_dir(&config.state_dir)?;
+        if resume {
+            let metadata = fs::symlink_metadata(&config.state_dir)?;
+            if !metadata.is_dir() || metadata.file_type().is_symlink() {
+                return Err(HostError::InvalidRecord(
+                    "resume directory is not real".into(),
+                ));
+            }
+            let state_dir = fs::canonicalize(&config.state_dir)?;
+            // After the sweep, refuse reuse if a record names this tree or an
+            // inventory record cannot be read. Two hosts must never share one DB.
+            for entry in fs::read_dir(&config.inventory_dir)? {
+                let path = entry?.path();
+                if path.extension().is_some_and(|ext| ext == "json") {
+                    let record: HostRecord = serde_json::from_slice(&fs::read(&path)?)
+                        .map_err(|e| HostError::InvalidRecord(e.to_string()))?;
+                    if record.state_dir == state_dir {
+                        return Err(HostError::InvalidRecord(
+                            "resume host still inventoried".into(),
+                        ));
+                    }
+                }
+            }
+            private_dir(&config.state_dir)?;
+            for name in [
+                "opencode.json",
+                "bootstrap-system.md",
+                "tui.json",
+                STARTUP_LOG_FILE,
+            ] {
+                match fs::remove_file(config.state_dir.join(name)) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        } else {
+            // Fresh launches must never discover an unrelated native session tree.
+            fs::create_dir(&config.state_dir)?;
+        }
         private_dir(&config.state_dir)?;
         let state_dir = fs::canonicalize(&config.state_dir)?;
         let executable = fs::canonicalize(&config.executable)?;
@@ -968,6 +1044,9 @@ fn prepare_spawn_inner(
             }
         }
         if let (Some(launch), Some(token_fd)) = (&bridge, &token_fd) {
+            if let Some(native) = &launch.resume_session {
+                command.env("THALAMUS_BRIDGE_RESUME_SESSION", native);
+            }
             let raw = token_fd.as_raw_fd();
             command
                 .env("THALAMUS_BRIDGE_URL", &launch.url)

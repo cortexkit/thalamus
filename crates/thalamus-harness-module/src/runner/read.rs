@@ -78,6 +78,11 @@ pub(super) fn parse_rows(raw: Vec<Box<RawValue>>) -> Vec<Row> {
         .collect()
 }
 
+/// Host creation time when present; otherwise the durable observation time.
+pub(super) fn written_at(time: &Value, observed_at: u64) -> u64 {
+    time["created"].as_u64().unwrap_or(observed_at)
+}
+
 /// The run each row belongs to. A user row is attributed by its host id, which the
 /// receipt ledger recorded when the runner delivered it; an assistant row by its parent
 /// user row. A row the runner did not write (a person's own turn, say) has no run, and

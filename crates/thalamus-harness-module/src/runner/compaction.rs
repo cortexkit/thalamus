@@ -471,6 +471,13 @@ impl Runner {
                 Err(reason) => StepOutcome::Unavailable(reason),
             };
         }
+        if let StepOutcome::Send(rendered) = &mut outcome {
+            if let Ok(Some(session)) = self.session(session_ref) {
+                super::recovery::hide_dropped(&session, rendered);
+            } else {
+                return StepOutcome::Unavailable("session_unreadable");
+            }
+        }
         if matches!(outcome, StepOutcome::Send(_)) {
             if let Err(error) = self.confirm_ordered_steers(session_ref, message_ids).await {
                 tracing::warn!(target: "runner", reason = "steer_step_unrecorded", error = %error, "model step refused");
@@ -530,6 +537,9 @@ impl Runner {
                 }
             }
         };
+        if session.ended_reason.is_some() {
+            return StepOutcome::Unavailable("session_ended");
+        }
         *run_id = self.stepping_run(session_ref, &session);
         if let Some(run_id) = run_id.clone() {
             compaction.set_step_refusal(

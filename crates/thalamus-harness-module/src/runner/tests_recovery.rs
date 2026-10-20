@@ -1,0 +1,1115 @@
+use super::*;
+
+#[tokio::test]
+async fn startup_reconciles_uncertain_handoffs_against_native_history() {
+    for landed in [false, true] {
+        let mut f = fixture();
+        *f.host.defer_next_landing.lock().unwrap() = true;
+        *f.host.defer_next_user_write.lock().unwrap() = !landed;
+        f.call(&owner(), "session.send", send("uncertain", "handoff"))
+            .await
+            .unwrap();
+        forget_hosts(&f.host);
+        f.restart();
+        f.runner.recover().await.unwrap();
+        let key = owner().session_ref().unwrap();
+        let sends: Vec<SendRecord> = f.runner.store.read(&key, |tx| tx.sends()).unwrap();
+        let receipt = f
+            .ledger
+            .lock()
+            .unwrap()
+            .record(&thalamus_harness::contract::DeliveryId(
+                sends[0].delivery_id.clone(),
+            ))
+            .unwrap()
+            .unwrap();
+        if landed {
+            assert!(matches!(
+                receipt.state,
+                thalamus_harness::ledger::ReceiptState::Landed { .. }
+            ));
+        } else {
+            assert!(matches!(
+                receipt.state,
+                thalamus_harness::ledger::ReceiptState::NotSent { .. }
+            ));
+            let runs: Vec<RunRecord> = f.runner.store.read(&key, |tx| tx.runs()).unwrap();
+            assert_eq!(runs[0].state, "interrupted");
+            assert_eq!(runs[0].reason.as_deref(), Some("not_sent"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn admitted_and_send_recorded_sends_are_recovered() {
+    for point in ["Admitted", "SendRecorded", "PlanStale"] {
+        let mut f = fixture();
+        f.call(&owner(), "session.send", send("hello", point))
+            .await
+            .unwrap();
+        let key = owner().session_ref().unwrap();
+        f.runner
+            .store
+            .write(&key, |tx| {
+                let mut session: SessionRecord = tx.session()?.unwrap();
+                session.history.clear();
+                session.observed_rows = 0;
+                if point == "PlanStale" {
+                    session.registrations.push(Registration {
+                        module_id: "missing".into(),
+                        preset: None,
+                        names: vec!["missing".into()],
+                        dropped: vec![],
+                    });
+                }
+                tx.put_session(&session, f.runner.now())?;
+                let mut send: SendRecord = tx.sends::<SendRecord>()?.remove(0);
+                send.delivered = None;
+                send.prompt = Some("hello".into());
+                tx.put_send(&send.send_id, &send)?;
+                let mut run: RunRecord = tx.run(&send.run_id)?.unwrap();
+                run.state = "pending".into();
+                run.start_message = None;
+                tx.put_run(&run.run_id, &run)
+            })
+            .unwrap();
+        let cut = tempfile::tempdir().unwrap();
+        let (_, fresh_ledger) = crate::tests::open(&cut.path().join("cut-ledger.db"));
+        f.ledger = fresh_ledger;
+        f.host = FakeHost::new(f.ledger.clone(), Some(f.provider.clone()));
+        f.restart();
+        f.runner.recover().await.unwrap();
+        let recovered: Vec<RunRecord> = f.runner.store.read(&key, |tx| tx.runs()).unwrap();
+        if point == "PlanStale" {
+            assert_eq!(recovered[0].state, "interrupted");
+            assert_eq!(recovered[0].reason.as_deref(), Some("plan_stale"));
+            assert_eq!(
+                f.host.session(|s| s.rows.len()),
+                0,
+                "a refused re-admission sent the prompt"
+            );
+            continue;
+        }
+        assert_eq!(recovered[0].state, "active", "{point}");
+        f.host.answer(&f.host.only(), "recovered", None);
+        let result = f
+            .call(
+                &owner(),
+                "run.result",
+                json!({"run_id":recovered[0].run_id}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["state"], "completed", "{point}: {result}");
+        assert_eq!(f.host.session(|s| s.rows.len()), 2);
+    }
+}
+
+#[tokio::test]
+async fn startup_resumes_idle_sessions_before_any_read() {
+    let mut f = fixture();
+    f.call(&owner(), "session.send", send("hello", "idle"))
+        .await
+        .unwrap();
+    f.host.answer(&f.host.only(), "done", None);
+    f.call(&owner(), "session.read", json!({})).await.unwrap();
+    forget_hosts(&f.host);
+    f.restart();
+    f.runner.recover().await.unwrap();
+    assert_eq!(f.host.launches.lock().unwrap().len(), 2);
+    let session = f
+        .runner
+        .session(&owner().session_ref().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(session.launches, 2);
+    assert_eq!(session.history.len(), 2);
+    let mut stream = f
+        .runner
+        .subscribe(&owner(), &json!({"from":"start"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        f.runner
+            .poll(&mut stream)
+            .unwrap()
+            .iter()
+            .filter(|e| e["event"] == "resume")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn refused_readmission_ends_the_session_and_run_by_name() {
+    let mut f = compaction_tests::hosted().f;
+    let compaction = f.runner.compaction().unwrap();
+    let first = f
+        .call(&owner(), "session.send", send("hello", "refuse"))
+        .await
+        .unwrap();
+    forget_hosts(&f.host);
+    f.restart();
+    f.runner.set_compaction(compaction);
+    *f.host.refuse.lock().unwrap() = Some(json!({"error":"project_root_not_allowed"}));
+    f.runner.recover().await.unwrap();
+    let result = f
+        .call(&owner(), "run.result", json!({"run_id":first["run_id"]}))
+        .await
+        .unwrap();
+    assert_eq!(result["state"], "interrupted");
+    assert_eq!(result["reason"], "project_root_not_allowed");
+    assert!(matches!(
+        f.runner
+            .compaction_step(&owner().session_ref().unwrap(), &[])
+            .await,
+        crate::compaction::service::StepOutcome::Unavailable("session_ended")
+    ));
+    assert_eq!(
+        f.call(&owner(), "session.send", send("again", "next"))
+            .await
+            .unwrap_err()
+            .code,
+        "session_ended"
+    );
+}
+
+#[tokio::test]
+async fn tool_result_recorded_and_terminal_recover_without_a_second_terminal() {
+    let mut f = fixture();
+    let first = f
+        .call(&owner(), "session.send", send("hello", "terminal"))
+        .await
+        .unwrap();
+    f.host
+        .answer(&f.host.only(), "done", Some("completed_call"));
+    let before = f
+        .call(&owner(), "run.result", json!({"run_id":first["run_id"]}))
+        .await
+        .unwrap();
+    forget_hosts(&f.host);
+    f.restart();
+    f.runner.recover().await.unwrap();
+    let after = f
+        .call(&owner(), "run.result", json!({"run_id":first["run_id"]}))
+        .await
+        .unwrap();
+    assert_eq!(before, after);
+    let calls = f
+        .call(
+            &owner(),
+            "run.tool_calls",
+            json!({"run_id":first["run_id"]}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(calls["calls"][0]["outcome"], "succeeded");
+    let mut stream = f
+        .runner
+        .subscribe(&owner(), &json!({"from":"start"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        f.runner
+            .poll(&mut stream)
+            .unwrap()
+            .iter()
+            .filter(|e| e["event"] == "run_ended")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn undispatched_call_is_dropped_from_reads_and_every_later_model_view() {
+    let mut f = compaction_tests::hosted().f;
+    let compaction = f.runner.compaction().unwrap();
+    let first = f
+        .call(&owner(), "session.send", send("hello", "cut"))
+        .await
+        .unwrap();
+    let session_ref = owner().session_ref().unwrap();
+    let old = f.runner.session(&session_ref).unwrap().unwrap();
+    let raw = json!({"info":{"id":"msg_cut", "role":"assistant", "sessionID":old.host.as_ref().unwrap().native_id.0,
+        "parentID":f.host.session(|s| serde_json::from_str::<Value>(&s.rows[0]).unwrap()["info"]["id"].clone()),
+        "finish":"tool-calls", "time":{"created":12,"completed":13}},
+        "parts":[{"id":"prt_cut", "type":"tool", "callID":"never_dispatched", "tool":"read",
+            "state":{"status":"pending", "input":{"filePath":"/never-executed"}}}]}).to_string();
+    f.host.push_raw(&raw);
+    let before = f.call(&owner(), "session.read", json!({})).await.unwrap();
+    assert!(before.to_string().contains("never_dispatched"));
+    forget_hosts(&f.host);
+    f.restart();
+    f.runner.set_compaction(compaction.clone());
+    f.runner.recover().await.unwrap();
+    let page = f.call(&owner(), "session.read", json!({})).await.unwrap();
+    assert_ne!(page["lineage_id"], before["lineage_id"]);
+    assert!(!page.to_string().contains("never_dispatched"));
+    let result = f
+        .call(&owner(), "run.result", json!({"run_id":first["run_id"]}))
+        .await
+        .unwrap();
+    assert_eq!(result["state"], "interrupted");
+    let calls = f
+        .call(
+            &owner(),
+            "run.tool_calls",
+            json!({"run_id":first["run_id"]}),
+        )
+        .await
+        .unwrap();
+    assert!(calls["calls"].as_array().unwrap().is_empty());
+    let crate::compaction::service::StepOutcome::Send(view) =
+        f.runner.compaction_step(&session_ref, &[]).await
+    else {
+        panic!("step refused")
+    };
+    assert!(
+        matches!(&view.edits[..], [crate::bridge::shim::Edit::Drop { from_mid, through_mid }] if from_mid == "msg_cut" && through_mid == "msg_cut")
+    );
+    let replay = serde_json::to_string(&view.edits).unwrap();
+    f.restart();
+    f.runner.set_compaction(compaction);
+    let crate::compaction::service::StepOutcome::Send(next) =
+        f.runner.compaction_step(&session_ref, &[]).await
+    else {
+        panic!("step refused")
+    };
+    assert_eq!(serde_json::to_string(&next.edits).unwrap(), replay);
+    assert_eq!(next.version, view.version);
+    assert!(
+        f.host.session(|s| s.rows.contains(&raw)),
+        "native bytes were changed"
+    );
+    let output = std::process::Command::new("node")
+        .current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+        .args(["--input-type=module", "-e", r#"
+            import {compile, apply} from './opencode-plugin/thalamus/shim/view.mjs';
+            const [raw, edits] = process.argv.slice(1).map(JSON.parse);
+            const view = compile(1, edits);
+            const requests = [apply([structuredClone(raw)], view), apply([structuredClone(raw)], view)];
+            console.log(JSON.stringify(requests));
+        "#, &raw, &replay]).output().expect("Node 22 is required by the bridge tests");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), "[[],[]]");
+}
+
+#[tokio::test]
+async fn tool_result_recorded_before_a_crash_is_not_dispatched_again() {
+    let mut f = fixture();
+    let first = f
+        .call(&owner(), "session.send", send("hello", "tool-result"))
+        .await
+        .unwrap();
+    let parent = f
+        .host
+        .session(|s| serde_json::from_str::<Value>(&s.rows[0]).unwrap()["info"]["id"].clone());
+    f.host.push_raw(
+        &json!({"info":{"id":"msg_result", "role":"assistant", "parentID":parent,
+        "finish":"tool-calls", "time":{"created":12,"completed":13}},
+        "parts":[{"id":"prt_result", "type":"tool", "callID":"already_executed", "tool":"read",
+            "state":{"status":"completed", "input":{}, "output":"durable result"}}]})
+        .to_string(),
+    );
+    f.call(&owner(), "session.read", json!({})).await.unwrap();
+    forget_hosts(&f.host);
+    f.restart();
+    f.runner.recover().await.unwrap();
+    let calls = f
+        .call(
+            &owner(),
+            "run.tool_calls",
+            json!({"run_id":first["run_id"]}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(calls["calls"].as_array().unwrap().len(), 1);
+    assert_eq!(calls["calls"][0]["outcome"], "succeeded");
+    let result = f
+        .call(&owner(), "run.result", json!({"run_id":first["run_id"]}))
+        .await
+        .unwrap();
+    assert_eq!(result["state"], "interrupted");
+    assert_eq!(f.host.session(|s| s.rows.len()), 2);
+}
+
+#[tokio::test]
+async fn dropping_one_pending_call_preserves_executed_siblings_and_native_part_indexes() {
+    use crate::bridge::shim::{Edit, Field};
+    let mut f = fixture();
+    f.call(&owner(), "session.send", send("hello", "siblings"))
+        .await
+        .unwrap();
+    let key = owner().session_ref().unwrap();
+    let parent = f
+        .host
+        .session(|s| serde_json::from_str::<Value>(&s.rows[0]).unwrap()["info"]["id"].clone());
+    f.host.push_raw(
+        &json!({"info":{"id":"msg_siblings", "role":"assistant", "parentID":parent,
+        "finish":"tool-calls", "time":{"created":12,"completed":13}},
+        "parts":[{"id":"prt_pending", "type":"tool", "callID":"never_executed", "tool":"read",
+            "state":{"status":"pending", "input":{}}},
+            {"id":"prt_done", "type":"tool", "callID":"executed_sibling", "tool":"read",
+            "state":{"status":"completed", "input":{}, "output":"durable result"}}]})
+        .to_string(),
+    );
+    f.call(&owner(), "session.read", json!({})).await.unwrap();
+    forget_hosts(&f.host);
+    f.restart();
+    f.runner.recover().await.unwrap();
+    let page = f.call(&owner(), "session.read", json!({})).await.unwrap();
+    assert!(!page.to_string().contains("never_executed"));
+    assert!(page.to_string().contains("executed_sibling"));
+    let session = f.runner.session(&key).unwrap().unwrap();
+    let mut view = crate::compaction::service::Rendered {
+        version: 0,
+        edits: vec![Edit::Append {
+            mid: "msg_siblings".into(),
+            part: 0,
+            field: Field::Output,
+            text: "tag".into(),
+        }],
+    };
+    super::super::recovery::hide_dropped(&session, &mut view);
+    assert!(matches!(view.edits[0], Edit::Append { part: 1, .. }));
+    assert!(matches!(view.edits[1], Edit::RemovePart { part: 0, .. }));
+    f.runner.recover().await.unwrap();
+    let after = f.call(&owner(), "session.read", json!({})).await.unwrap();
+    assert_eq!(after["messages"], page["messages"]);
+    assert_eq!(after["lineage_id"], page["lineage_id"]);
+}
+
+async fn many_retained_sessions(f: &Fixture) -> Vec<Binding> {
+    let mut bindings = Vec::new();
+    for index in 0..9 {
+        let mut binding = owner();
+        binding.identity.session = format!("recovery-{index}");
+        f.call(&binding, "session.send", send("hello", "first"))
+            .await
+            .unwrap();
+        bindings.push(binding);
+    }
+    bindings
+}
+
+fn request_frame(channel: u16, corr: u64, body: Value) -> subc_protocol::Frame {
+    subc_protocol::Frame::build(
+        subc_protocol::FrameType::Request,
+        subc_protocol::Flags::new(false, subc_protocol::Priority::Interactive, false),
+        channel,
+        if channel == 0 { 0 } else { 7 },
+        corr,
+        serde_json::to_vec(&body).unwrap(),
+    )
+    .unwrap()
+}
+
+async fn wait_for_recovery_pass(runner: &Runner) {
+    loop {
+        let finished = runner.wake.notified();
+        tokio::pin!(finished);
+        finished.as_mut().enable();
+        let active = runner.recovery_pass_active();
+        if !active {
+            return;
+        }
+        finished.await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn wire_health_answers_during_slow_recovery_with_at_most_four_hosts() {
+    use subc_protocol::FrameType;
+    use subc_transport::write_frame;
+    let mut f = fixture();
+    let bindings = many_retained_sessions(&f).await;
+    forget_hosts(&f.host);
+    f.restart();
+    *f.host.relaunch_delay.lock().unwrap() = std::time::Duration::from_secs(10);
+    let (mut module, mut daemon) = tokio::io::duplex(16_384);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    let runner = f.runner.clone();
+    let control = tokio::spawn(async move {
+        crate::wire::serve_with_runner(
+            &mut module,
+            &tx,
+            None,
+            Arc::new(crate::health::Health::default()),
+            None,
+            Some(runner),
+        )
+        .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        while f.host.relaunching.load(Ordering::SeqCst) < 4 {
+            f.host.relaunch_started.notified().await;
+        }
+    })
+    .await
+    .expect("recovery did not start four hosts concurrently");
+    let started = tokio::time::Instant::now();
+    write_frame(
+        &mut daemon,
+        &request_frame(0, 11, json!({"op":"health.check"})),
+    )
+    .await
+    .unwrap();
+    let response = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+        .await
+        .expect("health was blocked behind a ten-second relaunch")
+        .unwrap();
+    assert_eq!(response.header.ty, FrameType::Response);
+    assert_eq!(response.header.corr, 11);
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    let mut new_session = owner();
+    new_session.identity.session = "not-retained".into();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        f.call(&new_session, "session.head", json!({})),
+    )
+    .await
+    .expect("a new session waited for unrelated recovery")
+    .unwrap();
+    let fresh = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        f.call(&new_session, "session.send", send("new host", "new-send")),
+    )
+    .await
+    .expect("a fresh host launch queued behind the four recovery slots")
+    .unwrap();
+    assert!(matches!(
+        fresh["state"].as_str(),
+        Some("pending" | "active")
+    ));
+    assert_eq!(f.host.relaunching.load(Ordering::SeqCst), 4);
+    assert_eq!(f.host.launches.lock().unwrap().len(), 10);
+    assert!(f
+        .host
+        .launches
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .native_id
+        .is_none());
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    assert!(f
+        .call(&bindings[0], "role.describe", json!({}))
+        .await
+        .is_ok());
+    tokio::time::timeout(
+        std::time::Duration::from_secs(31),
+        wait_for_recovery_pass(&f.runner),
+    )
+    .await
+    .unwrap();
+    assert_eq!(f.host.peak_relaunching.load(Ordering::SeqCst), 4);
+    assert_eq!(f.host.launches.lock().unwrap().len(), 19);
+    for binding in bindings {
+        f.call(&binding, "session.head", json!({})).await.unwrap();
+    }
+    drop(daemon);
+    assert!(control.await.unwrap().is_ok());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_session_recovery_store_error_does_not_abort_other_sessions_or_control() {
+    use subc_protocol::FrameType;
+    use subc_transport::write_frame;
+    let mut f = fixture();
+    let bindings = many_retained_sessions(&f).await;
+    let bad = bindings
+        .iter()
+        .map(|binding| binding.session_ref().unwrap())
+        .min()
+        .unwrap();
+    let original: String = f
+        .store
+        .with_conn(|conn| {
+            let original = conn.query_row(
+                "SELECT record FROM harness_runner_session WHERE session_ref=?1",
+                [&bad],
+                |row| row.get(0),
+            )?;
+            conn.execute(
+                "UPDATE harness_runner_session SET record='{' WHERE session_ref=?1",
+                [&bad],
+            )?;
+            Ok(original)
+        })
+        .unwrap();
+    forget_hosts(&f.host);
+    f.restart();
+    let (mut module, mut daemon) = tokio::io::duplex(16_384);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let runner = f.runner.clone();
+    let control = tokio::spawn(async move {
+        crate::wire::serve_with_runner(
+            &mut module,
+            &tx,
+            None,
+            Arc::new(crate::health::Health::default()),
+            None,
+            Some(runner),
+        )
+        .await
+    });
+    write_frame(
+        &mut daemon,
+        &request_frame(0, 21, json!({"op":"health.check"})),
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        wait_for_recovery_pass(&f.runner),
+    )
+    .await
+    .unwrap();
+    let health = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(health.header.ty, FrameType::Response);
+    assert_eq!(health.header.corr, 21);
+    assert!(
+        !control.is_finished(),
+        "one bad recovery stopped the module"
+    );
+    for binding in &bindings {
+        if binding.session_ref().unwrap() == bad {
+            assert_eq!(
+                f.call(binding, "session.head", json!({}))
+                    .await
+                    .unwrap_err()
+                    .code,
+                "transient"
+            );
+        } else {
+            f.call(binding, "session.head", json!({})).await.unwrap();
+            let session = f
+                .runner
+                .session(&binding.session_ref().unwrap())
+                .unwrap()
+                .unwrap();
+            assert_eq!(session.launches, 2, "a bad record aborted later recoveries");
+        }
+    }
+    f.store
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE harness_runner_session SET record=?1 WHERE session_ref=?2",
+                [&original, &bad],
+            )
+        })
+        .unwrap();
+    f.runner.sweep().await;
+    assert_eq!(f.runner.session(&bad).unwrap().unwrap().launches, 2);
+    assert!(f.runner.recovery_ready(&bad).is_ok());
+    drop(daemon);
+    assert!(control.await.unwrap().is_ok());
+}
+
+fn recovery_wire(
+    runner: Arc<Runner>,
+) -> (
+    tokio::io::DuplexStream,
+    tokio::sync::mpsc::Receiver<subc_protocol::Frame>,
+    tokio::task::JoinHandle<Result<(), crate::Error>>,
+) {
+    let (mut module, daemon) = tokio::io::duplex(16_384);
+    let (tx, rx) = tokio::sync::mpsc::channel(16);
+    let task = tokio::spawn(async move {
+        crate::wire::serve_with_runner(
+            &mut module,
+            &tx,
+            None,
+            Arc::new(crate::health::Health::default()),
+            None,
+            Some(runner),
+        )
+        .await
+    });
+    (daemon, rx, task)
+}
+
+async fn four_relaunches(f: &Fixture) {
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        while f.host.relaunching.load(Ordering::SeqCst) < 4 {
+            f.host.relaunch_started.notified().await;
+        }
+    })
+    .await
+    .expect("recovery did not launch four hosts");
+}
+
+async fn recovery_health(
+    daemon: &mut tokio::io::DuplexStream,
+    rx: &mut tokio::sync::mpsc::Receiver<subc_protocol::Frame>,
+    corr: u64,
+) {
+    let started = tokio::time::Instant::now();
+    subc_transport::write_frame(
+        daemon,
+        &request_frame(0, corr, json!({"op":"health.check"})),
+    )
+    .await
+    .unwrap();
+    let response = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+        .await
+        .expect("health waited for session recovery")
+        .unwrap();
+    assert_eq!(response.header.ty, subc_protocol::FrameType::Response);
+    assert_eq!(response.header.corr, corr);
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn requested_session_is_promoted_and_its_send_retry_waits_for_recovery() {
+    let mut f = fixture();
+    let bindings = many_retained_sessions(&f).await;
+    let target = bindings
+        .into_iter()
+        .max_by_key(|binding| binding.session_ref().unwrap())
+        .unwrap();
+    let key = target.session_ref().unwrap();
+    forget_hosts(&f.host);
+    f.restart();
+    *f.host.relaunch_delay.lock().unwrap() = std::time::Duration::from_secs(10);
+    let (mut daemon, mut rx, control) = recovery_wire(f.runner.clone());
+    four_relaunches(&f).await;
+    assert!(!f.host.relaunch_order.lock().unwrap().contains(&key));
+    let runner = f.runner.clone();
+    let binding = target.clone();
+    let started = tokio::time::Instant::now();
+    let request = tokio::spawn(async move {
+        runner
+            .dispatch_with_deadline(
+                &binding,
+                json!({"method":"session.send", "params":send("hello", "first")})
+                    .to_string()
+                    .as_bytes(),
+                tokio::time::Instant::now() + std::time::Duration::from_secs(21),
+            )
+            .await
+    });
+    recovery_health(&mut daemon, &mut rx, 31).await;
+    assert!(
+        !request.is_finished(),
+        "a still-recovering send was refused instead of waiting"
+    );
+    let reply: Value = serde_json::from_str(
+        &request
+            .await
+            .unwrap()
+            .expect("promoted session missed the caller's deadline"),
+    )
+    .unwrap();
+    assert_eq!(reply["state"], "finished");
+    assert_eq!(started.elapsed(), std::time::Duration::from_secs(20));
+    assert_eq!(f.host.relaunch_order.lock().unwrap()[4], key);
+    assert_eq!(f.host.peak_relaunching.load(Ordering::SeqCst), 4);
+    assert!(
+        f.runner.recovery_pass_active(),
+        "the caller waited for the whole backlog rather than its own session"
+    );
+    let session = f.runner.session(&key).unwrap().unwrap();
+    let host = session.host.unwrap();
+    assert_eq!(
+        f.host.sessions.lock().unwrap()[&host.id.0].rows.len(),
+        1,
+        "retried send was written twice"
+    );
+    let mut stream = f
+        .runner
+        .subscribe(&target, &json!({"from":"start"}))
+        .await
+        .unwrap();
+    assert!(!f.runner.poll(&mut stream).unwrap().is_empty());
+    recovery_health(&mut daemon, &mut rx, 32).await;
+    drop(daemon);
+    assert!(control.await.unwrap().is_ok());
+}
+
+#[tokio::test(start_paused = true)]
+async fn recovery_wait_timeout_returns_transient_without_blocking_health() {
+    for caller_limit in [Some(std::time::Duration::from_secs(1)), None] {
+        let mut f = fixture();
+        let bindings = many_retained_sessions(&f).await;
+        let target = bindings[0].clone();
+        forget_hosts(&f.host);
+        f.restart();
+        *f.host.relaunch_delay.lock().unwrap() = std::time::Duration::from_secs(40);
+        let (mut daemon, mut rx, control) = recovery_wire(f.runner.clone());
+        four_relaunches(&f).await;
+        let runner = f.runner.clone();
+        let started = tokio::time::Instant::now();
+        let request = tokio::spawn(async move {
+            let body = json!({"method":"session.head", "params":{}}).to_string();
+            match caller_limit {
+                Some(limit) => {
+                    runner
+                        .dispatch_with_deadline(
+                            &target,
+                            body.as_bytes(),
+                            tokio::time::Instant::now() + limit,
+                        )
+                        .await
+                }
+                None => runner.dispatch(&target, body.as_bytes()).await,
+            }
+        });
+        recovery_health(&mut daemon, &mut rx, 41).await;
+        assert!(!request.is_finished());
+        let refusal = request
+            .await
+            .unwrap()
+            .expect_err("the recovery wait exceeded its deadline");
+        assert_eq!(refusal.code, "transient");
+        assert!(cortexkit_role_llm_runner::errors::is_retryable(
+            &refusal.code
+        ));
+        assert_eq!(
+            started.elapsed(),
+            caller_limit.unwrap_or(std::time::Duration::from_secs(30))
+        );
+        recovery_health(&mut daemon, &mut rx, 42).await;
+        drop(daemon);
+        assert!(control.await.unwrap().is_ok());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_transient_resume_timeout_retries_without_retiring_the_session() {
+    let mut f = fixture();
+    f.call(&owner(), "session.send", send("hello", "timeout-once"))
+        .await
+        .unwrap();
+    forget_hosts(&f.host);
+    f.restart();
+    *f.host.refuse.lock().unwrap() = Some(json!({"error":"startup_timeout"}));
+    f.runner.recover().await.unwrap();
+    let key = owner().session_ref().unwrap();
+    assert!(f
+        .runner
+        .session(&key)
+        .unwrap()
+        .unwrap()
+        .ended_reason
+        .is_none());
+    let health = crate::health::Health::default();
+    health.runner(&f.runner);
+    let pending = health.report().2["recovery"]["pending"].clone();
+    assert_eq!(pending[0]["last_error"], "startup_timeout");
+    assert_eq!(pending[0]["retry_in_ms"], 5000);
+    f.runner.sweep().await;
+    assert_eq!(
+        f.host.launches.lock().unwrap().len(),
+        1,
+        "retry ignored backoff"
+    );
+    tokio::time::advance(std::time::Duration::from_secs(5)).await;
+    f.runner.sweep().await;
+    assert!(f
+        .runner
+        .session(&key)
+        .unwrap()
+        .unwrap()
+        .ended_reason
+        .is_none());
+    assert_eq!(f.host.launches.lock().unwrap().len(), 2);
+    assert!(health.report().2["recovery"]["pending"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    f.call(&owner(), "session.head", json!({})).await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_recovery_history_read_retries_without_retiring_the_session() {
+    let mut f = fixture();
+    f.call(&owner(), "session.send", send("hello", "read-once"))
+        .await
+        .unwrap();
+    forget_hosts(&f.host);
+    f.restart();
+    *f.host.fail_next_rows.lock().unwrap() =
+        Some(thalamus_harness::read_surface::ReadError::TransportUnavailable);
+    f.runner.recover().await.unwrap();
+    let key = owner().session_ref().unwrap();
+    assert!(f
+        .runner
+        .session(&key)
+        .unwrap()
+        .unwrap()
+        .ended_reason
+        .is_none());
+    assert_eq!(
+        f.runner.recovery_status()["pending"][0]["last_error"],
+        "recovery_history_unavailable"
+    );
+    tokio::time::advance(std::time::Duration::from_secs(5)).await;
+    f.runner.sweep().await;
+    assert!(f.runner.recovery_ready(&key).is_ok());
+    assert!(f
+        .runner
+        .session(&key)
+        .unwrap()
+        .unwrap()
+        .ended_reason
+        .is_none());
+}
+
+#[tokio::test]
+async fn completed_tool_calls_and_page_cursors_survive_a_crash_seal() {
+    let mut f = fixture();
+    let first = f
+        .call(&owner(), "session.send", send("hello", "completed-calls"))
+        .await
+        .unwrap();
+    let imported = json!({"info":{"id":"msg_imported_pending", "role":"assistant", "finish":"tool-calls", "time":{"created":1,"completed":2}},
+        "parts":[{"id":"part_pending", "type":"tool", "callID":"never_dispatched_import", "tool":"read", "state":{"status":"pending","input":{}}}]}).to_string();
+    let host = f.host.only();
+    f.host
+        .sessions
+        .lock()
+        .unwrap()
+        .get_mut(&host)
+        .unwrap()
+        .rows
+        .insert(0, imported);
+    f.host.answer(&host, "done", Some("completed-a"));
+    let parent = f
+        .host
+        .session(|s| serde_json::from_str::<Value>(&s.rows[1]).unwrap()["info"]["id"].clone());
+    f.host.push_raw(&json!({"info":{"id":"msg_completed_b", "role":"assistant", "parentID":parent,"finish":"stop","time":{"created":9,"completed":10}},
+        "parts":[{"id":"part_b", "type":"tool", "callID":"completed-b", "tool":"read", "state":{"status":"completed","input":{},"output":"retained result"}}]}).to_string());
+    let page = f
+        .call(
+            &owner(),
+            "run.tool_calls",
+            json!({"run_id":first["run_id"],"limit":1}),
+        )
+        .await
+        .unwrap();
+    let cursor = page["next"].clone();
+    assert!(cursor.is_string());
+    let before = f.call(&owner(), "session.read", json!({})).await.unwrap();
+    let key = owner().session_ref().unwrap();
+    let mut record = f.runner.session(&key).unwrap().unwrap();
+    record.written_at[2] = 424242;
+    f.runner
+        .store
+        .write(&key, |tx| tx.put_session(&record, f.runner.now()))
+        .unwrap();
+    f.runner.seal_cut(&key, &mut record).await.unwrap();
+    let durable: RunRecord = f
+        .runner
+        .store
+        .read(&key, |tx| tx.run(first["run_id"].as_str().unwrap()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        durable.calls.len(),
+        2,
+        "the seal's durable commit erased completed calls"
+    );
+    assert!(durable.call_cursors.contains_key(cursor.as_str().unwrap()));
+    forget_hosts(&f.host);
+    f.restart();
+    f.runner.recover().await.unwrap();
+    let calls = f
+        .call(
+            &owner(),
+            "run.tool_calls",
+            json!({"run_id":first["run_id"]}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(calls["calls"].as_array().unwrap().len(), 2);
+    assert_eq!(calls["calls"][0]["tool_call_id"], "completed-a");
+    assert_eq!(calls["calls"][0]["ordinal"], 1);
+    assert_eq!(calls["calls"][1]["ordinal"], 2);
+    let after = f
+        .call(
+            &owner(),
+            "run.tool_calls",
+            json!({"run_id":first["run_id"],"after":cursor}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(after["calls"].as_array().unwrap().len(), 1);
+    assert_eq!(after["calls"][0]["tool_call_id"], "completed-b");
+    let transcript = f.call(&owner(), "session.read", json!({})).await.unwrap();
+    assert_ne!(transcript["lineage_id"], before["lineage_id"]);
+    assert_eq!(transcript["messages"][1]["written_at"], 424242);
+    assert_eq!(
+        f.call(&owner(), "run.result", json!({"run_id":first["run_id"]}))
+            .await
+            .unwrap()["state"],
+        "completed"
+    );
+}
+
+#[tokio::test]
+async fn unmappable_tool_call_positions_refuse_lineage_changed_instead_of_an_empty_page() {
+    let mut f = fixture();
+    let first = f
+        .call(&owner(), "session.send", send("hello", "unmappable"))
+        .await
+        .unwrap();
+    f.host.answer(&f.host.only(), "done", Some("retained-call"));
+    f.call(
+        &owner(),
+        "run.tool_calls",
+        json!({"run_id":first["run_id"]}),
+    )
+    .await
+    .unwrap();
+    let key = owner().session_ref().unwrap();
+    f.runner
+        .store
+        .write(&key, |tx| {
+            let mut run: RunRecord = tx.run(first["run_id"].as_str().unwrap())?.unwrap();
+            run.calls[0].ordinal = 999;
+            tx.put_run(&run.run_id, &run)
+        })
+        .unwrap();
+    let host = f.host.only();
+    f.host.sessions.lock().unwrap().get_mut(&host).unwrap().rows.insert(0,
+        json!({"info":{"id":"drop-unmapped", "role":"assistant", "finish":"tool-calls", "time":{"created":1,"completed":2}},
+            "parts":[{"type":"tool","tool":"read","callID":"pending-unmapped","state":{"status":"pending","input":{}}}]}).to_string());
+    forget_hosts(&f.host);
+    f.restart();
+    f.runner.recover().await.unwrap();
+    let refusal = f
+        .call(
+            &owner(),
+            "run.tool_calls",
+            json!({"run_id":first["run_id"]}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.code, "lineage_changed");
+    let run: RunRecord = f
+        .runner
+        .store
+        .read(&key, |tx| tx.run(first["run_id"].as_str().unwrap()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(run.calls.len(), 1, "an unmappable call was silently erased");
+}
+
+#[tokio::test(start_paused = true)]
+async fn recovery_backoff_doubles_caps_and_never_prevents_idle_expiry() {
+    let mut f = fixture();
+    let mut params = send("hello", "retry-expiry");
+    params["retention"] = json!(60);
+    f.call(&owner(), "session.send", params).await.unwrap();
+    f.host.answer(&f.host.only(), "done", None);
+    f.call(&owner(), "session.read", json!({})).await.unwrap();
+    forget_hosts(&f.host);
+    f.restart();
+    let mut previous = 0;
+    for delay in [5, 10, 20, 40, 80, 160, 300, 300] {
+        tokio::time::advance(std::time::Duration::from_secs(previous)).await;
+        *f.host.refuse.lock().unwrap() = Some(json!({"error":"transport_unavailable"}));
+        if previous == 0 {
+            f.runner.recover().await.unwrap();
+        } else {
+            f.runner.sweep().await;
+        }
+        assert_eq!(
+            f.runner.recovery_status()["pending"][0]["retry_in_ms"],
+            delay * 1000
+        );
+        previous = delay;
+    }
+    f.clock.fetch_add(61_000, Ordering::SeqCst);
+    f.runner.sweep().await;
+    let session = f
+        .runner
+        .session(&owner().session_ref().unwrap())
+        .unwrap()
+        .unwrap();
+    assert!(session.expired_at.is_some());
+    assert!(f.runner.recovery_status()["pending"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn normal_observation_relaunches_share_the_four_host_bound() {
+    use futures_util::{stream, StreamExt};
+    let f = fixture();
+    let bindings = many_retained_sessions(&f).await;
+    forget_hosts(&f.host);
+    *f.host.relaunch_delay.lock().unwrap() = std::time::Duration::from_secs(10);
+    let refs: Vec<_> = bindings
+        .iter()
+        .map(|binding| binding.session_ref().unwrap())
+        .collect();
+    stream::iter(refs)
+        .for_each_concurrent(None, |key| {
+            let runner = f.runner.clone();
+            async move {
+                runner.observe(&key).await;
+            }
+        })
+        .await;
+    assert_eq!(f.host.peak_relaunching.load(Ordering::SeqCst), 4);
+    assert_eq!(f.host.launches.lock().unwrap().len(), 18);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_transient_observation_relaunch_does_not_retire_the_session() {
+    let f = fixture();
+    f.call(&owner(), "session.send", send("hello", "observe-retry"))
+        .await
+        .unwrap();
+    forget_hosts(&f.host);
+    *f.host.refuse.lock().unwrap() = Some(json!({"error":"transport_unavailable"}));
+    let key = owner().session_ref().unwrap();
+    f.runner.observe(&key).await;
+    assert!(f
+        .runner
+        .session(&key)
+        .unwrap()
+        .unwrap()
+        .ended_reason
+        .is_none());
+    assert_eq!(
+        f.runner.recovery_status()["pending"][0]["last_error"],
+        "transport_unavailable"
+    );
+    tokio::time::advance(std::time::Duration::from_secs(5)).await;
+    f.runner.sweep().await;
+    assert!(f.runner.recovery_ready(&key).is_ok());
+    assert!(f
+        .runner
+        .session(&key)
+        .unwrap()
+        .unwrap()
+        .ended_reason
+        .is_none());
+}
+
+#[tokio::test]
+async fn a_fresh_startup_timeout_is_a_retryable_role_refusal() {
+    let f = fixture();
+    *f.host.refuse.lock().unwrap() = Some(json!({"error":"startup_timeout"}));
+    let refusal = f
+        .call(&owner(), "session.send", send("hello", "fresh-timeout"))
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.code, "transient");
+    assert!(cortexkit_role_llm_runner::errors::is_retryable(
+        &refusal.code
+    ));
+    assert_eq!(f.sessions_written(), 0);
+}

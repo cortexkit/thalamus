@@ -21,6 +21,7 @@ pub mod plan;
 mod read;
 #[cfg(test)]
 mod real_system_tests;
+mod recovery;
 mod run_params;
 mod send;
 pub(crate) mod store;
@@ -402,6 +403,16 @@ pub(crate) struct SessionRecord {
     /// rendered to the model. Tags are assigned and served either way.
     #[serde(default)]
     pub render_tags: bool,
+    /// Why the session ended for good. Set only when re-admitting its OpenCode host
+    /// fails in a way a retry can't fix, or its history can no longer be read; a
+    /// transient failure such as a startup timeout leaves it unset, and recovery retries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_reason: Option<String>,
+    /// Edits that hide tool calls a module crash cut off before they ran. They apply to
+    /// every request this session sends the model, identically each time, so the model
+    /// never sees a call that didn't run. OpenCode's own stored history is never changed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub crash_edits: Vec<crate::bridge::shim::Edit>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -459,6 +470,8 @@ pub(crate) struct RunRecord {
     pub calls: Vec<cortexkit_role_llm_runner::tool_calls::RunToolCall>,
     #[serde(default)]
     pub call_cursors: BTreeMap<String, usize>,
+    #[serde(default)]
+    pub calls_lineage_changed: bool,
     /// The host id of the user message that started the run, once it landed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_message: Option<String>,
@@ -489,6 +502,10 @@ pub struct Runner {
     clock: Clock,
     compaction: std::sync::RwLock<Option<Arc<crate::compaction::service::Compaction>>>,
     views: std::sync::RwLock<Option<Arc<dyn crate::compaction::consumer::Consumer>>>,
+    recovery: Mutex<events::Recovery>,
+    recovery_changed: tokio::sync::Notify,
+    recovery_priority: tokio::sync::Notify,
+    relaunch_slots: tokio::sync::Semaphore,
 }
 
 impl Runner {
@@ -530,6 +547,10 @@ impl Runner {
             clock,
             compaction: std::sync::RwLock::new(None),
             views: std::sync::RwLock::new(None),
+            recovery: Mutex::new(events::Recovery::default()),
+            recovery_changed: tokio::sync::Notify::new(),
+            recovery_priority: tokio::sync::Notify::new(),
+            relaunch_slots: tokio::sync::Semaphore::new(events::RECOVERY_CONCURRENCY),
         }))
     }
     /// Host a compaction provider for sessions whose plan names one.
@@ -560,6 +581,22 @@ impl Runner {
     /// Serve one request. The reply is JSON text, so host message bodies pass through
     /// without being re-encoded.
     pub async fn dispatch(&self, binding: &Binding, body: &[u8]) -> Result<String, Refusal> {
+        self.dispatch_with_deadline(
+            binding,
+            body,
+            tokio::time::Instant::now() + events::RECOVERY_WAIT,
+        )
+        .await
+    }
+
+    /// A caller with a known deadline can bound its recovery wait more tightly than
+    /// the default used by the wire protocol, which carries no operation deadline.
+    pub async fn dispatch_with_deadline(
+        &self,
+        binding: &Binding,
+        body: &[u8],
+        deadline: tokio::time::Instant,
+    ) -> Result<String, Refusal> {
         let request: Value =
             serde_json::from_slice(body).map_err(|_| Refusal::invalid("method"))?;
         let object = request
@@ -581,6 +618,10 @@ impl Runner {
         }
         let text = |value: Value| Ok(value.to_string());
         self.provider_route(binding, method)?;
+        if method != ops::ROLE_DESCRIBE {
+            self.wait_for_recovery(&binding.session_ref()?, deadline)
+                .await?;
+        }
         match method {
             ops::ROLE_DESCRIBE => text(describe_with(self.host.run_limit_support())),
             ops::SESSION_BASELINE => text(self.baseline(binding, &params).await?),
@@ -637,7 +678,7 @@ impl Runner {
     async fn delete(&self, binding: &Binding) -> Result<Value, Refusal> {
         let session_ref = binding.session_ref()?;
         let _guard = self.lock(&session_ref).await;
-        let Some(record) = self.owned(binding)? else {
+        let Some(mut record) = self.owned(binding)? else {
             return Ok(json!({"ok": false, "error": "not_admitted"}));
         };
         let deleted = match &record.host {
@@ -645,6 +686,9 @@ impl Runner {
             None => true,
         };
         if deleted {
+            record.ended_reason = Some("deleted".into());
+            self.store
+                .write(&session_ref, |tx| tx.put_session(&record, self.now()))?;
             self.erase_compaction(&session_ref);
         }
         Ok(json!({"ok": deleted}))

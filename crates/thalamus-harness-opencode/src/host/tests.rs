@@ -55,6 +55,22 @@ fn v1() -> Probed {
     }
 }
 
+#[tokio::test]
+async fn resume_reuses_native_data_but_never_a_live_hosts_tree() {
+    let fixture = Fixture::new(serde_json::json!({}));
+    let mut first = start(fixture.config.clone()).await.unwrap();
+    let marker = fixture.config.state_dir.join("data/native-session");
+    fs::write(&marker, b"native history").unwrap();
+    let old_endpoint = first.endpoint().clone();
+    assert!(prepare_spawn_mode(fixture.config.clone(), v1(), None, true, None).is_err());
+    first.shutdown().await.unwrap();
+    let mut resumed =
+        TestHost(prepare_spawn_mode(fixture.config.clone(), v1(), None, true, None).unwrap());
+    assert_ne!(resumed.endpoint().password, old_endpoint.password);
+    assert_eq!(fs::read(marker).unwrap(), b"native history");
+    resumed.shutdown().await.unwrap();
+}
+
 struct Fixture {
     scratch: Scratch,
     config: HostConfig,
@@ -727,6 +743,7 @@ impl Fixture {
             }
         };
         BridgeLaunch {
+            resume_session: None,
             plugin,
             url: "http://127.0.0.1:12345".into(),
             token: random_token(),
@@ -1151,6 +1168,7 @@ impl Rig {
 
     fn launch(&self, plugin: PathBuf, token: &str) -> BridgeLaunch {
         BridgeLaunch {
+            resume_session: None,
             plugin,
             url: format!("http://127.0.0.1:{}", self.bridge),
             token: token.into(),

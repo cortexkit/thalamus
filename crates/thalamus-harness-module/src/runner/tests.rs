@@ -6,6 +6,8 @@ mod compaction_tests;
 mod crash_points;
 #[path = "../../tests/support/runner_fakes.rs"]
 mod fakes;
+#[path = "tests_recovery.rs"]
+mod recovery;
 #[path = "tests_run_limits.rs"]
 mod run_limits;
 #[path = "tests_send_status.rs"]
@@ -598,12 +600,13 @@ async fn subscribe_replays_from_start_and_a_cursor_survives_a_module_restart() {
     let mut from_start = f
         .runner
         .subscribe(&owner(), &json!({"from": "start"}))
+        .await
         .unwrap();
     let events = f.runner.poll(&mut from_start).unwrap();
     assert_eq!(events[0]["event"], "admitted");
     assert!(events.iter().all(|e| e["kind"] == "control"));
     let head = events.last().unwrap()["cursor"].clone();
-    let mut live = f.runner.subscribe(&owner(), &json!({})).unwrap();
+    let mut live = f.runner.subscribe(&owner(), &json!({})).await.unwrap();
     assert!(f.runner.poll(&mut live).unwrap().is_empty());
     f.restart();
     f.host.answer(&f.host.only(), "done", None);
@@ -611,6 +614,7 @@ async fn subscribe_replays_from_start_and_a_cursor_survives_a_module_restart() {
     let mut resumed = f
         .runner
         .subscribe(&owner(), &json!({"from": head}))
+        .await
         .unwrap();
     let after = f.runner.poll(&mut resumed).unwrap();
     assert!(
@@ -634,6 +638,7 @@ async fn subscribe_replays_from_start_and_a_cursor_survives_a_module_restart() {
         assert_eq!(
             f.runner
                 .subscribe(&owner(), &json!({"from": from}))
+                .await
                 .unwrap_err()
                 .code,
             "invalid_params"
@@ -1166,6 +1171,7 @@ async fn real_opencode1_llm_runner_session() {
     assert_eq!(head["lineage_id"], page["lineage_id"]);
     let mut stream = runner
         .subscribe(&binding, &json!({"from": "start"}))
+        .await
         .unwrap();
     let events = runner.poll(&mut stream).unwrap();
     for kind in [
@@ -1287,7 +1293,7 @@ async fn an_idle_subscription_reads_nothing_until_an_event_commits() {
     f.call(&owner(), "session.send", send("hello", "a"))
         .await
         .unwrap();
-    let mut subscription = f.runner.subscribe(&owner(), &json!({})).unwrap();
+    let mut subscription = f.runner.subscribe(&owner(), &json!({})).await.unwrap();
     let runner = f.runner.clone();
     let waiting = tokio::spawn(async move { runner.next_events(&mut subscription).await.unwrap() });
     // Let the subscription make its first read and settle on the signal.
@@ -1457,6 +1463,7 @@ async fn an_outcome_recorded_just_before_a_restart_is_picked_up_by_the_next_runn
     let mut stream = f
         .runner
         .subscribe(&owner(), &json!({"from": "start"}))
+        .await
         .unwrap();
     assert!(!delivered(&f.runner.poll(&mut stream).unwrap()));
 
@@ -1479,6 +1486,7 @@ async fn an_outcome_recorded_just_before_a_restart_is_picked_up_by_the_next_runn
     let mut stream = f
         .runner
         .subscribe(&owner(), &json!({"from": "start"}))
+        .await
         .unwrap();
     assert!(
         !delivered(&f.runner.poll(&mut stream).unwrap()),

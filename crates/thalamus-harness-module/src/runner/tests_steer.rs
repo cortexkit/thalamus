@@ -460,6 +460,7 @@ async fn late_landing_updates_the_native_receipt_without_reopening_the_run() {
     let mut stream = f
         .runner
         .subscribe(&owner(), &json!({"from":"start"}))
+        .await
         .unwrap();
     let events = f.runner.poll(&mut stream).unwrap();
     let late: Vec<_> = events

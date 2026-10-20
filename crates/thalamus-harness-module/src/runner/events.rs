@@ -18,6 +18,34 @@ use thalamus_harness::{
 const WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 /// Events one subscription poll returns at most; the stream continues on the next poll.
 pub const SUBSCRIBE_BATCH: usize = 256;
+pub(super) const RECOVERY_CONCURRENCY: usize = 4;
+pub(super) const RECOVERY_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[derive(Default)]
+pub(super) struct Recovery {
+    scan_needed: bool,
+    running: bool,
+    pending: BTreeSet<String>,
+    active: BTreeSet<String>,
+    priority: std::collections::VecDeque<String>,
+    retries: BTreeMap<String, RecoveryRetry>,
+}
+struct RecoveryRetry {
+    attempts: u32,
+    last_error: String,
+    next_attempt: tokio::time::Instant,
+}
+
+struct RecoveryPass<'a>(&'a Runner);
+impl Drop for RecoveryPass<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.recovery.lock().unwrap_or_else(|p| p.into_inner());
+        state.running = false;
+        state.active.clear();
+        drop(state);
+        self.0.recovery_changed.notify_waiters();
+    }
+}
 
 fn history_confirms(receipt: &Receipt, native_id: &str, rows: &[Row]) -> bool {
     let Some(ids) = &receipt.host_metadata else {
@@ -172,6 +200,43 @@ pub struct Subscription {
 }
 
 impl Runner {
+    fn defer_recovery(&self, session_ref: &str, error: &Error) {
+        let reason = error
+            .downcast_ref::<super::recovery::Failure>()
+            .map(|failure| failure.reason.clone())
+            .unwrap_or_else(|| "recovery_failed".into());
+        let mut state = self.recovery.lock().unwrap_or_else(|p| p.into_inner());
+        let attempts = state
+            .retries
+            .get(session_ref)
+            .map_or(1, |retry| retry.attempts.saturating_add(1));
+        let delay = 5u64
+            .saturating_mul(1u64 << attempts.saturating_sub(1).min(6))
+            .min(300);
+        state.pending.insert(session_ref.into());
+        state.retries.insert(
+            session_ref.into(),
+            RecoveryRetry {
+                attempts,
+                last_error: reason,
+                next_attempt: tokio::time::Instant::now() + std::time::Duration::from_secs(delay),
+            },
+        );
+    }
+
+    /// A memory-only snapshot: health does no store or host I/O for recovery status.
+    pub fn recovery_status(&self) -> Value {
+        let state = self.recovery.lock().unwrap_or_else(|p| p.into_inner());
+        let now = tokio::time::Instant::now();
+        let pending: Vec<_> = state.pending.iter().map(|key| {
+            let retry = state.retries.get(key);
+            json!({"session_ref":key,"active":state.active.contains(key),
+                "attempts":retry.map_or(0, |retry| retry.attempts),
+                "last_error":retry.map(|retry| retry.last_error.as_str()),
+                "retry_in_ms":retry.map_or(0, |retry| retry.next_attempt.saturating_duration_since(now).as_millis() as u64)})
+        }).collect();
+        json!({"scanning":state.scan_needed,"running":state.running,"pending":pending})
+    }
     pub(super) async fn observe(&self, session_ref: &str) {
         let _guard = self.lock(session_ref).await;
         self.observe_locked(session_ref).await;
@@ -179,7 +244,7 @@ impl Runner {
 
     /// Bring `session_ref`'s records up to date. Callers hold its lock.
     pub(super) async fn observe_locked(&self, session_ref: &str) {
-        match self.observe_inner(session_ref).await {
+        match self.observe_inner(session_ref, false).await {
             Ok(changed) => {
                 // Tags and notices follow every durable transcript write, and also catch
                 // up after a crash between the write and them.
@@ -195,7 +260,16 @@ impl Runner {
 
     /// Relaunch the private host for a lineage whose host this module no longer holds
     /// (after a module restart, say), resuming the same native session.
-    async fn relaunch(&self, session_ref: &str, session: &mut SessionRecord) -> Result<(), Error> {
+    async fn relaunch(
+        &self,
+        session_ref: &str,
+        session: &mut SessionRecord,
+    ) -> Result<(), super::recovery::Failure> {
+        let _slot = self
+            .relaunch_slots
+            .acquire()
+            .await
+            .map_err(|_| super::recovery::Failure::transient("recovery_shutdown"))?;
         let mut launch = session.launch.clone();
         launch.open_id = {
             use sha2::{Digest, Sha256};
@@ -211,10 +285,241 @@ impl Runner {
             .host
             .launch(&session.key, &launch, None)
             .await
-            .map_err(|reply| format!("relaunch refused: {reply}"))?;
+            .map_err(|reply| super::recovery::Failure::refusal(&reply))?;
+        if launched.registrations != session.registrations {
+            self.host
+                .stop(&session.key, &launched.session.id)
+                .await
+                .map_err(|_| super::recovery::Failure::transient("host_cleanup_unavailable"))?;
+            return Err(super::recovery::Failure::refusal(
+                &json!({"error":"plan_stale"}),
+            ));
+        }
         session.host = Some(launched.session);
         session.host_model = launched.model;
         session.launches += 1;
+        Ok(())
+    }
+
+    /// Mark recovery before spawning it, so requests cannot race its initial scan.
+    /// The frame loop owns and aborts this future on disconnect.
+    pub(crate) fn background_recovery(
+        self: &Arc<Self>,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static {
+        self.recovery
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .scan_needed = true;
+        let runner = self.clone();
+        async move {
+            if let Err(error) = runner.recover_pending().await {
+                tracing::warn!(target: "runner", reason = "recovery_scan_failed", error = %error, "startup recovery will retry from the watcher");
+            }
+            runner.wake.notify_waiters();
+        }
+    }
+
+    /// A transient condition may clear and is retryable with the same request
+    /// (llm-runner 0.3.2 CONTRACT.md §12.1, lines 1850 and 1856–1858).
+    pub(super) fn recovery_ready(&self, session_ref: &str) -> Result<(), Refusal> {
+        let state = self.recovery.lock().unwrap_or_else(|p| p.into_inner());
+        if state.scan_needed || state.pending.contains(session_ref) {
+            return Err(Refusal::transient(
+                "the session is recovering after a module restart",
+            ));
+        }
+        Ok(())
+    }
+
+    /// A requested session moves ahead of unstarted background work, never ahead
+    /// of an already-running host. Notifications, not a timer, signal its completion.
+    pub(super) async fn wait_for_recovery(
+        &self,
+        session_ref: &str,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), Refusal> {
+        tokio::time::timeout_at(deadline, async {
+            let mut requested = false;
+            loop {
+                let changed = self.recovery_changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                {
+                    let mut state = self.recovery.lock().unwrap_or_else(|p| p.into_inner());
+                    if !state.scan_needed && !state.pending.contains(session_ref) {
+                        return;
+                    }
+                    if !requested
+                        && !state.active.contains(session_ref)
+                        && !state.priority.iter().any(|queued| queued == session_ref)
+                    {
+                        state.priority.push_back(session_ref.to_owned());
+                    }
+                }
+                if !requested {
+                    self.recovery_priority.notify_one();
+                    self.wake.notify_one();
+                    requested = true;
+                }
+                changed.await;
+            }
+        })
+        .await
+        .map_err(|_| {
+            Refusal::transient("session recovery did not finish within the operation deadline")
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn recovery_pass_active(&self) -> bool {
+        let state = self.recovery.lock().unwrap_or_else(|p| p.into_inner());
+        state.running || state.scan_needed
+    }
+
+    /// Explicit recovery is also used by restart tests without the wire loop.
+    pub async fn recover(&self) -> Result<(), Error> {
+        self.recovery
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .scan_needed = true;
+        self.recover_pending().await
+    }
+
+    async fn recover_pending(&self) -> Result<(), Error> {
+        use futures_util::{stream::FuturesUnordered, StreamExt};
+        {
+            let mut state = self.recovery.lock().unwrap_or_else(|p| p.into_inner());
+            if state.running {
+                return Ok(());
+            }
+            state.running = true;
+        }
+        let _pass = RecoveryPass(self);
+        let scan = self
+            .recovery
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .scan_needed;
+        if scan {
+            let refs = self.store.session_refs()?;
+            let mut state = self.recovery.lock().unwrap_or_else(|p| p.into_inner());
+            state.pending.extend(refs);
+            state.scan_needed = false;
+            drop(state);
+            self.recovery_changed.notify_waiters();
+        }
+        let mut attempted = BTreeSet::new();
+        let mut jobs = FuturesUnordered::new();
+        loop {
+            while jobs.len() < RECOVERY_CONCURRENCY {
+                let next = {
+                    let mut state = self.recovery.lock().unwrap_or_else(|p| p.into_inner());
+                    let mut priority = None;
+                    for _ in 0..state.priority.len() {
+                        let queued = state.priority.pop_front().expect("priority length checked");
+                        if state.pending.contains(&queued)
+                            && !attempted.contains(&queued)
+                            && state.retries.get(&queued).is_none_or(|retry| {
+                                retry.next_attempt <= tokio::time::Instant::now()
+                            })
+                        {
+                            priority = Some(queued);
+                            break;
+                        } else if state.pending.contains(&queued) {
+                            state.priority.push_back(queued);
+                        }
+                    }
+                    let next = priority.or_else(|| {
+                        state
+                            .pending
+                            .iter()
+                            .find(|key| {
+                                !attempted.contains(*key)
+                                    && state.retries.get(*key).is_none_or(|retry| {
+                                        retry.next_attempt <= tokio::time::Instant::now()
+                                    })
+                            })
+                            .cloned()
+                    });
+                    if let Some(key) = &next {
+                        state.active.insert(key.clone());
+                    }
+                    next
+                };
+                let Some(session_ref) = next else {
+                    break;
+                };
+                attempted.insert(session_ref.clone());
+                jobs.push(async move {
+                    let result = self.recover_session(&session_ref).await;
+                    (session_ref, result)
+                });
+            }
+            if jobs.is_empty() {
+                break;
+            }
+            let (session_ref, result) = tokio::select! {
+                result = jobs.next() => result.expect("recovery jobs checked nonempty"),
+                _ = self.recovery_priority.notified() => continue,
+            };
+            self.recovery
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .active
+                .remove(&session_ref);
+            if let Err(error) = result {
+                self.defer_recovery(&session_ref, &error);
+                tracing::warn!(target: "runner", reason = "session_recovery_failed", session_ref = %session_ref, error = %error, "session recovery will retry from the watcher");
+            } else {
+                let mut state = self.recovery.lock().unwrap_or_else(|p| p.into_inner());
+                state.pending.remove(&session_ref);
+                state.retries.remove(&session_ref);
+            }
+            self.recovery_changed.notify_waiters();
+        }
+        Ok(())
+    }
+
+    /// One failed session never prevents another session's recovery. Its lock spans
+    /// replay and sealing; its informational record commits before the first host I/O.
+    async fn recover_session(&self, session_ref: &str) -> Result<(), Error> {
+        let _guard = self.lock(session_ref).await;
+        let Some(mut session) = self
+            .store
+            .read(session_ref, |tx| tx.session::<SessionRecord>())?
+        else {
+            return Ok(());
+        };
+        if session.expired_at.is_some() || self.expiry(session_ref, &session).is_some() {
+            self.expire(session_ref, session).await?;
+            return Ok(());
+        }
+        if session.ended_reason.is_some() {
+            return Ok(());
+        }
+        self.store.write(session_ref, |tx| {
+                let sends: Vec<SendRecord> = tx.sends()?;
+                let runs: Vec<RunRecord> = tx.runs()?;
+                let unhanded: Vec<_> = sends.iter().filter(|send| send.prompt.is_some())
+                    .map(|send| &send.send_id).collect();
+                let indeterminate: Vec<_> = runs.iter().flat_map(|run| &run.calls)
+                    .filter(|call| call.outcome == "indeterminate")
+                    .map(|call| &call.tool_call_id).collect();
+                tx.event(json!({"event":"resume", "replays":"stored_transcript_and_receipts",
+                    "redoes":{"host_admission":session.launch.native_id, "unhanded_sends":unhanded}, "indeterminate":indeterminate}));
+                Ok(())
+            })?;
+        if let Err(failure) = self.relaunch(session_ref, &mut session).await {
+            if !failure.permanent {
+                return Err(failure.into());
+            }
+            session.ended_reason = Some(failure.reason);
+        }
+        self.store
+            .write(session_ref, |tx| tx.put_session(&session, self.now()))?;
+        self.seal_cut(session_ref, &mut session).await?;
+        let changed = self.observe_inner(session_ref, true).await?;
+        self.compaction_observed(session_ref, changed).await?;
         Ok(())
     }
 
@@ -223,6 +528,7 @@ impl Runner {
     async fn observe_inner(
         &self,
         session_ref: &str,
+        recovering: bool,
     ) -> Result<Option<(String, Vec<String>)>, Error> {
         let mut replaced = None;
         let Some(mut session) = self
@@ -241,19 +547,45 @@ impl Runner {
         if matches!(
             state,
             Err(thalamus_harness::read_surface::ReadError::NotAdmitted)
-        ) && self.relaunch(session_ref, &mut session).await.is_ok()
+        ) && session.ended_reason.is_none()
         {
-            let host = session.host.clone().expect("relaunch sets the host");
-            state = self.host.state(&session.key, &host.id).await;
+            match self.relaunch(session_ref, &mut session).await {
+                Ok(()) => {
+                    let host = session.host.clone().expect("relaunch sets the host");
+                    state = self.host.state(&session.key, &host.id).await;
+                }
+                Err(failure) => {
+                    if !failure.permanent {
+                        let error: Error = failure.into();
+                        if !self
+                            .recovery
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .active
+                            .contains(session_ref)
+                        {
+                            self.defer_recovery(session_ref, &error);
+                        }
+                        return Err(error);
+                    }
+                    session.ended_reason = Some(failure.reason);
+                }
+            }
         }
         let host = session.host.clone().expect("host checked above");
         let state = match state {
+            _ if session.ended_reason.is_some() => host::HostState::Ended,
             Ok((state, _)) => state,
             Err(thalamus_harness::read_surface::ReadError::NotAdmitted) => host::HostState::Ended,
             Err(_) => host::HostState::Unknown,
         };
         let mut sends: Vec<SendRecord> = self.store.read(session_ref, |tx| tx.sends())?;
         let mut runs: Vec<RunRecord> = self.store.read(session_ref, |tx| tx.runs())?;
+        let active_before: BTreeSet<_> = runs
+            .iter()
+            .filter(|r| r.state == "active")
+            .map(|r| r.run_id.clone())
+            .collect();
         #[cfg(feature = "runner-crash-hooks")]
         let closed_calls = |runs: &[RunRecord]| {
             runs.iter()
@@ -308,6 +640,7 @@ impl Runner {
             .rows(&session.key, &host.id)
             .await
             .ok()
+            .map(|rows| super::recovery::visible_rows(&session, rows))
             .map(parse_rows);
         for (index, send) in sends.iter_mut().enumerate() {
             if send.lineage != session.lineage || send.state != SendState::Accepted {
@@ -371,6 +704,7 @@ impl Runner {
                         context_ceiling: None,
                         calls: vec![],
                         call_cursors: BTreeMap::new(),
+                        calls_lineage_changed: false,
                         start_message: None,
                         steers: vec![],
                         cancel_requested: false,
@@ -403,6 +737,7 @@ impl Runner {
                     if let Some(request) = send
                         .prompt
                         .as_deref()
+                        .filter(|_| session.ended_reason.is_none())
                         .and_then(|p| Self::delivery_request(&session, send, p))
                     {
                         let _ = self.host.deliver(&session.key, request).await;
@@ -414,7 +749,26 @@ impl Runner {
                         .record(&DeliveryId(send.delivery_id.clone()))?
                     {
                         Some(receipt) => receipt,
-                        None => continue,
+                        None => {
+                            send.delivered = Some(Delivered::new("unknown"));
+                            changed_sends.push(index);
+                            if let Some(run) = runs
+                                .iter_mut()
+                                .find(|run| run.run_id == send.run_id && !run.terminal())
+                            {
+                                run.state = "interrupted".into();
+                                run.reason = Some(
+                                    session
+                                        .ended_reason
+                                        .clone()
+                                        .unwrap_or_else(|| "handoff_failed".into()),
+                                );
+                                run.ended_at = Some(now);
+                                changed_runs.insert(run.run_id.clone());
+                                events.push(json!({"event":"run_ended", "run_id":run.run_id, "state":run.state, "reason":run.reason}));
+                            }
+                            continue;
+                        }
                     }
                 }
             };
@@ -435,6 +789,19 @@ impl Runner {
                 .map_err(|_| "ledger mutex poisoned")?
                 .record(&DeliveryId(send.delivery_id.clone()))?
                 .unwrap_or(receipt);
+            if receipt.state == ReceiptState::Accepted && state == host::HostState::Ended {
+                receipt = self
+                    .ledger
+                    .lock()
+                    .map_err(|_| "ledger mutex poisoned")?
+                    .transition(
+                        &DeliveryId(send.delivery_id.clone()),
+                        ReceiptState::NotSent {
+                            reason: NotSentReason::RecheckUnavailable,
+                        },
+                        Timestamp(now),
+                    )?;
+            }
             let mut not_sent = matches!(receipt.state, ReceiptState::NotSent { .. });
             if !not_sent && receipt.state == ReceiptState::OutcomeUnknown {
                 let deadline = match send.reconcile_deadline_ms {
@@ -467,7 +834,7 @@ impl Runner {
                                 .clone(),
                         },
                     })
-                } else if state == host::HostState::Ended && absent {
+                } else if (state == host::HostState::Ended || recovering) && absent {
                     not_sent = true;
                     Some(ReceiptState::NotSent {
                         reason: NotSentReason::HostExitedBeforeLanding,
@@ -570,7 +937,12 @@ impl Runner {
                         }
                         _ if not_sent => {
                             run.state = "interrupted".into();
-                            run.reason = Some("not_sent".into());
+                            run.reason = Some(
+                                session
+                                    .ended_reason
+                                    .clone()
+                                    .unwrap_or_else(|| "not_sent".into()),
+                            );
                             run.ended_at = Some(now);
                             changed_runs.insert(run.run_id.clone());
                             events.push(json!({"event": "run_ended", "run_id": run.run_id, "state": run.state, "reason": run.reason}));
@@ -660,7 +1032,7 @@ impl Runner {
                 session.history.push(row.raw.get().to_owned());
                 session
                     .written_at
-                    .push(row.time["created"].as_u64().unwrap_or(now));
+                    .push(super::read::written_at(&row.time, now));
                 // When a new lineage re-ingests the host's rows, each send's own entry
                 // goes right after the host row whose tool result carried it.
                 for landing in super::tool_result::entries_after(
@@ -723,7 +1095,10 @@ impl Runner {
                     .find(|(r, _)| r.role == "user")
                     .and_then(|(_, run)| run.clone()),
             });
-            for run in runs.iter_mut().filter(|r| r.lineage == session.lineage) {
+            for run in runs
+                .iter_mut()
+                .filter(|r| r.lineage == session.lineage && !r.calls_lineage_changed)
+            {
                 let mut calls: Vec<_> = rows
                     .iter()
                     .zip(attribution)
@@ -822,6 +1197,12 @@ impl Runner {
                                 refusal_error.as_ref().map(|(_, error)| error.clone()),
                             ))
                         }
+                        None if recovering
+                            && state == host::HostState::Idle
+                            && active_before.contains(&run.run_id) =>
+                        {
+                            Some(("interrupted".to_owned(), None))
+                        }
                         _ => None,
                     }
                 }
@@ -837,6 +1218,9 @@ impl Runner {
                     terminal
                 };
                 run.state = terminal;
+                if run.state == "interrupted" {
+                    run.reason = session.ended_reason.clone();
+                }
                 if run.state == "context_ceiling" {
                     run.context_ceiling = ceiling.clone();
                 }
@@ -853,7 +1237,9 @@ impl Runner {
                 .store
                 .read(session_ref, |tx| tx.session::<SessionRecord>())?;
             if unchanged.as_ref().is_some_and(|u| {
-                u.observed_rows == session.observed_rows && u.launches == session.launches
+                u.observed_rows == session.observed_rows
+                    && u.launches == session.launches
+                    && u.ended_reason == session.ended_reason
             }) {
                 return Ok(replaced);
             }
@@ -987,6 +1373,9 @@ impl Runner {
     /// One pass over every session: refresh the ones with work outstanding, and expire
     /// or finish deleting the ones past their retention.
     pub async fn sweep(&self) {
+        if let Err(error) = self.recover_pending().await {
+            tracing::warn!(target: "runner", reason = "recovery_scan_failed", error = %error, "session recovery scan will retry from the watcher");
+        }
         let Ok(refs) = self.store.session_refs() else {
             return;
         };
@@ -996,7 +1385,16 @@ impl Runner {
                 continue;
             };
             if session.expired_at.is_some() || self.expiry(&session_ref, &session).is_some() {
-                let _ = self.expire(&session_ref, session).await;
+                if self.expire(&session_ref, session).await.is_ok() {
+                    let mut state = self.recovery.lock().unwrap_or_else(|p| p.into_inner());
+                    state.pending.remove(&session_ref);
+                    state.retries.remove(&session_ref);
+                    drop(state);
+                    self.recovery_changed.notify_waiters();
+                }
+                continue;
+            }
+            if self.recovery_ready(&session_ref).is_err() {
                 continue;
             }
             let outstanding = self
@@ -1037,7 +1435,11 @@ impl Runner {
 
     /// Start a subscription on the bound session. `from` is `"start"`, `"live"` (the
     /// default), or a `head` cursor returned by an earlier read page or event.
-    pub fn subscribe(&self, binding: &Binding, params: &Value) -> Result<Subscription, Refusal> {
+    pub async fn subscribe(
+        &self,
+        binding: &Binding,
+        params: &Value,
+    ) -> Result<Subscription, Refusal> {
         if let Some(name) = params
             .as_object()
             .and_then(|p| p.keys().find(|k| k.as_str() != "from"))
@@ -1051,6 +1453,8 @@ impl Runner {
             }
         };
         let session_ref = binding.session_ref()?;
+        self.wait_for_recovery(&session_ref, tokio::time::Instant::now() + RECOVERY_WAIT)
+            .await?;
         if let Some(session) = self.session(&session_ref)? {
             if let Some(at) = session.expired_at {
                 return Err(Refusal::expired(at));

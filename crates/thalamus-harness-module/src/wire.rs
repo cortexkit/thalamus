@@ -496,6 +496,11 @@ async fn serve_with_participant<R: AsyncRead + Unpin>(
     participant: Option<Arc<crate::agent_data::Participant>>,
     runner: Option<Arc<crate::runner::Runner>>,
 ) -> Result<(), Error> {
+    let mut recovery_jobs = tokio::task::JoinSet::<()>::new();
+    if let Some(runner) = &runner {
+        health.runner(runner);
+        recovery_jobs.spawn(runner.background_recovery());
+    }
     let mut subscriptions =
         std::collections::HashMap::<(u16, u32, u64), tokio::task::AbortHandle>::new();
     let mut runner_jobs = tokio::task::JoinSet::new();
@@ -810,7 +815,7 @@ async fn subscribe_stream(
     frame: Frame,
     egress: mpsc::Sender<Frame>,
 ) {
-    let mut subscription = match runner.subscribe(&binding, &params) {
+    let mut subscription = match runner.subscribe(&binding, &params).await {
         Ok(subscription) => subscription,
         Err(refusal) => {
             if let Ok(frame) = refusal_frame(&frame, &refusal) {

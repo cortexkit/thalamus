@@ -293,7 +293,7 @@ fn remap(edits: Vec<Edit>, history: &[String]) -> Vec<Edit> {
 /// reuses a stale one; the same edits keep the same version, so a step whose engine
 /// version moved without changing what the shim applies (a tag assigned to the
 /// runner's own entry, whose edit never reaches the shim) does not resend the view.
-fn version(edits: &[Edit]) -> u64 {
+pub(super) fn version(edits: &[Edit]) -> u64 {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(serde_json::to_vec(edits).expect("edits are JSON"));
     let mut bytes = [0u8; 8];

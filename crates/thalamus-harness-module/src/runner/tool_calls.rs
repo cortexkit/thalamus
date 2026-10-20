@@ -140,6 +140,13 @@ impl Runner {
             .ok_or_else(|| {
                 Refusal::new(errors::UNKNOWN_RUN, "the run is not in this lineage", None)
             })?;
+        if run.calls_lineage_changed {
+            return Err(Refusal::new(
+                errors::LINEAGE_CHANGED,
+                "the stored tool-call positions cannot be mapped into the new lineage",
+                None,
+            ));
+        }
         let start = match &request.after {
             None => 0,
             Some(after) => *run
