@@ -122,23 +122,146 @@ fn notice(engine: &Engine) -> contract::notice::AdvanceNotice {
 }
 
 #[test]
+fn notice_floor_survives_reopen_and_never_reuses_pre_restore_message_ids() {
+    let dir = scratch();
+    let db = open(dir.path());
+    let engine = Engine::open(db.clone(), SESSION).unwrap();
+    let published: Vec<_> = (0..20).map(|_| notice(&engine).message_id()).collect();
+    drop(engine);
+    db.with_conn_fenced(|conn| {
+        conn.execute(
+            "UPDATE runner_compaction_state SET seq='5' WHERE session=?1",
+            [SESSION],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let engine = Engine::open(db.clone(), SESSION).unwrap();
+    engine.reset_after_state_loss().unwrap();
+    engine.raise_notice_floor(1000).unwrap();
+    assert!(engine.unpublished().unwrap().is_empty());
+    drop(engine);
+    let engine = Engine::open(db, SESSION).unwrap();
+    let next = notice(&engine);
+    assert_eq!(next.seq, 1001);
+    assert!(!published.contains(&next.message_id()));
+    engine.raise_notice_floor(999).unwrap();
+    assert_eq!(notice(&engine).seq, 1002);
+}
+
+#[test]
+fn state_loss_resets_view_without_false_revert_and_reserves_tag_floor() {
+    let dir = scratch();
+    let db = open(dir.path());
+    let ledger = TagLedger::from_shared(db.clone()).unwrap();
+    let engine = Engine::open(db.clone(), SESSION).unwrap();
+    let kind = PartKind::new(PartKind::TEXT).unwrap();
+    let tag = ledger
+        .assign(
+            SESSION,
+            "lineage",
+            NewPart {
+                mid: "old",
+                part: 0,
+                kind: &kind,
+                digest: "old-digest",
+                content: "old",
+            },
+        )
+        .unwrap();
+    let v = kept(1);
+    engine
+        .intake(&ViewReady::for_view(&v), &v, "lineage", &transcript(), 2)
+        .unwrap();
+    assert!(matches!(
+        step(
+            &engine,
+            &ledger,
+            &transcript(),
+            &Host::default(),
+            SignedPolicy::Refuse
+        ),
+        Boundary::View { version: 1, .. }
+    ));
+    ledger.reset_after_state_loss(SESSION, 1000).unwrap();
+    engine.reset_after_state_loss().unwrap();
+    let late = kept(2);
+    assert_eq!(
+        engine
+            .intake(
+                &ViewReady::for_view(&late),
+                &late,
+                "recovered",
+                &transcript(),
+                0
+            )
+            .unwrap(),
+        ViewDisposition::Discard
+    );
+    assert!(ledger.resolve(SESSION, tag, None).is_err());
+    let next = ledger
+        .assign(
+            SESSION,
+            "recovered",
+            NewPart {
+                mid: "new",
+                part: 0,
+                kind: &kind,
+                digest: "new-digest",
+                content: "new",
+            },
+        )
+        .unwrap();
+    assert_eq!(next.number(), 1001);
+    let input = Step {
+        lineage: "recovered",
+        transcript: &transcript(),
+        ledger: &ledger,
+        render_tags: false,
+        provider: "test",
+        render_assistant_text_tags: false,
+        harness: &Host::default(),
+        signed_policy: SignedPolicy::Refuse,
+        revert_below: 0,
+    };
+    assert_eq!(engine.step(input).unwrap(), Boundary::Initial);
+    let notice = engine
+        .record_notice(NoticeInput {
+            lineage: "recovered",
+            descent: None,
+            through_ordinal: 2,
+            read_entry: &json!({"mid":"m2"}),
+            est_tokens: 3,
+            model: "model",
+            window: Some(100),
+            last_usage: None,
+        })
+        .unwrap();
+    assert!(notice.descends_from.is_none());
+    assert!(notice.applied_view_version.is_none());
+    assert!(notice.events.is_empty());
+    drop(engine);
+    assert_eq!(ledger.high_water(SESSION).unwrap(), 1001);
+    let engine = Engine::open(db, SESSION).unwrap();
+    assert!(engine
+        .unpublished()
+        .unwrap()
+        .iter()
+        .all(|n| n.events.is_empty()));
+}
+
+#[test]
 fn prefix_mismatch_is_discarded_before_persistence() {
     let dir = scratch();
     let db = open(dir.path());
     let engine = Engine::open(db.clone(), SESSION).unwrap();
     let ledger = TagLedger::from_shared(db).unwrap();
-    let mut view = kept(1);
-    view.lineage_id = "reverted".into();
-    view.digest = view.compute_digest();
+    let view = kept(1);
+    let mut messages = transcript();
+    messages.pop();
     assert_eq!(
         engine
-            .intake(
-                &ViewReady::for_view(&view),
-                &view,
-                "lineage",
-                &transcript(),
-                2
-            )
+            .intake(&ViewReady::for_view(&view), &view, "lineage", &messages, 2)
             .unwrap(),
         ViewDisposition::Discard
     );
@@ -146,14 +269,25 @@ fn prefix_mismatch_is_discarded_before_persistence() {
         step(
             &engine,
             &ledger,
-            &transcript(),
+            &messages,
             &Host::default(),
             SignedPolicy::StripCompletedOrDefer
         ),
         Boundary::Initial
     );
     assert_eq!(
-        notice(&engine)
+        engine
+            .record_notice(NoticeInput {
+                lineage: "lineage",
+                descent: None,
+                through_ordinal: 1,
+                read_entry: &json!({"role":"user","content":"text1"}),
+                est_tokens: 12,
+                model: "model",
+                window: Some(100),
+                last_usage: None
+            })
+            .unwrap()
             .events
             .iter()
             .map(Event::token)
@@ -538,6 +672,124 @@ fn signed_reasoning_strips_completed_defers_live_and_can_refuse() {
             ));
         }
     }
+}
+
+#[test]
+fn server_binding_keeps_completed_signed_bytes_across_reopen() {
+    let dir = scratch();
+    let db = open(dir.path());
+    let ledger = TagLedger::from_shared(db.clone()).unwrap();
+    let engine = Engine::open(db.clone(), SESSION).unwrap();
+    let mut transcript = transcript();
+    transcript[2].parts[0].bytes = "signed".into();
+    let v = view(
+        1,
+        vec![ViewRange::replace(0, 1, "[]"), ViewRange::keep(1, 3)],
+    );
+    engine
+        .intake(&ViewReady::for_view(&v), &v, "lineage", &transcript, 2)
+        .unwrap();
+    let policy = SignedPolicy::KeepCompletedDeferCurrent { at_ceiling: false };
+    let first = step(&engine, &ledger, &transcript, &Host::default(), policy);
+    let Boundary::View { plan, .. } = &first else {
+        panic!("completed signed reasoning must not block the view")
+    };
+    assert_eq!(plan.edits.len(), 1);
+    assert!(matches!(
+        plan.edits.iter().next(),
+        Some(Edit::ReplaceRange { .. })
+    ));
+    assert!(!notice(&engine)
+        .events
+        .iter()
+        .any(|e| e.token().contains("strip_signed_reasoning")));
+    drop(engine);
+    let engine = Engine::open(db, SESSION).unwrap();
+    assert_eq!(
+        step(&engine, &ledger, &transcript, &Host::default(), policy),
+        first
+    );
+    assert_eq!(transcript[2].parts[0].bytes, "signed");
+}
+
+#[test]
+fn server_binding_defers_current_signed_loop_until_user_boundary() {
+    let dir = scratch();
+    let db = open(dir.path());
+    let ledger = TagLedger::from_shared(db.clone()).unwrap();
+    let engine = Engine::open(db, SESSION).unwrap();
+    let mut transcript = transcript();
+    transcript[2].parts[0].bytes = "signed".into();
+    transcript[2].completed_turn = false;
+    let v = view(
+        1,
+        vec![ViewRange::replace(0, 1, "[]"), ViewRange::keep(1, 3)],
+    );
+    engine
+        .intake(&ViewReady::for_view(&v), &v, "lineage", &transcript, 2)
+        .unwrap();
+    let policy = SignedPolicy::KeepCompletedDeferCurrent { at_ceiling: false };
+    assert_eq!(
+        step(&engine, &ledger, &transcript, &Host::default(), policy),
+        Boundary::Initial
+    );
+    assert!(notice(&engine)
+        .events
+        .iter()
+        .any(|e| e.token() == "view_deferred:1:signed_reasoning"));
+    transcript[2].completed_turn = true;
+    let Boundary::View {
+        version: 1, plan, ..
+    } = step(&engine, &ledger, &transcript, &Host::default(), policy)
+    else {
+        panic!("user boundary must release the deferred view")
+    };
+    assert_eq!(plan.edits.len(), 1);
+}
+
+#[test]
+fn server_binding_ceiling_overrides_current_signed_loop_deferral() {
+    let dir = scratch();
+    let db = open(dir.path());
+    let ledger = TagLedger::from_shared(db.clone()).unwrap();
+    let engine = Engine::open(db, SESSION).unwrap();
+    let mut transcript = transcript();
+    transcript[2].parts[0].bytes = "signed".into();
+    transcript[2].completed_turn = false;
+    let v = view(
+        1,
+        vec![ViewRange::replace(0, 1, "[]"), ViewRange::keep(1, 3)],
+    );
+    engine
+        .intake(&ViewReady::for_view(&v), &v, "lineage", &transcript, 2)
+        .unwrap();
+    assert_eq!(
+        step(
+            &engine,
+            &ledger,
+            &transcript,
+            &Host::default(),
+            SignedPolicy::KeepCompletedDeferCurrent { at_ceiling: false }
+        ),
+        Boundary::Initial
+    );
+    let Boundary::View {
+        version: 1, plan, ..
+    } = step(
+        &engine,
+        &ledger,
+        &transcript,
+        &Host::default(),
+        SignedPolicy::KeepCompletedDeferCurrent { at_ceiling: true },
+    )
+    else {
+        panic!("ceiling must release the deferred view")
+    };
+    assert_eq!(plan.edits.len(), 1);
+    assert!(matches!(
+        plan.edits.iter().next(),
+        Some(Edit::ReplaceRange { .. })
+    ));
 }
 
 #[test]

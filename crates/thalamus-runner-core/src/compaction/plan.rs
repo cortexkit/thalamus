@@ -72,6 +72,18 @@ pub struct Plan {
 
 /// Host-specific structure and provider rules are predicates, never guessed by core.
 pub trait Harness {
+    fn check_plan(&self, transcript: &[Transcript], plan: &Plan) -> Result<(), &'static str> {
+        if self.tool_pair_split(transcript, plan) {
+            return Err("tool_pair_split");
+        }
+        if self.role_order_broken(transcript, plan) {
+            return Err("role_order");
+        }
+        if self.provider_constraint_broken(transcript, plan) {
+            return Err("provider_constraint");
+        }
+        Ok(())
+    }
     fn is_signed_reasoning(&self, part: &Part) -> bool;
     /// True only for plain text or tool-result text, never thinking, reasoning,
     /// or tool-call arguments. Host schemas decide which field carries that text.
@@ -86,12 +98,23 @@ pub trait Harness {
     fn role_order_broken(&self, _transcript: &[Transcript], _plan: &Plan) -> bool {
         false
     }
+    fn provider_constraint_broken(&self, _transcript: &[Transcript], _plan: &Plan) -> bool {
+        false
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SignedPolicy {
     StripCompletedOrDefer,
     Refuse,
+    /// A prefix-bound provider cannot validate this thinking configuration.
+    /// Removed reasoning is harmless; changing the prefix of kept reasoning is not.
+    RefuseKept,
+    /// The model server validates prefix bindings itself. Keep signed bytes intact;
+    /// only a ceiling pause may change the prefix during an unfinished tool loop.
+    KeepCompletedDeferCurrent {
+        at_ceiling: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -200,11 +223,8 @@ pub fn build(input: PlanInput<'_, impl Harness>) -> PlanOutcome {
         signed_policy,
     } = input;
     let mut plan = preferred_plan(view);
-    if harness.tool_pair_split(transcript, &plan) {
-        return PlanOutcome::Refused("tool_pair_split");
-    }
-    if harness.role_order_broken(transcript, &plan) {
-        return PlanOutcome::Refused("role_order");
+    if let Err(reason) = harness.check_plan(transcript, &plan) {
+        return PlanOutcome::Refused(reason);
     }
     let signed: Vec<_> = transcript
         .iter()
@@ -251,6 +271,23 @@ pub fn build(input: PlanInput<'_, impl Harness>) -> PlanOutcome {
             if (entry.ordinal, at) < first {
                 continue;
             }
+            if signed_policy == SignedPolicy::RefuseKept {
+                if !index.covered(entry.ordinal) && !index.dropped(&entry.mid, &part.key) {
+                    return PlanOutcome::Refused("provider_constraint");
+                }
+                continue;
+            }
+            if let SignedPolicy::KeepCompletedDeferCurrent { at_ceiling } = signed_policy {
+                // A signed part removed by this replacement plan will not be
+                // forwarded, so its original prompt prefix needs no protection.
+                if index.covered(entry.ordinal) || index.dropped(&entry.mid, &part.key) {
+                    continue;
+                }
+                if !entry.completed_turn && !at_ceiling {
+                    return PlanOutcome::Deferred;
+                }
+                continue;
+            }
             if !entry.completed_turn {
                 return if signed_policy == SignedPolicy::Refuse {
                     PlanOutcome::Refused("provider_constraint")
@@ -295,7 +332,7 @@ pub(crate) fn apply_strips(plan: &mut Plan, strips: &HashSet<(String, String)>) 
     }
 }
 
-pub(crate) fn preferred_plan(view: &CompactionView) -> Plan {
+pub fn preferred_plan(view: &CompactionView) -> Plan {
     let mut plan = Plan::default();
     for range in &view.ranges {
         if let ViewRange::Replace { from, to, bytes } = range {

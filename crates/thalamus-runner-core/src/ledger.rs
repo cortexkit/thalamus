@@ -434,90 +434,132 @@ impl TagLedger {
         require("lineage", lineage)?;
         require("mid", part.mid)?;
         require("digest", part.digest)?;
-        let outcome = self.store.with_conn_fenced(|tx| {
-            let message: Option<String> = tx
-                .query_row(
-                    "SELECT lineage FROM runner_tag_message WHERE session_id = ?1 AND mid = ?2",
-                    params![session, part.mid],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if let Some(recorded_lineage) = &message {
-                if recorded_lineage != lineage {
-                    return Ok(Err(TagError::LineageChanged {
-                        mid: part.mid.to_string(),
-                        recorded: recorded_lineage.clone(),
-                        offered: lineage.to_string(),
-                    }));
-                }
-            }
-            let recorded_part = tx
-                .query_row(
-                    "SELECT tag, kind, digest, content FROM runner_tag_part \
-                     WHERE session_id = ?1 AND mid = ?2 AND part = ?3",
-                    params![session, part.mid, part.part],
-                    |row| {
-                        Ok(RecordedPart {
-                            tag: stored_tag(0, row.get(0)?)?,
-                            kind: stored_kind(1, row.get(1)?)?,
-                            digest: row.get(2)?,
-                            content: row.get(3)?,
-                        })
-                    },
-                )
-                .optional()?;
-            if let Some(recorded) = recorded_part {
-                return Ok(match changed(&recorded, &part) {
-                    Some(refusal) => Err(refusal),
-                    None => Ok(recorded.tag),
-                });
-            }
-            tx.execute(
-                "INSERT OR IGNORE INTO runner_tag_session (session_id, high_water, next_ordinal) \
-                 VALUES (?1, 0, 1)",
-                params![session],
-            )?;
-            let (high_water, next_ordinal): (i64, i64) = tx.query_row(
-                "SELECT high_water, next_ordinal FROM runner_tag_session WHERE session_id = ?1",
-                params![session],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?;
-            if message.is_none() {
-                tx.execute(
-                    "INSERT INTO runner_tag_message (session_id, mid, ordinal, lineage) \
-                     VALUES (?1, ?2, ?3, ?4)",
-                    params![session, part.mid, next_ordinal, lineage],
-                )?;
-                tx.execute(
-                    "UPDATE runner_tag_session SET next_ordinal = ?2 WHERE session_id = ?1",
-                    params![session, next_ordinal + 1],
-                )?;
-            }
-            let Some(number) = high_water.checked_add(1) else {
-                return Ok(Err(TagError::NumbersExhausted {
-                    session: session.to_string(),
+        self.store
+            .with_conn_fenced(|conn| Self::assign_on(conn, session, lineage, part, false, false))?
+    }
+
+    /// Assign inside the source ledger's existing fenced transaction on the same
+    /// leased store. A retained MID may keep an identical existing part across a
+    /// lineage change; new parts cannot be added to that old message.
+    pub fn assign_in_transaction(
+        &self,
+        conn: &Connection,
+        session: &str,
+        lineage: &str,
+        part: NewPart<'_>,
+        existing_only: bool,
+    ) -> Result<Tag, TagError> {
+        require("session", session)?;
+        require("lineage", lineage)?;
+        require("mid", part.mid)?;
+        require("digest", part.digest)?;
+        Self::assign_on(conn, session, lineage, part, true, existing_only)
+            .map_err(|e| TagError::Store(StoreError::Backend(e.to_string())))?
+    }
+    fn assign_on(
+        tx: &Connection,
+        session: &str,
+        lineage: &str,
+        part: NewPart<'_>,
+        retained: bool,
+        existing_only: bool,
+    ) -> rusqlite::Result<Result<Tag, TagError>> {
+        let message: Option<String> = tx
+            .query_row(
+                "SELECT lineage FROM runner_tag_message WHERE session_id = ?1 AND mid = ?2",
+                params![session, part.mid],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(recorded_lineage) = &message {
+            if recorded_lineage != lineage && !retained {
+                return Ok(Err(TagError::LineageChanged {
+                    mid: part.mid.to_string(),
+                    recorded: recorded_lineage.clone(),
+                    offered: lineage.to_string(),
                 }));
-            };
+            }
+        }
+        let recorded_part = tx
+            .query_row(
+                "SELECT tag, kind, digest, content FROM runner_tag_part \
+                     WHERE session_id = ?1 AND mid = ?2 AND part = ?3",
+                params![session, part.mid, part.part],
+                |row| {
+                    Ok(RecordedPart {
+                        tag: stored_tag(0, row.get(0)?)?,
+                        kind: stored_kind(1, row.get(1)?)?,
+                        digest: row.get(2)?,
+                        content: row.get(3)?,
+                    })
+                },
+            )
+            .optional()?;
+        if let Some(recorded) = recorded_part {
+            return Ok(match changed(&recorded, &part) {
+                Some(refusal) => Err(refusal),
+                None => Ok(recorded.tag),
+            });
+        }
+        if existing_only {
+            return Ok(Err(TagError::UnknownMessage {
+                session: session.into(),
+                mid: part.mid.into(),
+            }));
+        }
+        if let Some(recorded_lineage) = &message {
+            if recorded_lineage != lineage {
+                return Ok(Err(TagError::LineageChanged {
+                    mid: part.mid.into(),
+                    recorded: recorded_lineage.clone(),
+                    offered: lineage.into(),
+                }));
+            }
+        }
+        tx.execute(
+            "INSERT OR IGNORE INTO runner_tag_session (session_id, high_water, next_ordinal) \
+                 VALUES (?1, 0, 1)",
+            params![session],
+        )?;
+        let (high_water, next_ordinal): (i64, i64) = tx.query_row(
+            "SELECT high_water, next_ordinal FROM runner_tag_session WHERE session_id = ?1",
+            params![session],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        if message.is_none() {
             tx.execute(
-                "INSERT INTO runner_tag_part (session_id, mid, part, tag, kind, digest, content) \
+                "INSERT INTO runner_tag_message (session_id, mid, ordinal, lineage) \
+                     VALUES (?1, ?2, ?3, ?4)",
+                params![session, part.mid, next_ordinal, lineage],
+            )?;
+            tx.execute(
+                "UPDATE runner_tag_session SET next_ordinal = ?2 WHERE session_id = ?1",
+                params![session, next_ordinal + 1],
+            )?;
+        }
+        let Some(number) = high_water.checked_add(1) else {
+            return Ok(Err(TagError::NumbersExhausted {
+                session: session.to_string(),
+            }));
+        };
+        tx.execute(
+            "INSERT INTO runner_tag_part (session_id, mid, part, tag, kind, digest, content) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    session,
-                    part.mid,
-                    part.part,
-                    number,
-                    part.kind.as_str(),
-                    part.digest,
-                    part.content
-                ],
-            )?;
-            tx.execute(
-                "UPDATE runner_tag_session SET high_water = ?2 WHERE session_id = ?1",
-                params![session, number],
-            )?;
-            stored_tag(0, number).map(Ok)
-        })?;
-        outcome
+            params![
+                session,
+                part.mid,
+                part.part,
+                number,
+                part.kind.as_str(),
+                part.digest,
+                part.content
+            ],
+        )?;
+        tx.execute(
+            "UPDATE runner_tag_session SET high_water = ?2 WHERE session_id = ?1",
+            params![session, number],
+        )?;
+        stored_tag(0, number).map(Ok)
     }
 
     /// Create `child` as a fork of `parent` that keeps the parent's messages up to and
@@ -834,6 +876,25 @@ impl TagLedger {
             .optional()
         })?;
         Ok(high.unwrap_or(0) as u64)
+    }
+
+    /// Recover lost tag state under a caller-proven upper bound on every number
+    /// previously exposed. Existing addresses become unknown, never reassigned;
+    /// the next assignment is above both the supplied floor and the stored one.
+    /// Stop session reads and writes before calling. Resume under a different
+    /// lineage ID without claiming ancestry, so the provider re-reads every part.
+    pub fn reset_after_state_loss(&self, session: &str, floor: u64) -> Result<(), TagError> {
+        require("session", session)?;
+        let floor = i64::try_from(floor).map_err(|_| TagError::NumbersExhausted {
+            session: session.into(),
+        })?;
+        self.store.with_conn_fenced(|conn| {
+            conn.execute("DELETE FROM runner_tag_part WHERE session_id=?1", [session])?;
+            conn.execute("DELETE FROM runner_tag_message WHERE session_id=?1", [session])?;
+            conn.execute("INSERT INTO runner_tag_session(session_id,high_water,next_ordinal) VALUES (?1,?2,1) ON CONFLICT(session_id) DO UPDATE SET high_water=MAX(high_water,excluded.high_water),next_ordinal=1", params![session,floor])?;
+            Ok(())
+        })?;
+        Ok(())
     }
 }
 

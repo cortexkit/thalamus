@@ -162,6 +162,7 @@ build_timeout_s = 1800
 
 [control.select]
 filter = "mid::cc_step_state::tests"
+
 # Each control reproduces a byte-fidelity or provider-budget regression on synthetic data.
 # Selection is exact so unrelated gateway tests cannot supply the expected failure.
 
@@ -10985,6 +10986,123 @@ runner = "cargo"
 package = "thalamus-harness-module"
 target = "--lib"
 expect_red = ["runner::tests::run_limits::describe_declares_each_run_limit_group_only_while_the_host_enforces_it"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "llm-runner030-undeclared-tag-rendering-refused"
+guards = "A runner without tags refuses a render_tags plan before launch."
+file = "crates/thalamus-harness-module/src/runner/plan.rs"
+old = 'cortexkit_role_llm_runner::tags::check_plan(plan, super::GROUPS).map_err(invalid)?;'
+new = '/* NON-VACUITY BREAK: render_tags capability check removed */'
+test_file = "crates/thalamus-harness-module/src/runner/tests_030.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::upgrade::undeclared_tag_rendering_and_malformed_senders_are_refused"]
+select = "expected"
+timeout_s = 120
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-async-notice-record-before-publish"
+guards = "A bus publish cannot observe an advance notice before its durable outbox record."
+file = "crates/thalamus-module/src/async_compaction/session.rs"
+old = '''bus.publish(&notice).await.map_err(Error)?;
+            self.engine.published(notice.seq)?;'''
+new = '''self.engine.published(notice.seq)?; /* NON-VACUITY BREAK */
+            bus.publish(&notice).await.map_err(Error)?;'''
+test_file = "crates/thalamus-module/src/async_compaction/session/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["async_compaction::session::tests::notices_are_durable_before_publish_and_replay_identical_after_lost_ack"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-async-view-ready-correlation"
+guards = "A fetched view must match the claim check, not merely its own valid digest."
+file = "crates/thalamus-module/src/async_compaction/session.rs"
+old = '.intake(ready, view, lineage, transcript, transcript.len() as u64)?'
+new = '.intake(&ViewReady::for_view(view), view, lineage, transcript, transcript.len() as u64)? /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-module/src/async_compaction/session/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["async_compaction::session::tests::mismatched_view_never_reaches_the_applied_boundary"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-async-ceiling-http-budget"
+guards = "A ceiling ride fits inside Claude Code's remaining first-byte allowance."
+file = "crates/thalamus-module/src/async_compaction/deadline.rs"
+old = 'let wait = requested_ms.min(300_000).min(cap);'
+new = 'let wait = requested_ms.min(300_000); let _ = cap; /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-module/src/async_compaction/session/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["async_compaction::session::tests::ceiling_policy_is_clipped_to_remaining_request_allowance"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "runner-server-binding-keeps-signed-parts"
+guards = "Server-side binding preserves kept signed parts instead of adding runner-side stripping."
+file = "crates/thalamus-runner-core/src/compaction/plan.rs"
+old = '''if !entry.completed_turn && !at_ceiling {
+                    return PlanOutcome::Deferred;
+                }
+                continue;'''
+new = '''if !entry.completed_turn && !at_ceiling {
+                    return PlanOutcome::Deferred;
+                }
+                stripped.insert((entry.mid.clone(), part.key.clone())); /* NON-VACUITY BREAK */
+                continue;'''
+test_file = "crates/thalamus-runner-core/src/compaction/tests.rs"
+runner = "cargo"
+package = "thalamus-runner-core"
+target = "--lib"
+expect_red = ["compaction::tests::server_binding_keeps_completed_signed_bytes_across_reopen"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "runner-server-binding-defers-live-tool-loop"
+guards = "Server-side binding waits for a user boundary while a signed tool loop is live."
+file = "crates/thalamus-runner-core/src/compaction/plan.rs"
+old = 'if !entry.completed_turn && !at_ceiling {'
+new = 'if entry.completed_turn && !at_ceiling { /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-runner-core/src/compaction/tests.rs"
+runner = "cargo"
+package = "thalamus-runner-core"
+target = "--lib"
+expect_red = ["compaction::tests::server_binding_defers_current_signed_loop_until_user_boundary"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "runner-server-binding-ceiling-retries-deferred-view"
+guards = "A ceiling boundary retries a view deferred by a still-live signed tool loop."
+file = "crates/thalamus-runner-core/src/compaction/store.rs"
+old = '''|| matches!(
+                input.signed_policy,
+                SignedPolicy::KeepCompletedDeferCurrent { at_ceiling: true }
+            )'''
+new = '|| false /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-runner-core/src/compaction/tests.rs"
+runner = "cargo"
+package = "thalamus-runner-core"
+target = "--lib"
+expect_red = ["compaction::tests::server_binding_ceiling_overrides_current_signed_loop_deferral"]
 select = "expected"
 timeout_s = 600
 build_timeout_s = 1800

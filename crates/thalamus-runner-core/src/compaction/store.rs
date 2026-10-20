@@ -283,6 +283,68 @@ fn fetch_tags(
     })
 }
 impl Engine {
+    pub fn applied_view(&self) -> Option<Arc<CompactionView>> {
+        self.cache.lock().unwrap().applied.clone()
+    }
+    pub fn has_pending_marker(&self) -> Result<bool, Error> {
+        Ok(self
+            .store
+            .with_read(|conn| marker_pending(conn, &self.session))?)
+    }
+    /// Ensure the next notice is above a caller-proven pre-restore sequence.
+    /// Pending outbox rows keep their IDs; recovery clears old-lineage rows first.
+    pub fn raise_notice_floor(&self, floor: u64) -> Result<(), Error> {
+        let mut cache = self.cache.lock().unwrap();
+        let mut scalar = cache.scalar.clone();
+        scalar.seq = scalar.seq.max(floor);
+        self.store
+            .with_conn_fenced(|conn| write_scalar(conn, &self.session, &scalar))?;
+        cache.scalar = scalar;
+        Ok(())
+    }
+
+    /// Stop rendering a lost view, so the caller can render its recorded Setup
+    /// answer instead. Call only while no session request or bus intake can run;
+    /// pair this with a fresh lineage ID and recovered tag/notice allocator floors.
+    /// No revert event is emitted: losing state does not truncate the transcript.
+    pub fn reset_after_state_loss(&self) -> Result<(), Error> {
+        let mut cache = self.cache.lock().unwrap();
+        let mut scalar = cache.scalar.clone();
+        scalar.applied = None;
+        scalar.pending = None;
+        scalar.marker_done = false;
+        self.store.with_conn_fenced(|conn| {
+            for table in [
+                "runner_compaction_applied",
+                "runner_compaction_pending",
+                "runner_compaction_decision",
+                "runner_compaction_strip",
+                "runner_compaction_event",
+                "runner_compaction_notice",
+            ] {
+                conn.execute(
+                    &format!("DELETE FROM {table} WHERE session=?1"),
+                    [&self.session],
+                )?;
+            }
+            write_scalar(conn, &self.session, &scalar)
+        })?;
+        cache.scalar = scalar;
+        cache.applied = None;
+        cache.pending = None;
+        cache.plan = None;
+        cache.decisions.clear();
+        cache.strips.clear();
+        cache.deferred.clear();
+        cache.lineage = None;
+        cache.tags_loaded = false;
+        cache.tags.clear();
+        cache.tag_edits.clear();
+        cache.index = Index::default();
+        cache.seen = 0;
+        Ok(())
+    }
+
     /// Host classification is unavailable at open. The first boundary reconstructs
     /// the tagged plan with one full batched read; later boundaries visit the suffix.
     pub fn open(store: Arc<SqliteStore>, session: &str) -> Result<Self, Error> {
@@ -369,7 +431,7 @@ impl Engine {
         self.store.with_conn_fenced(|conn| {
             match &outcome {
                 ViewDisposition::Apply if stage=>{conn.execute("INSERT OR IGNORE INTO runner_compaction_view VALUES (?1,?2,?3)",params![self.session,view.view_version.to_string(),json])?;conn.execute("INSERT INTO runner_compaction_pending VALUES (?1,?2) ON CONFLICT(session) DO UPDATE SET version=excluded.version",params![self.session,view.view_version.to_string()])?;scalar.pending=Some(view.view_version);conn.execute("DELETE FROM runner_compaction_view WHERE session=?1 AND version!=COALESCE(?2,'') AND version!=COALESCE(?3,'')",params![self.session,scalar.applied.map(|n|n.to_string()),scalar.pending.map(|n|n.to_string())])?;},
-                ViewDisposition::Discard=>discard(conn,&self.session,&mut scalar,view.view_version,revert_below)?,
+                ViewDisposition::Discard if view.lineage_id==lineage=>discard(conn,&self.session,&mut scalar,view.view_version,revert_below)?,
                 ViewDisposition::Refuse(reason)=>event(conn,&self.session,vec![Event::ViewRefused {view_version:view.view_version,reason:(*reason).into()}])?,_=>{}
             }
             if scalar!=cache.scalar {write_scalar(conn,&self.session,&scalar)?;}Ok(())
@@ -486,6 +548,11 @@ impl Engine {
         let mut pending = cache.pending.clone();
         let mut deferred = cache.deferred.clone();
         let retry = provider_change
+            || input.signed_policy == SignedPolicy::RefuseKept
+            || matches!(
+                input.signed_policy,
+                SignedPolicy::KeepCompletedDeferCurrent { at_ceiling: true }
+            )
             || deferred
                 .iter()
                 .all(|n| plan::entry_at(input.transcript, *n).is_none_or(|e| e.completed_turn));
@@ -557,7 +624,9 @@ impl Engine {
                         }
                     }
                     ViewDisposition::Discard => {
-                        pending_discard = Some(view.view_version);
+                        if view.lineage_id == input.lineage {
+                            pending_discard = Some(view.view_version);
+                        }
                         pending = None;
                         deferred.clear();
                     }
@@ -684,7 +753,7 @@ impl Engine {
         let render_ms = start.elapsed().as_secs_f64() * 1000.;
         self.store.with_conn_fenced(|conn| {
             if (invalid || applying) && marker_pending(conn,&self.session)? {return Ok(Err(Error::Invalid("publish pending marker notice before changing its view".into())));}
-            if invalid {discard(conn,&self.session,&mut scalar,cache.applied.as_ref().unwrap().view_version,input.revert_below)?;conn.execute("DELETE FROM runner_compaction_applied WHERE session=?1",[&self.session])?;}
+            if invalid {let view=cache.applied.as_ref().unwrap();if view.lineage_id==input.lineage {discard(conn,&self.session,&mut scalar,view.view_version,input.revert_below)?;}conn.execute("DELETE FROM runner_compaction_applied WHERE session=?1",[&self.session])?;}
             if let Some(version)=pending_discard {discard(conn,&self.session,&mut scalar,version,input.revert_below)?;}
             if applying {conn.execute("INSERT INTO runner_compaction_applied SELECT session,version FROM runner_compaction_pending WHERE session=?1 ON CONFLICT(session) DO UPDATE SET version=excluded.version",[&self.session])?;}
             if scalar.pending!=cache.scalar.pending {conn.execute("DELETE FROM runner_compaction_pending WHERE session=?1",[&self.session])?;}
@@ -920,6 +989,12 @@ fn refresh_tags(
     cache: &mut Cache,
     rendering_plan: bool,
 ) -> Result<(), Error> {
+    if !input.render_tags {
+        cache.tags.clear();
+        cache.tag_edits.clear();
+        cache.tags_loaded = false;
+        return Ok(());
+    }
     if !rendering_plan {
         return Ok(());
     }

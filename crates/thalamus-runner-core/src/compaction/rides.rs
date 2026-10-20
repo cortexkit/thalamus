@@ -78,6 +78,17 @@ impl Machine {
         clock: &impl Clock,
         cause: RideCause,
     ) -> Result<Action, &'static str> {
+        self.rewrite_with_budget(clock, cause, 10_000)
+    }
+    pub fn rewrite_with_budget(
+        &mut self,
+        clock: &impl Clock,
+        cause: RideCause,
+        budget_ms: u64,
+    ) -> Result<Action, &'static str> {
+        if budget_ms == 0 || budget_ms > 10_000 {
+            return Err("rewrite deadline out of range");
+        }
         match cause {
             RideCause::TtlExpired if self.sent_ttl_ms.is_none_or(|ttl| ttl == 0) => {
                 return Err("unknown host TTL")
@@ -85,8 +96,12 @@ impl Machine {
             RideCause::TtlExpired | RideCause::ModelChange | RideCause::SurfaceChange => {}
             _ => return Err("not a rewrite cause"),
         }
-        self.rewrite_deadline = Some(clock.now_ms().saturating_add(10_000));
-        Ok(Action::Ride(RideRequest::new(&self.session, cause, 10_000)))
+        self.rewrite_deadline = Some(clock.now_ms().saturating_add(budget_ms));
+        Ok(Action::Ride(RideRequest::new(
+            &self.session,
+            cause,
+            budget_ms,
+        )))
     }
     pub fn begin(
         &mut self,

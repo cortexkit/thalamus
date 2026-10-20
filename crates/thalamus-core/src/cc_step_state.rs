@@ -19,8 +19,11 @@ use cortexkit_store::{Migration, SqliteStore, StoreError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+#[path = "cc_step_state/source.rs"]
+mod source;
 #[path = "cc_step_state/store.rs"]
 mod store;
+pub use source::same_source;
 #[cfg(test)]
 #[path = "cc_step_state/tests.rs"]
 mod tests;

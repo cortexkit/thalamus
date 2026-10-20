@@ -35,6 +35,28 @@ pub struct CutJournal {
 }
 
 impl CutJournal {
+    /// Carry only the proof of a native host prefix into a recovery lineage. The
+    /// model view is not restored: callers still render Setup until a new view
+    /// applies. Both actors must contain the same immutable source snapshot.
+    pub fn copy_native_witness(
+        &self,
+        from: &LineageActor<'_>,
+        to: &LineageActor<'_>,
+    ) -> Result<(), String> {
+        if from.scope().project != to.scope().project
+            || from.scope().conversation_key != to.scope().conversation_key
+            || from.sources().map_err(|e| e.to_string())?
+                != to.sources().map_err(|e| e.to_string())?
+        {
+            return Err("native recovery source mismatch".into());
+        }
+        if let Some(record) = self.load(from)? {
+            contract::check_bytes(&record.reply.view, record.wire.as_bytes())?;
+            contract::check_bytes(&record.head_ref, record.head.as_bytes())?;
+            self.save(to, &record)?;
+        }
+        Ok(())
+    }
     pub fn from_shared(store: Arc<SqliteStore>) -> Result<Self, String> {
         let outcome = store
             .migrate(NAMESPACE, MIGRATIONS)
@@ -117,7 +139,7 @@ impl CutJournal {
                 .kept
                 .iter()
                 .zip(&observed[prefix_len..expected_len])
-                .all(|(m, bytes)| &m.ingest == bytes)
+                .all(|(m, bytes)| crate::mid::cc_step_state::same_source(&m.ingest, bytes))
         {
             return Ok((None, sources));
         }

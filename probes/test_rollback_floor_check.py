@@ -205,6 +205,32 @@ class RollbackFloorCheck(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertIn("runner_tags: store 1, not applied by staged (leftover", out)
 
+    def test_async_gateway_namespaces_preserve_564b907_rollback_floor(self) -> None:
+        deployed = {"mid": 4, "deferred_commands": 2, "descent_edges": 1}
+        additions = {
+            "cc_step_state": 7,
+            "runner_tags": 1,
+            "runner_compaction": 1,
+            "cc_async_compaction": 1,
+        }
+        staged = self.binary("async-gateway", {**deployed, **additions})
+        rollback = self.binary("gateway-564b907", deployed)
+        store = self.store(deployed)
+        code, out = self.run_probe("--staged", staged, "--rollback", rollback, "--store", store)
+        self.assertEqual(code, 0, out)
+        for namespace in additions:
+            self.assertIn(f"{namespace}: staged {additions[namespace]}, not in store (new chain", out)
+        with sqlite3.connect(store) as conn:
+            for namespace, top in additions.items():
+                for version in range(1, top + 1):
+                    conn.execute(
+                        "INSERT INTO cortexkit_schema_version VALUES (?, ?)", (namespace, version)
+                    )
+        code, out = self.run_probe("--staged", rollback, "--store", store)
+        self.assertEqual(code, 0, out)
+        for namespace in additions:
+            self.assertIn(f"{namespace}: store {additions[namespace]}, not applied by staged (leftover", out)
+
     def test_a_rollback_that_reaches_the_new_version_makes_it_safe(self) -> None:
         store = self.store(self.PRODUCTION)
         staged = self.binary("staged", {"mid": 5, "deferred_commands": 2, "descent_edges": 1})

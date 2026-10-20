@@ -5,6 +5,21 @@ use rusqlite::OptionalExtension;
 use super::*;
 
 impl StepLedger {
+    /// Read immutable source rows without acquiring the per-lineage async mutex.
+    /// A compaction.setup or compaction.ride handler may read while the sender
+    /// retains that mutex through upstream headers; taking it again would deadlock.
+    pub fn snapshot_sources(&self, scope: &Scope) -> Result<Vec<SourceMessage>, Error> {
+        self.lineage_sources(&scope.lineage_id())
+    }
+
+    /// Internal callers must establish session ownership before resolving a lineage ID.
+    pub fn lineage_sources(&self, lineage: &str) -> Result<Vec<SourceMessage>, Error> {
+        Ok(self.store.with_read(|conn| {
+            let mut query=conn.prepare("SELECT ordinal,mid,ingest,provenance FROM cc_step_source WHERE lineage_id=?1 ORDER BY ordinal")?;
+            let rows=query.query_map([lineage],row_source)?;
+            rows.collect()
+        })?)
+    }
     pub fn open(descriptor: &StorageDescriptor) -> Result<Self, Error> {
         Self::from_shared(Arc::new(cortexkit_store::open_sqlite(descriptor)?))
     }
@@ -122,6 +137,38 @@ impl StepLedger {
         conversation_key: &str,
         retained_provider_context: Option<ProviderContext>,
     ) -> Result<Scope, Error> {
+        self.fork_inner(from, conversation_key, retained_provider_context, None)
+    }
+
+    /// Recover under a generation floor supplied by the store's high-water clock.
+    /// The floor must exceed every generation allocated before the restore, not
+    /// merely those present in SQLite. Ordinary fork commits must report their
+    /// generation to that clock in the same transaction before this API is safe
+    /// to call after rollback. No clock or restore detection is implemented here.
+    pub fn fork_after_state_loss(
+        &self,
+        from: &Scope,
+        session: &str,
+        generation_floor: u64,
+    ) -> Result<Scope, Error> {
+        self.fork_inner(
+            from,
+            &from.conversation_key,
+            Some(ProviderContext {
+                session: session.into(),
+                descends_from: None,
+            }),
+            Some(generation_floor),
+        )
+    }
+
+    fn fork_inner(
+        &self,
+        from: &Scope,
+        conversation_key: &str,
+        retained_provider_context: Option<ProviderContext>,
+        generation_floor: Option<u64>,
+    ) -> Result<Scope, Error> {
         ProviderContexts::from_shared(Arc::clone(&self.store))?;
         self.store
             .with_conn_fenced(|conn| {
@@ -135,7 +182,7 @@ impl StepLedger {
                     let Some(fork) = head.fork.checked_add(1) else {
                         return Ok(Err(Refusal::ExhaustedOrdinal));
                     };
-                    fork
+                    fork.max(generation_floor.unwrap_or(0))
                 } else if let Some(existing) = load_head(conn, conversation_key)? {
                     return Ok(if existing.project == from.project {
                         Ok(Scope {
@@ -420,11 +467,24 @@ impl LineageActor<'_> {
     /// A turn can use one wall-clock time for its whole admitted batch. Replays
     /// preserve the first time, even when the caller presents a later timestamp.
     pub fn admit_at(&self, source: SourceMessage, admitted_at_ms: i64) -> Result<Admission, Error> {
+        self.admit_atomic(source, admitted_at_ms, |_, _, _| Ok(()))
+    }
+
+    /// Commit runner-owned side tables with source admission. Readers cannot see
+    /// a source before its tag metadata exists, even when they race a bus wake.
+    /// The callback must use this connection, never open a nested store transaction.
+    pub fn admit_atomic(
+        &self,
+        source: SourceMessage,
+        admitted_at_ms: i64,
+        metadata: impl FnOnce(&rusqlite::Connection, &SourceMessage, bool) -> rusqlite::Result<()>,
+    ) -> Result<Admission, Error> {
         self.tx(|tx, state| {
             if let Some(known) = source_by_mid(tx, &source.mid)? {
                 if known.ordinal != source.ordinal || known.ingest != source.ingest {
                     return Ok(Err(Refusal::IdentityMismatch));
                 }
+                metadata(tx.conn, &known, false)?;
                 return Ok(Ok(Admission {
                     source: known,
                     newly_admitted: false,
@@ -437,6 +497,7 @@ impl LineageActor<'_> {
                 return Ok(Err(Refusal::ExhaustedOrdinal));
             };
             insert_source_at(tx, &source, Some(admitted_at_ms))?;
+            metadata(tx.conn, &source, true)?;
             inherit_reused(tx, state, &source)?;
             state.next_ordinal = next;
             state.updated_at_ms = Some(admitted_at_ms);

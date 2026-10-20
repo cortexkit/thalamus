@@ -50,6 +50,9 @@ KNOWN_VERDICT_LATCHES = {
 # Slots that hold a live state rewritten on every transition, keyed by file and name
 # because the name alone ("control") says nothing about whether it latches.
 LIVE_STATES = {
+    ("crates/thalamus-module/src/async_compaction/bus/live.rs", "connection"): "renewable "
+    "credentialed NATS handle: renews before expiry, retries a failed renewal on the next "
+    "use and clears after a failed publish; not a cached provider-health verdict",
     ("crates/thalamus-harness-module/src/bridge.rs", "ui"): "per-launch UI session handle: "
     "replaced and closed on scoped rebind, revoked at launch end; not a health verdict",
     ("crates/thalamus-harness-module/src/bridge.rs", "ui_binding"): "admitted scope/project/harness "

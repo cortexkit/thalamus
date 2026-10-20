@@ -1970,11 +1970,15 @@ dependencies = [
 name = "thalamus-module"
 version = "0.1.0"
 dependencies = [
+ "async-nats",
  "async-trait",
+ "base64",
  "broca-ck",
  "broca-provider",
  "bytes",
  "cortexkit-anthropic-policy",
+ "cortexkit-bus-naming",
+ "cortexkit-bus-nats",
  "cortexkit-chatgpt-policy",
  "cortexkit-claustrum-client",
  "cortexkit-log",
@@ -1987,6 +1991,7 @@ dependencies = [
  "cortexkit-store-types",
  "cortexkit-test-support",
  "flate2",
+ "futures-util",
  "http-body-util",
  "hyper",
  "hyper-util",

@@ -74,6 +74,74 @@ fn refused<T>(result: Result<T, Error>, expected: Refusal) {
 }
 
 #[test]
+fn source_metadata_commits_atomically_and_snapshot_reads_do_not_take_the_actor() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(cortexkit_store::open_sqlite(&descriptor(&dir)).unwrap());
+    let ledger = StepLedger::from_shared(db.clone()).unwrap();
+    db.with_conn_fenced(|conn| {
+        conn.execute_batch("CREATE TABLE atomic_metadata(mid TEXT PRIMARY KEY)")
+    })
+    .unwrap();
+    let first = source(0, "first");
+    ledger
+        .with_actor(&scope(), |actor| {
+            actor.admit_atomic(first.clone(), 1000, |conn, source, new| {
+                assert!(new);
+                conn.execute("INSERT INTO atomic_metadata VALUES (?1)", [&source.mid])?;
+                Ok(())
+            })?;
+            assert_eq!(ledger.snapshot_sources(&scope())?, vec![first.clone()]);
+            Ok(())
+        })
+        .unwrap();
+    db.with_conn_fenced(|conn|conn.execute_batch("CREATE TRIGGER fail_atomic_metadata BEFORE UPDATE ON cc_step_lineage BEGIN SELECT RAISE(ABORT,'reject progress'); END;")).unwrap();
+    ledger
+        .with_actor(&scope(), |actor| {
+            let second = source(1, "second");
+            assert!(actor
+                .admit_atomic(second.clone(), 2000, |conn, source, _| {
+                    conn.execute("INSERT INTO atomic_metadata VALUES (?1)", [&source.mid])?;
+                    Ok(())
+                })
+                .is_err());
+            assert_eq!(ledger.snapshot_sources(&scope())?, vec![first]);
+            let count: u64 = db
+                .with_read(|conn| {
+                    conn.query_row("SELECT COUNT(*) FROM atomic_metadata", [], |r| r.get(0))
+                })
+                .unwrap();
+            assert_eq!(count, 1);
+            assert_eq!(actor.next_ordinal()?, 1);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn recovery_generation_floor_never_recreates_an_announced_lineage() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(cortexkit_store::open_sqlite(&descriptor(&dir)).unwrap());
+    let ledger = StepLedger::from_shared(db.clone()).unwrap();
+    let mut current = ledger.current_scope("/project", "session").unwrap();
+    let mut announced = vec![current.lineage_id()];
+    for _ in 0..20 {
+        current = ledger.fork(&current, "session", None).unwrap();
+        announced.push(current.lineage_id());
+    }
+    db.with_conn_fenced(|conn|conn.execute("UPDATE cc_step_head SET state_json=json_set(state_json,'$.fork',5) WHERE conversation_key='session'",[]).map(|_|())).unwrap();
+    let restored = ledger.current_scope("/project", "session").unwrap();
+    assert_eq!(restored.epoch, 5);
+    let recovered = ledger
+        .fork_after_state_loss(&restored, "native-session", 1000)
+        .unwrap();
+    assert_eq!(recovered.epoch, 1000);
+    assert!(!announced.contains(&recovered.lineage_id()));
+    let next = ledger.fork(&recovered, "session", None).unwrap();
+    assert_eq!(next.epoch, 1001);
+    assert!(!announced.contains(&next.lineage_id()));
+}
+
+#[test]
 fn admission_times_are_durable_write_once_and_update_only_for_new_sources() {
     let dir = tempfile::tempdir().unwrap();
     let descriptor = descriptor(&dir);

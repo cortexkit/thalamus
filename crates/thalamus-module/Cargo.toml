@@ -27,6 +27,11 @@ thalamus-runner-core = { path = "../thalamus-runner-core" }
 cortexkit-role-llm-runner = "=0.3.4"
 cortexkit-store = { workspace = true }
 rusqlite = { workspace = true }
+cortexkit-bus-naming = "=0.2.0"
+cortexkit-bus-nats = "=0.3.0"
+async-nats = "=0.50.0"
+futures-util = "0.3"
+base64 = "0.22"
 subc-protocol = { workspace = true }
 subc-transport = { workspace = true }
 subc-client-rs = { workspace = true }

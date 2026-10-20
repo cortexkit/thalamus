@@ -65,6 +65,7 @@ use thalamus_core::{
     MAX_REQUEST_SEQUENCE,
 };
 
+pub mod async_compaction;
 mod attach_check;
 mod cc_step_codec;
 mod cc_step_lane;
