@@ -36,6 +36,10 @@ pub struct OpenParams {
     /// The runner session this host serves.
     #[serde(skip)]
     pub runner_session_ref: Option<String>,
+    /// Create the native session with every tool denied. Never read from a request:
+    /// only the module's `llm-runner/v1` admission sets it, from `tools: []`.
+    #[serde(skip)]
+    pub no_tools: bool,
 }
 
 /// Immutable host instructions and native tool policy for a session.

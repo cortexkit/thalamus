@@ -181,8 +181,25 @@ impl Adapter for Runner {
         if host.harness != HarnessIdentity::Opencode {
             return Err(OpenSessionError::NotAdmitted);
         }
-        if !plan.arguments.is_empty() || !plan.permission_rules.is_empty() {
+        if !plan.arguments.is_empty() || plan.permission_rules.iter().any(|r| r.is_empty()) {
             return Err(OpenSessionError::InvalidLaunchPlan);
+        }
+        let mut body = json!({"title": "Managed conversation"});
+        if !plan.permission_rules.is_empty() {
+            // Each rule names a permission the session denies, for every pattern.
+            // OpenCode 1.18.35 takes a session's own rules at creation
+            // (`Session.CreateInput.permission`, packages/opencode/src/session/session.ts:260-270)
+            // and checks them after the agent's rules, the last matching rule winning
+            // (`Permission.disabled`, packages/opencode/src/permission/index.ts:204-214;
+            // `resolveTools`, packages/opencode/src/session/llm/request.ts:210-216). A
+            // deny here therefore hides the tool from every model request of the
+            // session, built-in, plugin and MCP tools alike. This adapter supplies the
+            // rules at session creation and never updates them afterward.
+            body["permission"] = plan
+                .permission_rules
+                .iter()
+                .map(|rule| json!({"permission": rule, "pattern": "*", "action": "deny"}))
+                .collect();
         }
         let row = self
             .inner
@@ -190,7 +207,7 @@ impl Adapter for Runner {
             .json(
                 "POST",
                 "/session",
-                Some(json!({"title": "Managed conversation"})),
+                Some(body),
                 self.inner.options.open_timeout,
             )
             .await

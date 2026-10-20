@@ -824,6 +824,13 @@ pub struct Steps(pub std::sync::Weak<Runner>);
 
 #[async_trait::async_trait]
 impl crate::bridge::shim::StepHook for Steps {
+    async fn run_limits(
+        &self,
+        session_ref: &str,
+    ) -> Result<crate::bridge::shim::StepLimits, &'static str> {
+        let runner = self.0.upgrade().ok_or("runner_gone")?;
+        runner.step_limits(session_ref).await
+    }
     async fn step(&self, session_ref: &str) -> Result<crate::bridge::shim::View, &'static str> {
         let runner = self.0.upgrade().ok_or("runner_gone")?;
         match runner.compaction_step(session_ref).await {

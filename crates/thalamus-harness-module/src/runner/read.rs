@@ -126,7 +126,9 @@ pub(super) fn outcome(rows: &[&Row], cancelled: bool) -> Option<(String, Option<
             Some(RunError::new("provider", message, name)),
         ));
     }
-    (last.finish.as_deref() == Some("stop")).then(|| ("completed".into(), None))
+    // OpenCode ends its loop on `length` as on `stop` (an answer cut at the output
+    // cap is still the run's answer), so both complete the run.
+    matches!(last.finish.as_deref(), Some("stop" | "length")).then(|| ("completed".into(), None))
 }
 
 #[derive(Serialize)]

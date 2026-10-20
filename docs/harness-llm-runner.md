@@ -94,6 +94,38 @@ gets `transient`.
 - **Restarts.** After a module restart, the next operation relaunches the session's host
   on the same native OpenCode session.
 
+## Run limits
+
+Three per-send members ride in the send's runner parameters, at the wire positions
+llm-runner 0.3.4 names for its `no_tools`, `max_output_tokens` and `max_steps` groups.
+The runner honours them on OpenCode 1. It does not declare those groups yet: the
+crate pinned here (0.3.2) does not name them.
+
+- **`tools: []`** is accepted only on the admitting send of a plan-less session. The
+  native session is created with a session permission that denies every tool
+  (`{permission: "*", pattern: "*", action: "deny"}`). OpenCode checks a session's own
+  rules after the agent's, the last matching rule winning, so the model is offered no
+  tool at all: built-in, plugin, plan-native and MCP tools alike. The rule is never
+  rewritten later. `tools` beside a plan, on any later send, or non-empty is refused
+  naming `tools`.
+- **`generation.max_output_tokens`** is frozen at admission. Each model step carries it
+  to the plugin, which sets OpenCode's `maxOutputTokens` in `chat.params` to the smaller
+  of the cap and the value OpenCode put there (the model's own maximum), so a request is
+  never asked for more than the model allows. A later send may repeat it or omit it.
+- **`stop_when.max_steps`** is frozen at admission and applies to every run. The step
+  that is the run's last allowed one is marked final: the plugin refuses each of its tool
+  calls in `tool.execute.before`, before the tool runs, with the never-executed result
+  `THALAMUS_TOOL_NOT_EXECUTED: max_steps`. When OpenCode moves on to the next step, the
+  runner ends the run `max_steps` in the same commit that records those calls as
+  `not_executed` (no dispatch, no `dispatched_to`), then aborts the host's run while
+  that step is held, and refuses it, so nothing is sent for it. A last step that answers
+  without tool calls completes the run as usual. A step that ends on `length` (the output
+  cap) also completes it.
+
+The step limits reach the plugin through the runner's step hook, which the module
+installs with its compaction service: if that service cannot open, the limits are not
+enforced.
+
 ## Plans
 
 A plan has the shape core's `PlanSpec` produces: `tool_items`, `system_text_items`,
@@ -122,7 +154,8 @@ Every refusal is an ERROR body `{code, message, detail?}` and writes nothing.
 |---|---|---|
 | `invalid_params` | A malformed or unknown member of a strict request (`session.read`, `session.head`, `run.result`, `run.status`, `session.baseline`, `session.adopt`, `session.retract`, `session.subscribe`) | `field` |
 | `invalid_params` | A malformed `delivery`, an entirely impossible landing list, or missing `send_id`; prompt/template mismatches name `template` | `field` |
-| `invalid_params` | A per-send member the runner cannot honour yet: `budget`, `stop_when`, `tool_choice`, `finalize_at_tool_calls`, `finalize_text`, `generation`, `keep_warm`, `cache`, `prompt_blocks`, `one_shot`, `auth`, `on_restart`, `structured_output`, `tools`, `context_management` | `field` |
+| `invalid_params` | A per-send member the runner cannot honour yet: `budget`, `tool_choice`, `finalize_at_tool_calls`, `finalize_text`, `keep_warm`, `cache`, `prompt_blocks`, `one_shot`, `auth`, `on_restart`, `structured_output`, `context_management` | `field` |
+| `invalid_params` | A non-empty `tools`; `tools` beside a plan or on any send after admission; a `generation` or `stop_when` member other than `max_output_tokens` / `max_steps`, or one that is not a positive integer; a later send whose `generation.max_output_tokens` or `stop_when.max_steps` differs from the frozen one (see Run limits) | `field` (for example `tools`, `generation.temperature`, `stop_when.max_steps`) |
 | `invalid_params` | `model`, `system`, `agent`, `permissions` or `disabled_builtins` on a later send that differs from the value frozen at admission, or a malformed one at admission | `field` |
 | `invalid_params` | `retention` that is zero, longer than the frozen value, sent to a session admitted without one, or above the maximum | `field`, plus `max_seconds` when it is above the maximum |
 | `invalid_params` | A plan's `compaction_item` or `composition.compaction` when the module runs no compaction service, or a malformed item | `field: "plan.compaction_item"` (or its member) |

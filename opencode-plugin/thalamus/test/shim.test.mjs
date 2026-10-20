@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createBridge } from "../bridge.mjs";
 import { canonical, digest, modelView } from "../shim/digest.mjs";
-import { createShim, HANDSHAKE, REFUSAL_REASON, STEP, SYSTEM } from "../shim/index.mjs";
+import { createShim, HANDSHAKE, NOT_EXECUTED, REFUSAL_REASON, STEP, SYSTEM } from "../shim/index.mjs";
 import { shimEnvelope, shimExchange } from "../shim/transport.mjs";
 import { STOCK_TITLE_PROMPT } from "../opencode-title.mjs";
 import { apply, compile } from "../shim/view.mjs";
@@ -28,6 +28,7 @@ async function shimModule(t, { maxBody = 1_048_576, other } = {}) {
   const sessions = new Map();
   const requests = [];
   const views = new Map();
+  const limits = new Map();
   const prefixes = new Map();
   let fault = null;
   const stateOf = (id) => {
@@ -64,11 +65,12 @@ async function shimModule(t, { maxBody = 1_048_576, other } = {}) {
     }
     const out = { ...reply, accepted: true, cursor: { ...state.cursor, view_version: view.version } };
     if (body.final) out.view = body.view_version === view.version ? { view_version: view.version } : { view_version: view.version, edits: view.edits };
+    if (body.final && limits.has(body.session_id)) out.limits = limits.get(body.session_id);
     return json(response, out);
   });
   t.after(() => service.close());
   return {
-    ...service, requests, sessions, views,
+    ...service, requests, sessions, views, limits,
     settings: { origin: service.url, token: "private-test-token" },
     steps: () => requests.filter((r) => r.path === STEP),
     handshakes: () => requests.filter((r) => r.path === HANDSHAKE),
@@ -793,6 +795,55 @@ test("runner title params do not consume an interleaved conversation pass", asyn
   shim.params(paramsOf(model, messages));
   shim.params({ sessionID: SESSION, model, agent: "title" });
   assert.throws(() => shim.params({ sessionID: SESSION, model, agent: "title" }), systemRefused);
+});
+
+test("runner output cap is the smaller of the session's cap and OpenCode's own limit", async (t) => {
+  const module = await shimModule(t);
+  const shim = createShim();
+  const model = systemModel();
+  const params = async (cap, own) => {
+    if (cap === undefined) module.limits.delete(SESSION);
+    else module.limits.set(SESSION, { max_output_tokens: cap });
+    const messages = systemMessages();
+    await shim.step(module.settings, SESSION, messages);
+    await shim.system(module.settings, { sessionID: SESSION, model }, { system: ["Host"] });
+    const output = { temperature: 0, maxOutputTokens: own, options: {} };
+    shim.params(paramsOf(model, messages), output);
+    return output.maxOutputTokens;
+  };
+  assert.equal(await params(300, 1024), 300, "the cap was not applied");
+  assert.equal(await params(5000, 1024), 1024, "the cap raised the model's own limit");
+  // A provider plugin may clear OpenCode's limit; the cap still holds.
+  assert.equal(await params(300, undefined), 300);
+  assert.equal(await params(undefined, 1024), 1024, "a session without a cap changed the limit");
+});
+
+test("runner final step refuses its tool calls with the never-executed result", async (t) => {
+  // The same server answers the v2 admission (runner-managed), the tool gate, and the
+  // shim routes.
+  const module = await shimModule(t, {
+    other: (request, response, body) => json(response, request.url === "/bridge/v2/observe"
+      ? { protocol_version: 2, request_id: body.request_id, accepted: true }
+      : { protocol_version: 2, request_id: body.request_id, decision: "allow", runner_managed: true }),
+  });
+  const b = createBridge({ env: envFor(module.url), report: () => {} });
+  const call = async () => b.hooks["tool.execute.before"]({ sessionID: SESSION, tool: "bash", callID: "call_1" }, { args: { command: "true" } });
+  const gates = () => module.requests.filter((r) => r.path === "/bridge/v2/hook").length;
+  await b.hooks["experimental.chat.messages.transform"]({}, { messages: history(["m1"]) });
+  await call();
+  assert.equal(gates(), 1, "a step without limits did not reach the module's tool gate");
+  module.limits.set(SESSION, { final_step: true });
+  await b.hooks["experimental.chat.messages.transform"]({}, { messages: history(["m1", "m2"]) });
+  // OpenCode calls tool.execute.before inside the tool's execute, before it runs: the
+  // refusal there is the call's never-executed result, and no gate request is made.
+  await assert.rejects(call(), { message: `${NOT_EXECUTED}: max_steps`, code: NOT_EXECUTED });
+  assert.equal(gates(), 1, "a blocked call still asked the module's tool gate");
+  // A later step without the flag lets tools run again.
+  module.limits.delete(SESSION);
+  await b.hooks["experimental.chat.messages.transform"]({}, { messages: history(["m1", "m2", "m3"]) });
+  await call();
+  assert.equal(gates(), 2);
+  await b.idle();
 });
 
 test("runner system request carries the model's context window and output limit", async (t) => {

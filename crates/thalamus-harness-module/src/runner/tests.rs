@@ -6,6 +6,8 @@ mod compaction_tests;
 mod crash_points;
 #[path = "../../tests/support/runner_fakes.rs"]
 mod fakes;
+#[path = "tests_run_limits.rs"]
+mod run_limits;
 #[path = "tests_steer.rs"]
 mod steer_races;
 #[path = "tests_tool_result.rs"]

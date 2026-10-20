@@ -191,6 +191,9 @@ pub struct OpenOptions<'a> {
     pub model_variant: Option<&'a str>,
     pub runner_session_ref: Option<&'a str>,
     pub native_tools: &'a [crate::native_tools::Selection],
+    /// Create the native session with every tool denied (an llm-runner `tools: []`
+    /// admission). Only OpenCode 1 supports it.
+    pub no_tools: bool,
 }
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -377,6 +380,7 @@ impl Manager {
             model_variant,
             runner_session_ref,
             native_tools: native_policy,
+            no_tools,
         } = options;
         if self.config.executable.as_os_str().is_empty() {
             return Err(Refusal::NoAdapter);
@@ -610,9 +614,11 @@ impl Manager {
                 id: HostId(name.clone()),
                 harness: HarnessIdentity::Opencode,
             };
+            // OpenCode 1 takes the session's permission rules at creation; each rule
+            // here is a permission name the session denies. `*` names every tool.
             let plan = LaunchPlan {
                 arguments: vec![],
-                permission_rules: vec![],
+                permission_rules: if no_tools { vec!["*".into()] } else { vec![] },
             };
             let opened = tokio::time::timeout_at(deadline, runner.0.open_session(&handle, &plan))
                 .await

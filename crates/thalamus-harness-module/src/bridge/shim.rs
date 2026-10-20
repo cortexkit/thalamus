@@ -106,11 +106,41 @@ pub trait ViewSource: Send + Sync {
     fn current(&self, session: &str) -> View;
 }
 
+/// Limits sent with a model-step reply: the output-token cap the plugin sets in
+/// `chat.params`, and whether the step is the run's last allowed one, whose tool calls
+/// the plugin blocks before they execute.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StepLimits {
+    pub max_output_tokens: Option<u64>,
+    pub final_step: bool,
+}
+
+impl StepLimits {
+    fn to_json(self) -> Option<Value> {
+        if self == Self::default() {
+            return None;
+        }
+        let mut limits = json!({});
+        if let Some(cap) = self.max_output_tokens {
+            limits["max_output_tokens"] = json!(cap);
+        }
+        if self.final_step {
+            limits["final_step"] = json!(true);
+        }
+        Some(limits)
+    }
+}
+
 /// The model-step boundary of a runner-managed session: the runner applies the newest
 /// acceptable view, may hold the step at the context ceiling, and returns the edits the
 /// shim applies. An `Err` names why the step must not be sent.
 #[async_trait::async_trait]
 pub trait StepHook: Send + Sync {
+    /// The run limits for the model step about to be sent, checked before the view. An
+    /// `Err` names why the step must not be sent (a run past its step limit).
+    async fn run_limits(&self, _session_ref: &str) -> Result<StepLimits, &'static str> {
+        Ok(StepLimits::default())
+    }
     async fn step(&self, session_ref: &str) -> Result<View, &'static str>;
     /// The model's context window and output limit, as OpenCode's system hook saw them.
     fn limits(&self, session_ref: &str, window: Option<u64>, output: Option<u64>);
@@ -513,12 +543,20 @@ pub(super) async fn exchange(
             let Ok(Ok(ingested)) = ingested else {
                 return unavailable();
             };
+            let mut limits = StepLimits::default();
             let step = match (shim.steps(), session_ref.as_deref()) {
                 (Some(steps), Some(session_ref)) if last => {
                     if matches!(ingested, Ingested::Mismatch(_)) {
                         None
                     } else {
-                        match steps.step(session_ref).await {
+                        let stepped = match steps.run_limits(session_ref).await {
+                            Ok(found) => {
+                                limits = found;
+                                steps.step(session_ref).await
+                            }
+                            Err(reason) => Err(reason),
+                        };
+                        match stepped {
                             Ok(view) => Some(view),
                             Err(reason) => {
                                 return response(
@@ -548,6 +586,9 @@ pub(super) async fn exchange(
                         } else {
                             json!({"view_version":version,"edits":edits.as_slice()})
                         };
+                        if let Some(limits) = limits.to_json() {
+                            reply["limits"] = limits;
+                        }
                     }
                 }
             }

@@ -23,6 +23,10 @@ export const PAGE_RESERVE_BYTES = 4096;
 // Every shim refusal carries this one reason; the cause stays in `detail`.
 export const REFUSAL_REASON = "runner_view_unavailable";
 const MARKER = "THALAMUS_MODEL_SEND_REFUSED";
+// The error text of a tool call blocked before execution because the run reached its
+// step limit: the call's never-executed result. The module's runner reads it back from
+// the host's tool part (NOT_EXECUTED in crates/thalamus-harness-module/src/runner/run_params.rs).
+export const NOT_EXECUTED = "THALAMUS_TOOL_NOT_EXECUTED";
 const NO_BASE = Object.freeze({ last_mid: null, last_digest: null });
 const DIGEST = /^[0-9a-f]{64}$/;
 // The model's context window and output limit as OpenCode resolved them, for the
@@ -121,6 +125,17 @@ function systemTracker() {
 export function complete(message) {
   const info = message?.info;
   return info?.role === "user" || typeof info?.time?.completed === "number" || (info?.error !== undefined && info?.error !== null);
+}
+
+// The run limits a step reply carries: the output cap for this step's model request,
+// and whether this is the run's last allowed step. Absent means no limits.
+function runLimitsOf(value) {
+  if (value === undefined) return null;
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw failure("invalid_reply");
+  const { max_output_tokens: cap, final_step: last } = value;
+  if (cap !== undefined && (!Number.isSafeInteger(cap) || cap <= 0)) throw failure("invalid_reply");
+  if (last !== undefined && last !== true) throw failure("invalid_reply");
+  return { maxOutputTokens: cap, finalStep: last === true };
 }
 
 function cursorOf(value) {
@@ -288,15 +303,18 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
         }
         const view = reply.view;
         if (!view || typeof view !== "object" || !Number.isSafeInteger(view.view_version)) throw failure("invalid_reply");
+        const limits = runLimitsOf(reply.limits);
         if (Object.hasOwn(view, "edits")) state.view = compile(view.view_version, view.edits);
         else if (state.view?.version !== view.view_version) throw failure("invalid_reply");
         apply(messages, state.view);
+        state.limits = limits;
         return;
       }
     } catch (cause) {
       // Forget the cursor: after any failure, the session's next model step starts
       // with a handshake instead of trusting the cursor this plugin last saw.
       state.cursor = null;
+      state.limits = null;
       // Without a fresh reply nothing may be sent: not the host's raw array, and
       // not an earlier view, since only the module can tag the new parts.
       throw refuse(cause);
@@ -312,11 +330,27 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
       if (!request?.manage) return;
       await compose(settings, input.sessionID, request);
     },
-    params(input) {
+    params(input, output) {
       if (material.consumeTitle(input)) return;
       const request = material.request(input);
       if (!request?.managed || request.system.length !== 1 ||
           !composed.has(request.system) || request.system[0] !== composed.get(request.system)) throw systemRefusal();
+      // The session's output cap, never above what OpenCode itself set (the model's
+      // own maximum), so a model with a lower maximum is never asked for more.
+      const cap = sessions.get(input?.sessionID)?.limits?.maxOutputTokens;
+      if (cap !== undefined && output && typeof output === "object") {
+        const own = output.maxOutputTokens;
+        output.maxOutputTokens = Number.isSafeInteger(own) && own > 0 ? Math.min(cap, own) : cap;
+      }
+    },
+    // A tool call of the run's last allowed step: refused before it executes, with
+    // the never-executed result, so the run ends `max_steps` with nothing dispatched.
+    toolRefusal(sessionID) {
+      if (sessions.get(sessionID)?.limits?.finalStep !== true) return null;
+      const error = new Error(`${NOT_EXECUTED}: max_steps`);
+      error.code = NOT_EXECUTED;
+      error.reason = "max_steps";
+      return error;
     },
     // Rewrites `messages` (the host's array) in place for this model step, or throws
     // the model-send refusal.
@@ -325,7 +359,7 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
       material.claim(sessionID, taken, messages);
       let state = sessions.get(sessionID);
       if (!state) {
-        state = { cursor: null, maxBody: 0, view: null, tail: Promise.resolve() };
+        state = { cursor: null, maxBody: 0, view: null, limits: null, tail: Promise.resolve() };
         sessions.set(sessionID, state);
       }
       const result = state.tail.then(async () => {

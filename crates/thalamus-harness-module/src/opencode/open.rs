@@ -112,6 +112,7 @@ impl Manager {
                     native_tools: &params.native_tools,
                     model_variant: params.model_variant.as_deref(),
                     runner_session_ref: params.runner_session_ref.as_deref(),
+                    no_tools: params.no_tools,
                 },
                 stamp,
             )

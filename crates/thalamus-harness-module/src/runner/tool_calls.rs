@@ -29,12 +29,24 @@ fn dispatched_to(part: &Value, registrations: &[Registration]) -> Option<String>
 
 /// Whether OpenCode handed the part's call to its tool. A `pending` part is still
 /// being written by the model (its input may still change); `running`, `completed`
-/// and `error` parts were dispatched.
+/// and `error` parts were dispatched, except a call blocked at the run's step limit,
+/// which never reached its tool.
 fn dispatched(part: &Value) -> bool {
     matches!(
         part["state"]["status"].as_str(),
         Some("running" | "completed" | "error")
-    )
+    ) && !never_executed(part)
+}
+
+/// Whether the part carries the never-executed result the plugin gives a call it
+/// blocked before execution because the run had reached its step limit
+/// ([`super::run_params::NOT_EXECUTED`]). OpenCode stores a blocked call as an `error`
+/// part whose error text is the plugin's refusal; the call never reached its tool.
+fn never_executed(part: &Value) -> bool {
+    part["state"]["status"] == "error"
+        && part["state"]["error"]
+            .as_str()
+            .is_some_and(|e| e.contains(super::run_params::NOT_EXECUTED))
 }
 
 fn call(part: &Value, outcome: &str, ordinal: u64) -> RunToolCall {
@@ -58,6 +70,7 @@ pub(super) fn calls(
         .map(|part| {
             let state = &part["state"];
             let (outcome, result) = match state["status"].as_str() {
+                _ if never_executed(part) => (outcomes::NOT_EXECUTED, state.get("error")),
                 Some("completed") => ("succeeded", state.get("output")),
                 Some("error") => ("failed", state.get("error")),
                 // OpenCode does not expose a durable dispatch intent. An unfinished

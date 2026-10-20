@@ -37,6 +37,10 @@ pub struct Launch {
     /// The manager's open idempotency key: a retried launch after a crash replays the
     /// recorded open instead of starting a second host.
     pub open_id: uuid::Uuid,
+    /// The admitting send named `tools: []`: the native session is created with every
+    /// tool denied, so the model is offered none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_tools: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -127,6 +131,7 @@ fn open_params(launch: &Launch) -> OpenParams {
         },
         model_variant: launch.variant.clone(),
         runner_session_ref: Some(launch.session_ref.clone()),
+        no_tools: launch.no_tools,
     }
 }
 
@@ -221,10 +226,18 @@ mod tests {
             scope: None,
             native_id: None,
             open_id: uuid::Uuid::new_v4(),
+            no_tools: false,
         };
         let params = open_params(&launch);
         assert_eq!(params.bootstrap.system, None);
         assert_eq!(params.runner_session_ref.as_deref(), Some("runner-binding"));
+        assert!(!params.no_tools);
+        // `tools: []` at admission reaches the open as a session with every tool denied.
+        let params = open_params(&Launch {
+            no_tools: true,
+            ..launch.clone()
+        });
+        assert!(params.no_tools);
         assert_eq!(launch.bootstrap.system.as_deref(), Some("Plan text"));
     }
 }

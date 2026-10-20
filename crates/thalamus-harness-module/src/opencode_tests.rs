@@ -1114,6 +1114,7 @@ async fn open_managed_with(
         bootstrap: Default::default(),
         model_variant: None,
         runner_session_ref: None,
+        no_tools: false,
     };
     manager.open_managed("caller", &params, None).await.unwrap()
 }

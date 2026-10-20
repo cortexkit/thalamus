@@ -10795,3 +10795,106 @@ target = "--lib"
 expect_red = ["ledger::tests::handed_over_delivery_withdrawn_by_interrupt_is_not_sent", "ledger::tests::outcome_unknown_moves_to_not_sent_only_when_the_host_exited_before_landing", "ledger::tests::provider_delivery_keeps_its_own_id_and_reports_every_revision", "ledger::tests::receipt_changes_reach_the_listener_in_commit_order_and_write_no_callback_rows", "ledger::tests::unknown_resolves_to_host_history_once_and_reports_the_correction_in_order"]
 timeout_s = 600
 build_timeout_s = 1800
+
+[[control]]
+id = "llm-runner-no-tools-session-created-with-every-tool-denied"
+guards = "An OpenCode 1 session admitted with tools: [] is created with a session permission denying every tool, so the model is offered none."
+file = "crates/thalamus-harness-opencode/src/runner/adapter.rs"
+old = """        if !plan.permission_rules.is_empty() {"""
+new = """        if false { // NON-VACUITY BREAK"""
+test_file = "crates/thalamus-harness-opencode/src/runner/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-opencode"
+target = "--lib"
+expect_red = ["runner::tests::launch_permission_rules_deny_each_named_permission_at_session_creation"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "llm-runner-no-tools-refused-beside-a-plan"
+guards = "tools: [] beside a plan is refused naming tools, and nothing is written or launched."
+file = "crates/thalamus-harness-module/src/runner/send.rs"
+old = """        if limits.no_tools && plan.is_some() {"""
+new = """        if false { // NON-VACUITY BREAK"""
+test_file = "crates/thalamus-harness-module/src/runner/tests_run_limits.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::run_limits::no_tools_is_admission_only_and_never_beside_a_plan"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "llm-runner-tools-refused-on-a-later-send"
+guards = "A send to an admitted session that names tools is refused naming tools, whatever it holds."
+file = "crates/thalamus-harness-module/src/runner/run_params.rs"
+old = """    if object.contains_key("tools") {"""
+new = """    if false { // NON-VACUITY BREAK"""
+test_file = "crates/thalamus-harness-module/src/runner/tests_run_limits.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::run_limits::no_tools_is_admission_only_and_never_beside_a_plan", "runner::run_params::tests::a_later_send_repeats_the_frozen_limits_or_omits_them_and_never_names_tools"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "llm-runner-output-cap-is-the-minimum"
+guards = "The plugin sets a step's output cap to the smaller of the session's cap and OpenCode's own limit, never above the model's maximum."
+file = "opencode-plugin/thalamus/shim/index.mjs"
+old = """        output.maxOutputTokens = Number.isSafeInteger(own) && own > 0 ? Math.min(cap, own) : cap;"""
+new = """        output.maxOutputTokens = cap; // NON-VACUITY BREAK"""
+test_file = "opencode-plugin/thalamus/test/shim.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/shim.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["runner output cap is the smaller of the session's cap and OpenCode's own limit"]
+expect_message = "the cap raised the model's own limit"
+timeout_s = 60
+
+[[control]]
+id = "llm-runner-final-step-blocks-tool-calls"
+guards = "A tool call of the run's last allowed step is refused before it executes with the never-executed result, and never reaches the tool gate."
+file = "opencode-plugin/thalamus/shim/index.mjs"
+old = """      if (sessions.get(sessionID)?.limits?.finalStep !== true) return null;"""
+new = """      return null; // NON-VACUITY BREAK"""
+test_file = "opencode-plugin/thalamus/test/shim.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/shim.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["runner final step refuses its tool calls with the never-executed result"]
+expect_message = "Missing expected rejection"
+timeout_s = 60
+
+[[control]]
+id = "llm-runner-max-steps-ends-the-run"
+guards = "A run whose last allowed step asked for more ends max_steps, and the step past the limit is refused with the host run aborted."
+file = "crates/thalamus-harness-module/src/runner/run_params.rs"
+old = """    steps >= max"""
+new = """    steps > max // NON-VACUITY BREAK"""
+test_file = "crates/thalamus-harness-module/src/runner/tests_run_limits.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::run_limits::max_steps_ends_the_run_at_the_step_past_its_limit_with_the_calls_never_executed"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "llm-runner-max-steps-calls-not-executed"
+guards = "A call the plugin blocked at the step limit is listed not_executed with no dispatch, never failed."
+file = "crates/thalamus-harness-module/src/runner/tool_calls.rs"
+old = """                _ if never_executed(part) => (outcomes::NOT_EXECUTED, state.get("error")),"""
+new = """                // NON-VACUITY BREAK: blocked calls read as failed"""
+test_file = "crates/thalamus-harness-module/src/runner/tests_run_limits.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::run_limits::max_steps_ends_the_run_at_the_step_past_its_limit_with_the_calls_never_executed"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800

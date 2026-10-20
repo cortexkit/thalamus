@@ -483,9 +483,17 @@ struct ScriptedSteps {
     delay: Mutex<Option<std::time::Duration>>,
     calls: Mutex<Vec<String>>,
     limits: Mutex<Vec<Limits>>,
+    /// The run limits the next steps answer; the default (none) when unset.
+    run_limits: Mutex<Option<Result<StepLimits, &'static str>>>,
 }
 #[async_trait::async_trait]
 impl StepHook for ScriptedSteps {
+    async fn run_limits(&self, _: &str) -> Result<StepLimits, &'static str> {
+        self.run_limits
+            .lock()
+            .unwrap()
+            .unwrap_or(Ok(StepLimits::default()))
+    }
     async fn step(&self, session_ref: &str) -> Result<View, &'static str> {
         self.calls.lock().unwrap().push(session_ref.to_owned());
         let delay = *self.delay.lock().unwrap();
@@ -552,6 +560,68 @@ async fn runner_step_hook_renders_the_final_page_and_its_refusal_blocks_the_send
     assert_eq!(
         steps.limits.lock().unwrap().as_slice(),
         [("runner-ref".to_owned(), Some(200_000), None)]
+    );
+}
+
+#[tokio::test]
+async fn a_step_reply_carries_the_run_limits_and_a_step_past_the_limit_is_refused_unsent() {
+    let (bridge, launch, _) = managed("shim-run-limits").await;
+    launch.set_runner_session(Some("runner-ref"));
+    let steps = Arc::new(ScriptedSteps::default());
+    bridge.set_step_hook(steps.clone());
+    *steps.answer.lock().unwrap() = Some(Ok((0, Arc::new(vec![]))));
+    post(&bridge.url, &launch.token, HANDSHAKE, envelope(SESSION)).await;
+    // No limits: the reply names none.
+    let (_, reply) = post(
+        &bridge.url,
+        &launch.token,
+        STEP,
+        step(none(), true, vec![message("m1")], Value::Null),
+    )
+    .await;
+    assert!(reply.get("limits").is_none(), "{reply}");
+    *steps.run_limits.lock().unwrap() = Some(Ok(StepLimits {
+        max_output_tokens: Some(300),
+        final_step: true,
+    }));
+    let (status, reply) = post(
+        &bridge.url,
+        &launch.token,
+        STEP,
+        step(
+            after(&reply["cursor"]),
+            false,
+            vec![message("m2")],
+            json!(0),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        reply["limits"],
+        json!({"max_output_tokens": 300, "final_step": true})
+    );
+    // A step past the run's limit is refused before the view is built, by reason.
+    *steps.run_limits.lock().unwrap() = Some(Err("max_steps"));
+    let before = steps.calls.lock().unwrap().len();
+    let (status, refused) = post(
+        &bridge.url,
+        &launch.token,
+        STEP,
+        step(
+            after(&reply["cursor"]),
+            false,
+            vec![message("m3")],
+            json!(0),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(refused["reason"], "max_steps");
+    assert_eq!(
+        steps.calls.lock().unwrap().len(),
+        before,
+        "the view was built"
     );
 }
 

@@ -1,0 +1,158 @@
+//! The per-send run limits on OpenCode 1: `tools: []` only at a plan-less admission,
+//! `generation.max_output_tokens` frozen and carried to every model step, and
+//! `stop_when.max_steps` ending the run `max_steps` at the step past its limit, with that
+//! limit's tool calls sealed never-executed.
+use super::*;
+
+fn limited(prompt: &str, send_id: &str) -> Value {
+    let mut params = send(prompt, send_id);
+    params["tools"] = json!([]);
+    params["generation"] = json!({"max_output_tokens": 300});
+    params["stop_when"] = json!({"max_steps": 1});
+    params
+}
+
+/// An OpenCode assistant row for one model step that answered `parent` with a tool call
+/// the plugin blocked before execution, as OpenCode stores it.
+fn blocked_step(id: &str, parent: &Value) -> String {
+    json!({"info": {"id": id, "role": "assistant", "parentID": parent, "finish": "tool-calls", "time": {"created": 5, "completed": 6}},
+        "parts": [{"id": format!("{id}-tool"), "type": "tool", "callID": "call_1", "tool": "bash",
+            "state": {"status": "error", "input": {"command": "printf PROBE_TOOL"}, "error": "THALAMUS_TOOL_NOT_EXECUTED: max_steps", "time": {"start": 5, "end": 6}}}]})
+    .to_string()
+}
+
+fn user_row(f: &Fixture) -> Value {
+    f.host
+        .session(|s| serde_json::from_str::<Value>(&s.rows[0]).unwrap()["info"]["id"].clone())
+}
+
+#[tokio::test]
+async fn no_tools_is_admission_only_and_never_beside_a_plan() {
+    let f = fixture();
+    // A non-empty list is not a tool policy this runner honours.
+    let mut params = send("hello", "listed");
+    params["tools"] = json!([{"name": "read"}]);
+    let refused = f.call(&owner(), "session.send", params).await.unwrap_err();
+    assert_eq!(refused.detail, Some(json!({"field": "tools"})));
+    // A plan freezes its own tools; "no tools" beside it is refused and writes nothing.
+    let mut params = send("hello", "planned");
+    params["plan"] = worker_plan();
+    params["tools"] = json!([]);
+    let refused = f.call(&owner(), "session.send", params).await.unwrap_err();
+    assert_eq!(refused.detail, Some(json!({"field": "tools"})));
+    assert_eq!(f.sessions_written(), 0);
+    assert!(f.host.launches.lock().unwrap().is_empty());
+
+    // A plan-less admission with `tools: []` launches its host with every tool denied.
+    f.call(&owner(), "session.send", limited("hello", "first"))
+        .await
+        .unwrap();
+    assert!(f.host.launches.lock().unwrap()[0].no_tools);
+    let id = f.host.only();
+    f.host.answer(&id, "done", None);
+
+    // Any later send naming `tools` is refused by name, even `[]`; without it, it lands.
+    let written = f.sessions_written();
+    let mut later = send("again", "later");
+    later["tools"] = json!([]);
+    let refused = f.call(&owner(), "session.send", later).await.unwrap_err();
+    assert_eq!(refused.detail, Some(json!({"field": "tools"})));
+    assert_eq!(f.sessions_written(), written);
+    // The frozen cap may be repeated, not changed.
+    let mut changed = send("again", "later");
+    changed["generation"] = json!({"max_output_tokens": 301});
+    let refused = f.call(&owner(), "session.send", changed).await.unwrap_err();
+    assert_eq!(
+        refused.detail,
+        Some(json!({"field": "generation.max_output_tokens"}))
+    );
+    let mut repeated = send("again", "later");
+    repeated["generation"] = json!({"max_output_tokens": 300});
+    f.call(&owner(), "session.send", repeated).await.unwrap();
+}
+
+#[tokio::test]
+async fn max_steps_ends_the_run_at_the_step_past_its_limit_with_the_calls_never_executed() {
+    let f = fixture();
+    let reply = f
+        .call(&owner(), "session.send", limited("hello", "first"))
+        .await
+        .unwrap();
+    let run_id = reply["run_id"].as_str().unwrap().to_owned();
+    let session_ref = owner().session_ref().unwrap();
+    // The first step is the run's last allowed one: it carries the cap and the flag that
+    // blocks its tool calls.
+    assert_eq!(
+        f.runner.step_limits(&session_ref).await,
+        Ok(crate::bridge::shim::StepLimits {
+            max_output_tokens: Some(300),
+            final_step: true
+        })
+    );
+    // The model asked for a tool anyway; the plugin refused it before execution and
+    // OpenCode moved on to a second step, which reaches the runner held.
+    let parent = user_row(&f);
+    f.host.push_raw(&blocked_step("msg_step1", &parent));
+    assert_eq!(
+        f.runner.step_limits(&session_ref).await,
+        Err("max_steps"),
+        "the step past the limit was not refused"
+    );
+    assert_eq!(
+        f.host.session(|s| s.interrupts),
+        1,
+        "the host run was not aborted"
+    );
+    let status = f
+        .call(&owner(), "run.status", json!({"run_id": run_id}))
+        .await
+        .unwrap();
+    assert_eq!(status["state"], "max_steps", "{status}");
+    let calls = f
+        .call(&owner(), "run.tool_calls", json!({"run_id": run_id}))
+        .await
+        .unwrap();
+    assert_eq!(calls["calls"][0]["outcome"], "not_executed", "{calls}");
+    assert!(calls["calls"][0].get("dispatched_to").is_none(), "{calls}");
+    // The aborted step OpenCode records afterwards never reopens or changes the run.
+    assert_eq!(f.runner.step_limits(&session_ref).await, Err("max_steps"));
+    let status = f
+        .call(&owner(), "run.status", json!({"run_id": run_id}))
+        .await
+        .unwrap();
+    assert_eq!(status["state"], "max_steps", "{status}");
+}
+
+#[tokio::test]
+async fn a_run_inside_its_step_limit_keeps_going_and_one_that_answers_completes() {
+    let f = fixture();
+    let mut params = limited("hello", "first");
+    params["stop_when"] = json!({"max_steps": 2});
+    let reply = f.call(&owner(), "session.send", params).await.unwrap();
+    let run_id = reply["run_id"].as_str().unwrap().to_owned();
+    let session_ref = owner().session_ref().unwrap();
+    let first = f.runner.step_limits(&session_ref).await.unwrap();
+    assert!(
+        !first.final_step,
+        "the first of two steps blocked its tools"
+    );
+    // A first step that called a tool which ran: the second is the last allowed.
+    let parent = user_row(&f);
+    f.host.push_raw(
+        &json!({"info": {"id": "msg_step1", "role": "assistant", "parentID": parent, "finish": "tool-calls", "time": {"created": 5, "completed": 6}},
+            "parts": [{"id": "p1", "type": "tool", "callID": "call_1", "tool": "read", "state": {"status": "completed", "input": {}, "output": "ok", "time": {"start": 5, "end": 6}}}]})
+        .to_string(),
+    );
+    assert!(f.runner.step_limits(&session_ref).await.unwrap().final_step);
+    let status = f
+        .call(&owner(), "run.status", json!({"run_id": run_id}))
+        .await
+        .unwrap();
+    assert_eq!(status["state"], "active", "{status}");
+    // The last step answers in full: the run completes, not `max_steps`.
+    let id = f.host.only();
+    f.host.answer(&id, "done", None);
+    let status = settle(&f.runner, &owner(), &json!(run_id), 5).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    assert_eq!(f.host.session(|s| s.interrupts), 0);
+}

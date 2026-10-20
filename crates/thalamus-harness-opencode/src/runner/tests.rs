@@ -13,6 +13,8 @@ struct MockState {
     fixed_created: Option<u64>,
     rows: BTreeMap<String, Value>,
     writes: Vec<(String, Value)>,
+    /// The body of every `POST /session`.
+    opened: Vec<Value>,
     busy: bool,
     write_mode: u8,
     exact_reads: usize,
@@ -145,6 +147,7 @@ async fn serve(
     let response = match (method.as_str(), path.as_str()) {
         ("POST", "/session") => {
             assert_eq!(body["title"], "Managed conversation");
+            s.opened.push(body.clone());
             reply(200, json!({"id": "ses_mock"}))
         }
         ("GET", "/session/ses_mock") => reply(200, json!({"id": "ses_mock"})),
@@ -470,6 +473,47 @@ impl Fixture {
             .await
             .unwrap();
     }
+}
+
+#[tokio::test]
+async fn launch_permission_rules_deny_each_named_permission_at_session_creation() {
+    let f = Fixture::new().await;
+    // The fixture's own open names no rules: the session is created with OpenCode's
+    // own permissions.
+    assert!(f.mock.state.lock().unwrap().opened[0]
+        .get("permission")
+        .is_none());
+    let host = HostHandle {
+        id: HostId("private".into()),
+        harness: HarnessIdentity::Opencode,
+    };
+    f.runner
+        .open_session(
+            &host,
+            &LaunchPlan {
+                arguments: vec![],
+                permission_rules: vec!["*".into()],
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        f.mock.state.lock().unwrap().opened[1]["permission"],
+        json!([{"permission": "*", "pattern": "*", "action": "deny"}])
+    );
+    // An empty rule names nothing and is refused before any request.
+    let refused = f
+        .runner
+        .open_session(
+            &host,
+            &LaunchPlan {
+                arguments: vec![],
+                permission_rules: vec![String::new()],
+            },
+        )
+        .await;
+    assert!(matches!(refused, Err(OpenSessionError::InvalidLaunchPlan)));
+    assert_eq!(f.mock.state.lock().unwrap().opened.len(), 2);
 }
 
 #[tokio::test]

@@ -21,14 +21,13 @@ use thalamus_harness::{
 
 /// Per-send members this runner cannot honour yet. Each is refused
 /// `invalid_params` naming it, before anything is written, so the owner strips it by
-/// capability rather than have it silently ignored.
+/// capability rather than have it silently ignored. `tools`, `generation` and
+/// `stop_when` are decoded by [`super::run_params`] instead.
 pub(crate) const REFUSED_FIELDS: &[&str] = &[
     "budget",
-    "stop_when",
     "tool_choice",
     "finalize_at_tool_calls",
     "finalize_text",
-    "generation",
     "keep_warm",
     "cache",
     "prompt_blocks",
@@ -36,7 +35,6 @@ pub(crate) const REFUSED_FIELDS: &[&str] = &[
     "auth",
     "on_restart",
     "structured_output",
-    "tools",
     "context_management",
 ];
 /// Members frozen at admission that a later send must repeat exactly or omit.
@@ -338,6 +336,7 @@ impl Runner {
         if let Some(name) = REFUSED_FIELDS.iter().find(|f| object.contains_key(**f)) {
             return Err(Refusal::invalid(*name));
         }
+        super::run_params::parse(&object)?;
         if let Some(session) = record.as_ref().filter(|s| s.expired_at.is_none()) {
             if let Some(host) = &session.host {
                 let ceiling = match self.host.context_ceiling(&session.key, &host.id).await {
@@ -446,6 +445,11 @@ impl Runner {
         let lineage_no = previous.as_ref().map_or(1, |p| p.lineage_no + 1);
         let mut compaction_item = None;
         let mut render_tags = false;
+        let limits = super::run_params::parse(&object)?;
+        if limits.no_tools && plan.is_some() {
+            // A plan's tools are frozen at admission; "no tools" cannot sit beside them.
+            return Err(Refusal::invalid("tools"));
+        }
         let (admitted, plan_identity) = match &plan {
             None => (None, None),
             Some(plan) => {
@@ -500,6 +504,7 @@ impl Runner {
             scope,
             native_id: None,
             open_id: launch_id(session_ref, lineage_no, 0),
+            no_tools: limits.no_tools,
         };
         let offered = admitted
             .as_ref()
@@ -554,7 +559,7 @@ impl Runner {
                 .expect("admission requires an attested caller"),
             scope_owner: binding.stamp.as_ref().map(|s| s.owner.clone()),
         };
-        let frozen: Map<String, Value> = FROZEN_FIELDS
+        let mut frozen: Map<String, Value> = FROZEN_FIELDS
             .iter()
             .filter_map(|f| {
                 object
@@ -563,6 +568,7 @@ impl Runner {
                     .map(|v| ((*f).to_owned(), v.clone()))
             })
             .collect();
+        frozen.extend(super::run_params::frozen(&limits));
         let lineage = format!(
             "lin_{}",
             short(&format!(
@@ -656,6 +662,7 @@ impl Runner {
                 }
             }
         }
+        super::run_params::check_follow(&object, &session.frozen)?;
         if let Some(seconds) = retention {
             let limits = Retention::new(RETENTION_MAX_SECONDS, RETENTION_DELETE_WITHIN_MS);
             let check = cortexkit_role_llm_runner::send::SendRequest::new(&prompt, &send_id)

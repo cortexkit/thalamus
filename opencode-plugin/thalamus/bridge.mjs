@@ -182,8 +182,8 @@ export function createBridge({ env = process.env, now = () => performance.now(),
       startAdmission(input?.sessionID);
       observe("chat.message", input?.sessionID, { input, output });
     },
-    async "chat.params"(input) {
-      if (sessions.get(input?.sessionID)?.runnerManaged) return shim.params(input);
+    async "chat.params"(input, output) {
+      if (sessions.get(input?.sessionID)?.runnerManaged) return shim.params(input, output);
     },
     "experimental.chat.system.transform"(input, output) {
       const state = sessions.get(input?.sessionID);
@@ -205,6 +205,12 @@ export function createBridge({ env = process.env, now = () => performance.now(),
       });
     },
     "tool.execute.before"(input, output) {
+      // OpenCode 1.18.35 calls this hook inside every tool's execute, before the tool
+      // runs: built-in and plugin tools (session/tools.ts:106), MCP resource tools
+      // (:175, :258, :338) and MCP tools (:402). Throwing here is the only point where a
+      // call the model already made can still be kept from executing.
+      const refusal = shim.toolRefusal(input?.sessionID);
+      if (refusal) throw refusal;
       return gate("tool.execute.before", "THALAMUS_TOOL_REFUSED", () => {
         if (!output?.args || typeof output.args !== "object" || Array.isArray(output.args)) {
           throw failure("invalid_payload");

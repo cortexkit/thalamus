@@ -614,6 +614,7 @@ impl Runner {
                 .collect(),
             _ => vec![],
         };
+        let max_steps = super::run_params::of_session(&session.frozen).max_steps;
         for run in runs
             .iter_mut()
             .filter(|r| r.lineage == session.lineage && r.state == "active")
@@ -643,23 +644,35 @@ impl Runner {
                     .filter(|(_, a)| a.as_deref() == Some(run.run_id.as_str()))
                     .map(|(r, _)| r)
                     .collect();
-                match outcome(&mine, run.cancel_requested) {
-                    Some(found) if state == host::HostState::Idle || later_started => Some(found),
-                    None if later_started => Some(("interrupted".to_owned(), None)),
-                    // The shim refused the model step and the host went idle without
-                    // an answer: the run ends with the refusal, by code.
-                    None if state == host::HostState::Idle
-                        && refusal_error
-                            .as_ref()
-                            .is_some_and(|(run_id, _)| *run_id == run.run_id) =>
-                    {
-                        refusal_reported = true;
-                        Some((
-                            "error".to_owned(),
-                            refusal_error.as_ref().map(|(_, error)| error.clone()),
-                        ))
+                if super::run_params::reached(max_steps, &mine) {
+                    // The run's last allowed step asked for more: it ends here, before
+                    // OpenCode sends another request, with that step's calls (blocked
+                    // before execution) sealed in this same commit.
+                    Some((
+                        cortexkit_role_llm_runner::run::states::MAX_STEPS.to_owned(),
+                        None,
+                    ))
+                } else {
+                    match outcome(&mine, run.cancel_requested) {
+                        Some(found) if state == host::HostState::Idle || later_started => {
+                            Some(found)
+                        }
+                        None if later_started => Some(("interrupted".to_owned(), None)),
+                        // The shim refused the model step and the host went idle without
+                        // an answer: the run ends with the refusal, by code.
+                        None if state == host::HostState::Idle
+                            && refusal_error
+                                .as_ref()
+                                .is_some_and(|(run_id, _)| *run_id == run.run_id) =>
+                        {
+                            refusal_reported = true;
+                            Some((
+                                "error".to_owned(),
+                                refusal_error.as_ref().map(|(_, error)| error.clone()),
+                            ))
+                        }
+                        _ => None,
                     }
-                    _ => None,
                 }
             } else {
                 None
