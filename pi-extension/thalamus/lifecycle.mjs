@@ -9,8 +9,9 @@ export function safeSettings(value) {
     && value?.cacheWarming === "off" && value?.steeringMode === "all";
 }
 
-// This lifecycle-only lane cannot authorize a model turn. Keeping it separate from the
-// legacy bridge prevents an old HTTP admission reply from enabling incomplete runner support.
+// Lifecycle-only mode proves the extension loaded and Pi's settings are safe, and never
+// lets a model turn run. It is separate from the bridge mode, so that mode's admission
+// reply can't switch on runner features that aren't built yet.
 export function registerLifecycle(pi, settings, {
   readGlobal = () => JSON.parse(readFileSync(join(settings.lifecycle.agentDir, "settings.json"), "utf8")),
 } = {}) {
@@ -56,7 +57,8 @@ export function registerLifecycle(pi, settings, {
     ctx.abort();
     return { block: true, reason: "managed_turns_disabled", terminate: true };
   });
-  // Auxiliary paths do not all pass through the agent's provider hook.
+  // Pi's cache warmer and its own compaction call the model without passing through the
+  // provider hook above, so they're vetoed directly.
   pi.on("cache_warming_decision", () => ({ action: "stop" }));
   pi.on("session_before_compact", () => ({ cancel: true }));
   for (const hook of ["session_before_switch", "session_before_fork", "session_before_tree"]) {

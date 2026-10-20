@@ -9746,7 +9746,7 @@ expect_red = ["supervised::tests::extension_proof_is_required_before_admission"]
 
 [[control]]
 id = "pi-supervised-effective-settings"
-guards = "Effective and global compaction retry warming and steering drift is refused"
+guards = "Admission is refused unless both Pi's effective settings and its global settings file have compaction and retry off, the cache warmer off and steering mode all"
 file = "crates/thalamus-harness-pi/src/supervised.rs"
 old = 'value["compaction"]["enabled"] == false'
 new = 'true || value["compaction"]["enabled"] == false // NON-VACUITY BREAK'
@@ -9824,7 +9824,7 @@ expect_red = ["rpc::tests::truncated_eof_is_protocol_failure_and_closes_stdin"]
 
 [[control]]
 id = "pi-supervised-extension-no-turns"
-guards = "Lifecycle-only hooks abort even when Pi swallows extension exceptions"
+guards = "In lifecycle-only mode the extension calls ctx.abort() in every hook that could start a model request, because Pi catches an exception thrown by a hook and carries on with the request"
 file = "pi-extension/thalamus/lifecycle.mjs"
 old = '''      // Pi catches hook exceptions and continues; an explicit abort is the fence.
       ctx.abort();'''
@@ -9839,7 +9839,7 @@ expect_red = ["supervised::tests::extension_explicit_abort_fences_swallowed_exce
 
 [[control]]
 id = "pi-supervised-extension-settings"
-guards = "The extension must assert effective settings rather than trusting private-home isolation"
+guards = "The extension checks Pi's effective settings itself, because a private home folder alone doesn't stop a project's .pi/settings.json from turning compaction, retry or the cache warmer back on"
 file = "pi-extension/thalamus/lifecycle.mjs"
 old = 'return value?.compaction?.enabled === false && value?.retry?.enabled === false'
 new = 'return true || value?.compaction?.enabled === false && value?.retry?.enabled === false // NON-VACUITY BREAK'
@@ -9852,7 +9852,7 @@ expect_red = ["supervised::tests::extension_checks_effective_and_global_settings
 
 [[control]]
 id = "pi-supervised-extension-token-close"
-guards = "The token descriptor is actually closed before managed admission, not merely removed from env"
+guards = "The extension closes the inherited bridge-token file descriptor before the session can run anything, rather than only removing its number from the environment, so no tool process can inherit it"
 file = "pi-extension/thalamus/launch.mjs"
 old = '    closeSync(fd);'
 new = '    void closeSync; // NON-VACUITY BREAK'
@@ -9878,7 +9878,7 @@ expect_red = ["supervised::tests::extension_closes_and_scrubs_token_descriptor"]
 
 [[control]]
 id = "pi-supervised-extension-auxiliary-veto"
-guards = "Lifecycle-only admission cannot enable native summarization or background cache refresh"
+guards = "In lifecycle-only mode the extension stops Pi's cache warmer, whose background refresh calls the model without passing through the provider hook"
 file = "pi-extension/thalamus/lifecycle.mjs"
 old = 'pi.on("cache_warming_decision", () => ({ action: "stop" }));'
 new = 'pi.on("cache_warming_decision", () => undefined); // NON-VACUITY BREAK'
