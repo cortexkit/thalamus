@@ -38,7 +38,11 @@ impl ModuleHandler for Provider {
         };
         let answer = match name {
             "role.describe" => {
-                json!({"majors":[{"version":"compaction-provider/v1","ops":contract::REQUIRED_OPS}],"implementation_version":"fake-0.3.1","capabilities":[],"serializer_profiles":["anthropic-messages"]})
+                if self.0.join("reminder-mode").exists() {
+                    serde_json::from_str(include_str!("../../../../crates/thalamus-module/testdata/role-describe-compaction-provider.json")).unwrap()
+                } else {
+                    json!({"majors":[{"version":"compaction-provider/v1","ops":contract::REQUIRED_OPS}],"implementation_version":"fake-0.3.1","capabilities":[],"serializer_profiles":["anthropic-messages"]})
+                }
             }
             "tool.catalog" => {
                 let mut answer = json!({"generation":"1","catalog_digest":"fixture","tools":[]});
@@ -85,7 +89,10 @@ async fn main() {
         .skip_while(|a| a != "--subc")
         .nth(1)
         .expect("--subc connection");
-    let root = std::env::var_os("ASYNC_FIXTURE_ROOT").expect("fixture root");
+    let root = PathBuf::from(std::env::var_os("ASYNC_FIXTURE_ROOT").expect("fixture root"));
+    if root.join("reminder-mode").exists() {
+        tokio::spawn(send_reminder(PathBuf::from(&connection), root.clone()));
+    }
     let manifest = ModuleManifest::builder("magic-context", "0.0.0")
         .provides(vec![ProviderRole::ToolProvider {
             tools: vec![Tool {
@@ -100,7 +107,72 @@ async fn main() {
             sub_supervises: false,
         }])
         .build();
-    serve_with(&PathBuf::from(connection), manifest, Provider(root.into()))
+    serve_with(&PathBuf::from(connection), manifest, Provider(root))
         .await
         .unwrap();
+}
+
+/// The private tool writes the trigger only after Claude Code has started executing it.
+/// The runner call uses the fake Magic Context module's daemon-issued launch nonce.
+async fn send_reminder(connection: PathBuf, root: PathBuf) {
+    while !root.join("reminder-trigger").exists() {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let request: Value =
+        serde_json::from_slice(&std::fs::read(root.join("reminder-request.json")).unwrap())
+            .unwrap();
+    let answer = runner_call(&connection, &root, "session.send", request).await;
+    std::fs::write(root.join("reminder-accepted.json"), answer.to_string()).unwrap();
+    while !root.join("reminder-read-trigger").exists() {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let page = runner_call(
+        &connection,
+        &root,
+        "session.read",
+        json!({"from_ordinal":0,"limit":1000}),
+    )
+    .await;
+    std::fs::write(root.join("reminder-read.json"), page.to_string()).unwrap();
+}
+
+async fn runner_call(
+    connection: &std::path::Path,
+    root: &std::path::Path,
+    method: &str,
+    params: Value,
+) -> Value {
+    let setup: Value =
+        serde_json::from_slice(&std::fs::read(root.join("setup.json")).unwrap()).unwrap();
+    let project = std::fs::read_to_string(root.join("reminder-project")).unwrap();
+    let consumer = match subc_client_rs::SubcConsumer::connect(
+        connection,
+        subc_client_rs::ConsumerOptions::default(),
+    )
+    .await
+    {
+        Ok(consumer) => consumer,
+        Err(error) => return json!({"error":error.to_string()}),
+    };
+    match consumer
+        .call(
+            subc_protocol::RouteTarget::ManagementSurface {
+                module_id: "thalamus".into(),
+            },
+            subc_protocol::BindIdentity::new(project, "runner", setup["session"].as_str().unwrap()),
+            serde_json::to_vec(&json!({"method":method,"params":params})).unwrap(),
+            subc_client_rs::CallOptions {
+                consumer_identity: Some(subc_client_rs::ConsumerIdentity {
+                    module_id: "magic-context".into(),
+                    launch_nonce: subc_os::launch_nonce().unwrap().unwrap().value().to_owned(),
+                }),
+                role_versions: Some([("llm-runner".into(), "v1".into())].into_iter().collect()),
+                ..Default::default()
+            },
+        )
+        .await
+    {
+        Ok(bytes) => serde_json::from_slice::<Value>(&bytes).unwrap(),
+        Err(error) => json!({"error":error.to_string()}),
+    }
 }

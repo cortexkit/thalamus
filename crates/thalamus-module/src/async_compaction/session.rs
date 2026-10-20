@@ -504,7 +504,14 @@ impl Session {
         if let Some(answer) = self.recorded_setup()? {
             return Ok(answer);
         }
-        super::check_describe(&provider.describe().await.map_err(Error)?)?;
+        let describe = provider.describe().await.map_err(Error)?;
+        super::check_describe(&describe)?;
+        if let Some(set) = crate::reminders::templates_from_describe(&describe).map_err(Error)? {
+            crate::reminders::Reminders::open(self.store.clone())
+                .map_err(Error)?
+                .freeze(&self.reference, &set)
+                .map_err(Error)?;
+        }
         if request
             .params
             .get("serializer_profile")

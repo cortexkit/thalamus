@@ -7157,7 +7157,7 @@ test_file = "crates/thalamus-module/src/runner_read/tests.rs"
 runner = "cargo"
 package = "thalamus-module"
 target = "--bin ck-thalamus"
-expect_red = ["runner_read::tests::describe_and_answers_are_bare_and_only_declare_reads_and_tags"]
+expect_red = ["runner_read::tests::describe_and_answers_are_bare_and_declare_only_served_runner_groups"]
 select = "expected"
 timeout_s = 600
 build_timeout_s = 1800
@@ -9009,6 +9009,111 @@ runner = "cargo"
 package = "thalamus-harness-module"
 target = "--lib"
 expect_red = ["runner::tests::send_status::ordered_steer_host_row_while_a_tool_is_held_is_not_a_model_step_receipt"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "gateway-reminder-digest-admission"
+guards = "Every provider reminder template must match its declared contract digest before attach."
+file = "crates/thalamus-module/src/reminders.rs"
+old = 'if declaration["digest"].as_str() != Some(order::template_digest(template).as_str()) {'
+new = 'if false && declaration["digest"].as_str() != Some(order::template_digest(template).as_str()) { // NON-VACUITY BREAK'
+test_file = "crates/thalamus-module/src/reminders/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["reminders::tests::attach_refuses_a_declared_template_digest_mismatch_by_name"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "gateway-reminder-attested-caller"
+guards = "A non-Magic-Context caller is refused before decoding a send or writing a record."
+file = "crates/thalamus-module/src/runner_read.rs"
+old = 'if !matches!(&self.principal, Some(Principal::Reserved { module_id }) if module_id == PROVIDER)'
+new = 'if false && !matches!(&self.principal, Some(Principal::Reserved { module_id }) if module_id == PROVIDER) // NON-VACUITY BREAK'
+test_file = "crates/thalamus-module/src/runner_read/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["runner_read::tests::reminder_sends_refuse_non_mc_callers_before_decoding_or_writing"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "gateway-reminder-typed-slots"
+guards = "A template send cannot acquire a durable record unless every contract-typed slot validates."
+file = "crates/thalamus-module/src/reminders.rs"
+old = 'order::render(&frozen.sender.templates, use_, assigned)'
+new = 'Ok::<String, order::TemplateProblem>("NON-VACUITY BREAK".into())'
+test_file = "crates/thalamus-module/src/reminders/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["reminders::tests::typed_slots_and_unknown_templates_refuse_without_recording"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "gateway-reminder-step-only"
+guards = "Idle and turn-end plugin takes must never collect a reminder and start a new run."
+file = "crates/thalamus-module/src/reminders.rs"
+old = 'Ok(step_allowed && only == Some(SendDelivery::Steer))'
+new = 'Ok(step_allowed) // NON-VACUITY BREAK'
+test_file = "crates/thalamus-module/src/reminders/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["reminders::tests::idle_takes_never_collect_reminders_but_the_next_plugin_step_does"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "gateway-reminder-atomic-expiry"
+guards = "Queued reminders that expire between intake and plugin check-in cannot be handed out late."
+file = "crates/thalamus-module/src/reminders.rs"
+old = 'if order::expired(Some(expiry), now.max(0) as u64) {'
+new = 'if false && order::expired(Some(expiry), now.max(0) as u64) { // NON-VACUITY BREAK'
+test_file = "crates/thalamus-module/src/reminders/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["reminders::tests::expired_reminder_is_dropped_atomically_at_take_and_never_released_late"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "gateway-reminder-receipt-reads-never-open-write-transactions"
+guards = "Status and re-send receipt lookups must work while another connection holds the writer lock, including derived expiry."
+file = "crates/thalamus-module/src/reminders.rs"
+old = '.with_read(|conn| lookup(conn, reference, id))'
+new = '.with_conn_fenced(|conn| lookup(conn, reference, id)) // NON-VACUITY BREAK'
+test_file = "crates/thalamus-module/src/reminders/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["reminders::tests::status_and_resends_derive_expiry_without_write_transactions"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "gateway-reminder-refuse-lists-without-declared-modes"
+guards = "A list with no declared delivery mode must be refused without recording instead of queued forever."
+file = "crates/thalamus-module/src/reminders.rs"
+old = 'if !delivery.modes.contains(&order::Mode::Steer) {'
+new = 'if false && !delivery.modes.contains(&order::Mode::Steer) { // NON-VACUITY BREAK'
+test_file = "crates/thalamus-module/src/reminders/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["reminders::tests::list_without_a_declared_delivery_mode_is_refused_without_writing"]
 select = "expected"
 timeout_s = 600
 build_timeout_s = 1800

@@ -33,6 +33,8 @@ const OPS: &[&str] = &[
     ops::SESSION_READ,
     ops::SESSION_HEAD,
     ops::SESSION_RESOLVE,
+    ops::SESSION_SEND,
+    ops::SEND_STATUS,
 ];
 
 /// A durable store or a page's already-loaded raw message, sharing one body profile.
@@ -107,14 +109,14 @@ pub(crate) struct Refusal {
 }
 
 impl Refusal {
-    fn new(code: &'static str) -> Self {
+    pub(crate) fn new(code: &'static str) -> Self {
         Self {
             code,
             message: code.into(),
             detail: None,
         }
     }
-    fn invalid(field: &str) -> Self {
+    pub(crate) fn invalid(field: &str) -> Self {
         Self {
             code: errors::INVALID_PARAMS,
             message: format!("invalid parameter {field}"),
@@ -124,11 +126,32 @@ impl Refusal {
     fn forbidden() -> Self {
         Self {
             code: errors::SCOPE_OWNER_MISMATCH,
-            message: "only the session's compaction provider may read".into(),
+            message: "only the session's compaction provider may use this runner".into(),
             detail: Some(json!({"provider": PROVIDER})),
         }
     }
-    fn unavailable(_: impl std::fmt::Display) -> Self {
+    pub(crate) fn unsupported(delivery: cortexkit_role_llm_runner::send::Delivery) -> Self {
+        Self {
+            code: errors::DELIVERY_UNSUPPORTED,
+            message: "legacy delivery is not supported".into(),
+            detail: Some(cortexkit_role_llm_runner::send::delivery_unsupported_detail(delivery)),
+        }
+    }
+    pub(crate) fn unsupported_list(delivery: &Value) -> Self {
+        Self {
+            code: errors::DELIVERY_UNSUPPORTED,
+            message: "no declared delivery mode in the list".into(),
+            detail: Some(json!({"delivery": delivery})),
+        }
+    }
+    pub(crate) fn reuse(field: &str) -> Self {
+        Self {
+            code: errors::SEND_ID_REUSE,
+            message: "send_id already records a different send".into(),
+            detail: Some(json!({"field": field})),
+        }
+    }
+    pub(crate) fn unavailable(_: impl std::fmt::Display) -> Self {
         Self::new(errors::TRANSIENT)
     }
 }
@@ -136,6 +159,7 @@ impl Refusal {
 pub(crate) struct RunnerRead {
     store: Arc<cortexkit_store::SqliteStore>,
     tags: TagLedger,
+    reminders: crate::reminders::Reminders,
     #[cfg(test)]
     loaded: std::sync::atomic::AtomicUsize,
 }
@@ -147,6 +171,7 @@ impl RunnerRead {
             .map_err(|e| e.to_string())?;
         let tags = TagLedger::from_shared(Arc::clone(&store)).map_err(|e| e.to_string())?;
         Ok(Self {
+            reminders: crate::reminders::Reminders::open(store.clone())?,
             store,
             tags,
             #[cfg(test)]
@@ -203,6 +228,40 @@ impl RunnerRead {
                 )?;
                 self.read(binding, &request)
             }
+            ops::SESSION_SEND => {
+                object_params(
+                    params,
+                    &[
+                        "send_id",
+                        "prompt",
+                        "delivery",
+                        "template",
+                        "dedupe_key",
+                        "expires_at_ms",
+                    ],
+                )?;
+                let (root, session, agent) = binding.coordinates()?;
+                let reference = session_ref(root, session, agent);
+                let reply = self
+                    .reminders
+                    .submit(&reference, session, agent, params, |n| {
+                        Tag::new(n)
+                            .ok()
+                            .is_some_and(|tag| self.tags.resolve(&reference, tag, None).is_ok())
+                    })?;
+                encode(&reply)
+            }
+            ops::SEND_STATUS => {
+                let request: cortexkit_role_llm_runner::send_status::SendStatusRequest =
+                    decode(params, &["send_id"])?;
+                let (root, session, agent) = binding.coordinates()?;
+                encode(&self.reminders.status(
+                    &session_ref(root, session, agent),
+                    session,
+                    agent,
+                    &request.send_id,
+                )?)
+            }
             ops::SESSION_RESOLVE => {
                 let request: tags::ResolveRequest = decode(params, &["tag", "range"])?;
                 encode(&self.resolve(binding, request)?)
@@ -254,7 +313,12 @@ pub(crate) fn describe() -> describe::RoleDescribe {
         )],
         env!("CARGO_PKG_VERSION"),
     )
-    .with_capabilities(vec!["transcript_reads".into(), "tags".into()])
+    .with_capabilities(vec![
+        "transcript_reads".into(),
+        "tags".into(),
+        "delivery_order".into(),
+        "send_status".into(),
+    ])
     .with_session_capabilities_from("baseline")
     .with_max_bytes(DEFAULT_BYTES, MAX_BYTES)
 }

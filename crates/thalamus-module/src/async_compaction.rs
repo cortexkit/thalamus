@@ -77,10 +77,20 @@ pub fn check_describe(value: &serde_json::Value) -> Result<(), Error> {
     })?;
     let describe: contract::describe::RoleDescribe = serde_json::from_value(value.clone())
         .map_err(|_| Error("compaction_unavailable: malformed role.describe".into()))?;
+    crate::reminders::templates_from_describe(value).map_err(Error)?;
     let unmet: Vec<_> = describe
         .runner_groups
         .iter()
-        .filter(|group| !["compaction", "transcript_reads", "tags"].contains(&group.as_str()))
+        .filter(|group| {
+            ![
+                "compaction",
+                "transcript_reads",
+                "tags",
+                "delivery_order",
+                "send_status",
+            ]
+            .contains(&group.as_str())
+        })
         .cloned()
         .collect();
     if !unmet.is_empty() {

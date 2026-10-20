@@ -400,6 +400,19 @@ fn pending(record: SteerRecord) -> PendingSend {
 #[derive(Clone)]
 pub struct SteerLedger {
     store: Arc<SqliteStore>,
+    take_policy: Option<Arc<dyn SteerTakePolicy>>,
+}
+
+/// Optional delivery restrictions evaluated inside the transaction that takes a send.
+/// The caller must not re-enter the store while holding this transaction.
+pub trait SteerTakePolicy: Send + Sync {
+    fn allows(
+        &self,
+        conn: &Connection,
+        record: &SteerRecord,
+        only: Option<SendDelivery>,
+        now_ms: i64,
+    ) -> rusqlite::Result<bool>;
 }
 
 impl SteerLedger {
@@ -416,7 +429,10 @@ impl SteerLedger {
                 outcome.recorded, outcome.chain_max
             ))));
         }
-        Ok(Self { store })
+        Ok(Self {
+            store,
+            take_policy: None,
+        })
     }
 
     /// Record a send for one conversation (`agent_id` `None` is the main one).
@@ -433,65 +449,84 @@ impl SteerLedger {
         delivery: SendDelivery,
         text: &str,
     ) -> Result<AcceptedSend, SteerLedgerError> {
+        let outcome = self.store.with_conn_fenced(|tx| {
+            Self::accept_in_transaction(tx, session_id, agent_id, send_id, delivery, text, now_ms())
+        })?;
+        outcome.map_err(SteerLedgerError::Refused)
+    }
+
+    /// Record a send on an existing transaction so related metadata commits atomically
+    /// with the ledger row. The caller must commit or roll back the transaction.
+    pub fn accept_in_transaction(
+        tx: &Connection,
+        session_id: &str,
+        agent_id: Option<&str>,
+        send_id: &str,
+        delivery: SendDelivery,
+        text: &str,
+        now: i64,
+    ) -> rusqlite::Result<Result<AcceptedSend, SteerRefusal>> {
         let agent = agent_key(agent_id);
         let digest = identity_digest(delivery, text);
-        let now = now_ms();
-        let outcome = self.store.with_conn_fenced(|tx| {
-            if let Some(existing) = load_record(tx, session_id, agent, send_id)? {
-                let recorded_digest: String = tx.query_row(
-                    "SELECT identity_digest FROM steer_send \
+        if let Some(existing) = load_record(tx, session_id, agent, send_id)? {
+            let recorded_digest: String = tx.query_row(
+                "SELECT identity_digest FROM steer_send \
                      WHERE session_id = ?1 AND agent_id = ?2 AND send_id = ?3",
-                    params![session_id, agent, send_id],
-                    |row| row.get(0),
-                )?;
-                if recorded_digest == digest {
-                    return Ok(Ok(AcceptedSend {
-                        record: existing,
-                        created: false,
-                    }));
-                }
-                let field = if existing.text != text {
-                    ReuseField::Prompt
-                } else {
-                    ReuseField::Delivery
-                };
-                return Ok(Err(SteerRefusal::SendIdReuse { field }));
-            }
-            let accept_seq: i64 = tx.query_row(
-                "SELECT COALESCE(MAX(accept_seq), 0) + 1 FROM steer_send",
-                [],
+                params![session_id, agent, send_id],
                 |row| row.get(0),
             )?;
-            tx.execute(
-                "INSERT INTO steer_send (session_id, agent_id, send_id, delivery, text, \
+            if recorded_digest == digest {
+                return Ok(Ok(AcceptedSend {
+                    record: existing,
+                    created: false,
+                }));
+            }
+            let field = if existing.text != text {
+                ReuseField::Prompt
+            } else {
+                ReuseField::Delivery
+            };
+            return Ok(Err(SteerRefusal::SendIdReuse { field }));
+        }
+        let accept_seq: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(accept_seq), 0) + 1 FROM steer_send",
+            [],
+            |row| row.get(0),
+        )?;
+        tx.execute(
+            "INSERT INTO steer_send (session_id, agent_id, send_id, delivery, text, \
                     identity_digest, state, accept_seq, delivered_as, row_ref, \
                     accepted_at_ms, updated_at_ms) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'accepted', ?7, NULL, NULL, ?8, ?8)",
-                params![
-                    session_id,
-                    agent,
-                    send_id,
-                    delivery.as_str(),
-                    text,
-                    digest,
-                    accept_seq,
-                    now
-                ],
-            )?;
-            Ok(Ok(AcceptedSend {
-                record: SteerRecord {
-                    send_id: send_id.to_string(),
-                    delivery,
-                    text: text.to_string(),
-                    state: SteerState::Accepted,
-                    accept_seq: accept_seq as u64,
-                    delivered_as: None,
-                    row_ref: None,
-                },
-                created: true,
-            }))
-        })?;
-        outcome.map_err(SteerLedgerError::Refused)
+            params![
+                session_id,
+                agent,
+                send_id,
+                delivery.as_str(),
+                text,
+                digest,
+                accept_seq,
+                now
+            ],
+        )?;
+        Ok(Ok(AcceptedSend {
+            record: SteerRecord {
+                send_id: send_id.to_string(),
+                delivery,
+                text: text.to_string(),
+                state: SteerState::Accepted,
+                accept_seq: accept_seq as u64,
+                delivered_as: None,
+                row_ref: None,
+            },
+            created: true,
+        }))
+    }
+
+    /// Install additional restrictions without changing ordinary sends or their rows.
+    pub fn with_take_policy(mut self, policy: Arc<dyn SteerTakePolicy>) -> Self {
+        self.take_policy = Some(policy);
+        self
     }
 
     /// Hand every accepted send of one conversation to the caller, in accept order, and
@@ -508,9 +543,18 @@ impl SteerLedger {
         only: Option<SendDelivery>,
     ) -> Result<Vec<PendingSend>, SteerLedgerError> {
         let agent = agent_key(agent_id);
-        let now = now_ms();
         let taken = self.store.with_conn_fenced(|tx| {
-            let rows = load_in_state(tx, session_id, agent, SteerState::Accepted, only)?;
+            let now = now_ms();
+            let candidates = load_in_state(tx, session_id, agent, SteerState::Accepted, only)?;
+            let mut rows = Vec::new();
+            for row in candidates {
+                if let Some(policy) = &self.take_policy {
+                    if !policy.allows(tx, &row, only, now)? {
+                        continue;
+                    }
+                }
+                rows.push(row);
+            }
             for row in &rows {
                 tx.execute(
                     "UPDATE steer_send SET state = 'taken', updated_at_ms = ?4 \

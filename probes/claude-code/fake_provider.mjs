@@ -82,7 +82,9 @@ export function startFakeProvider({ port = 0, log = () => {}, liveStep = null, o
       if (!res.writableEnded) record.aborted = true
     })
     const messages = body.messages ?? []
-    const last = messages[messages.length - 1]
+    // Claude Code 2.1.291 sends its environment block as an in-array system message after
+    // the prompt on 5.x models, so the newest user message carries the markers.
+    const last = [...messages].reverse().find((m) => m.role === 'user') ?? messages[messages.length - 1]
     const texts = plainTexts(last)
     // Markers are read from the newest text block only: Claude Code merges a user message
     // that got no reply (after a provider error, say) into the next one, and an old marker

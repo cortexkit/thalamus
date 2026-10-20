@@ -68,6 +68,7 @@ mod command_client;
 mod engram_catalog;
 #[cfg(test)]
 mod gateway_tests;
+mod reminders;
 mod runner_read;
 // Credential clients install only with explicit opt-in. The daemon must identify
 // the launch-management caller as reserved:thalamus-harness; a request-body caller
@@ -349,6 +350,14 @@ fn migration_chains_json() -> String {
         thalamus_runner_core::MIGRATIONS
             .last()
             .expect("tag migrations")
+            .version
+            .into(),
+    );
+    chains.insert(
+        reminders::NAMESPACE.into(),
+        reminders::MIGRATIONS
+            .last()
+            .expect("reminder migrations")
             .version
             .into(),
     );
@@ -1619,8 +1628,8 @@ async fn install_pipeline(
             None
         }
     };
-    let steer = match thalamus_core::SteerLedger::from_shared(mids.shared_store()) {
-        Ok(store) => Some(Arc::new(store)),
+    let steer = match reminders::Reminders::open(mids.shared_store()) {
+        Ok(store) => Some(Arc::new(store.ledger())),
         Err(error) => {
             tracing::warn!(%error,"steer store unavailable; steering remains disabled");
             None
@@ -3269,7 +3278,8 @@ mod tests {
         let printed: serde_json::Value = serde_json::from_str(&migration_chains_json()).unwrap();
         let object = printed.as_object().expect("a JSON object");
         let expected = thalamus_core::migration_chains();
-        assert_eq!(object.len(), expected.len() + 1);
+        assert_eq!(object.len(), expected.len() + 2);
+        assert_eq!(object[reminders::NAMESPACE], 1);
         assert_eq!(
             object[thalamus_runner_core::NAMESPACE],
             thalamus_runner_core::MIGRATIONS.last().unwrap().version

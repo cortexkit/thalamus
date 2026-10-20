@@ -351,3 +351,64 @@ The append-only controls
 respectively, the actual forwarded-body marker predicate and the bounded failure
 guard. Each has a named unit test and is manually checked with an EXIT trap that
 restores the staged source, touches it, and confirms an empty `git diff --stat`.
+
+## Reminder placement probe (Mac, fake providers only)
+
+`reminder_live_probe.mjs` runs the installed Claude Code and the unchanged Thalamus
+plugin through a private **real gateway and daemon**. Both the Anthropic upstream
+and Magic Context are fixtures. Supply Mac-native, already-built binaries; the
+probe never builds or deploys anything. The fake Magic Context is the
+`fake-async-provider` binary from `probes/cc_step_replay/Cargo.toml`, and the
+control and bus launcher are `cc-step-replay-control` and `replay-bus` from that
+same manifest. The gateway must include reminder support. `nats-server >= 2.10`
+must be on `PATH` for the private bus launcher.
+
+With those executable paths exported, the exact command is:
+
+```sh
+node probes/claude-code/reminder_live_probe.mjs \
+  --daemon "$CKDEV_SUBC" \
+  --gateway "$CKDEV_THALAMUS" \
+  --control "$CC_STEP_REPLAY_CONTROL" \
+  --fake-mc "$FAKE_ASYNC_PROVIDER" \
+  --bus "$CKDEV_CKBUS" \
+  --bus-launcher "$REPLAY_BUS" \
+  --claude /opt/homebrew/bin/claude \
+  --output "${TMPDIR:-/tmp}/thalamus-reminder-$(date +%s)"
+```
+
+The probe reports Claude Code's installed version (2.1.291 is the intended
+baseline). It uses the synthetic `claude-sonnet-5-5` model name so Claude Code emits
+its Environment block separately and the gateway can identify the project. The
+private MCP config is `{"mcpServers":{}}`; no MCP server is launched.
+It asks the fake model for one private Bash call. That tool signals the
+fixture to send a reminder as its daemon-attested Magic Context identity, then
+waits for acceptance before completing. The plugin's normal tool-completion hook
+collects the reminder. A byte-preserving loopback relay captures Claude Code's
+native request before gateway rendering; the fake Anthropic server captures the
+model-facing request; the attested fixture also reads the gateway's runner history.
+
+`report.json` separately reports exact equality at the plugin handoff, native
+request and `session.read`, plus the text block's message/block indices and whether
+it shares a user message with tool results. Model-facing observations include the
+**actual text**, base64 UTF-8 and assigned tag number: admission currently decorates
+native user text with tags, so model-facing equality is reported, not assumed.
+The private output directory retains native/model request captures, history and
+logs on failure as well as success. No real credentials are inherited.
+
+All services bind ephemeral loopback ports; port 9999 is rejected. Claude Code uses
+private HOME/config/XDG directories, an empty strict MCP config, `--no-chrome`, and
+only the Bash tool. The probe fingerprints all of the operator's `~/.claude`, the
+Chrome native-host launcher (including a symlink's file target), and Chrome's
+native-messaging manifests before and after. Any change fails the probe; it never
+rewrites or restores operator files. The probe must be run while other Claude Code
+processes are not changing those files, otherwise the integrity check correctly
+reports the concurrent change. It stops its private process groups on exit and
+never installs a plugin or edits Chrome's launcher.
+
+Linux-only checks for the probe helpers:
+
+```sh
+node --test probes/claude-code/reminder_live_probe.test.mjs
+cargo check --locked --manifest-path probes/cc_step_replay/Cargo.toml --bin fake-async-provider
+```

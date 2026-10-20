@@ -140,12 +140,15 @@ fn only_attested_provider_is_admitted_without_existence_or_body_oracles() {
 }
 
 #[test]
-fn describe_and_answers_are_bare_and_only_declare_reads_and_tags() {
+fn describe_and_answers_are_bare_and_declare_only_served_runner_groups() {
     let fixture = Fixture::new();
     fixture.admit("hello");
     let describe = fixture.call(ops::ROLE_DESCRIBE, json!({})).unwrap();
     let checked = describe::check_describe(&describe).unwrap();
-    assert_eq!(checked.capabilities, ["transcript_reads", "tags"]);
+    assert_eq!(
+        checked.capabilities,
+        ["transcript_reads", "tags", "delivery_order", "send_status"]
+    );
     assert_eq!(
         checked.session_capabilities_from.as_deref(),
         Some("baseline")
@@ -164,7 +167,6 @@ fn describe_and_answers_are_bare_and_only_declare_reads_and_tags() {
         assert!(value.get(member).is_some(), "{method}: {value}");
     }
     for method in [
-        ops::SESSION_SEND,
         ops::RUN_RESULT,
         ops::RUN_CANCEL,
         "tags.resolve",
@@ -1097,4 +1099,132 @@ fn symlinked_project_root_names_one_session_for_admission_and_provider_reads() {
         session_ref(&admitted_root, "linked-session", None),
         session_ref(bind_root.to_str().unwrap(), "linked-session", None)
     );
+}
+
+#[test]
+fn reminder_sends_refuse_non_mc_callers_before_decoding_or_writing() {
+    let fixture = Fixture::new();
+    for principal in [
+        None,
+        Some(Principal::Direct),
+        Some(Principal::Reserved {
+            module_id: "other".into(),
+        }),
+    ] {
+        for body in [b"not JSON".as_slice(), br#"{"method":"session.send","params":{"send_id":"x","prompt":"private","delivery":["steer"]}}"#] {
+            let refusal = fixture.runner.dispatch(&binding("session",principal.clone()),body).unwrap_err();
+            assert_eq!(refusal.code,errors::SCOPE_OWNER_MISMATCH);
+        }
+    }
+    let count: u64 = fixture
+        .runner
+        .store
+        .with_read(|conn| conn.query_row("SELECT COUNT(*) FROM cc_reminder_send", [], |r| r.get(0)))
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[test]
+fn plugin_native_reminder_is_read_byte_exact_after_restart_and_fork() {
+    let fixture = Fixture::new();
+    let reference = session_ref("/project", "session", None);
+    let describe: Value = serde_json::from_str(include_str!(
+        "../../testdata/role-describe-compaction-provider.json"
+    ))
+    .unwrap();
+    let set = crate::reminders::templates_from_describe(&describe)
+        .unwrap()
+        .unwrap();
+    fixture.runner.reminders.freeze(&reference, &set).unwrap();
+    let template = &describe["reminder_templates"]["sender"]["templates"][0];
+    let template: cortexkit_role_llm_runner::delivery_order::Template =
+        serde_json::from_value(template.clone()).unwrap();
+    let sent=fixture.call(ops::SESSION_SEND,json!({"send_id":"native","delivery":["turn_system","tool_result","steer"],"template":{"id":template.id,"digest":cortexkit_role_llm_runner::delivery_order::template_digest(&template),"slots":{"tokens_k":24}}})).unwrap();
+    assert_eq!(sent["state"], "pending");
+    let rows = fixture
+        .runner
+        .reminders
+        .ledger()
+        .take("session", None, Some(thalamus_core::SendDelivery::Steer))
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    // Model the plugin's append as a native user message admitted on the next request.
+    let native = json!({"role":"user","content":[{"type":"text","text":rows[0].text}]}).to_string();
+    let source = fixture.admit_raw(&native);
+    let page = fixture.page(json!({}));
+    assert_eq!(
+        page["messages"][0]["message"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .as_bytes(),
+        rows[0].text.as_bytes()
+    );
+    let restarted =
+        RunnerRead::from_mids(&MidStore::from_shared(fixture.runner.store.clone()).unwrap())
+            .unwrap();
+    let restarted_page: Value = serde_json::from_slice(
+        &restarted
+            .dispatch(&provider(), br#"{"method":"session.read","params":{}}"#)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(restarted_page, page);
+    fixture
+        .ledger
+        .with_actor(&fixture.scope, |actor| {
+            crate::async_compaction::admission::freeze(
+                actor,
+                &fixture.runner.tags,
+                &reference,
+                &source,
+            )
+            .unwrap();
+            Ok(())
+        })
+        .unwrap();
+    let before = fixture
+        .ledger
+        .with_actor(&fixture.scope, |actor| {
+            Ok(actor
+                .step_record(&source.mid)?
+                .unwrap()
+                .served
+                .unwrap()
+                .bytes)
+        })
+        .unwrap();
+    let fork = fixture
+        .ledger
+        .fork(&fixture.scope, "session-fork", None)
+        .unwrap();
+    fixture
+        .ledger
+        .with_actor(&fork, |actor| {
+            crate::async_compaction::admission::admit(
+                actor,
+                &fixture.runner.tags,
+                &reference,
+                source.clone(),
+                0,
+            )
+            .unwrap();
+            crate::async_compaction::admission::freeze(
+                actor,
+                &fixture.runner.tags,
+                &reference,
+                &source,
+            )
+            .unwrap();
+            assert_eq!(
+                actor
+                    .step_record(&source.mid)?
+                    .unwrap()
+                    .served
+                    .unwrap()
+                    .bytes,
+                before
+            );
+            Ok(())
+        })
+        .unwrap();
 }

@@ -11,6 +11,7 @@ use thalamus_runner_core::compaction::{Part, Plan, SignedPolicy};
 const REFERENCE: &str = "357f07b24fd03982c83220c3c73f52fd";
 struct Fake {
     store: Arc<SqliteStore>,
+    describe_calls: AtomicUsize,
     setup_calls: AtomicUsize,
     fail_publish: AtomicBool,
     calls: Mutex<Vec<&'static str>>,
@@ -44,6 +45,7 @@ fn fixture() -> (tempfile::TempDir, Fake, Session) {
     );
     let fake = Fake {
         store,
+        describe_calls: AtomicUsize::new(0),
         setup_calls: AtomicUsize::new(0),
         fail_publish: AtomicBool::new(false),
         calls: Mutex::new(Vec::new()),
@@ -95,6 +97,7 @@ impl Harness for Host {
 #[async_trait]
 impl Provider for Fake {
     async fn describe(&self) -> Result<serde_json::Value, String> {
+        self.describe_calls.fetch_add(1, Ordering::Relaxed);
         Ok(
             json!({"majors":[{"version":"compaction-provider/v1","ops":["role.describe","compaction.setup","view.get","compaction.ride"],"stability":"alpha"}],"implementation_version":"fake","capabilities":[],"serializer_profiles":["anthropic-messages"]}),
         )
@@ -164,6 +167,7 @@ async fn setup_records_once_and_replays_after_reopen() {
             .unwrap(),
         answer
     );
+    assert_eq!(fake.describe_calls.load(Ordering::Relaxed), 1);
     assert_eq!(fake.setup_calls.load(Ordering::Relaxed), 1);
 }
 
