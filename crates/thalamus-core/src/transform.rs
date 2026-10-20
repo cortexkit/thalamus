@@ -156,6 +156,24 @@ pub trait CompletionObserver: Send + Sync {
     fn finish_with(&mut self, outcome: Result<(), CompletionUncleanReason>) {
         self.finish(outcome.is_ok());
     }
+    /// Commit a response's input-token/request-byte ratio with the terminal writer when
+    /// the implementation owns a transaction that can persist both together.
+    fn finish_with_measurement(
+        &mut self,
+        outcome: Result<(), CompletionUncleanReason>,
+        _measurement: Option<crate::usage_store::RequestSizeMeasurement>,
+    ) {
+        self.finish_with(outcome);
+    }
+    /// First classify the response body, then pass the outcome and candidate measurement
+    /// to the durable writer.
+    fn finish_outcome_with_measurement(
+        &mut self,
+        clean_eof: bool,
+        _measurement: Option<crate::usage_store::RequestSizeMeasurement>,
+    ) -> Result<(), CompletionUncleanReason> {
+        self.finish_outcome(clean_eof)
+    }
 }
 
 /// Owned completion writer carried from the transform into the streaming response.

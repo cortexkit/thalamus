@@ -230,15 +230,37 @@ impl StepLedger {
         request_id: &str,
         outcome: CompletionOutcome,
     ) -> Result<bool, Error> {
+        self.finish_completion_with_measurement(scope, request_id, outcome, None)
+    }
+
+    /// Finish the response and commit its measured request-size ratio in the same
+    /// transaction when the completed response contains a usable input measurement.
+    pub fn finish_completion_with_measurement(
+        &self,
+        scope: &Scope,
+        request_id: &str,
+        outcome: CompletionOutcome,
+        measurement: Option<crate::usage_store::RequestSizeMeasurement>,
+    ) -> Result<bool, Error> {
         Ok(self.store.with_conn_fenced(|conn| {
-            terminal_completion(
+            let completed = terminal_completion(
                 &Tx {
                     conn,
                     lineage: scope.lineage_id(),
                 },
                 request_id,
                 outcome,
-            )
+            )?;
+            if outcome == CompletionOutcome::Clean {
+                if let Some(measurement) = measurement {
+                    crate::usage_store::persist_measurement_on(
+                        conn,
+                        &scope.conversation_key,
+                        measurement,
+                    )?;
+                }
+            }
+            Ok(completed)
         })?)
     }
 }

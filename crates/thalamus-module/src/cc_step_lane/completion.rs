@@ -236,11 +236,19 @@ impl CompletionObserver for Sink {
     }
 
     fn finish_with(&mut self, outcome: Result<(), CompletionUncleanReason>) {
+        self.finish_with_measurement(outcome, None);
+    }
+
+    fn finish_with_measurement(
+        &mut self,
+        outcome: Result<(), CompletionUncleanReason>,
+        measurement: Option<thalamus_core::usage_store::RequestSizeMeasurement>,
+    ) {
         let ledger = Arc::clone(&self.ledger);
         let scope = self.scope.clone();
         let request = self.request.clone();
         if self.queue_terminal(outcome.is_ok(), move |outcome| {
-            ledger.finish_completion(&scope, &request, outcome)
+            ledger.finish_completion_with_measurement(&scope, &request, outcome, measurement)
         }) {
             self.stats.record(&self.scope.lineage_id(), outcome);
         }

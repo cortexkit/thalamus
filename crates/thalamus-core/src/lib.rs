@@ -151,6 +151,10 @@ pub fn migration_chains() -> Vec<(&'static str, u32)> {
             highest(deferred_command::MIGRATIONS),
         ),
         (
+            usage_store::RATIO_NAMESPACE,
+            highest(usage_store::RATIO_MIGRATIONS),
+        ),
+        (
             descent_edge::DESCENT_NAMESPACE,
             highest(descent_edge::MIGRATIONS),
         ),

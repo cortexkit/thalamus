@@ -1223,6 +1223,9 @@ mod tests {
             crate::SteerLedger::from_shared(Arc::clone(&shared)).unwrap();
             crate::mid::cc_step_state::StepLedger::from_shared(Arc::clone(&shared)).unwrap();
             crate::hook_cut::CutJournal::from_shared(Arc::clone(&shared)).unwrap();
+            crate::UsageStore::new()
+                .attach_persistence(Arc::clone(&shared))
+                .unwrap();
             let chains: Vec<(String, u32)> = shared
                 .with_conn(|conn| {
                     let mut statement = conn.prepare(
@@ -1248,8 +1251,9 @@ mod tests {
                             .max()
                             .unwrap()
                     ),
-                    ("deferred_commands".to_string(), chains[2].1),
-                    ("descent_edges".to_string(), chains[3].1),
+                    ("cc_usage_token_ratio".to_string(), 1),
+                    ("deferred_commands".to_string(), chains[3].1),
+                    ("descent_edges".to_string(), chains[4].1),
                     (HOOK_CUT_NAMESPACE.to_string(), highest_migration_version()),
                     ("mid".to_string(), 4),
                     (

@@ -2584,6 +2584,14 @@ impl DetectedCompletion {
     }
 
     fn complete(&mut self, clean_eof: bool) -> Result<(), CompletionUncleanReason> {
+        self.complete_with_measurement(clean_eof, None)
+    }
+
+    fn complete_with_measurement(
+        &mut self,
+        clean_eof: bool,
+        measurement: Option<crate::usage_store::RequestSizeMeasurement>,
+    ) -> Result<(), CompletionUncleanReason> {
         if self.finished {
             return self
                 .result
@@ -2599,7 +2607,9 @@ impl DetectedCompletion {
             self.failure_reporter
                 .report(&self.lineage_key, reason.as_str());
         }
-        self.inner.0.finish_with(result);
+        self.inner
+            .0
+            .finish_with_measurement(result, if result.is_ok() { measurement } else { None });
         result
     }
 }
@@ -2623,6 +2633,13 @@ impl crate::transform::CompletionObserver for DetectedCompletion {
     }
     fn finish_outcome(&mut self, clean_eof: bool) -> Result<(), CompletionUncleanReason> {
         self.complete(clean_eof)
+    }
+    fn finish_outcome_with_measurement(
+        &mut self,
+        clean_eof: bool,
+        measurement: Option<crate::usage_store::RequestSizeMeasurement>,
+    ) -> Result<(), CompletionUncleanReason> {
+        self.complete_with_measurement(clean_eof, measurement)
     }
 }
 
@@ -3265,8 +3282,19 @@ impl<B> TeeBody<B> {
             );
         }
         let transport_clean = self.status == 200 && matches!(outcome, StreamOutcome::CleanEof);
+        let request_measurement = self.usage_record.as_ref().and_then(|record| {
+            record.store.request_measurement_from_response(
+                &self.accumulated,
+                self.content_encoding(),
+                record.counted_bytes,
+                i64::try_from(terminal_ms).unwrap_or(i64::MAX),
+            )
+        });
         let clean = if let Some(completion) = self.completion.as_mut() {
-            completion.0.finish_outcome(transport_clean).is_ok()
+            completion
+                .0
+                .finish_outcome_with_measurement(transport_clean, request_measurement)
+                .is_ok()
         } else if let Some(detector) = self.usage_detector.as_mut() {
             detector.finish(transport_clean).is_ok()
         } else {
@@ -3277,7 +3305,7 @@ impl<B> TeeBody<B> {
         if clean {
             if let Some(record) = &self.usage_record {
                 let enc = self.content_encoding().map(str::to_string);
-                record.store.record_from_response(
+                record.store.record_from_response_in_turn(
                     &record.scope_key,
                     &self.accumulated,
                     enc.as_deref(),

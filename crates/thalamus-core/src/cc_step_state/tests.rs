@@ -1006,6 +1006,7 @@ fn new_namespace_keeps_rollback_migration_chains_unchanged() {
         vec![
             ("cc_hook_cut_step", 1),
             ("cc_step_state", 8),
+            ("cc_usage_token_ratio", 1),
             ("deferred_commands", 2),
             ("descent_edges", 1),
             ("hook_cut", 1),
@@ -1042,6 +1043,14 @@ fn new_namespace_keeps_rollback_migration_chains_unchanged() {
     let new_outcome = db.migrate(NAMESPACE, MIGRATIONS).unwrap();
     assert_eq!(new_outcome.recorded, 8);
     assert_ne!(NAMESPACE, "mid");
+    let ratio_outcome = db
+        .migrate(
+            crate::usage_store::RATIO_NAMESPACE,
+            crate::usage_store::RATIO_MIGRATIONS,
+        )
+        .unwrap();
+    assert_eq!(ratio_outcome.recorded, 1);
+    assert!(!ratio_outcome.store_ahead());
 }
 
 #[test]

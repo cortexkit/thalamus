@@ -238,6 +238,10 @@ impl StepLane {
                 return Err(format!("{namespace} schema is ahead of this binary"));
             }
         }
+        config
+            .usage_store
+            .attach_persistence(shared.clone())
+            .map_err(|error| error.to_string())?;
         let inner = Arc::new(LaneInner {
             transport: config.transport,
             module_id: config.module_id,

@@ -213,6 +213,7 @@ class RollbackFloorCheck(unittest.TestCase):
             "runner_compaction": 1,
             "cc_async_compaction": 2,
             "cc_reminders": 1,
+            "cc_usage_token_ratio": 1,
         }
         staged = self.binary("async-gateway", {**deployed, **additions})
         rollback = self.binary("gateway-564b907", deployed)

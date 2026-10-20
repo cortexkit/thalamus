@@ -3856,7 +3856,7 @@ expect_red = ["cc_step_lane::tests::completion_tests::completion_without_stamp_f
 id = "cc-completion-terminal-writes-through-ledger"
 guards = "Finishing the sink durably terminalizes its row and advances the clean bound."
 file = "crates/thalamus-module/src/cc_step_lane/completion.rs"
-old = "ledger.finish_completion(&scope, &request, outcome)"
+old = "ledger.finish_completion_with_measurement(&scope, &request, outcome, measurement)"
 new = "Ok(true) /* NON-VACUITY BREAK */"
 test_file = "crates/thalamus-module/src/cc_step_lane/completion_tests.rs"
 runner = "cargo"
@@ -4037,8 +4037,8 @@ expect_red = ["proxy::tests::completion_tee_observes_bytes_past_capture_cap_and_
 id = "cc-completion-flush-finishes-clean-writer"
 guards = "Clean EOF explicitly finishes the completion writer beside the lineage cohort request."
 file = "crates/thalamus-core/src/proxy.rs"
-old = "completion.0.finish_outcome(transport_clean).is_ok()"
-new = "completion.0.finish_outcome(false).is_ok() /* NON-VACUITY BREAK */"
+old = ".finish_outcome_with_measurement(transport_clean, request_measurement)"
+new = ".finish_outcome_with_measurement(false, request_measurement) /* NON-VACUITY BREAK */"
 test_file = "crates/thalamus-core/src/proxy.rs"
 runner = "cargo"
 package = "thalamus-core"
@@ -4050,8 +4050,8 @@ expect_red = ["proxy::tests::completion_tee_observes_bytes_past_capture_cap_and_
 id = "cc-completion-flush-body-drop-is-unclean"
 guards = "A body drop or a non-200 response finishes the writer unclean."
 file = "crates/thalamus-core/src/proxy.rs"
-old = "completion.0.finish_outcome(transport_clean).is_ok()"
-new = "completion.0.finish_outcome(true).is_ok() /* NON-VACUITY BREAK */"
+old = ".finish_outcome_with_measurement(transport_clean, request_measurement)"
+new = ".finish_outcome_with_measurement(true, request_measurement) /* NON-VACUITY BREAK */"
 test_file = "crates/thalamus-core/src/proxy.rs"
 runner = "cargo"
 package = "thalamus-core"
@@ -9114,6 +9114,66 @@ runner = "cargo"
 package = "thalamus-module"
 target = "--bin ck-thalamus"
 expect_red = ["reminders::tests::list_without_a_declared_delivery_mode_is_refused_without_writing"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "usage-ratio-restored-after-restart"
+guards = "The first request after a gateway restart uses the conversation's last measured ratio."
+file = "crates/thalamus-core/src/usage_store.rs"
+old = "Ok(measurement) => measurement,"
+new = "Ok(_) => None, /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-core/src/usage_store.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["usage_store::tests::a_measured_estimate_survives_a_usage_store_restart"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "usage-ratio-zero-input-keeps-anchor"
+guards = "Zero or absent provider input usage cannot replace a usable ratio."
+file = "crates/thalamus-core/src/usage_store.rs"
+old = "if usage.current_total_input_tokens > 0 {"
+new = "if true { /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-core/src/usage_store.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["usage_store::tests::zero_or_absent_input_usage_does_not_replace_the_persisted_ratio"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "usage-ratio-idle-cache-eviction"
+guards = "Idle estimator-cache entries are evicted so cache misses do not accumulate."
+file = "crates/thalamus-core/src/usage_store.rs"
+old = ".retain(|key, _| active.contains(key));"
+new = ".retain(|_, _| true); /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-core/src/usage_store.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["usage_store::tests::sweep_idle_evicts_cached_measurements_and_reloads_persisted_ratio"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "usage-ratio-non-streaming-input-presence"
+guards = "A non-streaming response without input_tokens cannot supply a size reading."
+file = "crates/thalamus-core/src/usage_store.rs"
+old = ".and_then(serde_json::Value::as_u64)?;"
+new = ".and_then(serde_json::Value::as_u64).unwrap_or(0); /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-core/src/usage_store.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+expect_red = ["usage_store::tests::non_streaming_response_without_input_tokens_is_not_a_reading"]
 select = "expected"
 timeout_s = 600
 build_timeout_s = 1800

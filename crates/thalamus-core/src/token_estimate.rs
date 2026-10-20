@@ -100,8 +100,8 @@ pub fn counted_request_bytes(body: &[u8]) -> u64 {
 }
 impl UsageStore {
     /// Both paths use counted_request_bytes. The measured ratio is from the last
-    /// clean response; a cold session uses one token per four counted bytes,
-    /// rounded down deliberately. Restarting a process makes its sessions cold.
+    /// clean response or its persisted conversation ratio; with no measurement, use one
+    /// token per four counted bytes, rounded down deliberately.
     pub fn estimate_request(&self, key: &str, body: &[u8]) -> RequestEstimate {
         let counted_bytes = counted_request_bytes(body);
         match self.estimate_tokens_for(key, counted_bytes) {

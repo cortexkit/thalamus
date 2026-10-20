@@ -506,6 +506,24 @@ async fn registered_credentials_receive_the_exact_final_async_body() {
         Some("user-secret")
     );
 }
+#[tokio::test]
+async fn clean_completion_persists_request_ratio_for_a_restarted_estimator() {
+    let rig = rig().await;
+    assert!(rig.turn(HELLO).await.starts_with("HTTP/1.1 200"));
+    let key = rig
+        .mids
+        .current_conversation_key("step-session", None)
+        .unwrap();
+    let sent = rig.provider.bodies.lock().unwrap()[0].clone();
+    let counted = thalamus_core::counted_request_bytes(&sent);
+    assert!(counted > 4);
+
+    let restarted = thalamus_core::UsageStore::new();
+    restarted
+        .attach_persistence(rig.mids.shared_store())
+        .unwrap();
+    assert_eq!(restarted.estimate_tokens_for(&key, counted), Some(1));
+}
 
 #[path = "prefix_tests.rs"]
 mod prefix_tests;
