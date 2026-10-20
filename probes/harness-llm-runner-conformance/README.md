@@ -268,7 +268,7 @@ S=~/Work/Projects/CortexKit-scratch
 export CK_SUBC_BIN=$S/subconscious-481b9d4a/target/debug/ck-subc
 export CK_BUS_BIN=$S/subconscious-481b9d4a/target/debug/ck-bus
 export CK_MC_BIN=$S/mc-async-c8fa8ebf/ckdev-mc
-export CK_MC_CONTEXT_FIXTURE=$S/mc-async-c8fa8ebf/context-v102.db   # copied, never opened
+export CK_MC_CONTEXT_FIXTURE=$S/mc-async-c8fa8ebf/context-v102.db   # the test copies it; Magic Context writes only to the copy
 export THALAMUS_OPENCODE_BINS=$S/opencode-stock-1.18.35/opencode:$HOME/.opencode/bin/opencode
 export MC_LIVE_EVIDENCE=<durable folder outside target/>
 export TMPDIR=<private folder>   # the test's own temporary files
@@ -277,7 +277,9 @@ cargo test --locked --manifest-path probes/harness-llm-runner-conformance/Cargo.
   --test compaction_live -j 4 -- --ignored --nocapture
 ```
 
-Known limits of the run: the fake model emits no signed reasoning and no cache TTL. The
+Known limits of the run: the fake model returns no signed reasoning blocks (Anthropic's
+`thinking` blocks, which a provider rejects if history before them changes) and sets no
+prompt-cache lifetime, so the rules that depend on either aren't exercised. The
 historian model gets its own 200,000-token window (Magic Context sends its whole ~63 KB
 historian system prompt with every firing). Magic Context at revision c8fa8ebf reads the
 runner's `role.describe` and sends only the run limits declared there; its historian

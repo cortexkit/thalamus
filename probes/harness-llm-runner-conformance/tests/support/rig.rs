@@ -413,9 +413,10 @@ impl LlmRunnerSubject for Subject {
         // The one fixture capability the rig implements: the provider holds a call
         // with `hold: true` until the case releases it.
         declared.insert(Capability::HoldToolCalls);
-        // The run-limit groups, which the module declares only while it enforces them:
-        // its compaction service opens in this rig, so its step hook is installed. Each
-        // case also checks the live `role.describe` before it sends a limit.
+        // The run limits (step limit, output-token cap, no tools). The module declares
+        // each one in `role.describe` only while it can enforce it, which needs its
+        // compaction service's step hook; that service runs in this rig. Each case also
+        // checks the live `role.describe` before it sends a limit.
         declared.extend([
             Capability::MaxSteps,
             Capability::MaxOutputTokens,

@@ -402,7 +402,9 @@ async fn fold(
         ),
     );
 
-    // The view that carries the compartment: stored, and not yet applied, so no marker.
+    // Magic Context now builds a view that replaces those messages with the summary
+    // (its "compartment"). The runner must store that view before applying it, and
+    // must not write OpenCode's compaction marker until the view is applied.
     let applied_before = applied_version(rig, &session_ref);
     let newer = |rig: &mc_rig::Rig| {
         stored_views(rig, &session_ref)
@@ -599,8 +601,9 @@ async fn scenario(rig: &Arc<mc_rig::Rig>, model: &mc_model::Model, report: &mut 
     check_reads_and_notices(report, &account, &rig.events_ending(advanced), &page);
     let first_page = page.ok();
 
-    // Magic Context's historian folds the session's head into a compartment, and the
-    // view that carries it cuts the session.
+    // Magic Context's historian (its background summarizer, run here through the
+    // runner with the scripted model) summarizes the session's oldest messages, and
+    // the view carrying that summary replaces them in what the model is sent.
     fold(rig, model, &route, report, &mut n).await;
     if std::env::var_os("MC_LIVE_FOLD_ONLY").is_some() {
         return;
@@ -886,7 +889,8 @@ async fn scenario(rig: &Arc<mc_rig::Rig>, model: &mc_model::Model, report: &mut 
         Outcome::NotExercised,
         "the fake model emits no signed reasoning and no cache TTL, so neither rule was exercised live",
     );
-    // Point 10 (the historian child) is reported by the fold above.
+    // Point 10 of the live-attach checklist (the historian's own runner session) is
+    // reported by `fold`, which drives it.
 
     // Reads never change bytes once served.
     // The module restarted: the first session's route is opened again.
