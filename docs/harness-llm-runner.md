@@ -1,8 +1,8 @@
 # The harness module as an `llm-runner/v1` runner (OpenCode 1)
 
 `ck-thalamus-harness` serves the CortexKit `llm-runner/v1` role
-(`cortexkit-role-llm-runner` **=0.3.2**, published from commons
-`541c13f9d0ec816de6c48abf7fa33de8deb66612`) for sessions it runs in a private OpenCode 1
+(`cortexkit-role-llm-runner` **=0.3.4**, published from commons
+`6f7f122e5cd4b1c0298b082422b9d86b93934348`) for sessions it runs in a private OpenCode 1
 host. A consumer drives these sessions exactly as it drives any other runner: every op
 is a `{method, params}` request on a session-bound management route to
 `thalamus-harness`. The session is the route bind's `(harness, project_root, session)`.

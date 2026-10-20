@@ -8,7 +8,7 @@ its SUBC 0.32 / runner 0.3 contracts do not change the production workspace pins
 The module is consumed by path with its opt-in `test-support` and
 `runner-crash-hooks` features. The binary uses the module's actual `src/main.rs`,
 not a replacement wire server. The kit and runner contract are pinned exactly
-(`=0.8.1`, `=0.3.2`; 0.8.x needs llm-runner ^0.3.1); adding them to the root workspace would bring SUBC 0.32 beside
+(`=0.8.3`, `=0.3.4`; the kit requires a matching llm-runner 0.3.x); adding them to the root workspace would bring SUBC 0.32 beside
 production's 0.31 graph and break the production lock/daemon invariant checked by
 `probes/pin_reachability.py`.
 
@@ -219,16 +219,17 @@ to OpenCode, not the bytes the provider received; a step under an applied view i
 recorded, since a 0.3.1 view's replacements name no CompactionMessage. A build
 without the feature contains none of this code (`tests/runner_crash_hooks.rs`).
 
-Run on 2026-10-20 with daemon 481b9d4a and stock OpenCode 1.18.35, kit 0.8.1 and
-runner contract 0.3.2 (110 cases): **58 PASS, 2 FAIL, 43 SKIP, 7 N/A**. All seven tags
-cases, `compaction_unavailable_distinct_from_refuse`, the three `run_tool_calls` cases,
+Run on 2026-10-20 with daemon 481b9d4a and stock OpenCode 1.18.35, kit 0.8.3 and
+runner contract 0.3.4 (118 cases): **62 PASS, 4 FAIL, 46 SKIP, 6 N/A**. All seven tags
+cases, the four run-limit cases, the three `run_tool_calls` cases,
 `run_usage_counts_reported_steps` and `delivery_order_first_possible_mode` pass: a send
-naming `tool_result` first now goes out appended to the next tool result OpenCode sends
-(`crates/thalamus-harness-module/src/runner/tool_result.rs`). The two failures are
+naming `tool_result` first goes out appended to the next tool result OpenCode sends
+(`crates/thalamus-harness-module/src/runner/tool_result.rs`). The four failures:
 `crash_at_Admitted` and `crash_at_SendRecorded`, for the cause in the table under
-Status and checks below. The run before it, on the same kit, was 57 PASS, 3 FAIL,
-43 SKIP, 7 N/A; the one before that (kit 0.7.1, 109 cases) was 54 PASS, 5 FAIL,
-43 SKIP, 7 N/A.
+Status and checks below; `delivery_order_steer_receipt_durable_across_restart`, where a
+steer sent while a run waits on a held tool call answers `active` instead of `pending`;
+and `compaction_unavailable_distinct_from_refuse`, where the session doesn't retry
+compaction Setup after the provider's first answer failed or refused.
 
 ## Live compaction run (Magic Context)
 
