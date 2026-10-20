@@ -1,4 +1,5 @@
-//! The per-send run limits on OpenCode 1: `tools: []` only at a plan-less admission,
+//! The per-send run limits on OpenCode 1: `tools: []` only at admission, with or
+//! without a plan,
 //! `generation.max_output_tokens` frozen and carried to every model step, and
 //! `stop_when.max_steps` ending the run `max_steps` at the step past its limit, with that
 //! limit's tool calls sealed never-executed.
@@ -27,27 +28,48 @@ fn user_row(f: &Fixture) -> Value {
 }
 
 #[tokio::test]
-async fn no_tools_is_admission_only_and_never_beside_a_plan() {
+async fn no_tools_is_honoured_at_admission_with_or_without_a_plan_and_refused_later() {
     let f = fixture();
     // A non-empty list is not a tool policy this runner honours.
     let mut params = send("hello", "listed");
     params["tools"] = json!([{"name": "read"}]);
     let refused = f.call(&owner(), "session.send", params).await.unwrap_err();
     assert_eq!(refused.detail, Some(json!({"field": "tools"})));
-    // A plan freezes its own tools; "no tools" beside it is refused and writes nothing.
+    assert_eq!(f.sessions_written(), 0);
+
+    // `tools: []` beside a plan: the session is admitted with its plan, and its host is
+    // launched with every tool denied, the plan's tools included (§9.3.1).
+    let mut planned = binding_as("prefrontal-core");
+    planned.identity = BindIdentity::new("/tmp/project", "opencode", "planned");
     let mut params = send("hello", "planned");
     params["plan"] = worker_plan();
     params["tools"] = json!([]);
-    let refused = f.call(&owner(), "session.send", params).await.unwrap_err();
-    assert_eq!(refused.detail, Some(json!({"field": "tools"})));
-    assert_eq!(f.sessions_written(), 0);
-    assert!(f.host.launches.lock().unwrap().is_empty());
+    f.call(&planned, "session.send", params).await.unwrap();
+    {
+        let launches = f.host.launches.lock().unwrap();
+        assert!(launches[0].no_tools);
+        assert!(
+            !launches[0].selections.is_empty(),
+            "the plan was not applied beside tools: []"
+        );
+    }
+    let id = f.host.only();
+    f.host.answer(&id, "done", None);
+    // The plan froze the session's tools: any later `tools` is refused, even `[]`.
+    let written = f.sessions_written();
+    for tools in [json!([]), json!([{"name": "read"}])] {
+        let mut later = send("again", "planned-later");
+        later["tools"] = tools;
+        let refused = f.call(&planned, "session.send", later).await.unwrap_err();
+        assert_eq!(refused.detail, Some(json!({"field": "tools"})));
+    }
+    assert_eq!(f.sessions_written(), written);
 
     // A plan-less admission with `tools: []` launches its host with every tool denied.
     f.call(&owner(), "session.send", limited("hello", "first"))
         .await
         .unwrap();
-    assert!(f.host.launches.lock().unwrap()[0].no_tools);
+    assert!(f.host.launches.lock().unwrap()[1].no_tools);
     let id = f.host.only();
     f.host.answer(&id, "done", None);
 

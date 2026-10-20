@@ -5,10 +5,12 @@
 //! defines them for its `no_tools`, `max_output_tokens` and `max_steps` groups. The
 //! runner declares each group only while it can enforce it ([`super::describe_with`]).
 //!
-//! All three are fixed when the session is admitted. `tools` is accepted only on the
-//! admitting send of a plan-less session, because OpenCode 1 can only deny tools for
+//! All three are fixed when the session is admitted. `tools: []` is accepted only on
+//! the admitting send, with or without a plan: the model is then offered no tools at
+//! all, the plan's included (llm-runner §9.3.1). OpenCode 1 can only deny tools for
 //! good when it creates the session: a later change would rewrite the session's
-//! permissions, and putting tools back could widen them. `generation` and `stop_when`
+//! permissions, and putting tools back could widen them, so `tools` on any later send
+//! is refused, whatever it holds. `generation` and `stop_when`
 //! are frozen like the other admission members: a later send repeats them exactly or
 //! omits them, and one that differs is refused naming the member.
 use super::read::Row;

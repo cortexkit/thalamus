@@ -480,10 +480,6 @@ impl Runner {
         let mut compaction_item = None;
         let mut render_tags = false;
         let limits = super::run_params::parse(&object)?;
-        if limits.no_tools && plan.is_some() {
-            // A plan's tools are frozen at admission; "no tools" cannot sit beside them.
-            return Err(Refusal::invalid("tools"));
-        }
         let (admitted, plan_identity) = match &plan {
             None => (None, None),
             Some(plan) => {
