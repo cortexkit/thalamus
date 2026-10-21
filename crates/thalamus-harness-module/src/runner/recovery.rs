@@ -457,7 +457,7 @@ impl Runner {
                 tx.put_send(&send.send_id, &send)?;
             }
             tx.put_crash_edits(&session.lineage, &dropped)?;
-            tx.put_transcript(session, &snapshot, &kept_attribution, &runs)?;
+            tx.put_transcript(session, &snapshot, &kept_attribution, &runs, None)?;
             tx.put_session(session, now)?;
             tx.event(json!({"event":"lineage_changed", "lineage_id":session.lineage}));
             Ok(())

@@ -17,22 +17,21 @@ pub(super) fn requested(
     request.directives().map_err(Refusal::invalid)
 }
 
+/// The wake directive of a completed run that asked for one, parsed from the run's final
+/// assistant entry. `final_row` reads that entry; it is called only when the run's state
+/// and request make a directive possible, so other runs read no transcript at all.
 pub(super) fn evaluate(
-    run: &RunRecord,
-    rows: &[super::read::Row],
-    attribution: &[Option<String>],
-) -> Option<Vec<Directive>> {
+    run: &super::read::RunMeta,
+    final_row: impl FnOnce() -> Result<Option<super::read::Row>, Refusal>,
+) -> Result<Option<Vec<Directive>>, Refusal> {
     if run.state != "completed" || !run.directives.contains(&DirectiveName::Wake) {
-        return None;
+        return Ok(None);
     }
     // Rows come from the runner's stored transcript, never the rendered model view:
     // tags added by the runner must not change the model's trailing directive.
-    let row = rows
-        .iter()
-        .zip(attribution)
-        .rev()
-        .find(|(row, owner)| owner.as_deref() == Some(&run.run_id) && row.role == "assistant")?
-        .0;
+    let Some(row) = final_row()? else {
+        return Ok(None);
+    };
     let text = cortexkit_role_llm_runner::run::join_text_parts(&row.text);
-    parse_trailing(&text).map(|wake| vec![Directive::from(wake)])
+    Ok(parse_trailing(&text).map(|wake| vec![Directive::from(wake)]))
 }

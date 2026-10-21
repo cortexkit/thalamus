@@ -1593,5 +1593,11 @@ mod readiness;
 #[path = "tests_part_identity.rs"]
 mod part_identity;
 
+#[path = "tests_projections.rs"]
+mod projections;
+
+#[path = "tests_projection_cost.rs"]
+mod projection_cost;
+
 #[path = "tests_notices.rs"]
 mod notices;

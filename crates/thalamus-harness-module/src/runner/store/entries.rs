@@ -102,7 +102,7 @@ pub(crate) struct Page {
     pub entries: Vec<Entry>,
 }
 
-const COLUMNS: &str = "ordinal, mid, raw, written_at, role, parent_mid, origin,
+pub(super) const COLUMNS: &str = "ordinal, mid, raw, written_at, role, parent_mid, origin,
                       host_semantic_digest, entry_digest, run_id, delivered_as, anchor_mid, tag_rendered";
 const RANGE: &str = "SELECT ordinal, raw_bytes FROM harness_runner_entry
     WHERE session_ref=?1 AND lineage=?2 AND ordinal>=?3 ORDER BY ordinal LIMIT ?4";
@@ -118,20 +118,30 @@ pub(crate) struct Visits {
     pub written_bytes: usize,
     pub rebuild_rows: usize,
     pub vm_steps: i32,
+    /// Run-summary rows written.
+    pub projection_writes: usize,
 }
 #[cfg(test)]
 thread_local! {
     static VISITS: std::cell::Cell<Visits> = const { std::cell::Cell::new(Visits {
         body_rows: 0, body_bytes: 0, written_rows: 0, written_bytes: 0,
-        rebuild_rows: 0, vm_steps: 0,
+        rebuild_rows: 0, vm_steps: 0, projection_writes: 0,
     }) };
+    /// Ordinals of the entry bodies read, in read order, so a test can name the entries
+    /// an operation visited outside the range it served.
+    static VISITED: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 #[cfg(test)]
 pub(crate) fn take_visits() -> Visits {
+    VISITED.with(|visited| visited.borrow_mut().clear());
     VISITS.replace(Visits::default())
 }
 #[cfg(test)]
-fn visit(f: impl FnOnce(&mut Visits)) {
+pub(crate) fn take_visited() -> Vec<u64> {
+    VISITED.with(|visited| std::mem::take(&mut *visited.borrow_mut()))
+}
+#[cfg(test)]
+pub(super) fn visit(f: impl FnOnce(&mut Visits)) {
     VISITS.with(|cell| {
         let mut value = cell.get();
         f(&mut value);
@@ -139,13 +149,17 @@ fn visit(f: impl FnOnce(&mut Visits)) {
     });
 }
 
-fn extract(row: &Row<'_>) -> rusqlite::Result<Entry> {
+pub(super) fn extract(row: &Row<'_>) -> rusqlite::Result<Entry> {
     let raw: String = row.get(2)?;
     #[cfg(test)]
-    visit(|v| {
-        v.body_rows += 1;
-        v.body_bytes += raw.len();
-    });
+    {
+        visit(|v| {
+            v.body_rows += 1;
+            v.body_bytes += raw.len();
+        });
+        let ordinal: u64 = row.get(0)?;
+        VISITED.with(|visited| visited.borrow_mut().push(ordinal));
+    }
     // Corrupt rows must not become fabricated empty messages.
     serde_json::from_str::<Box<RawValue>>(&raw)
         .map_err(|e| rusqlite::Error::FromSqlConversionFailure(2, Type::Text, Box::new(e)))?;
@@ -213,6 +227,11 @@ impl Tx<'_> {
     ) -> rusqlite::Result<u64> {
         let catalog = self.entry_catalog(lineage)?;
         let start = catalog.entry_count;
+        // Summaries that do not describe exactly the entries before this append (rows
+        // stored before summaries existed, or a reset catalog) are rebuilt first.
+        if catalog.projection_through != Some(start) {
+            self.rebuild_projections(lineage, start)?;
+        }
         let mut host_count = catalog.host_count;
         let mut assistant = catalog.last_assistant_ordinal;
         let mut run = catalog.latest_attributed_run.as_deref();
@@ -272,10 +291,11 @@ impl Tx<'_> {
             last = Some(input.mid);
         }
         let count = start + inputs.len() as u64;
+        self.project_appended(lineage, start, inputs)?;
         self.tx.execute(
             "UPDATE harness_runner_lineage SET entry_count=?3, host_count=?4,
                 last_mid=?5, last_assistant_ordinal=?6, latest_attributed_run=?7,
-                source_epoch=?8, source_revision=?9, source_cursor=?10
+                source_epoch=?8, source_revision=?9, source_cursor=?10, projection_through=?3
             WHERE session_ref=?1 AND lineage=?2",
             params![
                 self.session_ref,

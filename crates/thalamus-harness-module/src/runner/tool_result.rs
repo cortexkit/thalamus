@@ -25,13 +25,11 @@
 //! dropped before they reach the shim.
 use super::*;
 use crate::bridge::shim::{Edit, Field, InsertPosition};
-use crate::compaction::opencode::{delivered_send, DELIVERED_SEND};
+use crate::compaction::opencode::DELIVERED_SEND;
 use cortexkit_role_llm_runner::{
     delivery_order::{Boundary, EntryDelivery, Mode},
     send::delivered_as,
 };
-use serde_json::value::RawValue;
-use std::collections::BTreeSet;
 
 /// What separates a tool's own output from a send appended to it.
 pub(super) const SEPARATOR: &str = "\n\n";
@@ -96,14 +94,11 @@ fn parts(row: &super::read::Row) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-/// The tool part a step's tool results can carry a send on: in the newest assistant
-/// entry of the history, which finished asking for tool results, its last completed
-/// tool part with a text output. `None` when the step sends no fresh tool result.
-fn carrier(history: &[String]) -> Option<(String, u32, String)> {
-    let message = history.iter().rev().find_map(|stored| {
-        let value: Value = serde_json::from_str(stored).ok()?;
-        (value["info"]["role"] == "assistant").then_some(value)
-    })?;
+/// The tool part a step's tool results can carry a send on: in `message`, the newest
+/// assistant entry of the history, which finished asking for tool results, its last
+/// completed tool part with a text output. `None` when the step sends no fresh tool
+/// result.
+pub(super) fn carrier(message: &Value) -> Option<(String, u32, String)> {
     if message["info"]["finish"] != "tool-calls" {
         return None;
     }
@@ -203,57 +198,59 @@ fn appends(sends: &[SendRecord], lineage: &str, tx: &store::Tx<'_>) -> rusqlite:
 /// beside the same gap, and an edit of a runner entry's parts is dropped (its text
 /// reaches the model inside the tool result instead, its tag prefix already in the
 /// recorded append).
-fn remap(edits: Vec<Edit>, history: &[String]) -> Vec<Edit> {
-    // Each history entry's id, and whether it is the runner's own.
-    let order: Vec<(String, bool)> = history
-        .iter()
-        .map(|stored| {
-            let value: Value = serde_json::from_str(stored).unwrap_or(Value::Null);
-            let mid = value["info"]["id"].as_str().unwrap_or_default().to_owned();
-            (mid, delivered_send(&value))
-        })
-        .collect();
-    let own: BTreeSet<&str> = order
-        .iter()
-        .filter(|(_, own)| *own)
-        .map(|(mid, _)| mid.as_str())
-        .collect();
-    if own.is_empty() {
-        return edits;
-    }
-    let position = |mid: &str| order.iter().position(|(m, _)| m == mid);
+///
+/// Each edit's messages are looked up by id, and their host neighbours through the
+/// origin index, so only the entries the edits name are ever visited.
+pub(super) fn remap(
+    edits: Vec<Edit>,
+    lineage: &str,
+    tx: &store::Tx<'_>,
+) -> rusqlite::Result<Vec<Edit>> {
+    let place = |mid: &str| tx.entry_place(lineage, mid);
+    let own = |mid: &str| -> rusqlite::Result<bool> { Ok(place(mid)?.is_some_and(|(_, own)| own)) };
     // An insertion into the gap where the entry at `at` sits: after the nearest host
     // message before it, else before the nearest host message after it.
-    let gap = |at: usize| -> Option<(String, InsertPosition)> {
-        order[..at]
-            .iter()
-            .rev()
-            .find(|(_, own)| !own)
-            .map(|(m, _)| (m.clone(), InsertPosition::After))
-            .or_else(|| {
-                order[at..]
-                    .iter()
-                    .find(|(_, own)| !own)
-                    .map(|(m, _)| (m.clone(), InsertPosition::Before))
-            })
+    let gap = |at: u64| -> rusqlite::Result<Option<(String, InsertPosition)>> {
+        if let Some(before) = match at.checked_sub(1) {
+            Some(last) => tx.host_entry_in(lineage, 0, last, false)?,
+            None => None,
+        } {
+            return Ok(Some((before, InsertPosition::After)));
+        }
+        Ok(tx
+            .host_entry_in(lineage, at, u64::MAX, true)?
+            .map(|after| (after, InsertPosition::Before)))
     };
     // The first and last host message of a range, or `None` when it holds none.
-    let bounds = |from_mid: &str, through_mid: &str| -> Option<(String, String)> {
-        let span = order.get(position(from_mid)?..=position(through_mid)?)?;
-        let first = span.iter().find(|(_, own)| !own)?;
-        let last = span.iter().rev().find(|(_, own)| !own)?;
-        Some((first.0.clone(), last.0.clone()))
+    let bounds = |from_mid: &str,
+                  through_mid: &str|
+     -> rusqlite::Result<Option<(String, String)>> {
+        let (Some((from, _)), Some((through, _))) = (place(from_mid)?, place(through_mid)?) else {
+            return Ok(None);
+        };
+        let first = tx.host_entry_in(lineage, from, through, true)?;
+        let last = tx.host_entry_in(lineage, from, through, false)?;
+        Ok(first.zip(last))
     };
-    let touches = |a: &str, b: &str| own.contains(a) || own.contains(b);
+    let touches = |a: &str, b: &str| -> rusqlite::Result<bool> { Ok(own(a)? || own(b)?) };
     let mut out = Vec::with_capacity(edits.len());
     for edit in edits {
         match edit {
             Edit::Insert {
                 anchor_mid,
                 messages,
-                ..
-            } if own.contains(anchor_mid.as_str()) => {
-                if let Some((anchor_mid, position)) = position(&anchor_mid).and_then(gap) {
+                position,
+            } => {
+                if !own(&anchor_mid)? {
+                    out.push(Edit::Insert {
+                        anchor_mid,
+                        position,
+                        messages,
+                    });
+                } else if let Some((anchor_mid, position)) = match place(&anchor_mid)? {
+                    Some((at, _)) => gap(at)?,
+                    None => None,
+                } {
                     out.push(Edit::Insert {
                         anchor_mid,
                         position,
@@ -264,8 +261,8 @@ fn remap(edits: Vec<Edit>, history: &[String]) -> Vec<Edit> {
             Edit::Drop {
                 from_mid,
                 through_mid,
-            } if touches(&from_mid, &through_mid) => {
-                if let Some((from_mid, through_mid)) = bounds(&from_mid, &through_mid) {
+            } if touches(&from_mid, &through_mid)? => {
+                if let Some((from_mid, through_mid)) = bounds(&from_mid, &through_mid)? {
                     out.push(Edit::Drop {
                         from_mid,
                         through_mid,
@@ -276,7 +273,7 @@ fn remap(edits: Vec<Edit>, history: &[String]) -> Vec<Edit> {
                 from_mid,
                 through_mid,
                 messages,
-            } if touches(&from_mid, &through_mid) => match bounds(&from_mid, &through_mid) {
+            } if touches(&from_mid, &through_mid)? => match bounds(&from_mid, &through_mid)? {
                 Some((from_mid, through_mid)) => out.push(Edit::Replace {
                     from_mid,
                     through_mid,
@@ -285,7 +282,10 @@ fn remap(edits: Vec<Edit>, history: &[String]) -> Vec<Edit> {
                 // The range holds runner entries only: its replacement goes into their
                 // place.
                 None => {
-                    if let Some((anchor_mid, position)) = position(&from_mid).and_then(gap) {
+                    if let Some((anchor_mid, position)) = match place(&from_mid)? {
+                        Some((at, _)) => gap(at)?,
+                        None => None,
+                    } {
                         out.push(Edit::Insert {
                             anchor_mid,
                             position,
@@ -299,11 +299,11 @@ fn remap(edits: Vec<Edit>, history: &[String]) -> Vec<Edit> {
             | Edit::ReplaceText { ref mid, .. }
             | Edit::RemovePart { ref mid, .. }
             | Edit::ReplacePart { ref mid, .. }
-                if own.contains(mid.as_str()) => {}
+                if own(mid)? => {}
             edit => out.push(edit),
         }
     }
-    out
+    Ok(out)
 }
 
 /// A view's version once tool-result appends ride on it: a digest of every edit the
@@ -355,13 +355,12 @@ impl Runner {
         if appends.is_empty() {
             return Ok(rendered);
         }
-        let snapshot = self
+        let mut edits = self
             .store
             .snapshot(session_ref, |tx| {
-                tx.temporary_full_snapshot(&session.lineage)
+                remap(rendered.edits, &session.lineage, tx)
             })
             .map_err(|_| "transcript_unreadable")?;
-        let mut edits = remap(rendered.edits, &snapshot.history);
         // After the engine's edits, so a tag the engine prepends to the same output
         // stays in front of the tool's text and the send follows it.
         edits.extend(appends);
@@ -400,7 +399,11 @@ impl Runner {
 
     /// Lands the held `tool_result` sends this step's fresh tool result can carry.
     /// Returns whether any landed. Callers hold the session's lock.
-    fn land_tool_results(&self, session_ref: &str) -> Result<bool, Error> {
+    ///
+    /// The carrier comes from the lineage's newest assistant entry, the only transcript
+    /// body read, and the sends' own entries are appended after the existing ones
+    /// without loading them.
+    pub(super) fn land_tool_results(&self, session_ref: &str) -> Result<bool, Error> {
         let Some(mut session) = self.session(session_ref).map_err(|r| r.message)? else {
             return Ok(false);
         };
@@ -416,10 +419,13 @@ impl Runner {
         }) {
             return Ok(false);
         }
-        let mut snapshot = self.store.snapshot(session_ref, |tx| {
-            tx.temporary_full_snapshot(&session.lineage)
-        })?;
-        let Some((mid, _wire_part, call_key)) = carrier(&snapshot.history) else {
+        let newest = self
+            .store
+            .snapshot(session_ref, |tx| tx.newest_assistant(&session.lineage))?;
+        let Some((mid, _wire_part, call_key)) = newest
+            .and_then(|entry| serde_json::from_str::<Value>(&entry.raw).ok())
+            .and_then(|message| carrier(&message))
+        else {
             return Ok(false);
         };
         let part = self
@@ -428,7 +434,12 @@ impl Runner {
                 tx.native_part_position(&session.lineage, &mid, &call_key)
             })?
             .ok_or("native carrier part identity is unavailable")?;
-        let mut runs: Vec<RunRecord> = self.store.read(session_ref, |tx| tx.runs())?;
+        let runs: Vec<super::read::RunMeta> =
+            self.store.read(session_ref, |tx| tx.run_summaries())?;
+        // The run whose step carries the sends: the lineage's newest run in progress.
+        let carrying = runs.iter().rev().find(|r| {
+            r.lineage == session.lineage && matches!(r.state.as_str(), "active" | "pending")
+        });
         let now = self.now();
         let native = session
             .host
@@ -441,8 +452,11 @@ impl Runner {
             .with_tool_result()
             .with_run_in_progress();
         let mut changed = Vec::new();
-        let mut events = Vec::new();
-        let mut run_changed = BTreeSet::new();
+        // Each landed send's entry id and bytes, call key, delivery time and the delivery
+        // event it reports, in landing order.
+        let mut landed: Vec<(String, String, String, u64, Value)> = Vec::new();
+        // Full records of the runs the sends join, the only run records decoded.
+        let mut joined: BTreeMap<String, RunRecord> = BTreeMap::new();
         for (index, send) in sends.iter_mut().enumerate() {
             if send.lineage != session.lineage
                 || send.state != SendState::Accepted
@@ -475,22 +489,8 @@ impl Runner {
                     let entry_mid = entry_mid(&send.send_id);
                     let intent = LandingIntent {
                         lineage: session.lineage.clone(),
-                        tag_rendered: runs
-                            .iter()
-                            .rev()
-                            .find(|r| {
-                                r.lineage == session.lineage
-                                    && matches!(r.state.as_str(), "active" | "pending")
-                            })
-                            .is_some_and(|r| r.tag_rendered),
-                        run_id: runs
-                            .iter()
-                            .rev()
-                            .find(|r| {
-                                r.lineage == session.lineage
-                                    && matches!(r.state.as_str(), "active" | "pending")
-                            })
-                            .map(|r| r.run_id.clone()),
+                        tag_rendered: carrying.is_some_and(|r| r.tag_rendered),
+                        run_id: carrying.map(|r| r.run_id.clone()),
                         landing: Landing {
                             mid: mid.clone(),
                             part,
@@ -529,57 +529,81 @@ impl Runner {
             let delivered = Delivered::new(delivered_as::STEP).with_ref(&call_key);
             send.delivered = Some(delivered.clone());
             // It joins the run whose step carries it, as a steer does.
-            if let Some(run) = runs
-                .iter_mut()
-                .find(|r| Some(&r.run_id) == intent.run_id.as_ref())
-            {
-                send.run_id = run.run_id.clone();
-                run.steers.push(send.send_id.clone());
-                run_changed.insert(run.run_id.clone());
+            if let Some(run_id) = intent.run_id.as_ref() {
+                if !joined.contains_key(run_id) {
+                    if let Some(run) = self
+                        .store
+                        .read(session_ref, |tx| tx.run::<RunRecord>(run_id))?
+                    {
+                        joined.insert(run_id.clone(), run);
+                    }
+                }
+                if let Some(run) = joined.get_mut(run_id) {
+                    send.run_id = run.run_id.clone();
+                    run.steers.push(send.send_id.clone());
+                }
             }
-            events.push(json!({"event": "message", "ordinal": snapshot.history.len(), "mid": entry_mid, "role": "user"}));
-            events.push(json!({"event": "delivered", "send_id": send.send_id, "as": delivered.r#as, "ref": delivered.r#ref}));
-            snapshot.history.push(entry);
-            snapshot.written_at.push(at);
+            landed.push((
+                entry_mid,
+                entry,
+                call_key,
+                at,
+                json!({"event": "delivered", "send_id": send.send_id, "as": delivered.r#as, "ref": delivered.r#ref}),
+            ));
             changed.push(index);
         }
         if changed.is_empty() {
             return Ok(false);
         }
         session.last_activity = now;
+        let delivered_as: Vec<String> = landed
+            .iter()
+            .map(|(_, _, call_key, _, _)| {
+                serde_json::to_string(&EntryDelivery::new(Mode::ToolResult).with_call_key(call_key))
+                    .expect("an entry delivery is JSON")
+            })
+            .collect();
+        // Each new entry belongs to the run its send now names, and is tagged by that
+        // run's frozen policy.
+        let owners: Vec<(String, bool)> = changed
+            .iter()
+            .map(|index| {
+                let run_id = sends[*index].run_id.clone();
+                let tag_rendered = runs
+                    .iter()
+                    .find(|r| r.run_id == run_id)
+                    .is_some_and(|r| r.tag_rendered);
+                (run_id, tag_rendered)
+            })
+            .collect();
         // Recorded before the view goes out: the step that sends it replays from here.
         self.store.write(session_ref, |tx| {
-            let rows = super::read::parse_rows(
-                snapshot
-                    .history
-                    .iter()
-                    .map(|s| RawValue::from_string(s.clone()).expect("stored JSON"))
-                    .collect(),
-            );
-            let mut messages = BTreeMap::new();
-            for (send, landing) in landings(&sends, &session.lineage) {
-                messages.insert(landing.entry_mid.clone(), send.run_id.clone());
-            }
-            // Keep existing run assignments. The new reminder joins the run carrying
-            // its step without changing attribution of assistant rows with no parent.
-            let mut attribution: Vec<_> =
-                snapshot.entries.iter().map(|e| e.run_id.clone()).collect();
-            attribution.extend(
-                super::read::attribute(&rows, &messages)
-                    .into_iter()
-                    .skip(attribution.len()),
-            );
-            tx.put_transcript(&session, &snapshot, &attribution, &runs)?;
+            let entries: Vec<super::store::transcript::NewEntry<'_>> = landed
+                .iter()
+                .zip(&delivered_as)
+                .zip(&owners)
+                .map(|(((_, entry, _, at, _), delivered_as), (run_id, tag_rendered))| {
+                    super::store::transcript::NewEntry {
+                        raw: entry,
+                        written_at: *at,
+                        run_id: Some(run_id),
+                        delivered_as: Some(delivered_as),
+                        tag_rendered: *tag_rendered,
+                    }
+                })
+                .collect();
+            let start = tx.append_transcript(&session, &entries)?;
             tx.put_session(&session, now)?;
             for index in &changed {
                 tx.put_send(&sends[*index].send_id, &sends[*index])?;
                 tx.finish_landing_intent(&sends[*index].send_id)?;
             }
-            for run in runs.iter().filter(|r| run_changed.contains(&r.run_id)) {
+            for run in joined.values() {
                 tx.put_run(&run.run_id, run)?;
             }
-            for event in events {
-                tx.event(event);
+            for (offset, (mid, _, _, _, delivered)) in landed.iter().enumerate() {
+                tx.event(json!({"event": "message", "ordinal": start + offset as u64, "mid": mid, "role": "user"}));
+                tx.event(delivered.clone());
             }
             Ok(())
         })?;

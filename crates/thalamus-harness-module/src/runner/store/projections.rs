@@ -1,0 +1,296 @@
+//! Per-run facts and small indexes kept beside the immutable entries, so status, result,
+//! page and tool-result readers answer from them instead of parsing the transcript.
+//!
+//! Every fact here is written in the same transaction as the entry rows it describes:
+//! `append_entries` folds each new attributed entry into its run's summary, and a
+//! change of an older entry's run (a late delivery receipt, say) rebuilds the summaries
+//! of exactly the runs that gained or lost it. A summary records the last ordinal it
+//! folded, so a replayed append can never count an entry twice.
+use super::{entries::*, params, OptionalExtension, Tx};
+use crate::runner::usage::{facts, EntryFacts};
+use cortexkit_role_llm_runner::run::RunUsage;
+use std::collections::BTreeMap;
+
+/// One run's stored summary in one lineage.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct RunFacts {
+    /// Token usage of the run's finished model steps, in ordinal order.
+    pub usage: RunUsage,
+    /// Finished, error-free answers: what the step limit counts.
+    pub completed_steps: u64,
+    pub start: Option<u64>,
+    /// The run's newest entry of any role.
+    pub last_entry: Option<u64>,
+    /// The run's newest assistant entry and how it finished.
+    pub final_assistant: Option<u64>,
+    pub final_finish: Option<String>,
+    /// The last ordinal folded in.
+    pub through: Option<u64>,
+}
+
+impl RunFacts {
+    fn fold(&mut self, ordinal: u64, facts: EntryFacts) {
+        if self.through.is_some_and(|through| ordinal <= through) {
+            return;
+        }
+        self.through = Some(ordinal);
+        self.start.get_or_insert(ordinal);
+        self.last_entry = Some(ordinal);
+        if facts.assistant {
+            self.final_assistant = Some(ordinal);
+            self.final_finish = facts.finish;
+        }
+        if facts.step {
+            self.usage.record_step(
+                &facts.provider,
+                &facts.model,
+                facts.variant.as_deref(),
+                facts.usage,
+            );
+        }
+        if facts.completed_step {
+            self.completed_steps += 1;
+        }
+    }
+}
+
+fn parse(raw: &str) -> rusqlite::Result<serde_json::Value> {
+    serde_json::from_str(raw).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
+}
+
+impl Tx<'_> {
+    pub(crate) fn run_facts(
+        &self,
+        lineage: &str,
+        run_id: &str,
+    ) -> rusqlite::Result<Option<RunFacts>> {
+        self.tx
+            .query_row(
+                "SELECT start_ordinal, last_entry_ordinal, final_assistant_ordinal, final_finish,
+                    completed_steps, usage, projection_through
+                 FROM harness_runner_run_summary WHERE session_ref=?1 AND lineage=?2 AND run_id=?3",
+                params![self.session_ref, lineage, run_id],
+                |r| {
+                    let usage: String = r.get(5)?;
+                    Ok(RunFacts {
+                        start: r.get(0)?,
+                        last_entry: r.get(1)?,
+                        final_assistant: r.get(2)?,
+                        final_finish: r.get(3)?,
+                        completed_steps: r.get(4)?,
+                        usage: super::decode(&usage)?,
+                        through: r.get(6)?,
+                    })
+                },
+            )
+            .optional()
+    }
+
+    fn put_run_facts(&self, lineage: &str, run_id: &str, facts: &RunFacts) -> rusqlite::Result<()> {
+        #[cfg(test)]
+        visit(|v| v.projection_writes += 1);
+        // `state` is a column of the original schema that nothing reads: a run's state
+        // lives in its run record.
+        self.tx.execute(
+            "INSERT INTO harness_runner_run_summary(session_ref,lineage,run_id,state,start_ordinal,
+                last_entry_ordinal,final_assistant_ordinal,final_finish,completed_steps,usage,projection_through)
+             VALUES (?1,?2,?3,'',?4,?5,?6,?7,?8,?9,?10)
+             ON CONFLICT(session_ref,lineage,run_id) DO UPDATE SET start_ordinal=excluded.start_ordinal,
+                last_entry_ordinal=excluded.last_entry_ordinal,
+                final_assistant_ordinal=excluded.final_assistant_ordinal,
+                final_finish=excluded.final_finish, completed_steps=excluded.completed_steps,
+                usage=excluded.usage, projection_through=excluded.projection_through",
+            params![
+                self.session_ref,
+                lineage,
+                run_id,
+                facts.start,
+                facts.last_entry,
+                facts.final_assistant,
+                facts.final_finish,
+                facts.completed_steps,
+                super::encode(&facts.usage)?,
+                facts.through
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Fold entries just appended at `start..` into their runs' summaries. Only the new
+    /// entries' own bytes are parsed.
+    pub(super) fn project_appended(
+        &self,
+        lineage: &str,
+        start: u64,
+        inputs: &[EntryInput<'_>],
+    ) -> rusqlite::Result<()> {
+        let mut runs: BTreeMap<&str, RunFacts> = BTreeMap::new();
+        for (offset, input) in inputs.iter().enumerate() {
+            let Some(run_id) = input.run_id else {
+                continue;
+            };
+            if !runs.contains_key(run_id) {
+                let stored = self.run_facts(lineage, run_id)?.unwrap_or_default();
+                runs.insert(run_id, stored);
+            }
+            let value = parse(input.raw)?;
+            runs.get_mut(run_id)
+                .expect("inserted above")
+                .fold(start + offset as u64, facts(&value));
+        }
+        for (run_id, facts) in &runs {
+            self.put_run_facts(lineage, run_id, facts)?;
+        }
+        Ok(())
+    }
+
+    /// Rebuild the summaries of `run_ids` from their own entries, after an older entry
+    /// moved between runs. Reads only those runs' entries, by the run index.
+    pub(crate) fn reproject_runs<'r>(
+        &self,
+        lineage: &str,
+        run_ids: impl IntoIterator<Item = &'r str>,
+    ) -> rusqlite::Result<()> {
+        for run_id in run_ids {
+            self.tx.execute(
+                "DELETE FROM harness_runner_run_summary WHERE session_ref=?1 AND lineage=?2 AND run_id=?3",
+                params![self.session_ref, lineage, run_id],
+            )?;
+            let mut statement = self.tx.prepare(&format!(
+                "SELECT {COLUMNS} FROM harness_runner_entry
+                 WHERE session_ref=?1 AND lineage=?2 AND run_id=?3 ORDER BY ordinal"
+            ))?;
+            let entries = statement
+                .query_map(params![self.session_ref, lineage, run_id], extract)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut facts_of_run = RunFacts::default();
+            for entry in &entries {
+                facts_of_run.fold(entry.ordinal, facts(&parse(&entry.raw)?));
+            }
+            if !entries.is_empty() {
+                self.put_run_facts(lineage, run_id, &facts_of_run)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Rebuild every run summary of `lineage` from its first `count` entries. This is the
+    /// explicit full pass for entries stored before summaries existed, or whose catalog
+    /// was reset; ordinary appends never take it.
+    pub(super) fn rebuild_projections(&self, lineage: &str, count: u64) -> rusqlite::Result<()> {
+        self.tx.execute(
+            "DELETE FROM harness_runner_run_summary WHERE session_ref=?1 AND lineage=?2",
+            params![self.session_ref, lineage],
+        )?;
+        let mut runs: BTreeMap<String, RunFacts> = BTreeMap::new();
+        if count > 0 {
+            let mut statement = self.tx.prepare(&format!(
+                "SELECT {COLUMNS} FROM harness_runner_entry
+                 WHERE session_ref=?1 AND lineage=?2 AND ordinal<?3 ORDER BY ordinal"
+            ))?;
+            let mut rows = statement.query(params![self.session_ref, lineage, count])?;
+            while let Some(row) = rows.next()? {
+                let entry = extract(row)?;
+                #[cfg(test)]
+                visit(|v| v.rebuild_rows += 1);
+                if let Some(run_id) = &entry.run_id {
+                    runs.entry(run_id.clone())
+                        .or_default()
+                        .fold(entry.ordinal, facts(&parse(&entry.raw)?));
+                }
+            }
+        }
+        for (run_id, facts) in &runs {
+            self.put_run_facts(lineage, run_id, facts)?;
+        }
+        self.tx.execute(
+            "UPDATE harness_runner_lineage SET projection_through=?3 WHERE session_ref=?1 AND lineage=?2",
+            params![self.session_ref, lineage, count],
+        )?;
+        Ok(())
+    }
+
+    /// The run of the lineage's newest entry, read from its index row only:
+    /// `Some(None)` when that entry belongs to no run.
+    pub(crate) fn newest_entry_run(
+        &self,
+        lineage: &str,
+    ) -> rusqlite::Result<Option<Option<String>>> {
+        self.tx
+            .query_row(
+                "SELECT run_id FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2
+                 ORDER BY ordinal DESC LIMIT 1",
+                params![self.session_ref, lineage],
+                |r| r.get(0),
+            )
+            .optional()
+    }
+
+    /// One entry, body included.
+    pub(crate) fn entry_at(&self, lineage: &str, ordinal: u64) -> rusqlite::Result<Option<Entry>> {
+        self.tx
+            .query_row(
+                &format!("SELECT {COLUMNS} FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3"),
+                params![self.session_ref, lineage, ordinal],
+                extract,
+            )
+            .optional()
+    }
+
+    /// The lineage's newest assistant entry, found through the role index: the only body
+    /// read.
+    pub(crate) fn newest_assistant(&self, lineage: &str) -> rusqlite::Result<Option<Entry>> {
+        self.tx
+            .query_row(
+                &format!(
+                    "SELECT {COLUMNS} FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2
+                    AND role='assistant' ORDER BY ordinal DESC LIMIT 1"
+                ),
+                params![self.session_ref, lineage],
+                extract,
+            )
+            .optional()
+    }
+
+    /// An entry's ordinal and whether the runner wrote it (a send delivered with a tool
+    /// result) rather than the host.
+    pub(crate) fn entry_place(
+        &self,
+        lineage: &str,
+        mid: &str,
+    ) -> rusqlite::Result<Option<(u64, bool)>> {
+        self.tx
+            .query_row(
+                "SELECT ordinal, origin='runner' FROM harness_runner_entry
+                 WHERE session_ref=?1 AND lineage=?2 AND mid=?3",
+                params![self.session_ref, lineage, mid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+    }
+
+    /// The nearest host entry at an ordinal in `low..=high`, from the low end when
+    /// `first`, else from the high end.
+    pub(crate) fn host_entry_in(
+        &self,
+        lineage: &str,
+        low: u64,
+        high: u64,
+        first: bool,
+    ) -> rusqlite::Result<Option<String>> {
+        if low > high {
+            return Ok(None);
+        }
+        let order = if first { "ASC" } else { "DESC" };
+        self.tx
+            .query_row(
+                &format!(
+                    "SELECT mid FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2
+                     AND origin='host' AND ordinal>=?3 AND ordinal<=?4 ORDER BY ordinal {order} LIMIT 1"
+                ),
+                params![self.session_ref, lineage, low, high.min(i64::MAX as u64)],
+                |r| r.get(0),
+            )
+            .optional()
+    }
+}

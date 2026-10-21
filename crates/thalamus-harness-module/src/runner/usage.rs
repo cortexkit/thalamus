@@ -30,8 +30,11 @@
 //! counted in `unreported_steps`. §6.4 forbids writing a total no step reported as `0`;
 //! the cost is that a provider's genuine `0` reads as "not known", which §6.4 allows
 //! (an absent total is "not known", a present one a lower bound).
+#[cfg(test)]
 use super::read::Row;
-use cortexkit_role_llm_runner::run::{RunUsage, StepUsage};
+#[cfg(test)]
+use cortexkit_role_llm_runner::run::RunUsage;
+use cortexkit_role_llm_runner::run::StepUsage;
 use serde_json::Value;
 
 /// One stored count, if it is a reading (above zero).
@@ -59,9 +62,44 @@ pub(super) fn step(info: &Value) -> StepUsage {
     usage
 }
 
-/// The usage of run `run_id`: every completed assistant row the run owns is one step,
-/// counted under the provider, model and variant the row names. `attribution` is
-/// [`super::read::attribute`] over `rows`.
+/// What one stored entry adds to its run's summary, read from the entry once when it is
+/// stored so later status and result reads never parse the transcript again.
+pub(super) struct EntryFacts {
+    pub assistant: bool,
+    pub finish: Option<String>,
+    /// A finished model step: see [`is_step`].
+    pub step: bool,
+    /// A finished, error-free answer, as the step limit counts it.
+    pub completed_step: bool,
+    pub provider: String,
+    pub model: String,
+    pub variant: Option<String>,
+    pub usage: StepUsage,
+}
+
+/// The run-summary facts of one message, by the same rules the full-history readers
+/// apply to a parsed row (`is_step`, and the step limit's count of completed steps).
+pub(super) fn facts(value: &Value) -> EntryFacts {
+    let info = &value["info"];
+    let assistant = info["role"] == "assistant";
+    let completed = info["time"]["completed"].is_number();
+    let summary = info["summary"] == true;
+    let marker = crate::compaction::opencode::marker(value);
+    EntryFacts {
+        assistant,
+        finish: info["finish"].as_str().map(str::to_owned),
+        step: assistant && completed && !summary && !marker,
+        completed_step: assistant && !summary && completed && info.get("error").is_none(),
+        provider: info["providerID"].as_str().unwrap_or_default().to_owned(),
+        model: info["modelID"].as_str().unwrap_or_default().to_owned(),
+        variant: info["variant"].as_str().map(str::to_owned),
+        usage: step(info),
+    }
+}
+
+/// The usage of run `run_id` computed from every row of the history at once. The runner
+/// itself keeps this as a stored per-run summary; tests compare the two.
+#[cfg(test)]
 pub(super) fn run_usage(rows: &[Row], attribution: &[Option<String>], run_id: &str) -> RunUsage {
     let mut usage = RunUsage::new();
     for (row, _) in rows
@@ -83,6 +121,7 @@ pub(super) fn run_usage(rows: &[Row], attribution: &[Option<String>], run_id: &s
 
 /// A finished model step: a completed assistant row that is not OpenCode's compaction
 /// summary or marker.
+#[cfg(test)]
 fn is_step(row: &Row) -> bool {
     row.role == "assistant" && row.completed && !row.summary && !row.marker
 }

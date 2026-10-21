@@ -12323,9 +12323,9 @@ select = "expected"
 id = "harness-runner-user-command-read-isolation"
 guards = "Person-only replies must never be exposed by session.read."
 file = "crates/thalamus-harness-module/src/runner/read.rs"
-old = "let head = self.store.last_cursor(&session_ref)?;"
-new = '''let head = self.store.last_cursor(&session_ref)?;
-        let commands: Vec<serde_json::Value> = self.store.read(&session_ref, |tx| tx.user_commands())?;
+old = "let head = self.store.last_cursor(session_ref)?;"
+new = '''let head = self.store.last_cursor(session_ref)?;
+        let commands: Vec<serde_json::Value> = self.store.read(session_ref, |tx| tx.user_commands())?;
         if !commands.is_empty() { // NON-VACUITY BREAK
             return Ok(json!({"messages":commands}).to_string());
         }'''
@@ -13230,3 +13230,230 @@ select = "expected"
 expect_red = ["runner::tests::user_commands::removals::a_copy_from_before_a_deletion_does_not_bring_the_command_records_back", "runner::tests::user_commands::removals::the_first_open_backfills_a_deletion_made_before_the_journal"]
 timeout_s = 900
 build_timeout_s = 1800
+
+[[control]]
+id = "harness-runner-read100-skips-history-read"
+guards = "A session.read page reads only the entries it serves and at most one more, never the rest of the lineage."
+file = "crates/thalamus-harness-module/src/runner/read.rs"
+old = "        let head = self.store.last_cursor(session_ref)?;"
+new = '''        let _ = self.store.snapshot(session_ref, |tx| tx.full_entry_snapshot(&session.lineage))?; // NON-VACUITY BREAK
+        let head = self.store.last_cursor(session_ref)?;'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_projections.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::projections::session_read_page_visits_only_served_entries", "runner::tests::projection_cost::projection_reader_costs_at_20000"]
+select = "expected"
+
+[[control]]
+id = "harness-runner-status-skips-history-read"
+guards = "run.status answers from the run's stored summary and reads no transcript body."
+file = "crates/thalamus-harness-module/src/runner/read.rs"
+old = "        // `run.result` reads the same stored summary, so a run's status and its result"
+new = '''        let _ = self.store.snapshot(session_ref, |tx| tx.full_entry_snapshot(&session.lineage))?; // NON-VACUITY BREAK
+        // `run.result` reads the same stored summary, so a run's status and its result'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_projections.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::projections::run_summary_readers_visit_no_transcript_body", "runner::tests::projection_cost::projection_reader_costs_at_20000"]
+select = "expected"
+
+[[control]]
+id = "harness-runner-result-reads-only-final-message"
+guards = "run.result reads only the final message's body; usage and positions come from the stored summary."
+file = "crates/thalamus-harness-module/src/runner/read.rs"
+old = "        // The final message is the run's newest assistant entry, or with none its newest"
+new = '''        let _ = self.store.snapshot(session_ref, |tx| tx.full_entry_snapshot(&session.lineage))?; // NON-VACUITY BREAK
+        // The final message is the run's newest assistant entry, or with none its newest'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_projections.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::projections::run_summary_readers_visit_no_transcript_body", "runner::tests::projection_cost::projection_reader_costs_at_20000"]
+select = "expected"
+
+[[control]]
+id = "harness-runner-page-final-needs-ended-run"
+guards = "A page marks a run's newest entry final only once the run has ended in the current lineage."
+file = "crates/thalamus-harness-module/src/runner/read.rs"
+old = ".is_some_and(|r| r.terminal() && r.lineage == session.lineage);"
+new = ".is_some(); // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-module/src/runner/tests_projections.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::projections::tool_result_landing_reads_only_carrier_and_new_entries"]
+select = "expected"
+
+[[control]]
+id = "harness-runner-entry-delivery-projection"
+guards = "Observation records how each delivered send appears on its entry, so pages serve delivered_as without reading sends."
+file = "crates/thalamus-harness-module/src/runner/events.rs"
+old = "let deliveries = self.entry_deliveries(&sends)?;"
+new = "let deliveries: BTreeMap<String, String> = BTreeMap::new(); // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-module/src/runner/tests_projections.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::projections::many_sends_parentless_and_personal_rows_match_the_full_readers"]
+select = "expected"
+
+[[control]]
+id = "harness-runner-observation-reconciles-late-attribution"
+guards = "An observation that finds no new rows still writes when stored attribution or deliveries no longer match the receipts."
+file = "crates/thalamus-harness-module/src/runner/events.rs"
+old = "                    && projected"
+new = "                    && (projected || true) // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-module/src/runner/tests_projections.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::projections::a_late_receipt_moves_stored_entries_and_rebuilds_only_their_run"]
+select = "expected"
+
+[[control]]
+id = "harness-runner-reattribution-rebuilds-run-summaries"
+guards = "When an older entry changes run, the summaries of both runs are rebuilt in the same transaction."
+file = "crates/thalamus-harness-module/src/runner/store/transcript.rs"
+old = "            if changed > 0 {"
+new = "            if changed > 0 && false { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-module/src/runner/tests_projections.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::projections::a_late_receipt_moves_stored_entries_and_rebuilds_only_their_run", "runner::tests::projection_cost::projection_reader_costs_at_20000"]
+select = "expected"
+
+[[control]]
+id = "harness-runner-tool-carrier-uses-newest-index"
+guards = "Tool-result landing finds its carrier through the role index, reading one body, and appends without loading the lineage."
+file = "crates/thalamus-harness-module/src/runner/tool_result.rs"
+old = ".snapshot(session_ref, |tx| tx.newest_assistant(&session.lineage))?;"
+new = ".snapshot(session_ref, |tx| { let _ = tx.full_entry_snapshot(&session.lineage)?; tx.newest_assistant(&session.lineage) })?; // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-module/src/runner/tests_projections.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::projections::tool_result_landing_reads_only_carrier_and_new_entries"]
+select = "expected"
+
+[[control]]
+id = "harness-runner-tool-remap-uses-origin-index"
+guards = "Edits around a runner-owned entry are remapped by MID and origin-index lookups, reading no transcript body."
+file = "crates/thalamus-harness-module/src/runner/tool_result.rs"
+old = "    let place = |mid: &str| tx.entry_place(lineage, mid);"
+new = '''    let _ = tx.full_entry_snapshot(lineage)?; // NON-VACUITY BREAK
+    let place = |mid: &str| tx.entry_place(lineage, mid);'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_projections.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::projections::tool_result_landing_reads_only_carrier_and_new_entries", "runner::tests::projection_cost::projection_reader_costs_at_20000"]
+select = "expected"
+
+[[control]]
+id = "harness-runner-run-summary-omits-calls"
+guards = "The run summary column that status, result, head and pages decode never carries the run's tool calls."
+file = "crates/thalamus-harness-module/src/runner/store.rs"
+old = 'fields.remove("calls");'
+new = 'let _ = "calls"; // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-module/src/runner/tests_projections.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::projections::the_run_summary_column_carries_no_tool_calls"]
+select = "expected"
+
+[[control]]
+id = "harness-runner-run-summary-replay-guard"
+guards = "A run summary records the last ordinal it folded, so a replayed fold never counts an entry twice."
+file = "crates/thalamus-harness-module/src/runner/store/projections.rs"
+old = "if self.through.is_some_and(|through| ordinal <= through) {"
+new = "if false { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-module/src/runner/store/entries/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::store::entries::tests::a_replayed_fold_never_counts_an_entry_twice"]
+select = "expected"
+
+[[control]]
+id = "harness-runner-copy-lineage-keeps-summaries"
+guards = "Moving a session to a new lineage without changing its entries carries the run summaries with them."
+file = "crates/thalamus-harness-module/src/runner/store/transcript.rs"
+old = 'FROM harness_runner_run_summary WHERE session_ref=?1 AND lineage=?2"'
+new = 'FROM harness_runner_run_summary WHERE session_ref=?1 AND lineage=?2 AND 0 /* NON-VACUITY BREAK */"'
+test_file = "crates/thalamus-harness-module/src/runner/store/entries/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::store::entries::tests::copied_lineage_keeps_its_run_summaries"]
+select = "expected"
+
+[[control]]
+id = "harness-runner-open-rebuilds-stale-summaries"
+guards = "Entries stored before run summaries existed get their summaries when the store opens, before any read."
+file = "crates/thalamus-harness-module/src/runner/store.rs"
+old = "for (session_ref, lineage, count) in stale {"
+new = "for (session_ref, lineage, count) in stale.into_iter().take(0) { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-module/src/runner/store/entries/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::store::entries::tests::entries_stored_without_summaries_get_them_when_the_store_opens"]
+select = "expected"
+
+[[control]]
+id = "harness-runner-append-rebuilds-lost-summaries"
+guards = "An append onto entries whose summaries are missing rebuilds them before folding the new entries."
+file = "crates/thalamus-harness-module/src/runner/store/entries.rs"
+old = "if catalog.projection_through != Some(start) {"
+new = "if false { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-module/src/runner/store/entries/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::store::entries::tests::an_append_after_lost_summaries_rebuilds_them_first"]
+select = "expected"
+
+[[control]]
+id = "harness-runner-append-folds-run-summary"
+guards = "Every attributed entry is folded into its run's usage summary in the transaction that stores it."
+file = "crates/thalamus-harness-module/src/runner/store/entries.rs"
+old = "        self.project_appended(lineage, start, inputs)?;"
+new = "        // NON-VACUITY BREAK: summaries no longer follow appends"
+test_file = "crates/thalamus-harness-module/src/runner/tests_projections.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::projections::usage_zero_absent_and_by_model_agree_on_status_and_result"]
+select = "expected"
+
+[[control]]
+id = "harness-runner-step-limits-skip-history-read"
+guards = "Run step limits count steps from the run summary and the newest entry's index row, reading no transcript body."
+file = "crates/thalamus-harness-module/src/runner/run_params.rs"
+old = "let Some(run_id) = tx.newest_entry_run(&session.lineage)?.flatten() else {"
+new = '''let _ = tx.full_entry_snapshot(&session.lineage)?; // NON-VACUITY BREAK
+                    let Some(run_id) = tx.newest_entry_run(&session.lineage)?.flatten() else {'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_projections.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::projections::step_limits_count_steps_from_the_run_summary"]
+select = "expected"
+
+[[control]]
+id = "harness-runner-retention-erases-run-projections"
+guards = "Expiry and its journal replay erase the run summaries that status, result and pages read, so no projection of a retired session survives in the live store or an older copy."
+file = "crates/thalamus-harness-module/src/runner/store/retention.rs"
+old = '''    "harness_runner_run_summary",
+    "harness_runner_crash_edit",'''
+new = '''    "harness_runner_crash_edit", // NON-VACUITY BREAK: run summaries are no longer erased'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_user_command_removals.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::user_commands::removals::a_copy_from_before_a_deletion_does_not_bring_the_command_records_back"]
+select = "expected"

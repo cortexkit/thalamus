@@ -19,12 +19,13 @@ use serde_json::value::RawValue;
 use thalamus_harness::contract::DeliveryId;
 
 /// The transport frame limit a complete reply must fit, header included.
-const FRAME_LIMIT: u64 = 4_194_304;
-const FRAME_HEADER: u64 = 21;
+pub(super) const FRAME_LIMIT: u64 = 4_194_304;
+pub(super) const FRAME_HEADER: u64 = 21;
 pub(super) const DEFAULT_LIMIT: u64 = 50;
 pub(super) const MAX_LIMIT: u64 = 500;
 
 /// What the runner reads from one host row; the row's bytes are kept beside it.
+#[derive(Clone)]
 pub(super) struct Row {
     pub raw: Box<RawValue>,
     pub id: String,
@@ -137,47 +138,81 @@ pub(super) fn outcome(rows: &[&Row], cancelled: bool) -> Option<(String, Option<
 }
 
 #[derive(Serialize)]
-struct Entry<'a> {
-    ordinal: u64,
-    mid: &'a str,
-    role: &'a str,
-    time: &'a Value,
-    written_at: u64,
+pub(super) struct Entry<'a> {
+    pub ordinal: u64,
+    pub mid: &'a str,
+    pub role: &'a str,
+    pub time: &'a Value,
+    pub written_at: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    delivered_as: Option<cortexkit_role_llm_runner::delivery_order::EntryDelivery>,
-    tool_calls: Vec<ToolCallAttribution>,
+    pub delivered_as: Option<cortexkit_role_llm_runner::delivery_order::EntryDelivery>,
+    pub tool_calls: Vec<ToolCallAttribution>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    run: Option<RunAttribution>,
+    pub run: Option<RunAttribution>,
     /// One `{part, tag}` row per part, tagged or not. A part's tag never changes.
-    tags: Vec<cortexkit_role_llm_runner::tags::PartTag>,
-    message: &'a RawValue,
+    pub tags: Vec<cortexkit_role_llm_runner::tags::PartTag>,
+    pub message: &'a RawValue,
+}
+
+/// The run fields status, result, head and page readers need: the run record as
+/// [`store::Tx::put_run`] keeps it without its tool calls.
+#[derive(Clone, Debug, Deserialize)]
+pub(super) struct RunMeta {
+    pub run_id: String,
+    pub lineage: String,
+    pub state: String,
+    #[serde(default)]
+    pub tag_rendered: bool,
+    #[serde(default)]
+    pub directives: Vec<cortexkit_role_llm_runner::directives::DirectiveName>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub error: Option<Value>,
+    #[serde(default)]
+    pub context_ceiling: Option<cortexkit_role_llm_runner::errors::ContextCeilingDetail>,
+    #[serde(default)]
+    pub steers: Vec<String>,
+}
+impl RunMeta {
+    pub(super) fn terminal(&self) -> bool {
+        !matches!(self.state.as_str(), "pending" | "active")
+    }
+}
+
+/// A page envelope's `delivered_as`, as an entry stores it.
+fn encoded(delivery: &cortexkit_role_llm_runner::delivery_order::EntryDelivery) -> String {
+    serde_json::to_string(delivery).expect("an entry delivery is JSON")
 }
 
 impl Runner {
-    /// Host message ids the runner delivered, mapped to the run each belongs to.
-    pub(super) fn delivered_messages(
+    /// How every delivered send of the session appears on a page, by the message id it
+    /// was written under: a send delivered with a tool result as its own entry, and an
+    /// ordered send the host wrote as the message its receipt names.
+    pub(super) fn entry_deliveries(
         &self,
-        session_ref: &str,
-        session: &SessionRecord,
-    ) -> Result<BTreeMap<String, String>, Refusal> {
-        let sends: Vec<SendRecord> = self.store.read(session_ref, |tx| tx.sends())?;
-        let ledger = self
-            .ledger
-            .lock()
-            .map_err(|_| Refusal::transient("ledger unavailable"))?;
-        let mut messages = BTreeMap::new();
-        for send in sends.iter().filter(|s| s.lineage == session.lineage) {
-            if let Ok(Some(receipt)) = ledger.record(&DeliveryId(send.delivery_id.clone())) {
-                if let Some(metadata) = receipt.host_metadata {
-                    messages.insert(metadata.message_id.0, send.run_id.clone());
+        sends: &[SendRecord],
+    ) -> Result<BTreeMap<String, String>, &'static str> {
+        use cortexkit_role_llm_runner::delivery_order::{EntryDelivery, Mode};
+        let ledger = self.ledger.lock().map_err(|_| "ledger mutex poisoned")?;
+        let mut deliveries = BTreeMap::new();
+        for send in sends {
+            if let Some(landing) = send.ordered.as_ref().and_then(|o| o.tool_result.as_ref()) {
+                deliveries.insert(
+                    landing.entry_mid.clone(),
+                    encoded(&EntryDelivery::new(Mode::ToolResult).with_call_key(&landing.call_key)),
+                );
+                continue;
+            }
+            if let Some(mode) = send.ordered.as_ref().and_then(|o| o.landed_as) {
+                if let Ok(Some(receipt)) = ledger.record(&DeliveryId(send.delivery_id.clone())) {
+                    if let Some(meta) = receipt.host_metadata {
+                        deliveries.insert(meta.message_id.0, encoded(&EntryDelivery::new(mode)));
+                    }
                 }
             }
         }
-        // A send delivered with a tool result is an entry of the run that carried it.
-        for (send, landing) in super::tool_result::landings(&sends, &session.lineage) {
-            messages.insert(landing.entry_mid.clone(), send.run_id.clone());
-        }
-        Ok(messages)
+        Ok(deliveries)
     }
 
     /// The current lineage for a read, or the refusal a read of it gets.
@@ -202,23 +237,6 @@ impl Runner {
             return Err(Refusal::expired(at));
         }
         Ok(Some(session))
-    }
-
-    pub(super) async fn temporary_run_snapshot(
-        &self,
-        session_ref: &str,
-        session: &SessionRecord,
-    ) -> Result<Vec<Row>, Refusal> {
-        let snapshot = self.store.snapshot(session_ref, |tx| {
-            tx.temporary_full_snapshot(&session.lineage)
-        })?;
-        let raw = snapshot
-            .history
-            .iter()
-            .map(|s| RawValue::from_string(s.clone()))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| Refusal::transient("invalid ingested history"))?;
-        Ok(parse_rows(raw))
     }
 
     pub(super) async fn read(&self, binding: &Binding, params: &Value) -> Result<String, Refusal> {
@@ -257,61 +275,49 @@ impl Runner {
                 None,
             ));
         }
-        let session_ref = binding.session_ref()?;
-        let head = self.store.last_cursor(&session_ref)?;
-        let catalog = self
-            .store
-            .snapshot(&session_ref, |tx| tx.entry_catalog(&session.lineage))?;
-        let sends: Vec<SendRecord> = self.store.read(&session_ref, |tx| tx.sends())?;
-        let mut deliveries = BTreeMap::new();
-        {
-            let ledger = self
-                .ledger
-                .lock()
-                .map_err(|_| Refusal::transient("ledger unavailable"))?;
-            for send in &sends {
-                if let Some(landing) = send.ordered.as_ref().and_then(|o| o.tool_result.as_ref()) {
-                    deliveries.insert(
-                        landing.entry_mid.clone(),
-                        cortexkit_role_llm_runner::delivery_order::EntryDelivery::new(
-                            cortexkit_role_llm_runner::delivery_order::Mode::ToolResult,
-                        )
-                        .with_call_key(&landing.call_key),
-                    );
-                    continue;
-                }
-                if let Some(mode) = send.ordered.as_ref().and_then(|o| o.landed_as) {
-                    if let Ok(Some(receipt)) = ledger.record(&DeliveryId(send.delivery_id.clone()))
-                    {
-                        if let Some(meta) = receipt.host_metadata {
-                            deliveries.insert(
-                                meta.message_id.0,
-                                cortexkit_role_llm_runner::delivery_order::EntryDelivery::new(mode),
-                            );
-                        }
-                    }
-                }
-            }
-        }
-        let runs: Vec<RunRecord> = self.store.read(&session_ref, |tx| tx.runs())?;
-        let finals: BTreeMap<String, u64> = runs
-            .iter()
-            .filter(|r| r.terminal() && r.lineage == session.lineage)
-            .filter_map(|r| {
-                self.store
-                    .read(&session_ref, |tx| {
-                        tx.last_run_ordinal(&session.lineage, &r.run_id)
-                    })
-                    .ok()
-                    .flatten()
-                    .map(|i| (r.run_id.clone(), i))
-            })
-            .collect();
         let limit = request.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT) as usize;
         let cap = request
             .max_bytes
             .unwrap_or(MAX_BYTES_DEFAULT)
             .min(MAX_BYTES_MAXIMUM) as usize;
+        self.page(&session_ref, &session, mode, limit, cap)
+    }
+
+    /// One `session.read` page of the current lineage, after observation. It reads the
+    /// served entries' bodies (and at most one more, to learn that the next one does not
+    /// fit), each entry's stored run and delivery, and for each run on the page its
+    /// state and newest ordinal: never the lineage's other entries, sends or runs.
+    pub(super) fn page(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        mode: ReadMode<'_>,
+        limit: usize,
+        cap: usize,
+    ) -> Result<String, Refusal> {
+        let head = self.store.last_cursor(session_ref)?;
+        let catalog = self
+            .store
+            .snapshot(session_ref, |tx| tx.entry_catalog(&session.lineage))?;
+        // A run's entry is marked final when the run has ended and this is the newest
+        // entry it owns. Each run on the page is looked up once.
+        let finals: std::cell::RefCell<BTreeMap<String, Option<u64>>> = Default::default();
+        let final_of = |run_id: &str| -> Result<Option<u64>, Refusal> {
+            if let Some(found) = finals.borrow().get(run_id) {
+                return Ok(*found);
+            }
+            let found = self.store.snapshot(session_ref, |tx| {
+                let ended = tx
+                    .run_summary::<RunMeta>(run_id)?
+                    .is_some_and(|r| r.terminal() && r.lineage == session.lineage);
+                if !ended {
+                    return Ok(None);
+                }
+                tx.last_run_ordinal(&session.lineage, run_id)
+            })?;
+            finals.borrow_mut().insert(run_id.to_owned(), found);
+            Ok(found)
+        };
         let compaction = self.compaction();
         // An entry whose stored bytes or tags cannot be read refuses the whole page as
         // retryable: a provider must never see an entry with its tags missing.
@@ -333,24 +339,33 @@ impl Runner {
                 serde_json::from_str(row.raw.get()).map_err(|_| unreadable(index, "not_json"))?;
             let tags = match &compaction {
                 Some(compaction) => compaction
-                    .part_tags(&session_ref, &session.lineage, &message)
+                    .part_tags(session_ref, &session.lineage, &message)
                     .map_err(|error| unreadable(index, &error.to_string()))?,
                 None => (0..message["parts"].as_array().map_or(0, Vec::len))
                     .map(|i| cortexkit_role_llm_runner::tags::PartTag::untagged(i.to_string()))
                     .collect(),
             };
-            let run = stored.run_id.as_ref().map(|run_id| RunAttribution {
-                run_id: run_id.clone(),
-                episode: "1".into(),
-                is_final: finals.get(run_id) == Some(&stored.ordinal),
-            });
+            let run = match &stored.run_id {
+                Some(run_id) => Some(RunAttribution {
+                    run_id: run_id.clone(),
+                    episode: "1".into(),
+                    is_final: final_of(run_id)? == Some(stored.ordinal),
+                }),
+                None => None,
+            };
+            let delivered_as = stored
+                .delivered_as
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()
+                .map_err(|_| unreadable(index, "delivery_not_json"))?;
             serde_json::to_string(&Entry {
                 ordinal: index as u64,
                 mid: &row.id,
                 role: &row.role,
                 time: &row.time,
                 written_at: stored.written_at,
-                delivered_as: deliveries.get(&row.id).cloned(),
+                delivered_as,
                 tool_calls: row
                     .tool_calls
                     .iter()
@@ -369,7 +384,7 @@ impl Runner {
             }
             ReadMode::After { mid, .. } => match self
                 .store
-                .read(&session_ref, |tx| tx.entry_ordinal(&session.lineage, mid))?
+                .read(session_ref, |tx| tx.entry_ordinal(&session.lineage, mid))?
             {
                 Some(index) => Some(index as usize + 1),
                 None => {
@@ -386,7 +401,7 @@ impl Runner {
         let fetch = |index: usize| -> Result<super::store::entries::Entry, Refusal> {
             let size = self
                 .store
-                .read(&session_ref, |tx| {
+                .read(session_ref, |tx| {
                     tx.entry_size(&session.lineage, index as u64)
                 })?
                 .ok_or_else(|| unreadable(index, "entry_missing"))?;
@@ -400,7 +415,7 @@ impl Runner {
                 ));
             }
             self.store
-                .snapshot(&session_ref, |tx| {
+                .snapshot(session_ref, |tx| {
                     tx.entry_page(
                         &session.lineage,
                         super::store::entries::PageFrom::Range(index as u64),
@@ -415,52 +430,28 @@ impl Runner {
         };
         let fits =
             |bytes: usize, entry: &String, count: usize| count == 0 || bytes + entry.len() < cap;
-        match start {
-            Some(start) => {
-                for index in start..catalog.entry_count as usize {
-                    if picked.len() == limit {
-                        break;
-                    }
-                    let stored = match fetch(index) {
-                        Ok(stored) => stored,
-                        Err(error)
-                            if error.code == errors::REPLY_TOO_LARGE && !picked.is_empty() =>
-                        {
-                            break
-                        }
-                        Err(error) => return Err(error),
-                    };
-                    let entry = encode(&stored)?;
-                    if !fits(bytes, &entry, picked.len()) {
-                        break;
-                    }
-                    bytes += entry.len() + 1;
-                    picked.push((index, entry));
-                }
+        let ordinals: Box<dyn Iterator<Item = usize>> = match start {
+            Some(start) => Box::new(start..catalog.entry_count as usize),
+            None => Box::new((0..catalog.entry_count as usize).rev()),
+        };
+        for index in ordinals {
+            if picked.len() == limit {
+                break;
             }
-            None => {
-                for index in (0..catalog.entry_count as usize).rev() {
-                    if picked.len() == limit {
-                        break;
-                    }
-                    let stored = match fetch(index) {
-                        Ok(stored) => stored,
-                        Err(error)
-                            if error.code == errors::REPLY_TOO_LARGE && !picked.is_empty() =>
-                        {
-                            break
-                        }
-                        Err(error) => return Err(error),
-                    };
-                    let entry = encode(&stored)?;
-                    if !fits(bytes, &entry, picked.len()) {
-                        break;
-                    }
-                    bytes += entry.len() + 1;
-                    picked.push((index, entry));
-                }
-                picked.reverse();
+            let stored = match fetch(index) {
+                Ok(stored) => stored,
+                Err(error) if error.code == errors::REPLY_TOO_LARGE && !picked.is_empty() => break,
+                Err(error) => return Err(error),
+            };
+            let entry = encode(&stored)?;
+            if !fits(bytes, &entry, picked.len()) {
+                break;
             }
+            bytes += entry.len() + 1;
+            picked.push((index, entry));
+        }
+        if start.is_none() {
+            picked.reverse();
         }
         let next = picked
             .last()
@@ -516,7 +507,7 @@ impl Runner {
         if let Some(head) = self.store.last_cursor(&session_ref)? {
             meta = meta.with_head(head.to_head());
         }
-        let runs: Vec<RunRecord> = self.store.read(&session_ref, |tx| tx.runs())?;
+        let runs: Vec<RunMeta> = self.store.read(&session_ref, |tx| tx.run_summaries())?;
         if let Some(run) = runs.iter().rev().find(|r| {
             r.lineage == session.lineage && !matches!(r.state.as_str(), "pending" | "retracted")
         }) {
@@ -534,9 +525,41 @@ impl Runner {
         session_ref: &str,
         session: &SessionRecord,
         run_id: &str,
-    ) -> Result<Option<RunRecord>, Refusal> {
-        let run: Option<RunRecord> = self.store.read(session_ref, |tx| tx.run(run_id))?;
+    ) -> Result<Option<RunMeta>, Refusal> {
+        let run: Option<RunMeta> = self.store.read(session_ref, |tx| tx.run_summary(run_id))?;
         Ok(run.filter(|r| r.lineage == session.lineage && r.state != "retracted"))
+    }
+
+    /// The run's stored summary in the current lineage; a run with no entry yet has an
+    /// empty one.
+    fn run_facts(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        run_id: &str,
+    ) -> Result<super::store::projections::RunFacts, Refusal> {
+        Ok(self
+            .store
+            .snapshot(session_ref, |tx| tx.run_facts(&session.lineage, run_id))?
+            .unwrap_or_default())
+    }
+
+    /// One stored entry, parsed: the only transcript body status and result ever read.
+    fn entry_row(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        ordinal: u64,
+    ) -> Result<Row, Refusal> {
+        let stored = self
+            .store
+            .snapshot(session_ref, |tx| tx.entry_at(&session.lineage, ordinal))?
+            .ok_or_else(|| Refusal::transient("a transcript entry cannot be read right now"))?;
+        let raw = RawValue::from_string(stored.raw)
+            .map_err(|_| Refusal::transient("invalid ingested history"))?;
+        parse_rows(vec![raw])
+            .pop()
+            .ok_or_else(|| Refusal::transient("invalid ingested history"))
     }
 
     pub(super) async fn run_status(
@@ -565,13 +588,25 @@ impl Runner {
         let Some(run) = self.run_in(&session_ref, &session, &run_id)? else {
             return Ok(json!({"state": "unknown"}));
         };
+        self.run_status_of(&session_ref, &session, &run)
+    }
+
+    /// The `run.status` answer for `run`, from its stored record and summary. It reads no
+    /// transcript body unless the run asked for wake directives and completed, when it
+    /// reads the run's final answer to parse them.
+    pub(super) fn run_status_of(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        run: &RunMeta,
+    ) -> Result<Value, Refusal> {
         let state = if run.state == "pending" {
             "active"
         } else {
             run.state.as_str()
         };
         let waiting = (state == "active")
-            .then(|| self.compaction().and_then(|c| c.waiting(&session_ref)))
+            .then(|| self.compaction().and_then(|c| c.waiting(session_ref)))
             .flatten();
         let mut status = match waiting {
             // The model step is held at the ceiling while a view is awaited.
@@ -590,36 +625,34 @@ impl Runner {
             status = status.with_error(error);
         }
         if run.terminal() {
-            let sends: Vec<SendRecord> = self.store.read(&session_ref, |tx| tx.sends())?;
-            let undelivered = run
-                .steers
-                .iter()
-                .filter(|id| {
-                    !sends.iter().any(|s| {
-                        &&s.send_id == id && s.delivered.as_ref().is_some_and(|d| d.is_delivered())
-                    })
-                })
-                .cloned()
-                .collect();
+            // Only the steers' own delivery results are read, never the session's sends.
+            let undelivered = self.store.snapshot(session_ref, |tx| {
+                let mut undelivered = Vec::new();
+                for id in &run.steers {
+                    let delivered: Option<cortexkit_role_llm_runner::send::Delivered> =
+                        tx.send_delivered(id)?;
+                    if !delivered.is_some_and(|d| d.is_delivered()) {
+                        undelivered.push(id.clone());
+                    }
+                }
+                Ok(undelivered)
+            })?;
             status = status.with_undelivered_steers(undelivered);
         }
-        let rows = self.temporary_run_snapshot(&session_ref, &session).await?;
-        let attribution = attribute(&rows, &self.delivered_messages(&session_ref, &session)?);
-        // `run.result` builds its usage with this same `run_usage` call over the same rows,
-        // so a run's status and its result always report identical token counts.
-        status = status.with_usage(super::usage::run_usage(&rows, &attribution, &run.run_id));
-        status.directives = super::directives::evaluate(&run, &rows, &attribution);
+        let facts = self.run_facts(session_ref, session, &run.run_id)?;
+        // `run.result` reads the same stored summary, so a run's status and its result
+        // always report identical token counts.
+        status = status.with_usage(facts.usage.clone());
+        status.directives = super::directives::evaluate(run, || {
+            facts
+                .final_assistant
+                .map(|ordinal| self.entry_row(session_ref, session, ordinal))
+                .transpose()
+        })?;
         let mut value = serde_json::to_value(status).expect("run status is JSON");
         if run.terminal() {
-            if let Some(last) = rows
-                .iter()
-                .zip(&attribution)
-                .rev()
-                .find(|(r, a)| a.as_deref() == Some(&run.run_id) && r.role == "assistant")
-            {
-                if let Some(finish) = &last.0.finish {
-                    value["final_step_finish_reason"] = json!(finish);
-                }
+            if let Some(finish) = &facts.final_finish {
+                value["final_step_finish_reason"] = json!(finish);
             }
         }
         Ok(value)
@@ -637,6 +670,17 @@ impl Runner {
         let run = self
             .run_in(&session_ref, &session, &request.run_id)?
             .ok_or_else(unknown)?;
+        self.run_result_of(&session_ref, &session, &run)
+    }
+
+    /// The `run.result` answer for `run`, from its stored record and summary. The only
+    /// transcript body it reads is the final message of a completed run.
+    pub(super) fn run_result_of(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        run: &RunMeta,
+    ) -> Result<Value, Refusal> {
         let state = if run.state == "pending" {
             "active"
         } else {
@@ -654,33 +698,32 @@ impl Runner {
         {
             result = result.with_error(error);
         }
-        let rows = self.temporary_run_snapshot(&session_ref, &session).await?;
-        let attribution = attribute(&rows, &self.delivered_messages(&session_ref, &session)?);
-        result = result.with_usage(super::usage::run_usage(&rows, &attribution, &run.run_id));
-        result.directives = super::directives::evaluate(&run, &rows, &attribution);
-        if run.state == "completed" {
-            let index = rows
-                .iter()
-                .zip(&attribution)
-                .rposition(|(r, a)| a.as_deref() == Some(&run.run_id) && r.role == "assistant")
-                .or_else(|| {
-                    attribution
-                        .iter()
-                        .rposition(|a| a.as_deref() == Some(&run.run_id))
-                });
-            if let Some(index) = index {
-                let row = &rows[index];
-                let text = if row.role == "assistant" {
-                    cortexkit_role_llm_runner::run::join_text_parts(&row.text)
-                } else {
-                    String::new()
-                };
-                result = result.with_final_message(FinalMessage {
-                    ordinal: index as u64,
-                    mid: row.id.clone(),
-                    text,
-                });
-            }
+        let facts = self.run_facts(session_ref, session, &run.run_id)?;
+        result = result.with_usage(facts.usage.clone());
+        // The final message is the run's newest assistant entry, or with none its newest
+        // entry of any role.
+        let index = facts.final_assistant.or(facts.last_entry);
+        let final_row = match (run.state == "completed", index) {
+            (true, Some(index)) => Some((index, self.entry_row(session_ref, session, index)?)),
+            _ => None,
+        };
+        result.directives = super::directives::evaluate(run, || {
+            Ok(final_row
+                .as_ref()
+                .filter(|_| facts.final_assistant.is_some())
+                .map(|(_, row)| row.clone()))
+        })?;
+        if let Some((index, row)) = final_row {
+            let text = if row.role == "assistant" {
+                cortexkit_role_llm_runner::run::join_text_parts(&row.text)
+            } else {
+                String::new()
+            };
+            result = result.with_final_message(FinalMessage {
+                ordinal: index,
+                mid: row.id.clone(),
+                text,
+            });
         }
         Ok(serde_json::to_value(result).expect("run result is JSON"))
     }

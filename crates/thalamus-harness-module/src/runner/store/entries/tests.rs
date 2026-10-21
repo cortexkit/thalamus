@@ -547,7 +547,9 @@ fn page_catalog_active_lineage_and_summary_share_one_snapshot() {
         tx.create_lineage("old")?;
         tx.append_entries("old", &[input("old", &original)], SourceCheckpoint::default())?;
         tx.tx.execute("INSERT INTO harness_runner_session VALUES ('session','{\"lineage\":\"old\",\"history\":[]}',1)", [])?;
-        tx.tx.execute("INSERT INTO harness_runner_run_summary(session_ref,lineage,run_id,state,usage) VALUES ('session','old','run','old-state','{}')", [])?;
+        // The append above already wrote this run's summary row; mark it so the snapshot
+        // can tell it from the concurrent writer's change.
+        assert_eq!(tx.tx.execute("UPDATE harness_runner_run_summary SET state='old-state' WHERE session_ref='session' AND lineage='old' AND run_id='run'", [])?, 1);
         Ok(())
     }).unwrap();
     // The managed store leases its identity exclusively. A second SQLite connection
@@ -686,4 +688,108 @@ fn synthetic_payload(size: usize) -> String {
     let mut text = "xxxxxxxxxxxxxxxxxxxxxxxx\n".repeat(size.div_ceil(25));
     text.truncate(size);
     text
+}
+
+/// A raw assistant step reporting `input` uncached input tokens.
+fn step_raw(mid: &str, input: u64) -> String {
+    serde_json::json!({"info":{"id":mid,"role":"assistant","parentID":"parent","providerID":"p","modelID":"m",
+        "time":{"created":1,"completed":2},"finish":"stop","tokens":{"input":input,"output":0,"reasoning":0,"cache":{"read":0,"write":0}}},
+        "parts":[{"id":format!("part_{mid}"),"type":"text","text":"t"}]})
+    .to_string()
+}
+
+fn append_steps(store: &Store, lineage: &str, steps: &[(&str, u64)]) {
+    let raws: Vec<_> = steps
+        .iter()
+        .map(|(mid, input)| step_raw(mid, *input))
+        .collect();
+    store
+        .write("session", |tx| {
+            for ((mid, _), raw) in steps.iter().zip(&raws) {
+                tx.append_entries(lineage, &[input(mid, raw)], SourceCheckpoint::default())?;
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+fn facts(store: &Store, lineage: &str) -> super::super::projections::RunFacts {
+    store
+        .snapshot("session", |tx| tx.run_facts(lineage, "run"))
+        .unwrap()
+        .expect("the run has a summary")
+}
+
+#[test]
+fn a_replayed_fold_never_counts_an_entry_twice() {
+    let (_, store) = fixture();
+    append_steps(&store, "lineage", &[("a", 3), ("b", 4)]);
+    let once = facts(&store, "lineage");
+    assert_eq!(
+        (once.usage.steps, once.usage.input_tokens, once.through),
+        (2, Some(7), Some(1))
+    );
+    // Fold the same appended entry again, as a retried projection would.
+    let raw = step_raw("b", 4);
+    store
+        .write("session", |tx| {
+            tx.project_appended("lineage", 1, &[input("b", &raw)])
+        })
+        .unwrap();
+    assert_eq!(
+        facts(&store, "lineage"),
+        once,
+        "a replayed fold counted an entry twice"
+    );
+}
+
+#[test]
+fn copied_lineage_keeps_its_run_summaries() {
+    let (_, store) = fixture();
+    append_steps(&store, "lineage", &[("a", 3), ("b", 4)]);
+    store
+        .write("session", |tx| tx.copy_lineage("lineage", "moved"))
+        .unwrap();
+    assert_eq!(facts(&store, "moved"), facts(&store, "lineage"));
+    // The copy goes on folding from where the original stopped.
+    append_steps(&store, "moved", &[("c", 5)]);
+    assert_eq!(facts(&store, "moved").usage.input_tokens, Some(12));
+}
+
+/// Delete every run summary row and reset each lineage's projection checkpoint, which is
+/// how a store written before run summaries were added looks.
+fn forget_summaries(db: &SqliteStore) {
+    db.with_conn(|c| {
+        c.execute_batch("DELETE FROM harness_runner_run_summary; UPDATE harness_runner_lineage SET projection_through=NULL;")
+    })
+    .unwrap();
+}
+
+#[test]
+fn entries_stored_without_summaries_get_them_when_the_store_opens() {
+    let (path, db) = database("entry-projection-open");
+    let store = Store::open(db.clone()).unwrap();
+    store
+        .write("session", |tx| tx.create_lineage("lineage"))
+        .unwrap();
+    append_steps(&store, "lineage", &[("a", 3), ("b", 4)]);
+    let expected = facts(&store, "lineage");
+    forget_summaries(&db);
+    drop(store);
+    drop(db);
+    let reopened = Store::open(open_db(&path)).unwrap();
+    assert_eq!(facts(&reopened, "lineage"), expected);
+}
+
+#[test]
+fn an_append_after_lost_summaries_rebuilds_them_first() {
+    let (db, store) = fixture();
+    append_steps(&store, "lineage", &[("a", 3), ("b", 4)]);
+    forget_summaries(&db);
+    append_steps(&store, "lineage", &[("c", 5)]);
+    let rebuilt = facts(&store, "lineage");
+    assert_eq!(
+        (rebuilt.usage.steps, rebuilt.usage.input_tokens),
+        (3, Some(12))
+    );
 }

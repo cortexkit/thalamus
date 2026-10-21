@@ -201,29 +201,21 @@ impl Runner {
                 Ok(None) => return Err("session_missing"),
                 Err(_) => return Err("session_unreadable"),
             };
-            let rows = self
-                .temporary_run_snapshot(session_ref, &session)
-                .await
-                .map_err(|_| "transcript_unreadable")?;
-            let messages = self
-                .delivered_messages(session_ref, &session)
-                .map_err(|_| "ledger_unavailable")?;
-            let attribution = super::read::attribute(&rows, &messages);
-            let run_id = attribution.last().cloned().flatten();
-            let run: Option<RunRecord> = match &run_id {
-                Some(id) => self
-                    .store
-                    .read(session_ref, |tx| tx.run(id))
-                    .map_err(|_| "runs_unreadable")?,
-                None => None,
-            };
-            let mine: Vec<&Row> = rows
-                .iter()
-                .zip(&attribution)
-                .filter(|(_, a)| a.is_some() && *a == &run_id)
-                .map(|(r, _)| r)
-                .collect();
-            let steps = completed_steps(&mine);
+            // The run of the newest stored entry, and its completed steps, come from the
+            // entry index and the run's stored summary, not from the transcript.
+            let (run, steps) = self
+                .store
+                .snapshot(session_ref, |tx| {
+                    let Some(run_id) = tx.newest_entry_run(&session.lineage)?.flatten() else {
+                        return Ok((None, 0));
+                    };
+                    let run: Option<super::read::RunMeta> = tx.run_summary(&run_id)?;
+                    let steps = tx
+                        .run_facts(&session.lineage, &run_id)?
+                        .map_or(0, |facts| facts.completed_steps);
+                    Ok((run, steps))
+                })
+                .map_err(|_| "runs_unreadable")?;
             (session, run, steps)
         };
         let limits = of_session(&session.frozen);

@@ -1154,6 +1154,9 @@ impl Runner {
             messages
         };
         let attribution = rows.as_ref().map(|rows| attribute(rows, &messages));
+        // How each delivered send appears on a page, kept on its entry so a page read
+        // needs no sends or receipts of its own.
+        let deliveries = self.entry_deliveries(&sends)?;
         if let (Some(rows), Some(attribution)) = (&rows, &attribution) {
             // The assistant row the host is still writing comes right after the ingested
             // history (ingestion stops at it), so it will take the next ordinal. A call
@@ -1320,8 +1323,17 @@ impl Runner {
             let unchanged = self
                 .store
                 .read(session_ref, |tx| tx.session::<SessionRecord>())?;
+            // Stored attributions and deliveries must also match what the receipts say
+            // now: a receipt can arrive after its message was stored.
+            let projected = snapshot.entries.iter().enumerate().all(|(ordinal, entry)| {
+                attribution
+                    .as_ref()
+                    .is_none_or(|a| a.get(ordinal).is_some_and(|run| *run == entry.run_id))
+                    && entry.delivered_as.as_ref() == deliveries.get(&entry.mid)
+            });
             if unchanged.as_ref().is_some_and(|u| {
                 snapshot.entries.len() == snapshot.history.len()
+                    && projected
                     && u.launches == session.launches
                     && u.ended_reason == session.ended_reason
             }) {
@@ -1336,6 +1348,7 @@ impl Runner {
                 &snapshot,
                 attribution.as_deref().unwrap_or_default(),
                 &runs,
+                Some(&deliveries),
             )?;
             tx.put_session(&session, now)?;
             for index in &changed_sends {

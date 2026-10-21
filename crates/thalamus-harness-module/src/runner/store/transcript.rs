@@ -1,6 +1,8 @@
-//! Explicit compatibility snapshots for consumers that have not become incremental.
-//! Metadata loads never call these adapters. Observation, compaction, and run
-//! projections still need full snapshots until their incremental readers replace them.
+//! Explicit compatibility snapshots for consumers that have not become incremental,
+//! and the transcript writers. Metadata loads never call these adapters. Observation,
+//! compaction and crash-cut recovery still need full snapshots until their incremental
+//! readers replace them; status, result, pages and tool-result landing read the run
+//! summaries and indexes in `projections` instead.
 use super::{decode, encode, entries::*, params, OptionalExtension, Tx};
 use crate::runner::{RunRecord, SessionRecord};
 use serde::{Deserialize, Serialize};
@@ -10,6 +12,26 @@ use std::collections::BTreeMap;
 
 pub(crate) fn digest(value: &Value) -> String {
     format!("{:x}", Sha256::digest(value.to_string().as_bytes()))
+}
+
+/// One entry for [`Tx::append_transcript`] or [`Tx::put_transcript`] to store.
+#[derive(Clone, Copy)]
+pub(crate) struct NewEntry<'a> {
+    pub raw: &'a str,
+    pub written_at: u64,
+    pub run_id: Option<&'a str>,
+    /// How a send was delivered as this message: an encoded `EntryDelivery`.
+    pub delivered_as: Option<&'a str>,
+    /// Whether the run that wrote this message rendered tags.
+    pub tag_rendered: bool,
+}
+
+/// The delivery a runner-owned entry records in its own message.
+fn own_delivery(value: &Value) -> Option<String> {
+    let own = &value["info"][crate::compaction::opencode::DELIVERED_SEND];
+    let delivered: cortexkit_role_llm_runner::delivery_order::EntryDelivery =
+        serde_json::from_value(own.clone()).ok()?;
+    serde_json::to_string(&delivered).ok()
 }
 
 pub(crate) struct FullSnapshot {
@@ -102,12 +124,18 @@ impl Tx<'_> {
     /// lineage and keeps the old lineage's rows until the move is recorded as complete:
     /// the kept prefix's tags carry over and the old rows are then reclaimed. The move is
     /// a durable row, so a restart finishes it.
+    ///
+    /// `deliveries` maps message ids to how a send was delivered as that message, for
+    /// every send of the session. When given it is authoritative: existing entries whose
+    /// stored delivery differs are updated. Without it, a re-ingested entry keeps the
+    /// delivery it had in the old lineage.
     pub(crate) fn put_transcript(
         &self,
         session: &SessionRecord,
         snapshot: &FullSnapshot,
         attribution: &[Option<String>],
         runs: &[RunRecord],
+        deliveries: Option<&BTreeMap<String, String>>,
     ) -> rusqlite::Result<()> {
         let replacement = snapshot.lineage != session.lineage;
         if replacement {
@@ -141,62 +169,28 @@ impl Tx<'_> {
                     .and_then(|id| run_bits.get(id).copied())
                     .unwrap_or(false)
             });
-            let semantic = digest(&json!([value["info"]["id"], value["parts"]]));
-            let content = digest(&value);
-            let own = crate::compaction::opencode::delivered_send(&value);
-            let delivery =
-                own.then(|| value["info"][crate::compaction::opencode::DELIVERED_SEND].to_string());
-            self.append_entries(
-                &session.lineage,
-                &[EntryInput {
-                    mid,
+            let delivered_as = match deliveries {
+                Some(deliveries) => deliveries.get(mid).cloned(),
+                None => prior
+                    .and_then(|e| e.delivered_as.clone())
+                    .or_else(|| own_delivery(&value)),
+            };
+            self.insert_entry(
+                session,
+                &value,
+                NewEntry {
                     raw,
                     written_at: snapshot
                         .written_at
                         .get(ordinal)
                         .copied()
                         .unwrap_or(session.last_activity),
-                    role: value["info"]["role"]
-                        .as_str()
-                        .ok_or(rusqlite::Error::InvalidQuery)?,
-                    parent_mid: value["info"]["parentID"].as_str(),
-                    origin: if own { "runner" } else { "host" },
-                    host_semantic_digest: &semantic,
-                    entry_digest: &content,
                     run_id,
-                    delivered_as: delivery.as_deref(),
-                    anchor_mid: None,
+                    delivered_as: delivered_as.as_deref(),
                     tag_rendered,
-                }],
-                SourceCheckpoint::default(),
+                },
+                &crash_edits,
             )?;
-            for (wire, part) in value["parts"]
-                .as_array()
-                .ok_or(rusqlite::Error::InvalidQuery)?
-                .iter()
-                .enumerate()
-            {
-                // Leave legacy/imported parts without native IDs unmapped; array
-                // positions are not substitutes for stable part identity.
-                let Some(native_id) = part["id"].as_str().filter(|id| !id.is_empty()) else {
-                    continue;
-                };
-                let mut native_position = wire as u32;
-                {
-                    let mut removed: Vec<_> = crash_edits
-                        .iter()
-                        .filter(|e| e.mid == mid)
-                        .filter_map(|e| e.native_position)
-                        .collect();
-                    removed.sort_unstable();
-                    for at in removed {
-                        if at <= native_position {
-                            native_position += 1;
-                        }
-                    }
-                }
-                self.tx.execute("INSERT INTO harness_runner_entry_part(session_ref,lineage,mid,wire_part,native_id,native_position,content_digest) VALUES (?1,?2,?3,?4,?5,?6,?7)", params![self.session_ref,session.lineage,mid,wire,native_id,native_position,digest(part)])?;
-            }
         }
         if replacement {
             let before = snapshot
@@ -216,17 +210,120 @@ impl Tx<'_> {
             super::super::part_identity::replace(self.tx, self.session_ref, &old, &new)?;
             self.tx.execute("INSERT INTO harness_runner_transition(session_ref,old_lineage,new_lineage,prefix_count) VALUES (?1,?2,?3,?4)", params![self.session_ref,snapshot.lineage,session.lineage,prefix])?;
         }
+        // An older entry can change run when a delivery receipt arrives after it was
+        // stored. Only the runs that gained or lost an entry get their summaries rebuilt.
+        let mut moved: std::collections::BTreeSet<String> = Default::default();
         for (ordinal, run) in attribution.iter().enumerate() {
-            if snapshot
+            let Some(stored) = snapshot
                 .entries
                 .get(ordinal)
-                .is_none_or(|entry| entry.run_id == *run)
-            {
+                .filter(|entry| entry.run_id != *run)
+            else {
                 continue;
+            };
+            let changed = self.tx.execute("UPDATE harness_runner_entry SET run_id=?4 WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3 AND run_id IS NOT ?4", params![self.session_ref,session.lineage,ordinal,run])?;
+            if changed > 0 {
+                moved.extend(stored.run_id.iter().chain(run.iter()).cloned());
             }
-            self.tx.execute("UPDATE harness_runner_entry SET run_id=?4 WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3 AND run_id IS NOT ?4", params![self.session_ref,session.lineage,ordinal,run])?;
         }
+        if let (Some(deliveries), false) = (deliveries, replacement) {
+            for entry in &snapshot.entries {
+                let wanted = deliveries.get(&entry.mid);
+                if entry.delivered_as.as_ref() != wanted {
+                    self.tx.execute("UPDATE harness_runner_entry SET delivered_as=?4 WHERE session_ref=?1 AND lineage=?2 AND mid=?3", params![self.session_ref,session.lineage,entry.mid,wanted])?;
+                }
+            }
+        }
+        self.reproject_runs(&session.lineage, moved.iter().map(String::as_str))?;
         self.tx.execute("UPDATE harness_runner_lineage SET latest_attributed_run=(SELECT run_id FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND run_id IS NOT NULL ORDER BY ordinal DESC LIMIT 1) WHERE session_ref=?1 AND lineage=?2", params![self.session_ref,session.lineage])?;
+        Ok(())
+    }
+
+    /// Append entries the runner itself writes after the lineage's existing entries,
+    /// without loading those entries. Returns the first new entry's ordinal.
+    pub(crate) fn append_transcript(
+        &self,
+        session: &SessionRecord,
+        entries: &[NewEntry<'_>],
+    ) -> rusqlite::Result<u64> {
+        let start = self.entry_catalog(&session.lineage)?.entry_count;
+        let crash_edits = self.crash_edits()?;
+        for (offset, entry) in entries.iter().enumerate() {
+            let value = super::super::compaction::entry(start + offset as u64, entry.raw)
+                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+            self.insert_entry(session, &value, *entry, &crash_edits)?;
+        }
+        Ok(start)
+    }
+
+    /// Store one entry at the lineage's next ordinal with its part identities.
+    fn insert_entry(
+        &self,
+        session: &SessionRecord,
+        value: &Value,
+        new: NewEntry<'_>,
+        crash_edits: &[CrashEdit],
+    ) -> rusqlite::Result<()> {
+        let NewEntry {
+            raw,
+            written_at,
+            run_id,
+            delivered_as,
+            tag_rendered,
+        } = new;
+        let mid = value["info"]["id"]
+            .as_str()
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+        let semantic = digest(&json!([value["info"]["id"], value["parts"]]));
+        let content = digest(value);
+        let own = crate::compaction::opencode::delivered_send(value);
+        self.append_entries(
+            &session.lineage,
+            &[EntryInput {
+                mid,
+                raw,
+                written_at,
+                role: value["info"]["role"]
+                    .as_str()
+                    .ok_or(rusqlite::Error::InvalidQuery)?,
+                parent_mid: value["info"]["parentID"].as_str(),
+                origin: if own { "runner" } else { "host" },
+                host_semantic_digest: &semantic,
+                entry_digest: &content,
+                run_id,
+                delivered_as,
+                anchor_mid: None,
+                tag_rendered,
+            }],
+            SourceCheckpoint::default(),
+        )?;
+        for (wire, part) in value["parts"]
+            .as_array()
+            .ok_or(rusqlite::Error::InvalidQuery)?
+            .iter()
+            .enumerate()
+        {
+            // Leave legacy/imported parts without native IDs unmapped; array
+            // positions are not substitutes for stable part identity.
+            let Some(native_id) = part["id"].as_str().filter(|id| !id.is_empty()) else {
+                continue;
+            };
+            let mut native_position = wire as u32;
+            {
+                let mut removed: Vec<_> = crash_edits
+                    .iter()
+                    .filter(|e| e.mid == mid)
+                    .filter_map(|e| e.native_position)
+                    .collect();
+                removed.sort_unstable();
+                for at in removed {
+                    if at <= native_position {
+                        native_position += 1;
+                    }
+                }
+            }
+            self.tx.execute("INSERT INTO harness_runner_entry_part(session_ref,lineage,mid,wire_part,native_id,native_position,content_digest) VALUES (?1,?2,?3,?4,?5,?6,?7)", params![self.session_ref,session.lineage,mid,wire,native_id,native_position,digest(part)])?;
+        }
         Ok(())
     }
 
@@ -254,6 +351,7 @@ impl Tx<'_> {
         self.tx.execute("INSERT INTO harness_runner_lineage SELECT session_ref,?3,entry_count,host_count,last_mid,last_assistant_ordinal,latest_attributed_run,source_epoch,source_revision,source_cursor,tagged_through,projection_through FROM harness_runner_lineage WHERE session_ref=?1 AND lineage=?2", params![self.session_ref,old,new])?;
         self.tx.execute("INSERT INTO harness_runner_entry SELECT session_ref,?3,ordinal,mid,written_at,role,parent_mid,origin,host_semantic_digest,entry_digest,run_id,delivered_as,anchor_mid,tag_rendered,raw_bytes,raw FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2", params![self.session_ref,old,new])?;
         self.tx.execute("INSERT INTO harness_runner_entry_part SELECT session_ref,?3,mid,wire_part,native_id,native_position,content_digest FROM harness_runner_entry_part WHERE session_ref=?1 AND lineage=?2", params![self.session_ref,old,new])?;
+        self.tx.execute("INSERT INTO harness_runner_run_summary SELECT session_ref,?3,run_id,state,start_ordinal,last_entry_ordinal,final_assistant_ordinal,final_finish,completed_steps,usage,projection_through FROM harness_runner_run_summary WHERE session_ref=?1 AND lineage=?2", params![self.session_ref,old,new])?;
         Ok(())
     }
 
