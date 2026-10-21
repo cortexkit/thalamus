@@ -12693,7 +12693,7 @@ build_timeout_s = 1800
 [[control]]
 id = "runner-retention-scrubs-landings"
 guards = "Delivered tool-result entry and rendered bodies are erased in the tombstone transaction."
-file = "crates/thalamus-harness-module/src/runner/events.rs"
+file = "crates/thalamus-harness-module/src/runner/retention.rs"
 old = "ordered.tool_result = None;"
 new = "/* NON-VACUITY BREAK: retain the delivered landing. */"
 test_file = "crates/thalamus-harness-module/src/runner/tests_retention.rs"
