@@ -41,6 +41,13 @@ workspace builds `replay-bus`, a private broker/test-signer launcher, and
 operator's daemon or bus. `replay-bus` creates fresh broker credentials and its
 signer attaches only to the replay's new connection file.
 
+In reminder mode (a `reminder-mode` file in the provider's state directory),
+`fake-async-provider` answers `role.describe` with
+`crates/thalamus-module/testdata/role-describe-compaction-provider.json`. That file
+is a mechanical conversion of ck-mc's 0.3 describe to llm-runner 0.4.0's template
+spelling, used until ck-mc's real 0.4.0 describe replaces it; its README,
+`crates/thalamus-module/testdata/README.md`, says how it is made.
+
 The private-daemon proof takes prebuilt binaries, so build the gateway separately
 on the machine where the proof will run:
 

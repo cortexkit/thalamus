@@ -510,7 +510,7 @@ async fn malformed_tag_rendering_and_senders_are_refused() {
 #[tokio::test]
 async fn unassigned_template_tag_slots_are_refused() {
     let f = fixture();
-    let template = json!({"id":"tag", "text":"See {tag}", "slots":{"tag":{"type":"tag"}}});
+    let template = json!({"id":"tag", "text":"See {tag}", "slots":{"tag":{"type":"part_tag"}}});
     let typed: Template = serde_json::from_value(template.clone()).unwrap();
     let mut plan = worker_plan();
     plan["senders"] = json!([{"module":"magic-context","templates":[template]}]);
@@ -518,7 +518,7 @@ async fn unassigned_template_tag_slots_are_refused() {
     first["plan"] = plan;
     f.call(&owner(), "session.send", first).await.unwrap();
     let before = f.sessions_written();
-    let error = f.call(&binding_as("magic-context"), "session.send", json!({"send_id":"tag", "delivery":["steer"], "template":{"id":"tag","digest":template_digest(&typed),"slots":{"tag":"§1§"}}})).await.unwrap_err();
+    let error = f.call(&binding_as("magic-context"), "session.send", json!({"send_id":"tag", "delivery":["steer"], "template":{"id":"tag","digest":template_digest(&typed),"slots":{"tag":{"mid":"msg_1","part":"0"}}}})).await.unwrap_err();
     assert_eq!(error.detail.unwrap()["field"], "template");
     assert_eq!(f.sessions_written(), before);
 }

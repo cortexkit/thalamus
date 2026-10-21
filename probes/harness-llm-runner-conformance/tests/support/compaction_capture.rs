@@ -110,6 +110,9 @@ impl Captures {
             }
         }
         let observation = CompactionObservation {
+            // The module-launched private OpenCode host runs no standalone Magic
+            // Context, so no session can ever be handed to one.
+            standalone_handoffs: 0,
             calls,
             model_inputs,
         };

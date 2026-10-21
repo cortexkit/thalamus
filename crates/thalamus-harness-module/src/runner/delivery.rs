@@ -123,8 +123,9 @@ pub(super) fn prepare(
                 .find(|s| s.module == caller)
                 .map(|s| s.templates.as_slice())
                 .unwrap_or_default();
-            // No tags are assigned until the tags group is implemented.
-            order::render(templates, use_, |_| false).map_err(|_| Refusal::invalid("template"))?
+            // No part shows a tag number yet: this runner cannot yet name the number
+            // a template part_tag slot refers to, so every such slot is refused.
+            order::render(templates, use_, |_| None).map_err(|_| Refusal::invalid("template"))?
         }
         None => request.prompt_text().to_owned(),
     };

@@ -13,7 +13,7 @@ fn main() {
         ])
         .collect();
     println!(
-        "Published kit 0.8.7: {} cases. No live adapter was run.\n",
+        "Published kit 0.9.0: {} cases. No live adapter was run.\n",
         CASES.len()
     );
     println!("| Case | Status | Adapter requirements / reason |");

@@ -1,15 +1,18 @@
 # Harness llm-runner private-daemon conformance
 
 `real_runner_conformance` is an opt-in Mac integration test of the published
-`cortexkit-role-llm-runner-conformance = 0.8.11` kit against the real
+`cortexkit-role-llm-runner-conformance = 0.9.0` kit against the real
 `ck-thalamus-harness` process and stock OpenCode **1.18.35**. It is not a CI job.
 The kit is a dev-dependency of this separate workspace, with its own lockfile;
 its SUBC 0.32 dependencies stay isolated from production's 0.31 graph. The runner
-contract matches the production workspace's 0.3.10 pin.
+contract matches the production workspace's 0.4.0 pin. Results recorded below
+under kit 0.8.x are not results for 0.9.0, whose tags cases were rewritten for
+computed tag numbers and which adds descriptor-read cases; rerun the kit before
+quoting a verdict.
 The module is consumed by path with its opt-in `test-support` and
 `runner-crash-hooks` features. The binary uses the module's actual `src/main.rs`,
 not a replacement wire server. The kit and runner contract are pinned exactly
-(`=0.8.11`, `=0.3.10`; the kit requires a matching llm-runner 0.3.x). The kit links
+(`=0.9.0`, `=0.4.0`; the kit requires a matching llm-runner 0.4.x). The kit links
 SUBC's 0.32 wire crates (subc-protocol 0.32), while the production workspace still
 links 0.31, so this probe lives outside the root workspace to keep the two versions
 apart.

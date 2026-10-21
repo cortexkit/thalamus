@@ -7,7 +7,9 @@ mod wire;
 #[cfg(test)]
 mod tests;
 
-use cortexkit_role_llm_runner::{baseline, describe, errors, ops, read, tags};
+use cortexkit_role_llm_runner::{
+    baseline, delivery_order as order, describe, errors, ops, read, tags,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{json, Value};
@@ -259,10 +261,8 @@ impl RunnerRead {
                 let reference = session_ref(root, session, agent);
                 let reply = self
                     .reminders
-                    .submit(&reference, session, agent, params, |n| {
-                        Tag::new(n)
-                            .ok()
-                            .is_some_and(|tag| self.tags.resolve(&reference, tag, None).is_ok())
+                    .submit(&reference, session, agent, params, |slot| {
+                        self.ledger_tag(&reference, slot)
                     })?;
                 encode(&reply)
             }
@@ -283,6 +283,22 @@ impl RunnerRead {
             }
             _ => Err(Refusal::invalid("method")),
         }
+    }
+
+    /// The number the tag ledger holds for a template slot's `{mid, part}`, or `None`
+    /// when no part with that identity has one. Part keys on this wire are the
+    /// part's canonical decimal content index, so any other spelling names no part.
+    fn ledger_tag(&self, reference: &str, slot: &order::PartRef) -> Option<u64> {
+        let part: u32 = slot.part.parse().ok()?;
+        if part.to_string() != slot.part {
+            return None;
+        }
+        self.tags
+            .message_rows(reference, &slot.mid)
+            .ok()?
+            .into_iter()
+            .find(|row| row.part == part)
+            .map(|row| row.tag.number())
     }
 
     fn resolve(

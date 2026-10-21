@@ -136,7 +136,7 @@ impl Reminders {
         session: &str,
         agent: Option<&str>,
         params: &Value,
-        assigned: impl Fn(u64) -> bool,
+        shown: impl Fn(&order::PartRef) -> Option<u64>,
     ) -> Result<send::SendReply, Refusal> {
         let now = crate::cc_step_lane::now_ms();
         if params["send_id"].as_str().is_none_or(str::is_empty) {
@@ -192,7 +192,7 @@ impl Reminders {
             serde_json::from_str(&frozen.ok_or_else(|| Refusal::invalid("template"))?)
                 .map_err(Refusal::unavailable)?;
         let text = if let Some(use_) = &delivery.template {
-            order::render(&frozen.sender.templates, use_, assigned)
+            order::render(&frozen.sender.templates, use_, shown)
                 .map_err(|_| Refusal::invalid("template"))?
         } else {
             request.prompt_text().to_owned()

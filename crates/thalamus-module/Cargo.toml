@@ -37,7 +37,7 @@ subc-transport = { workspace = true }
 subc-client-rs = { workspace = true }
 subc-os = { workspace = true }
 cortexkit-role-compaction-provider = { workspace = true }
-cortexkit-role-llm-runner = "=0.3.10"
+cortexkit-role-llm-runner = "=0.4.0"
 cortexkit-role-tool-provider = { workspace = true }
 cortexkit-store-types = { workspace = true }
 cortexkit-log = { workspace = true }
@@ -78,6 +78,11 @@ thalamus-test-procinfo = { path = "../thalamus-test-procinfo" }
 # Tests compute a bind's project root with the daemon's own function, independently of
 # the gateway's canonicalization, so a gateway that stops canonicalizing goes red.
 cortexkit-paths = "0.1.2"
+
+# Regenerates the reminder-template test fixture; see testdata/README.md.
+[[example]]
+name = "convert-reminder-fixture"
+path = "testdata/convert_reminder_fixture.rs"
 
 [[test]]
 name = "harness_split_spike"

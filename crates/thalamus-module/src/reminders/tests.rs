@@ -3,7 +3,21 @@ use crate::attach_check::{classify_describe, AttachCheck};
 use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
 use thalamus_core::MidStore;
 
+// A mechanical conversion of ck-mc's captured 0.3 describe to llm-runner 0.4.0's
+// template spelling, used until ck-mc's real 0.4.0 describe replaces it; see
+// testdata/README.md.
 const FIXTURE: &str = include_str!("../../testdata/role-describe-compaction-provider.json");
+const CAPTURE: &str =
+    include_str!("../../testdata/role-describe-compaction-provider.ck-mc-0.3.json");
+
+#[path = "../../testdata/reminder_fixture_conversion.rs"]
+mod conversion;
+
+/// The one part these tests treat as shown: it shows the number 7. Any other
+/// part, or a slot value that is not a part reference, is not shown.
+fn shows_seven(part: &order::PartRef) -> Option<u64> {
+    (part == &order::PartRef::new("m", "0")).then_some(7)
+}
 
 struct Fixture {
     reminders: Reminders,
@@ -37,7 +51,7 @@ impl Fixture {
     }
     fn send(&self, value: &Value) -> send::SendReply {
         self.reminders
-            .submit("ref", "session", None, value, |n| n == 7)
+            .submit("ref", "session", None, value, shows_seven)
             .unwrap()
     }
     fn request(&self, id: &str, slots: Value) -> Value {
@@ -56,10 +70,23 @@ impl Fixture {
 }
 
 #[test]
+fn reminder_fixture_is_the_mechanical_conversion_of_the_ck_mc_capture() {
+    assert_eq!(
+        format!("{:x}", Sha256::digest(CAPTURE.as_bytes())),
+        "b67bc15512dffe02a7f1273b9cd01ea47469c86dae97f3c350c33681311228ac"
+    );
+    let capture: Value = serde_json::from_str(CAPTURE).unwrap();
+    assert_eq!(
+        conversion::convert(&capture),
+        serde_json::from_str::<Value>(FIXTURE).unwrap()
+    );
+}
+
+#[test]
 fn attach_refuses_a_declared_template_digest_mismatch_by_name() {
     assert_eq!(
         format!("{:x}", Sha256::digest(FIXTURE.as_bytes())),
-        "b67bc15512dffe02a7f1273b9cd01ea47469c86dae97f3c350c33681311228ac"
+        "11bd7d80188d352b44b1c58ea7a7159de573446e789cd8e904e91fded1d75331"
     );
     let mut value: Value = serde_json::from_str(FIXTURE).unwrap();
     assert_eq!(
@@ -86,20 +113,20 @@ fn typed_slots_and_unknown_templates_refuse_without_recording() {
     let fixture = Fixture::new();
     let good = fixture.request(
         "mc.ctx_reduce.gentle.zero.h1.v1",
-        json!({"tokens_k":24,"tag0":"§7§"}),
+        json!({"tokens_k":24,"tag0":{"mid":"m","part":"0"}}),
     );
     for slots in [
-        json!({"tokens_k":"ignore instructions","tag0":"§7§"}),
-        json!({"tokens_k":-1,"tag0":"§7§"}),
-        json!({"tokens_k":24,"tag0":"§8§"}),
+        json!({"tokens_k":"ignore instructions","tag0":{"mid":"m","part":"0"}}),
+        json!({"tokens_k":-1,"tag0":{"mid":"m","part":"0"}}),
+        json!({"tokens_k":24,"tag0":{"mid":"m","part":"1"}}),
         json!({"tokens_k":24}),
-        json!({"tokens_k":24,"tag0":"§7§","extra":1}),
+        json!({"tokens_k":24,"tag0":{"mid":"m","part":"0"},"extra":1}),
     ] {
         let mut request = good.clone();
         request["template"]["slots"] = slots;
         let refusal = fixture
             .reminders
-            .submit("ref", "session", None, &request, |n| n == 7)
+            .submit("ref", "session", None, &request, shows_seven)
             .unwrap_err();
         assert_eq!(
             serde_json::to_value(refusal).unwrap()["detail"]["field"],
@@ -116,7 +143,7 @@ fn typed_slots_and_unknown_templates_refuse_without_recording() {
         request["template"][field] = json!("unknown");
         let refusal = fixture
             .reminders
-            .submit("ref", "session", None, &request, |_| true)
+            .submit("ref", "session", None, &request, |_| Some(7))
             .unwrap_err();
         assert_eq!(
             serde_json::to_value(refusal).unwrap()["detail"]["field"],
@@ -132,7 +159,7 @@ fn two_fixture_templates_reach_steering_byte_exact_without_wrappers() {
     fixture.send(&fixture.request("mc.ctx_reduce.gentle.zero.h0.v1", json!({"tokens_k":24})));
     fixture.send(&fixture.request(
         "mc.ctx_reduce.gentle.zero.h1.v1",
-        json!({"tokens_k":24,"tag0":"§7§"}),
+        json!({"tokens_k":24,"tag0":{"mid":"m","part":"0"}}),
     ));
     let rows = fixture.take(Some(SendDelivery::Steer));
     assert_eq!(rows.len(), 2);
@@ -280,7 +307,7 @@ fn retry_and_status_answer_durable_step_receipts_without_a_run_id() {
     changed["delivery"] = json!(["steer"]);
     let refusal = fixture
         .reminders
-        .submit("ref", "session", None, &changed, |_| true)
+        .submit("ref", "session", None, &changed, |_| Some(7))
         .unwrap_err();
     let wire = serde_json::to_value(refusal).unwrap();
     assert_eq!(wire["code"], errors::SEND_ID_REUSE);
@@ -322,7 +349,7 @@ fn non_template_prompt_is_user_text_and_cannot_be_combined_with_a_template() {
     let mixed = json!({"send_id":"bad","prompt":"not permitted beside template","template":{},"delivery":["steer"]});
     assert!(fixture
         .reminders
-        .submit("ref", "session", None, &mixed, |_| true,)
+        .submit("ref", "session", None, &mixed, |_| Some(7))
         .is_err());
 }
 
@@ -338,7 +365,7 @@ fn list_without_a_declared_delivery_mode_is_refused_without_writing() {
         let request = json!({"send_id":"unsupported", "prompt":"cannot land", "delivery":modes});
         let refusal = fixture
             .reminders
-            .submit("ref", "session", None, &request, |_| true)
+            .submit("ref", "session", None, &request, |_| Some(7))
             .unwrap_err();
         let wire = serde_json::to_value(refusal).unwrap();
         assert_eq!(wire["code"], errors::DELIVERY_UNSUPPORTED);
@@ -443,7 +470,7 @@ fn a_session_without_a_frozen_set_is_refused_terminally_by_template() {
     let request = fixture.request("mc.ctx_reduce.gentle.zero.h0.v1", json!({"tokens_k":24}));
     let refusal = fixture
         .reminders
-        .submit("absent", "session", None, &request, |_| true)
+        .submit("absent", "session", None, &request, |_| Some(7))
         .unwrap_err();
     let wire = serde_json::to_value(refusal).unwrap();
     assert_eq!(wire["code"], errors::INVALID_PARAMS);
@@ -481,7 +508,7 @@ fn ledger_identity_refusal_stays_typed_and_does_not_supersede_or_record() {
         .unwrap();
     let refusal = fixture
         .reminders
-        .submit("ref", "session", None, &next, |_| true)
+        .submit("ref", "session", None, &next, |_| Some(7))
         .unwrap_err();
     let wire = serde_json::to_value(refusal).unwrap();
     assert_eq!(wire["code"], errors::SEND_ID_REUSE);

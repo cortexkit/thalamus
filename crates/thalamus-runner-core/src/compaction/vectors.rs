@@ -76,7 +76,7 @@ fn session_ref_matches_the_published_runner_contract() {
 }
 
 #[test]
-fn setup_identity_mismatch_is_terminal_without_a_new_enum_variant() {
+fn setup_identity_mismatch_is_terminal_and_typed() {
     let answer: SetupAnswer = serde_json::from_value(serde_json::json!({"answer":"refuse","request_id":"setup-identity","code":"setup_identity_mismatch","reason":"route does not match Setup"})).unwrap();
     assert_eq!(answer.retryable(), Some(false));
     let SetupAnswer::Refuse { code, .. } = answer else {
@@ -84,7 +84,7 @@ fn setup_identity_mismatch_is_terminal_without_a_new_enum_variant() {
     };
     assert!(matches!(
         &code,
-        super::contract::errors::RefuseCode::Unknown(_)
+        super::contract::errors::RefuseCode::SetupIdentityMismatch
     ));
     assert!(code.is_setup_identity_mismatch());
 }

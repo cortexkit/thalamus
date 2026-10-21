@@ -168,6 +168,10 @@ fn setup_answer(setup: &cortexkit_role_llm_runner_conformance::CompactionSetup) 
             }
             Some(answer)
         }
+        // A kind this adapter does not translate fails the provider call. The one
+        // such kind today, a Setup checkpoint, is scripted only by cases that need
+        // the runner's `tag_checkpoint` group, which the runner does not declare.
+        _ => None,
     }
 }
 

@@ -23,8 +23,8 @@ libc = "0.2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time", "io-util", "signal"] }
 subc-client-rs = "=0.28.0"
 async-trait = "0.1"
-cortexkit-role-compaction-provider = "=0.3.3"
-cortexkit-role-llm-runner = "=0.3.10"
+cortexkit-role-compaction-provider = "=0.4.0"
+cortexkit-role-llm-runner = "=0.4.0"
 cortexkit-role-tool-provider = "=0.7.2"
 cortexkit-bus-testkit = "=0.1.1"
 # The test signer's module handler uses the testkit's wire generation. Production
