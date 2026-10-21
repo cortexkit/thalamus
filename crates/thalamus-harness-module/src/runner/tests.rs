@@ -1545,3 +1545,6 @@ mod readiness;
 
 #[path = "tests_part_identity.rs"]
 mod part_identity;
+
+#[path = "tests_notices.rs"]
+mod notices;

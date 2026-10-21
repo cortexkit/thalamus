@@ -1535,3 +1535,6 @@ fn initial_boundaries_do_not_read_tags_until_render_and_provider_changes_rebuild
 
 #[path = "tests_readiness.rs"]
 mod readiness;
+
+#[path = "tests_notices.rs"]
+mod notices;

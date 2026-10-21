@@ -33,6 +33,8 @@ CREATE INDEX runner_compaction_event_session ON runner_compaction_event(session,
 CREATE TABLE runner_compaction_notice(session TEXT NOT NULL, seq TEXT NOT NULL, headers TEXT NOT NULL, PRIMARY KEY(session,seq));
 "}, Migration {version:2, statements:"
 CREATE TABLE runner_compaction_part_map(session TEXT PRIMARY KEY, old_lineage TEXT NOT NULL, lineage TEXT NOT NULL, mapping TEXT NOT NULL);
+"}, Migration {version:3, statements:"
+CREATE TABLE runner_compaction_notice_batch(session TEXT NOT NULL, batch TEXT NOT NULL, headers TEXT NOT NULL, PRIMARY KEY(session,batch));
 "}];
 
 /// A retained part's old and replacement addresses. The harness verifies the
@@ -464,6 +466,7 @@ impl Engine {
                 "runner_compaction_strip",
                 "runner_compaction_event",
                 "runner_compaction_notice",
+                "runner_compaction_notice_batch",
             ] {
                 conn.execute(
                     &format!("DELETE FROM {table} WHERE session=?1"),
@@ -989,6 +992,7 @@ impl Engine {
                 "runner_compaction_lineage",
                 "runner_compaction_event",
                 "runner_compaction_notice",
+                "runner_compaction_notice_batch",
             ] {
                 conn.execute(
                     &format!("DELETE FROM {table} WHERE session=?1"),
@@ -1089,14 +1093,64 @@ impl Engine {
     /// Headers, sequence and event consumption are committed together before the
     /// notice escapes. An unpublished notice retains identical bytes after reopen.
     pub fn record_notice(&self, input: NoticeInput<'_>) -> Result<AdvanceNotice, Error> {
+        self.record_notice_inner(input, None)
+    }
+
+    /// The caller durably stages a batch ID before calling. A retry returns the
+    /// recorded headers even after publication removed the outbox row.
+    pub fn record_notice_once(
+        &self,
+        batch: &str,
+        input: NoticeInput<'_>,
+    ) -> Result<AdvanceNotice, Error> {
+        self.record_notice_inner(input, Some(batch))
+    }
+
+    /// Pending events can require an announcement without any new transcript entry.
+    pub fn notice_due(&self) -> Result<bool, Error> {
+        Ok(self.store.with_read(|conn| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM runner_compaction_event WHERE session=?1)",
+                [&self.session],
+                |r| r.get(0),
+            )
+        })?)
+    }
+
+    fn record_notice_inner(
+        &self,
+        input: NoticeInput<'_>,
+        batch: Option<&str>,
+    ) -> Result<AdvanceNotice, Error> {
         let mut cache = self.cache.lock().unwrap();
         let mut scalar = cache.scalar.clone();
-        scalar.seq = scalar
-            .seq
-            .checked_add(1)
-            .ok_or_else(|| Error::Invalid("notice sequence exhausted".into()))?;
         let mut uncounted = None;
         let result=self.store.with_conn_fenced(|conn| {
+            if let Some(batch) = batch {
+                let headers: Option<String> = conn.query_row("SELECT headers FROM runner_compaction_notice_batch WHERE session=?1 AND batch=?2", params![self.session,batch], |r| r.get(0)).optional()?;
+                if let Some(headers) = headers {
+                    let headers = serde_json::from_str(&headers).map_err(sql_json)?;
+                    return Ok(AdvanceNotice::from_headers(&headers).map_err(|e| Error::Invalid(e.name())));
+                }
+                // A stale service snapshot may lose its staged batch ID. Reuse the
+                // previous notice for the same lineage and transcript tip only when
+                // no events are pending. Marker-only changes leave pending events,
+                // so they never qualify for this fallback.
+                let pending: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM runner_compaction_event WHERE session=?1)", [&self.session], |r| r.get(0))?;
+                let previous: Option<String> = conn.query_row("SELECT headers FROM runner_compaction_notice_batch WHERE session=?1 ORDER BY rowid DESC LIMIT 1", [&self.session], |r| r.get(0)).optional()?;
+                if !pending {
+                    if let Some(headers) = previous {
+                        let parsed = serde_json::from_str(&headers).map_err(sql_json)?;
+                        let notice = AdvanceNotice::from_headers(&parsed).map_err(|_| rusqlite::Error::InvalidQuery)?;
+                        if notice.lineage_id == input.lineage && notice.through_ordinal == input.through_ordinal && notice.through_digest == super::notice::message_digest(input.message) {
+                            conn.execute("INSERT INTO runner_compaction_notice_batch VALUES (?1,?2,?3)", params![self.session,batch,headers])?;
+                            return Ok(Ok(notice));
+                        }
+                    }
+                }
+            }
+            let Some(seq) = scalar.seq.checked_add(1) else {return Ok(Err(Error::Invalid("notice sequence exhausted".into())));};
+            scalar.seq = seq;
             let mut notice = AdvanceNotice::new(
                 &self.session,
                 scalar.seq,
@@ -1129,6 +1183,9 @@ impl Engine {
                 return Err(rusqlite::Error::InvalidQuery);
             }
             conn.execute("INSERT INTO runner_compaction_notice VALUES (?1,?2,?3)",params![self.session,scalar.seq.to_string(),serde_json::to_string(&notice.to_headers()).map_err(sql_json)?])?;
+            if let Some(batch) = batch {
+                conn.execute("INSERT INTO runner_compaction_notice_batch VALUES (?1,?2,?3)", params![self.session,batch,serde_json::to_string(&notice.to_headers()).map_err(sql_json)?])?;
+            }
             write_scalar(conn,&self.session,&scalar)?;Ok(Ok(notice))
         });
         if let Some(error) = uncounted {

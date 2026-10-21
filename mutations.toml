@@ -12255,3 +12255,16 @@ package = "thalamus-harness-module"
 target = "--lib"
 select = "expected"
 expect_red = ["runner::tests::part_identity::same_message_changed_content_starts_a_fresh_render_choice"]
+
+[[control]]
+id = "opencode-notice-checkpoint-must-deduplicate"
+guards = "When service progress commits separately, a retry must recover the same durable notice batch and sequence."
+file = "crates/thalamus-runner-core/src/compaction/store.rs"
+old = "self.record_notice_inner(input, Some(batch))"
+new = "let _ = batch; self.record_notice_inner(input, None) /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/runner/tests_notices.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::notices::notice_checkpoint_retry_reuses_the_recorded_sequence"]

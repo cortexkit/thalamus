@@ -131,6 +131,10 @@ struct State {
     tagged: u64,
     #[serde(default)]
     noticed: u64,
+    /// Saved before notice creation and cleared together with advancing `noticed`.
+    /// A crash after the core commits the notice leaves the ID available for retry.
+    #[serde(default)]
+    notice_batch: Option<NoticeBatch>,
     #[serde(default)]
     window: Option<u64>,
     #[serde(default)]
@@ -158,6 +162,12 @@ struct State {
     /// Added to every estimate, so the ceiling sees the request the provider sees.
     #[serde(default)]
     overhead: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct NoticeBatch {
+    id: String,
+    entries: usize,
 }
 
 /// A model step the module refused, or one that started and never returned, and the
@@ -562,6 +572,7 @@ impl Compaction {
             state.lineage = Some(lin.lineage.to_owned());
             state.tagged = 0;
             state.noticed = 0;
+            state.notice_batch = None;
         }
         let engine = self.engine(lin.session_ref)?;
         for (ordinal, message) in lin.entries.iter().skip(state.tagged as usize) {
@@ -579,12 +590,27 @@ impl Compaction {
             .tag_floor
             .max(self.ledger.high_water(lin.session_ref)?);
         state.learn_overhead(lin.entries);
-        let fresh = state.noticed < lin.entries.len() as u64;
+        let fresh =
+            state.noticed < lin.entries.len() as u64 || engine.notice_due().map_err(store_error)?;
+        if state.notice_batch.is_none() && fresh && !lin.entries.is_empty() {
+            state.notice_batch = Some(NoticeBatch {
+                id: uuid::Uuid::new_v4().to_string(),
+                entries: lin.entries.len(),
+            });
+        }
         self.put_state(lin.session_ref, &state)?;
-        if fresh {
-            self.notice(&engine, &lin, &state, descent)?;
+        if let Some(batch) = state.notice_batch.clone() {
+            let batch_lin = Lineage {
+                entries: lin
+                    .entries
+                    .get(..batch.entries)
+                    .ok_or("notice_batch_transcript_changed")?,
+                ..lin
+            };
+            self.notice(&engine, &batch_lin, &state, descent, &batch.id)?;
             record.notice_floor = record.notice_floor.max(engine.seq());
-            state.noticed = lin.entries.len() as u64;
+            state.noticed = batch.entries as u64;
+            state.notice_batch = None;
             self.put_state(lin.session_ref, &state)?;
         }
         self.publish(&engine).await;
@@ -732,6 +758,7 @@ impl Compaction {
         lin: &Lineage<'_>,
         state: &State,
         descent: Option<(&str, &[(u64, Value)])>,
+        batch: &str,
     ) -> Result<(), crate::Error> {
         let Some((through, message)) = lin.entries.last() else {
             return Ok(());
@@ -754,20 +781,23 @@ impl Compaction {
             None => (Vec::new(), Vec::new()),
         };
         engine
-            .record_notice(NoticeInput {
-                lineage: lin.lineage,
-                descent: descent.map(|(lineage_id, _)| Descent {
-                    lineage_id,
-                    old: &old,
-                    new: &new,
-                }),
-                through_ordinal: *through,
-                message,
-                est_tokens: est,
-                model: &model,
-                window: state.window,
-                last_usage: usage,
-            })
+            .record_notice_once(
+                batch,
+                NoticeInput {
+                    lineage: lin.lineage,
+                    descent: descent.map(|(lineage_id, _)| Descent {
+                        lineage_id,
+                        old: &old,
+                        new: &new,
+                    }),
+                    through_ordinal: *through,
+                    message,
+                    est_tokens: est,
+                    model: &model,
+                    window: state.window,
+                    last_usage: usage,
+                },
+            )
             .map_err(store_error)?;
         Ok(())
     }
