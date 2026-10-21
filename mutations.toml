@@ -9647,8 +9647,10 @@ build_timeout_s = 1800
 id = "conformance-capture-follows-routed-instance"
 guards = "Compaction observations read the session's own instance even after another instance launches."
 file = "probes/harness-llm-runner-conformance/tests/support/compaction_capture.rs"
-old = ".get(*instance)"
-new = ".last().filter(|_| { let _ = instance; true }) /* NON-VACUITY BREAK */"
+old = """.get(*instance)
+            .ok_or_else(|| error("instance missing"))?;"""
+new = """.last().filter(|_| { let _ = instance; true }) /* NON-VACUITY BREAK */
+            .ok_or_else(|| error("instance missing"))?;"""
 test_file = "probes/harness-llm-runner-conformance/tests/support/compaction_capture.rs"
 runner = "command"
 command = ["cargo", "test", "--locked", "--manifest-path", "probes/harness-llm-runner-conformance/Cargo.toml", "--test", "live", "-j", "4", "{test}", "--", "--exact"]
