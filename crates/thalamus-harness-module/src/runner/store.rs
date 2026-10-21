@@ -22,6 +22,9 @@ use std::{
 use tokio::sync::watch;
 
 mod retention;
+// Entry storage is installed but does not replace the legacy session record yet.
+#[allow(dead_code)]
+pub(crate) mod entries;
 
 #[derive(Clone)]
 pub(crate) struct Store {

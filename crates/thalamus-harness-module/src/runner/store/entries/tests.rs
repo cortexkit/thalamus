@@ -1,0 +1,686 @@
+use super::*;
+use crate::runner::store::Store;
+use cortexkit_store::{Migration, SqliteStore};
+use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use thalamus_harness::ledger::llm_runner::{self, MIGRATIONS, NAMESPACE, VERSION};
+
+fn open_db(path: &Path) -> Arc<SqliteStore> {
+    Arc::new(
+        cortexkit_store::open_sqlite(&StorageDescriptor {
+            module_id: "entry-tests".into(),
+            storage_namespace: "entry-tests".into(),
+            isolation: Isolation::Module,
+            backend: StorageBackend::Sqlite {
+                path: path.display().to_string(),
+            },
+        })
+        .unwrap(),
+    )
+}
+fn database(name: &str) -> (PathBuf, Arc<SqliteStore>) {
+    let path = crate::tests::scratch::scratch(name).join("entries.sqlite");
+    let db = open_db(&path);
+    (path, db)
+}
+fn fixture() -> (Arc<SqliteStore>, Store) {
+    let (_, db) = database("entry-store");
+    let store = Store::open(db.clone()).unwrap();
+    store
+        .write("session", |tx| tx.create_lineage("lineage"))
+        .unwrap();
+    (db, store)
+}
+fn input<'a>(mid: &'a str, raw: &'a str) -> EntryInput<'a> {
+    EntryInput {
+        mid,
+        raw,
+        written_at: 123,
+        role: "assistant",
+        parent_mid: Some("parent"),
+        origin: "host",
+        host_semantic_digest: "semantic",
+        entry_digest: "content",
+        run_id: Some("run"),
+        delivered_as: None,
+        anchor_mid: None,
+        tag_rendered: false,
+    }
+}
+fn raw(mid: &str, bytes: usize) -> String {
+    raw_text(mid, &"x".repeat(bytes))
+}
+fn raw_text(mid: &str, text: &str) -> String {
+    serde_json::json!({"info":{"id":mid,"sessionID":"native","role":"assistant",
+        "parentID":"parent","time":{"created":100,"completed":101},"finish":"stop"},
+        "parts":[{"id":format!("part_{mid}"),"type":"text","text":text}]})
+    .to_string()
+}
+fn seed(store: &Store, count: usize) -> Vec<String> {
+    let rows: Vec<_> = (0..count)
+        .map(|n| {
+            raw(
+                &format!("msg_{n}"),
+                if n == 0 || n == count - 1 {
+                    600_000
+                } else {
+                    512 + n % 7 * 100
+                },
+            )
+        })
+        .collect();
+    store
+        .write("session", |tx| {
+            let mids: Vec<_> = (0..count).map(|n| format!("msg_{n}")).collect();
+            let inputs: Vec<_> = mids
+                .iter()
+                .zip(&rows)
+                .map(|(mid, raw)| input(mid, raw))
+                .collect();
+            assert_eq!(
+                tx.append_entries("lineage", &inputs, SourceCheckpoint::default())?,
+                count as u64
+            );
+            Ok(())
+        })
+        .unwrap();
+    rows
+}
+
+#[test]
+fn fresh_and_missing_namespace_install_all_entry_tables() {
+    for unrelated in [false, true] {
+        let (_, db) = database("entry-fresh");
+        if unrelated {
+            db.migrate("unrelated", &[Migration { version: 1, statements: "CREATE TABLE unrelated(value TEXT); INSERT INTO unrelated VALUES ('keep');" }]).unwrap();
+        }
+        let store = Store::open(db.clone()).unwrap();
+        db.with_read(|c| {
+            let names: Vec<String> = c.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('harness_runner_lineage','harness_runner_entry','harness_runner_run_summary','harness_runner_crash_edit') ORDER BY name")?
+                .query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            assert_eq!(names.len(), 4);
+            if unrelated { assert_eq!(c.query_row("SELECT value FROM unrelated", [], |r| r.get::<_, String>(0))?, "keep"); }
+            Ok(())
+        }).unwrap();
+        store
+            .write("session", |tx| tx.create_lineage("lineage"))
+            .unwrap();
+        store
+            .snapshot("session", |tx| {
+                assert_eq!(tx.entry_catalog("lineage")?.entry_count, 0);
+                Ok(())
+            })
+            .unwrap();
+    }
+}
+
+#[test]
+fn empty_legacy_migrates_and_nonempty_or_unknown_history_refuses_without_changes() {
+    for record in [
+        r#"{"history":[]}"#,
+        r#"{"history":["original raw"]}"#,
+        r#"{}"#,
+        r#"{"history":null}"#,
+        "not json",
+    ] {
+        let (_, db) = database("entry-legacy");
+        db.migrate(NAMESPACE, &MIGRATIONS[..2]).unwrap();
+        db.with_conn(|c| {
+            c.execute(
+                "INSERT INTO harness_runner_session VALUES ('legacy',?1,1)",
+                [record],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let result = llm_runner::enable(&db);
+        let empty = record == r#"{"history":[]}"#;
+        if empty {
+            result.unwrap();
+        } else {
+            let error = result.unwrap_err().to_string();
+            assert!(
+                error.contains(
+                    "legacy development runner store requires explicit reset or offline conversion"
+                ),
+                "{error}"
+            );
+        }
+        db.with_read(|c| {
+            assert_eq!(
+                c.query_row("SELECT record FROM harness_runner_session", [], |r| r
+                    .get::<_, String>(0))?,
+                record
+            );
+            let installed: bool = c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='harness_runner_entry')",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(installed, empty);
+            Ok(())
+        })
+        .unwrap();
+        let outcome = db.migrate(NAMESPACE, &MIGRATIONS[..2]).unwrap();
+        assert_eq!(outcome.recorded, if empty { VERSION } else { 2 });
+    }
+}
+
+#[test]
+fn schema_ahead_and_rollback_floor_still_refuse() {
+    let (_, db) = database("entry-ahead");
+    llm_runner::enable(&db).unwrap();
+    assert!(db
+        .migrate(NAMESPACE, &MIGRATIONS[..2])
+        .unwrap()
+        .store_ahead());
+    let mut ahead = MIGRATIONS.to_vec();
+    ahead.push(Migration {
+        version: VERSION + 1,
+        statements: "CREATE TABLE future_runner(value TEXT);",
+    });
+    db.migrate(NAMESPACE, &ahead).unwrap();
+    let error = llm_runner::enable(&db).unwrap_err().to_string();
+    assert!(error.contains("SchemaAhead"), "{error}");
+    assert!(db.migrate(NAMESPACE, MIGRATIONS).unwrap().store_ahead());
+}
+
+#[test]
+fn huge_entry_is_reply_too_large_without_truncation_or_cursor_advance() {
+    let (_, store) = fixture();
+    let body = raw("huge", MAX_ENTRY_BYTES);
+    let error = store
+        .write("session", |tx| {
+            tx.append_entries(
+                "lineage",
+                &[input("huge", &body)],
+                SourceCheckpoint {
+                    epoch: Some("epoch"),
+                    revision: Some("1"),
+                    cursor: Some("cursor"),
+                },
+            )
+        })
+        .unwrap_err();
+    assert!(error.to_string().contains("reply_too_large"), "{error}");
+    store
+        .snapshot("session", |tx| {
+            let snapshot = tx.full_entry_snapshot("lineage")?;
+            assert_eq!(snapshot.catalog.entry_count, 0);
+            assert_eq!(snapshot.catalog.source_cursor, None);
+            assert!(snapshot.entries.is_empty());
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn unique_ordinals_mids_and_rollback_preserve_count_and_cursors() {
+    let (_, store) = fixture();
+    let first = raw("first", 100);
+    let next = raw("next", 200);
+    store
+        .write("session", |tx| {
+            assert_eq!(
+                tx.append_entries(
+                    "lineage",
+                    &[input("first", &first)],
+                    SourceCheckpoint {
+                        epoch: Some("e"),
+                        revision: Some("1"),
+                        cursor: Some("c1")
+                    }
+                )?,
+                1
+            );
+            tx.event(serde_json::json!({"type":"message"}));
+            Ok(())
+        })
+        .unwrap();
+    let cursor = store.last_cursor("session").unwrap();
+    // The first insert succeeds before the duplicate MID fails; the transaction must
+    // roll both back, including the queued event and source checkpoint.
+    assert!(store
+        .write("session", |tx| {
+            tx.event(serde_json::json!({"type":"must_rollback"}));
+            tx.append_entries(
+                "lineage",
+                &[input("next", &next), input("first", &first)],
+                SourceCheckpoint {
+                    epoch: Some("e"),
+                    revision: Some("2"),
+                    cursor: Some("c2"),
+                },
+            )
+        })
+        .is_err());
+    assert_eq!(store.last_cursor("session").unwrap(), cursor);
+    assert!(store
+        .write("session", |tx| tx.append_entries(
+            "lineage",
+            &[input("", &next)],
+            SourceCheckpoint::default()
+        ))
+        .is_err());
+    store
+        .snapshot("session", |tx| {
+            let catalog = tx.entry_catalog("lineage")?;
+            assert_eq!(catalog.entry_count, 1);
+            assert_eq!(catalog.source_cursor.as_deref(), Some("c1"));
+            assert!(tx.entry_by_mid("lineage", "next")?.is_none());
+            Ok(())
+        })
+        .unwrap();
+    store
+        .write("session", |tx| {
+            assert_eq!(
+                tx.append_entries(
+                    "lineage",
+                    &[input("next", &next)],
+                    SourceCheckpoint::default()
+                )?,
+                2
+            );
+            Ok(())
+        })
+        .unwrap();
+    store
+        .snapshot("session", |tx| {
+            let snapshot = tx.full_entry_snapshot("lineage")?;
+            assert_eq!(
+                snapshot
+                    .entries
+                    .iter()
+                    .map(|e| e.ordinal)
+                    .collect::<Vec<_>>(),
+                [0, 1]
+            );
+            assert_eq!(snapshot.catalog.entry_count, 2);
+            assert_eq!(snapshot.catalog.host_count, 2);
+            assert_eq!(tx.newest_entry("lineage")?.unwrap().mid, "next");
+            assert_eq!(tx.entry_ordinal("lineage", "first")?, Some(0));
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn append_uses_catalog_count_even_when_rows_disagree() {
+    let (_, store) = fixture();
+    let original = raw("first", 30);
+    store
+        .write("session", |tx| {
+            tx.append_entries(
+                "lineage",
+                &[input("first", &original)],
+                SourceCheckpoint::default(),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let collision = store.write("session", |tx| {
+        // Simulate a conflicting staged row without advancing the catalog. Append
+        // must collide at ordinal 1, not skip to MAX(ordinal)+1 and hide the mismatch.
+        tx.tx.execute("INSERT INTO harness_runner_entry SELECT session_ref,lineage,1,'conflict',written_at,role,parent_mid,origin,host_semantic_digest,entry_digest,run_id,delivered_as,anchor_mid,tag_rendered,raw_bytes,raw FROM harness_runner_entry WHERE ordinal=0", [])?;
+        tx.append_entries("lineage", &[input("next", &original)], SourceCheckpoint::default())?;
+        Ok(())
+    });
+    assert!(
+        collision.is_err(),
+        "append skipped a catalog ordinal collision"
+    );
+    store
+        .snapshot("session", |tx| {
+            let snapshot = tx.full_entry_snapshot("lineage")?;
+            assert_eq!(snapshot.catalog.entry_count, 1);
+            assert_eq!(snapshot.entries.len(), 1);
+            assert_eq!(snapshot.entries[0].mid, "first");
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn crash_edits_use_stable_part_keys_and_whole_message_wildcard() {
+    let (db, _) = fixture();
+    db.with_conn(|c| {
+        for key in ["prt_retained", "prt_pending", "*"] {
+            c.execute(
+                "INSERT INTO harness_runner_crash_edit(session_ref,native_mid,part_key,transition_id) VALUES ('session','msg_native',?1,'transition')",
+                [key],
+            )?;
+        }
+        let keys: Vec<String> = c.prepare("SELECT part_key FROM harness_runner_crash_edit WHERE session_ref='session' AND native_mid='msg_native' ORDER BY part_key")?
+            .query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        assert_eq!(keys, ["*", "prt_pending", "prt_retained"]);
+        for key in ["", "prt_retained"] {
+            assert!(c.execute(
+                "INSERT INTO harness_runner_crash_edit(session_ref,native_mid,part_key,transition_id) VALUES ('session','msg_native',?1,'another-transition')",
+                [key],
+            ).is_err());
+        }
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+fn entry_tag_rendered_round_trips_for_the_writing_run() {
+    let (_, store) = fixture();
+    let tagged_raw = raw("tagged", 100);
+    let untagged_raw = raw("untagged", 100);
+    let mut tagged = input("tagged", &tagged_raw);
+    tagged.tag_rendered = true;
+    let untagged = input("untagged", &untagged_raw);
+    store
+        .write("session", |tx| {
+            assert_eq!(
+                tx.append_entries("lineage", &[tagged, untagged], SourceCheckpoint::default())?,
+                2
+            );
+            Ok(())
+        })
+        .unwrap();
+    store
+        .snapshot("session", |tx| {
+            assert!(tx.entry_by_mid("lineage", "tagged")?.unwrap().tag_rendered);
+            assert!(
+                !tx.entry_by_mid("lineage", "untagged")?
+                    .unwrap()
+                    .tag_rendered
+            );
+            let page = tx.entry_page("lineage", PageFrom::Range(0), 2, MAX_ENTRY_BYTES)?;
+            assert_eq!(
+                page.entries
+                    .iter()
+                    .map(|entry| entry.tag_rendered)
+                    .collect::<Vec<_>>(),
+                [true, false]
+            );
+            assert_eq!(tx.full_entry_snapshot("lineage")?.entries, page.entries);
+            assert!(!tx.newest_entry("lineage")?.unwrap().tag_rendered);
+            let values: Vec<i64> = tx
+                .tx
+                .prepare("SELECT tag_rendered FROM harness_runner_entry ORDER BY ordinal")?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            assert_eq!(values, [1, 0]);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn first_seen_raw_bytes_and_timestamp_are_never_reencoded() {
+    let (_, store) = fixture();
+    let original = " { \"parts\": [{\"text\":\"\\u0061 / ü\", \"type\":\"text\"}], \"info\": {\"role\":\"assistant\",\"id\":\"first\"} } \n";
+    store
+        .write("session", |tx| {
+            tx.append_entries(
+                "lineage",
+                &[input("first", original)],
+                SourceCheckpoint::default(),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    store
+        .snapshot("session", |tx| {
+            let found = tx.entry_by_mid("lineage", "first")?.unwrap();
+            assert_eq!(
+                found.raw.as_bytes(),
+                original.as_bytes(),
+                "first-seen raw bytes were re-encoded"
+            );
+            assert_eq!(found.written_at, 123);
+            assert_eq!(tx.newest_entry("lineage")?.unwrap(), found);
+            assert_eq!(tx.full_entry_snapshot("lineage")?.entries, [found]);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn page_reads_only_returned_rows_and_bytes_with_indexed_plans() {
+    let (_, store) = fixture();
+    let rows = seed(&store, 2048);
+    store.snapshot("session", |tx| {
+        // Warm the same query, then count actual body extraction on the real page.
+        tx.entry_page("lineage", PageFrom::Range(700), 100, MAX_ENTRY_BYTES)?;
+        take_visits();
+        let page = tx.entry_page("lineage", PageFrom::Range(700), 100, MAX_ENTRY_BYTES)?;
+        assert_eq!(page.catalog.entry_count, 2048);
+        assert_eq!(page.entries.len(), 100);
+        for (offset, entry) in page.entries.iter().enumerate() {
+            assert_eq!(entry.ordinal, (700 + offset) as u64);
+            assert_eq!(entry.raw, rows[700 + offset]);
+        }
+        let visits = take_visits();
+        assert_eq!(visits.body_rows, 100, "page visited an unserved transcript entry");
+        assert_eq!(visits.body_bytes, rows[700..800].iter().map(String::len).sum::<usize>());
+        assert_eq!(visits.written_rows, 0);
+        assert_eq!(visits.written_bytes, 0);
+        assert_eq!(visits.rebuild_rows, 0);
+        assert!(visits.vm_steps < 5000, "page scanned a prefix: {visits:?}");
+        for sql in [RANGE, TAIL] {
+            let plans: Vec<String> = tx.tx.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
+                .query_map(params!["session", "lineage", 700, 100], |r| r.get(3))?.collect::<rusqlite::Result<_>>()?;
+            assert!(plans.iter().any(|p| p.contains("SEARCH harness_runner_entry USING PRIMARY KEY") && p.contains("ordinal>?")), "{plans:?}");
+            assert!(!plans.iter().any(|p| p.contains("SCAN ") || p.contains("TEMP B-TREE")), "{plans:?}");
+        }
+        let plan: String = tx.tx.query_row("EXPLAIN QUERY PLAN SELECT ordinal FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND mid=?3", params!["session", "lineage", "msg_700"], |r| r.get(3))?;
+        assert!(plan.contains("harness_runner_entry_mid"), "{plan}");
+        take_visits();
+        let capped = tx.entry_page("lineage", PageFrom::AfterMid("msg_699"), 500, rows[700].len() + rows[701].len())?;
+        assert_eq!(capped.entries.iter().map(|e| e.ordinal).collect::<Vec<_>>(), [700, 701]);
+        let visits = take_visits();
+        assert_eq!(visits.body_rows, 2, "byte cap materialized lookahead bodies");
+        assert_eq!(visits.body_bytes, rows[700].len() + rows[701].len());
+        let tail = tx.entry_page("lineage", PageFrom::Tail, 500, rows[2047].len())?;
+        assert_eq!(tail.entries.len(), 1);
+        assert_eq!(tail.entries[0].ordinal, 2047);
+        let visits = take_visits();
+        assert_eq!(visits.body_rows, 1);
+        assert_eq!(visits.body_bytes, rows[2047].len());
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+fn range_after_mid_tail_and_byte_cap_return_exact_results() {
+    let (_, store) = fixture();
+    let rows = seed(&store, 1000);
+    store
+        .snapshot("session", |tx| {
+            take_visits();
+            let cap = rows[700].len() + rows[701].len();
+            let page = tx.entry_page("lineage", PageFrom::AfterMid("msg_699"), 100, cap)?;
+            assert_eq!(
+                page.entries.iter().map(|e| e.ordinal).collect::<Vec<_>>(),
+                [700, 701]
+            );
+            let tail = tx.entry_page("lineage", PageFrom::Tail, 3, MAX_ENTRY_BYTES)?;
+            assert_eq!(
+                tail.entries.iter().map(|e| e.ordinal).collect::<Vec<_>>(),
+                [997, 998, 999]
+            );
+            assert_eq!(tail.entries[2].raw, rows[999]);
+            let cap = rows[999].len();
+            let tail = tx.entry_page("lineage", PageFrom::Tail, 50, cap)?;
+            assert_eq!(tail.entries.len(), 1);
+            assert_eq!(tail.entries[0].ordinal, 999);
+            assert!(tx
+                .entry_page("lineage", PageFrom::Range(0), 10, 10)
+                .unwrap_err()
+                .to_string()
+                .contains("reply_too_large"));
+            assert!(tx
+                .entry_page("lineage", PageFrom::AfterMid("absent"), 10, cap)
+                .is_err());
+            assert!(tx
+                .entry_page("lineage", PageFrom::Range(1000), 10, cap)?
+                .entries
+                .is_empty());
+            assert!(tx
+                .entry_page("lineage", PageFrom::Tail, 0, cap)?
+                .entries
+                .is_empty());
+            let snapshot = tx.full_entry_snapshot("lineage")?;
+            assert_eq!(snapshot.entries.len(), 1000);
+            assert_eq!(snapshot.entries[700].raw, rows[700]);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn page_catalog_active_lineage_and_summary_share_one_snapshot() {
+    let (path, db) = database("entry-snapshot");
+    let reader = Store::open(db).unwrap();
+    let original = raw("old", 100);
+    reader.write("session", |tx| {
+        tx.create_lineage("old")?;
+        tx.append_entries("old", &[input("old", &original)], SourceCheckpoint::default())?;
+        tx.tx.execute("INSERT INTO harness_runner_session VALUES ('session','{\"lineage\":\"old\",\"history\":[]}',1)", [])?;
+        tx.tx.execute("INSERT INTO harness_runner_run_summary(session_ref,lineage,run_id,state,usage) VALUES ('session','old','run','old-state','{}')", [])?;
+        Ok(())
+    }).unwrap();
+    // The managed store leases its identity exclusively. A second SQLite connection
+    // simulates an independent commit while the leased reader holds its snapshot.
+    let mut writer = rusqlite::Connection::open(&path).unwrap();
+    reader.snapshot("session", |tx| {
+        let before: serde_json::Value = tx.session()?.unwrap();
+        assert_eq!(before["lineage"], "old");
+        let write_tx = writer.transaction()?;
+        {
+            let tx = Tx { tx: &write_tx, session_ref: "session", events: Vec::new(), high_water: None };
+            tx.create_lineage("new")?;
+            tx.append_entries("new", &[input("new", &raw("new", 200))], SourceCheckpoint::default())?;
+            tx.tx.execute("UPDATE harness_runner_session SET record='{\"lineage\":\"new\",\"history\":[]}'", [])?;
+            tx.tx.execute("UPDATE harness_runner_run_summary SET state='changed' WHERE lineage='old'", [])?;
+        }
+        write_tx.commit()?;
+        let page = tx.entry_page("old", PageFrom::Range(0), 100, MAX_ENTRY_BYTES)?;
+        assert_eq!(page.catalog.lineage, "old");
+        assert_eq!(page.catalog.entry_count, 1);
+        assert_eq!(page.entries[0].raw, original);
+        assert_eq!(tx.session::<serde_json::Value>()?.unwrap()["lineage"], "old");
+        assert_eq!(tx.tx.query_row("SELECT state FROM harness_runner_run_summary WHERE lineage='old'", [], |r| r.get::<_, String>(0))?, "old-state");
+        Ok(())
+    }).unwrap();
+    reader
+        .snapshot("session", |tx| {
+            assert_eq!(
+                tx.session::<serde_json::Value>()?.unwrap()["lineage"],
+                "new"
+            );
+            assert_eq!(
+                tx.entry_page("new", PageFrom::Tail, 1, MAX_ENTRY_BYTES)?
+                    .entries[0]
+                    .mid,
+                "new"
+            );
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+#[ignore = "175,000 synthetic entries (~1.95 GB); explicit Linux capacity and resource measurement"]
+fn stores_175000_entries_beyond_single_value_limit_and_pages() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("capacity.sqlite");
+    let db = open_db(&path);
+    let store = Store::open(db.clone()).unwrap();
+    store
+        .write("session", |tx| tx.create_lineage("lineage"))
+        .unwrap();
+    let start = std::time::Instant::now();
+    let mut raw_bytes = 0usize;
+    for base in (0..175_000).step_by(100) {
+        let mids: Vec<_> = (base..base + 100).map(|n| format!("msg_{n:06}")).collect();
+        let rows: Vec<_> = (base..base+100).zip(&mids).map(|(n, mid)| {
+            let size = match n % 100 { 0..=59 => 512, 60..=89 => 4096, 90..=98 => 32768, _ => 600_000 };
+            // Include the completed-tool long tail, not just large uniform text rows.
+            if n % 100 >= 90 {
+                serde_json::json!({"info":{"id":mid,"sessionID":"native","role":"assistant","parentID":"parent","providerID":"fake","modelID":"synthetic","finish":"tool-calls","time":{"created":1,"completed":2},"tokens":{"input":1,"output":1}},
+                    "parts":[{"id":format!("part_{mid}"),"type":"tool","callID":format!("call_{mid}"),"tool":"synthetic","state":{"status":"completed","input":{"path":"synthetic"},"output":synthetic_payload(size),"time":{"start":1,"end":2}}}]}).to_string()
+            } else { raw_text(mid, &synthetic_payload(size)) }
+        }).collect();
+        raw_bytes += rows.iter().map(String::len).sum::<usize>();
+        store
+            .write("session", |tx| {
+                let inputs: Vec<_> = mids
+                    .iter()
+                    .zip(&rows)
+                    .map(|(mid, row)| input(mid, row))
+                    .collect();
+                assert_eq!(
+                    tx.append_entries("lineage", &inputs, SourceCheckpoint::default())?,
+                    (base + 100) as u64
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
+    let seed_ms = start.elapsed().as_millis();
+    assert!(
+        raw_bytes > 1_900_000_000 && raw_bytes < 2_050_000_000,
+        "{raw_bytes}"
+    );
+    let page_start = std::time::Instant::now();
+    store
+        .snapshot("session", |tx| {
+            take_visits();
+            let page = tx.entry_page("lineage", PageFrom::Range(170_000), 100, MAX_ENTRY_BYTES)?;
+            assert_eq!(page.catalog.entry_count, 175_000);
+            assert_eq!(page.entries.len(), 100);
+            assert_eq!(page.entries[0].mid, "msg_170000");
+            assert_eq!(page.entries[99].mid, "msg_170099");
+            let tool: serde_json::Value = serde_json::from_str(&page.entries[99].raw).unwrap();
+            assert_eq!(
+                tool["parts"][0]["state"]["output"],
+                synthetic_payload(600_000)
+            );
+            let visits = take_visits();
+            assert_eq!(visits.body_rows, 100);
+            assert_eq!(
+                visits.body_bytes,
+                page.entries.iter().map(|e| e.raw.len()).sum::<usize>()
+            );
+            assert!(visits.vm_steps < 5000, "{visits:?}");
+            assert_eq!(tx.newest_entry("lineage")?.unwrap().mid, "msg_174999");
+            println!("CAPACITY visits={visits:?}");
+            Ok(())
+        })
+        .unwrap();
+    let page_ms = page_start.elapsed().as_millis();
+    let disk = [
+        path.clone(),
+        PathBuf::from(format!("{}-wal", path.display())),
+        PathBuf::from(format!("{}-shm", path.display())),
+    ]
+    .iter()
+    .filter_map(|p| std::fs::metadata(p).ok())
+    .map(|m| m.len())
+    .sum::<u64>();
+    let peak = std::fs::read_to_string("/proc/self/status")
+        .unwrap()
+        .lines()
+        .find(|line| line.starts_with("VmHWM:"))
+        .unwrap()
+        .to_owned();
+    println!("CAPACITY rows=175000 raw_bytes={raw_bytes} seed_ms={seed_ms} page_ms={page_ms} disk_bytes={disk} {peak}");
+    drop(store);
+    drop(db);
+}
+
+fn synthetic_payload(size: usize) -> String {
+    // Escaped newlines reproduce the design's ~1.95 GB encoded-byte scale while
+    // preserving its 512/4096/32768/600000-byte unencoded payload distribution.
+    let mut text = "xxxxxxxxxxxxxxxxxxxxxxxx\n".repeat(size.div_ceil(25));
+    text.truncate(size);
+    text
+}

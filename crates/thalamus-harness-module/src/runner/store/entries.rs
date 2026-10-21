@@ -1,0 +1,387 @@
+//! Immutable transcript rows. Callers hold the session transaction for writes and one
+//! `Store::snapshot` for related catalog, page, and projection reads. These APIs are
+//! not used by the runner yet; it still reads and writes its existing session records.
+use super::{params, OptionalExtension, Tx};
+use rusqlite::{types::Type, Row};
+use serde_json::value::RawValue;
+
+pub(crate) const MAX_ENTRY_BYTES: usize = 4_194_304 - 21;
+pub(crate) const MAX_PAGE_ENTRIES: usize = 500;
+
+#[derive(Debug)]
+pub(crate) enum EntryError {
+    ReplyTooLarge { bytes: usize, cap: usize },
+    Invalid(&'static str),
+    UnknownLineage,
+    UnknownMid,
+}
+impl std::fmt::Display for EntryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ReplyTooLarge { bytes, cap } => write!(
+                f,
+                "reply_too_large: entry requires {bytes} bytes, cap is {cap}"
+            ),
+            Self::Invalid(reason) => write!(f, "invalid_entry: {reason}"),
+            Self::UnknownLineage => f.write_str("unknown_lineage"),
+            Self::UnknownMid => f.write_str("unknown_mid"),
+        }
+    }
+}
+impl std::error::Error for EntryError {}
+fn refusal(error: EntryError) -> rusqlite::Error {
+    rusqlite::Error::ToSqlConversionFailure(Box::new(error))
+}
+
+/// Codec-derived metadata travels separately from the original JSON string. The
+/// codec owns message/parts validation and canonical semantic/content digests.
+#[derive(Clone, Debug)]
+pub(crate) struct EntryInput<'a> {
+    pub mid: &'a str,
+    pub raw: &'a str,
+    pub written_at: u64,
+    pub role: &'a str,
+    pub parent_mid: Option<&'a str>,
+    pub origin: &'a str,
+    pub host_semantic_digest: &'a str,
+    pub entry_digest: &'a str,
+    pub run_id: Option<&'a str>,
+    pub delivered_as: Option<&'a str>,
+    pub anchor_mid: Option<&'a str>,
+    /// Whether the run that wrote this message rendered tags, not the current run.
+    pub tag_rendered: bool,
+}
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Entry {
+    pub ordinal: u64,
+    pub mid: String,
+    pub raw: String,
+    pub written_at: u64,
+    pub role: String,
+    pub parent_mid: Option<String>,
+    pub origin: String,
+    pub host_semantic_digest: String,
+    pub entry_digest: String,
+    pub run_id: Option<String>,
+    pub delivered_as: Option<String>,
+    pub anchor_mid: Option<String>,
+    pub tag_rendered: bool,
+}
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Catalog {
+    pub lineage: String,
+    pub entry_count: u64,
+    pub host_count: u64,
+    pub last_mid: Option<String>,
+    pub last_assistant_ordinal: Option<u64>,
+    pub latest_attributed_run: Option<String>,
+    pub source_epoch: Option<String>,
+    pub source_revision: Option<String>,
+    pub source_cursor: Option<String>,
+    pub tagged_through: Option<u64>,
+    pub projection_through: Option<u64>,
+}
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SourceCheckpoint<'a> {
+    pub epoch: Option<&'a str>,
+    pub revision: Option<&'a str>,
+    pub cursor: Option<&'a str>,
+}
+pub(crate) enum PageFrom<'a> {
+    Range(u64),
+    AfterMid(&'a str),
+    Tail,
+}
+#[derive(Debug)]
+pub(crate) struct Page {
+    pub catalog: Catalog,
+    pub entries: Vec<Entry>,
+}
+
+const COLUMNS: &str = "ordinal, mid, raw, written_at, role, parent_mid, origin,
+                      host_semantic_digest, entry_digest, run_id, delivered_as, anchor_mid, tag_rendered";
+const RANGE: &str = "SELECT ordinal, raw_bytes FROM harness_runner_entry
+    WHERE session_ref=?1 AND lineage=?2 AND ordinal>=?3 ORDER BY ordinal LIMIT ?4";
+const TAIL: &str = "SELECT ordinal, raw_bytes FROM harness_runner_entry
+    WHERE session_ref=?1 AND lineage=?2 AND ordinal>=?3 ORDER BY ordinal DESC LIMIT ?4";
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Visits {
+    pub body_rows: usize,
+    pub body_bytes: usize,
+    pub written_rows: usize,
+    pub written_bytes: usize,
+    pub rebuild_rows: usize,
+    pub vm_steps: i32,
+}
+#[cfg(test)]
+thread_local! {
+    static VISITS: std::cell::Cell<Visits> = const { std::cell::Cell::new(Visits {
+        body_rows: 0, body_bytes: 0, written_rows: 0, written_bytes: 0,
+        rebuild_rows: 0, vm_steps: 0,
+    }) };
+}
+#[cfg(test)]
+pub(crate) fn take_visits() -> Visits {
+    VISITS.replace(Visits::default())
+}
+#[cfg(test)]
+fn visit(f: impl FnOnce(&mut Visits)) {
+    VISITS.with(|cell| {
+        let mut value = cell.get();
+        f(&mut value);
+        cell.set(value);
+    });
+}
+
+fn extract(row: &Row<'_>) -> rusqlite::Result<Entry> {
+    let raw: String = row.get(2)?;
+    #[cfg(test)]
+    visit(|v| {
+        v.body_rows += 1;
+        v.body_bytes += raw.len();
+    });
+    // Corrupt rows must not become fabricated empty messages.
+    serde_json::from_str::<Box<RawValue>>(&raw)
+        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(2, Type::Text, Box::new(e)))?;
+    Ok(Entry {
+        ordinal: row.get(0)?,
+        mid: row.get(1)?,
+        raw,
+        written_at: row.get(3)?,
+        role: row.get(4)?,
+        parent_mid: row.get(5)?,
+        origin: row.get(6)?,
+        host_semantic_digest: row.get(7)?,
+        entry_digest: row.get(8)?,
+        run_id: row.get(9)?,
+        delivered_as: row.get(10)?,
+        anchor_mid: row.get(11)?,
+        tag_rendered: row.get(12)?,
+    })
+}
+
+impl Tx<'_> {
+    pub(crate) fn create_lineage(&self, lineage: &str) -> rusqlite::Result<()> {
+        self.tx.execute(
+            "INSERT INTO harness_runner_lineage(session_ref,lineage) VALUES (?1,?2)",
+            params![self.session_ref, lineage],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn entry_catalog(&self, lineage: &str) -> rusqlite::Result<Catalog> {
+        self.tx
+            .query_row(
+                "SELECT lineage, entry_count, host_count, last_mid,
+                last_assistant_ordinal, latest_attributed_run, source_epoch,
+                source_revision, source_cursor, tagged_through, projection_through
+            FROM harness_runner_lineage WHERE session_ref=?1 AND lineage=?2",
+                params![self.session_ref, lineage],
+                |r| {
+                    Ok(Catalog {
+                        lineage: r.get(0)?,
+                        entry_count: r.get(1)?,
+                        host_count: r.get(2)?,
+                        last_mid: r.get(3)?,
+                        last_assistant_ordinal: r.get(4)?,
+                        latest_attributed_run: r.get(5)?,
+                        source_epoch: r.get(6)?,
+                        source_revision: r.get(7)?,
+                        source_cursor: r.get(8)?,
+                        tagged_through: r.get(9)?,
+                        projection_through: r.get(10)?,
+                    })
+                },
+            )
+            .optional()?
+            .ok_or_else(|| refusal(EntryError::UnknownLineage))
+    }
+
+    /// Allocate only from the catalog in the caller's session-serialized transaction.
+    /// Duplicate MIDs refuse; retries must verify existing content before appending.
+    pub(crate) fn append_entries(
+        &self,
+        lineage: &str,
+        inputs: &[EntryInput<'_>],
+        source: SourceCheckpoint<'_>,
+    ) -> rusqlite::Result<u64> {
+        let catalog = self.entry_catalog(lineage)?;
+        let start = catalog.entry_count;
+        let mut host_count = catalog.host_count;
+        let mut assistant = catalog.last_assistant_ordinal;
+        let mut run = catalog.latest_attributed_run.as_deref();
+        let mut last = catalog.last_mid.as_deref();
+        for (offset, input) in inputs.iter().enumerate() {
+            if input.raw.len() > MAX_ENTRY_BYTES {
+                return Err(refusal(EntryError::ReplyTooLarge {
+                    bytes: input.raw.len(),
+                    cap: MAX_ENTRY_BYTES,
+                }));
+            }
+            if input.mid.is_empty() {
+                return Err(refusal(EntryError::Invalid("empty message id")));
+            }
+            serde_json::from_str::<&RawValue>(input.raw)
+                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+            let ordinal = start
+                .checked_add(offset as u64)
+                .filter(|n| *n < i64::MAX as u64)
+                .ok_or_else(|| refusal(EntryError::Invalid("ordinal overflow")))?;
+            let stored_raw = input.raw;
+            self.tx.execute(
+                "INSERT INTO harness_runner_entry
+                (session_ref,lineage,ordinal,mid,raw,written_at,role,parent_mid,origin,
+                 host_semantic_digest,entry_digest,run_id,delivered_as,anchor_mid,tag_rendered,raw_bytes)
+                VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+                params![
+                    self.session_ref,
+                    lineage,
+                    ordinal,
+                    input.mid,
+                    stored_raw,
+                    input.written_at,
+                    input.role,
+                    input.parent_mid,
+                    input.origin,
+                    input.host_semantic_digest,
+                    input.entry_digest,
+                    input.run_id,
+                    input.delivered_as,
+                    input.anchor_mid,
+                    input.tag_rendered,
+                    stored_raw.len()
+                ],
+            )?;
+            #[cfg(test)]
+            visit(|v| {
+                v.written_rows += 1;
+                v.written_bytes += input.raw.len();
+            });
+            host_count += u64::from(input.origin == "host");
+            if input.role == "assistant" {
+                assistant = Some(ordinal);
+            }
+            if input.run_id.is_some() {
+                run = input.run_id;
+            }
+            last = Some(input.mid);
+        }
+        let count = start + inputs.len() as u64;
+        self.tx.execute(
+            "UPDATE harness_runner_lineage SET entry_count=?3, host_count=?4,
+                last_mid=?5, last_assistant_ordinal=?6, latest_attributed_run=?7,
+                source_epoch=?8, source_revision=?9, source_cursor=?10
+            WHERE session_ref=?1 AND lineage=?2",
+            params![
+                self.session_ref,
+                lineage,
+                count,
+                host_count,
+                last,
+                assistant,
+                run,
+                source.epoch,
+                source.revision,
+                source.cursor
+            ],
+        )?;
+        Ok(count)
+    }
+
+    pub(crate) fn entry_ordinal(&self, lineage: &str, mid: &str) -> rusqlite::Result<Option<u64>> {
+        self.tx.query_row("SELECT ordinal FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND mid=?3",
+            params![self.session_ref, lineage, mid], |r| r.get(0)).optional()
+    }
+
+    pub(crate) fn entry_by_mid(&self, lineage: &str, mid: &str) -> rusqlite::Result<Option<Entry>> {
+        self.tx.query_row(&format!("SELECT {COLUMNS} FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND mid=?3"),
+            params![self.session_ref, lineage, mid], extract).optional()
+    }
+
+    pub(crate) fn newest_entry(&self, lineage: &str) -> rusqlite::Result<Option<Entry>> {
+        self.tx.query_row(&format!("SELECT {COLUMNS} FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 ORDER BY ordinal DESC LIMIT 1"),
+            params![self.session_ref, lineage], extract).optional()
+    }
+
+    /// Size-only candidates do not materialize bodies. Fetch only the accepted range,
+    /// including for tail reads; never use OFFSET or decode an oversized lookahead.
+    pub(crate) fn entry_page(
+        &self,
+        lineage: &str,
+        from: PageFrom<'_>,
+        limit: usize,
+        max_bytes: usize,
+    ) -> rusqlite::Result<Page> {
+        let catalog = self.entry_catalog(lineage)?;
+        let start = match from {
+            PageFrom::Range(n) => n,
+            PageFrom::AfterMid(mid) => {
+                self.entry_ordinal(lineage, mid)?
+                    .ok_or_else(|| refusal(EntryError::UnknownMid))?
+                    + 1
+            }
+            PageFrom::Tail => 0,
+        };
+        let cap = max_bytes.min(MAX_ENTRY_BYTES);
+        let sql = if matches!(from, PageFrom::Tail) {
+            TAIL
+        } else {
+            RANGE
+        };
+        let mut statement = self.tx.prepare(sql)?;
+        let mut candidates = statement.query(params![
+            self.session_ref,
+            lineage,
+            start.min(i64::MAX as u64),
+            limit.min(MAX_PAGE_ENTRIES)
+        ])?;
+        let mut ordinals = Vec::new();
+        let mut bytes = 0;
+        while let Some(row) = candidates.next()? {
+            let size: usize = row.get(1)?;
+            if size > cap - bytes {
+                if ordinals.is_empty() {
+                    return Err(refusal(EntryError::ReplyTooLarge { bytes: size, cap }));
+                }
+                break;
+            }
+            bytes += size;
+            ordinals.push(row.get::<_, u64>(0)?);
+        }
+        drop(candidates);
+        #[cfg(test)]
+        visit(|v| v.vm_steps += statement.get_status(rusqlite::StatementStatus::VmStep));
+        let mut entries = Vec::new();
+        if let (Some(low), Some(high)) = (ordinals.iter().min(), ordinals.iter().max()) {
+            let mut statement = self.tx.prepare(&format!("SELECT {COLUMNS} FROM harness_runner_entry
+                WHERE session_ref=?1 AND lineage=?2 AND ordinal>=?3 AND ordinal<=?4 ORDER BY ordinal LIMIT ?5"))?;
+            entries = statement
+                .query_map(
+                    params![self.session_ref, lineage, low, high, ordinals.len()],
+                    extract,
+                )?
+                .collect::<rusqlite::Result<_>>()?;
+            #[cfg(test)]
+            visit(|v| v.vm_steps += statement.get_status(rusqlite::StatementStatus::VmStep));
+        }
+        Ok(Page { catalog, entries })
+    }
+
+    /// Read every entry into memory for an explicit rebuild. Do not substitute this
+    /// unbounded operation for the bounded paging API.
+    pub(crate) fn full_entry_snapshot(&self, lineage: &str) -> rusqlite::Result<Page> {
+        let catalog = self.entry_catalog(lineage)?;
+        let mut statement = self.tx.prepare(&format!("SELECT {COLUMNS} FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 ORDER BY ordinal"))?;
+        let entries: Vec<Entry> = statement
+            .query_map(params![self.session_ref, lineage], extract)?
+            .collect::<rusqlite::Result<_>>()?;
+        #[cfg(test)]
+        visit(|v| v.rebuild_rows += entries.len());
+        Ok(Page { catalog, entries })
+    }
+}
+
+#[cfg(test)]
+mod tests;

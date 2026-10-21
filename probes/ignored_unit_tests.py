@@ -157,7 +157,13 @@ LOCAL_BENCHMARKS = {
     "thalamus-runner-core compaction::performance::long_session_boundary_benchmark",
 }
 
-REGISTERED = CORPUS_REPLAYS | LOCAL_HOST_BINARY | LOCAL_BENCHMARKS
+# Explicit capacity proof: 175,000 synthetic rows exceed SQLite's single-value limit.
+# Run on Linux with --ignored --nocapture; prints time, peak RSS and database/WAL size.
+LOCAL_CAPACITY = {
+    "thalamus-harness-module runner::store::entries::tests::stores_175000_entries_beyond_single_value_limit_and_pages",
+}
+
+REGISTERED = CORPUS_REPLAYS | LOCAL_HOST_BINARY | LOCAL_BENCHMARKS | LOCAL_CAPACITY
 
 
 def listed(run_ignored: str) -> set[str]:

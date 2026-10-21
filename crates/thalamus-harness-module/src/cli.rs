@@ -140,7 +140,7 @@ mod tests {
         }
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&migration_chains()).unwrap(),
-            serde_json::json!({"runner_retention":1,"harness_runner_cleanup":1,"high_water":1,"harness_head_backup":1,"harness_head_backup_scan":1,"harness_head_backup_receive":1,"harness_head_backup_spool":1,"harness_head_backup_admission":1,"harness_head_backup_policy":1,"harness_delete":1,"harness_ledger":5,"harness_open":1,"harness_runner":2,"harness_shim":1,"harness_ui":1,"harness_compaction":1,"runner_compaction":3,"runner_tags":1})
+            serde_json::json!({"runner_retention":1,"harness_runner_cleanup":1,"high_water":1,"harness_head_backup":1,"harness_head_backup_scan":1,"harness_head_backup_receive":1,"harness_head_backup_spool":1,"harness_head_backup_admission":1,"harness_head_backup_policy":1,"harness_delete":1,"harness_ledger":5,"harness_open":1,"harness_runner":3,"harness_shim":1,"harness_ui":1,"harness_compaction":1,"runner_compaction":3,"runner_tags":1})
         );
         assert_eq!(
             provenance(None).wire_crate_version.as_deref(),

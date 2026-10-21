@@ -12356,3 +12356,48 @@ expect_red = ["runner::tests::retention_tests::harness_delete_erases_module_and_
 select = "expected"
 timeout_s = 600
 build_timeout_s = 1800
+
+[[control]]
+id = "harness-runner-entry-page-skips-full-lineage"
+guards = "A bounded entry page materializes only its returned bodies, not a lineage snapshot."
+file = "crates/thalamus-harness-module/src/runner/store/entries.rs"
+old = "    ) -> rusqlite::Result<Page> {\n        let catalog = self.entry_catalog(lineage)?;"
+new = "    ) -> rusqlite::Result<Page> {\n        let _ = self.full_entry_snapshot(lineage)?; // NON-VACUITY BREAK\n        let catalog = self.entry_catalog(lineage)?;"
+test_file = "crates/thalamus-harness-module/src/runner/store/entries/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::store::entries::tests::page_reads_only_returned_rows_and_bytes_with_indexed_plans"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "harness-runner-entry-ordinals-use-catalog-count"
+guards = "Append collides at the catalog ordinal rather than skipping inconsistent rows with MAX(ordinal)."
+file = "crates/thalamus-harness-module/src/runner/store/entries.rs"
+old = "let start = catalog.entry_count;"
+new = "let start: u64 = self.tx.query_row(\"SELECT COALESCE(MAX(ordinal)+1,0) FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2\", params![self.session_ref, lineage], |r| r.get(0))?; // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-module/src/runner/store/entries/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::store::entries::tests::append_uses_catalog_count_even_when_rows_disagree"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "harness-runner-entry-preserves-first-seen-raw"
+guards = "Entry insertion preserves whitespace, escapes, field order and timestamps from the first-seen raw string."
+file = "crates/thalamus-harness-module/src/runner/store/entries.rs"
+old = "let stored_raw = input.raw;"
+new = "let encoded = serde_json::to_string(&serde_json::from_str::<serde_json::Value>(input.raw).unwrap()).unwrap();\n            let stored_raw = encoded.as_str(); // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-module/src/runner/store/entries/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::store::entries::tests::first_seen_raw_bytes_and_timestamp_are_never_reencoded"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
