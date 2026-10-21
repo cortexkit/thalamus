@@ -88,7 +88,7 @@ fn running_model(session: &SessionRecord) -> Option<&crate::management::OpenMode
 }
 
 /// The session's lineage as the compaction service reads it.
-fn lineage_of<'a>(
+pub(super) fn lineage_of<'a>(
     session_ref: &'a str,
     session: &'a SessionRecord,
     entries: &'a [(u64, Value)],
@@ -579,6 +579,16 @@ impl Runner {
             return StepOutcome::Unavailable("session_ended");
         }
         *run_id = self.stepping_run(session_ref, &session);
+        let current = match entries(&session.history) {
+            Ok(current) => current,
+            Err(_) => return StepOutcome::Unavailable("transcript_unreadable"),
+        };
+        if compaction
+            .ready(&lineage_of(session_ref, &session, &current))
+            .is_err()
+        {
+            return StepOutcome::Unavailable("tag_assignments_not_ready");
+        }
         if let Some(run_id) = run_id.clone() {
             compaction.set_step_refusal(
                 session_ref,

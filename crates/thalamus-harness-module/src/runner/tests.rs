@@ -1539,3 +1539,6 @@ async fn an_outcome_recorded_just_before_a_restart_is_picked_up_by_the_next_runn
     let delivered = events.iter().find(|e| e["event"] == "delivered").unwrap();
     assert_eq!(delivered["as"], "turn", "{events:?}");
 }
+
+#[path = "tests_readiness.rs"]
+mod readiness;

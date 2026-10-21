@@ -281,13 +281,27 @@ fn fetch_tags(
     entries: &[Transcript],
     full: bool,
 ) -> Result<Tags, Error> {
-    Ok(if full {
-        input.ledger.all_message_tags(session)?
-    } else {
-        input
-            .ledger
-            .message_tags(session, entries.iter().map(|entry| entry.mid.as_str()))?
-    })
+    let mids = (!full).then(|| {
+        entries
+            .iter()
+            .map(|entry| entry.mid.clone())
+            .collect::<Vec<_>>()
+    });
+    let tags = input
+        .ledger
+        .lineage_tags(session, input.lineage, mids.as_deref())?;
+    for entry in entries {
+        for (index, part) in entry.parts.iter().enumerate() {
+            if input.harness.requires_tag(part)
+                && !tags
+                    .get(&entry.mid)
+                    .is_some_and(|rows| rows.iter().any(|(at, _)| *at as usize == index))
+            {
+                return Err(Error::Invalid("tag_assignments_not_ready".into()));
+            }
+        }
+    }
+    Ok(tags)
 }
 impl Engine {
     pub fn applied_view(&self) -> Option<Arc<CompactionView>> {
@@ -1048,6 +1062,20 @@ fn refresh_tags(
     rendering_plan: bool,
 ) -> Result<(), Error> {
     if !input.render_tags {
+        let full = !cache.prefix_unchanged(input);
+        let entries = if full {
+            input.transcript
+        } else {
+            &input.transcript[cache.seen..]
+        };
+        if entries.iter().any(|entry| {
+            entry
+                .parts
+                .iter()
+                .any(|part| input.harness.requires_tag(part))
+        }) {
+            fetch_tags(session, input, entries, full)?;
+        }
         cache.tags.clear();
         cache.tag_edits.clear();
         cache.tags_loaded = false;

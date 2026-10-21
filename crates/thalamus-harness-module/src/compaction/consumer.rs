@@ -155,6 +155,19 @@ mod tests {
             0,
             json!({"info":{"id":"m0","role":"user"},"parts":[{"type":"text","text":"hello"}]}),
         )]);
+        ledger
+            .assign(
+                &session,
+                "l1",
+                thalamus_runner_core::NewPart {
+                    mid: "m0",
+                    part: 0,
+                    kind: &thalamus_runner_core::PartKind::new("text").unwrap(),
+                    digest: &thalamus_runner_core::part_digest("hello"),
+                    content: "hello",
+                },
+            )
+            .unwrap();
         for version in [2, 1] {
             let view = view(version);
             let fake = Arc::new(Fake {

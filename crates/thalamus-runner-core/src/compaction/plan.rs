@@ -93,6 +93,11 @@ pub trait Harness {
     /// True only for plain text or tool-result text, never thinking, reasoning,
     /// or tool-call arguments. Host schemas decide which field carries that text.
     fn is_text(&self, part: &Part) -> bool;
+    /// Whether admission must assign a ledger tag before exposing this part. A
+    /// harness may carry renderable text that its ledger deliberately does not tag.
+    fn requires_tag(&self, part: &Part) -> bool {
+        self.is_text(part)
+    }
     fn tool_pair_split(&self, transcript: &[Transcript], plan: &Plan) -> bool;
     /// True for a model-written text part that carries provider state (a signature,
     /// an item id, a phase) which travels back to the provider with its text. Such text

@@ -12216,3 +12216,16 @@ expect_red = ["runner::tests::usage_and_tool_calls::embedded_open_call_reserves_
 select = "expected"
 timeout_s = 600
 build_timeout_s = 1800
+
+[[control]]
+id = "opencode-tag-readiness-before-plan"
+guards = "A missing required assignment refuses preparation before model bytes or frozen prefix choices escape."
+file = "crates/thalamus-runner-core/src/compaction/store.rs"
+old = "if input.harness.requires_tag(part)"
+new = "if false && input.harness.requires_tag(part) /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-runner-core/src/compaction/tests_readiness.rs"
+runner = "cargo"
+package = "thalamus-runner-core"
+target = "--lib"
+select = "expected"
+expect_red = ["compaction::tests::readiness::catchup_does_not_rewrite_previously_sent_user_bytes"]

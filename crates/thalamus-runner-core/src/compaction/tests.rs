@@ -78,6 +78,11 @@ impl Harness for Host {
     fn is_text(&self, part: &Part) -> bool {
         part.bytes.starts_with("text")
     }
+    fn requires_tag(&self, _: &Part) -> bool {
+        // These plan-validation fixtures deliberately omit ledger admission. The
+        // readiness tests use a strict harness with the production default.
+        false
+    }
     fn tool_pair_split(&self, _: &[Transcript], _: &Plan) -> bool {
         self.split
     }
@@ -1533,3 +1538,6 @@ fn initial_boundaries_do_not_read_tags_until_render_and_provider_changes_rebuild
     );
     assert_eq!(ledger.take_read_queries(), 0);
 }
+
+#[path = "tests_readiness.rs"]
+mod readiness;

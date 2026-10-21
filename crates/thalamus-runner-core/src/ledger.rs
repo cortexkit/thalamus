@@ -771,6 +771,55 @@ impl TagLedger {
             Some(&serde_json::to_string(&mids).expect("message ids are JSON strings")),
         )
     }
+
+    /// Read assignments only from the requested lineage. A replacement cannot lend
+    /// an old part's tag to a new transcript that reuses its message ID and index.
+    pub fn lineage_tags(
+        &self,
+        session: &str,
+        lineage: &str,
+        mids: Option<&[String]>,
+    ) -> Result<std::collections::HashMap<String, Vec<(u32, Tag)>>, TagError> {
+        if mids.is_some_and(<[String]>::is_empty) {
+            return Ok(Default::default());
+        }
+        #[cfg(test)]
+        self.read_queries
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mids = mids.map(|mids| serde_json::to_string(mids).expect("message ids are strings"));
+        Ok(self.store.with_read(|conn| {
+            let mut query = conn.prepare_cached(
+                "SELECT p.mid,p.part,p.tag FROM runner_tag_part p JOIN runner_tag_message m
+                 ON p.session_id=m.session_id AND p.mid=m.mid
+                 WHERE p.session_id=?1 AND m.lineage=?2
+                 AND (?3 IS NULL OR p.mid IN (SELECT value FROM json_each(?3))) ORDER BY p.mid,p.part",
+            )?;
+            let mut rows = query.query(params![session, lineage, mids])?;
+            let mut tags: std::collections::HashMap<String, Vec<(u32, Tag)>> = Default::default();
+            while let Some(row) = rows.next()? {
+                tags.entry(row.get(0)?).or_default().push((row.get(1)?, stored_tag(2, row.get(2)?)?));
+            }
+            Ok(tags)
+        })?)
+    }
+
+    /// Fetch complete tag rows for this message, restricted to its requested lineage.
+    pub fn lineage_rows(
+        &self,
+        session: &str,
+        lineage: &str,
+        mid: &str,
+    ) -> Result<Vec<TagRow>, TagError> {
+        Ok(self.store.with_read(|conn| {
+            let mut query = conn.prepare(&format!(
+                "SELECT {ROW_COLUMNS} FROM runner_tag_part p JOIN runner_tag_message m
+                 ON p.session_id=m.session_id AND p.mid=m.mid
+                 WHERE p.session_id=?1 AND m.lineage=?2 AND p.mid=?3 ORDER BY p.part"
+            ))?;
+            let rows = query.query_map(params![session, lineage, mid], read_row)?;
+            rows.collect()
+        })?)
+    }
     /// A full rebuild streams the session's rows directly; constructing a large
     /// SQL IN set would add a second index traversal for every historical message.
     pub fn all_message_tags(

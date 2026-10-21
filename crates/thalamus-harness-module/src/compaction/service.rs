@@ -608,6 +608,7 @@ impl Compaction {
     /// over an empty plan, so the prefixes and the first-render choices for model text
     /// are exactly those of a compacted session.
     pub fn render_tags_only(&self, lin: &Lineage<'_>) -> Result<Rendered, crate::Error> {
+        self.ready(lin)?;
         let engine = self.engine(lin.session_ref)?;
         let transcript = opencode::transcript(lin.entries);
         let (provider, _) = lin.step_model()?;
@@ -676,21 +677,42 @@ impl Compaction {
     pub fn part_tags(
         &self,
         session_ref: &str,
+        lineage: &str,
         message: &Value,
     ) -> Result<Vec<cortexkit_role_llm_runner::tags::PartTag>, crate::Error> {
         use cortexkit_role_llm_runner::tags::PartTag;
         let mid = message["info"]["id"].as_str().ok_or("message_id_missing")?;
-        let tags = self.ledger.message_tags(session_ref, [mid])?;
-        let rows = tags.get(mid).map(Vec::as_slice).unwrap_or_default();
-        let count = message["parts"].as_array().map_or(0, Vec::len);
-        Ok((0..count)
-            .map(
-                |index| match rows.iter().find(|(part, _)| *part as usize == index) {
-                    Some((_, tag)) => PartTag::tagged(index.to_string(), tag.to_string()),
-                    None => PartTag::untagged(index.to_string()),
-                },
-            )
-            .collect())
+        let rows = self.ledger.lineage_rows(session_ref, lineage, mid)?;
+        message["parts"]
+            .as_array()
+            .ok_or("message_parts_missing")?
+            .iter()
+            .enumerate()
+            .map(|(index, part)| {
+                let Some((kind, _)) = opencode::taggable(part) else {
+                    return Ok(PartTag::untagged(index.to_string()));
+                };
+                let row = rows
+                    .iter()
+                    .find(|row| {
+                        row.part as usize == index
+                            && row.kind == kind
+                            && row.digest == super::contract::digest::content_digest(part)
+                    })
+                    .ok_or("tag_assignments_not_ready")?;
+                Ok(PartTag::tagged(index.to_string(), row.tag.to_string()))
+            })
+            .collect()
+    }
+
+    /// Missing assignments mean ingestion must be retried. Do not freeze an
+    /// assistant's choice to omit a prefix merely because its tag is not ready yet,
+    /// even when this request does not render prefixes.
+    pub fn ready(&self, lin: &Lineage<'_>) -> Result<(), crate::Error> {
+        for (_, message) in lin.entries {
+            self.part_tags(lin.session_ref, lin.lineage, message)?;
+        }
+        Ok(())
     }
 
     /// Record a notice for the newest entry. The digest is over the entry's `message`
@@ -1007,6 +1029,7 @@ impl Compaction {
         provider: &str,
         render_assistant: bool,
     ) -> Result<(Plan, Option<u64>), crate::Error> {
+        self.ready(lin)?;
         let step = || Step {
             lineage: lin.lineage,
             transcript,

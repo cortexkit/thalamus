@@ -187,14 +187,29 @@ impl Runner {
     ) -> Result<Option<SessionRecord>, Refusal> {
         let session_ref = binding.session_ref()?;
         self.observe(&session_ref).await;
-        let Some(session) = self.session(&session_ref)? else {
+        self.readable_snapshot(&session_ref)
+    }
+
+    fn readable_snapshot(&self, session_ref: &str) -> Result<Option<SessionRecord>, Refusal> {
+        let Some(session) = self.session(session_ref)? else {
             return Ok(None);
         };
         if let Some(at) = session
             .expired_at
-            .or_else(|| self.expiry(&session_ref, &session))
+            .or_else(|| self.expiry(session_ref, &session))
         {
             return Err(Refusal::expired(at));
+        }
+        if let Some(compaction) = self.compaction() {
+            let current = super::compaction::entries(&session.history)
+                .map_err(|_| Refusal::transient("invalid ingested history"))?;
+            compaction
+                .ready(&super::compaction::lineage_of(
+                    session_ref,
+                    &session,
+                    &current,
+                ))
+                .map_err(|_| Refusal::transient("tag assignments are not ready"))?;
         }
         Ok(Some(session))
     }
@@ -228,7 +243,10 @@ impl Runner {
             // declare.
             return Err(Refusal::invalid("view"));
         }
-        let Some(session) = self.readable(binding).await? else {
+        let session_ref = binding.session_ref()?;
+        let _guard = self.lock(&session_ref).await;
+        self.observe_locked(&session_ref).await;
+        let Some(session) = self.readable_snapshot(&session_ref)? else {
             return Ok(json!({"messages": []}).to_string());
         };
         if request
@@ -310,7 +328,7 @@ impl Runner {
                 serde_json::from_str(row.raw.get()).map_err(|_| unreadable(index, "not_json"))?;
             let tags = match &compaction {
                 Some(compaction) => compaction
-                    .part_tags(&session_ref, &message)
+                    .part_tags(&session_ref, &session.lineage, &message)
                     .map_err(|error| unreadable(index, &error.to_string()))?,
                 None => (0..message["parts"].as_array().map_or(0, Vec::len))
                     .map(|i| cortexkit_role_llm_runner::tags::PartTag::untagged(i.to_string()))
