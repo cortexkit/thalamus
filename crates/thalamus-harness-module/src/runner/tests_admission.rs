@@ -1,0 +1,432 @@
+//! Principal-based admission must precede host observation and durable writes.
+use super::*;
+
+fn provider(harness: &str) -> Binding {
+    let mut binding = binding_as("magic-context");
+    binding.identity = BindIdentity::new("/tmp/project", harness, "s1");
+    binding.stamp = None;
+    binding.role_versions = Some(BTreeMap::from([("llm-runner".into(), "v1".into())]));
+    binding
+}
+
+fn writes(f: &Fixture) -> (u64, u64) {
+    (
+        f.store.with_conn(|conn| Ok(conn.total_changes())).unwrap(),
+        f.runner.store.write_transactions(),
+    )
+}
+
+async fn refused_without_effects(f: &Fixture, binding: &Binding, method: &str, params: Value) {
+    let history = f.host.history_reads.load(Ordering::SeqCst);
+    let before = writes(f);
+    let error = if method == "session.subscribe" {
+        f.runner.subscribe(binding, &params).await.err()
+    } else {
+        f.call(binding, method, params).await.err()
+    };
+    assert_eq!(
+        f.host.history_reads.load(Ordering::SeqCst),
+        history,
+        "a refused session operation observed host history: {method}"
+    );
+    assert_eq!(
+        writes(f),
+        before,
+        "a refused session operation wrote: {method}"
+    );
+    assert_eq!(
+        error
+            .expect("a forbidden session operation was accepted")
+            .code,
+        errors::SCOPE_OWNER_MISMATCH,
+        "{method}"
+    );
+}
+
+async fn refused_reads(f: &Fixture, binding: &Binding, run_id: &Value) {
+    for (method, params) in [
+        ("session.read", json!({})),
+        ("session.head", json!({})),
+        ("session.resolve", json!({"tag": "§1§"})),
+        ("session.subscribe", json!({"from": "start"})),
+        ("run.status", json!({"run_id": run_id})),
+        ("run.result", json!({"run_id": run_id})),
+        ("run.tool_calls", json!({"run_id": run_id})),
+        ("send.status", json!({"send_id": "first"})),
+    ] {
+        refused_without_effects(f, binding, method, params).await;
+    }
+}
+
+#[tokio::test]
+async fn stranger_session_reads_are_refused_before_observation() {
+    let h = compaction_tests::hosted();
+    let reply = h.admit().await;
+    for harness in ["opencode", "runner"] {
+        let mut binding = provider(harness);
+        binding.principal = Some(principal("aft"));
+        refused_reads(&h.f, &binding, &reply["run_id"]).await;
+    }
+}
+
+#[tokio::test]
+async fn direct_and_unattested_session_reads_are_refused_before_observation() {
+    let h = compaction_tests::hosted();
+    let reply = h.admit().await;
+    for principal in [Some(Principal::Direct), None] {
+        for harness in ["opencode", "runner"] {
+            let mut binding = provider(harness);
+            binding.principal = principal.clone();
+            refused_reads(&h.f, &binding, &reply["run_id"]).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn undeclared_provider_session_reads_are_refused_before_observation() {
+    let h = compaction_tests::hosted();
+    let reply = h.admit().await;
+    for harness in ["opencode", "runner"] {
+        for versions in [
+            None,
+            Some(BTreeMap::from([("llm-runner".into(), "v2".into())])),
+        ] {
+            let mut binding = provider(harness);
+            binding.role_versions = versions;
+            refused_reads(&h.f, &binding, &reply["run_id"]).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn another_sessions_provider_reads_are_refused_before_observation() {
+    let h = compaction_tests::hosted();
+    h.admit().await;
+    let mut second_owner = owner();
+    second_owner.identity = BindIdentity::new("/tmp/project", "opencode", "s2");
+    let mut params = send("another session", "first");
+    params["plan"] = compaction_tests::plan();
+    params["plan"]["compaction_item"]["provider"] = json!("other-provider");
+    let reply =
+        h.f.call(&second_owner, "session.send", params)
+            .await
+            .unwrap();
+    for harness in ["opencode", "runner"] {
+        let mut binding = provider(harness);
+        binding.identity = BindIdentity::new("/tmp/project", harness, "s2");
+        refused_reads(&h.f, &binding, &reply["run_id"]).await;
+    }
+}
+
+async fn provider_reads_only(harness: &str) {
+    let h = compaction_tests::hosted();
+    let reply = h.admit().await;
+    let binding = provider(harness);
+    let page =
+        h.f.call(&binding, "session.read", json!({"from_ordinal": 0}))
+            .await
+            .expect("the recorded provider must read through either bind harness");
+    assert_eq!(page["messages"].as_array().unwrap().len(), 2);
+    let head = h.f.call(&binding, "session.head", json!({})).await.unwrap();
+    assert_eq!(head["lineage_id"], page["lineage_id"]);
+    let tag = &page["messages"][0]["tags"][0]["tag"];
+    let resolved =
+        h.f.call(&binding, "session.resolve", json!({"tag": tag}))
+            .await
+            .unwrap();
+    assert_eq!(resolved["content"], "hello there");
+    for (method, params) in [
+        ("session.send", send("forbidden", "provider-send")),
+        ("session.baseline", json!({})),
+        ("session.retract", json!({"submission_id": "first"})),
+        ("run.cancel", json!({"run_id": reply["run_id"]})),
+        ("session.subscribe", json!({})),
+        ("run.status", json!({"run_id": reply["run_id"]})),
+        ("run.result", json!({"run_id": reply["run_id"]})),
+        ("run.tool_calls", json!({"run_id": reply["run_id"]})),
+        ("send.status", json!({"send_id": "first"})),
+        ("harness.delete", json!({})),
+    ] {
+        refused_without_effects(&h.f, &binding, method, params).await;
+    }
+}
+
+#[tokio::test]
+async fn opencode_bound_provider_reads_only_its_recorded_session() {
+    provider_reads_only("opencode").await;
+}
+
+#[tokio::test]
+async fn runner_bound_provider_reads_only_its_recorded_session() {
+    provider_reads_only("runner").await;
+}
+
+#[tokio::test]
+async fn absent_sessions_keep_empty_answers_only_for_attested_callers() {
+    let f = fixture();
+    for binding in [
+        owner(),
+        stranger(),
+        provider("opencode"),
+        provider("runner"),
+    ] {
+        let page = f.call(&binding, "session.read", json!({})).await.unwrap();
+        assert_eq!(page["messages"], json!([]));
+        assert!(page.get("lineage_id").is_none());
+        let head = f.call(&binding, "session.head", json!({})).await.unwrap();
+        assert!(head.get("lineage_id").is_none());
+        let error = f
+            .call(&binding, "session.resolve", json!({"tag": "§1§"}))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, errors::UNKNOWN_TAG);
+    }
+    for principal in [None, Some(Principal::Direct)] {
+        let mut binding = owner();
+        binding.principal = principal;
+        refused_reads(&f, &binding, &json!("absent")).await;
+        f.call(&binding, "role.describe", json!({})).await.unwrap();
+    }
+    assert_eq!(f.sessions_written(), 0);
+    assert_eq!(f.host.history_reads.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn owners_keep_every_served_session_operation() {
+    let h = compaction_tests::hosted();
+    let mut first = send("hello there", "first");
+    first["plan"] = compaction_tests::plan();
+    let reply =
+        h.f.call(&binding_as("broca"), "session.send", first)
+            .await
+            .unwrap();
+    h.f.host
+        .answer(&h.f.host.only(), "general kenobi", Some("call_1"));
+    for module in ["broca", "prefrontal-core"] {
+        let mut binding = binding_as(module);
+        binding.stamp = None;
+        let page = h.f.call(&binding, "session.read", json!({})).await.unwrap();
+        let tag = &page["messages"][0]["tags"][0]["tag"];
+        for (method, params) in [
+            ("session.head", json!({})),
+            ("session.resolve", json!({"tag": tag})),
+            ("session.baseline", json!({})),
+            ("send.status", json!({"send_id": "first"})),
+            ("run.status", json!({"run_id": reply["run_id"]})),
+            ("run.result", json!({"run_id": reply["run_id"]})),
+            ("run.tool_calls", json!({"run_id": reply["run_id"]})),
+            ("session.retract", json!({"submission_id": "not-pending"})),
+            ("run.cancel", json!({"run_id": reply["run_id"]})),
+        ] {
+            let result = h.f.call(&binding, method, params).await;
+            // Status IDs remain sender-namespaced even for the scope owner.
+            if method == "send.status" && module == "prefrontal-core" {
+                assert_eq!(result.unwrap_err().code, errors::UNKNOWN_SEND);
+            } else {
+                result.unwrap_or_else(|error| panic!("owner refused on {method}: {error:?}"));
+            }
+        }
+        assert!(h
+            .f
+            .runner
+            .subscribe(&binding, &json!({"from": "start"}))
+            .await
+            .is_ok());
+        let mut alias = binding.clone();
+        alias.identity = BindIdentity::new("/tmp/project", "runner", "s1");
+        h.f.call(&alias, "session.read", json!({})).await.unwrap();
+        let next =
+            h.f.call(&binding, "session.send", send("next", module))
+                .await
+                .unwrap();
+        let queued =
+            h.f.call(
+                &binding,
+                "session.send",
+                send("queued", &format!("{module}-queued")),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            h.f.call(
+                &binding,
+                "session.retract",
+                json!({"submission_id": queued["submission_id"]})
+            )
+            .await
+            .unwrap(),
+            "retracted"
+        );
+        assert_eq!(
+            h.f.call(&binding, "run.cancel", json!({"run_id": next["run_id"]}))
+                .await
+                .unwrap(),
+            "ack"
+        );
+    }
+    assert_eq!(
+        h.f.call(&owner(), "harness.delete", json!({}))
+            .await
+            .unwrap(),
+        json!({"ok": true})
+    );
+}
+
+#[tokio::test]
+async fn a_provider_that_is_also_a_plan_sender_keeps_only_its_delivery_grants() {
+    use cortexkit_role_llm_runner::delivery_order::{template_digest, Template};
+    let h = compaction_tests::hosted();
+    let template = json!({
+        "id": "reminder", "text": "{n} reminders",
+        "slots": {"n": {"type": "integer", "min": 1, "max": 9}}
+    });
+    let typed: Template = serde_json::from_value(template.clone()).unwrap();
+    let mut first = send("owner prompt", "owner-only");
+    first["plan"] = compaction_tests::plan();
+    first["plan"]["senders"] = json!([{
+        "module": "magic-context", "idle_start": true, "templates": [template]
+    }]);
+    let owner_reply = h.f.call(&owner(), "session.send", first).await.unwrap();
+    let binding = binding_as("magic-context");
+    let params = json!({
+        "send_id": "reminder", "delivery": ["turn_system", "steer"],
+        "template": {"id": "reminder", "digest": template_digest(&typed), "slots": {"n": 3}}
+    });
+    let pending =
+        h.f.call(&binding, "session.send", params.clone())
+            .await
+            .unwrap();
+    assert_eq!(pending["state"], "pending");
+    assert_eq!(
+        h.f.call(&binding, "send.status", json!({"send_id": "reminder"}))
+            .await
+            .unwrap(),
+        pending
+    );
+    h.f.confirm_step().await;
+    let delivered = h.f.call(&binding, "session.send", params).await.unwrap();
+    assert_eq!(delivered["delivered"]["as"], "step");
+    let page = h.read().await;
+    assert_eq!(
+        page["messages"][1]["message"]["parts"][0]["text"],
+        "3 reminders"
+    );
+    let before = writes(&h.f);
+    let history = h.f.host.history_reads.load(Ordering::SeqCst);
+    assert_eq!(
+        h.f.call(&binding, "send.status", json!({"send_id": "owner-only"}))
+            .await
+            .unwrap_err()
+            .code,
+        errors::UNKNOWN_SEND
+    );
+    assert_eq!(writes(&h.f), before);
+    assert_eq!(h.f.host.history_reads.load(Ordering::SeqCst), history);
+    for (method, params) in [
+        ("session.retract", json!({"submission_id": "owner-only"})),
+        ("run.cancel", json!({"run_id": owner_reply["run_id"]})),
+        ("session.baseline", json!({})),
+    ] {
+        refused_without_effects(&h.f, &binding, method, params).await;
+    }
+    // The role declaration is still required for this sender's separate provider grant.
+    refused_without_effects(&h.f, &binding, "session.read", json!({})).await;
+    h.f.call(&provider("opencode"), "session.read", json!({}))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn admission_projects_only_owner_senders_and_provider_from_stored_records() {
+    let h = compaction_tests::hosted();
+    let carrier = binding_as("broca");
+    let mut first = send("owner prompt", "first");
+    first["plan"] = compaction_tests::plan();
+    first["plan"]["senders"] = json!([{"module": "aft", "idle_start": true}]);
+    h.f.call(&carrier, "session.send", first).await.unwrap();
+    let session_ref = carrier.session_ref().unwrap();
+    // Valid JSON with an incompatible history shape proves admission does not decode it.
+    let stored: String = h.f.store.with_conn(|conn| {
+        conn.execute(
+            "UPDATE harness_runner_session SET record=json_set(record, '$.history', json('[{}]')) WHERE session_ref=?1",
+            [&session_ref],
+        )?;
+        conn.query_row("SELECT record FROM harness_runner_session WHERE session_ref=?1", [&session_ref], |row| row.get(0))
+    }).unwrap();
+    assert!(serde_json::from_str::<SessionRecord>(&stored).is_err());
+    let before = writes(&h.f);
+    let history = h.f.host.history_reads.load(Ordering::SeqCst);
+    let admission =
+        h.f.runner
+            .store
+            .snapshot(&session_ref, |tx| tx.admission())
+            .expect("admission must not decode history")
+            .unwrap();
+    assert_eq!(admission.owner.principal, principal("broca"));
+    assert_eq!(
+        admission.owner.scope_owner,
+        Some(principal("prefrontal-core"))
+    );
+    assert_eq!(admission.senders.len(), 1);
+    assert_eq!(admission.senders[0].module, "aft");
+    assert!(admission.senders[0].idle_start);
+    assert_eq!(admission.provider.as_deref(), Some("magic-context"));
+    for binding in [&carrier, &owner()] {
+        h.f.runner
+            .admit_session(binding, "session.baseline")
+            .unwrap();
+    }
+    let provider = provider("opencode");
+    h.f.runner.admit_session(&provider, "session.read").unwrap();
+    let sender = binding_as("aft");
+    for method in ["session.send", "send.status"] {
+        h.f.runner.admit_session(&sender, method).unwrap();
+    }
+    for (binding, method) in [
+        (&provider, "session.send"),
+        (&sender, "session.read"),
+        (&sender, "run.cancel"),
+    ] {
+        assert_eq!(
+            h.f.runner.admit_session(binding, method).unwrap_err().code,
+            errors::SCOPE_OWNER_MISMATCH
+        );
+    }
+    assert_eq!(writes(&h.f), before);
+    assert_eq!(h.f.host.history_reads.load(Ordering::SeqCst), history);
+
+    h.f.store.with_conn(|conn| conn.execute(
+        "UPDATE harness_runner_session SET record=json_remove(record, '$.senders', '$.compaction') WHERE session_ref=?1",
+        [&session_ref],
+    )).unwrap();
+    let admission =
+        h.f.runner
+            .store
+            .snapshot(&session_ref, |tx| tx.admission())
+            .unwrap()
+            .unwrap();
+    assert_eq!(admission.owner.principal, principal("broca"));
+    assert!(admission.senders.is_empty());
+    assert!(admission.provider.is_none());
+    assert_eq!(
+        h.f.runner
+            .admit_session(&provider, "session.read")
+            .unwrap_err()
+            .code,
+        errors::SCOPE_OWNER_MISMATCH
+    );
+    assert_eq!(
+        h.f.runner
+            .admit_session(&sender, "send.status")
+            .unwrap_err()
+            .code,
+        errors::SCOPE_OWNER_MISMATCH
+    );
+    assert!(h
+        .f
+        .runner
+        .store
+        .snapshot("missing", |tx| tx.admission())
+        .unwrap()
+        .is_none());
+}

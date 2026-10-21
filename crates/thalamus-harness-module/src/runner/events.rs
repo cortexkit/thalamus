@@ -1440,6 +1440,7 @@ impl Runner {
         binding: &Binding,
         params: &Value,
     ) -> Result<Subscription, Refusal> {
+        self.admit_session(binding, ops::SESSION_SUBSCRIBE)?;
         if let Some(name) = params
             .as_object()
             .and_then(|p| p.keys().find(|k| k.as_str() != "from"))

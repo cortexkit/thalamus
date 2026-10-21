@@ -628,7 +628,7 @@ impl Runner {
             return Err(Refusal::invalid("params"));
         }
         let text = |value: Value| Ok(value.to_string());
-        self.provider_route(binding, method)?;
+        self.admit_session(binding, method)?;
         if method != ops::ROLE_DESCRIBE {
             self.wait_for_recovery(&binding.session_ref()?, deadline)
                 .await?;

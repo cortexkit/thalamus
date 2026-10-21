@@ -238,6 +238,7 @@ pub struct FakeHost {
     /// The reply the next launch refuses with, if any.
     pub refuse: Mutex<Option<Value>>,
     pub fail_next_rows: Mutex<Option<ReadError>>,
+    pub history_reads: std::sync::atomic::AtomicUsize,
     pub next: Mutex<u64>,
     pub defer_next_landing: Mutex<bool>,
     pub defer_next_user_write: Mutex<bool>,
@@ -275,6 +276,7 @@ impl FakeHost {
             launches: Mutex::default(),
             refuse: Mutex::default(),
             fail_next_rows: Mutex::default(),
+            history_reads: std::sync::atomic::AtomicUsize::new(0),
             next: Mutex::new(0),
             defer_next_landing: Mutex::new(false),
             defer_next_user_write: Mutex::new(false),
@@ -569,6 +571,8 @@ impl Host for FakeHost {
     }
 
     async fn rows(&self, key: &str, session: &SessionId) -> Result<Vec<Box<RawValue>>, ReadError> {
+        self.history_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if let Some(error) = self.fail_next_rows.lock().unwrap().take() {
             return Err(error);
         }

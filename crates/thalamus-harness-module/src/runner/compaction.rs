@@ -102,36 +102,43 @@ fn lineage_of<'a>(
 }
 
 impl Runner {
-    /// A `runner`-bound route belongs to a session's compaction provider: it may read,
-    /// and nothing else, and only when the daemon attested that provider and the route
-    /// declared the runner role.
-    pub(super) fn provider_route(&self, binding: &Binding, method: &str) -> Result<(), Refusal> {
-        if binding.identity.harness != crate::compaction::RUNNER_BIND_HARNESS {
-            return Ok(());
-        }
+    /// Admit the caller before recovery, observation, or operation-specific store reads.
+    /// Provider authority comes from the recorded principal, never the bind harness.
+    /// Modules named as senders in the frozen plan may send and read their own send.status.
+    pub(super) fn admit_session(&self, binding: &Binding, method: &str) -> Result<(), Refusal> {
         if method == ops::ROLE_DESCRIBE {
             return Ok(());
         }
-        let module = match &binding.principal {
-            Some(Principal::Reserved { module_id }) => module_id.clone(),
+        let module = match binding.attested() {
+            Some(Principal::Reserved { module_id }) => module_id,
             _ => return Err(Refusal::not_owner(None)),
         };
+        // Admission needs only the frozen identity and grants, not host/tag state.
+        let session = self
+            .store
+            .snapshot(&binding.session_ref()?, |tx| tx.admission())?;
+        let Some(session) = session else {
+            return Ok(());
+        };
+        if session.owner.admits(binding) {
+            return Ok(());
+        }
+        if matches!(method, ops::SESSION_SEND | ops::SEND_STATUS)
+            && session
+                .senders
+                .iter()
+                .any(|sender| &sender.module == module)
+        {
+            return Ok(());
+        }
         let declared = binding
             .role_versions
             .as_ref()
             .and_then(|v| v.get(RUNNER_ROLE))
             .is_some_and(|v| v == RUNNER_ROLE_VERSION);
-        let session = self.session(&binding.session_ref()?)?;
-        let provider = session
-            .as_ref()
-            .and_then(|s| s.compaction.as_ref())
-            .map(|c| c.item.provider.as_str());
-        if !PROVIDER_OPS.contains(&method)
-            || !declared
-            || provider.is_some_and(|p| p != module)
-            || (session.is_some() && provider.is_none())
-        {
-            return Err(Refusal::not_owner(session.as_ref().map(|s| &s.owner)));
+        let provider = session.provider.as_deref();
+        if !PROVIDER_OPS.contains(&method) || !declared || provider != Some(module.as_str()) {
+            return Err(Refusal::not_owner(Some(&session.owner)));
         }
         Ok(())
     }

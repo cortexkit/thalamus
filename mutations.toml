@@ -11759,3 +11759,56 @@ expect_red = ["agent_data_tests::dispatched_activation_keeps_checked_high_water_
 select = "expected"
 timeout_s = 600
 build_timeout_s = 1800
+
+[[control]]
+id = "harness-runner-session-read-owner-admission"
+guards = "A stranger cannot read session history or trigger observation before being refused."
+file = "crates/thalamus-harness-module/src/runner/compaction.rs"
+old = "if method == ops::ROLE_DESCRIBE {"
+new = "if matches!(method, ops::ROLE_DESCRIBE | ops::SESSION_READ) { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-module/src/runner/tests_admission.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::admission::stranger_session_reads_are_refused_before_observation"]
+expect_message = "a refused session operation observed host history: session.read"
+
+[[control]]
+id = "harness-runner-provider-principal-not-bind-harness"
+guards = "The recorded provider can read on an opencode bind as well as a runner bind."
+file = "crates/thalamus-harness-module/src/runner/compaction.rs"
+old = "|| provider != Some(module.as_str())"
+new = "|| (binding.identity.harness != crate::compaction::RUNNER_BIND_HARNESS || provider != Some(module.as_str())) /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/runner/tests_admission.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::admission::opencode_bound_provider_reads_only_its_recorded_session"]
+expect_message = "the recorded provider must read through either bind harness"
+
+[[control]]
+id = "harness-runner-provider-role-version-required"
+guards = "An undeclared provider is refused before host observation or writes."
+file = "crates/thalamus-harness-module/src/runner/compaction.rs"
+old = "|| !declared"
+new = "|| (!declared && false) /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/runner/tests_admission.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::admission::undeclared_provider_session_reads_are_refused_before_observation"]
+expect_message = "a refused session operation observed host history: session.read"
+
+[[control]]
+id = "harness-runner-admission-skips-transcript-decode"
+guards = "Admission projects frozen grants without deserializing unrelated transcript history."
+file = "crates/thalamus-harness-module/src/runner/store.rs"
+old = "pub fn admission(&self) -> rusqlite::Result<Option<Admission>> {"
+new = '''pub fn admission(&self) -> rusqlite::Result<Option<Admission>> {
+        let _: Option<super::SessionRecord> = self.session()?; // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_admission.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::admission::admission_projects_only_owner_senders_and_provider_from_stored_records"]
+expect_message = "admission must not decode history"

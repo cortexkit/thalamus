@@ -233,7 +233,7 @@ async fn send_status_uses_the_sender_namespace_and_owner_only_legacy_fallback() 
         .await
         .unwrap_err()
         .code,
-        "unknown_send"
+        "scope_owner_mismatch"
     );
 
     // Simulate a record written before sends were namespaced by sender.

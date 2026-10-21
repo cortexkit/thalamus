@@ -1,5 +1,7 @@
 //! Per-op tests of the `llm-runner/v1` surface against an in-memory private host.
 use crate as hm;
+#[path = "tests_admission.rs"]
+mod admission;
 #[path = "tests_compaction.rs"]
 mod compaction_tests;
 #[path = "tests_crash.rs"]

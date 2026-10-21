@@ -607,6 +607,9 @@ async fn a_session_recovery_store_error_does_not_abort_other_sessions_or_control
             )
         })
         .unwrap();
+    // The unreadable record makes session.head fail before waiting for recovery.
+    // After restoring it, advance past the failed startup recovery's retry deadline.
+    tokio::time::advance(std::time::Duration::from_secs(5)).await;
     f.runner.sweep().await;
     assert_eq!(f.runner.session(&bad).unwrap().unwrap().launches, 2);
     assert!(f.runner.recovery_ready(&bad).is_ok());

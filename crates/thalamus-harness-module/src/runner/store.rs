@@ -41,6 +41,12 @@ pub(crate) struct Tx<'a> {
     high_water: Option<&'a thalamus_high_water::HighWater>,
 }
 
+pub(crate) struct Admission {
+    pub owner: super::Owner,
+    pub senders: Vec<cortexkit_role_llm_runner::delivery_order::PlanSender>,
+    pub provider: Option<String>,
+}
+
 fn encode<T: Serialize>(value: &T) -> rusqlite::Result<String> {
     serde_json::to_string(value).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
 }
@@ -57,6 +63,33 @@ fn decode<T: DeserializeOwned>(text: &str) -> rusqlite::Result<T> {
 }
 
 impl Tx<'_> {
+    /// Read only the stored owner, senders, and provider for admission, without
+    /// deserializing transcript history.
+    pub fn admission(&self) -> rusqlite::Result<Option<Admission>> {
+        self.tx
+            .query_row(
+                "SELECT json_extract(record, '$.owner'),
+                        json_extract(record, '$.senders'),
+                        json_extract(record, '$.compaction.item.provider')
+                 FROM harness_runner_session WHERE session_ref=?1",
+                [self.session_ref],
+                |row| {
+                    let owner: String = row.get(0)?;
+                    let senders: Option<String> = row.get(1)?;
+                    Ok(Admission {
+                        owner: decode(&owner)?,
+                        senders: senders
+                            .as_deref()
+                            .map(decode)
+                            .transpose()?
+                            .unwrap_or_default(),
+                        provider: row.get(2)?,
+                    })
+                },
+            )
+            .optional()
+    }
+
     pub(crate) fn refreeze_system(
         &self,
         lineage: &str,
