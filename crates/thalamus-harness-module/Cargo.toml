@@ -25,6 +25,11 @@ path = "src/main.rs"
 name = "harness-native-fixture"
 path = "tests/support/native_fixture.rs"
 
+[[example]]
+name = "head-backup-cost"
+path = "examples/head-backup-cost.rs"
+required-features = ["test-support"]
+
 [dependencies]
 thalamus-high-water = { path = "../thalamus-high-water" }
 thalamus-harness = { path = "../thalamus-harness" }
@@ -58,7 +63,7 @@ tracing = { workspace = true }
 rusqlite = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-sha2 = { workspace = true }
+sha2 = { workspace = true, features = ["compress"] }
 hyper-rustls = { workspace = true }
 tokio = { workspace = true }
 async-trait = { workspace = true }

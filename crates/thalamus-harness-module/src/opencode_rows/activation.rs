@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{path::Path, time::Duration};
 
 use rusqlite::{params, params_from_iter, Connection, OpenFlags, OptionalExtension};
 
@@ -24,8 +24,11 @@ impl Engine {
         self.confirm_activation(staged)
     }
 
-    pub(crate) fn receiver_stopped(&self) -> Result<()> {
-        self.receiver_connection().map(|_| ())
+    pub(crate) fn receiver_readable(&self) -> Result<()> {
+        // Preflight is advisory. The exclusive writer repeats schema and
+        // divergence checks before it installs any received rows.
+        let reader = scan::readonly_connection(&self.config)?;
+        reader.read(|conn| scan::schema_format(conn).map(|_| ()))
     }
 
     fn receiver_connection(&self) -> Result<Connection> {
@@ -38,6 +41,17 @@ impl Engine {
         // attached. Exclusive locking mode excludes them and keeps new connections
         // out until this connection closes, including after COMMIT.
         conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA locking_mode=EXCLUSIVE; PRAGMA cache_size=-2048; PRAGMA temp_store=FILE; BEGIN EXCLUSIVE;")?;
+        // In exclusive WAL mode SQLite keeps the WAL index in memory, not in
+        // the database's -shm file. Admission above excludes other connections.
+        // Remove the unused -shm file while that exclusive lock is still held;
+        // otherwise SQLite can delete WAL on close but leave a lone stale SHM.
+        let mut shm = std::fs::canonicalize(&self.config.database)?.into_os_string();
+        shm.push("-shm");
+        match std::fs::remove_file(Path::new(&shm)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
         Ok(conn)
     }
 
@@ -61,7 +75,8 @@ impl Engine {
         admitted(&conn)?;
         let snapshot = scan::Snapshot {
             format: scan::schema_format(&conn)?,
-            conn,
+            short: false,
+            conn: super::native::Reader::exclusive_writer(conn),
         };
         snapshot.compatible(&staged.cut.format)?;
         let previous = self.index(&staged.cut.reference)?;

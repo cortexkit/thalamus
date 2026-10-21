@@ -1,0 +1,208 @@
+//! Each head owns its entire discovery-to-admission pass. Native observations
+//! made for one head cannot clear another head's prepared dirty rows.
+use super::*;
+
+impl Backup {
+    pub(crate) fn tick(&self, door: &dyn Door, now: u64) -> Result<()> {
+        let source = {
+            let mut runtime = self
+                .runtime
+                .lock()
+                .map_err(|_| "head_backup_mutex_poisoned")?;
+            if runtime
+                .last_check
+                .is_some_and(|last| now.saturating_sub(last) < CHECK_SECONDS)
+            {
+                return Ok(());
+            }
+            runtime.last_check = Some(now);
+            runtime.source.clone()
+        };
+        let listing = source.listing()?;
+        self.retain_heads(&listing, now)?;
+        let heads = listing.heads;
+        let native: Vec<_> = heads
+            .iter()
+            .filter(|h| h.harness == "opencode")
+            .map(|h| (h.reference(), h.native_id.clone()))
+            .collect();
+        let target = self
+            .opencode
+            .as_ref()
+            .map(|p| p.engine.reconciliation_target(&native))
+            .transpose()?
+            .flatten();
+        let mut first_error = None;
+        for head in heads {
+            if !matches!(head.harness.as_str(), "opencode" | "pi") {
+                continue;
+            }
+            let reference = head.reference();
+            let lock = self.head_lock(&reference);
+            let _head = match lock.lock() {
+                Ok(guard) => guard,
+                Err(_) => {
+                    self.notice(&head, "head_backup_head_poisoned");
+                    first_error.get_or_insert_with(|| "head_backup_head_poisoned".into());
+                    continue;
+                }
+            };
+            if let Err(error) =
+                self.tick_head(&head, door, now, target.as_deref() == Some(&reference))
+            {
+                if matches!(
+                    error.to_string().as_str(),
+                    "unknown_ref"
+                        | "head_session_missing"
+                        | "pi_session_ambiguous"
+                        | "opencode_wal_pair_incomplete"
+                        | "opencode_read_busy"
+                ) {
+                    let reason = error.to_string();
+                    self.notice(
+                        &head,
+                        if reason == "unknown_ref" {
+                            "head_session_missing"
+                        } else {
+                            &reason
+                        },
+                    );
+                    continue;
+                }
+                if error.to_string().contains("head_backup_admission") {
+                    self.notice(&head, "head_backup_backpressure");
+                }
+                if let Some(code) = Self::stop_code(&error.to_string()) {
+                    if let Err(error) = self.pause(&reference, code) {
+                        first_error.get_or_insert(error);
+                    }
+                    self.notice(&head, code);
+                } else {
+                    let reason = error.to_string();
+                    self.notice(
+                        &head,
+                        if reason == "unknown_ref" {
+                            "head_session_missing"
+                        } else {
+                            &reason
+                        },
+                    );
+                }
+                first_error.get_or_insert(error);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    pub(super) fn tick_head(
+        &self,
+        head: &Head,
+        door: &dyn Door,
+        now: u64,
+        reconcile: bool,
+    ) -> Result<()> {
+        let reference = head.reference();
+        self.recover_incoming_for(false, Some(&reference))?;
+        if self.fenced(&reference)? {
+            self.clear_prepared(head)?;
+            return Ok(());
+        }
+        if self.paused(&reference)?.is_some() {
+            return Ok(());
+        }
+        self.bind(head)?;
+        let mut state = self.state(&reference)?;
+        if state.is_none() && head.harness == "opencode" {
+            if let Some(stream) = self
+                .opencode
+                .as_ref()
+                .ok_or("head_backup_opencode_unconfigured")?
+                .baseline(&head.role_ref())
+                .map_err(|e| format!("{e:?}"))?
+            {
+                state = Some(State {
+                    uploaded: stream.length,
+                    stream,
+                    pending_since: now,
+                    native_offset: 0,
+                    native_digest: String::new(),
+                    native_checkpoint: None,
+                    native_identity: None,
+                    native_file: None,
+                    native_guards: None,
+                    native_stamp: String::new(),
+                    prepared: None,
+                });
+            }
+        }
+        if let Some(s) = state.as_mut().filter(|s| s.prepared.is_some()) {
+            if self.prepared_valid(head, s)? {
+                let source = self.digests.source(&s.stream)?;
+                door.validate_source(&reference, STREAM, &source)
+                    .map_err(|e| format!("head_backup_validation: {e:?}"))?;
+                // A crash can commit the native-row cursor before oc_agent_stream
+                // records the new stream. Finish the validated saved frame first;
+                // adopting the older recorded stream would discard committed bytes.
+                self.finish_rows(head, s)?;
+            } else {
+                self.discard_prepared(head, s)?;
+            }
+        }
+        if head.harness == "opencode" {
+            state = self.repair_rows(head, state, door, now)?;
+        }
+        if head.harness == "opencode" {
+            if let Some(p) = &self.opencode {
+                let heads = [(reference.clone(), head.native_id.clone())];
+                let closed = p.engine.closed_observation_complete(&heads)?;
+                if !closed {
+                    p.engine.lookup(&reference)?;
+                    p.engine
+                        .observe_fast(&heads, i64::try_from(now.saturating_mul(1000))?)?;
+                    if reconcile && p.engine.reconciliation_needed(&reference)? {
+                        p.engine.reconcile_budget(
+                            &heads,
+                            i64::try_from(now.saturating_mul(1000))?,
+                            crate::opencode_rows::incremental::RECONCILE_ROWS,
+                        )?;
+                    }
+                }
+            }
+        }
+        if let Some(s) = &mut state {
+            let source = self.digests.source(&s.stream)?;
+            door.validate_source(&reference, STREAM, &source)
+                .map_err(|e| format!("head_backup_validation: {e:?}"))?;
+            let pending = s.stream.length.saturating_sub(s.uploaded);
+            if pending > 0 {
+                if pending < NEAR_CAP
+                    && now.saturating_sub(s.pending_since) < BACKSTOP_SECONDS
+                    && !self.remaining(head, s)?
+                {
+                    return Ok(());
+                }
+                self.upload(&reference, s, door)?;
+            }
+        }
+        if state.is_none() && self.current_pi_len(&reference, door)? > 0 {
+            return Err("backup_baseline_missing".into());
+        }
+        self.disk_room()?;
+        if head.harness == "opencode" {
+            state = self.append_rows(head, state, door, now)?;
+        } else {
+            state =
+                Some(self.append_pi_bounded(head, state, Vec::new(), now, self.batch_room()?)?);
+        }
+        if let Some(mut state) = state {
+            let pending = state.stream.length.saturating_sub(state.uploaded);
+            if pending >= NEAR_CAP
+                || self.remaining(head, &state)?
+                || (pending > 0 && now.saturating_sub(state.pending_since) >= BACKSTOP_SECONDS)
+            {
+                self.upload(&reference, &mut state, door)?;
+            }
+        }
+        Ok(())
+    }
+}

@@ -10,6 +10,7 @@ pub mod compaction;
 pub mod engram_catalog;
 pub mod engram_door;
 pub mod gateway_client;
+pub mod head_backup;
 pub mod health;
 pub mod high_water;
 mod lanes;
@@ -21,6 +22,8 @@ pub mod opencode;
 pub mod opencode_rows;
 pub mod runner;
 pub mod session_events;
+mod spool_digest;
+mod stream_digest;
 pub mod wire;
 
 pub const MODULE_ID: &str = "thalamus-harness";

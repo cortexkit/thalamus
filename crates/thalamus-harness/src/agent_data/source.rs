@@ -6,8 +6,12 @@ use std::sync::Mutex;
 /// An immutable cut with a producer-computed SHA-256 (lowercase hex).
 ///
 /// The producer must keep the bytes, length and digest consistent for the entire
-/// transfer. `read_at` may return short reads, but must make progress before EOF.
-/// Adapters trust this digest so resuming an append need not scan the source prefix.
+/// transfer. `read_at` may return short reads, but must make progress before EOF
+/// at or above the last confirmed durable offset. A suffix source may refuse
+/// older reads after the adapter acknowledges that prefix via `confirmed`.
+/// Normal resumes use the recorded durable prefix. If the door reports a later
+/// durable offset, an immutable admission journal must reach that offset, and
+/// the adapter must verify the remote prefix before confirming it.
 pub trait CutSource {
     fn len(&self) -> u64;
     fn is_empty(&self) -> bool {
@@ -15,6 +19,33 @@ pub trait CutSource {
     }
     fn digest(&self) -> &str;
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize>;
+    /// The adapter has confirmed this logical prefix durably exists in the door.
+    /// Suffix-backed producers may persist that checkpoint and discard its bytes.
+    fn confirmed(&self, _offset: u64) -> io::Result<()> {
+        Ok(())
+    }
+    /// The remote prefix this producer has already verified and recorded.
+    fn durable_prefix(&self) -> io::Result<Option<super::CutRange>> {
+        Ok(None)
+    }
+    /// An admission is a request to append a fixed byte range to Engram.
+    /// Returns the highest exclusive end offset durably saved in this source's
+    /// local request journal before sending. It counts from the start of the full
+    /// stream, not the local suffix; it does not mean Engram confirmed the bytes.
+    fn inflight_end(&self) -> io::Result<Option<u64>> {
+        Ok(None)
+    }
+    fn admitting(&self, _from: u64, _end: u64) -> io::Result<()> {
+        Ok(())
+    }
+    /// Compute an intermediate prefix digest without reconstructing discarded bytes.
+    fn digest_at(&self, end: u64) -> io::Result<String> {
+        if end == self.len() {
+            Ok(self.digest().into())
+        } else {
+            Err(io::Error::other("intermediate prefix digest unavailable"))
+        }
+    }
 }
 
 /// A borrowed in-memory cut; the digest is already computed by the producer.

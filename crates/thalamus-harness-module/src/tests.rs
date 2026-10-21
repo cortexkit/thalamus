@@ -42,7 +42,7 @@ fn absent_opencode_rows_config_keeps_agent_data_byte_identical() {
     use thalamus_harness::agent_data::UnwiredDoor;
     let root = scratch::scratch("absent-opencode-rows");
     let (store, ledger) = open(&root.join("ledger.db"));
-    let (_, rows) = wire::parse_runtime_config(br#"{"executable":"","plugin":""}"#).unwrap();
+    let (_, rows, _) = wire::parse_runtime_config(br#"{"executable":"","plugin":""}"#).unwrap();
     assert!(rows.is_none());
     let participant = crate::agent_data::Participant::open(store.clone(), rows).unwrap();
     assert!(participant.is_none());
@@ -97,7 +97,7 @@ fn absent_opencode_rows_config_keeps_agent_data_byte_identical() {
 
 #[test]
 fn runtime_config_extracts_only_the_optional_rows_block() {
-    let (launch,rows)=wire::parse_runtime_config(br#"{"executable":"/bin/oc","plugin":"/plugin","opencode_rows":{"database":"/private/opencode.db","server_url":"http://127.0.0.1:12345"}}"#).unwrap();
+    let (launch,rows,_)=wire::parse_runtime_config(br#"{"executable":"/bin/oc","plugin":"/plugin","opencode_rows":{"database":"/private/opencode.db","server_url":"http://127.0.0.1:12345"}}"#).unwrap();
     assert_eq!(launch.unwrap().executable, Path::new("/bin/oc"));
     let rows = rows.unwrap();
     assert_eq!(rows.database, Path::new("/private/opencode.db"));

@@ -35,6 +35,34 @@ fn content(f: &Fixture) -> Vec<Record> {
 }
 
 #[tokio::test]
+async fn closed_receiver_preflight_creates_no_companions_and_activation_succeeds() {
+    let source = Fixture::new();
+    let target = receiver();
+    let closed = target.database();
+    closed
+        .query_row("SELECT COUNT(*) FROM session", [], |r| r.get::<_, i64>(0))
+        .unwrap();
+    closed
+        .set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+            false,
+        )
+        .unwrap();
+    drop(closed);
+    let staged = stage(&source, &target);
+    let absent = || {
+        for suffix in ["-wal", "-shm"] {
+            assert!(!Path::new(&format!("{}{suffix}", target.config.database.display())).exists());
+        }
+    };
+    absent();
+    target.engine.diverged(&staged.cut).unwrap();
+    absent();
+    target.engine.activate(&staged).await.unwrap();
+    assert_eq!(content(&source), content(&target));
+}
+
+#[tokio::test]
 async fn stock_foreign_key_order_round_trip() {
     let source = Fixture::new();
     let db = source.database();

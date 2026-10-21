@@ -48,6 +48,7 @@ KNOWN_VERDICT_LATCHES = {
 # Slots that hold a live state rewritten on every transition, keyed by file and name
 # because the name alone ("control") says nothing about whether it latches.
 LIVE_STATES = {
+    ("crates/thalamus-harness-module/src/spool_digest.rs", "write_guard"): "replaceable disk-space policy handle, not a cached verdict; every head append queries available space again",
     ("crates/thalamus-module/src/cc_step_lane.rs", "descent"): "configured observation/store "
     "handles, not a verdict about provider health or an individual lineage",
     ("crates/thalamus-module/src/async_compaction/bus/live.rs", "connection"): "renewable "

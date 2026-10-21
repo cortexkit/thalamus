@@ -15,15 +15,13 @@ use std::{
     sync::{Arc, Mutex},
 };
 use thalamus_harness::{
-    agent_data::{
-        self as ledger_data, CutItem, Door, FileSource, HostReader, HostView, SessionRecord,
-    },
+    agent_data::{self as ledger_data, CutItem, Door, HostReader, HostView, SessionRecord},
     HarnessIdentity, Ledger, NativeSessionId, SessionId,
 };
 
 type Result<T> = std::result::Result<T, Failure>;
 #[derive(Debug)]
-struct Failure(ErrorBody);
+pub(crate) struct Failure(ErrorBody);
 impl From<ErrorBody> for Failure {
     fn from(e: ErrorBody) -> Self {
         Self(e)
@@ -63,6 +61,9 @@ fn unavailable(message: impl Into<String>) -> ErrorBody {
     ErrorBody::new(RefusalCode::Unavailable, message)
 }
 fn classify(message: &str) -> ErrorBody {
+    if message == "opencode_read_busy" {
+        return ErrorBody::new(RefusalCode::Busy, message);
+    }
     if message == "local_advanced" || message == "stale_preparation" {
         return ErrorBody::new(RefusalCode::LocalAdvanced, message);
     }
@@ -103,10 +104,18 @@ struct Bundle {
     ledger: Vec<u8>,
     #[serde(default)]
     aborted: bool,
+    #[serde(default)]
+    repaired: bool,
+}
+
+pub(crate) struct StreamRepair {
+    pub(crate) stream: Option<Segment>,
+    pub(crate) verified: bool,
 }
 
 pub(crate) struct Participant {
-    engine: Engine,
+    pub(crate) engine: Engine,
+    pub(crate) continuous: std::sync::atomic::AtomicBool,
     activating: Mutex<Option<CutId>>,
     #[cfg(test)]
     activation_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -138,20 +147,25 @@ impl Participant {
         "}])?.store_ahead() { return Err("opencode agent-data schema ahead".into()); }
         Ok(Some(Self {
             engine,
+            continuous: std::sync::atomic::AtomicBool::new(false),
             activating: Mutex::new(None),
             #[cfg(test)]
             activation_hook: Mutex::new(None),
         }))
     }
 
-    /// Status must not queue behind the ledger mutex while native activation
-    /// holds it. The durable step stays imported until activation succeeds.
+    /// Refuse a second receiver activation before it queues on a reference lock.
+    /// Status naming the cut being activated returns Unavailable until the
+    /// installation finishes, instead of reporting its older durable step.
     pub(crate) fn activation_status(&self, request: &Request) -> Option<ErrorBody> {
-        if request.op() != Op::Status {
+        if !matches!(request.op(), Op::Status | Op::Activate) {
             return None;
         }
         match self.activating.lock() {
-            Ok(active) if active.as_ref().is_some_and(|cut| Some(cut) == request.cut_id()) => {
+            Ok(active) if request.op() == Op::Activate && active.is_some() => {
+                Some(ErrorBody::new(RefusalCode::Busy, "receiver_busy: activation in progress"))
+            }
+            Ok(active) if request.op() == Op::Status && active.as_ref().is_some_and(|cut| Some(cut) == request.cut_id()) => {
                 Some(unavailable("activation in progress: don't start OpenCode on this database until it finishes"))
             }
             Ok(_) => None,
@@ -191,7 +205,7 @@ impl Participant {
         })?;
         Ok(())
     }
-    fn baseline(&self, reference: &Ref) -> Result<Option<Segment>> {
+    pub(crate) fn baseline(&self, reference: &Ref) -> Result<Option<Segment>> {
         let data: Option<String> = self.engine.store.with_conn(|c| {
             c.query_row(
                 "SELECT segment FROM oc_agent_stream WHERE ref=?1",
@@ -202,7 +216,7 @@ impl Participant {
         })?;
         Ok(data.map(|s| serde_json::from_str(&s)).transpose()?)
     }
-    fn confirm_stream(&self, reference: &Ref, segment: &Segment) -> Result<()> {
+    pub(crate) fn confirm_stream(&self, reference: &Ref, segment: &Segment) -> Result<()> {
         self.engine.store.with_conn(|c| {
             c.execute(
                 "INSERT OR REPLACE INTO oc_agent_stream VALUES (?1,?2)",
@@ -215,14 +229,70 @@ impl Participant {
         })?;
         Ok(())
     }
-    fn source(&self, reference: &Ref, segment: &Segment) -> Result<FileSource> {
-        let _ = reference;
-        Ok(FileSource::new(
-            segment.reader()?,
-            segment.length,
-            segment.sha256.clone(),
-        )?)
+    pub(crate) fn repair_abandoned(
+        &self,
+        reference: &Ref,
+        door: &dyn Door,
+    ) -> Result<StreamRepair> {
+        let mut stream = self.baseline(reference)?;
+        let mut verified = false;
+        loop {
+            let abandoned: Option<(String,String)> = self.engine.store.with_conn(|c| {
+                c.query_row("SELECT cut,bundle FROM oc_agent_bundle WHERE ref=?1 AND json_extract(bundle,'$.aborted')=1 AND COALESCE(json_extract(bundle,'$.repaired'),0)=0 ORDER BY json_extract(bundle,'$.stream.length') DESC LIMIT 1",[&reference.r#ref],|r|Ok((r.get(0)?,r.get(1)?))).optional()
+            })?;
+            let Some((cut, data)) = abandoned else {
+                return Ok(StreamRepair { stream, verified });
+            };
+            let mut bundle: Bundle = serde_json::from_str(&data)?;
+            // A lost admission reply may leave only part of this frame stored
+            // in Engram. Finish its exact bytes before another frame, without
+            // advancing the aborted native-row cursor.
+            if stream
+                .as_ref()
+                .is_none_or(|s| s.length < bundle.stream.length)
+            {
+                door.admit_source(
+                    &reference.r#ref,
+                    ledger_data::STREAM,
+                    &self.source(reference, &bundle.stream)?,
+                )?;
+                stream = Some(bundle.stream.clone());
+                verified = false;
+            }
+            let baseline = stream
+                .as_ref()
+                .ok_or_else(|| Failure(unavailable("abandoned stream baseline missing")))?;
+            if !verified {
+                door.cover_source(
+                    &reference.r#ref,
+                    ledger_data::STREAM,
+                    &self.source(reference, baseline)?,
+                )?;
+                verified = true;
+            }
+            bundle.repaired = true;
+            let data = serde_json::to_string(&bundle)?;
+            let baseline = serde_json::to_string(baseline)?;
+            self.engine.store.with_conn(|c| {
+                let tx = c.unchecked_transaction()?;
+                tx.execute(
+                    "UPDATE oc_agent_bundle SET bundle=?3 WHERE cut=?1 AND ref=?2",
+                    params![cut, reference.r#ref, data],
+                )?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO oc_agent_stream VALUES (?1,?2)",
+                    params![reference.r#ref, baseline],
+                )?;
+                tx.commit()
+            })?;
+        }
     }
+
+    fn source(&self, reference: &Ref, segment: &Segment) -> Result<crate::spool_digest::Source> {
+        let _ = reference;
+        Ok(self.engine.digests.source(segment)?)
+    }
+
     fn register(&self, ledger: &mut Ledger, reference: &Ref) -> Result<()> {
         let root = self.engine.lookup(&reference.r#ref).map_err(|e| {
             if e.to_string() == "unknown_ref" {
@@ -259,7 +329,8 @@ impl Participant {
         }
         let result =
             tokio::runtime::Handle::current().block_on(self.engine.busy(&reference.r#ref))?;
-        if result.state == Busy::Unknown && first_import && self.engine.receiver_stopped().is_ok() {
+        if result.state == Busy::Unknown && first_import && self.engine.receiver_readable().is_ok()
+        {
             return Ok(());
         }
         if result.state != Busy::Idle {
@@ -286,10 +357,12 @@ impl Participant {
     }
     fn receive(&self, cut: &CutId, reference: &Ref, door: &dyn Door) -> Result<Bundle> {
         if let Some(bundle) = self.bundle(cut, reference)? {
-            return Ok(bundle);
+            if bundle.staged.as_ref().is_some_and(|p| p.exists()) {
+                return Ok(bundle);
+            }
         }
         let path = self.engine.scratch("incoming");
-        let mut sink = File::create_new(&path)?;
+        let mut sink = crate::stream_digest::Writer::new(File::create_new(&path)?);
         let range = match door.read_to(&reference.r#ref, cut, &mut sink) {
             Ok(range) => range,
             Err(e) => {
@@ -297,7 +370,11 @@ impl Participant {
                 return Err(e.into());
             }
         };
+        let (sink, digest_state) = sink.finish();
         sink.sync_all()?;
+        if digest_state.hex() != range.digest {
+            return Err(unavailable("incoming stream digest mismatch").into());
+        }
         let stream = Segment {
             path,
             length: range.end_offset,
@@ -320,14 +397,22 @@ impl Participant {
                 return Err(e.into());
             }
         };
+        let incoming_path = stream.path.clone();
+        let stream = self.engine.digests.imported(
+            &self.engine.scratch("suffix"),
+            stream.length,
+            digest_state,
+        )?;
         let bundle = Bundle {
             stream,
             prepared: None,
             staged: Some(staged.path),
             ledger,
             aborted: false,
+            repaired: false,
         };
         self.save(cut, reference, &bundle)?;
+        container::remove(&incoming_path);
         Ok(bundle)
     }
 
@@ -413,11 +498,18 @@ impl Participant {
         };
         let host = MetadataHost(NativeFiles::from_home());
         let _progress = if request.op() == Op::Activate {
-            *self
+            let mut active = self
                 .activating
                 .lock()
-                .map_err(|_| Failure(unavailable("activation progress mutex poisoned")))? =
-                cut.cloned();
+                .map_err(|_| Failure(unavailable("activation progress mutex poisoned")))?;
+            if active.is_some() {
+                return Err(Failure(ErrorBody::new(
+                    RefusalCode::Busy,
+                    "receiver_busy: activation in progress",
+                )));
+            }
+            *active = cut.cloned();
+            drop(active);
             Some(ActivationProgress(self))
         } else {
             None
@@ -425,38 +517,15 @@ impl Participant {
         if request.op() == Op::Prepare {
             for reference in &references {
                 self.native_idle(reference, false)?;
-                // An aborted export may have appended half a frame to Engram.
-                // Complete those exact bytes before appending another frame,
-                // without promoting the aborted engine cut to the hash index.
-                let abandoned: Vec<String> = self.engine.store.with_conn(|c| {
-                    let mut q = c.prepare("SELECT bundle FROM oc_agent_bundle WHERE ref=?1")?;
-                    let rows = q.query_map([&reference.r#ref], |r| r.get(0))?;
-                    rows.collect()
-                })?;
-                let mut abandoned: Vec<Bundle> = abandoned
-                    .iter()
-                    .map(|s| serde_json::from_str(s))
-                    .collect::<std::result::Result<_, _>>()?;
-                abandoned.retain(|b| b.aborted);
-                if let Some(last) = abandoned.iter().max_by_key(|b| b.stream.length) {
-                    if self
-                        .baseline(reference)?
-                        .is_none_or(|b| b.length < last.stream.length)
-                    {
-                        door.admit_source(
+                let repair = self.repair_abandoned(reference, door)?;
+                if !repair.verified {
+                    if let Some(baseline) = repair.stream {
+                        door.cover_source(
                             &reference.r#ref,
                             ledger_data::STREAM,
-                            &self.source(reference, &last.stream)?,
+                            &self.source(reference, &baseline)?,
                         )?;
-                        self.confirm_stream(reference, &last.stream)?;
                     }
-                }
-                if let Some(baseline) = self.baseline(reference)? {
-                    door.cover_source(
-                        &reference.r#ref,
-                        ledger_data::STREAM,
-                        &self.source(reference, &baseline)?,
-                    )?;
                 }
             }
         }
@@ -478,6 +547,7 @@ impl Participant {
                     {
                         self.engine.commit(&prepared.token)?;
                     }
+                    container::remove(&prepared.segment.path);
                 }
                 self.confirm_stream(reference, &bundle.stream)?;
             }
@@ -511,6 +581,9 @@ impl Participant {
                     return Err(e.into());
                 }
                 self.confirm_stream(reference, &bundle.stream)?;
+                if let Some(path) = &bundle.staged {
+                    container::remove(path);
+                }
             }
         }
         if let Request::Release(r) = request {
@@ -561,9 +634,15 @@ impl Participant {
                         bundle
                     } else {
                         self.native_idle(reference, false)?;
-                        let prepared = self
-                            .engine
-                            .prepare(&reference.r#ref, &self.engine.scratch("rows"))
+                        let path = self.engine.scratch("rows");
+                        let prepared =
+                            if self.continuous.load(std::sync::atomic::Ordering::Relaxed)
+                                && door.continuous_head(reference)
+                            {
+                                self.engine.prepare_short(&reference.r#ref, &path)
+                            } else {
+                                self.engine.prepare(&reference.r#ref, &path)
+                            }
                             .map_err(|e| {
                                 if e.to_string() == "incompatible_version" {
                                     Failure(ErrorBody::new(
@@ -592,6 +671,7 @@ impl Participant {
                             staged: None,
                             ledger: bytes,
                             aborted: false,
+                            repaired: false,
                         };
                         self.save(cut, reference, &bundle)?;
                         bundle
@@ -648,6 +728,7 @@ impl Participant {
                     if let Some(mut bundle) = self.bundle(cut.expect("cut op"), reference)? {
                         if let Some(prepared) = &bundle.prepared {
                             self.engine.abort(&prepared.token)?;
+                            container::remove(&prepared.segment.path);
                         }
                         if let Some(path) = bundle.staged.take() {
                             container::remove(&path);
@@ -711,6 +792,19 @@ struct LedgerDoor<'a> {
     participant: &'a Participant,
 }
 impl Door for LedgerDoor<'_> {
+    fn continuous_head(&self, reference: &Ref) -> bool {
+        self.door.continuous_head(reference)
+    }
+    fn current_len(&self, reference: &str) -> std::result::Result<u64, ErrorBody> {
+        self.door.current_len(reference)
+    }
+    fn read_current_to(
+        &self,
+        reference: &str,
+        sink: &mut dyn std::io::Write,
+    ) -> std::result::Result<ledger_data::CutRange, ErrorBody> {
+        self.door.read_current_to(reference, sink)
+    }
     fn cover(
         &self,
         reference: &str,

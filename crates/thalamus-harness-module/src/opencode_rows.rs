@@ -27,7 +27,10 @@
 mod activation;
 mod codec;
 mod http;
+pub(crate) mod incremental;
+pub(crate) mod native;
 mod scan;
+mod short;
 mod staging;
 
 pub use codec::{row_hash, Cell, Record, Row, FRAMING_VERSION};
@@ -48,6 +51,38 @@ use sha2::{Digest, Sha256};
 
 use codec::{write_frame, DigestWriter, MAGIC};
 use scan::Snapshot;
+
+pub(crate) fn session_directory(config: &Config, native: &str) -> Result<Option<String>> {
+    type Entries =
+        std::collections::HashMap<(PathBuf, String), (native::FileStamp, Option<String>)>;
+    static CLOSED: std::sync::OnceLock<std::sync::Mutex<Entries>> = std::sync::OnceLock::new();
+    let stamp = native::ReadGuard::capture(&config.database)?.closed_stamp();
+    let cache = CLOSED.get_or_init(Default::default);
+    let key = (config.database.clone(), native.to_owned());
+    if let Some(stamp) = &stamp {
+        if let Some((old, value)) = cache.lock().unwrap().get(&key) {
+            if old == stamp {
+                return Ok(value.clone());
+            }
+        }
+    }
+    let reader = scan::readonly_connection(config)?;
+    let value = reader.read(|conn| {
+        Ok(conn
+            .query_row("SELECT directory FROM session WHERE id=?1", [native], |r| {
+                r.get(0)
+            })
+            .optional()?)
+    })?;
+    if let Some(stamp) = reader.closed_stamp() {
+        let mut cache = cache.lock().unwrap();
+        if cache.len() >= 1024 {
+            cache.clear();
+        }
+        cache.insert(key, (stamp, value.clone()));
+    }
+    Ok(value)
+}
 
 pub type Result<T> = std::result::Result<T, crate::Error>;
 
@@ -139,6 +174,10 @@ pub struct Engine {
     pub(crate) store: Arc<SqliteStore>,
     config: Config,
     staging_directory: PathBuf,
+    pub(crate) digests: crate::spool_digest::Cache,
+    observer: std::sync::Mutex<Option<native::Reader>>,
+    fast_generation: std::sync::Mutex<std::collections::HashMap<String, incremental::Fence>>,
+    pub(crate) reads: incremental::Reads,
 }
 
 impl Engine {
@@ -175,10 +214,15 @@ impl Engine {
             .filter(|p| !p.as_os_str().is_empty())
             .ok_or("file-backed module store required")?
             .to_owned();
+        let digests = crate::spool_digest::Cache::open(store.clone())?;
         Ok(Some(Self {
             store,
             config,
             staging_directory,
+            digests,
+            observer: std::sync::Mutex::new(None),
+            fast_generation: std::sync::Mutex::new(std::collections::HashMap::new()),
+            reads: incremental::Reads::default(),
         }))
     }
 
@@ -188,9 +232,37 @@ impl Engine {
     }
 
     pub fn lookup(&self, reference: &str) -> Result<Root> {
-        Snapshot::open(&self.config)?
-            .lookup(reference)?
+        self.resolve(&Snapshot::open_short(&self.config)?, reference)?
             .ok_or_else(|| "unknown_ref".into())
+    }
+
+    fn resolve(&self, snapshot: &Snapshot, reference: &str) -> Result<Option<Root>> {
+        let binding = self.connection(|c| {
+            if !c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='hb_head')",
+                [],
+                |r| r.get::<_, bool>(0),
+            )? {
+                return Ok(None);
+            }
+            Ok(c.query_row(
+                "SELECT native,project FROM hb_head WHERE ref=?1 AND harness='opencode'",
+                [reference],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?)
+        })?;
+        if let Some((id, directory)) = binding {
+            let exists: bool = snapshot.conn.read(|conn| {
+                Ok(conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM session WHERE id=?1)",
+                    [&id],
+                    |r| r.get(0),
+                )?)
+            })?;
+            return Ok(exists.then_some(Root { id, directory }));
+        }
+        snapshot.lookup(reference)
     }
 
     pub fn format(&self) -> Result<String> {
@@ -205,8 +277,52 @@ impl Engine {
     /// rolls back pending hashes too. The caller owns and can remove an aborted
     /// segment file; abort(token) also discards its durable preparation.
     pub fn prepare(&self, reference: &str, path: &Path) -> Result<Prepared> {
-        let snapshot = Snapshot::open(&self.config)?;
-        let root = snapshot.lookup(reference)?.ok_or("unknown_ref")?;
+        self.prepare_snapshot(reference, path, Snapshot::open(&self.config)?)
+    }
+
+    pub(crate) fn prepare_short(&self, reference: &str, path: &Path) -> Result<Prepared> {
+        self.reconcile_head(reference)?;
+        self.prepare_changes(reference, path, true)?
+            .ok_or_else(|| "missing_move_segment".into())
+    }
+
+    pub(crate) fn change_connection(&self) -> Result<native::Reader> {
+        scan::readonly_connection(&self.config)
+    }
+
+    pub(crate) fn pause_observer(&self) -> Result<()> {
+        self.observer
+            .try_lock()
+            .map_err(|_| "opencode_read_busy")?
+            .take();
+        self.fast_generation
+            .lock()
+            .map_err(|_| "head_backup_observer_poisoned")?
+            .clear();
+        Ok(())
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn probe_database(&mut self, database: &Path) -> Result<()> {
+        *self
+            .observer
+            .get_mut()
+            .map_err(|_| "head_backup_observer_poisoned")? = None;
+        self.fast_generation
+            .get_mut()
+            .map_err(|_| "head_backup_observer_poisoned")?
+            .clear();
+        self.config.database = database.into();
+        Ok(())
+    }
+
+    fn prepare_snapshot(
+        &self,
+        reference: &str,
+        path: &Path,
+        snapshot: Snapshot,
+    ) -> Result<Prepared> {
+        let root = self.resolve(&snapshot, reference)?.ok_or("unknown_ref")?;
         let source_version = snapshot.source_version(&root)?;
         self.connection(|conn| {
             let tx = conn.unchecked_transaction()?;
@@ -257,8 +373,16 @@ impl Engine {
             let tx = conn.unchecked_transaction()?;
             let (reference, base): (String, Option<String>) = tx.query_row("SELECT ref,base_cut FROM oc_rows_prepare WHERE token=?1", [token], |r| Ok((r.get(0)?, r.get(1)?)))?;
             if index(&tx, &reference)?.map(|p| p.cut_id) != base { return fail("stale_preparation"); }
-            tx.execute("DELETE FROM oc_rows_hash WHERE ref=?1", [&reference])?;
-            tx.execute("INSERT INTO oc_rows_hash SELECT ?1,table_name,row_key,hash FROM oc_rows_pending WHERE token=?2", params![reference, token])?;
+            let incremental = tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='hb_scan_cut')",[],|r|r.get::<_,bool>(0))? && tx.query_row("SELECT EXISTS(SELECT 1 FROM hb_scan_cut WHERE token=?1)",[token],|r|r.get::<_,bool>(0))?;
+            if incremental {
+                tx.execute("DELETE FROM oc_rows_hash WHERE ref=?1 AND (table_name,row_key) IN (SELECT table_name,row_key FROM hb_scan_delta WHERE token=?2)",params![reference,token])?;
+                tx.execute("INSERT INTO oc_rows_hash SELECT ?1,table_name,row_key,hash FROM hb_scan_delta WHERE token=?2 AND hash IS NOT NULL",params![reference,token])?;
+                tx.execute("DELETE FROM hb_scan_row WHERE ref=?1 AND (table_name,row_key) IN (SELECT table_name,row_key FROM hb_scan_delta WHERE token=?2 AND hash IS NULL)",params![reference,token])?;
+                tx.execute("DELETE FROM hb_scan_dirty WHERE ref=?1 AND (table_name,row_key) IN (SELECT table_name,row_key FROM hb_scan_delta WHERE token=?2)",params![reference,token])?;
+            } else {
+                tx.execute("DELETE FROM oc_rows_hash WHERE ref=?1", [&reference])?;
+                tx.execute("INSERT INTO oc_rows_hash SELECT ?1,table_name,row_key,hash FROM oc_rows_pending WHERE token=?2", params![reference, token])?;
+            }
             tx.execute("INSERT OR REPLACE INTO oc_rows_cut SELECT ref,cut_id,end_offset,format FROM oc_rows_prepare WHERE token=?1", [token])?;
             discard(&tx, token)?;
             tx.commit()?;
@@ -341,6 +465,14 @@ fn index(conn: &Connection, reference: &str) -> Result<Option<Index>> {
 }
 
 fn discard(conn: &Connection, token: &str) -> Result<()> {
+    if conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='hb_scan_cut')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
+        conn.execute("DELETE FROM hb_scan_cut WHERE token=?1", [token])?;
+        conn.execute("DELETE FROM hb_scan_delta WHERE token=?1", [token])?;
+    }
     conn.execute("DELETE FROM oc_rows_pending WHERE token=?1", [token])?;
     conn.execute("DELETE FROM oc_rows_prepare WHERE token=?1", [token])?;
     Ok(())

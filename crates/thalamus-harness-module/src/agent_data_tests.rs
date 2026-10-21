@@ -2,7 +2,7 @@ use crate::{
     agent_data_files::NativeFiles,
     tests::{open, scratch},
 };
-use cortexkit_role_agent_data::{errors::*, refs::*, request::Request, Op};
+use cortexkit_role_agent_data::{errors::*, refs::*, Op};
 use serde_json::{json, Value};
 use std::{path::PathBuf, sync::Mutex};
 use thalamus_harness::{agent_data::*, contract::*, ledger::*};
@@ -99,7 +99,7 @@ impl Fixture {
             .unwrap()
             .receipt
     }
-    fn request_for(&self, op: Op, cut: &str) -> Request {
+    fn params_for(&self, op: Op, cut: &str) -> Value {
         let mut params = json!({"refs":[self.reference],"cutId":cut});
         if op == Op::Busy {
             params.as_object_mut().unwrap().remove("cutId");
@@ -107,18 +107,26 @@ impl Fixture {
         if op == Op::Release {
             params["holder"] = json!("receiving-mac");
         }
-        Request::decode(op.method(), &params).unwrap()
+        params
     }
     fn call(&self, op: Op, door: &dyn Door) -> Result<Value, ErrorBody> {
         self.call_for(op, CUT, door)
     }
     fn call_for(&self, op: Op, cut: &str, door: &dyn Door) -> Result<Value, ErrorBody> {
-        self.ledger.lock().unwrap().agent_data(
-            &self.request_for(op, cut),
+        let bytes =
+            serde_json::to_vec(&json!({"method":op.method(), "params":self.params_for(op,cut)}))
+                .unwrap();
+        crate::agent_data::dispatch_with_host(
+            Some(&self.ledger),
+            Some(&subc_protocol::Principal::Reserved {
+                module_id: "entorhinal".into(),
+            }),
+            &bytes,
+            door,
+            None,
             &NativeFiles {
                 roots: vec![self.root.clone()],
             },
-            door,
         )
     }
     fn step(&self) -> Value {
@@ -1052,4 +1060,76 @@ fn activate_marks_moved_sessions_and_preserves_monotonic_event_numbers() {
             .unwrap(),
         "the v1 tag restriction must survive a restart"
     );
+}
+
+#[test]
+fn dispatched_activation_keeps_checked_high_water_for_the_moved_checkpoint_jump() {
+    use thalamus_harness::ledger::{HoldLimit, Ledger};
+    let (_source, door) = exported();
+    let receiver = Fixture::new("agent-data-dispatch-high-water", false);
+    let store = receiver.store.upgrade().unwrap();
+    let handle = crate::high_water::open(store.clone(), &receiver.root.join("ledger.db")).unwrap();
+    *receiver.ledger.lock().unwrap() = Ledger::open(store.clone(), HoldLimit(60_000))
+        .unwrap()
+        .with_high_water(handle.clone());
+    receiver
+        .ledger
+        .lock()
+        .unwrap()
+        .save_adapter_checkpoint(
+            "pi",
+            &receiver.session,
+            &json!({"sequence":2,"turn":"unchanged"}),
+        )
+        .unwrap();
+    receiver.call(Op::Import, &door).unwrap();
+    receiver.messages(2);
+    let earliest = thalamus_high_water::now_ms();
+    receiver.call(Op::Activate, &door).unwrap();
+    let mut dispatched = receiver.ledger.lock().unwrap().agent_data_handle();
+    assert!(std::sync::Arc::ptr_eq(
+        &handle,
+        &dispatched
+            .high_water()
+            .expect("dispatched ledger dropped the original checked high-water handle")
+    ));
+    let checkpoint: Value = dispatched
+        .adapter_checkpoint("pi", &receiver.session)
+        .unwrap()
+        .unwrap();
+    let sequence = checkpoint["sequence"].as_u64().unwrap();
+    assert!(
+        sequence >= earliest,
+        "moved event floor did not cross the dispatched handle"
+    );
+    assert_eq!(checkpoint["turn"], "unchanged");
+    let clock = || {
+        store
+            .with_read(|c| {
+                c.query_row(
+                    "SELECT value FROM high_water_clock WHERE family='session_event'",
+                    [],
+                    |r| r.get::<_, u64>(0),
+                )
+            })
+            .unwrap()
+    };
+    assert_eq!(
+        clock(),
+        sequence,
+        "dispatched checkpoint jump was not counted on the original store clock"
+    );
+    dispatched
+        .save_adapter_checkpoint(
+            "pi",
+            &receiver.session,
+            &json!({"sequence":sequence+3,"turn":"unchanged"}),
+        )
+        .unwrap();
+    assert_eq!(
+        clock(),
+        sequence + 3,
+        "dispatched checkpoint growth was not counted on the original store clock"
+    );
+    handle.close().unwrap();
 }

@@ -24,6 +24,15 @@ pub struct DoorError {
 }
 impl DoorError {
     fn participant(self) -> ErrorBody {
+        let stop = match self.code.as_str() {
+            "offset_mismatch" => Some("head_backup_stream_diverged"),
+            "taken_over" => Some("head_backup_taken_over"),
+            code if code.contains("lease") => Some("head_backup_lease_refused"),
+            _ => None,
+        };
+        if let Some(code) = stop {
+            return unavailable(code);
+        }
         let code = match self.code.as_str() {
             "caller_forbidden" => RefusalCode::CallerForbidden,
             "not_found" => RefusalCode::CutNotReady,
@@ -150,8 +159,9 @@ impl<C: Client> EngramDoor<C> {
     }
 
     /// Verify a recorded baseline, not a retry checkpoint. This is the only
-    /// export operation that rereads remote bytes: cover has no digest on the
-    /// wire, so a durable length alone cannot prove the baseline's identity.
+    /// explicit baseline operation that rereads remote bytes: a durable length
+    /// alone cannot prove the baseline's identity. Lost-reply recovery also
+    /// verifies a remote prefix when the door supplies no durable digest.
     /// The bytes are hashed page by page into a discard sink.
     pub fn cover_source(
         &self,
@@ -170,9 +180,65 @@ impl<C: Client> EngramDoor<C> {
         self.covered(session_ref, source.len())
     }
 
+    fn checked_offset(&self, session_ref: &str, source: &dyn CutSource) -> Result<u64, ErrorBody> {
+        let offsets = match self.offsets(session_ref) {
+            Ok(offsets) => offsets,
+            Err(error) if error.code == RefusalCode::CutNotReady => Offsets {
+                durable_offset: 0,
+                cloud_offset: 0,
+                durable_digest: None,
+            },
+            Err(error) => return Err(error),
+        };
+        let from = offsets.durable_offset;
+        let Some(prefix) = source
+            .durable_prefix()
+            .map_err(|_| unavailable("producer checkpoint unavailable"))?
+        else {
+            return Ok(from);
+        };
+        let diverged = || unavailable("head_backup_stream_diverged");
+        if from < prefix.end_offset || from > source.len() {
+            return Err(diverged());
+        }
+        if from == prefix.end_offset {
+            if offsets
+                .durable_digest
+                .as_ref()
+                .is_some_and(|digest| digest != &prefix.digest)
+            {
+                return Err(diverged());
+            }
+            return Ok(from);
+        }
+        // Only a persisted admission intent can explain an unacknowledged advance.
+        // Its local immutable bytes still need verification against Engram's prefix.
+        if source
+            .inflight_end()
+            .map_err(|_| diverged())?
+            .is_none_or(|end| from > end)
+        {
+            return Err(diverged());
+        }
+        let digest = source.digest_at(from).map_err(|_| diverged())?;
+        if let Some(remote) = offsets.durable_digest {
+            if remote != digest {
+                return Err(diverged());
+            }
+        } else {
+            let remote = self.range_to(session_ref, None, &mut std::io::sink())?;
+            if remote.end_offset != from || remote.digest != digest {
+                return Err(diverged());
+            }
+        }
+        tracing::info!(target: "head_backup", reason = "head_backup_verified_inflight_recovery", session_ref, end = from, "verified a lost admission reply before confirming its prefix");
+        Ok(from)
+    }
+
     /// Append only the not-yet-durable suffix of an immutable producer cut.
-    /// Baseline identity is checked by cover_source before prepare; a retry
-    /// trusts Engram's append-only durable offset and never rereads the prefix.
+    /// Normal retries require the recorded durable end and optional digest.
+    /// Only a journaled in-flight admission may recover an advance, after
+    /// verifying its exact prefix rather than trusting an offset alone.
     /// Peak adapter storage is one raw cap-sized buffer plus its 2*cap hex
     /// string and bounded RPC serialization copies, O(cap), not O(source.len()).
     pub fn admit_source(
@@ -185,14 +251,13 @@ impl<C: Client> EngramDoor<C> {
         if !is_digest(source.digest()) {
             return Err(mismatch("invalid prepared digest"));
         }
-        let mut from = match self.offsets(session_ref) {
-            Ok(offsets) => offsets.durable_offset,
-            Err(error) if error.code == RefusalCode::CutNotReady => 0,
-            Err(error) => return Err(error),
-        };
+        let mut from = self.checked_offset(session_ref, source)?;
         if from > source.len() {
             return Err(mismatch("door is ahead of the prepared export"));
         }
+        source
+            .confirmed(from)
+            .map_err(|_| unavailable("producer durability checkpoint failed"))?;
         let mut buffer = vec![0; PAYLOAD_CAP];
         while from < source.len() {
             let count = (source.len() - from).min(PAYLOAD_CAP as u64) as usize;
@@ -207,6 +272,9 @@ impl<C: Client> EngramDoor<C> {
                 filled += n;
             }
             let next = from + count as u64;
+            source
+                .admitting(from, next)
+                .map_err(|_| unavailable("producer admission journal failed"))?;
             let reply = self.client.call(
                 "session.admit",
                 json!({"sessionRef":session_ref,"fromOffset":from,"bytes":hex(&buffer[..count])}),
@@ -215,6 +283,13 @@ impl<C: Client> EngramDoor<C> {
                 Ok(value) => serde_json::from_value(value)
                     .map_err(|_| unavailable("invalid session-door reply"))?,
                 Err(error) if error.code == "offset_mismatch" => {
+                    if source
+                        .durable_prefix()
+                        .map_err(|_| unavailable("producer checkpoint unavailable"))?
+                        .is_some()
+                    {
+                        return Err(error.participant());
+                    }
                     let expected = match error.expected_offset {
                         Some(offset) => offset,
                         None => self.offsets(session_ref)?.durable_offset,
@@ -223,16 +298,42 @@ impl<C: Client> EngramDoor<C> {
                         return Err(mismatch("door offset conflicts with the prepared export"));
                     }
                     from = expected;
+                    source
+                        .confirmed(from)
+                        .map_err(|_| unavailable("producer durability checkpoint failed"))?;
                     continue;
                 }
                 Err(error) => return Err(error.participant()),
             };
             if reply.durable_offset != next || reply.cloud_offset > next {
+                if source
+                    .durable_prefix()
+                    .map_err(|_| unavailable("producer checkpoint unavailable"))?
+                    .is_some()
+                {
+                    return Err(unavailable("head_backup_stream_diverged"));
+                }
                 return Err(unavailable(
                     "session door acknowledged a different append offset",
                 ));
             }
+            if let Some(digest) = reply.durable_digest {
+                if source
+                    .durable_prefix()
+                    .map_err(|_| unavailable("producer checkpoint unavailable"))?
+                    .is_some()
+                    && source
+                        .digest_at(next)
+                        .map_err(|_| unavailable("producer prefix digest unavailable"))?
+                        != digest
+                {
+                    return Err(unavailable("head_backup_stream_diverged"));
+                }
+            }
             from = next;
+            source
+                .confirmed(from)
+                .map_err(|_| unavailable("producer durability checkpoint failed"))?;
         }
         // Do not record the exported step until Engram confirms remote coverage: a
         // receiver needs every byte even if this machine sleeps immediately afterwards.
@@ -241,6 +342,30 @@ impl<C: Client> EngramDoor<C> {
 }
 
 impl<C: Client> Door for EngramDoor<C> {
+    fn validate_source(
+        &self,
+        session_ref: &str,
+        stream: &str,
+        source: &dyn CutSource,
+    ) -> Result<(), ErrorBody> {
+        identity(session_ref, stream)?;
+        let from = self.checked_offset(session_ref, source)?;
+        source
+            .confirmed(from)
+            .map_err(|_| unavailable("producer durability checkpoint failed"))
+    }
+    fn current_len(&self, session_ref: &str) -> Result<u64, ErrorBody> {
+        identity(session_ref, STREAM)?;
+        Ok(self.offsets(session_ref)?.durable_offset)
+    }
+    fn read_current_to(
+        &self,
+        session_ref: &str,
+        sink: &mut dyn Write,
+    ) -> Result<CutRange, ErrorBody> {
+        identity(session_ref, STREAM)?;
+        self.range_to(session_ref, None, sink)
+    }
     fn cover_source(
         &self,
         session_ref: &str,
@@ -319,6 +444,8 @@ struct ReadReply {
 struct Offsets {
     durable_offset: u64,
     cloud_offset: u64,
+    #[serde(default, alias = "digest")]
+    durable_digest: Option<String>,
 }
 fn identity(session_ref: &str, stream: &str) -> Result<(), ErrorBody> {
     if stream != STREAM || session_ref.len() != 32 || !session_ref.bytes().all(is_hex) {

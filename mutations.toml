@@ -5493,9 +5493,9 @@ expect_message = "FOREIGN KEY constraint failed"
 
 [[control]]
 id = "opencode-activation-publishes-progress"
-guards = "Status reports the active cut without waiting for the ledger mutex and clears the warning after activation"
+guards = "Status for a moved session being installed into OpenCode immediately warns not to start OpenCode, rather than waiting for session locks. That activation-in-progress warning clears when the installation attempt succeeds or fails."
 file = "crates/thalamus-harness-module/src/agent_data/opencode.rs"
-old = '        if request.op() != Op::Status {'
+old = '        if !matches!(request.op(), Op::Status | Op::Activate) {'
 new = '        if true { // NON-VACUITY BREAK: hide the independent activation state'
 test_file = "crates/thalamus-harness-module/src/agent_data/opencode/tests.rs"
 runner = "cargo"
@@ -10612,7 +10612,6 @@ select = "expected"
 timeout_s = 900
 build_timeout_s = 1800
 
-
 [[control]]
 id = "runner-notice-digest-is-message-only"
 guards = "Advance notice fingerprints cover only the session.read message, never ordinal or envelope metadata."
@@ -10624,6 +10623,1139 @@ runner = "cargo"
 package = "thalamus-runner-core"
 target = "--lib"
 expect_red = ["compaction::notice::tests::message_digest_matches_compaction_provider_async_vector"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-excludes-unrelated-sessions"
+guards = "A head row log includes descendants but never unrelated worker roots."
+file = "crates/thalamus-harness-module/src/opencode_rows/incremental.rs"
+old = "UNION SELECT s.id FROM session s JOIN c ON s.parent_id=c.id"
+new = "UNION SELECT s.id FROM session s /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/head_backup/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::cursor_closure_excludes_non_heads_and_tracks_tombstones"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-read-only-open"
+guards = "Continuous native reads cannot write to OpenCode even if a caller attempts SQL writes."
+edits = [
+  { file = "crates/thalamus-harness-module/src/opencode_rows/scan.rs", old = "OpenFlags::SQLITE_OPEN_READ_ONLY", new = "OpenFlags::SQLITE_OPEN_READ_WRITE /* NON-VACUITY BREAK */" },
+  { file = "crates/thalamus-harness-module/src/opencode_rows/scan.rs", old = "file:{}?mode=ro", new = "file:{}?mode=rw" },
+  { file = "crates/thalamus-harness-module/src/opencode_rows/scan.rs", old = "PRAGMA query_only=ON; PRAGMA cache_size=-2048; PRAGMA temp_store=FILE;", new = "PRAGMA query_only=OFF; PRAGMA cache_size=-2048; PRAGMA temp_store=FILE;" },
+]
+test_file = "crates/thalamus-harness-module/src/head_backup/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::read_only_change_connection_rejects_writes"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-keeps-tombstones"
+guards = "A row absent at the next observation is removed when the cumulative row stream is folded."
+file = "crates/thalamus-harness-module/src/opencode_rows/short.rs"
+old = '''None if prior.is_some() => (
+                        Record::Deleted {
+                            table: table.clone(),
+                            key: key.clone(),
+                            deleted: true,
+                        },
+                        None,
+                    ),'''
+new = '''None if prior.is_some() => continue, /* NON-VACUITY BREAK */'''
+test_file = "crates/thalamus-harness-module/src/head_backup/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::cursor_closure_excludes_non_heads_and_tracks_tombstones"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-pi-move-no-second-upload"
+guards = "Pi moves admit only their byte-and-ledger envelope, never a second ledger-only stream."
+file = "crates/thalamus-harness-module/src/head_backup.rs"
+old = '''if self.native.contains(&item.reference) {
+            Ok(())'''
+new = '''if self.native.contains(&item.reference) {
+            self.door.admit(item) /* NON-VACUITY BREAK */'''
+test_file = "crates/thalamus-harness-module/src/head_backup/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::pi_move_uses_backup_stream_without_ledger_only_upload"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-opencode-move-no-second-upload"
+guards = "Moving an OpenCode head appends its latest changes to that head's existing backup stream instead of uploading the conversation again in a separate stream."
+file = "crates/thalamus-harness-module/src/agent_data/opencode.rs"
+old = '''if is_oc(&item.reference) {
+            Ok(())'''
+new = '''if is_oc(&item.reference) {
+            self.door.admit(item) /* NON-VACUITY BREAK */'''
+test_file = "crates/thalamus-harness-module/src/head_backup/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::opencode_move_appends_only_to_continuous_row_stream"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-pi-no-raw-splice"
+guards = "Pi bytes are explicitly framed with the ledger rather than spliced into its JSON stream."
+file = "crates/thalamus-harness-module/src/head_backup/pi.rs"
+old = "writer.write_all(&header)?;"
+new = 'writer.write_all(b"raw session bytes")?; /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/head_backup/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::pi_appends_exact_bytes_and_ledger_and_refuses_bad_envelopes"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-move-refuses-flips"
+guards = "An explicit head move cannot append while its residence flip is open."
+file = "crates/thalamus-harness-module/src/head_backup.rs"
+old = 'if admission.flip_in_progress {'
+new = 'if admission.flip_in_progress && false /* NON-VACUITY BREAK */ {'
+test_file = "crates/thalamus-harness-module/src/head_backup/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::moves_reuse_only_live_heads_and_refuse_flips_with_allowed_codes"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-unchanged-no-payload-scan"
+guards = "An unchanged head's reconciliation reads metadata, never all finished-part payloads."
+file = "crates/thalamus-harness-module/src/opencode_rows/incremental.rs"
+old = '''self.remember_page(
+                &census.reference,
+                table,
+                &rows,
+                Some(census.generation),
+                table == "session",
+            )?;'''
+new = '''self.remember_page(
+                &census.reference,
+                table,
+                &rows,
+                Some(census.generation),
+                true, /* NON-VACUITY BREAK */
+            )?;'''
+test_file = "crates/thalamus-harness-module/src/head_backup/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::unchanged_head_never_reads_finished_part_payloads"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-append-no-prefix-rehash"
+guards = "A warm stream append hashes only suffix bytes, never the cumulative prefix."
+file = "crates/thalamus-harness-module/src/spool_digest.rs"
+old = "let state = self.checkpoint(path, previous.length)?;"
+new = '''let mut state = meta.durable.clone();
+            let mut offset = meta.base;
+            let mut buffer = vec![0; 65536];
+            while offset < previous.length {
+                let limit = (previous.length-offset).min(65536) as usize;
+                let n = self.read_at(path,meta.end,offset,&mut buffer[..limit])?;
+                state.update(&buffer[..n]);
+                self.inner.hashed.fetch_add(n as u64,Ordering::Relaxed);
+                offset += n as u64;
+            } /* NON-VACUITY BREAK */'''
+test_file = "crates/thalamus-harness-module/src/head_backup/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::spool_append_and_restart_use_persisted_suffix_checkpoints"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-removes-orphan-scratch"
+guards = "Crash-orphan scratch files disappear on startup without deleting retained spools."
+file = "crates/thalamus-harness-module/src/head_backup.rs"
+old = "backup.clean_startup()?;"
+new = "/* NON-VACUITY BREAK: skip orphan cleanup */"
+test_file = "crates/thalamus-harness-module/src/head_backup/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::startup_removes_orphan_scratch_but_preserves_durable_spools"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-observes-open-parts"
+guards = "A mutable old part remains on the bounded fast path while its assistant is open."
+file = "crates/thalamus-harness-module/src/opencode_rows/incremental.rs"
+old = "SELECT row_key,read_at FROM hb_scan_row WHERE ref=?1 AND table_name='part' AND hot=1"
+new = "SELECT row_key,read_at FROM hb_scan_row WHERE ref=?1 AND table_name='part' AND hot=1 AND 0 /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/head_backup/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::open_parts_change_without_waiting_for_the_metadata_rotation"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-ages-user-hot-set"
+guards = "Historical latest-user rows leave the fast path after the bounded summary grace."
+file = "crates/thalamus-harness-module/src/opencode_rows/incremental.rs"
+old = "hot_until>=?2"
+new = "?2 IS NOT NULL /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/head_backup/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::old_users_expire_but_active_turns_and_summary_grace_stay_hot"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-todos-use-owner-batches"
+guards = "Large todo tables use batches of admitted session IDs, not one native query per descendant."
+file = "crates/thalamus-harness-module/src/opencode_rows/incremental.rs"
+old = "sessions.chunks(PAGE)"
+new = "sessions.chunks(1 /* NON-VACUITY BREAK */)"
+test_file = "crates/thalamus-harness-module/src/head_backup/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::todos_are_batched_across_closures_and_never_back_up_workers"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-closes-reader-before-activation"
+guards = "Installing a moved session into a stopped OpenCode requires an exclusive database lock. The module closes its own idle read connection first so that connection cannot block the installation."
+file = "crates/thalamus-harness-module/src/head_backup.rs"
+old = "p.engine.pause_observer()"
+new = "Ok::<(), crate::Error>(()) /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/head_backup/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::activation_releases_its_own_backup_wal_observer"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-repairs-aborted-move-before-tick"
+guards = "A background append first completes and verifies the exact abandoned move prefix."
+file = "crates/thalamus-harness-module/src/head_backup.rs"
+old = '''let repair = p
+            .repair_abandoned(&head.role_ref(), door)
+            .map_err(|e| format!("{e:?}"))?;'''
+new = '''let repair = crate::agent_data::opencode::StreamRepair {
+            stream: p.baseline(&head.role_ref()).map_err(|e| format!("{e:?}"))?,
+            verified: false,
+        }; /* NON-VACUITY BREAK */'''
+test_file = "crates/thalamus-harness-module/src/head_backup/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::aborted_partial_move_is_repaired_before_background_append"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-pi-activation-promotes-prefix"
+guards = "Pi activation publishes the received envelope before a background tick can append."
+file = "crates/thalamus-harness-module/src/head_backup/incoming.rs"
+old = 'tx.execute("INSERT OR REPLACE INTO hb_state VALUES (?1,?2)",params![reference,data])?;'
+new = 'let _ = &data; /* NON-VACUITY BREAK: omit baseline promotion */'
+test_file = "crates/thalamus-harness-module/src/head_backup/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::pi_activation_promotes_the_verified_prefix_before_the_first_tick"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-discards-durable-prefix"
+guards = "Durability acknowledgements discard local payload below the confirmed base."
+file = "crates/thalamus-harness-module/src/spool_digest.rs"
+old = '''self.cache
+            .durable(&self.segment.path, offset)
+            .map_err(sql_error)'''
+new = '''let _ = offset; Ok(()) /* NON-VACUITY BREAK */'''
+test_file = "crates/thalamus-harness-module/src/head_backup/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::durable_prefix_is_removed_and_logical_source_refuses_old_reads"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-cold-start-no-prefix-rehash"
+guards = "A cold append restores the persisted raw Pi checkpoint instead of hashing its old prefix."
+file = "crates/thalamus-harness-module/src/spool_digest.rs"
+old = '''file.seek(SeekFrom::Start(offset))?;
+        let mut left = end - offset;'''
+new = '''let from = if offset>0 && self.inner.read.load(Ordering::Relaxed)==0 {
+            state = State::default(); 0
+        } else { offset };
+        file.seek(SeekFrom::Start(from))?;
+        let mut left = end - from; /* NON-VACUITY BREAK */'''
+test_file = "crates/thalamus-harness-module/src/head_backup/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::cold_first_append_restores_checkpoint_with_only_suffix_and_bounded_guard_reads"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-persisted-sha256-length"
+guards = "Persisted SHA-256 finalizes with the standard big-endian bit length."
+file = "crates/thalamus-harness-module/src/stream_digest.rs"
+old = "state.update(&bit_len.to_be_bytes());"
+new = "state.update(&bit_len.to_le_bytes()); /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/stream_digest.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["stream_digest::tests::persisted_sha256_matches_rustcrypto_at_every_short_split"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-cached-export-no-resend"
+guards = "A cached export returns its frozen cut metadata without reopening a trimmed old prefix."
+file = "crates/thalamus-harness-module/src/head_backup.rs"
+old = "if request.op() == Op::Export && !export_replay {"
+new = "if request.op() == Op::Export { /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/head_backup/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::repeated_export_uses_cut_metadata_after_its_prefix_was_trimmed"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-pending-chunk-integrity"
+guards = "Startup refuses missing pending bytes instead of silently admitting a truncated chunk."
+file = "crates/thalamus-harness-module/src/spool_digest.rs"
+old = "if actual < *length {"
+new = "if false && actual < *length { /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/head_backup/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::startup_quarantines_missing_or_truncated_pending_chunks_without_zero_extension"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-store-free-space-floor"
+guards = "A head cannot create a background or move spool below the store-volume free-space floor."
+file = "crates/thalamus-harness-module/src/head_backup/resources.rs"
+old = "if space.available(directory)? < DISK_FLOOR {"
+new = "if false && space.available(directory)? < DISK_FLOOR { /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/head_backup/resource_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::resource_tests::low_store_space_skips_background_and_refuses_move_prepare_then_recovers"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-pending-suffix-caps"
+guards = "Background batches obey both per-head and aggregate unconfirmed-byte limits, including the first copy."
+file = "crates/thalamus-harness-module/src/head_backup/resources.rs"
+old = '''let room = self
+            .limits
+            .total
+            .saturating_sub(pending)
+            .min(self.limits.head);'''
+new = '''let room = u64::MAX; let _ = pending; /* NON-VACUITY BREAK */'''
+test_file = "crates/thalamus-harness-module/src/head_backup/resource_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::resource_tests::aggregate_backpressure_caps_all_heads_and_resumes_after_drain"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-dedicated-thread-priority"
+guards = "The dedicated background thread actually runs at Linux nice 19, not merely on a named thread."
+file = "crates/thalamus-harness/src/background.rs"
+old = "libc::setpriority(libc::PRIO_PROCESS, 0, 19)"
+new = "libc::setpriority(libc::PRIO_PROCESS, 0, 18) /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/head_backup/worker.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+platforms = ["linux"]
+expect_red = ["head_backup::worker::tests::dedicated_worker_runs_at_background_priority_without_changing_its_caller"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-late-free-space-recheck"
+guards = "Head spool writers recheck disk space after a long scan rather than relying only on move preflight."
+file = "crates/thalamus-harness-module/src/spool_digest.rs"
+old = "guard(reference)?;"
+new = "let _ = (guard, reference); /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/head_backup/resource_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::resource_tests::spool_write_rechecks_space_after_preflight_without_affecting_non_heads"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-legacy-stream-refusal"
+guards = "A pre-chunk cumulative file is refused explicitly, never misread as a pending-only spool."
+file = "crates/thalamus-harness-module/src/spool_digest.rs"
+old = "if path.is_file() {"
+new = "if false && path.is_file() { /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/head_backup/audit_regressions.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::audit_regressions::legacy_plain_file_stream_refuses_by_name_without_changing_bytes"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-local-machine-only"
+guards = "Only a head resident on the machine named by authenticated HELLO_ACK can produce backup bytes."
+file = "crates/thalamus-harness-module/src/head_backup/source.rs"
+old = "if residence.machine_id.as_deref() != Some(local.as_str()) {"
+new = "if false && residence.machine_id.as_deref() != Some(local.as_str()) { /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/head_backup/audit_regressions.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::audit_regressions::foreign_machine_head_is_never_admitted_or_appended"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-module-session-fence"
+guards = "A move fence uses the ledger's locally registered session ID, which can differ from the backup stream reference derived from harness, project root and native session ID. The module finds the matching session record before checking its fence."
+file = "crates/thalamus-harness-module/src/head_backup.rs"
+old = "if record.reference().is_some_and(|r| r.r#ref == reference) {"
+new = "if false && record.reference().is_some_and(|r| r.r#ref == reference) { /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/head_backup/audit_regressions.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::audit_regressions::module_session_id_fence_blocks_background_changes"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-prepared-spool-fence"
+guards = "A tick between Prepare and Export cannot rewind the frozen spool of a module-opened session."
+file = "crates/thalamus-harness-module/src/head_backup.rs"
+old = "if record.reference().is_some_and(|r| r.r#ref == reference) {"
+new = "if false && record.reference().is_some_and(|r| r.r#ref == reference) { /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/head_backup/audit_regressions.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::audit_regressions::tick_between_prepare_and_export_cannot_touch_a_module_opened_spool"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-fresh-store-no-splice"
+guards = "A fresh local stream refuses a nonempty door before creating a new offset-zero frame."
+file = "crates/thalamus-harness-module/src/head_backup/tick.rs"
+old = "if state.is_none() && self.current_pi_len(&reference, door)? > 0 {"
+new = "if false && state.is_none() && self.current_pi_len(&reference, door)? > 0 { /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/head_backup/audit_regressions.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::audit_regressions::fresh_opencode_store_refuses_nonempty_remote_before_creating_a_stream"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-remote-advance-needs-journal"
+guards = "An unacknowledged remote advance must fit an immutable admission actually journaled before sending."
+file = "crates/thalamus-harness-module/src/engram_door.rs"
+old = ".is_none_or(|end| from > end)"
+new = ".is_some_and(|_| false) /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/head_backup/audit_regressions.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::audit_regressions::unjournaled_matching_remote_advance_stops_without_confirming"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-inflight-prefix-verified"
+guards = "Lost-reply recovery compares Engram's actual prefix digest before confirming or discarding local bytes."
+file = "crates/thalamus-harness-module/src/engram_door.rs"
+old = "if remote.end_offset != from || remote.digest != digest {"
+new = "if false && (remote.end_offset != from || remote.digest != digest) { /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/head_backup/audit_regressions.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::audit_regressions::tampered_inflight_prefix_stops_without_confirming"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-terminal-refusal-pauses"
+guards = "Offset mismatch and writer-lease refusals persist a per-head stop instead of retrying admission every tick."
+file = "crates/thalamus-harness-module/src/head_backup/tick.rs"
+old = "if let Err(error) = self.pause(&reference, code) {"
+new = "if let Err(error) = Ok::<(), crate::Error>(()) { /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/head_backup/audit_regressions.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::audit_regressions::offset_and_lease_refusals_pause_only_the_head_without_retrying"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-rollback-is-terminal"
+guards = "If Engram reports a stream offset below the offset it had previously confirmed as durably stored, backup of that head stops with head_backup_stream_diverged instead of repeatedly retrying checkpoint writes."
+file = "crates/thalamus-harness-module/src/engram_door.rs"
+old = "if from < prefix.end_offset || from > source.len() {"
+new = "if from < prefix.end_offset { return Ok(from); } /* NON-VACUITY BREAK */ if from > source.len() {"
+test_file = "crates/thalamus-harness-module/src/head_backup/audit_regressions.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::audit_regressions::remote_rollback_below_base_stops_before_new_spool_bytes"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-inflight-range-bound"
+guards = "Matching bytes beyond the attempted chunk still cannot be adopted as an acknowledged prefix."
+file = "crates/thalamus-harness-module/src/engram_door.rs"
+old = ".is_none_or(|end| from > end)"
+new = ".is_none_or(|_| false) /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/head_backup/audit_regressions.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::audit_regressions::remote_advance_beyond_attempted_chunk_stops_even_if_bytes_match"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-recorded-durable-digest"
+guards = "A reported durable-prefix digest must match even when the offset has not changed."
+file = "crates/thalamus-harness-module/src/engram_door.rs"
+old = ".is_some_and(|digest| digest != &prefix.digest)"
+new = ".is_some_and(|_| false) /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/head_backup/audit_regressions.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::audit_regressions::reported_durable_digest_must_match_even_at_the_recorded_offset"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-native-read-no-companion-creation"
+guards = "Closed native reads use immutable mode without creating companions, while partial pairs refuse by name."
+file = "crates/thalamus-harness-module/src/opencode_rows/scan.rs"
+old = 'uri.push_str("&immutable=1");'
+new = '/* NON-VACUITY BREAK: omit immutable mode */'
+test_file = "crates/thalamus-harness-module/src/head_backup/audit_regressions.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::audit_regressions::closed_native_database_is_read_immutably_and_partial_pairs_are_refused"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-busy-no-read-transaction"
+guards = "Waiting for OpenCode's busy HTTP response does not pin a native read transaction."
+file = "crates/thalamus-harness-module/src/opencode_rows/http.rs"
+old = "let snapshot = Snapshot::open_short(&self.config)?;"
+new = "let snapshot = Snapshot::open(&self.config)?; /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/head_backup/audit_regressions.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::audit_regressions::busy_http_wait_holds_no_native_read_transaction"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-non-head-legacy-prepare"
+guards = "Opting heads into continuous backup does not send non-head moves through the continuous scanner."
+file = "crates/thalamus-harness-module/src/agent_data/opencode.rs"
+old = "&& door.continuous_head(reference)"
+new = "&& true /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/head_backup/audit_regressions.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::audit_regressions::non_head_move_does_not_install_continuous_scan_rows"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-immutable-main-validation"
+guards = "An immutable read discards its result if main-file identity, size or modification time changed."
+file = "crates/thalamus-harness-module/src/opencode_rows/native.rs"
+old = "pair == (false, false) && current == self.stamp"
+new = "pair == (false, false) /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/head_backup/audit_regressions.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::audit_regressions::immutable_result_is_discarded_if_the_main_file_changes_during_read"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-immutable-wal-validation"
+guards = "An immutable read discards its result if OpenCode creates WAL companions, even before the main file changes."
+file = "crates/thalamus-harness-module/src/opencode_rows/native.rs"
+old = "pair == (false, false) && current == self.stamp"
+new = "current == self.stamp /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/head_backup/audit_regressions.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::audit_regressions::immutable_result_is_discarded_if_opencode_starts_a_wal_during_read"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-closed-observation-skip"
+guards = "Once a closed file's reconciliation is complete, an unchanged closed tick does not reopen SQLite."
+file = "crates/thalamus-harness-module/src/head_backup/tick.rs"
+old = "if !closed {"
+new = "if true || !closed { /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/head_backup/audit_regressions.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::audit_regressions::final_close_changes_are_backed_up_then_unchanged_closed_ticks_open_nothing"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-exclusive-index-cleanup"
+guards = "An exclusive receiver writer cannot leave an unused SHM file that makes subsequent strict readers see a partial pair."
+file = "crates/thalamus-harness-module/src/opencode_rows/activation.rs"
+old = "match std::fs::remove_file(Path::new(&shm)) {"
+new = "match Ok::<(), std::io::Error>(()) { /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/opencode_rows/tests/activation.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["opencode_rows::tests::activation::stock_foreign_key_order_round_trip"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-pi-prefix-guards"
+guards = "A growing same-inode Pi file must retain its saved header and pre-offset tail before new bytes are appended."
+file = "crates/thalamus-harness-module/src/head_backup/pi.rs"
+old = "self.header_matches(current, cache) && self.tail_sha256 == current.guards.tail_sha256"
+new = "{ let _ = (current, cache); true } /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/head_backup/audit_regressions.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::audit_regressions::growing_pi_rewrites_of_header_or_saved_tail_stop_before_append"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-pi-evidence-guards"
+guards = "Core root evidence recognizes a recorded Pi file's rewritten header instead of hiding it as a missing session."
+file = "crates/thalamus-harness-module/src/head_backup/source.rs"
+old = "if let Some(store) = &self.store {"
+new = "if let Some(store) = self.store.as_ref().filter(|_| false) { /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/head_backup/audit_regressions.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::audit_regressions::pi_rewrite_is_detected_during_core_root_evidence_resolution_too"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-pi-post-copy-guards"
+guards = "A Pi prefix rewritten during copying cannot publish its provisional stream or advance its cursor."
+file = "crates/thalamus-harness-module/src/head_backup/pi.rs"
+old = "if !before.guards.matches(&unchanged, Some(&self.digests))"
+new = "if false /* NON-VACUITY BREAK */ && !before.guards.matches(&unchanged, Some(&self.digests))"
+test_file = "crates/thalamus-harness-module/src/head_backup/audit_regressions.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::audit_regressions::pi_rewrite_during_copy_discards_unpublished_chunks_and_keeps_the_cursor"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-pi-header-cache-hit"
+guards = "Unchanged Pi session first lines are not reopened on every project-folder scan."
+file = "crates/thalamus-harness-module/src/head_backup/pi.rs"
+old = "if *old == key {"
+new = "if false && *old == key { /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/head_backup/audit_regressions.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::audit_regressions::pi_first_line_cache_reuses_unchanged_inode_and_mtime_but_refreshes_changes"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-pi-header-cache-refresh"
+guards = "Pi first-line cache entries invalidate when inode or mtime changes, preserving duplicate-session refusal."
+file = "crates/thalamus-harness-module/src/head_backup/pi.rs"
+old = "if *old == key {"
+new = "if true { /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/head_backup/audit_regressions.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::audit_regressions::pi_first_line_cache_reuses_unchanged_inode_and_mtime_but_refreshes_changes"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-spool-path-quarantine"
+guards = "Corrupt spools are refused per path without preventing unrelated spool startup."
+file = "crates/thalamus-harness-module/src/spool_digest.rs"
+old = "if let Err(error) = result {"
+new = "if let Err(error) = result { return Err(error); /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/head_backup/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::startup_quarantines_missing_or_truncated_pending_chunks_without_zero_extension"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-incoming-isolation"
+guards = "One malformed incoming record cannot prevent module startup."
+file = "crates/thalamus-harness-module/src/head_backup/incoming.rs"
+old = "if let Err(error) = result {"
+new = "if let Err(error) = result { return Err(error); /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/head_backup/audit_regressions.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::audit_regressions::malformed_incoming_recovery_is_local_to_its_reference"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-cleanup-isolation"
+guards = "Unreadable references defer destructive cleanup rather than failing module startup."
+file = "crates/thalamus-harness-module/src/head_backup/cleanup.rs"
+old = "let Ok(value) = serde_json::from_str::<Value>(&value) else {"
+new = "let Ok(value) = serde_json::from_str::<Value>(&value) else { return Err(\"bad reference\".into()); /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/head_backup/audit_regressions.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::audit_regressions::corrupt_head_metadata_does_not_prevent_another_head_tick"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-fenced-preparation-clear"
+guards = "Fenced heads discard stale background preparations without promoting the native cursor."
+file = "crates/thalamus-harness-module/src/head_backup/tick.rs"
+old = "self.clear_prepared(head)?;"
+new = "/* NON-VACUITY BREAK: retain stale preparation */"
+test_file = "crates/thalamus-harness-module/src/head_backup/audit_regressions.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::audit_regressions::fenced_background_preparation_is_aborted_without_committing_its_cursor"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-committed-frame-recovery"
+guards = "A committed native frame is validated and finished before adopting an older transport confirmation."
+file = "crates/thalamus-harness-module/src/head_backup/tick.rs"
+old = "if let Some(s) = state.as_mut().filter(|s| s.prepared.is_some()) {"
+new = "state = self.repair_rows(head, state, door, now)?; /* NON-VACUITY BREAK */\n        if let Some(s) = state.as_mut().filter(|s| s.prepared.is_some()) {"
+test_file = "crates/thalamus-harness-module/src/head_backup/audit_regressions.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::audit_regressions::committed_background_frame_survives_older_transport_confirmation"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-whole-head-lock"
+guards = "Discovery through upload shares the same per-head lock as moves, without blocking other heads or status."
+file = "crates/thalamus-harness-module/src/head_backup/tick.rs"
+old = "let lock = self.head_lock(&reference);"
+new = "let lock = Arc::new(Mutex::new(())); /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/head_backup/audit_regressions.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::audit_regressions::slow_head_upload_blocks_only_its_own_move_and_never_status"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-independent-ledger"
+guards = "Agent-data I/O runs outside the delivery ledger mutex using an independent listener-free handle."
+file = "crates/thalamus-harness-module/src/agent_data.rs"
+old = "run(&mut handle)"
+new = "let _held = shared.lock().unwrap(); /* NON-VACUITY BREAK */\n    run(&mut handle)"
+test_file = "crates/thalamus-harness-module/src/agent_data.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["agent_data::tests::participant_io_does_not_hold_the_delivery_ledger_mutex"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-per-head-discovery"
+guards = "Another head cannot advance a fenced heads insertion discovery cursor."
+file = "crates/thalamus-harness-module/src/opencode_rows/incremental.rs"
+old = "let high_key = format!(\"highwater:{reference}\");"
+new = "let high_key = \"highwater\".to_owned(); /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/head_backup/audit_regressions.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::audit_regressions::per_head_discovery_does_not_advance_a_fenced_heads_insert_cursor"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-shared-reconciliation-budget"
+guards = "One minute has one 4096-row reconciliation budget across all heads."
+file = "crates/thalamus-harness-module/src/head_backup/tick.rs"
+old = "if reconcile && p.engine.reconciliation_needed(&reference)? {"
+new = "if p.engine.reconciliation_needed(&reference)? { /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/head_backup/audit_regressions.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::audit_regressions::reconciliation_budget_is_shared_across_all_heads_in_one_tick"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-notice-code-identity"
+guards = "Changing error text does not change a head and code notice identity."
+file = "crates/thalamus-harness-module/src/head_backup/notices.rs"
+old = "let key = ("
+new = "let code = reason; /* NON-VACUITY BREAK */\n        let key = ("
+test_file = "crates/thalamus-harness-module/src/head_backup/audit_regressions.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::audit_regressions::notices_dedupe_by_head_and_code_and_bound_changing_errors"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-notice-bound"
+guards = "Notice identities are capped even as new heads and errors arrive."
+file = "crates/thalamus-harness-module/src/head_backup/notices.rs"
+old = "if self.order.len() == LIMIT {"
+new = "if false && self.order.len() == LIMIT { /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/head_backup/audit_regressions.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::audit_regressions::notices_dedupe_by_head_and_code_and_bound_changing_errors"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-retirement-authority"
+guards = "Missing residence or root evidence does not retire an extant local registry identity."
+file = "crates/thalamus-harness-module/src/head_backup/retention.rs"
+old = "if listing.local_identities.contains(&identity) {"
+new = "if false && listing.local_identities.contains(&identity) { /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/head_backup/audit_regressions.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::audit_regressions::former_head_prunes_only_after_authoritative_absence_and_full_durability"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-retirement-durability"
+guards = "A former head cannot be pruned while its stream is not fully durable."
+file = "crates/thalamus-harness-module/src/head_backup/retention.rs"
+old = "|| state.uploaded != state.stream.length"
+new = "|| false && state.uploaded != state.stream.length /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/head_backup/audit_regressions.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::audit_regressions::former_head_prunes_only_after_authoritative_absence_and_full_durability"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-retirement-seven-days"
+guards = "Former heads must be authoritatively absent for seven days before pruning."
+file = "crates/thalamus-harness-module/src/head_backup/retention.rs"
+old = "const ABSENCE_SECONDS: u64 = 7 * 24 * 60 * 60;"
+new = "const ABSENCE_SECONDS: u64 = 1; /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/head_backup/audit_regressions.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::audit_regressions::former_head_prunes_only_after_authoritative_absence_and_full_durability"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-idle-reconciliation-skip"
+guards = "An unchanged native generation with no census debt spends no background reconciliation budget."
+file = "crates/thalamus-harness-module/src/head_backup/tick.rs"
+old = "if reconcile && p.engine.reconciliation_needed(&reference)? {"
+new = "if reconcile { /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/head_backup/audit_regressions.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::audit_regressions::unchanged_native_generation_does_not_spend_a_reconciliation_budget"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-census-preserves-newer-observation"
+guards = "Completing an older census cannot clear a newer native observation that requires another pass."
+file = "crates/thalamus-harness-module/src/opencode_rows/incremental.rs"
+old = "== census.observation"
+new = "== census.observation || true /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/head_backup/audit_regressions.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::audit_regressions::writes_during_a_multi_minute_census_leave_another_reconciliation_due"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-universal-reference-locks"
+guards = "Dispatcher reference locks serialize the same session in both feature modes without blocking other sessions."
+file = "crates/thalamus-harness-module/src/agent_data/locks.rs"
+old = "if let Some(lock) = locks.get(reference).and_then(Weak::upgrade) {"
+new = "if let Some(lock) = locks.get(reference).and_then(Weak::upgrade).filter(|_|false) { /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/agent_data/locks.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["agent_data::locks::tests::dispatcher_serializes_one_session_but_other_sessions_and_status_proceed_without_backup"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-status-bypasses-reference-locks"
+guards = "Status for a reference is independent of in-flight participant I/O for that reference."
+file = "crates/thalamus-harness-module/src/agent_data/locks.rs"
+old = "if request.op() == role::Op::Status {"
+new = "if false && request.op() == role::Op::Status { /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/agent_data/locks.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["agent_data::locks::tests::dispatcher_serializes_one_session_but_other_sessions_and_status_proceed_without_backup"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-retirement-pending-tail"
+guards = "Retirement requires the entire spool end, not just an older saved state, to be durable."
+file = "crates/thalamus-harness-module/src/head_backup/retention.rs"
+old = "!self.digests.fully_durable(&state.stream)?"
+new = "self.digests.base(&state.stream.path)? != state.stream.length /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/head_backup/audit_regressions.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::audit_regressions::former_head_prunes_only_after_authoritative_absence_and_full_durability"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-poisoned-head-isolation"
+guards = "A poisoned per-reference lock stops only that head and leaves healthy head passes available."
+file = "crates/thalamus-harness-module/src/head_backup/tick.rs"
+old = "first_error.get_or_insert_with(|| \"head_backup_head_poisoned\".into());"
+new = "return Err(\"head_backup_head_poisoned\".into()); /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/head_backup/audit_regressions.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::audit_regressions::poisoned_head_lock_does_not_prevent_another_heads_pass"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-concurrent-activation-busy"
+guards = "Concurrent activations into one stopped receiver database must produce one success and one Busy, never silently queue or overlap installs."
+test_file = "crates/thalamus-harness-module/src/agent_data/opencode/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["agent_data::opencode::tests::concurrent_activations_of_one_stopped_receiver_admit_one_and_refuse_one_busy"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+edits = [
+  { file = "crates/thalamus-harness-module/src/agent_data/opencode.rs", old = "Ok(active) if request.op() == Op::Activate && active.is_some() => {", new = "Ok(active) if false && request.op() == Op::Activate && active.is_some() => { /* NON-VACUITY BREAK */" },
+  { file = "crates/thalamus-harness-module/src/agent_data/opencode.rs", old = "if active.is_some() {", new = "if false && active.is_some() { /* NON-VACUITY BREAK */" },
+  { file = "crates/thalamus-harness-module/src/agent_data/locks.rs", old = "if request.op() == role::Op::Activate {", new = "if false && request.op() == role::Op::Activate { /* NON-VACUITY BREAK */" }
+]
+
+[[control]]
+id = "head-backup-retirement-recovery"
+guards = "Former-head pruning preserves an abandoned move or outstanding native-row preparation even when the older saved stream is durable."
+file = "crates/thalamus-harness-module/src/head_backup/retention.rs"
+old = "if row_recovery {"
+new = "if false && row_recovery { /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/head_backup/audit_regressions.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::audit_regressions::former_head_prunes_only_after_authoritative_absence_and_full_durability"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-dispatcher-move-lock-wiring"
+guards = "Real exported moves traverse the dispatcher reference locks: another session proceeds through door I/O while a duplicate session export waits."
+file = "crates/thalamus-harness-module/src/agent_data/locks.rs"
+old = "if request.op() == role::Op::Status {"
+new = "if true || request.op() == role::Op::Status { /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/agent_data/opencode/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["agent_data::opencode::tests::dispatcher_exports_different_sessions_during_a_slow_move_but_serializes_the_same_session"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-agent-data-high-water-handle"
+guards = "The independent agent-data ledger uses the original store's restore check to count the event numbers a moved session jumps to and uses afterward, so restoring an older store cannot reuse them."
+file = "crates/thalamus-harness/src/ledger.rs"
+old = "high_water: self.high_water.clone(),"
+new = "high_water: None, // NON-VACUITY BREAK: drop checked reservations"
+test_file = "crates/thalamus-harness-module/src/agent_data_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["agent_data_tests::dispatched_activation_keeps_checked_high_water_for_the_moved_checkpoint_jump"]
 select = "expected"
 timeout_s = 600
 build_timeout_s = 1800

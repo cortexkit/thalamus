@@ -81,7 +81,7 @@ impl Engine {
     /// unavailable does an unfinished turn conservatively count as busy; without
     /// one the result is unknown. These observations cannot exclude a new prompt.
     pub async fn busy(&self, reference: &str) -> Result<BusyResult> {
-        let snapshot = Snapshot::open(&self.config)?;
+        let snapshot = Snapshot::open_short(&self.config)?;
         let root = snapshot.lookup(reference)?.ok_or("unknown_ref")?;
         let crash_open = snapshot.crash_open(&root)?;
         let url = format!(

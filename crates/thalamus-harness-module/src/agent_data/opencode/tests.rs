@@ -49,13 +49,17 @@ impl Server {
                 if buffer.starts_with(b"PATCH ") {
                     let end = buffer.windows(4).position(|b| b == b"\r\n\r\n").unwrap();
                     let body: Value = serde_json::from_slice(&buffer[end + 4..]).unwrap();
-                    Connection::open(&database)
-                        .unwrap()
-                        .execute(
-                            "UPDATE session SET time_archived=?1 WHERE id='ses_root'",
-                            [body["time"]["archived"].as_i64().unwrap()],
-                        )
-                        .unwrap();
+                    let conn = Connection::open(&database).unwrap();
+                    conn.set_db_config(
+                        rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+                        true,
+                    )
+                    .unwrap();
+                    conn.execute(
+                        "UPDATE session SET time_archived=?1 WHERE id='ses_root'",
+                        [body["time"]["archived"].as_i64().unwrap()],
+                    )
+                    .unwrap();
                 }
                 let _=socket.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}").await;
             }
@@ -81,6 +85,12 @@ impl Fixture {
         let directory = tempfile::tempdir().unwrap();
         let database = directory.path().join("opencode.db");
         let db = Connection::open(&database).unwrap();
+        db.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+            true,
+        )
+        .unwrap();
+        db.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
         db.execute_batch(include_str!("../../opencode_rows/tests/schema.sql"))
             .unwrap();
         db.execute_batch("CREATE TABLE project(id TEXT PRIMARY KEY); INSERT INTO project VALUES ('proj'); PRAGMA foreign_keys=ON;").unwrap();
@@ -166,7 +176,10 @@ impl Fixture {
                 }),
                 &bytes,
                 door.as_ref(),
-                Some(&participant),
+                Some(&crate::agent_data::Participant {
+                    opencode: Some(participant),
+                    backup: None,
+                }),
             )
         })
         .await
@@ -537,13 +550,11 @@ async fn status_reports_activation_without_waiting_and_clears_after_success_or_f
             status.message,
             "activation in progress: don't start OpenCode on this database until it finishes"
         );
-        let unrelated = unrelated
-            .expect("other cuts must not wait for activation")
-            .unwrap_err();
-        assert_eq!(unrelated.code, RefusalCode::Unavailable);
         assert_eq!(
-            unrelated.message,
-            "ledger operation in progress; retry status"
+            unrelated
+                .expect("other cuts must not wait for activation")
+                .unwrap()["step"],
+            "none"
         );
         assert_eq!(
             target.call(Op::Status, CUT, door.clone()).await.unwrap()["step"],
@@ -631,5 +642,186 @@ async fn enabling_rows_refuses_an_existing_ledger_only_stream_before_appending()
         source.call(Op::Status, NEXT, door).await.unwrap()["step"],
         "none"
     );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn concurrent_activations_of_one_stopped_receiver_admit_one_and_refuse_one_busy() {
+    let mut source = Fixture::new(true);
+    let target = Fixture::new(false);
+    let server = Server::new(source.config.database.clone()).await;
+    source.use_server(&server.url);
+    let fake = Arc::new(FakeDoor::default());
+    let door: Arc<dyn Door + Send + Sync> = Arc::new(EngramDoor::new(fake.client()));
+    source.call(Op::Prepare, CUT, door.clone()).await.unwrap();
+    source.call(Op::Export, CUT, door.clone()).await.unwrap();
+    fake.publish(CUT);
+    target.call(Op::Diverged, CUT, door.clone()).await.unwrap();
+    target.call(Op::Import, CUT, door.clone()).await.unwrap();
+    let (started, waiting) = tokio::sync::oneshot::channel();
+    let (resume, paused) = std::sync::mpsc::channel();
+    *target.participant.activation_hook.lock().unwrap() = Some(Box::new(move || {
+        started.send(()).unwrap();
+        paused
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+    }));
+    let second = async {
+        waiting.await.unwrap();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            target.call(Op::Activate, CUT, door.clone()),
+        )
+        .await;
+        resume.send(()).unwrap();
+        result
+    };
+    let (first, second) = tokio::join!(target.call(Op::Activate, CUT, door.clone()), second);
+    first.unwrap();
+    assert_eq!(
+        second
+            .expect("concurrent activation waited instead of refusing busy")
+            .unwrap_err()
+            .code,
+        RefusalCode::Busy
+    );
+    assert_eq!(
+        source.rows(),
+        target.rows(),
+        "concurrent activation left a partial receiver install"
+    );
+    assert_eq!(
+        target.call(Op::Status, CUT, door).await.unwrap()["step"],
+        "activated"
+    );
+    server.stop().await;
+}
+
+struct BlockFirstAdmission {
+    inner: crate::engram_door::tests::FakeClient,
+    entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+impl crate::engram_door::Client for BlockFirstAdmission {
+    fn call(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> std::result::Result<Value, crate::engram_door::DoorError> {
+        if method == "session.admit" {
+            if let Some(entered) = self.entered.lock().unwrap().take() {
+                entered.send(()).unwrap();
+                self.release
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(15))
+                    .unwrap();
+            }
+        }
+        crate::engram_door::Client::call(&self.inner, method, params)
+    }
+}
+fn export_through_dispatcher(
+    source: &Fixture,
+    reference: &Ref,
+    cut: &str,
+    door: &dyn Door,
+) -> std::result::Result<Value, ErrorBody> {
+    let bytes = serde_json::to_vec(
+        &json!({"method":"agent_data.export","params":{"cutId":cut,"refs":[reference]}}),
+    )
+    .unwrap();
+    crate::agent_data::dispatch_with_participant(
+        Some(&source.ledger),
+        Some(&Principal::Reserved {
+            module_id: "entorhinal".into(),
+        }),
+        &bytes,
+        door,
+        Some(&crate::agent_data::Participant {
+            opencode: Some(source.participant.clone()),
+            backup: None,
+        }),
+    )
+}
+#[tokio::test]
+async fn dispatcher_exports_different_sessions_during_a_slow_move_but_serializes_the_same_session()
+{
+    let mut source = Fixture::new(true);
+    let server = Server::new(source.config.database.clone()).await;
+    source.use_server(&server.url);
+    Connection::open(&source.config.database).unwrap().execute_batch("INSERT INTO session(id,project_id,parent_id,slug,directory,title,version,time_created,time_updated) VALUES ('ses_other','proj',NULL,'other','/same/./repo','other title','1.18.35',1,1); INSERT INTO message VALUES ('msg_other','ses_other',1,1,'{}');").unwrap();
+    let fake = Arc::new(FakeDoor::default());
+    let plain: Arc<dyn Door + Send + Sync> = Arc::new(EngramDoor::new(fake.client()));
+    let a = source.reference.clone();
+    source.call(Op::Prepare, CUT, plain.clone()).await.unwrap();
+    source.reference = Ref::new(
+        "opencode-session",
+        reference_for(&Root {
+            id: "ses_other".into(),
+            directory: "/same/./repo".into(),
+        }),
+    );
+    source.call(Op::Prepare, NEXT, plain.clone()).await.unwrap();
+    let b = source.reference.clone();
+    source.reference = a.clone();
+    let (entered, waiting) = std::sync::mpsc::channel();
+    let (release, paused) = std::sync::mpsc::channel();
+    let slow = EngramDoor::new(BlockFirstAdmission {
+        inner: fake.client(),
+        entered: Mutex::new(Some(entered)),
+        release: Mutex::new(paused),
+    });
+    tokio::task::spawn_blocking(move || {
+        let runtime = tokio::runtime::Handle::current();
+        std::thread::scope(|scope| {
+            let source_ref = &source;
+            let a_ref = &a;
+            let b_ref = &b;
+            let slow_ref = &slow;
+            let runtime_ref = &runtime;
+            let first = scope.spawn(move || {
+                let _enter = runtime_ref.enter();
+                export_through_dispatcher(source_ref, a_ref, CUT, slow_ref)
+            });
+            waiting
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            let (same_tx, same_rx) = std::sync::mpsc::channel();
+            let plain_ref = plain.as_ref();
+            let same = scope.spawn(move || {
+                let _enter = runtime_ref.enter();
+                let result = export_through_dispatcher(source_ref, a_ref, CUT, plain_ref);
+                same_tx.send(()).unwrap();
+                result
+            });
+            let (other_tx, other_rx) = std::sync::mpsc::channel();
+            let other = scope.spawn(move || {
+                let _enter = runtime_ref.enter();
+                let result = export_through_dispatcher(source_ref, b_ref, NEXT, plain_ref);
+                other_tx.send(()).unwrap();
+                result
+            });
+            let other_proceeded = other_rx.recv_timeout(std::time::Duration::from_secs(3));
+            let same_waited = same_rx.recv_timeout(std::time::Duration::from_millis(100));
+            release.send(()).unwrap();
+            let first = first.join().unwrap();
+            let same = same.join().unwrap();
+            let other = other.join().unwrap();
+            assert!(
+                other_proceeded.is_ok(),
+                "different-session move waited behind an unrelated door upload"
+            );
+            assert!(
+                matches!(same_waited, Err(std::sync::mpsc::RecvTimeoutError::Timeout)),
+                "same-session Export crossed its in-flight upload"
+            );
+            first.unwrap();
+            same.unwrap();
+            other.unwrap();
+        });
+    })
+    .await
+    .unwrap();
     server.stop().await;
 }

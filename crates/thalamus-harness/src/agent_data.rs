@@ -151,9 +151,33 @@ pub mod allocation_probe;
 
 /// An in-process adapter interface, not the session-door JSON protocol. Adapters
 /// must verify Engram durably holds the recorded baseline during cover, admit the source bytes,
-/// and read exactly the bytes selected by Entorhinal's sealed cut. Local staging
-/// alone proves none of those network facts.
+/// and read exactly the bytes selected by Entorhinal's sealed cut. Current-prefix
+/// reads recover a missing transport baseline; they never seal a cut or activate
+/// native storage. Local staging alone proves none of those network facts.
 pub trait Door {
+    /// The head-selection layer marks references that may use continuous
+    /// backup's incremental reader. Other explicit moves keep their snapshot path.
+    fn continuous_head(&self, _reference: &Ref) -> bool {
+        false
+    }
+    fn validate_source(
+        &self,
+        session_ref: &str,
+        stream: &str,
+        source: &dyn CutSource,
+    ) -> std::result::Result<(), ErrorBody> {
+        self.cover_source(session_ref, stream, source)
+    }
+    fn current_len(&self, _session_ref: &str) -> std::result::Result<u64, ErrorBody> {
+        Err(unavailable("current session-door offset is not wired"))
+    }
+    fn read_current_to(
+        &self,
+        _session_ref: &str,
+        _sink: &mut dyn std::io::Write,
+    ) -> std::result::Result<CutRange, ErrorBody> {
+        Err(unavailable("current session-door reading is not wired"))
+    }
     fn cover_source(
         &self,
         _session_ref: &str,

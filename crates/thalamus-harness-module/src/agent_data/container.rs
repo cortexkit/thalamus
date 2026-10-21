@@ -8,7 +8,6 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
     path::Path,
 };
-use thalamus_harness::agent_data::DigestWriter;
 
 type Result<T> = crate::opencode_rows::Result<T>;
 const MAGIC: &[u8; 8] = b"OCMOVE\0\x01";
@@ -29,16 +28,26 @@ pub(super) fn append(
     prepared: &Prepared,
     ledger: Vec<u8>,
 ) -> Result<Segment> {
-    let path = engine.scratch("stream");
-    let mut writer = DigestWriter::new(File::create_new(&path)?);
-    if let Some(previous) = previous {
-        let mut input = previous.reader()?.take(previous.length);
-        if std::io::copy(&mut input, &mut writer)? != previous.length {
-            return Err("short stream baseline".into());
-        }
-    } else {
-        writer.write_all(MAGIC)?;
-    }
+    append_spooled(engine, previous, prepared, ledger)
+}
+
+pub(crate) fn append_spooled(
+    engine: &Engine,
+    previous: Option<&Segment>,
+    prepared: &Prepared,
+    ledger: Vec<u8>,
+) -> Result<Segment> {
+    append_spooled_bounded(engine, previous, prepared, ledger, u64::MAX)
+}
+
+pub(crate) fn append_spooled_bounded(
+    engine: &Engine,
+    previous: Option<&Segment>,
+    prepared: &Prepared,
+    ledger: Vec<u8>,
+    limit: u64,
+) -> Result<Segment> {
+    let path = previous.map_or_else(|| engine.scratch("suffix"), |s| s.path.clone());
     let header = serde_json::to_vec(&Header {
         cut: prepared.cut.clone(),
         length: prepared.segment.length,
@@ -48,25 +57,33 @@ pub(super) fn append(
     if header.len() as u64 > HEADER_CAP {
         return Err("ledger metadata exceeds working frame".into());
     }
+    let size = prepared
+        .segment
+        .length
+        .saturating_add(header.len() as u64 + 8)
+        .saturating_add(if previous.is_none() {
+            MAGIC.len() as u64
+        } else {
+            0
+        });
+    if size > limit {
+        return Err("head_backup_backpressure".into());
+    }
+    let mut writer = engine
+        .digests
+        .writer_for(&path, previous, &prepared.cut.reference)?;
+    if previous.is_none() {
+        writer.write_all(MAGIC)?;
+    }
     writer.write_all(&(header.len() as u64).to_be_bytes())?;
     writer.write_all(&header)?;
-    let copied = std::io::copy(&mut prepared.segment.reader()?, &mut writer)?;
-    if copied != prepared.segment.length {
+    if std::io::copy(&mut prepared.segment.reader()?, &mut writer)? != prepared.segment.length {
         return Err("segment changed".into());
     }
-    writer.flush()?;
-    let (file, sha256) = writer.finish();
-    file.sync_all()?;
-    let length = file.metadata()?.len();
-    File::open(path.parent().ok_or("missing stream directory")?)?.sync_all()?;
-    Ok(Segment {
-        path,
-        length,
-        sha256,
-    })
+    writer.finish()
 }
 
-pub(super) fn fold(
+pub(crate) fn fold(
     engine: &Engine,
     stream: &Segment,
     reference: &str,

@@ -236,19 +236,22 @@ pub(crate) fn configure_opencode(
 type RuntimeConfig = (
     Result<crate::opencode::Config, Error>,
     Option<crate::opencode_rows::Config>,
+    Option<crate::head_backup::Config>,
 );
 
 fn runtime_config() -> Result<RuntimeConfig, Error> {
     let Some(path) = std::env::var_os("THALAMUS_HARNESS_CONFIG") else {
-        return Ok((crate::opencode::Config::from_env(), None));
+        return Ok((crate::opencode::Config::from_env(), None, None));
     };
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
-        Err(_) => return Ok((crate::opencode::Config::from_env(), None)),
+        Err(_) => return Ok((crate::opencode::Config::from_env(), None, None)),
     };
     match serde_json::from_slice::<serde_json::Value>(&bytes) {
-        Ok(value) if value.get("opencode_rows").is_some() => parse_runtime_config(&bytes),
-        _ => Ok((crate::opencode::Config::from_env(), None)),
+        Ok(value) if value.get("opencode_rows").is_some() || value.get("head_backup").is_some() => {
+            parse_runtime_config(&bytes)
+        }
+        _ => Ok((crate::opencode::Config::from_env(), None, None)),
     }
 }
 
@@ -261,7 +264,16 @@ pub(crate) fn parse_runtime_config(bytes: &[u8]) -> Result<RuntimeConfig, Error>
     // Manager::new_with_store still validates executable/plugin paths and host
     // feature combinations. Only the rows block is removed before decoding the
     // launch settings; their other unknown keys continue to refuse.
-    Ok((serde_json::from_value(value).map_err(Error::from), rows))
+    let backup = value
+        .as_object_mut()
+        .and_then(|v| v.remove("head_backup"))
+        .map(serde_json::from_value)
+        .transpose()?;
+    Ok((
+        serde_json::from_value(value).map_err(Error::from),
+        rows,
+        backup,
+    ))
 }
 
 pub async fn run(connection_file_path: PathBuf) -> Result<(), Error> {
@@ -303,6 +315,12 @@ async fn run_inner(
     })?;
     let health = Arc::new(Health::default());
     health.connected(true);
+    // HELLO_ACK supplies the local machine name, not peer authentication.
+    // Without it we cannot identify local heads, so backup remains unavailable.
+    let machine_id = ack
+        .machine_id
+        .as_deref()
+        .and_then(|id| subc_protocol::MachineId::parse(id).ok());
     let boot = tokio::task::spawn_blocking(move || open_ledger(&ack)).await?;
     let (ledger, manager, door, participant, runner) = match boot {
         Ok((store, ledger, root)) => {
@@ -327,14 +345,38 @@ async fn run_inner(
                     nonce.as_ref(),
                 )),
             );
-            let (config, rows) = runtime_config()?;
+            let (config, rows, backup) = runtime_config()?;
             let opencode1 = config
                 .as_ref()
                 .ok()
                 .filter(|c| !c.executable.as_os_str().is_empty())
                 .map(|c| c.native_tools.clone());
+            let head_source = backup.as_ref().filter(|c| c.enabled).map(|config| {
+                use crate::head_backup::source::{
+                    CoreHeads, LiveQueries, NativeEvidence, RegistryRoots,
+                };
+                let queries = Arc::new(LiveQueries::new(
+                    connection_file_path.clone(),
+                    root.clone(),
+                    nonce.as_ref(),
+                ));
+                let evidence = NativeEvidence {
+                    store: Some(store.clone()),
+                    opencode: rows.clone(),
+                    pi_sessions: config.pi_sessions.clone(),
+                };
+                Arc::new(CoreHeads::new(
+                    queries.clone(),
+                    RegistryRoots::new(queries, evidence),
+                    machine_id.clone(),
+                )) as Arc<dyn crate::head_backup::HeadSource>
+            });
             let participant =
-                crate::agent_data::Participant::open(store.clone(), rows)?.map(Arc::new);
+                crate::agent_data::Participant::open_configured(store.clone(), rows, backup)?
+                    .map(Arc::new);
+            if let (Some(participant), Some(source)) = (&participant, head_source) {
+                participant.set_head_source(source);
+            }
             let manager = configure_opencode(
                 config,
                 root.clone(),
@@ -393,6 +435,17 @@ async fn run_inner(
         }
     };
     let watcher = runner.as_ref().map(|runner| runner.spawn_watcher());
+    let backup_watcher = match participant
+        .as_ref()
+        .map(|participant| participant.spawn_backup(door.clone()))
+        .transpose()
+    {
+        Ok(watcher) => watcher.flatten(),
+        Err(error) => {
+            tracing::warn!(target: "head_backup", reason = "head_backup_priority_failed", error = %error, "head backup worker disabled");
+            None
+        }
+    };
     let (mut reader, mut writer) = tokio::io::split(stream);
     let (tx, mut rx) = mpsc::channel::<Frame>(QUEUE_CAPACITY);
     let mut writer_task = tokio::spawn(async move {
@@ -405,6 +458,9 @@ async fn run_inner(
         result = serve_with_participant(&mut reader, &tx, ledger.clone(), health.clone(), manager.clone(), door, participant, runner) => result,
         result = &mut writer_task => match result { Ok(Ok(())) => Ok(()), Ok(Err(e)) => Err(e), Err(e) => Err(e.into()) },
     };
+    if let Some(watcher) = backup_watcher {
+        watcher.shutdown().await;
+    }
     if let Some(watcher) = watcher {
         watcher.abort();
     }

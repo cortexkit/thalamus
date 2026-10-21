@@ -254,6 +254,23 @@ pub struct Ledger {
     high_water: Option<Arc<thalamus_high_water::HighWater>>,
 }
 impl Ledger {
+    /// Identify the shared store for the dispatcher's per-reference lock domain.
+    pub fn agent_data_store(&self) -> &Arc<SqliteStore> {
+        &self.store
+    }
+    /// Agent-data operations do not publish delivery receipts. Give them an
+    /// independent handle so native/door I/O never holds the delivery mutex;
+    /// receipt listeners remain ordered on the original handle. Checked
+    /// reservations stay shared so event numbers for a session moved from
+    /// another machine are still counted on the original store's clock.
+    pub fn agent_data_handle(&self) -> Self {
+        Self {
+            store: self.store.clone(),
+            default_hold_limit: self.default_hold_limit,
+            listener: None,
+            high_water: self.high_water.clone(),
+        }
+    }
     /// Attach to the caller's store and record migration versions in `cortexkit_schema_version`,
     /// where deployment checks can detect schemas an older rollback build cannot open.
     pub fn open(store: Arc<SqliteStore>, default_hold_limit: HoldLimit) -> Result<Self> {

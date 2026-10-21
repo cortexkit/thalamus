@@ -1,5 +1,6 @@
 //! Host-independent harness contracts. No adapter, daemon, or process is wired here;
 //! `process_identity` reads and signals processes a host has already launched.
+pub mod background;
 pub mod contract;
 pub mod high_water;
 pub mod ledger;

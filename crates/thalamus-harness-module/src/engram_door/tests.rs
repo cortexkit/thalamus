@@ -29,6 +29,19 @@ pub(crate) struct FakeClient {
     pub(crate) principal: String,
 }
 impl FakeDoor {
+    pub(crate) fn reset_stream(&self, reference: &str) {
+        let mut state = self.state.lock().unwrap();
+        state.streams.remove(&(reference.into(), STREAM.into()));
+        state.cloud.remove(&(reference.into(), STREAM.into()));
+    }
+    pub(crate) fn damage_stream_prefix(&self, reference: &str) {
+        self.state
+            .lock()
+            .unwrap()
+            .streams
+            .get_mut(&(reference.into(), STREAM.into()))
+            .unwrap()[0] ^= 1;
+    }
     pub(crate) fn handoff_complete(&self) {
         self.state.lock().unwrap().cuts.clear();
     }

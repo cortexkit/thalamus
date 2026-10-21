@@ -18,6 +18,11 @@ impl Fixture {
         let directory = tempfile::tempdir().unwrap();
         let database = directory.path().join("opencode.db");
         let conn = Connection::open(&database).unwrap();
+        conn.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+            true,
+        )
+        .unwrap();
         conn.execute_batch(
             "PRAGMA foreign_keys=OFF; PRAGMA journal_mode=WAL; PRAGMA cache_size=-2048;",
         )
@@ -79,6 +84,11 @@ impl Fixture {
     }
     fn database(&self) -> Connection {
         let conn = Connection::open(&self.config.database).unwrap();
+        conn.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+            true,
+        )
+        .unwrap();
         // Project is intentionally absent: exports must not depend on that table.
         conn.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
         conn
