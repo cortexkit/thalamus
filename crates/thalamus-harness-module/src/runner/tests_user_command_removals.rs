@@ -57,8 +57,8 @@ fn commands(store: &cortexkit_store::SqliteStore, key: &str) -> i64 {
 }
 
 /// What a copy of the store holds of session `key` once it has been opened or placed:
-/// its command records, its transcript entries, and whether its record still carries
-/// the launch configuration expiry strips.
+/// its command records, its transcript entries, and whether the session is still live
+/// (`expired_at` is null; expiry sets it when it strips the launch configuration).
 fn held(path: &Path, key: &str) -> (i64, i64, bool) {
     let conn = rusqlite::Connection::open(path).unwrap();
     let record: String = conn
