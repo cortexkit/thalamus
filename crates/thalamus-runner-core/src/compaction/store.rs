@@ -31,7 +31,84 @@ CREATE TABLE runner_compaction_lineage(session TEXT NOT NULL, lineage TEXT NOT N
 CREATE TABLE runner_compaction_event(id INTEGER PRIMARY KEY, session TEXT NOT NULL, tokens TEXT NOT NULL, UNIQUE(session,tokens));
 CREATE INDEX runner_compaction_event_session ON runner_compaction_event(session,id);
 CREATE TABLE runner_compaction_notice(session TEXT NOT NULL, seq TEXT NOT NULL, headers TEXT NOT NULL, PRIMARY KEY(session,seq));
+"}, Migration {version:2, statements:"
+CREATE TABLE runner_compaction_part_map(session TEXT PRIMARY KEY, old_lineage TEXT NOT NULL, lineage TEXT NOT NULL, mapping TEXT NOT NULL);
 "}];
+
+/// A retained part's old and replacement addresses. The harness verifies the
+/// complete part bytes and provider state before including it in this mapping.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct RetainedPart {
+    pub mid: String,
+    pub old_part: String,
+    pub new_part: String,
+}
+
+/// Transfer only retained choices and strips inside the runner's replacement
+/// transaction. Read the old rows before deleting them so shifted indexes cannot
+/// overwrite each other. The mapping is durable with the replacement history.
+pub fn transfer_part_state(
+    conn: &Connection,
+    session: &str,
+    old_lineage: &str,
+    lineage: &str,
+    retained: &[RetainedPart],
+) -> rusqlite::Result<()> {
+    let mapping = serde_json::to_string(retained).map_err(sql_json)?;
+    for (table, extra) in [
+        ("runner_compaction_decision", ",tagged"),
+        ("runner_compaction_strip", ""),
+    ] {
+        let mut query = conn.prepare(&format!(
+            "SELECT mid,part{extra} FROM {table} WHERE session=?1"
+        ))?;
+        let mut rows = query.query([session])?;
+        let mut moved = Vec::new();
+        while let Some(row) = rows.next()? {
+            let mid: String = row.get(0)?;
+            let part: String = row.get(1)?;
+            if let Some(target) = retained.iter().find(|p| p.mid == mid && p.old_part == part) {
+                moved.push((
+                    mid,
+                    target.new_part.clone(),
+                    if extra.is_empty() { false } else { row.get(2)? },
+                ));
+            }
+        }
+        drop(rows);
+        drop(query);
+        conn.execute(&format!("DELETE FROM {table} WHERE session=?1"), [session])?;
+        for (mid, part, tagged) in moved {
+            if extra.is_empty() {
+                conn.execute(
+                    &format!("INSERT INTO {table} VALUES (?1,?2,?3)"),
+                    params![session, mid, part],
+                )?;
+            } else {
+                conn.execute(
+                    &format!("INSERT INTO {table} VALUES (?1,?2,?3,?4)"),
+                    params![session, mid, part, tagged],
+                )?;
+            }
+        }
+    }
+    conn.execute("INSERT INTO runner_compaction_part_map VALUES (?1,?2,?3,?4) ON CONFLICT(session) DO UPDATE SET old_lineage=excluded.old_lineage,lineage=excluded.lineage,mapping=excluded.mapping", params![session,old_lineage,lineage,mapping])?;
+    Ok(())
+}
+
+fn check_part_lineage(conn: &Connection, session: &str, lineage: &str) -> rusqlite::Result<()> {
+    let current: Option<String> = conn
+        .query_row(
+            "SELECT lineage FROM runner_compaction_part_map WHERE session=?1",
+            [session],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if current.is_some_and(|current| current != lineage) {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    Ok(())
+}
 #[derive(Debug)]
 pub enum Error {
     Store(StoreError),
@@ -304,6 +381,38 @@ fn fetch_tags(
     Ok(tags)
 }
 impl Engine {
+    fn refresh_part_state(&self, cache: &mut Cache, lineage: &str) -> Result<(), Error> {
+        if cache.lineage.as_deref() == Some(lineage) {
+            return Ok(());
+        }
+        let (decisions, strips) = self.store.with_read(|conn| {
+            let mut decisions = Decisions::default();
+            let mut query = conn.prepare(
+                "SELECT mid,part,tagged FROM runner_compaction_decision WHERE session=?1",
+            )?;
+            let mut rows = query.query([&self.session])?;
+            while let Some(row) = rows.next()? {
+                decisions
+                    .entry(row.get(0)?)
+                    .or_default()
+                    .insert(row.get(1)?, row.get(2)?);
+            }
+            let mut strips = HashSet::new();
+            let mut query =
+                conn.prepare("SELECT mid,part FROM runner_compaction_strip WHERE session=?1")?;
+            let mut rows = query.query([&self.session])?;
+            while let Some(row) = rows.next()? {
+                strips.insert((row.get(0)?, row.get(1)?));
+            }
+            Ok((decisions, strips))
+        })?;
+        // Replacement committed before this lineage can be read. Only now discard
+        // cached positional identities and load the transferred durable state.
+        cache.decisions = decisions;
+        cache.strips = strips;
+        cache.tag_edits.clear();
+        Ok(())
+    }
     pub fn applied_view(&self) -> Option<Arc<CompactionView>> {
         self.cache.lock().unwrap().applied.clone()
     }
@@ -507,6 +616,7 @@ impl Engine {
         base: Plan,
     ) -> Result<Plan, Error> {
         let mut cache = self.cache.lock().unwrap();
+        self.refresh_part_state(&mut cache, input.lineage)?;
         if cache.scalar.applied.is_some() {
             return Err(Error::Invalid(
                 "use the applied view at this boundary".into(),
@@ -559,6 +669,7 @@ impl Engine {
         let mut scalar = cache.scalar.clone();
         scalar.provider = Some(input.provider.into());
         self.store.with_conn_fenced(|conn| {
+            check_part_lineage(conn, &self.session, input.lineage)?;
             if provider_change {
                 conn.execute(
                     "DELETE FROM runner_compaction_decision WHERE session=?1",
@@ -588,6 +699,7 @@ impl Engine {
     /// write cannot expose a plan or first-render decision that a restart would lose.
     pub fn step(&self, input: Step<'_, impl Harness>) -> Result<Boundary, Error> {
         let mut cache = self.cache.lock().unwrap();
+        self.refresh_part_state(&mut cache, input.lineage)?;
         let mut scalar = cache.scalar.clone();
         #[cfg(test)]
         let start = std::time::Instant::now();
@@ -805,6 +917,7 @@ impl Engine {
         #[cfg(test)]
         let render_ms = start.elapsed().as_secs_f64() * 1000.;
         self.store.with_conn_fenced(|conn| {
+            check_part_lineage(conn, &self.session, input.lineage)?;
             if (invalid || applying) && marker_pending(conn,&self.session)? {return Ok(Err(Error::Invalid("publish pending marker notice before changing its view".into())));}
             if invalid {let view=cache.applied.as_ref().unwrap();if view.lineage_id==input.lineage {discard(conn,&self.session,&mut scalar,view.view_version,input.revert_below)?;}conn.execute("DELETE FROM runner_compaction_applied WHERE session=?1",[&self.session])?;}
             if let Some(version)=pending_discard {discard(conn,&self.session,&mut scalar,version,input.revert_below)?;}
@@ -872,6 +985,7 @@ impl Engine {
                 "runner_compaction_pending",
                 "runner_compaction_decision",
                 "runner_compaction_strip",
+                "runner_compaction_part_map",
                 "runner_compaction_lineage",
                 "runner_compaction_event",
                 "runner_compaction_notice",

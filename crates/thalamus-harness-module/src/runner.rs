@@ -11,6 +11,7 @@
 //! What it declares is exactly what [`describe`] lists. A request for anything else is
 //! refused with the contract's own code, and a refusal writes nothing.
 pub(crate) mod compaction;
+mod part_identity;
 // Test-only crash points for the conformance kit; see the module's doc.
 #[cfg(feature = "runner-crash-hooks")]
 pub(crate) mod crash_hook;

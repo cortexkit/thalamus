@@ -1542,3 +1542,6 @@ async fn an_outcome_recorded_just_before_a_restart_is_picked_up_by_the_next_runn
 
 #[path = "tests_readiness.rs"]
 mod readiness;
+
+#[path = "tests_part_identity.rs"]
+mod part_identity;

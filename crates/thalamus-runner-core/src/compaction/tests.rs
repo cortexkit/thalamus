@@ -877,19 +877,13 @@ fn schema_ahead_refuses_without_changing_the_store() {
     let dir = scratch();
     let db = open(dir.path());
     let _engine = crate::test_support::engine(db.clone(), SESSION).unwrap();
-    assert_eq!(MIGRATIONS.len(), 1);
     assert_eq!(NAMESPACE, "runner_compaction");
-    db.migrate(
-        NAMESPACE,
-        &[
-            MIGRATIONS[0],
-            cortexkit_store::Migration {
-                version: 2,
-                statements: "SELECT 1;",
-            },
-        ],
-    )
-    .unwrap();
+    let mut future = MIGRATIONS.to_vec();
+    future.push(cortexkit_store::Migration {
+        version: MIGRATIONS.last().unwrap().version + 1,
+        statements: "SELECT 1;",
+    });
+    db.migrate(NAMESPACE, &future).unwrap();
     assert!(crate::test_support::engine(db, SESSION).is_err());
 }
 

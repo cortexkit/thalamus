@@ -115,10 +115,13 @@ impl Tx<'_> {
             .transpose()
     }
     pub fn put_session<T: Serialize>(&self, record: &T, now: u64) -> rusqlite::Result<()> {
+        let next = serde_json::to_value(record)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        let old = self.session::<Value>()?.unwrap_or(Value::Null);
+        if old["lineage"].is_string() && old["lineage"] != next["lineage"] {
+            super::part_identity::replace(self.tx, self.session_ref, &old, &next)?;
+        }
         if let Some(handle) = self.high_water {
-            let next = serde_json::to_value(record)
-                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-            let old = self.session::<Value>()?.unwrap_or(Value::Null);
             let count = ["lineage_no", "lineage_generation"]
                 .into_iter()
                 .map(|field| {

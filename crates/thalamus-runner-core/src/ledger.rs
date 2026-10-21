@@ -865,25 +865,38 @@ impl TagLedger {
     ) -> Result<(), TagError> {
         require("session", session)?;
         require("lineage", new_lineage)?;
-        let keep = serde_json::to_string(keep).expect("message ids are JSON strings");
         self.store.with_conn_fenced(|tx| {
-            tx.execute(
-                "DELETE FROM runner_tag_part WHERE session_id=?1 AND mid IN \
+            Self::reset_lineage_in(tx, session, old_lineage, new_lineage, keep)
+        })?;
+        Ok(())
+    }
+
+    /// The transaction-aware reset used when replacement history and retained part
+    /// identities must become visible together. Call inside `with_conn_fenced` so
+    /// the reset commits or rolls back with the replacement history.
+    pub fn reset_lineage_in(
+        tx: &Connection,
+        session: &str,
+        old_lineage: &str,
+        new_lineage: &str,
+        keep: &[String],
+    ) -> rusqlite::Result<()> {
+        let keep = serde_json::to_string(keep).expect("message ids are JSON strings");
+        tx.execute(
+            "DELETE FROM runner_tag_part WHERE session_id=?1 AND mid IN \
                  (SELECT mid FROM runner_tag_message WHERE session_id=?1 AND lineage=?2 \
                   AND mid NOT IN (SELECT value FROM json_each(?3)))",
-                params![session, old_lineage, keep],
-            )?;
-            tx.execute(
-                "DELETE FROM runner_tag_message WHERE session_id=?1 AND lineage=?2 \
+            params![session, old_lineage, keep],
+        )?;
+        tx.execute(
+            "DELETE FROM runner_tag_message WHERE session_id=?1 AND lineage=?2 \
                  AND mid NOT IN (SELECT value FROM json_each(?3))",
-                params![session, old_lineage, keep],
-            )?;
-            tx.execute(
-                "UPDATE runner_tag_message SET lineage=?3 WHERE session_id=?1 AND lineage=?2",
-                params![session, old_lineage, new_lineage],
-            )?;
-            Ok(())
-        })?;
+            params![session, old_lineage, keep],
+        )?;
+        tx.execute(
+            "UPDATE runner_tag_message SET lineage=?3 WHERE session_id=?1 AND lineage=?2",
+            params![session, old_lineage, new_lineage],
+        )?;
         Ok(())
     }
 

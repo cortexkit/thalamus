@@ -337,6 +337,15 @@ impl Compaction {
         if store.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {
             return Err("harness_compaction_schema_ahead".into());
         }
+        if store
+            .migrate(
+                thalamus_runner_core::compaction::store::NAMESPACE,
+                thalamus_runner_core::compaction::store::MIGRATIONS,
+            )?
+            .store_ahead()
+        {
+            return Err("runner_compaction_schema_ahead".into());
+        }
         Ok(Arc::new(Self {
             ledger: TagLedger::from_shared(store.clone(), high_water.clone())?,
             high_water,
