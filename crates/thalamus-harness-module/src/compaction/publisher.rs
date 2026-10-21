@@ -31,6 +31,7 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::sync::{Arc, Mutex};
+    use thalamus_runner_core::compaction::notice::message_digest;
 
     struct Recorder<'a> {
         engine: &'a Engine,
@@ -68,7 +69,7 @@ mod tests {
             seen: Mutex::new(Vec::new()),
             fail: true,
         };
-        let entry = json!({"mid":"m0","message":{"info":{"id":"m0"},"parts":[]},"tags":[]});
+        let message = json!({"info":{"id":"m0"},"parts":[]});
         assert!(advance(
             &engine,
             &bus,
@@ -76,7 +77,7 @@ mod tests {
                 lineage: "l1",
                 descent: None,
                 through_ordinal: 0,
-                read_entry: &entry,
+                message: &message,
                 est_tokens: 1,
                 model: "test/model",
                 window: Some(100),
@@ -88,10 +89,7 @@ mod tests {
         let first = bus.seen.lock().unwrap()[0].clone();
         assert_eq!(first.seq, 1);
         assert_eq!(first.message_id(), format!("{session}:advanced:1"));
-        assert_eq!(
-            first.through_digest,
-            super::super::contract::digest::content_digest(&entry)
-        );
+        assert_eq!(first.through_digest, message_digest(&message));
         drop(bus);
         drop(engine);
         let reopened = Engine::open(

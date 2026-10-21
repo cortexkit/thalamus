@@ -562,7 +562,7 @@ fn an_unassigned_admission_tag_is_unknown_tag() {
 
 #[test]
 fn admission_notice_digest_matches_the_read_entry_message_only() {
-    use cortexkit_role_compaction_provider::digest::content_digest;
+    use thalamus_runner_core::compaction::notice::message_digest;
     let fixture = Fixture::new();
     let source = admitted_by_async_gateway(&fixture);
     let message = crate::cc_step_lane::notice_message(&source).unwrap();
@@ -578,7 +578,7 @@ fn admission_notice_digest_matches_the_read_entry_message_only() {
             lineage: &lineage,
             descent: None,
             through_ordinal: 0,
-            read_entry: &message,
+            message: &message,
             est_tokens: 1,
             model: "claude-sonnet-5",
             window: Some(200000),
@@ -588,9 +588,9 @@ fn admission_notice_digest_matches_the_read_entry_message_only() {
     let page = fixture.page(json!({}));
     assert_eq!(
         notice.through_digest,
-        content_digest(&page["messages"][0]["message"])
+        message_digest(&page["messages"][0]["message"])
     );
-    assert_ne!(notice.through_digest, content_digest(&page["messages"][0]));
+    assert_ne!(notice.through_digest, message_digest(&page["messages"][0]));
 }
 
 #[test]

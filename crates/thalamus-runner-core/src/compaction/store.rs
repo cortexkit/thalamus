@@ -1,6 +1,5 @@
 use super::{
     contract::{
-        digest::content_digest,
         notice::{AdvanceNotice, Event, LastUsage, MarkerOutcome, ViewReady},
         view::{dispose_fetched, CompactionView, ViewCut, ViewDisposition},
     },
@@ -244,7 +243,7 @@ pub struct NoticeInput<'a> {
     pub lineage: &'a str,
     pub descent: Option<super::notice::Descent<'a>>,
     pub through_ordinal: u64,
-    pub read_entry: &'a Value,
+    pub message: &'a Value,
     pub est_tokens: u64,
     pub model: &'a str,
     pub window: Option<u64>,
@@ -970,7 +969,15 @@ impl Engine {
             .ok_or_else(|| Error::Invalid("notice sequence exhausted".into()))?;
         let mut uncounted = None;
         let result=self.store.with_conn_fenced(|conn| {
-            let mut notice=AdvanceNotice::new(&self.session,scalar.seq,input.lineage,input.through_ordinal,content_digest(input.read_entry),input.est_tokens,input.model);
+            let mut notice = AdvanceNotice::new(
+                &self.session,
+                scalar.seq,
+                input.lineage,
+                input.through_ordinal,
+                super::notice::message_digest(input.message),
+                input.est_tokens,
+                input.model,
+            );
             let noticed:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM runner_compaction_lineage WHERE session=?1 AND lineage=?2)",params![self.session,input.lineage],|r|r.get(0))?;
             if !noticed {if let Some(descent)=input.descent {notice.descends_from=super::notice::shared_prefix(descent.lineage_id,descent.old,descent.new);}}
             notice.window=input.window;notice.last_usage=input.last_usage;notice.applied_view_version=scalar.applied;

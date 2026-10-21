@@ -358,7 +358,7 @@ fn a_failing_sidecar_write_refuses_the_tag_and_the_notice_and_commits_nothing() 
             lineage: "lineage",
             descent: None,
             through_ordinal: 2,
-            read_entry: &serde_json::json!({"ordinal":2,"mid":"m2"}),
+            message: &serde_json::json!({"role":"assistant","content":"m2"}),
             est_tokens: 12,
             model: "model",
             window: Some(100),

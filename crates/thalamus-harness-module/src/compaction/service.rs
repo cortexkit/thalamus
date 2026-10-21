@@ -714,7 +714,7 @@ impl Compaction {
                 .iter()
                 .map(|(ordinal, message)| ReadEntry {
                     ordinal: *ordinal,
-                    entry: message.clone(),
+                    message: message.clone(),
                 })
                 .collect()
         };
@@ -731,7 +731,7 @@ impl Compaction {
                     new: &new,
                 }),
                 through_ordinal: *through,
-                read_entry: message,
+                message,
                 est_tokens: est,
                 model: &model,
                 window: state.window,

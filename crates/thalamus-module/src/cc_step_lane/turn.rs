@@ -589,7 +589,7 @@ fn advance(
         lineage,
         descent,
         through_ordinal: newest.ordinal,
-        read_entry: &message,
+        message: &message,
         est_tokens: estimate,
         model: body["model"]
             .as_str()
@@ -1236,7 +1236,7 @@ fn advance_with_descent(
                 .map(|s| {
                     Ok(thalamus_runner_core::compaction::notice::ReadEntry {
                         ordinal: s.ordinal,
-                        entry: notice_message(s)?,
+                        message: notice_message(s)?,
                     })
                 })
                 .collect::<Result<Vec<_>, Stop>>()?;
@@ -1245,7 +1245,7 @@ fn advance_with_descent(
                 .map(|s| {
                     Ok(thalamus_runner_core::compaction::notice::ReadEntry {
                         ordinal: s.ordinal,
-                        entry: notice_message(s)?,
+                        message: notice_message(s)?,
                     })
                 })
                 .collect::<Result<Vec<_>, Stop>>()?;
@@ -1571,7 +1571,7 @@ async fn recover_state_loss_locked(
                 lineage: &next.lineage_id(),
                 descent: None,
                 through_ordinal: last.ordinal,
-                read_entry: &message,
+                message: &message,
                 est_tokens: estimate.tokens,
                 model,
                 window: Some(context.window),

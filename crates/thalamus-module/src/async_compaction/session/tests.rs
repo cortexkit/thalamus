@@ -153,7 +153,18 @@ impl Bus for Fake {
     }
 }
 fn advanced(session: &Session) -> AdvanceNotice {
-    session.advanced(NoticeInput { lineage: "lineage", descent: None, through_ordinal: 0, read_entry: &json!({"ordinal":0,"mid":"m0","message":{"role":"user","content":"hello"}}), est_tokens: 12, model: "model", window: Some(100), last_usage: None }).unwrap()
+    session
+        .advanced(NoticeInput {
+            lineage: "lineage",
+            descent: None,
+            through_ordinal: 0,
+            message: &json!({"role":"user","content":"hello"}),
+            est_tokens: 12,
+            model: "model",
+            window: Some(100),
+            last_usage: None,
+        })
+        .unwrap()
 }
 
 #[tokio::test]

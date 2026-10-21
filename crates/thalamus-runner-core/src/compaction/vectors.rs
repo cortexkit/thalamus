@@ -8,7 +8,6 @@ use serde_json::Value;
 
 use super::contract::{
     ceiling::{CeilingDecision, CeilingPolicy, WaitEnd},
-    digest::content_digest,
     lineage::MessageRef,
     notice::{
         self, descent_outcome, AdvanceNotice, DescentOutcome, Event, LastUsage, MarkerOutcome,
@@ -99,7 +98,7 @@ fn notices_round_trip_with_independent_digests() {
             .find(|row| row["ordinal"].as_u64() == Some(notice.through_ordinal))
             .unwrap();
         assert_eq!(
-            content_digest(&message["message"]),
+            super::notice::message_digest(&message["message"]),
             notice.through_digest,
             "{name}"
         );
@@ -722,7 +721,7 @@ fn published_state_loss_vector_changes_lineage_without_a_false_revert() {
             .iter()
             .find(|entry| entry["ordinal"].as_u64() == Some(*ordinal))
             .unwrap();
-        assert_eq!(&content_digest(&message["message"]), digest);
+        assert_eq!(&super::notice::message_digest(&message["message"]), digest);
     }
     assert_eq!(
         descent_outcome(

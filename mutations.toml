@@ -7894,7 +7894,7 @@ id = "opencode-async-compaction-record-before-publish"
 guards = "An advance notice is already in the durable engine outbox when publication starts."
 file = "crates/thalamus-harness-module/src/compaction/publisher.rs"
 old = 'engine.record_notice(input)?;'
-new = '''bus.publish_advance(&AdvanceNotice::new("a".repeat(32), 1, input.lineage, input.through_ordinal, super::contract::digest::content_digest(input.read_entry), input.est_tokens, input.model)).await?; /* NON-VACUITY BREAK */
+new = '''bus.publish_advance(&AdvanceNotice::new("a".repeat(32), 1, input.lineage, input.through_ordinal, super::contract::digest::content_digest(input.message), input.est_tokens, input.model)).await?; /* NON-VACUITY BREAK */
     engine.record_notice(input)?;'''
 test_file = "crates/thalamus-harness-module/src/compaction/publisher.rs"
 runner = "cargo"
@@ -10610,4 +10610,20 @@ target = "--lib"
 expect_red = ["runner::tests::compaction_tests::restored_sessions_scrub_and_change_lineage_before_startup_relaunch"]
 select = "expected"
 timeout_s = 900
+build_timeout_s = 1800
+
+
+[[control]]
+id = "runner-notice-digest-is-message-only"
+guards = "Advance notice fingerprints cover only the session.read message, never ordinal or envelope metadata."
+file = "crates/thalamus-runner-core/src/compaction/notice.rs"
+old = "content_digest(message)"
+new = '''content_digest(&serde_json::json!({"ordinal": 0, "tags": [], "written_at": 0, "message": message})) // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-runner-core/src/compaction/notice.rs"
+runner = "cargo"
+package = "thalamus-runner-core"
+target = "--lib"
+expect_red = ["compaction::notice::tests::message_digest_matches_compaction_provider_async_vector"]
+select = "expected"
+timeout_s = 600
 build_timeout_s = 1800

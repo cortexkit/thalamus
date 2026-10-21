@@ -410,7 +410,7 @@ impl Announce<'_> {
                 lineage: &self.scope.lineage_id(),
                 descent: None,
                 through_ordinal: newest.ordinal,
-                read_entry: &message,
+                message: &message,
                 est_tokens: estimate.tokens,
                 model: self.model,
                 window: Some(self.window),

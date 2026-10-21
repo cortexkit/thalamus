@@ -112,7 +112,7 @@ pub(super) fn notice(engine: &Engine) -> contract::notice::AdvanceNotice {
             lineage: "lineage",
             descent: None,
             through_ordinal: 2,
-            read_entry: &json!({"ordinal":2,"body":{"a":1,"b":2},"mid":"m2"}),
+            message: &json!({"role":"user","content":{"a":1,"b":2}}),
             est_tokens: 12,
             model: "model",
             window: Some(100),
@@ -230,7 +230,7 @@ fn state_loss_resets_view_without_false_revert_and_reserves_tag_floor() {
             lineage: "recovered",
             descent: None,
             through_ordinal: 2,
-            read_entry: &json!({"mid":"m2"}),
+            message: &json!({"role":"assistant","content":"m2"}),
             est_tokens: 3,
             model: "model",
             window: Some(100),
@@ -281,7 +281,7 @@ fn prefix_mismatch_is_discarded_before_persistence() {
                 lineage: "lineage",
                 descent: None,
                 through_ordinal: 1,
-                read_entry: &json!({"role":"user","content":"text1"}),
+                message: &json!({"role":"user","content":"text1"}),
                 est_tokens: 12,
                 model: "model",
                 window: Some(100),
@@ -815,7 +815,7 @@ fn durable_events_split_without_loss_and_marker_outcomes_follow_the_cut() {
     let second = notice(&engine);
     assert_eq!(first.events.len() + second.events.len(), 40);
     assert_eq!(
-        contract::digest::content_digest(&json!({"body":{"b":2,"a":1},"mid":"m2","ordinal":2})),
+        super::notice::message_digest(&json!({"content":{"b":2,"a":1},"role":"user"})),
         first.through_digest
     );
     let v = view(
@@ -1309,21 +1309,21 @@ fn descent_is_emitted_only_on_the_lineages_first_durable_notice() {
     let old = vec![
         ReadEntry {
             ordinal: 0,
-            entry: json!({"mid":"m0","body":"same"}),
+            message: json!({"role":"user","content":"same"}),
         },
         ReadEntry {
             ordinal: 1,
-            entry: json!({"mid":"m1","body":"old"}),
+            message: json!({"role":"assistant","content":"old"}),
         },
     ];
     let new = vec![
         ReadEntry {
             ordinal: 0,
-            entry: json!({"body":"same","mid":"m0"}),
+            message: json!({"content":"same","role":"user"}),
         },
         ReadEntry {
             ordinal: 1,
-            entry: json!({"mid":"m1","body":"new"}),
+            message: json!({"role":"assistant","content":"new"}),
         },
     ];
     let input = || NoticeInput {
@@ -1334,7 +1334,7 @@ fn descent_is_emitted_only_on_the_lineages_first_durable_notice() {
             new: &new,
         }),
         through_ordinal: 1,
-        read_entry: &new[1].entry,
+        message: &new[1].message,
         est_tokens: 10,
         model: "m",
         window: None,
@@ -1348,7 +1348,7 @@ fn descent_is_emitted_only_on_the_lineages_first_durable_notice() {
         first.to_headers()["descends_from"],
         format!(
             "old:branch:0:{}",
-            contract::digest::content_digest(&old[0].entry)
+            super::notice::message_digest(&old[0].message)
         )
     );
     assert_eq!(first.message_id(), format!("{SESSION}:advanced:1"));

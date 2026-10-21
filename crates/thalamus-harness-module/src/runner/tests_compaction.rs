@@ -7,7 +7,6 @@ use crate::compaction::{
     client::{Client, Error as ClientError, Transport},
     consumer::Delivery,
     contract::{
-        digest::content_digest,
         lineage::MessageRef,
         notice::{AdvanceNotice, ViewReady},
         view::{CompactionView, ViewCut, ViewRange},
@@ -16,6 +15,7 @@ use crate::compaction::{
     service::{Compaction, LostFloors, Routes, StepOutcome, StepRefusal},
 };
 use std::sync::atomic::{AtomicBool, AtomicUsize};
+use thalamus_runner_core::compaction::notice::message_digest;
 
 /// A compaction provider written to the 0.3.1 contract's wire shapes, scripted per test.
 /// (This whole file is test code; the attribute tells the shipped-slot audit so.)
@@ -530,7 +530,7 @@ async fn notice_digest_is_the_served_message_and_reads_carry_every_part_tag() {
     let ordinal = last.through_ordinal as usize;
     assert_eq!(
         last.through_digest,
-        content_digest(&page["messages"][ordinal]["message"]),
+        message_digest(&page["messages"][ordinal]["message"]),
         "through_digest is the served message's digest"
     );
     assert_eq!(last.lineage_id, page["lineage_id"].as_str().unwrap());
@@ -1313,7 +1313,7 @@ async fn sidecar_restore_preserves_tags_and_advances_every_counter_and_epoch() {
             lineage,
             descent: None,
             through_ordinal: 0,
-            read_entry: &json!({"mid":"lost"}),
+            message: &json!({"mid":"lost"}),
             est_tokens: 1,
             model: "model",
             window: None,
@@ -1420,7 +1420,7 @@ async fn sidecar_restore_preserves_tags_and_advances_every_counter_and_epoch() {
             lineage: &session.lineage,
             descent: None,
             through_ordinal: 0,
-            read_entry: &json!({"mid":"after"}),
+            message: &json!({"mid":"after"}),
             est_tokens: 1,
             model: "model",
             window: None,
@@ -1877,7 +1877,7 @@ async fn restored_sessions_scrub_and_change_lineage_before_startup_relaunch() {
                 lineage: &original.lineage,
                 descent: None,
                 through_ordinal: 0,
-                read_entry: &json!({"mid":"future-only"}),
+                message: &json!({"mid":"future-only"}),
                 est_tokens: 1,
                 model: "model",
                 window: None,
