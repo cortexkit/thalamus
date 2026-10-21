@@ -118,6 +118,16 @@ impl Tx<'_> {
 
     pub fn erase_session_tables(&self) -> rusqlite::Result<()> {
         for table in CONTENT_TABLES {
+            // The removals journal replays this erase onto restored copies of the store,
+            // before migrations run; a copy older than a table has nothing in it.
+            let exists: bool = self.tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                [table],
+                |r| r.get(0),
+            )?;
+            if !exists {
+                continue;
+            }
             self.tx.execute(
                 &format!("DELETE FROM {table} WHERE session_ref=?1"),
                 [self.session_ref],

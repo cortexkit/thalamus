@@ -88,6 +88,10 @@ pub(crate) fn module(default_dir: PathBuf) -> Module<'static> {
         identifying_namespaces: &[ledger::HARNESS_LEDGER_NAMESPACE],
         chains: chain_versions(),
         migrate: &migrate,
+        // Deletions this module journals (pruned head-backup streams) are replayed
+        // from the live journal onto the copy before it is placed, so a backup taken
+        // before a deletion does not bring the content back.
+        removals: Some(&crate::removals::REMOVALS),
     }
 }
 

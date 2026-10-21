@@ -24,7 +24,7 @@ impl Probe {
             .join("target")
             .join(format!("head-backup-cost-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&directory)?;
-        let store = Arc::new(cortexkit_store::open_sqlite(&StorageDescriptor {
+        let store = Arc::new(crate::removals::open(&StorageDescriptor {
             module_id: crate::MODULE_ID.into(),
             storage_namespace: "head-backup-cost".into(),
             isolation: Isolation::Module,
@@ -415,7 +415,7 @@ pub fn cold_spool_append(directory: &Path) -> Result<Value> {
     {
         return Err("probe_directory_not_owned".into());
     }
-    let store = Arc::new(cortexkit_store::open_sqlite(&StorageDescriptor {
+    let store = Arc::new(crate::removals::open(&StorageDescriptor {
         module_id: crate::MODULE_ID.into(),
         storage_namespace: "head-backup-cost".into(),
         isolation: Isolation::Module,

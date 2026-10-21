@@ -186,7 +186,7 @@ mod tests {
         // under `cargo test` is this crate's source folder.
         let dir = tempfile::tempdir().unwrap();
         let store = std::sync::Arc::new(
-            cortexkit_store::open_sqlite(&cortexkit_store_types::StorageDescriptor {
+            crate::removals::open(&cortexkit_store_types::StorageDescriptor {
                 module_id: "test".into(),
                 storage_namespace: "test".into(),
                 isolation: cortexkit_store_types::Isolation::Module,

@@ -50,6 +50,13 @@ fn module(module_id: &str, default_dir: PathBuf) -> Module<'_> {
         identifying_namespaces: &["mid"],
         chains: crate::migration_chain_versions(),
         migrate: &migrate,
+        // The gateway keeps no removals journal: nothing it deletes has to stay deleted
+        // across a restore. The one deletion an older copy undoes, a completed wrap-up
+        // command, is then delivered again under its original `command_id`, and Magic
+        // Context answers a repeated id with its recorded result without compacting
+        // again (see the test on restored commands in `deferred_command`). Its store
+        // opens with plain `open_sqlite`.
+        removals: None,
     }
 }
 

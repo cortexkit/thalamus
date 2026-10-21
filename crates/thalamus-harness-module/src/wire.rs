@@ -200,7 +200,12 @@ pub fn open_ledger(
             .to_path_buf(),
         _ => return Err("harness ledger requires sqlite storage".into()),
     };
-    let store = Arc::new(cortexkit_store::open_sqlite(&descriptor)?);
+    // Opened with the removals journal, which replays every deletion the database has
+    // not applied (a restored older copy) before anything reads it. A journal error
+    // stops the start with its reason name on the storage health detail.
+    let store = Arc::new(
+        crate::removals::open(&descriptor).map_err(|error| crate::removals::describe(&error))?,
+    );
     let path = match &descriptor.backend {
         cortexkit_store_types::StorageBackend::Sqlite { path } => PathBuf::from(path),
         _ => unreachable!(),

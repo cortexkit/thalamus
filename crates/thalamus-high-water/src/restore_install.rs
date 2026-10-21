@@ -19,7 +19,10 @@
 //!    holds the store, and keeps it until the command ends;
 //! 3. checks the restored copy against the live store (same owner, same store id);
 //! 4. copies the file into `restore-undo/<UTC stamp>/` beside the live store, fsyncs
-//!    it, and migrates and verifies the copy under [`StoreLease::open_scratch`];
+//!    it, and migrates and verifies the copy under [`StoreLease::open_scratch`], or,
+//!    for a module whose store keeps a removals journal, under
+//!    [`StoreLease::open_scratch_with_removals`], which first replays every removal
+//!    the live journal records onto the copy;
 //! 5. moves `store.db`, `store.db-wal`, `store.db-shm` and `store.db-journal` into the
 //!    same undo folder, renames the verified copy to `store.db` and fsyncs the
 //!    directory.
@@ -44,8 +47,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use cortexkit_store::{
-    acquire_store_lease, Isolation, Migration, SqliteOpenOptions, SqliteStore, StorageBackend,
-    StorageDescriptor, StoreError, StoreLease,
+    acquire_store_lease, Isolation, Migration, RemovalsHandler, SqliteOpenOptions, SqliteStore,
+    StorageBackend, StorageDescriptor, StoreError, StoreLease,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
@@ -102,6 +105,15 @@ pub struct Module<'a> {
     /// the held lease. It must not open the high-water sidecar: that would rewrite it.
     #[allow(clippy::type_complexity)]
     pub migrate: &'a dyn Fn(Arc<SqliteStore>) -> Result<(), VerifyError>,
+    /// The module's removals handler, when its store keeps a removals journal
+    /// (`<dir>/removals/journal`). With one, the copy is opened with
+    /// [`StoreLease::open_scratch_with_removals`]: every removal the LIVE journal
+    /// records is replayed onto the copy before anything in the live directory moves,
+    /// so content the module deleted after the backup was taken is never placed. The
+    /// journal lives outside `store.db`, so an older copy does not carry it back.
+    /// `None` for a module that keeps no journal; its copy is opened with
+    /// [`StoreLease::open_scratch`], which refuses a live store that has one.
+    pub removals: Option<&'a dyn RemovalsHandler>,
 }
 
 /// Why the module's migrations refused the copy.
@@ -183,6 +195,28 @@ pub enum Refusal {
         recorded: u32,
         chain: u32,
     },
+    /// The copy has applied more journaled removals than the live journal holds: it
+    /// is newer than the journal beside the live store, so that journal cannot be the
+    /// one the copy was written with.
+    CopyAheadOfRemovals {
+        journal_seq: u64,
+        copy_seq: u64,
+    },
+    /// The copy has applied journaled removals, but the live directory has no
+    /// removals journal to check it against (for example a new machine where only
+    /// `store.db` was restored).
+    RemovalsJournalMissing {
+        copy_seq: u64,
+        dir: PathBuf,
+    },
+    /// The live removals journal cannot be read, or is damaged before its last line,
+    /// or its record numbers have a gap or a repeat.
+    RemovalsJournalUnreadable(String),
+    /// The live removals journal names another store owner.
+    RemovalsOwnerMismatch(String),
+    /// This module keeps no removals journal, but the live store (or the copy) has
+    /// adopted one, so this build cannot replay it.
+    RemovalsHandlerRequired,
     ModuleRunning(String),
     StoreIdMismatch {
         restored: String,
@@ -216,6 +250,11 @@ impl Refusal {
             Self::IntegrityFailed(_) => "integrity-check-failed",
             Self::ForeignStore(_) => "foreign-store",
             Self::NamespaceAhead { .. } => "namespace-ahead",
+            Self::CopyAheadOfRemovals { .. } => "copy-ahead-of-removals",
+            Self::RemovalsJournalMissing { .. } => "removals-journal-missing",
+            Self::RemovalsJournalUnreadable(_) => "removals-journal-unreadable",
+            Self::RemovalsOwnerMismatch(_) => "removals-owner-mismatch",
+            Self::RemovalsHandlerRequired => "removals-handler-required",
             Self::ModuleRunning(_) => "module-running",
             Self::StoreIdMismatch { .. } => "store-id-mismatch",
             Self::InterruptedInstall(_) => "interrupted-install",
@@ -244,6 +283,21 @@ impl fmt::Display for Refusal {
             Self::NamespaceAhead { namespace, recorded, chain } => write!(
                 f,
                 "namespace {namespace} is at version {recorded}, but this binary's chain ends at {chain}"
+            ),
+            Self::CopyAheadOfRemovals { journal_seq, copy_seq } => write!(
+                f,
+                "the restored file has applied removal record {copy_seq}, but the live removals journal ends at record {journal_seq}; the journal beside the live store is older than the copy"
+            ),
+            Self::RemovalsJournalMissing { copy_seq, dir } => write!(
+                f,
+                "the restored file has applied removal records up to {copy_seq}, but {} has no removals/journal; restore the module's removals/ directory into it first",
+                dir.display()
+            ),
+            Self::RemovalsJournalUnreadable(detail) => write!(f, "{detail}"),
+            Self::RemovalsOwnerMismatch(detail) => write!(f, "{detail}"),
+            Self::RemovalsHandlerRequired => write!(
+                f,
+                "the store keeps a removals journal, and this module has no way to replay it onto the copy"
             ),
             Self::ModuleRunning(detail) => write!(f, "the module holds its store; stop it first ({detail})"),
             Self::StoreIdMismatch {
@@ -436,7 +490,7 @@ pub fn install(module: &Module<'_>, request: &Request, fault: Fault) -> Result<P
 
     let undo = create_undo_dir(dir)?;
     let incoming = undo.join(INCOMING_FILE);
-    let staged = stage(module, &lease, &request.scratch, &incoming);
+    let staged = stage(module, &lease, &request.scratch, &incoming, dir);
     if let Err(refusal) = staged {
         discard_undo_dir(dir, &undo);
         return Err(refusal);
@@ -446,22 +500,31 @@ pub fn install(module: &Module<'_>, request: &Request, fault: Fault) -> Result<P
     Ok(placed)
 }
 
-/// Copy the restored file to `incoming`, then migrate and verify the copy. It is
-/// closed and fsynced when this returns successfully.
+/// Copy the restored file to `incoming`, replay the live removals journal onto it when
+/// the module keeps one, then migrate and verify the copy. It is closed and fsynced
+/// when this returns successfully. Nothing in the live directory has moved yet, so a
+/// refusal here (a failed replay included) leaves the live store in place.
 fn stage(
     module: &Module<'_>,
     lease: &StoreLease,
     scratch: &Path,
     incoming: &Path,
+    dir: &Path,
 ) -> Result<(), Refusal> {
     fs::copy(scratch, incoming).map_err(|e| Refusal::Io(format!("copy the restored file: {e}")))?;
     sync_file(incoming)?;
-    let store = lease
-        .open_scratch(incoming, SqliteOpenOptions::default())
-        .map_err(|error| match error {
-            StoreError::OwnershipMismatch { .. } => Refusal::ForeignStore(error.to_string()),
-            other => Refusal::VerifyFailed(format!("open the copy: {other}")),
-        })?;
+    // The replay runs inside the open, against the copy only: never on the file Engram
+    // produced (it was copied above) and never through the module's normal open, whose
+    // high-water check would rewrite `store.high-water`. It runs before the module's
+    // migrations, so a module's replay must accept a copy whose schema is older than
+    // this build's.
+    let opened = match module.removals {
+        Some(handler) => {
+            lease.open_scratch_with_removals(incoming, SqliteOpenOptions::default(), handler)
+        }
+        None => lease.open_scratch(incoming, SqliteOpenOptions::default()),
+    };
+    let store = opened.map_err(|error| open_refusal(error, dir))?;
     let store = Arc::new(store);
     (module.migrate)(Arc::clone(&store)).map_err(|error| match error {
         VerifyError::Ahead {
@@ -500,6 +563,35 @@ fn stage(
     }
     sync_file(incoming)?;
     Ok(())
+}
+
+/// The refusal for a failed open of the copy. Every removals-journal error has its own
+/// code, so an operator can tell a journal problem from a copy this build cannot read.
+/// An error from the module's replay itself arrives as [`StoreError::Backend`] and is
+/// `verify-failed`, like any other failure to open the copy.
+fn open_refusal(error: StoreError, dir: &Path) -> Refusal {
+    match error {
+        StoreError::OwnershipMismatch { .. } => Refusal::ForeignStore(error.to_string()),
+        StoreError::RemovalsBehindStore {
+            journal_seq,
+            store_seq,
+        } => Refusal::CopyAheadOfRemovals {
+            journal_seq,
+            copy_seq: store_seq,
+        },
+        StoreError::RemovalsMissing { store_seq } => Refusal::RemovalsJournalMissing {
+            copy_seq: store_seq,
+            dir: dir.to_path_buf(),
+        },
+        StoreError::RemovalsUnreadable { detail } => Refusal::RemovalsJournalUnreadable(detail),
+        StoreError::RemovalsOwnerMismatch { .. } => {
+            Refusal::RemovalsOwnerMismatch(error.to_string())
+        }
+        StoreError::RemovalsHandlerRequired => Refusal::RemovalsHandlerRequired,
+        // `StoreError` is non-exhaustive. Every other failure, including a variant a
+        // later cortexkit-store adds, refuses: the copy is never placed.
+        other => Refusal::VerifyFailed(format!("open the copy: {other}")),
+    }
 }
 
 /// Move the live files aside, rename the copy into place and fsync. Puts the moved

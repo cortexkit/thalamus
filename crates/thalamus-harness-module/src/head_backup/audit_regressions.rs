@@ -4,7 +4,7 @@ fn fresh_backup(f: &Fixture) -> Backup {
     let directory = f.dir.path().join("fresh-store");
     fs::create_dir(&directory).unwrap();
     let store = Arc::new(
-        cortexkit_store::open_sqlite(&StorageDescriptor {
+        crate::removals::open(&StorageDescriptor {
             module_id: "thalamus-harness".into(),
             storage_namespace: "thalamus-harness".into(),
             isolation: Isolation::Module,
@@ -1348,6 +1348,78 @@ fn former_head_prunes_only_after_authoritative_absence_and_full_durability() {
             .unwrap(),
         0
     );
+}
+
+/// Retention journals each prune before erasing, so a copy of the store taken before
+/// the prune, opened beside the journal (as Engram restores both, the journal captured
+/// after the database), comes back without the stream.
+#[test]
+fn a_pruned_stream_stays_pruned_in_a_copy_taken_before_the_prune() {
+    let mut f = Fixture::new("opencode");
+    f.tick(0);
+    let reference = f.head.reference();
+    let empty = || HeadListing {
+        heads: Vec::new(),
+        identities: HashMap::new(),
+        local_identities: HashSet::new(),
+    };
+    f.backup
+        .upload(&reference, &mut f.state(), &f.door())
+        .unwrap();
+    f.backup.retain_heads(&empty(), 1).unwrap();
+    let restored = f.dir.path().join("restored");
+    fs::create_dir(&restored).unwrap();
+    let copy = restored.join("module.db");
+    {
+        let source = Connection::open(f.dir.path().join("module.db")).unwrap();
+        let mut target = Connection::open(&copy).unwrap();
+        rusqlite::backup::Backup::new(&source, &mut target)
+            .unwrap()
+            .run_to_completion(i32::MAX, std::time::Duration::ZERO, None)
+            .unwrap();
+    }
+    f.backup.retain_heads(&empty(), 8 * 86400 + 1).unwrap();
+    assert!(
+        f.backup.state(&reference).unwrap().is_none(),
+        "the stream must have been pruned"
+    );
+    let journal = fs::read_to_string(f.dir.path().join("removals").join("journal")).unwrap();
+    assert!(
+        journal.contains(crate::removals::HEAD_BACKUP_STREAM) && journal.contains(&reference),
+        "the prune must be journaled: {journal}"
+    );
+
+    let count = |conn: &Connection, table: &str| -> i64 {
+        conn.query_row(
+            &format!("SELECT COUNT(*) FROM {table} WHERE ref=?1"),
+            [&reference],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    {
+        let conn = Connection::open(&copy).unwrap();
+        assert_eq!(count(&conn, "hb_state"), 1, "the copy predates the prune");
+    }
+    fs::create_dir(restored.join("removals")).unwrap();
+    fs::write(restored.join("removals").join("journal"), &journal).unwrap();
+    let store = crate::removals::open(&StorageDescriptor {
+        module_id: "thalamus-harness".into(),
+        storage_namespace: "thalamus-harness".into(),
+        isolation: Isolation::Module,
+        backend: StorageBackend::Sqlite {
+            path: copy.to_str().unwrap().into(),
+        },
+    })
+    .unwrap();
+    store
+        .with_conn(|conn| {
+            for table in ["hb_state", "hb_head", "hb_retention", "hb_scan_row"] {
+                assert_eq!(count(conn, table), 0, "{table} came back");
+            }
+            Ok(())
+        })
+        .unwrap();
 }
 
 #[test]

@@ -70,6 +70,20 @@ fn decode<T: DeserializeOwned>(text: &str) -> rusqlite::Result<T> {
 
 pub(crate) mod user_commands;
 
+impl<'a> Tx<'a> {
+    /// A handle on a transaction the store did not open: the removals journal's replay,
+    /// which runs while the store is being opened. It queues no events and admits
+    /// nothing to the high-water clocks, which are not open yet.
+    pub(crate) fn detached(tx: &'a Transaction<'a>, session_ref: &'a str) -> Self {
+        Tx {
+            tx,
+            session_ref,
+            events: Vec::new(),
+            high_water: None,
+        }
+    }
+}
+
 impl Tx<'_> {
     /// Read only the stored owner, senders, and provider for admission, without
     /// deserializing transcript history.
@@ -251,6 +265,18 @@ impl Tx<'_> {
             params![self.session_ref, lineage, expired_at as i64],
         )?;
         Ok(())
+    }
+    /// Whether `lineage`'s tombstone already records the host's copy as deleted.
+    pub fn tombstone_host_deleted(&self, lineage: &str) -> rusqlite::Result<bool> {
+        Ok(self
+            .tx
+            .query_row(
+                "SELECT deleted FROM harness_runner_tombstone WHERE session_ref=?1 AND lineage=?2",
+                params![self.session_ref, lineage],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .is_some_and(|deleted| deleted != 0))
     }
     pub fn tombstone_deleted(&self, lineage: &str) -> rusqlite::Result<()> {
         self.tx.execute(
@@ -473,6 +499,46 @@ impl Store {
         }
         Ok(value)
     }
+    /// Run `f` as a journaled removal of `session_ref`: the removal is appended to the
+    /// store's removals journal (`kind`, `ids`) and synced first, then `f` runs in the
+    /// transaction that records it as applied. The write is fenced like [`Store::write`],
+    /// and the events `f` queues are appended before the commit.
+    pub fn remove<T>(
+        &self,
+        session_ref: &str,
+        kind: &str,
+        ids: Vec<String>,
+        f: impl FnOnce(&mut Tx<'_>) -> rusqlite::Result<T>,
+    ) -> Result<T, Error> {
+        #[cfg(test)]
+        self.write_transactions.fetch_add(1, Ordering::SeqCst);
+        // A superseded writer must not even append the record: the journal's next open
+        // would replay it. So the fence is checked before the append, and again in the
+        // erase's own transaction.
+        self.db.with_conn_fenced(|_| Ok(()))?;
+        let epoch = self.db.epoch();
+        let mut out = None;
+        self.db
+            .remove(kind, ids, |tx, _| {
+                crate::removals::fence(tx, epoch)?;
+                let mut handle = Tx {
+                    tx,
+                    session_ref,
+                    events: Vec::new(),
+                    high_water: self.high_water.as_deref(),
+                };
+                let value = f(&mut handle)?;
+                out = Some((value, handle.flush()?));
+                Ok(())
+            })
+            .map_err(|error| crate::removals::describe(&error))?;
+        let (value, appended) = out.expect("a removal that committed ran its erase");
+        if appended {
+            self.sender(session_ref)
+                .send_modify(|n| *n = n.wrapping_add(1));
+        }
+        Ok(value)
+    }
     /// A read in one transaction, so the records it sees come from one snapshot.
     pub fn read<T>(
         &self,
@@ -548,7 +614,9 @@ impl Store {
             Ok(refs)
         })?)
     }
-    /// The expiry tombstone of `lineage`, as `(expired_at_ms, deleted)`.
+    /// The expiry tombstone of `lineage`, as `(expired_at_ms, deleted)`. Expiry reads
+    /// the same row inside its own transaction (`Tx::tombstone_host_deleted`).
+    #[cfg(test)]
     pub fn tombstone(
         &self,
         session_ref: &str,

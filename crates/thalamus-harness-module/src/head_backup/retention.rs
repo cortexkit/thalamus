@@ -79,25 +79,14 @@ impl Backup {
                 return Ok(());
             }
         }
-        self.store.with_conn(|c| {
-            let tx = c.unchecked_transaction()?;
-            for table in ["hb_state", "hb_head", "hb_retention", "hb_pause"] {
-                tx.execute(&format!("DELETE FROM {table} WHERE ref=?1"), [reference])?;
-            }
-            if self.opencode.is_some() {
-                for table in ["hb_scan_row", "hb_scan_dirty", "hb_scan_owner", "oc_rows_hash", "oc_rows_cut", "oc_agent_stream"] {
-                    tx.execute(&format!("DELETE FROM {table} WHERE ref=?1"), [reference])?;
-                }
-                for prefix in ["initialized", "closed_seen", "highwater", "last_poll", "reconcile_needed", "observation"] {
-                    tx.execute("DELETE FROM hb_scan_state WHERE key=?1", [format!("{prefix}:{reference}")])?;
-                }
-                for table in ["session", "message", "part"] {
-                    tx.execute("DELETE FROM hb_scan_state WHERE key=?1", [format!("tail:{reference}:{table}")])?;
-                }
-                tx.execute("DELETE FROM hb_scan_state WHERE key='census' AND json_extract(data,'$.reference')=?1", [reference])?;
-            }
-            tx.commit()
-        })?;
+        // Journaled before the rows go, so a restored copy of `store.db` from before
+        // this prune has the same rows erased when it is opened or placed. The erase is
+        // the one the journal's replay runs, keyed by the stream reference alone.
+        self.store
+            .remove(crate::removals::HEAD_BACKUP_STREAM, [reference], |tx, _| {
+                erase_stream(tx, reference)
+            })
+            .map_err(|error| crate::removals::describe(&error))?;
         if let Some(p) = &self.opencode {
             p.engine.forget_observation(reference)?;
         }
@@ -130,6 +119,70 @@ impl Backup {
         }
         Ok(())
     }
+}
+
+/// Delete every database row that describes the head-backup stream `reference`.
+///
+/// Shared by the live prune and the removals journal's replay, which may run on a
+/// restored copy whose schema predates some of these tables (replay runs before the
+/// module's migrations), so a missing table is skipped. The OpenCode scan rows are
+/// deleted whenever their tables exist: the replay cannot know whether OpenCode rows
+/// were configured when the prune ran, and a pruned stream's scan rows describe
+/// nothing either way. Deleting rows that are already gone succeeds, so a record can
+/// be replayed onto any copy any number of times.
+pub(crate) fn erase_stream(
+    tx: &rusqlite::Transaction<'_>,
+    reference: &str,
+) -> rusqlite::Result<()> {
+    let exists = |table: &str| -> rusqlite::Result<bool> {
+        tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+            [table],
+            |r| r.get(0),
+        )
+    };
+    for table in [
+        "hb_state",
+        "hb_head",
+        "hb_retention",
+        "hb_pause",
+        "hb_scan_row",
+        "hb_scan_dirty",
+        "hb_scan_owner",
+        "oc_rows_hash",
+        "oc_rows_cut",
+        "oc_agent_stream",
+    ] {
+        if exists(table)? {
+            tx.execute(&format!("DELETE FROM {table} WHERE ref=?1"), [reference])?;
+        }
+    }
+    if exists("hb_scan_state")? {
+        for prefix in [
+            "initialized",
+            "closed_seen",
+            "highwater",
+            "last_poll",
+            "reconcile_needed",
+            "observation",
+        ] {
+            tx.execute(
+                "DELETE FROM hb_scan_state WHERE key=?1",
+                [format!("{prefix}:{reference}")],
+            )?;
+        }
+        for table in ["session", "message", "part"] {
+            tx.execute(
+                "DELETE FROM hb_scan_state WHERE key=?1",
+                [format!("tail:{reference}:{table}")],
+            )?;
+        }
+        tx.execute(
+            "DELETE FROM hb_scan_state WHERE key='census' AND json_extract(data,'$.reference')=?1",
+            [reference],
+        )?;
+    }
+    Ok(())
 }
 fn contains_path(value: &Value, path: &std::path::Path) -> bool {
     match value {

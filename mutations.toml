@@ -13136,3 +13136,97 @@ package = "thalamus-harness-module"
 target = "--lib"
 expect_red = ["runner::tests::tool_result_sends::tool_result_replay_maps_native_id_after_sibling_reorder"]
 select = "expected"
+
+[[control]]
+id = "harness-head-backup-prune-is-journaled"
+guards = "A head-backup prune is written to the removals journal before its rows are erased, so a store.db copy from before the prune comes back without the stream."
+file = "crates/thalamus-harness-module/src/head_backup/retention.rs"
+old = '''        self.store
+            .remove(crate::removals::HEAD_BACKUP_STREAM, [reference], |tx, _| {
+                erase_stream(tx, reference)
+            })
+            .map_err(|error| crate::removals::describe(&error))?;'''
+new = '''        self.store.with_conn(|c| { let tx = c.unchecked_transaction()?; erase_stream(&tx, reference)?; tx.commit() })?; // NON-VACUITY BREAK: the prune is not journaled'''
+test_file = "crates/thalamus-harness-module/src/head_backup/audit_regressions.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["head_backup::tests::audit_regressions::a_pruned_stream_stays_pruned_in_a_copy_taken_before_the_prune"]
+timeout_s = 900
+build_timeout_s = 1800
+
+[[control]]
+id = "harness-removals-replay-erases-the-stream"
+guards = "Replaying a journaled head-backup prune erases the stream's rows, on the module's normal open and on restore-install's copy, idempotently."
+file = "crates/thalamus-harness-module/src/removals.rs"
+old = '''                    crate::head_backup::erase_stream(tx, reference)?;'''
+new = '''                    let _ = (tx, reference); // NON-VACUITY BREAK: replay erases nothing'''
+test_file = "crates/thalamus-harness-module/src/removals_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["head_backup::tests::audit_regressions::a_pruned_stream_stays_pruned_in_a_copy_taken_before_the_prune", "removals::tests::a_backup_from_before_a_prune_does_not_bring_the_stream_back_through_the_normal_open", "removals::tests::a_crash_between_the_journal_append_and_the_erase_is_finished_by_the_next_open", "removals::tests::replaying_a_record_twice_erases_once_and_succeeds_both_times", "restore_install::tests::a_backup_from_before_a_prune_is_placed_without_the_pruned_stream"]
+timeout_s = 900
+build_timeout_s = 1800
+
+[[control]]
+id = "high-water-restore-install-replays-the-live-journal"
+guards = "restore-install opens the copy with the module's removals handler, so the live journal is replayed onto it before anything moves and every journal problem refuses by its own code."
+file = "crates/thalamus-high-water/src/restore_install.rs"
+old = '''    let opened = match module.removals {'''
+new = '''    let opened = match module.removals.filter(|_| false) { // NON-VACUITY BREAK: the copy is opened without the journal'''
+test_file = "crates/thalamus-high-water/src/restore_install_tests.rs"
+runner = "cargo"
+package = "thalamus-high-water"
+target = "--lib"
+select = "expected"
+expect_red = ["restore_install_tests::a_copy_ahead_of_the_live_journal_is_refused_by_name", "restore_install_tests::a_copy_that_applied_removals_is_refused_when_the_live_journal_is_gone", "restore_install_tests::a_damaged_live_journal_is_refused_by_name", "restore_install_tests::a_failed_replay_refuses_and_leaves_the_live_store_in_place", "restore_install_tests::a_live_journal_naming_another_owner_is_refused_by_name", "restore_install_tests::a_restored_copy_does_not_bring_back_what_the_live_journal_removed"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "harness-runner-retirement-is-journaled"
+guards = "Runner expiry and deletion append a runner_session record to the removals journal before erasing, so a store.db copy from before the deletion comes back without the session's records."
+file = "crates/thalamus-harness-module/src/runner/store.rs"
+old = '''            .remove(kind, ids, |tx, _| {'''
+new = '''            .with_conn_fenced(|tx| { let _ = (kind, ids); // NON-VACUITY BREAK: the retirement is not journaled'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_user_command_removals.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::user_commands::removals::a_copy_from_before_a_deletion_does_not_bring_the_command_records_back", "runner::tests::user_commands::removals::the_first_open_backfills_a_deletion_made_before_the_journal"]
+timeout_s = 900
+build_timeout_s = 1800
+
+[[control]]
+id = "harness-removals-replay-retires-the-session"
+guards = "Replaying a journaled runner retirement runs the live erase on the copy: transcript, configuration and user-command records go, on the module's normal open and on restore-install's copy."
+file = "crates/thalamus-harness-module/src/removals.rs"
+old = '''            RUNNER_SESSION => crate::runner::replay_removal(tx, &record.ids, record.at_ms),'''
+new = '''            RUNNER_SESSION => Ok(()), // NON-VACUITY BREAK: replay erases nothing'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_user_command_removals.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::user_commands::removals::a_copy_from_before_a_deletion_does_not_bring_the_command_records_back", "runner::tests::user_commands::removals::the_first_open_backfills_a_deletion_made_before_the_journal"]
+timeout_s = 900
+build_timeout_s = 1800
+
+[[control]]
+id = "harness-restore-scrub-skips-retired-sessions"
+guards = "The restore scrub writes no store_restored event for a retired session, whose retention fence refuses it; otherwise a restored store holding a retired session cannot open."
+file = "crates/thalamus-harness-module/src/high_water.rs"
+old = '''            if retired(tx, &session)? {'''
+new = '''            if false && retired(tx, &session)? { // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_user_command_removals.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::user_commands::removals::a_copy_from_before_a_deletion_does_not_bring_the_command_records_back", "runner::tests::user_commands::removals::the_first_open_backfills_a_deletion_made_before_the_journal"]
+timeout_s = 900
+build_timeout_s = 1800

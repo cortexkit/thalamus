@@ -38,6 +38,7 @@ mod usage;
 mod user_commands;
 
 pub use events::Subscription;
+pub(crate) use retention::{backfill_removals, replay_removal};
 
 use crate::native_tools::{Provider, Registration};
 use cortexkit_role_llm_runner::{

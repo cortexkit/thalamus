@@ -1585,4 +1585,62 @@ mod tests {
         );
         bind(&commands, "token", "new", failed_at + 2);
     }
+
+    /// Why the gateway's store keeps no removals journal. A completed wrap-up deletes
+    /// its row, so a copy of the store taken while the command was in flight brings it
+    /// back, and the copy's next start delivers it again. That is harmless only because
+    /// it goes out under the same `command_id`: Magic Context records each terminal
+    /// `session.wrapup` result by session and command id and answers a repeat with the
+    /// recorded result, without compacting again. If a restored command were ever
+    /// delivered under a new id, it would run a second time, and the deleted row would
+    /// then need the removals journal.
+    #[test]
+    fn a_completed_command_restored_from_an_older_copy_is_resent_under_its_original_id() {
+        let (path, shared, commands) = store("restored-command");
+        enqueue(&commands, "token", "cmd-1", 1_000);
+        bind(&commands, "token", "cmd-1", 2_000);
+        assert!(commands.publish_ready("cmd-1", 3_000).unwrap());
+        let first = commands.claim("cmd-1", 3_000).unwrap().unwrap();
+
+        // A consistent copy taken while the attempt is in flight, standing in for an
+        // Engram backup of the store.
+        let copy = path.with_extension("restored");
+        shared
+            .with_conn(|conn| {
+                conn.execute("VACUUM INTO ?1", [copy.to_string_lossy().as_ref()])
+                    .map(|_| ())
+            })
+            .unwrap();
+        assert!(commands
+            .finish_attempt(
+                "cmd-1",
+                first.attempt_count,
+                AttemptResult::Completed,
+                4_000,
+                None
+            )
+            .unwrap());
+        assert_eq!(
+            commands.state_and_attempt("cmd-1"),
+            None,
+            "completion deletes the row"
+        );
+        drop(commands);
+        drop(shared);
+
+        let restored =
+            Arc::new(cortexkit_store::open_sqlite(&descriptor(&copy, "restored-command")).unwrap());
+        let commands = DeferredCommandStore::from_shared(restored).unwrap();
+        let after_lease = 3_000 + ATTEMPT_LEASE_MS;
+        assert_eq!(
+            commands.reconcile_due(after_lease, 10).unwrap(),
+            ["cmd-1"],
+            "the restored in-flight attempt is due again once its lease runs out"
+        );
+        let again = commands.claim("cmd-1", after_lease).unwrap().unwrap();
+        assert_eq!(
+            again.command_id, first.command_id,
+            "a resent wrap-up must carry the id Magic Context deduplicates on"
+        );
+    }
 }

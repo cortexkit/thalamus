@@ -248,3 +248,113 @@ fn a_harness_backup_placed_in_a_fresh_directory_starts_and_writes() {
     let (store, handle) = start(&fresh);
     hand_out_a_tag(&store, &handle);
 }
+
+/// The head-backup tables, created the way `Backup::open` creates them, holding the
+/// streams `refs`.
+fn add_streams(store: &SqliteStore, refs: &[&str]) {
+    store
+        .migrate(
+            "harness_head_backup",
+            &[cortexkit_store::Migration {
+                version: 1,
+                statements: include_str!("head_backup/schema.sql"),
+            }],
+        )
+        .unwrap();
+    store
+        .with_conn(|c| {
+            for reference in refs {
+                c.execute("INSERT INTO hb_state VALUES (?1, '{}')", [reference])?;
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+fn streams(path: &Path) -> Vec<String> {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    let mut statement = conn
+        .prepare("SELECT ref FROM hb_state ORDER BY ref")
+        .unwrap();
+    let rows = statement
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<String>>>()
+        .unwrap();
+    rows
+}
+
+fn prune(store: &SqliteStore, reference: &str) {
+    store
+        .remove(crate::removals::HEAD_BACKUP_STREAM, [reference], |tx, _| {
+            crate::head_backup::erase_stream(tx, reference)
+        })
+        .unwrap();
+}
+
+/// A backup taken before a head-backup stream was pruned: placing it must not bring
+/// the stream back. The live journal's record is replayed onto the copy before the
+/// live files move, so the placed `store.db` never holds the rows, even before the
+/// module's next start.
+#[test]
+fn a_backup_from_before_a_prune_is_placed_without_the_pruned_stream() {
+    let root = tempfile::tempdir().unwrap();
+    let live = root.path().join(MODULE_ID);
+    std::fs::create_dir(&live).unwrap();
+    let restored = root.path().join("restored.db");
+    {
+        let (store, handle) = start(&live);
+        add_streams(&store, &["kept", "pruned"]);
+        backup(&live, &restored);
+        prune(&store, "pruned");
+        handle.close().unwrap();
+    }
+    assert_eq!(streams(&restored), ["kept", "pruned"]);
+    let placed = install(
+        &module(live.clone()),
+        &Request {
+            scratch: restored,
+            into: live.clone(),
+        },
+        Fault::None,
+    )
+    .unwrap();
+    assert_eq!(streams(&placed.store), ["kept"]);
+    let (store, handle) = start(&live);
+    assert_eq!(store.applied_removal_seq().unwrap(), 1);
+    handle.close().unwrap();
+}
+
+/// A copy that has applied more removals than the live journal holds is refused by
+/// name, and nothing in the live directory moves.
+#[test]
+fn a_copy_ahead_of_the_live_journal_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let live = root.path().join(MODULE_ID);
+    std::fs::create_dir(&live).unwrap();
+    let restored = root.path().join("restored.db");
+    let journal = live.join("removals").join("journal");
+    let older = {
+        let (store, handle) = start(&live);
+        add_streams(&store, &["a", "b"]);
+        prune(&store, "a");
+        let older = std::fs::read(&journal).unwrap();
+        prune(&store, "b");
+        backup(&live, &restored);
+        handle.close().unwrap();
+        older
+    };
+    std::fs::write(&journal, older).unwrap();
+    let before = snapshot(&live);
+    let refusal = install(
+        &module(live.clone()),
+        &Request {
+            scratch: restored,
+            into: live.clone(),
+        },
+        Fault::None,
+    )
+    .unwrap_err();
+    assert_eq!(refusal.code(), "copy-ahead-of-removals", "{refusal:?}");
+    assert_eq!(snapshot(&live), before);
+}

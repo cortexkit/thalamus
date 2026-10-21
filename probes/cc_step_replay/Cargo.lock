@@ -272,13 +272,14 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-store"
-version = "0.3.3"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "567a4f0a6fc04a7b8c87617799b910fe65a0ac2cdf83efa936bd38ac6d2510a8"
+checksum = "364adfe0b4936185cdfb9ecc5536bb74821122896758ff78b98a5759adc6688f"
 dependencies = [
  "cortexkit-lease",
  "cortexkit-store-types",
  "rusqlite",
+ "serde_json",
 ]
 
 [[package]]

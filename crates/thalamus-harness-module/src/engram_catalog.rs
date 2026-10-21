@@ -28,11 +28,18 @@ pub const FILE_NAME: &str = "engram-catalog.json";
 /// The store is captured through the SQLite backup API, which is safe against this
 /// process's live writer. The entry names a path so a rename shows up as drift
 /// instead of a silent gap in what a backup claims to hold.
+///
+/// `removals/` holds the store's removals journal: the record of every deletion that
+/// must stay deleted when an older `store.db` is restored. It is a file tree captured
+/// with `"capture": "after_databases"`, so Engram copies it only after `store.db`. A
+/// journal copied first could miss a removal the copied database already applied, and
+/// the store refuses to open a database that is ahead of its journal.
 pub const CATALOG_JSON: &str = concat!(
     r#"{"schema_version":1,"module_id":"thalamus-harness","entries":["#,
     r#"{"entry_id":"thalamus-harness/store","class":"portable","mechanism":"whole-db","#,
     r#""path":"store.db","writer_interaction":"backup-api-live"},"#,
-    r#"{"entry_id":"thalamus-harness/store-high-water","class":"excluded","path":"store.high-water","reason":"rewind detector; must describe the live store, never a restored one"}]}"#
+    r#"{"entry_id":"thalamus-harness/store-high-water","class":"excluded","path":"store.high-water","reason":"rewind detector; must describe the live store, never a restored one"},"#,
+    r#"{"entry_id":"thalamus-harness/removals","class":"portable","mechanism":"filetree","path":"removals","capture":"after_databases"}]}"#
 );
 
 /// What [`write`] did to the data directory.
@@ -148,13 +155,25 @@ mod tests {
                 r#"{"schema_version":1,"module_id":"thalamus-harness","entries":["#,
                 r#"{"entry_id":"thalamus-harness/store","class":"portable","mechanism":"whole-db","#,
                 r#""path":"store.db","writer_interaction":"backup-api-live"},"#,
-                r#"{"entry_id":"thalamus-harness/store-high-water","class":"excluded","path":"store.high-water","reason":"rewind detector; must describe the live store, never a restored one"}]}"#
+                r#"{"entry_id":"thalamus-harness/store-high-water","class":"excluded","path":"store.high-water","reason":"rewind detector; must describe the live store, never a restored one"},"#,
+                r#"{"entry_id":"thalamus-harness/removals","class":"portable","mechanism":"filetree","path":"removals","capture":"after_databases"}]}"#
             )
         );
         let parsed: serde_json::Value = serde_json::from_slice(&written).unwrap();
         assert_eq!(parsed["schema_version"], 1);
         assert_eq!(parsed["module_id"], "thalamus-harness");
-        assert_eq!(parsed["entries"].as_array().unwrap().len(), 2);
+        assert_eq!(parsed["entries"].as_array().unwrap().len(), 3);
+        // The removals journal is backed up as its own directory, copied after the
+        // database: a journal older than the database it is restored with would make
+        // the store refuse to open (its applied removals would be ahead of it).
+        assert_eq!(
+            parsed["entries"][2]["entry_id"],
+            "thalamus-harness/removals"
+        );
+        assert_eq!(parsed["entries"][2]["class"], "portable");
+        assert_eq!(parsed["entries"][2]["mechanism"], "filetree");
+        assert_eq!(parsed["entries"][2]["path"], "removals");
+        assert_eq!(parsed["entries"][2]["capture"], "after_databases");
         assert_eq!(
             parsed["entries"][1]["entry_id"],
             "thalamus-harness/store-high-water"

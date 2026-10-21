@@ -25,6 +25,16 @@ A rollback binary that predates `--migration-chains` cannot report its chains. I
 then taken from the store it last opened, which it migrated to its own chain ends; that is the
 same comparison as having no --rollback at all, and is printed as such.
 
+The store's removals journal is checked too. A module on cortexkit-store 0.4.0 or later can
+record each deletion that must survive a restore in `<store dir>/removals/journal`, and the
+database records how far it has applied that journal (`cortexkit_removals`). Neither is a
+migration chain, so the comparison above cannot see them. The check prints what it finds, and
+refuses a store no 0.4 build would open: one that has applied removals while its journal is
+missing, or whose journal ends before what the database has applied. An adopted journal is
+otherwise not a refusal, but it is printed with what a rollback means for it: a build on
+cortexkit-store before 0.4.0 opens the store and ignores the journal, so a removal it makes is
+not journaled and an older `store.db` restored under it brings removed content back.
+
 Exit codes: 0 safe to place, 1 refused, 2 could not measure (treat as refused).
 
 Usage:
@@ -66,19 +76,38 @@ def binary_chains(binary: str) -> dict[str, int]:
 
 
 def read_versions(uri: str) -> list[tuple[str, int]]:
+    return read_store(uri)[0]
+
+
+def read_store(uri: str) -> tuple[list[tuple[str, int]], int]:
+    """The namespace versions, and the removals sequence the database has applied (0 when
+    it has never applied one)."""
     conn = sqlite3.connect(uri, uri=True)
     try:
-        return conn.execute(
+        versions = conn.execute(
             "SELECT namespace, MAX(version) FROM cortexkit_schema_version GROUP BY namespace"
         ).fetchall()
+        applied = 0
+        if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='cortexkit_removals'"
+        ).fetchone():
+            row = conn.execute(
+                "SELECT applied_removal_seq FROM cortexkit_removals WHERE id = 1"
+            ).fetchone()
+            applied = max(int(row[0]), 0) if row else 0
+        return versions, applied
     finally:
         conn.close()
 
 
 def store_versions(path: str) -> dict[str, int]:
+    return store_state(path)[0]
+
+
+def store_state(path: str) -> tuple[dict[str, int], int]:
     # Read-only URI: the live gateway holds this store, and the check must not write to it.
     try:
-        rows = read_versions(f"file:{path}?mode=ro")
+        rows, applied = read_store(f"file:{path}?mode=ro")
     except sqlite3.Error as err:
         # A fresh `sqlite3 .backup` of the store keeps its WAL journal mode but has no
         # -shm file, and a read-only open cannot create one, so it fails with "unable
@@ -88,13 +117,63 @@ def store_versions(path: str) -> dict[str, int]:
         if os.path.exists(f"{path}-wal"):
             raise CannotMeasure(f"{path}: {err}") from err
         try:
-            rows = read_versions(f"file:{path}?mode=ro&immutable=1")
+            rows, applied = read_store(f"file:{path}?mode=ro&immutable=1")
         except sqlite3.Error as retry_err:
             raise CannotMeasure(f"{path}: {err}; immutable read: {retry_err}") from retry_err
         print(f"{path}: read as immutable (WAL-mode copy with no -wal file)")
     if not rows:
         raise CannotMeasure(f"{path}: cortexkit_schema_version holds no rows")
-    return {namespace: int(version) for namespace, version in rows}
+    return {namespace: int(version) for namespace, version in rows}, applied
+
+
+def journal_records(path: str) -> int | None:
+    """How many complete records the removals journal beside the store `path` holds, or
+    None when there is no journal. A final line without a line end is a torn append, which
+    the next open drops, so it is not counted."""
+    journal = os.path.join(os.path.dirname(os.path.abspath(path)), "removals", "journal")
+    try:
+        with open(journal, "rb") as handle:
+            data = handle.read()
+    except FileNotFoundError:
+        return None
+    except OSError as err:
+        raise CannotMeasure(f"{journal}: {err}") from err
+    complete = data.count(b"\n")
+    # The first complete line is the header; every later one is a record.
+    return max(complete - 1, 0)
+
+
+def check_removals(applied: int, records: int | None) -> tuple[list[str], list[str]]:
+    """Return (report lines, refusal reasons) for the store's removals journal."""
+    if records is None and applied == 0:
+        return ["  removals journal: none (the store has not adopted one)"], []
+    if records is None:
+        return (
+            [f"  removals journal: MISSING, but the store has applied removals up to {applied}  REFUSED"],
+            [
+                f"removals: the store has applied removals up to {applied} and removals/journal "
+                "is missing beside it; every build on cortexkit-store 0.4 refuses to open it"
+            ],
+        )
+    if records < applied:
+        return (
+            [f"  removals journal: {records} records, store applied {applied}  REFUSED"],
+            [
+                f"removals: the journal ends at record {records}, before the {applied} the "
+                "store has applied; every build on cortexkit-store 0.4 refuses to open it"
+            ],
+        )
+    return (
+        [
+            f"  removals journal: {records} records, store applied {applied}",
+            "    a rollback built on cortexkit-store before 0.4.0 opens this store and ignores "
+            "the journal: removals it makes are not journaled, and an older store.db restored "
+            "under it brings back what the journal removed",
+            "    a build on cortexkit-store 0.4 without a removals handler refuses this store "
+            "(RemovalsHandlerRequired)",
+        ],
+        [],
+    )
 
 
 def check(
@@ -136,7 +215,8 @@ def main(argv: list[str]) -> int:
 
     try:
         staged = binary_chains(args.staged)
-        store = store_versions(args.store)
+        store, applied = store_state(args.store)
+        records = journal_records(args.store)
     except CannotMeasure as err:
         print(f"COULD NOT MEASURE: {err}")
         return 2
@@ -152,6 +232,9 @@ def main(argv: list[str]) -> int:
 
     print(f"staged chains: {len(staged)}, store namespaces: {len(store)}")
     lines, refusals = check(staged, store, rollback)
+    removal_lines, removal_refusals = check_removals(applied, records)
+    lines += removal_lines
+    refusals += removal_refusals
     print("\n".join(lines))
     if refusals:
         print("REFUSED:")

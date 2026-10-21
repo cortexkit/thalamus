@@ -1415,62 +1415,20 @@ impl Runner {
             .store
             .snapshot(session_ref, |tx| tx.cleanup_started(&session.lineage))?;
         if starting {
-            let host_deleted = self
-                .store
-                .tombstone(session_ref, &session.lineage)?
-                .is_some_and(|(_, deleted)| deleted);
-            session.expired_at = Some(expired_at);
-            // Configuration is not ID-only: selections, Setup and provider params
-            // can all embed conversation text, just like the primary transcript.
-            session.launch.bootstrap = Default::default();
-            session.launch.selections.clear();
-            session.launch.scope = None;
-            session.launch.model = None;
-            session.launch.variant = None;
-            session.registrations.clear();
-            session.compaction = None;
-            session.host_model = None;
-            session.baseline.items.clear();
-            session.baseline.absent_items.clear();
-            session.baseline.tool_names.clear();
-            session.baseline.user_commands.clear();
-            session.baseline.effective = None;
-            session.baseline.pending = None;
-            session.baseline.rungs = None;
-            session.baseline.session_capabilities.clear();
-            session.ended_reason = Some(
-                if session.ended_reason.as_deref() == Some("deleted") {
-                    "deleted"
-                } else {
-                    "expired"
-                }
-                .into(),
-            );
-            session.senders.clear();
-            session.frozen.clear();
+            let reason = if session.ended_reason.as_deref() == Some("deleted") {
+                "deleted"
+            } else {
+                "expired"
+            };
             let now = self.now();
-            self.store.write(session_ref, |tx| {
-                tx.tombstone(&session.lineage, expired_at)?;
-                tx.put_session(&session, now)?;
-                let mut sends: Vec<SendRecord> = tx.sends()?;
-                for send in &mut sends {
-                    send.prompt = None;
-                    if let Some(ordered) = &mut send.ordered {
-                        ordered.dedupe_key = None;
-                        ordered.tool_result = None;
-                    }
-                    tx.put_send(&send.send_id.clone(), send)?;
-                }
-                tx.erase_content()?;
-                tx.start_cleanup(
-                    &session.lineage,
-                    session.host.as_ref().map(|host| host.native_id.0.as_str()),
-                )?;
-                if host_deleted {
-                    tx.cleanup_done(&session.lineage, "host")?;
-                }
-                Ok(())
-            })?;
+            // Journaled before anything is erased, so an older copy of the store that
+            // still holds this lifetime loses it again when it is opened or placed.
+            self.store.remove(
+                session_ref,
+                crate::removals::RUNNER_SESSION,
+                super::retention::removal_ids(session_ref, &session.lineage, expired_at, reason),
+                |tx| super::retention::retire_lifetime(tx, &mut session, expired_at, reason, now),
+            )?;
             // The tombstone and the content erasure are durable; the host's own copy
             // is not yet deleted.
             #[cfg(feature = "runner-crash-hooks")]

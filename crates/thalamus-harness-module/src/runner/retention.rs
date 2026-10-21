@@ -54,3 +54,178 @@ impl Runner {
         Ok(())
     }
 }
+
+/// What a retired lifetime's removals-journal record names, in this order: the
+/// session, the lineage that was retired, when it expired (milliseconds) and why
+/// (`expired` or `deleted`). All four are needed to repeat the erase exactly on an
+/// older copy of the store, which may hold none of them any more.
+pub(crate) fn removal_ids(
+    session_ref: &str,
+    lineage: &str,
+    expired_at: u64,
+    reason: &str,
+) -> Vec<String> {
+    vec![
+        session_ref.to_owned(),
+        lineage.to_owned(),
+        expired_at.to_string(),
+        reason.to_owned(),
+    ]
+}
+
+/// The database half of retiring a session lifetime, run in one transaction: write
+/// the tombstone, strip every conversation-bearing field from the session record, drop
+/// the prompts kept on its sends, erase the session-owned tables (the user-command
+/// records included) and start the cleanup receipts that finish the compaction, shim
+/// and host copies. `session` is left as written, for the cleanup that follows.
+///
+/// The live expiry and deletion run this through `SqliteStore::remove`, which journals
+/// the removal first; the removals journal's replay runs it again on any older copy of
+/// the store, so a restored copy loses exactly what the live store lost. It touches
+/// only the database: the host's own copy is deleted by the cleanup receipts it starts.
+pub(crate) fn retire_lifetime(
+    tx: &mut store::Tx<'_>,
+    session: &mut SessionRecord,
+    expired_at: u64,
+    reason: &str,
+    now: u64,
+) -> rusqlite::Result<()> {
+    // A tombstone written before cleanup receipts existed may already record that the
+    // host's copy is gone.
+    let host_deleted = tx.tombstone_host_deleted(&session.lineage)?;
+    session.expired_at = Some(expired_at);
+    // Configuration is not ID-only: selections, Setup and provider params can all
+    // embed conversation text, just like the primary transcript.
+    session.launch.bootstrap = Default::default();
+    session.launch.selections.clear();
+    session.launch.scope = None;
+    session.launch.model = None;
+    session.launch.variant = None;
+    session.registrations.clear();
+    session.compaction = None;
+    session.host_model = None;
+    session.baseline.items.clear();
+    session.baseline.absent_items.clear();
+    session.baseline.tool_names.clear();
+    session.baseline.user_commands.clear();
+    session.baseline.effective = None;
+    session.baseline.pending = None;
+    session.baseline.rungs = None;
+    session.baseline.session_capabilities.clear();
+    session.ended_reason = Some(reason.into());
+    session.senders.clear();
+    session.frozen.clear();
+    tx.tombstone(&session.lineage, expired_at)?;
+    tx.put_session(session, now)?;
+    let mut sends: Vec<SendRecord> = tx.sends()?;
+    for send in &mut sends {
+        send.prompt = None;
+        if let Some(ordered) = &mut send.ordered {
+            ordered.dedupe_key = None;
+            ordered.tool_result = None;
+        }
+        tx.put_send(&send.send_id.clone(), send)?;
+    }
+    tx.erase_content()?;
+    tx.start_cleanup(
+        &session.lineage,
+        session.host.as_ref().map(|host| host.native_id.0.as_str()),
+    )?;
+    if host_deleted {
+        tx.cleanup_done(&session.lineage, "host")?;
+    }
+    Ok(())
+}
+
+/// Replay one journaled retirement onto `tx`'s database: the same [`retire_lifetime`]
+/// the live path ran, against the session record this copy holds.
+///
+/// - A copy without the runner's tables, or without this session, holds nothing of it.
+/// - A copy whose session record already started its cleanup has had this erase (the
+///   live store at adoption, or a copy restored twice), so nothing is written again.
+/// - A copy holding an older lineage of the session is retired as it stands: the live
+///   erase deleted every lineage's rows, since the content tables are keyed by session.
+///   The journaled lineage gets its tombstone as well, so it can never be written.
+pub(crate) fn replay_removal(
+    tx: &rusqlite::Transaction<'_>,
+    ids: &[String],
+    at_ms: u64,
+) -> rusqlite::Result<()> {
+    let malformed = || {
+        rusqlite::Error::ToSqlConversionFailure(
+            format!("runner session removal ids {ids:?} are not [session_ref, lineage, expired_at, reason]").into(),
+        )
+    };
+    let [session_ref, lineage, expired_at, reason] = ids else {
+        return Err(malformed());
+    };
+    let expired_at: u64 = expired_at.parse().map_err(|_| malformed())?;
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='harness_runner_session')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !exists {
+        return Ok(());
+    }
+    let mut handle = store::Tx::detached(tx, session_ref);
+    let Some(mut session) = handle.session::<SessionRecord>()? else {
+        return Ok(());
+    };
+    if handle.cleanup_started(&session.lineage)? {
+        return Ok(());
+    }
+    retire_lifetime(&mut handle, &mut session, expired_at, reason, at_ms)?;
+    if session.lineage != *lineage {
+        handle.tombstone(lineage, expired_at)?;
+    }
+    Ok(())
+}
+
+/// One journal record per lifetime retired before the store kept a removals journal:
+/// each tombstone, with the reason its session record gives when it is still that
+/// lineage's record, `expired` otherwise.
+pub(crate) fn backfill_removals(
+    conn: &rusqlite::Connection,
+) -> rusqlite::Result<Vec<(String, Vec<String>)>> {
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='harness_runner_tombstone')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !exists {
+        return Ok(Vec::new());
+    }
+    let sessions: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='harness_runner_session')",
+        [],
+        |r| r.get(0),
+    )?;
+    let query = if sessions {
+        "SELECT t.session_ref, t.lineage, t.expired_at,
+                CASE WHEN json_extract(s.record,'$.lineage') = t.lineage
+                     AND json_extract(s.record,'$.ended_reason') = 'deleted'
+                     THEN 'deleted' ELSE 'expired' END
+         FROM harness_runner_tombstone t
+         LEFT JOIN harness_runner_session s ON s.session_ref = t.session_ref
+         ORDER BY t.expired_at, t.session_ref, t.lineage"
+    } else {
+        "SELECT session_ref, lineage, expired_at, 'expired' FROM harness_runner_tombstone
+         ORDER BY expired_at, session_ref, lineage"
+    };
+    let mut statement = conn.prepare(query)?;
+    let rows = statement.query_map([], |r| {
+        let session_ref: String = r.get(0)?;
+        let lineage: String = r.get(1)?;
+        let expired_at: i64 = r.get(2)?;
+        let reason: String = r.get(3)?;
+        Ok(removal_ids(
+            &session_ref,
+            &lineage,
+            expired_at.max(0) as u64,
+            &reason,
+        ))
+    })?;
+    rows.map(|ids| ids.map(|ids| (crate::removals::RUNNER_SESSION.to_owned(), ids)))
+        .collect()
+}

@@ -28,6 +28,7 @@ mod notices;
 mod pi;
 mod resources;
 mod retention;
+pub(crate) use retention::erase_stream;
 pub mod source;
 #[cfg(test)]
 mod tests;

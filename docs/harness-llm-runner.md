@@ -530,6 +530,27 @@ Callback outboxes and agent-data transfer journals have independent lifetimes an
 are not deleted by session retirement. Logical SQL deletion does not promise
 forensic erasure of SQLite free pages, WAL files or external backups.
 
+**Removals journal.** The tombstone and receipts live in `store.db`, so a backup
+of `store.db` taken before an expiry or deletion holds the session and no record
+that it was removed. Every retirement is therefore also written to the store's
+removals journal, `<store dir>/removals/journal` (cortexkit-store 0.4.0), as a
+`runner_session` record `[session_ref, lineage, expired_at_ms, reason]`, synced
+before the transaction above runs. Each open of the store, and restore-install's
+copy before it is placed, replays every record the database has not applied through
+the same transaction (`runner::retention::retire_lifetime`), so a restored copy loses
+the session's transcript, configuration and user-command records again and starts
+the same cleanup receipts. The first open with the journal backfills one record per
+existing tombstone. Pruned head-backup streams are journaled the same way
+(`head_backup_stream`). The journal is backed up as its own Engram entry
+(`removals/`, `filetree`, `"capture": "after_databases"`), copied after the
+database. **Restore rule:** use the newest journal you have, never one older than
+the store it goes with; restoring the journal together with its database from the
+same backup is fine. A journal older than the database refuses the open
+(`removals_journal_behind_store`), and a database that has applied removals with no
+journal beside it refuses too (`removals_journal_missing`). restore-install follows
+the rule by replaying the live journal onto the copy. A build on cortexkit-store
+before 0.4.0 opens a store that has a journal and ignores it.
+
 The loopback-provider test `real_opencode1_frozen_system_and_fail_closed` runs
 against both OpenCode 1.18.35 builds using `THALAMUS_OPENCODE_BIN`. It restarts
 the runner and reopens the bridge's system-store handle while preserving the

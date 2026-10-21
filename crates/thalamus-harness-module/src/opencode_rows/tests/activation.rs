@@ -276,7 +276,7 @@ fn commit_crash_helper() {
     let config: Config = serde_json::from_str(&config).unwrap();
     let path = std::env::var("OC_TEST_COMMIT_STORE").unwrap();
     let store = Arc::new(
-        cortexkit_store::open_sqlite(&StorageDescriptor {
+        crate::removals::open(&StorageDescriptor {
             module_id: "thalamus-harness".into(),
             storage_namespace: "thalamus-harness".into(),
             isolation: Isolation::Module,
@@ -326,7 +326,7 @@ async fn crash_after_commit_retry_does_not_reinstall() {
         .unwrap();
     assert_eq!(status.code(), Some(77));
     let store = Arc::new(
-        cortexkit_store::open_sqlite(&StorageDescriptor {
+        crate::removals::open(&StorageDescriptor {
             module_id: "thalamus-harness".into(),
             storage_namespace: "thalamus-harness".into(),
             isolation: Isolation::Module,

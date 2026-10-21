@@ -46,6 +46,19 @@ pub fn start_top_up(handle: &Arc<HighWater>) {
     });
 }
 
+/// Whether `session`'s lifetime is retired: the same condition the retention fence
+/// triggers on `harness_runner_event` refuse writes under.
+fn retired(tx: &Transaction<'_>, session: &str) -> rusqlite::Result<bool> {
+    if !exists(tx, "runner_retention")? {
+        return Ok(false);
+    }
+    tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runner_retention WHERE session=?1 AND retired=1)",
+        [session],
+        |r| r.get(0),
+    )
+}
+
 fn repair(tx: &Transaction<'_>, scrub: &Scrub) -> rusqlite::Result<()> {
     runner::repair(tx, scrub)?;
     thalamus_harness::high_water::repair(tx, scrub)?;
@@ -71,6 +84,13 @@ fn repair(tx: &Transaction<'_>, scrub: &Scrub) -> rusqlite::Result<()> {
                 params![session, scrub.raise(LINEAGES.name).apply(lineage_no),scrub.raise(LINEAGES.name).apply(lineage_generation)],
             )?;
             scrub.mark_affected(tx, runner::OWNER, &session)?;
+            // A retired session has no event log left to tell, and its retention fence
+            // refuses every new event row, so the restore notice would fail the whole
+            // open. Every restore of a store holding a retired session reaches this,
+            // including one whose removals journal retired a session during the open.
+            if retired(tx, &session)? {
+                continue;
+            }
             let wal: i64 = tx.query_row(
                 "SELECT COALESCE(MAX(wal_seq),0)+1 FROM harness_runner_event WHERE session_ref=?1",
                 [&session],

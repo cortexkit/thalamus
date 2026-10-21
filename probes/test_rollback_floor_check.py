@@ -342,6 +342,64 @@ class RollbackFloorCheck(unittest.TestCase):
         self.assertIn("mid: staged 5 = store 5", out)
         self.assertNotIn("read as immutable", out)
 
+    HARNESS = {"harness_ledger": 5, "harness_delete": 1, "harness_open": 1}
+
+    def adopt(self, applied: int, records: int | None) -> str:
+        """A harness store that has applied `applied` journaled removals, with a journal of
+        `records` records beside it (None: no journal)."""
+        path = self.store(self.HARNESS)
+        conn = sqlite3.connect(path)
+        conn.execute(
+            "CREATE TABLE cortexkit_removals (id INTEGER PRIMARY KEY CHECK (id = 1), "
+            "applied_removal_seq INTEGER NOT NULL)"
+        )
+        conn.execute("INSERT INTO cortexkit_removals VALUES (1, ?)", (applied,))
+        conn.commit()
+        conn.close()
+        if records is not None:
+            journal = self.root / "removals" / "journal"
+            journal.parent.mkdir()
+            lines = ['{"format":1,"owner":{"module_id":"thalamus-harness","storage_namespace":"default"}}']
+            lines += [
+                f'{{"seq":{seq},"kind":"head_backup_stream","ids":["r{seq}"],"at_ms":0,"crc":"00000000"}}'
+                for seq in range(1, records + 1)
+            ]
+            journal.write_text("\n".join(lines) + "\n")
+        return path
+
+    def test_a_store_without_a_journal_says_so(self) -> None:
+        store = self.store(self.HARNESS)
+        code, out = self.run_probe("--staged", self.binary("staged", self.HARNESS), "--store", store)
+        self.assertEqual(code, 0, out)
+        self.assertIn("removals journal: none", out)
+
+    def test_an_adopted_journal_is_reported_with_what_a_rollback_means(self) -> None:
+        store = self.adopt(applied=2, records=2)
+        code, out = self.run_probe("--staged", self.binary("staged", self.HARNESS), "--store", store)
+        self.assertEqual(code, 0, out)
+        self.assertIn("removals journal: 2 records, store applied 2", out)
+        self.assertIn("before 0.4.0 opens this store and ignores the journal", out)
+
+    def test_a_torn_final_journal_line_is_not_counted(self) -> None:
+        store = self.adopt(applied=1, records=1)
+        journal = self.root / "removals" / "journal"
+        journal.write_text(journal.read_text() + '{"seq":2,"kind":"head_')
+        code, out = self.run_probe("--staged", self.binary("staged", self.HARNESS), "--store", store)
+        self.assertEqual(code, 0, out)
+        self.assertIn("removals journal: 1 records, store applied 1", out)
+
+    def test_applied_removals_without_a_journal_are_refused(self) -> None:
+        store = self.adopt(applied=3, records=None)
+        code, out = self.run_probe("--staged", self.binary("staged", self.HARNESS), "--store", store)
+        self.assertEqual(code, 1, out)
+        self.assertIn("removals/journal is missing", out)
+
+    def test_a_journal_behind_the_store_is_refused(self) -> None:
+        store = self.adopt(applied=3, records=2)
+        code, out = self.run_probe("--staged", self.binary("staged", self.HARNESS), "--store", store)
+        self.assertEqual(code, 1, out)
+        self.assertIn("the journal ends at record 2, before the 3", out)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -10,7 +10,7 @@ use thalamus_harness::ledger::llm_runner::{self, MIGRATIONS, NAMESPACE, VERSION}
 
 fn open_db(path: &Path) -> Arc<SqliteStore> {
     Arc::new(
-        cortexkit_store::open_sqlite(&StorageDescriptor {
+        crate::removals::open(&StorageDescriptor {
             module_id: "entry-tests".into(),
             storage_namespace: "entry-tests".into(),
             isolation: Isolation::Module,

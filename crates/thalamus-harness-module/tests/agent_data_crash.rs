@@ -23,7 +23,7 @@ fn open(root: &Path) -> Ledger {
         },
     };
     Ledger::open(
-        Arc::new(cortexkit_store::open_sqlite(&descriptor).unwrap()),
+        Arc::new(thalamus_harness_module::removals::open(&descriptor).unwrap()),
         HoldLimit(1000),
     )
     .unwrap()
@@ -174,7 +174,7 @@ fn agent_data_crash_child() {
             },
         };
         drop(ledger);
-        let store: SqliteStore = cortexkit_store::open_sqlite(&descriptor).unwrap();
+        let store: SqliteStore = thalamus_harness_module::removals::open(&descriptor).unwrap();
         store
             .with_conn_fenced::<()>(|tx| {
                 tx.execute("UPDATE harness_agent_swap SET active=1", [])?;

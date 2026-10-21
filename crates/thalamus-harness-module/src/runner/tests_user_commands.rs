@@ -5,6 +5,8 @@ mod crash;
 mod liveness;
 #[path = "tests_user_command_policy.rs"]
 mod policy;
+#[path = "tests_user_command_removals.rs"]
+mod removals;
 
 fn plan(providers: &[&str], interactive: Option<Value>) -> Value {
     let mut canonical = providers.to_vec();

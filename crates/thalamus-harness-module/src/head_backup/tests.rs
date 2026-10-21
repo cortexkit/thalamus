@@ -80,7 +80,7 @@ impl Fixture {
             busy_timeout_ms: 100,
         };
         let store = Arc::new(
-            cortexkit_store::open_sqlite(&StorageDescriptor {
+            crate::removals::open(&StorageDescriptor {
                 module_id: "thalamus-harness".into(),
                 storage_namespace: "thalamus-harness".into(),
                 isolation: Isolation::Module,

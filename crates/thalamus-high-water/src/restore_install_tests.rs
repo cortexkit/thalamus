@@ -8,8 +8,11 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use cortexkit_store::{Isolation, Migration, SqliteStore, StorageBackend, StorageDescriptor};
-use rusqlite::params;
+use cortexkit_store::{
+    Isolation, Migration, RemovalRecord, RemovalsHandler, SqliteOpenOptions, SqliteStore,
+    StorageBackend, StorageDescriptor,
+};
+use rusqlite::{params, Transaction};
 
 use crate::restore_install::{self, Fault, Module, Refusal, Request, VerifyError};
 use crate::{check, Config, Family, HighWater, Scrub, Unbounded, SIDECAR_FILE};
@@ -42,6 +45,7 @@ fn module(default_dir: &Path) -> Module<'static> {
         identifying_namespaces: &["demo"],
         chains: vec![("demo".into(), 1), (crate::NAMESPACE.into(), 1)],
         migrate: &migrate,
+        removals: None,
     }
 }
 
@@ -747,4 +751,251 @@ fn a_copy_placed_over_an_install_with_a_lower_lease_epoch_opens_and_writes() {
     .unwrap();
     let (store, handle) = open(&existing);
     allocate(&store, &handle, "s");
+}
+
+// ---- Stores that keep a removals journal --------------------------------------
+//
+// A module that keeps a removals journal records each deletion in
+// `<dir>/removals/journal`, outside `store.db`. A backup of `store.db` taken before a
+// deletion still holds the deleted rows, so restore-install must replay the live
+// journal onto the copy before placing it.
+
+/// The demo module's removals: a record of kind `demo_session` deletes those
+/// sessions' counters.
+struct DemoRemovals {
+    /// Fail every replay, as a module whose erase hits an error would.
+    fail: bool,
+}
+
+impl RemovalsHandler for DemoRemovals {
+    fn replay(&self, tx: &Transaction<'_>, record: &RemovalRecord) -> rusqlite::Result<()> {
+        if self.fail {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        erase_demo(tx, record)
+    }
+}
+
+/// The one erase both the live removal and the replay run. The replay runs before the
+/// module's migrations, so a copy without the table has nothing to erase.
+fn erase_demo(tx: &Transaction<'_>, record: &RemovalRecord) -> rusqlite::Result<()> {
+    assert_eq!(record.kind, "demo_session");
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'demo_counter')",
+        [],
+        |row| row.get(0),
+    )?;
+    if exists {
+        for id in &record.ids {
+            tx.execute("DELETE FROM demo_counter WHERE session = ?1", [id])?;
+        }
+    }
+    Ok(())
+}
+
+static REPLAY: DemoRemovals = DemoRemovals { fail: false };
+static FAILING_REPLAY: DemoRemovals = DemoRemovals { fail: true };
+
+fn journaled_module(default_dir: &Path) -> Module<'static> {
+    Module {
+        removals: Some(&REPLAY),
+        ..module(default_dir)
+    }
+}
+
+/// The module's normal open for a store that keeps a journal: the journal is replayed
+/// (and, on the first open, created) before the chain and the high-water check run.
+fn open_journaled(dir: &Path) -> (Arc<SqliteStore>, Arc<HighWater>) {
+    let store = Arc::new(
+        cortexkit_store::open_sqlite_with_removals(
+            &descriptor(dir, MODULE, MODULE),
+            SqliteOpenOptions::default(),
+            &REPLAY,
+        )
+        .unwrap(),
+    );
+    store.migrate("demo", DEMO).unwrap();
+    let path = dir.join("store.db");
+    let mut config = Config::new(MODULE, &path, FAMILIES);
+    config.boot = Some("boot-a".into());
+    let handle = check(&store, &config)
+        .unwrap()
+        .finish(store.clone(), repair)
+        .unwrap();
+    (store, handle)
+}
+
+fn remove_session(store: &SqliteStore, session: &str) {
+    store.remove("demo_session", [session], erase_demo).unwrap();
+}
+
+fn live_journal(dir: &Path) -> PathBuf {
+    cortexkit_store::RemovalJournal::path(&descriptor(dir, MODULE, MODULE)).unwrap()
+}
+
+/// Sessions `s` and `t` each hold a number; the backup is taken while both exist, and
+/// `t` is removed through the journal after it.
+fn journaled_rig() -> Rig {
+    let root = tempfile::tempdir().unwrap();
+    let live = root.path().join("data");
+    std::fs::create_dir(&live).unwrap();
+    std::fs::create_dir(root.path().join("engram")).unwrap();
+    let restored = root.path().join("engram").join("store.db");
+    {
+        let (store, handle) = open_journaled(&live);
+        allocate(&store, &handle, "s");
+        allocate(&store, &handle, "t");
+        backup(&live, &restored);
+        remove_session(&store, "t");
+        handle.close().unwrap();
+    }
+    assert_eq!(
+        sessions(&restored),
+        ["s", "t"],
+        "the backup predates the removal"
+    );
+    Rig {
+        _root: root,
+        live,
+        restored,
+    }
+}
+
+/// The sessions a store file holds, read without opening it as a store.
+fn sessions(path: &Path) -> Vec<String> {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    let mut statement = conn
+        .prepare("SELECT session FROM demo_counter ORDER BY session")
+        .unwrap();
+    let rows = statement
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<String>>>()
+        .unwrap();
+    rows
+}
+
+fn refused_by(module: &Module<'_>, rig: &Rig, request: &Request) -> Refusal {
+    let before = snapshot(&rig.live);
+    let refusal = restore_install::install(module, request, Fault::None)
+        .expect_err("the install must be refused");
+    assert_same(
+        &snapshot(&rig.live),
+        &before,
+        &format!("a refusal ({refusal:?}) must leave the live directory as it was"),
+    );
+    refusal
+}
+
+#[test]
+fn a_restored_copy_does_not_bring_back_what_the_live_journal_removed() {
+    let rig = journaled_rig();
+    let placed =
+        restore_install::install(&journaled_module(&rig.live), &request(&rig), Fault::None)
+            .unwrap();
+    assert_eq!(
+        sessions(&placed.store),
+        ["s"],
+        "the removal journaled after the backup must be replayed onto the copy before it is placed"
+    );
+    // The module's own open afterwards has nothing left to replay and serves the same.
+    let (store, handle) = open_journaled(&rig.live);
+    assert_eq!(store.applied_removal_seq().unwrap(), 1);
+    handle.close().unwrap();
+    drop(store);
+    assert_eq!(sessions(&rig.live.join("store.db")), ["s"]);
+}
+
+#[test]
+fn a_copy_ahead_of_the_live_journal_is_refused_by_name() {
+    let rig = journaled_rig();
+    // An older journal in the live directory: the copy below has applied one more
+    // record than it holds.
+    let older = std::fs::read(live_journal(&rig.live)).unwrap();
+    {
+        let (store, handle) = open_journaled(&rig.live);
+        remove_session(&store, "s");
+        backup(&rig.live, &rig.restored);
+        handle.close().unwrap();
+    }
+    std::fs::write(live_journal(&rig.live), older).unwrap();
+
+    let refusal = refused_by(&journaled_module(&rig.live), &rig, &request(&rig));
+    assert_eq!(refusal.code(), "copy-ahead-of-removals");
+    assert_eq!(
+        refusal,
+        Refusal::CopyAheadOfRemovals {
+            journal_seq: 1,
+            copy_seq: 2
+        }
+    );
+}
+
+#[test]
+fn a_failed_replay_refuses_and_leaves_the_live_store_in_place() {
+    let rig = journaled_rig();
+    let failing = Module {
+        removals: Some(&FAILING_REPLAY),
+        ..module(&rig.live)
+    };
+    let refusal = refused_by(&failing, &rig, &request(&rig));
+    assert_eq!(refusal.code(), "verify-failed", "{refusal:?}");
+    assert!(!rig.live.join(restore_install::UNDO_DIR).exists());
+}
+
+#[test]
+fn a_module_without_a_replay_refuses_a_store_that_keeps_a_journal() {
+    let rig = journaled_rig();
+    let refusal = refused_by(&module(&rig.live), &rig, &request(&rig));
+    assert_eq!(refusal, Refusal::RemovalsHandlerRequired);
+    assert_eq!(refusal.code(), "removals-handler-required");
+}
+
+#[test]
+fn a_copy_that_applied_removals_is_refused_when_the_live_journal_is_gone() {
+    let rig = journaled_rig();
+    {
+        let (store, handle) = open_journaled(&rig.live);
+        backup(&rig.live, &rig.restored);
+        handle.close().unwrap();
+        drop(store);
+    }
+    std::fs::remove_dir_all(rig.live.join("removals")).unwrap();
+    let refusal = refused_by(&journaled_module(&rig.live), &rig, &request(&rig));
+    assert_eq!(refusal.code(), "removals-journal-missing", "{refusal:?}");
+    assert!(matches!(
+        refusal,
+        Refusal::RemovalsJournalMissing { copy_seq: 1, .. }
+    ));
+}
+
+#[test]
+fn a_damaged_live_journal_is_refused_by_name() {
+    let rig = journaled_rig();
+    {
+        let (store, handle) = open_journaled(&rig.live);
+        remove_session(&store, "s");
+        handle.close().unwrap();
+    }
+    // Damage the first record, which is not the journal's last line: that is never a
+    // torn append, so the open must refuse rather than drop it.
+    let path = live_journal(&rig.live);
+    let text = std::fs::read_to_string(&path).unwrap();
+    let damaged = text.replacen("demo_session", "demo_sessiox", 1);
+    assert_ne!(damaged, text);
+    std::fs::write(&path, damaged).unwrap();
+    let refusal = refused_by(&journaled_module(&rig.live), &rig, &request(&rig));
+    assert_eq!(refusal.code(), "removals-journal-unreadable", "{refusal:?}");
+}
+
+#[test]
+fn a_live_journal_naming_another_owner_is_refused_by_name() {
+    let rig = journaled_rig();
+    let path = live_journal(&rig.live);
+    let text = std::fs::read_to_string(&path).unwrap();
+    let foreign = text.replacen(MODULE, "someone-else", 1);
+    assert_ne!(foreign, text);
+    std::fs::write(&path, foreign).unwrap();
+    let refusal = refused_by(&journaled_module(&rig.live), &rig, &request(&rig));
+    assert_eq!(refusal.code(), "removals-owner-mismatch", "{refusal:?}");
 }
