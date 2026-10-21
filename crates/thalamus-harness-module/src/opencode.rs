@@ -1164,6 +1164,7 @@ fn facts() -> HostFacts {
     }
 }
 
+// The fake OpenCode configuration is shared with the full-start test in tests.rs.
 #[cfg(test)]
 #[path = "opencode_tests.rs"]
-mod tests;
+pub(crate) mod tests;

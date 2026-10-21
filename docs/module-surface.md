@@ -17,6 +17,7 @@ reply is `{"result": ...}`. A refused management request is an error frame with 
 | `ck-thalamus --version`, `-V` | Print `ck-thalamus <version> (commit <sha>)` and exit; a build from a modified tree prints `(dirty)` and one whose commit could not be read prints `(commit unknown)`. |
 | `ck-thalamus --migration-chains` | Print the store migration chains this build applies, as `{"<namespace>": <highest version>}`, and exit without opening any store. |
 | `ck-thalamus --help`, `-h` | Print usage and exit. |
+| `ck-thalamus restore-install <restored-db> [--into <dir>]` | Place a store Engram restored over the stopped gateway's store; see [the gateway README](../crates/thalamus-module/README.md#operator-placing-a-restored-store). |
 
 Help, version and migration chains are answered before any file is read or socket
 opened. Proven by `tests::migration_chains_flag_prints_every_chain_as_json`.
@@ -190,6 +191,7 @@ all zeros with `armed` above zero means no reduction was requested; all zeros wi
 | `ck-thalamus-harness --version`, `-V` | Print the version line and exit. |
 | `ck-thalamus-harness --migration-chains` | Print the applied store migration namespaces and versions as JSON and exit. |
 | `ck-thalamus-harness --help`, `-h` | Print usage and exit. |
+| `ck-thalamus-harness restore-install <restored-db> [--into <dir>]` | Place a store Engram restored over the stopped module's store; see [the module README](../crates/thalamus-harness-module/README.md#operator-placing-a-restored-store). |
 
 Exactly one command is accepted. An unknown argument is refused before the launch
 nonce, the connection file or the daemon is touched. Proven by

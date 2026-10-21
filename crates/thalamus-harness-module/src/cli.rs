@@ -11,10 +11,19 @@ pub enum Command {
     Version,
     MigrationChains,
     Run(PathBuf),
+    /// `restore-install` and the arguments after it, which its own parser reads.
+    RestoreInstall(Vec<OsString>),
 }
 
 pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, Error> {
-    let mut args = args.into_iter();
+    let mut args = args.into_iter().peekable();
+    if args
+        .peek()
+        .is_some_and(|arg| arg == thalamus_high_water::restore_install::SUBCOMMAND)
+    {
+        args.next();
+        return Ok(Command::RestoreInstall(args.collect()));
+    }
     let mut command = None;
     while let Some(arg) = args.next() {
         let next = match arg.to_str() {
@@ -55,8 +64,71 @@ pub fn version() -> String {
     )
 }
 
+/// `{"<namespace>": <highest version>, ...}` for every chain in [`chain_versions`],
+/// the form `probes/rollback_floor_check.py` reads.
 pub fn migration_chains() -> String {
-    serde_json::json!({"runner_retention": 1, "harness_runner_cleanup": 1, thalamus_high_water::NAMESPACE: last(thalamus_high_water::MIGRATIONS), "harness_head_backup": 1, "harness_head_backup_scan": 1, "harness_head_backup_receive": 1, "harness_head_backup_spool": 1, "harness_head_backup_admission": 1, "harness_head_backup_policy": 1, HARNESS_LEDGER_NAMESPACE: MIGRATION_VERSION, thalamus_harness::ledger::delete::NAMESPACE: thalamus_harness::ledger::delete::VERSION, thalamus_harness::ledger::open::NAMESPACE: thalamus_harness::ledger::open::VERSION, thalamus_harness::ledger::llm_runner::NAMESPACE: thalamus_harness::ledger::llm_runner::VERSION, crate::ledger_ui::NAMESPACE: crate::ledger_ui::MIGRATION_VERSION, crate::bridge::shim::NAMESPACE: crate::bridge::shim::MIGRATION_VERSION, crate::compaction::service::NAMESPACE: crate::compaction::service::MIGRATION_VERSION, thalamus_runner_core::compaction::store::NAMESPACE: last(thalamus_runner_core::compaction::store::MIGRATIONS), thalamus_runner_core::NAMESPACE: last(thalamus_runner_core::MIGRATIONS)}).to_string()
+    let chains: serde_json::Map<String, serde_json::Value> = chain_versions()
+        .into_iter()
+        .map(|(namespace, version)| (namespace.to_string(), version.into()))
+        .collect();
+    serde_json::Value::Object(chains).to_string()
+}
+
+/// Every migration chain a start applies to `store.db` with every feature configured,
+/// with its highest version. Chains whose migrations are written inline where their
+/// store opens are listed here by name and version.
+///
+/// `tests::a_full_start_records_exactly_the_reported_chains` opens a fresh store the
+/// way a start does and fails when the store records a chain missing here, or a
+/// different version, so an inline chain cannot be added or raised without this list.
+pub fn chain_versions() -> Vec<(&'static str, u32)> {
+    use thalamus_harness::ledger::{delete, llm_runner, open};
+    vec![
+        (HARNESS_LEDGER_NAMESPACE, MIGRATION_VERSION),
+        (delete::NAMESPACE, delete::VERSION),
+        (open::NAMESPACE, open::VERSION),
+        (llm_runner::NAMESPACE, llm_runner::VERSION),
+        (
+            thalamus_high_water::NAMESPACE,
+            last(thalamus_high_water::MIGRATIONS),
+        ),
+        (
+            crate::ledger_ui::NAMESPACE,
+            crate::ledger_ui::MIGRATION_VERSION,
+        ),
+        (
+            crate::bridge::shim::NAMESPACE,
+            crate::bridge::shim::MIGRATION_VERSION,
+        ),
+        (
+            crate::compaction::service::NAMESPACE,
+            crate::compaction::service::MIGRATION_VERSION,
+        ),
+        (
+            thalamus_runner_core::compaction::store::NAMESPACE,
+            last(thalamus_runner_core::compaction::store::MIGRATIONS),
+        ),
+        (
+            thalamus_runner_core::NAMESPACE,
+            last(thalamus_runner_core::MIGRATIONS),
+        ),
+        (
+            crate::session_events::store::NAMESPACE,
+            last(crate::session_events::store::MIGRATIONS),
+        ),
+        // Written inline where their stores open.
+        ("runner_retention", 1),
+        ("harness_runner_cleanup", 1),
+        ("harness_head_backup", 1),
+        ("harness_head_backup_scan", 1),
+        ("harness_head_backup_receive", 1),
+        ("harness_head_backup_spool", 1),
+        ("harness_head_backup_admission", 1),
+        ("harness_head_backup_policy", 1),
+        ("harness_head_backup_retention", 1),
+        ("harness_opencode_rows", 1),
+        ("harness_opencode_agent_data", 1),
+    ]
 }
 
 fn last(chain: &[cortexkit_store::Migration]) -> u32 {
@@ -120,6 +192,12 @@ mod tests {
             parse(["--subc", "x"].map(OsString::from)).unwrap(),
             Command::Run("x".into())
         );
+        // The subcommand hands everything after it to its own closed parser.
+        assert_eq!(
+            parse(["restore-install", "copy.db", "--bad"].map(OsString::from)).unwrap(),
+            Command::RestoreInstall(vec!["copy.db".into(), "--bad".into()])
+        );
+        assert!(parse(["--version", "restore-install"].map(OsString::from)).is_err());
     }
     #[test]
     fn provenance_and_migration_probes_are_honest() {
@@ -140,7 +218,7 @@ mod tests {
         }
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&migration_chains()).unwrap(),
-            serde_json::json!({"runner_retention":1,"harness_runner_cleanup":1,"high_water":1,"harness_head_backup":1,"harness_head_backup_scan":1,"harness_head_backup_receive":1,"harness_head_backup_spool":1,"harness_head_backup_admission":1,"harness_head_backup_policy":1,"harness_delete":1,"harness_ledger":5,"harness_open":1,"harness_runner":3,"harness_shim":1,"harness_ui":1,"harness_compaction":1,"runner_compaction":3,"runner_tags":1})
+            serde_json::json!({"runner_retention":1,"harness_runner_cleanup":1,"high_water":1,"harness_head_backup":1,"harness_head_backup_scan":1,"harness_head_backup_receive":1,"harness_head_backup_spool":1,"harness_head_backup_admission":1,"harness_head_backup_policy":1,"harness_delete":1,"harness_ledger":5,"harness_open":1,"harness_runner":3,"harness_shim":1,"harness_ui":1,"harness_compaction":1,"runner_compaction":3,"runner_tags":1,"harness_events":1,"harness_head_backup_retention":1,"harness_opencode_rows":1,"harness_opencode_agent_data":1})
         );
         assert_eq!(
             provenance(None).wire_crate_version.as_deref(),

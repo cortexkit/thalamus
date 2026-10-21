@@ -142,39 +142,46 @@ pub use usage_store::{UsageRecordCausality, UsageStore};
 /// the same constants the stores migrate with, not written out by hand, so it cannot
 /// report a chain the binary does not apply.
 pub fn migration_chains() -> Vec<(&'static str, u32)> {
-    let highest = |migrations: &[cortexkit_store::Migration]| {
-        migrations.iter().map(|m| m.version).max().unwrap_or(0)
-    };
-    let mut chains = vec![
+    migration_sets()
+        .into_iter()
+        .map(|(namespace, migrations)| {
+            (
+                namespace,
+                migrations.iter().map(|m| m.version).max().unwrap_or(0),
+            )
+        })
+        .collect()
+}
+
+/// The migration chains behind [`migration_chains`], sorted by namespace. A restored
+/// copy of `store.db` is migrated with these before it is placed, so a copy this build
+/// cannot open is refused while the live store is still in place.
+pub fn migration_sets() -> Vec<(&'static str, &'static [cortexkit_store::Migration])> {
+    let mut sets: Vec<(&'static str, &'static [cortexkit_store::Migration])> = vec![
         (
             deferred_command::COMMAND_NAMESPACE,
-            highest(deferred_command::MIGRATIONS),
+            deferred_command::MIGRATIONS,
         ),
+        (usage_store::RATIO_NAMESPACE, usage_store::RATIO_MIGRATIONS),
+        (descent_edge::DESCENT_NAMESPACE, descent_edge::MIGRATIONS),
+        (mid::store::MID_NAMESPACE, mid::store::MIGRATIONS),
         (
-            usage_store::RATIO_NAMESPACE,
-            highest(usage_store::RATIO_MIGRATIONS),
+            mid::provider_context::NAMESPACE,
+            mid::provider_context::MIGRATIONS,
         ),
-        (
-            descent_edge::DESCENT_NAMESPACE,
-            highest(descent_edge::MIGRATIONS),
-        ),
-        (mid::store::MID_NAMESPACE, highest(mid::store::MIGRATIONS)),
         (
             mid::cc_step_state::NAMESPACE,
-            highest(mid::cc_step_state::MIGRATIONS),
+            mid::cc_step_state::MIGRATIONS,
         ),
-        (hook_cut::NAMESPACE, highest(hook_cut::MIGRATIONS)),
+        (hook_cut::NAMESPACE, hook_cut::MIGRATIONS),
         (
             legacy_hook_cut::HOOK_CUT_NAMESPACE,
-            highest(legacy_hook_cut::MIGRATIONS),
+            legacy_hook_cut::MIGRATIONS,
         ),
-        (
-            steer_ledger::STEER_NAMESPACE,
-            highest(steer_ledger::MIGRATIONS),
-        ),
+        (steer_ledger::STEER_NAMESPACE, steer_ledger::MIGRATIONS),
     ];
-    chains.sort();
-    chains
+    sets.sort_by_key(|(namespace, _)| *namespace);
+    sets
 }
 
 /// Apply `update` to `atomic` until it sticks, with the semantics of the standard

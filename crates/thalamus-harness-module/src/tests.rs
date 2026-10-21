@@ -34,6 +34,74 @@ pub(crate) fn open(path: &Path) -> (Arc<SqliteStore>, SharedLedger) {
     (store, ledger)
 }
 
+/// `--migration-chains` reports exactly the chains a start records. A fresh store
+/// is opened the way a start opens it with every feature configured (the ledger,
+/// head backup with OpenCode rows, the OpenCode manager with session events, the
+/// bridge and the UI, and the runner with its compaction service), and the store
+/// must then hold the same namespaces at the same versions, no more and no fewer.
+/// The deploy check compares only the reported chains, so a chain a start applies
+/// without reporting it, inline ones included, would move past a rollback binary
+/// unseen.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_start_records_exactly_the_reported_chains() {
+    let root = scratch::scratch("full-start-chains");
+    let opencode_db = root.join("opencode.db");
+    let conn = rusqlite::Connection::open(&opencode_db).unwrap();
+    conn.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
+    conn.execute_batch(include_str!("opencode_rows/tests/schema.sql"))
+        .unwrap();
+    conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA user_version=1;")
+        .unwrap();
+    drop(conn);
+    let mut config = crate::opencode::tests::fake_config(&root, true);
+    config.session_events = true;
+    config.mc_ui.enabled = true;
+    config.mc_ui.connection_file = Some(root.join("subc.json"));
+    let rows = crate::opencode_rows::Config {
+        database: opencode_db,
+        server_url: "http://127.0.0.1:1".into(),
+        busy_timeout_ms: 100,
+    };
+    let backup = crate::head_backup::Config {
+        enabled: true,
+        pi_sessions: Some(root.join("pi")),
+    };
+
+    let (store, ledger, data_root) = wire::open_ledger(&ack(&root.join("store.db"))).unwrap();
+    let high_water = ledger.lock().unwrap().high_water().unwrap();
+    let opened = wire::open_runtime(
+        (Ok(config), Some(rows), Some(backup)),
+        &store,
+        &ledger,
+        &data_root,
+        &high_water,
+        &Arc::new(Health::default()),
+        &root.join("subc.json"),
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(
+        opened.manager.is_some() && opened.participant.is_some() && opened.runner.is_some(),
+        "every feature must be running for the start to apply every chain"
+    );
+
+    let recorded: std::collections::BTreeMap<String, u32> = store
+        .with_read(|conn| {
+            conn.prepare(
+                "SELECT namespace, MAX(version) FROM cortexkit_schema_version GROUP BY namespace",
+            )?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect()
+        })
+        .unwrap();
+    let reported: std::collections::BTreeMap<String, u32> =
+        serde_json::from_str(&crate::cli::migration_chains()).unwrap();
+    assert_eq!(recorded, reported);
+    drop(opened);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn absent_opencode_rows_config_keeps_agent_data_byte_identical() {
     use cortexkit_role_agent_data::Op;

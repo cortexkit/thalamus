@@ -1,0 +1,102 @@
+//! `ck-thalamus-harness restore-install`: the harness module's description of its
+//! store for the shared placement command in [`thalamus_high_water::restore_install`].
+
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use cortexkit_store::{Migration, SqliteStore};
+use thalamus_harness::ledger;
+use thalamus_high_water::restore_install::{self, apply, Module, VerifyError};
+
+use crate::MODULE_ID;
+
+/// The binary name printed on every line.
+pub const BINARY: &str = "ck-thalamus-harness";
+
+/// The chains the copy is migrated with: every chain whose migrations are named
+/// constants. The chains written inline where their stores open (head backup, OpenCode
+/// rows and agent data, runner retention and cleanup), some only when configured, are
+/// applied by the module's next start; a copy recording one of them above this binary
+/// is still refused, by the version check against `--migration-chains`.
+pub(crate) fn chains() -> Vec<(&'static str, &'static [Migration])> {
+    vec![
+        (ledger::HARNESS_LEDGER_NAMESPACE, ledger::MIGRATIONS),
+        (ledger::delete::NAMESPACE, ledger::delete::MIGRATIONS),
+        (ledger::open::NAMESPACE, ledger::open::MIGRATIONS),
+        (
+            ledger::llm_runner::NAMESPACE,
+            ledger::llm_runner::MIGRATIONS,
+        ),
+        (
+            thalamus_high_water::NAMESPACE,
+            thalamus_high_water::MIGRATIONS,
+        ),
+        (crate::ledger_ui::NAMESPACE, crate::ledger_ui::MIGRATIONS),
+        (
+            crate::bridge::shim::NAMESPACE,
+            crate::bridge::shim::MIGRATIONS,
+        ),
+        (
+            crate::compaction::service::NAMESPACE,
+            crate::compaction::service::MIGRATIONS,
+        ),
+        (
+            thalamus_runner_core::compaction::store::NAMESPACE,
+            thalamus_runner_core::compaction::store::MIGRATIONS,
+        ),
+        (
+            thalamus_runner_core::NAMESPACE,
+            thalamus_runner_core::MIGRATIONS,
+        ),
+        (
+            crate::session_events::store::NAMESPACE,
+            crate::session_events::store::MIGRATIONS,
+        ),
+    ]
+}
+
+/// Migrate the copy. The high-water check is not run: it writes the sidecar, which
+/// describes the live store and must stay as it is until the module's next start
+/// compares the restored copy with it.
+fn migrate(store: Arc<SqliteStore>) -> Result<(), VerifyError> {
+    for (namespace, migrations) in chains() {
+        apply(&store, namespace, migrations)?;
+    }
+    Ok(())
+}
+
+/// Each namespace `--migration-chains` reports, with its highest version.
+fn chain_versions() -> Vec<(String, u32)> {
+    crate::cli::chain_versions()
+        .into_iter()
+        .map(|(namespace, version)| (namespace.to_string(), version))
+        .collect()
+}
+
+/// The harness module's store as the placement command sees it.
+pub(crate) fn module(default_dir: PathBuf) -> Module<'static> {
+    Module {
+        binary: BINARY,
+        module_id: MODULE_ID,
+        high_water_module_id: MODULE_ID,
+        // The daemon's descriptor names `default`; used only for a copy too old to
+        // record its owner.
+        default_namespace: "default",
+        default_dir,
+        // `Ledger::open` applies the ledger chain on every start.
+        identifying_namespaces: &[ledger::HARNESS_LEDGER_NAMESPACE],
+        chains: chain_versions(),
+        migrate: &migrate,
+    }
+}
+
+/// Run `ck-thalamus-harness restore-install <args>` and return the exit code.
+pub fn run(args: impl IntoIterator<Item = OsString>) -> i32 {
+    let default_dir = PathBuf::from(cortexkit_store_types::module_data_dir(MODULE_ID));
+    restore_install::command(&module(default_dir), args)
+}
+
+#[cfg(test)]
+#[path = "restore_install_tests.rs"]
+mod tests;

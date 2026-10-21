@@ -1215,6 +1215,7 @@ mod tests {
         crate::mid::cc_step_state::StepLedger::from_shared(Arc::clone(&shared)).unwrap();
         crate::hook_cut::CutJournal::from_shared(Arc::clone(&shared)).unwrap();
         crate::SteerLedger::from_shared(Arc::clone(&shared)).unwrap();
+        crate::mid::provider_context::ProviderContexts::from_shared(Arc::clone(&shared)).unwrap();
         crate::UsageStore::new()
             .attach_persistence(Arc::clone(&shared))
             .unwrap();
@@ -1235,10 +1236,11 @@ mod tests {
             chains,
             vec![
                 ("cc_hook_cut_step".to_string(), chains[0].1),
-                ("cc_step_state".to_string(), chains[1].1),
+                ("cc_step_provider_context".to_string(), 1),
+                ("cc_step_state".to_string(), chains[2].1),
                 ("cc_usage_token_ratio".to_string(), 1),
-                ("deferred_commands".to_string(), chains[3].1),
-                ("descent_edges".to_string(), chains[4].1),
+                ("deferred_commands".to_string(), chains[4].1),
+                ("descent_edges".to_string(), chains[5].1),
                 ("hook_cut".to_string(), 1),
                 ("mid".to_string(), 4),
                 ("steer_ledger".to_string(), 1),

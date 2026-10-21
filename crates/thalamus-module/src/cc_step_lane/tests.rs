@@ -66,7 +66,7 @@ async fn replay_advance_notice_hold_releases_durable_outbox() {
 }
 
 #[derive(Default)]
-struct FakeMc {
+pub(crate) struct FakeMc {
     down: AtomicBool,
     bad_echo: AtomicBool,
     /// When set, Setup is refused with this `(code, provider_code)`.
@@ -184,7 +184,7 @@ impl Transport for FakeMc {
     }
 }
 #[derive(Default)]
-struct FakeBus {
+pub(crate) struct FakeBus {
     notices: Mutex<Vec<AdvanceNotice>>,
     incoming: Mutex<VecDeque<Delivery>>,
     acks: Mutex<Vec<String>>,

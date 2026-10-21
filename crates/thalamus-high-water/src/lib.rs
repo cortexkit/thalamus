@@ -33,9 +33,12 @@
 mod boot;
 mod classify;
 mod handle;
+pub mod restore_install;
 mod schema;
 mod sidecar;
 
+#[cfg(test)]
+mod restore_install_tests;
 #[cfg(test)]
 mod tests;
 

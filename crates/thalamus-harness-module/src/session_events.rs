@@ -1,6 +1,6 @@
 //! Best-effort session notices and scope-gated retrieval of their canonical bodies.
 pub mod live;
-mod store;
+pub(crate) mod store;
 
 use crate::{health::Health, Error};
 use async_trait::async_trait;

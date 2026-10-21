@@ -14,8 +14,12 @@ fn main() -> Result<(), Error> {
             println!("{}", thalamus_harness_module::cli::migration_chains())
         }
         Command::Help => println!(
-            "ck-thalamus-harness --subc <connection-file> | --version | --migration-chains"
+            "ck-thalamus-harness --subc <connection-file> | --version | --migration-chains\n\
+             ck-thalamus-harness restore-install <restored-db> [--into <dir>]"
         ),
+        Command::RestoreInstall(args) => {
+            std::process::exit(thalamus_harness_module::restore_install::run(args))
+        }
         Command::Run(path) => {
             // Keep the writer alive until the frame loop and all shutdown work finish.
             let _log = thalamus_harness_module::logging::install();

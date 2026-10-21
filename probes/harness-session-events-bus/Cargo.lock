@@ -236,9 +236,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-lease"
-version = "0.1.2"
+version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d02256247fecd266c7d853cf63d85270367abce9925e52c9ee01ac4994ed2293"
+checksum = "da6458307f771974bc2b8180f6f9f26bb9b6381f0873a51321b0364ac3d173d7"
 dependencies = [
  "fs2",
  "windows-sys 0.61.2",
@@ -313,9 +313,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-store"
-version = "0.3.1"
+version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0dee33d580b4c945bf6b4ea6ea8ee9f4f41dca8f2c661dab31566a181dc283a2"
+checksum = "567a4f0a6fc04a7b8c87617799b910fe65a0ac2cdf83efa936bd38ac6d2510a8"
 dependencies = [
  "cortexkit-lease",
  "cortexkit-store-types",

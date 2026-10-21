@@ -12467,3 +12467,150 @@ select = "expected"
 expect_red = ["proxy::tests::tee_records_non_streamed_tool_use_ids_before_releasing_exact_json"]
 timeout_s = 600
 build_timeout_s = 1800
+
+# restore-install: each row breaks one rule that keeps placing a restored store safe for
+# the restore detection that runs on the module's next start.
+
+[[control]]
+id = "restore-install-lease-check"
+guards = "A running module is found through its store lease, and the install is refused while it holds the store."
+file = "crates/thalamus-high-water/src/restore_install.rs"
+old = '''    let lease = match acquire_store_lease(&descriptor) {'''
+new = '''    let lease = match acquire_store_lease(&descriptor).or_else(|_| acquire_store_lease(&StorageDescriptor { storage_namespace: "elsewhere".into(), ..descriptor.clone() })) { // NON-VACUITY BREAK: a held lease is worked around'''
+test_file = "crates/thalamus-high-water/src/restore_install_tests.rs"
+runner = "cargo"
+package = "thalamus-high-water"
+target = "--lib"
+select = "expected"
+expect_red = ["restore_install_tests::refused_while_the_module_holds_the_store"]
+
+[[control]]
+id = "restore-install-integrity-check"
+guards = "A restored file that fails PRAGMA integrity_check is refused by the first check on the file alone, before the lease is taken or anything is copied."
+file = "crates/thalamus-high-water/src/restore_install.rs"
+old = '''        Ok(Some(problems)) => return Err(Refusal::IntegrityFailed(problems)),
+        Err(error) => return Err(Refusal::IntegrityFailed(error.to_string())),'''
+new = '''        Ok(Some(_)) | Err(_) => {} // NON-VACUITY BREAK: integrity problems are ignored'''
+test_file = "crates/thalamus-high-water/src/restore_install_tests.rs"
+runner = "cargo"
+package = "thalamus-high-water"
+target = "--lib"
+select = "expected"
+expect_red = ["restore_install_tests::refused_when_the_restored_file_fails_its_integrity_check"]
+
+[[control]]
+id = "restore-install-wal-moved-aside"
+guards = "The old store's -wal leaves the live directory with it, so it is never replayed onto the restored copy."
+file = "crates/thalamus-high-water/src/restore_install.rs"
+old = '''pub const MOVED_ASIDE: [&str; 4] = [
+    "store.db",
+    "store.db-wal",'''
+new = '''pub const MOVED_ASIDE: [&str; 3] = [
+    "store.db", // NON-VACUITY BREAK: the old -wal stays beside the restored copy'''
+test_file = "crates/thalamus-high-water/src/restore_install_tests.rs"
+runner = "cargo"
+package = "thalamus-high-water"
+target = "--lib"
+select = "expected"
+expect_red = ["restore_install_tests::a_crash_after_the_undo_move_is_recovered_by_the_next_run", "restore_install_tests::install_moves_the_old_files_aside_keeps_the_sidecar_and_the_next_open_detects_the_restore"]
+
+[[control]]
+id = "restore-install-sidecar-untouched"
+guards = "store.high-water stays in place, byte for byte: it is the record the next start compares the restored copy with."
+file = "crates/thalamus-high-water/src/restore_install.rs"
+old = '''pub const MOVED_ASIDE: [&str; 4] = [
+    "store.db",'''
+new = '''pub const MOVED_ASIDE: [&str; 5] = [
+    "store.db", "store.high-water", // NON-VACUITY BREAK: the sidecar leaves with the store'''
+test_file = "crates/thalamus-high-water/src/restore_install_tests.rs"
+runner = "cargo"
+package = "thalamus-high-water"
+target = "--lib"
+select = "expected"
+expect_red = ["restore_install_tests::a_corrupt_live_store_with_a_matching_sidecar_is_placed", "restore_install_tests::a_missing_live_store_is_still_compared_with_the_sidecar", "restore_install_tests::install_moves_the_old_files_aside_keeps_the_sidecar_and_the_next_open_detects_the_restore"]
+
+[[control]]
+id = "restore-install-rollback"
+guards = "A failure after the live files moved aside puts every one of them back, so the directory is never left without its store."
+file = "crates/thalamus-high-water/src/restore_install.rs"
+old = '''    for name in moved.iter().rev() {
+        fs::rename(undo.join(name), dir.join(name))?;
+    }'''
+new = '''    let _ = moved; // NON-VACUITY BREAK: nothing is put back'''
+test_file = "crates/thalamus-high-water/src/restore_install_tests.rs"
+runner = "cargo"
+package = "thalamus-high-water"
+target = "--lib"
+select = "expected"
+expect_red = ["restore_install_tests::a_crash_after_the_undo_move_is_recovered_by_the_next_run", "restore_install_tests::a_failure_after_the_undo_move_puts_the_previous_files_back"]
+
+# --migration-chains must report every chain a start applies: the rollback-floor check
+# before each deploy compares only the reported chains.
+
+[[control]]
+id = "gateway-migration-chains-report-every-started-chain"
+guards = "ck-thalamus --migration-chains reports every chain a full gateway start records, so a raised chain cannot pass the rollback-floor check unseen."
+file = "crates/thalamus-module/src/main.rs"
+old = '''        (async_compaction::NAMESPACE, async_compaction::MIGRATIONS),
+        (
+            thalamus_runner_core::compaction::store::NAMESPACE,
+            thalamus_runner_core::compaction::store::MIGRATIONS,
+        ),
+    ]);
+    chains
+}'''
+new = '''        (async_compaction::NAMESPACE, async_compaction::MIGRATIONS),
+        // NON-VACUITY BREAK: the runner compaction chain is applied but not reported
+    ]);
+    chains
+}'''
+test_file = "crates/thalamus-module/src/main.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["tests::a_full_start_records_exactly_the_reported_chains", "tests::migration_chains_flag_prints_every_chain_as_json"]
+
+[[control]]
+id = "harness-migration-chains-report-every-started-chain"
+guards = "ck-thalamus-harness --migration-chains reports every chain a full start records, inline chains included."
+file = "crates/thalamus-harness-module/src/cli.rs"
+old = '''        ("harness_head_backup_retention", 1),'''
+new = '''        // NON-VACUITY BREAK: the head-backup retention chain is applied but not reported'''
+test_file = "crates/thalamus-harness-module/src/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["cli::tests::provenance_and_migration_probes_are_honest", "tests::a_full_start_records_exactly_the_reported_chains"]
+
+[[control]]
+id = "restore-install-store-id-against-sidecar"
+guards = "A restored copy's store id is compared with store.high-water's, the value the module's next open checks, even when the live store is missing or itself matches."
+file = "crates/thalamus-high-water/src/restore_install.rs"
+old = '''        crate::sidecar::Found::Usable(body) => Some((body.store_uuid, SIDECAR_FILE.to_string())),'''
+new = '''        crate::sidecar::Found::Usable(_body) if false => None, // NON-VACUITY BREAK: the sidecar's store id is ignored'''
+test_file = "crates/thalamus-high-water/src/restore_install_tests.rs"
+runner = "cargo"
+package = "thalamus-high-water"
+target = "--lib"
+select = "expected"
+expect_red = ["restore_install_tests::a_missing_live_store_is_still_compared_with_the_sidecar", "restore_install_tests::a_sidecar_naming_another_store_refuses_even_when_the_live_store_matches"]
+
+[[control]]
+id = "restore-install-unreadable-live-store-is-replaced"
+guards = "A live store that cannot be read does not stop the install; its files go to the undo folder."
+file = "crates/thalamus-high-water/src/restore_install.rs"
+old = '''            Err(error) => {
+                unreadable = Some(format!("{}: {error}", live_path.display()));
+                None
+            }'''
+new = '''            Err(error) => {
+                return Err(Refusal::Io(format!("{}: {error}", live_path.display()))); // NON-VACUITY BREAK: a damaged live store refuses
+            }'''
+test_file = "crates/thalamus-high-water/src/restore_install_tests.rs"
+runner = "cargo"
+package = "thalamus-high-water"
+target = "--lib"
+select = "expected"
+expect_red = ["restore_install_tests::a_corrupt_live_store_with_a_matching_sidecar_is_placed"]

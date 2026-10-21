@@ -20,6 +20,7 @@ pub mod mc_ui;
 pub mod native_tools;
 pub mod opencode;
 pub mod opencode_rows;
+pub mod restore_install;
 pub mod runner;
 pub mod session_events;
 mod spool_digest;

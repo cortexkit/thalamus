@@ -40,7 +40,7 @@ use thalamus_runner_core::{NewPart, TagLedger};
 
 pub const NAMESPACE: &str = "harness_compaction";
 pub const MIGRATION_VERSION: u32 = 1;
-const MIGRATIONS: &[Migration] = &[Migration {
+pub(crate) const MIGRATIONS: &[Migration] = &[Migration {
     version: MIGRATION_VERSION,
     statements: "CREATE TABLE harness_compaction_state (
         session_ref TEXT PRIMARY KEY, state TEXT NOT NULL

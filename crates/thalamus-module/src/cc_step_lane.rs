@@ -35,8 +35,9 @@ pub(crate) mod profile;
 #[cfg(feature = "replay-harness")]
 mod replay;
 pub(crate) mod status;
+// The step lane's test doubles are shared with the gateway's start test in main.rs.
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod turn;
 pub use status::StepStats;
 #[cfg(test)]

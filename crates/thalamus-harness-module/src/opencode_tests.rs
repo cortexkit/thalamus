@@ -58,7 +58,7 @@ impl Drop for Managed {
         }
     }
 }
-fn fake_config(root: &std::path::Path, bridge: bool) -> Config {
+pub(crate) fn fake_config(root: &std::path::Path, bridge: bool) -> Config {
     let executable = root.join("opencode");
     crate::tests::executable_fixture::write_fixture_executable(
         &executable,

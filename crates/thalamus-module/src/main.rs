@@ -70,6 +70,7 @@ mod engram_catalog;
 mod gateway_tests;
 mod high_water;
 mod reminders;
+mod restore_install;
 mod runner_read;
 // Credential clients install only with explicit opt-in. The daemon must identify
 // the launch-management caller as reserved:thalamus-harness; a request-body caller
@@ -134,6 +135,16 @@ const EGRESS_BUFFER: usize = 64;
 
 #[tokio::main]
 async fn main() -> Result<(), ModuleError> {
+    // A maintenance command run by an operator while the gateway is stopped. Its own
+    // parser reads every argument after the subcommand and refuses an unknown one
+    // before touching the disk, so it is dispatched ahead of the gateway's flags.
+    let mut args = std::env::args_os().skip(1);
+    if args
+        .next()
+        .is_some_and(|arg| arg == thalamus_high_water::restore_install::SUBCOMMAND)
+    {
+        std::process::exit(restore_install::run(args));
+    }
     // Help and version are answered here, before any file is read or any socket opened.
     // Asking a program to explain itself is what someone does when they are unsure what
     // it will do, so it must not be the invocation that starts a gateway serving live
@@ -320,6 +331,9 @@ Usage:
   ck-thalamus --version | -V              print the version
   ck-thalamus --migration-chains          print the store migration chains this build
                                           applies, as JSON, and exit
+  ck-thalamus restore-install <restored-db> [--into <dir>]
+                                          place a store Engram restored over the
+                                          stopped gateway's store (see the README)
   ck-thalamus --help | -h                 print this
 
 Configuration is read from the environment, not from flags. The names live in
@@ -342,35 +356,55 @@ fn migration_chains_requested(args: impl IntoIterator<Item = OsString>) -> bool 
 /// `{"<namespace>": <highest version>, ...}`, the form `probes/rollback_floor_check.py`
 /// reads.
 fn migration_chains_json() -> String {
-    let mut chains: serde_json::Map<String, serde_json::Value> = thalamus_core::migration_chains()
+    let chains: serde_json::Map<String, serde_json::Value> = migration_chain_versions()
         .into_iter()
-        .map(|(namespace, version)| (namespace.to_string(), version.into()))
+        .map(|(namespace, version)| (namespace, version.into()))
         .collect();
-    chains.insert(
-        thalamus_runner_core::NAMESPACE.into(),
-        thalamus_runner_core::MIGRATIONS
-            .last()
-            .expect("tag migrations")
-            .version
-            .into(),
-    );
-    chains.insert(
-        reminders::NAMESPACE.into(),
-        reminders::MIGRATIONS
-            .last()
-            .expect("reminder migrations")
-            .version
-            .into(),
-    );
-    chains.insert(
-        thalamus_high_water::NAMESPACE.into(),
-        thalamus_high_water::MIGRATIONS
-            .last()
-            .expect("high-water migrations")
-            .version
-            .into(),
-    );
     serde_json::Value::Object(chains).to_string()
+}
+
+/// Each namespace `--migration-chains` reports, with its highest version. The restore
+/// command refuses a copy that records a higher one.
+fn migration_chain_versions() -> Vec<(String, u32)> {
+    migration_chain_sets()
+        .into_iter()
+        .map(|(namespace, migrations)| {
+            let version = migrations
+                .last()
+                .expect("every chain has a migration")
+                .version;
+            (namespace.to_string(), version)
+        })
+        .collect()
+}
+
+/// Every migration chain the gateway applies to `store.db` when it starts with its
+/// pipeline installed: the core chains, then the runner-tag, reminder and high-water
+/// chains, then the two the step lane applies for asynchronous compaction.
+///
+/// `--migration-chains` reports exactly this list and a restored copy is migrated with
+/// it. `tests::a_full_start_records_exactly_the_reported_chains` opens a fresh store
+/// the way a start does and fails when the store records a chain that is missing here,
+/// or a different version.
+fn migration_chain_sets() -> Vec<(&'static str, &'static [cortexkit_store::Migration])> {
+    let mut chains = thalamus_core::migration_sets();
+    chains.extend([
+        (
+            thalamus_runner_core::NAMESPACE,
+            thalamus_runner_core::MIGRATIONS,
+        ),
+        (reminders::NAMESPACE, reminders::MIGRATIONS),
+        (
+            thalamus_high_water::NAMESPACE,
+            thalamus_high_water::MIGRATIONS,
+        ),
+        (async_compaction::NAMESPACE, async_compaction::MIGRATIONS),
+        (
+            thalamus_runner_core::compaction::store::NAMESPACE,
+            thalamus_runner_core::compaction::store::MIGRATIONS,
+        ),
+    ]);
+    chains
 }
 
 /// Where durable diagnostics live when `AIPROXY_STATE_DIR` is unset.
@@ -1670,20 +1704,7 @@ async fn install_pipeline(
         nonce.value().into(),
     ));
     let wake = spawn_command_worker(consumer.clone(), target.into(), commands.clone());
-    let descent = match DescentEdgeStore::from_shared(mids.shared_store()) {
-        Ok(store) => Some(Arc::new(store)),
-        Err(error) => {
-            tracing::warn!(%error,"descent store unavailable; descent reporting remains disabled");
-            None
-        }
-    };
-    let steer = match reminders::Reminders::open(mids.shared_store()) {
-        Ok(store) => Some(Arc::new(store.ledger())),
-        Err(error) => {
-            tracing::warn!(%error,"steer store unavailable; steering remains disabled");
-            None
-        }
-    };
+    let (descent, steer) = open_pipeline_stores(&mids);
     let mut lane = StepLane::new(cc_step_lane::StepLaneConfig {
         high_water,
         transport: consumer.clone() as Arc<dyn async_compaction::provider::Transport>,
@@ -1725,6 +1746,31 @@ async fn install_pipeline(
         pipeline = pipeline.with_steer_ledger(steer);
     }
     Ok((pipeline, deadlines, ttl, stats, attach, consumer))
+}
+
+/// The optional stores the pipeline opens on the shared store before its step lane.
+/// Either one failing only disables its feature, so each is `None` on failure.
+fn open_pipeline_stores(
+    mids: &MidStore,
+) -> (
+    Option<Arc<DescentEdgeStore>>,
+    Option<Arc<thalamus_core::steer_ledger::SteerLedger>>,
+) {
+    let descent = match DescentEdgeStore::from_shared(mids.shared_store()) {
+        Ok(store) => Some(Arc::new(store)),
+        Err(error) => {
+            tracing::warn!(%error,"descent store unavailable; descent reporting remains disabled");
+            None
+        }
+    };
+    let steer = match reminders::Reminders::open(mids.shared_store()) {
+        Ok(store) => Some(Arc::new(store.ledger())),
+        Err(error) => {
+            tracing::warn!(%error,"steer store unavailable; steering remains disabled");
+            None
+        }
+    };
+    (descent, steer)
 }
 
 fn log_attach_check(check: &AttachCheck) {
@@ -3391,8 +3437,23 @@ mod tests {
         let printed: serde_json::Value = serde_json::from_str(&migration_chains_json()).unwrap();
         let object = printed.as_object().expect("a JSON object");
         let expected = thalamus_core::migration_chains();
-        assert_eq!(object.len(), expected.len() + 3);
+        // The core chains, the three the gateway adds at boot, and the two the step lane
+        // applies for asynchronous compaction.
+        assert_eq!(object.len(), expected.len() + 5);
         assert_eq!(object[reminders::NAMESPACE], 1);
+        for (namespace, migrations) in [
+            (async_compaction::NAMESPACE, async_compaction::MIGRATIONS),
+            (
+                thalamus_runner_core::compaction::store::NAMESPACE,
+                thalamus_runner_core::compaction::store::MIGRATIONS,
+            ),
+        ] {
+            assert_eq!(
+                object[namespace],
+                migrations.last().unwrap().version,
+                "{namespace}"
+            );
+        }
         assert_eq!(
             object[thalamus_high_water::NAMESPACE],
             thalamus_high_water::MIGRATIONS.last().unwrap().version
@@ -3405,6 +3466,55 @@ mod tests {
             assert_eq!(object[namespace], serde_json::json!(version), "{namespace}");
         }
         assert_eq!(object["mid"], serde_json::json!(4));
+    }
+
+    /// `--migration-chains` reports exactly the chains a start records: a fresh store
+    /// opened the way the gateway opens it with its pipeline installed (boot, the
+    /// pipeline's optional stores, the step lane and its startup recovery) holds the
+    /// same namespaces at the same versions, no more and no fewer. The deploy check
+    /// compares only the reported chains, so a chain a start applies without
+    /// reporting it would move past a rollback binary unseen.
+    #[tokio::test]
+    async fn a_full_start_records_exactly_the_reported_chains() {
+        let config = test_config("full-start-chains");
+        let _ = std::fs::remove_dir_all(&config.state_dir);
+        let stores = boot_mid_store(&ack_with_storage(None), &config);
+        assert!(stores.report.ok, "{:?}", stores.report.error);
+        let mids = stores.mids.clone().unwrap();
+        let (descent, steer) = open_pipeline_stores(&mids);
+        assert!(descent.is_some() && steer.is_some());
+        let lane = StepLane::new(cc_step_lane::StepLaneConfig {
+            high_water: stores.high_water.clone().unwrap(),
+            transport: Arc::new(cc_step_lane::tests::FakeMc::default()),
+            bus: Arc::new(cc_step_lane::tests::FakeBus::default()),
+            module_id: "magic-context".into(),
+            mids: mids.clone(),
+            usage_store: UsageStore::new(),
+            commands: CommandIntegration {
+                commands: stores.commands.clone().unwrap(),
+                wake: Arc::new(cc_step_lane::tests::Wake),
+                response_observations: thalamus_core::ResponseObservationStore::new(),
+            },
+            budgets: cc_step_lane::Budgets::default(),
+        })
+        .unwrap();
+        lane.recover_startup().await.unwrap();
+
+        let recorded: std::collections::BTreeMap<String, u32> = mids
+            .shared_store()
+            .with_read(|conn| {
+                conn.prepare(
+                    "SELECT namespace, MAX(version) FROM cortexkit_schema_version GROUP BY namespace",
+                )?
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect()
+            })
+            .unwrap();
+        let reported: std::collections::BTreeMap<String, u32> =
+            migration_chain_versions().into_iter().collect();
+        assert_eq!(recorded, reported);
+        drop((lane, descent, steer, mids, stores));
+        let _ = std::fs::remove_dir_all(&config.state_dir);
     }
 
     /// Help is recognised wherever it appears, including after a satisfied argument.

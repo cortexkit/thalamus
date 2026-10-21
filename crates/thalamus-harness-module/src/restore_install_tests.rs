@@ -1,0 +1,250 @@
+//! The harness module's restore placement against real stores in private temporary
+//! directories: its own chains and identity, and its next start detecting the
+//! restore.
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use cortexkit_store::SqliteStore;
+use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
+use subc_protocol::ModuleHelloAckBody;
+use thalamus_high_water::restore_install::{install, Fault, Refusal, Request};
+use thalamus_high_water::{Deficit, HighWater, Raise, SIDECAR_FILE};
+use thalamus_runner_core::high_water::TAGS;
+
+use super::{chains, module};
+use crate::MODULE_ID;
+
+/// The HELLO_ACK the daemon sends, with the descriptor it delivers for the store.
+fn ack(dir: &Path) -> ModuleHelloAckBody {
+    ModuleHelloAckBody {
+        negotiated_ver: 2,
+        subc_ops: vec![],
+        subc_capabilities: vec![],
+        machine_id: None,
+        storage: Some(
+            serde_json::to_value(StorageDescriptor {
+                module_id: MODULE_ID.into(),
+                storage_namespace: "default".into(),
+                isolation: Isolation::Module,
+                backend: StorageBackend::Sqlite {
+                    path: dir.join("store.db").display().to_string(),
+                },
+            })
+            .unwrap(),
+        ),
+    }
+}
+
+/// The module's normal store open, high-water check and scrub included.
+fn start(dir: &Path) -> (Arc<SqliteStore>, Arc<HighWater>) {
+    let (store, ledger, _) = crate::wire::open_ledger(&ack(dir)).unwrap();
+    let handle = ledger.lock().unwrap().high_water().unwrap();
+    (store, handle)
+}
+
+fn hand_out_a_tag(store: &SqliteStore, handle: &HighWater) {
+    store
+        .with_conn_fenced(|tx| {
+            handle
+                .admit(tx, TAGS.name, 1)
+                .map_err(|_| rusqlite::Error::InvalidQuery)
+        })
+        .unwrap();
+}
+
+fn backup(dir: &Path, to: &Path) {
+    let source = rusqlite::Connection::open(dir.join("store.db")).unwrap();
+    let mut copy = rusqlite::Connection::open(to).unwrap();
+    rusqlite::backup::Backup::new(&source, &mut copy)
+        .unwrap()
+        .run_to_completion(i32::MAX, std::time::Duration::ZERO, None)
+        .unwrap();
+}
+
+/// Every path under `dir` with its bytes. Lease files are listed by name only, since
+/// taking the lease raises the epoch written in them.
+fn snapshot(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+    let mut out = BTreeMap::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        for entry in std::fs::read_dir(&next).unwrap() {
+            let path = entry.unwrap().path();
+            let relative = path.strip_prefix(dir).unwrap().to_path_buf();
+            if path.is_dir() {
+                out.insert(relative, None);
+                pending.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "lease") {
+                out.insert(relative, Some(Vec::new()));
+            } else {
+                out.insert(relative, Some(std::fs::read(&path).unwrap()));
+            }
+        }
+    }
+    out
+}
+
+struct Rig {
+    _root: tempfile::TempDir,
+    live: PathBuf,
+    restored: PathBuf,
+}
+
+/// A harness data directory with every named chain applied, backed up after one tag
+/// was handed out, then stopped cleanly after a second.
+fn rig() -> Rig {
+    let root = tempfile::tempdir().unwrap();
+    let live = root.path().join(MODULE_ID);
+    std::fs::create_dir(&live).unwrap();
+    let restored = root.path().join("restored.db");
+    let (store, handle) = start(&live);
+    super::migrate(store.clone()).unwrap();
+    hand_out_a_tag(&store, &handle);
+    backup(&live, &restored);
+    hand_out_a_tag(&store, &handle);
+    handle.close().unwrap();
+    Rig {
+        _root: root,
+        live,
+        restored,
+    }
+}
+
+fn request(rig: &Rig) -> Request {
+    Request {
+        scratch: rig.restored.clone(),
+        into: rig.live.clone(),
+    }
+}
+
+#[test]
+fn a_harness_backup_is_placed_and_its_next_start_detects_the_restore() {
+    let rig = rig();
+    let sidecar = std::fs::read(rig.live.join(SIDECAR_FILE)).unwrap();
+    let placed = install(&module(rig.live.clone()), &request(&rig), Fault::None).unwrap();
+    assert_eq!(placed.moved, ["store.db"]);
+    assert!(placed.undo.join("store.db").exists());
+    for leftover in ["store.db-wal", "store.db-shm", "store.db-journal"] {
+        assert!(!rig.live.join(leftover).exists(), "{leftover}");
+    }
+    assert_eq!(std::fs::read(rig.live.join(SIDECAR_FILE)).unwrap(), sidecar);
+
+    let (_store, handle) = start(&rig.live);
+    let report = handle.report();
+    assert!(report.scrubbed, "{report:?}");
+    let tags = report
+        .families
+        .iter()
+        .find(|family| family.family == TAGS.name)
+        .unwrap();
+    assert_eq!(
+        (tags.deficit, tags.raise),
+        (Deficit::Exact(1), Raise::By(1)),
+        "the tag handed out after the backup must be skipped, not handed out again"
+    );
+}
+
+#[test]
+fn a_gateway_store_is_refused_as_foreign() {
+    let rig = rig();
+    let other = rig.restored.with_file_name("gateway.db");
+    let conn = rusqlite::Connection::open(&other).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE cortexkit_schema_version (namespace TEXT NOT NULL, version INTEGER NOT NULL, \
+         applied_at_unix INTEGER NOT NULL, PRIMARY KEY (namespace, version));
+         INSERT INTO cortexkit_schema_version VALUES ('mid', 4, 0);",
+    )
+    .unwrap();
+    drop(conn);
+    let before = snapshot(&rig.live);
+    let refusal = install(
+        &module(rig.live.clone()),
+        &Request {
+            scratch: other,
+            into: rig.live.clone(),
+        },
+        Fault::None,
+    )
+    .unwrap_err();
+    assert!(matches!(refusal, Refusal::ForeignStore(_)), "{refusal:?}");
+    assert_eq!(snapshot(&rig.live), before);
+}
+
+#[test]
+fn a_copy_newer_than_this_harness_is_refused() {
+    let rig = rig();
+    let conn = rusqlite::Connection::open(&rig.restored).unwrap();
+    conn.execute(
+        "INSERT INTO cortexkit_schema_version VALUES ('harness_head_backup', 9, 0)",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    let before = snapshot(&rig.live);
+    let refusal = install(&module(rig.live.clone()), &request(&rig), Fault::None).unwrap_err();
+    assert!(
+        matches!(&refusal, Refusal::NamespaceAhead { namespace, recorded: 9, .. } if namespace == "harness_head_backup"),
+        "a chain applied only at start is still checked against --migration-chains: {refusal:?}"
+    );
+    assert_eq!(snapshot(&rig.live), before);
+}
+
+#[test]
+fn the_subcommand_refuses_an_unknown_flag() {
+    let rig = rig();
+    let before = snapshot(&rig.live);
+    let args = [
+        rig.restored.as_os_str(),
+        "--into".as_ref(),
+        rig.live.as_os_str(),
+        "--yes".as_ref(),
+    ]
+    .map(OsString::from);
+    assert_eq!(super::run(args), 2);
+    assert_eq!(snapshot(&rig.live), before);
+}
+
+/// Every chain the copy is migrated with is one `--migration-chains` reports, at the
+/// same version, so the deploy check and the restore check agree.
+#[test]
+fn the_migrated_chains_are_reported_chains() {
+    let reported: BTreeMap<String, u32> = super::chain_versions().into_iter().collect();
+    for (namespace, migrations) in chains() {
+        assert_eq!(
+            reported.get(namespace),
+            Some(&migrations.last().unwrap().version),
+            "{namespace}"
+        );
+    }
+}
+
+/// A backup placed where its old lease file does not exist, as on a new machine, must
+/// start and write. Its writer fence travels inside `store.db` and was raised by five
+/// earlier starts; the fresh directory's lease starts below it.
+#[test]
+fn a_harness_backup_placed_in_a_fresh_directory_starts_and_writes() {
+    let root = tempfile::tempdir().unwrap();
+    let old = root.path().join("old-machine");
+    std::fs::create_dir(&old).unwrap();
+    for _ in 0..5 {
+        let (store, handle) = start(&old);
+        hand_out_a_tag(&store, &handle);
+        handle.close().unwrap();
+    }
+    let restored = root.path().join("restored.db");
+    backup(&old, &restored);
+    let fresh = root.path().join("new-machine");
+    install(
+        &module(fresh.clone()),
+        &Request {
+            scratch: restored,
+            into: fresh.clone(),
+        },
+        Fault::None,
+    )
+    .unwrap();
+    let (store, handle) = start(&fresh);
+    hand_out_a_tag(&store, &handle);
+}

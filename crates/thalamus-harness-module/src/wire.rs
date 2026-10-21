@@ -213,6 +213,104 @@ pub fn open_ledger(
     Ok((store, Arc::new(Mutex::new(ledger)), root))
 }
 
+/// The stores and services a start opens over the ledger's store, in that order.
+pub(crate) struct Opened {
+    pub(crate) manager: Option<Arc<crate::opencode::Manager>>,
+    pub(crate) participant: Option<Arc<crate::agent_data::Participant>>,
+    pub(crate) runner: Option<Arc<crate::runner::Runner>>,
+    /// Session events and compaction notices share one renewable bus credential.
+    pub(crate) bus: Arc<crate::session_events::live::LiveBus>,
+}
+
+/// Everything a start opens after the ledger: the agent-data participant and head
+/// backup, the OpenCode manager, and the runner with its compaction service. Each
+/// applies its own migration chains to the store, so a start's chains are the ones
+/// this function and [`open_ledger`] apply together.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn open_runtime(
+    runtime: RuntimeConfig,
+    store: &Arc<SqliteStore>,
+    ledger: &SharedLedger,
+    root: &std::path::Path,
+    high_water: &Arc<thalamus_high_water::HighWater>,
+    health: &Arc<Health>,
+    connection_file_path: &std::path::Path,
+    nonce: Option<&subc_os::LaunchNonce>,
+    machine_id: Option<subc_protocol::MachineId>,
+) -> Result<Opened, Error> {
+    let (config, rows, backup) = runtime;
+    let opencode1 = config
+        .as_ref()
+        .ok()
+        .filter(|c| !c.executable.as_os_str().is_empty())
+        .map(|c| c.native_tools.clone());
+    let head_source = backup.as_ref().filter(|c| c.enabled).map(|config| {
+        use crate::head_backup::source::{CoreHeads, LiveQueries, NativeEvidence, RegistryRoots};
+        let queries = Arc::new(LiveQueries::new(
+            connection_file_path.to_path_buf(),
+            root.to_path_buf(),
+            nonce,
+        ));
+        let evidence = NativeEvidence {
+            store: Some(store.clone()),
+            opencode: rows.clone(),
+            pi_sessions: config.pi_sessions.clone(),
+        };
+        Arc::new(CoreHeads::new(
+            queries.clone(),
+            RegistryRoots::new(queries, evidence),
+            machine_id,
+        )) as Arc<dyn crate::head_backup::HeadSource>
+    });
+    let participant =
+        crate::agent_data::Participant::open_configured(store.clone(), rows, backup)?.map(Arc::new);
+    if let (Some(participant), Some(source)) = (&participant, head_source) {
+        participant.set_head_source(source);
+    }
+    let manager = configure_opencode(
+        config,
+        root.to_path_buf(),
+        ledger.clone(),
+        store.clone(),
+        health.clone(),
+    );
+    // Session events and compaction notices share one renewable bus credential.
+    let bus = Arc::new(crate::session_events::live::LiveBus::new(
+        connection_file_path.to_path_buf(),
+        root.to_path_buf(),
+    ));
+    let runner = match (&manager, opencode1) {
+        (Some(manager), Some(native_tools)) => {
+            let plans = crate::native_tools::SubcProvider::from_config(&native_tools)
+                .ok()
+                .flatten();
+            let runner = crate::runner::Runner::new(
+                store.clone(),
+                high_water.clone(),
+                ledger.clone(),
+                manager.clone(),
+                plans,
+            )?;
+            start_compaction(
+                &runner,
+                manager,
+                store,
+                high_water.clone(),
+                bus.clone(),
+                connection_file_path.to_path_buf(),
+            )?;
+            Some(runner)
+        }
+        _ => None,
+    };
+    Ok(Opened {
+        manager,
+        participant,
+        runner,
+        bus,
+    })
+}
+
 pub(crate) fn configure_opencode(
     config: Result<crate::opencode::Config, Error>,
     root: PathBuf,
@@ -345,74 +443,22 @@ async fn run_inner(
                     nonce.as_ref(),
                 )),
             );
-            let (config, rows, backup) = runtime_config()?;
-            let opencode1 = config
-                .as_ref()
-                .ok()
-                .filter(|c| !c.executable.as_os_str().is_empty())
-                .map(|c| c.native_tools.clone());
-            let head_source = backup.as_ref().filter(|c| c.enabled).map(|config| {
-                use crate::head_backup::source::{
-                    CoreHeads, LiveQueries, NativeEvidence, RegistryRoots,
-                };
-                let queries = Arc::new(LiveQueries::new(
-                    connection_file_path.clone(),
-                    root.clone(),
-                    nonce.as_ref(),
-                ));
-                let evidence = NativeEvidence {
-                    store: Some(store.clone()),
-                    opencode: rows.clone(),
-                    pi_sessions: config.pi_sessions.clone(),
-                };
-                Arc::new(CoreHeads::new(
-                    queries.clone(),
-                    RegistryRoots::new(queries, evidence),
-                    machine_id.clone(),
-                )) as Arc<dyn crate::head_backup::HeadSource>
-            });
-            let participant =
-                crate::agent_data::Participant::open_configured(store.clone(), rows, backup)?
-                    .map(Arc::new);
-            if let (Some(participant), Some(source)) = (&participant, head_source) {
-                participant.set_head_source(source);
-            }
-            let manager = configure_opencode(
-                config,
-                root.clone(),
-                ledger.clone(),
-                store.clone(),
-                health.clone(),
-            );
-            // Session events and compaction notices share one renewable bus credential.
-            let bus = Arc::new(crate::session_events::live::LiveBus::new(
-                connection_file_path.clone(),
-                root.clone(),
-            ));
-            let runner = match (&manager, opencode1) {
-                (Some(manager), Some(native_tools)) => {
-                    let plans = crate::native_tools::SubcProvider::from_config(&native_tools)
-                        .ok()
-                        .flatten();
-                    let runner = crate::runner::Runner::new(
-                        store.clone(),
-                        high_water.clone(),
-                        ledger.clone(),
-                        manager.clone(),
-                        plans,
-                    )?;
-                    start_compaction(
-                        &runner,
-                        manager,
-                        &store,
-                        high_water.clone(),
-                        bus.clone(),
-                        connection_file_path.clone(),
-                    )?;
-                    Some(runner)
-                }
-                _ => None,
-            };
+            let Opened {
+                manager,
+                participant,
+                runner,
+                bus,
+            } = open_runtime(
+                runtime_config()?,
+                &store,
+                &ledger,
+                &root,
+                &high_water,
+                &health,
+                &connection_file_path,
+                nonce.as_ref(),
+                machine_id.clone(),
+            )?;
             if let Some(events) = manager
                 .as_ref()
                 .and_then(|manager| manager.session_events.as_ref())

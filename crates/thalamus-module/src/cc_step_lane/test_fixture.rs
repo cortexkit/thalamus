@@ -22,7 +22,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 use super::{Budgets, CommandIntegration, StepLane, StepLaneConfig};
-struct Wake;
+pub(crate) struct Wake;
 impl thalamus_core::CommandWakeSink for Wake {
     fn wake(&self, _command_id: &str) {}
 }

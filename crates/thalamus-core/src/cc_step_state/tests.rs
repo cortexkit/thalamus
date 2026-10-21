@@ -1005,6 +1005,7 @@ fn new_namespace_keeps_rollback_migration_chains_unchanged() {
         before,
         vec![
             ("cc_hook_cut_step", 1),
+            ("cc_step_provider_context", 1),
             ("cc_step_state", 8),
             ("cc_usage_token_ratio", 1),
             ("deferred_commands", 2),

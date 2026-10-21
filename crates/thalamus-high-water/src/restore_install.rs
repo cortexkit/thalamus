@@ -1,0 +1,986 @@
+//! `restore-install`: place a restored copy of a module's store over the live one.
+//!
+//! Engram restores a module's store as a plain SQLite file (`store.db` with no `-wal`
+//! or `-shm`) into a directory the operator picks. Nothing places it automatically:
+//! the operator stops the module and runs `<binary> restore-install <restored-db>
+//! [--into <dir>]`. Both thalamus binaries call [`command`] with a [`Module`] that
+//! describes their store, so the placement rules live in one place.
+//!
+//! The restore detection this crate does on open only works if placement leaves two
+//! things alone: the `store.high-water` sidecar must stay exactly as it is (it is the
+//! record of the live store a restored copy is compared with), and the old store's
+//! `-wal` and `-shm` must never be replayed onto the restored copy. So the command:
+//!
+//! 1. checks the restored file on its own (exists, no journal beside it, a SQLite
+//!    file, `PRAGMA integrity_check`, this module's migration namespaces and owner,
+//!    no namespace ahead of this binary), opened read-only and immutable;
+//! 2. takes the store's single-writer lease with
+//!    [`cortexkit_store::acquire_store_lease`], which is refused while the module
+//!    holds the store, and keeps it until the command ends;
+//! 3. checks the restored copy against the live store (same owner, same store id);
+//! 4. copies the file into `restore-undo/<UTC stamp>/` beside the live store, fsyncs
+//!    it, and migrates and verifies the copy under [`StoreLease::open_scratch`];
+//! 5. moves `store.db`, `store.db-wal`, `store.db-shm` and `store.db-journal` into the
+//!    same undo folder, renames the verified copy to `store.db` and fsyncs the
+//!    directory.
+//!
+//! Every refusal leaves the live directory as it was, apart from what taking the lease
+//! itself does: it raises the epoch in the lease file, and creates the directory and
+//! the lease file when they do not exist yet. A failure after the live files moved
+//! puts them back; if that fails too, the refusal says so and the next run finishes
+//! it. A crash between the move and the rename leaves a `PLACING` file in the undo
+//! folder. The next run, once it has checked its restored file and taken the lease,
+//! puts those files back before it compares anything with the live store, and says
+//! so.
+//!
+//! The restore detection itself does not run here. It writes the sidecar, which this
+//! command must not touch, so it runs on the module's next start.
+
+use std::ffi::OsString;
+use std::fmt;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use cortexkit_store::{
+    acquire_store_lease, Isolation, Migration, SqliteOpenOptions, SqliteStore, StorageBackend,
+    StorageDescriptor, StoreError, StoreLease,
+};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
+
+use crate::sidecar::SIDECAR_FILE;
+
+/// The subcommand both binaries answer to.
+pub const SUBCOMMAND: &str = "restore-install";
+/// The live store's file name inside the data directory.
+pub const STORE_FILE: &str = "store.db";
+/// The folder, beside the live store, that holds each install's previous files.
+pub const UNDO_DIR: &str = "restore-undo";
+/// The verified copy's name inside its undo folder until it is renamed to `store.db`.
+pub const INCOMING_FILE: &str = "incoming.db";
+/// Present in an undo folder from just before the live files move until the copy is
+/// in place. Finding it means an earlier install stopped part-way.
+pub const PLACING_FILE: &str = "PLACING";
+
+/// The live store's files that leave the directory with it. The `-wal`, `-shm` and
+/// `-journal` belong to the old file: replayed onto the restored copy they would
+/// write the old store's newest pages into it.
+pub const MOVED_ASIDE: [&str; 4] = [
+    "store.db",
+    "store.db-wal",
+    "store.db-shm",
+    "store.db-journal",
+];
+
+/// The journal files SQLite may keep beside a database. A restored file with any of
+/// them beside it is not the plain file Engram produces, and its contents are not
+/// the file's alone.
+const JOURNALS: [&str; 3] = ["-wal", "-shm", "-journal"];
+
+/// What a binary tells the command about its own store.
+pub struct Module<'a> {
+    /// The binary's name, used in every printed line.
+    pub binary: &'a str,
+    /// The module id the store's owner row must name.
+    pub module_id: &'a str,
+    /// The module id the module's high-water check writes into `store.high-water`.
+    /// A sidecar naming another module is not used for the store-id comparison.
+    pub high_water_module_id: &'a str,
+    /// The storage namespace to lease under when the restored file records no owner.
+    /// The daemon delivers `default`.
+    pub default_namespace: &'a str,
+    /// Where `--into` points when it is not given: the module's normal data directory.
+    pub default_dir: PathBuf,
+    /// Migration namespaces every store of this module carries. A file with none of
+    /// them is another module's store.
+    pub identifying_namespaces: &'a [&'a str],
+    /// Each namespace's highest migration version in this binary, as
+    /// `--migration-chains` prints them.
+    pub chains: Vec<(String, u32)>,
+    /// Run this binary's migrations on the copy. The store is a scratch store under
+    /// the held lease. It must not open the high-water sidecar: that would rewrite it.
+    #[allow(clippy::type_complexity)]
+    pub migrate: &'a dyn Fn(Arc<SqliteStore>) -> Result<(), VerifyError>,
+}
+
+/// Why the module's migrations refused the copy.
+#[derive(Debug)]
+pub enum VerifyError {
+    /// The copy records a version of a namespace above this binary's chain.
+    Ahead {
+        namespace: String,
+        recorded: u32,
+        chain: u32,
+    },
+    /// Anything else that stops this build from opening the copy.
+    Other(String),
+}
+
+/// Apply one migration chain to the copy, refusing a recorded version above it.
+pub fn apply(store: &SqliteStore, namespace: &str, chain: &[Migration]) -> Result<(), VerifyError> {
+    let outcome = store
+        .migrate(namespace, chain)
+        .map_err(|e| VerifyError::Other(format!("migrate {namespace}: {e}")))?;
+    if outcome.store_ahead() {
+        return Err(VerifyError::Ahead {
+            namespace: namespace.into(),
+            recorded: outcome.recorded,
+            chain: outcome.chain_max,
+        });
+    }
+    Ok(())
+}
+
+/// The parsed command line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Request {
+    /// The restored file to place.
+    pub scratch: PathBuf,
+    /// The live data directory, holding `store.db`.
+    pub into: PathBuf,
+}
+
+/// A test-only failure point between moving the live files aside and renaming the
+/// copy into place. Production always passes [`Fault::None`].
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fault {
+    None,
+    /// Fail as a rename error would, so the moved files are put back.
+    FailAfterUndo,
+    /// Stop as a killed process would: nothing is put back.
+    CrashAfterUndo,
+}
+
+/// What a successful install did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Placed {
+    /// The new `store.db`.
+    pub store: PathBuf,
+    /// The undo folder holding the previous files.
+    pub undo: PathBuf,
+    /// The names that were moved into the undo folder, `store.db` first.
+    pub moved: Vec<String>,
+    /// Why the live store could not be read, when it could not. Its files were moved
+    /// into the undo folder like any other.
+    pub live_unreadable: Option<String>,
+}
+
+/// Why the command refused or failed. Each has a stable code for the refusal line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    Usage(String),
+    ScratchMissing(PathBuf),
+    ScratchIsLive(PathBuf),
+    ScratchHasJournal(PathBuf),
+    NotSqlite(PathBuf),
+    ScratchUnreadable(String),
+    IntegrityFailed(String),
+    ForeignStore(String),
+    NamespaceAhead {
+        namespace: String,
+        recorded: u32,
+        chain: u32,
+    },
+    ModuleRunning(String),
+    StoreIdMismatch {
+        restored: String,
+        /// The store id the comparison was made against.
+        live: String,
+        /// Where `live` was read: `store.high-water`, or the live store when there is
+        /// no usable sidecar.
+        source: String,
+        /// The live data directory, for the advice in the message.
+        dir: PathBuf,
+    },
+    InterruptedInstall(String),
+    VerifyFailed(String),
+    PlaceFailed {
+        detail: String,
+        rolled_back: bool,
+    },
+    Io(String),
+}
+
+impl Refusal {
+    /// The stable name printed on the refusal line.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Usage(_) => "usage",
+            Self::ScratchMissing(_) => "restored-file-missing",
+            Self::ScratchIsLive(_) => "restored-file-is-live-store",
+            Self::ScratchHasJournal(_) => "restored-file-has-journal",
+            Self::NotSqlite(_) => "not-sqlite",
+            Self::ScratchUnreadable(_) => "restored-file-unreadable",
+            Self::IntegrityFailed(_) => "integrity-check-failed",
+            Self::ForeignStore(_) => "foreign-store",
+            Self::NamespaceAhead { .. } => "namespace-ahead",
+            Self::ModuleRunning(_) => "module-running",
+            Self::StoreIdMismatch { .. } => "store-id-mismatch",
+            Self::InterruptedInstall(_) => "interrupted-install",
+            Self::VerifyFailed(_) => "verify-failed",
+            Self::PlaceFailed { .. } => "place-failed",
+            Self::Io(_) => "io",
+        }
+    }
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Usage(detail) => write!(f, "{detail}"),
+            Self::ScratchMissing(path) => write!(f, "{} does not exist or is not a file", path.display()),
+            Self::ScratchIsLive(path) => write!(f, "{} is the live store itself", path.display()),
+            Self::ScratchHasJournal(path) => write!(
+                f,
+                "{} exists beside the restored file; place only a plain SQLite file with no -wal, -shm or -journal",
+                path.display()
+            ),
+            Self::NotSqlite(path) => write!(f, "{} is not a SQLite database", path.display()),
+            Self::ScratchUnreadable(detail) => write!(f, "{detail}"),
+            Self::IntegrityFailed(detail) => write!(f, "PRAGMA integrity_check reported: {detail}"),
+            Self::ForeignStore(detail) => write!(f, "{detail}"),
+            Self::NamespaceAhead { namespace, recorded, chain } => write!(
+                f,
+                "namespace {namespace} is at version {recorded}, but this binary's chain ends at {chain}"
+            ),
+            Self::ModuleRunning(detail) => write!(f, "the module holds its store; stop it first ({detail})"),
+            Self::StoreIdMismatch {
+                restored,
+                live,
+                source,
+                dir,
+            } => write!(
+                f,
+                "the restored file is store {restored}, but {source} names store {live}. \
+                 If the live store is a fresh one this machine created after the loss, move \
+                 {STORE_FILE} and {SIDECAR_FILE} out of {} and rerun",
+                dir.display()
+            ),
+            Self::InterruptedInstall(detail) => write!(f, "{detail}"),
+            Self::VerifyFailed(detail) => write!(f, "this build cannot open the restored copy: {detail}"),
+            Self::PlaceFailed { detail, rolled_back: true } => {
+                write!(f, "{detail}; the previous files are back in place")
+            }
+            Self::PlaceFailed { detail, rolled_back: false } => write!(
+                f,
+                "{detail}; putting the previous files back also failed, and the undo folder's {PLACING_FILE} file lets the next run finish that"
+            ),
+            Self::Io(detail) => write!(f, "{detail}"),
+        }
+    }
+}
+
+impl From<std::io::Error> for Refusal {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error.to_string())
+    }
+}
+
+/// The usage text, for `--help` and every usage refusal.
+pub fn usage(binary: &str) -> String {
+    format!(
+        "Usage: {binary} {SUBCOMMAND} <restored-db> [--into <dir>]\n\
+         Place a store Engram restored over this module's live store. Stop the module first.\n\
+         --into defaults to the module's data directory. The previous files move to\n\
+         <dir>/{UNDO_DIR}/<UTC stamp>/; store.high-water and everything else stay untouched."
+    )
+}
+
+/// What the arguments after the subcommand ask for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Parsed {
+    Help,
+    Install(Request),
+}
+
+/// Parse the arguments after the subcommand. Nothing is read or written: an unknown
+/// flag is refused before anything touches the disk.
+pub fn parse(
+    args: impl IntoIterator<Item = OsString>,
+    default_dir: &Path,
+) -> Result<Parsed, Refusal> {
+    let mut args = args.into_iter();
+    let mut scratch: Option<PathBuf> = None;
+    let mut into: Option<PathBuf> = None;
+    while let Some(arg) = args.next() {
+        let text = arg.to_string_lossy().into_owned();
+        if text == "--help" || text == "-h" {
+            return Ok(Parsed::Help);
+        } else if text == "--into" {
+            let dir = args
+                .next()
+                .filter(|dir| !dir.is_empty())
+                .ok_or_else(|| Refusal::Usage("--into needs a directory".into()))?;
+            if into.replace(dir.into()).is_some() {
+                return Err(Refusal::Usage("--into given twice".into()));
+            }
+        } else if let Some(dir) = text.strip_prefix("--into=") {
+            if dir.is_empty() {
+                return Err(Refusal::Usage("--into needs a directory".into()));
+            }
+            if into.replace(dir.into()).is_some() {
+                return Err(Refusal::Usage("--into given twice".into()));
+            }
+        } else if text.starts_with('-') && text != "-" {
+            return Err(Refusal::Usage(format!("unknown argument: {text}")));
+        } else if scratch.replace(arg.into()).is_some() {
+            return Err(Refusal::Usage("expected exactly one restored file".into()));
+        }
+    }
+    let scratch = scratch.ok_or_else(|| Refusal::Usage("the restored file is required".into()))?;
+    Ok(Parsed::Install(Request {
+        scratch,
+        into: into.unwrap_or_else(|| default_dir.to_path_buf()),
+    }))
+}
+
+/// Run the subcommand with the arguments after its name and return the exit code:
+/// 0 placed (or help), 1 refused or failed, 2 usage.
+pub fn command(module: &Module<'_>, args: impl IntoIterator<Item = OsString>) -> i32 {
+    let request = match parse(args, &module.default_dir) {
+        Ok(Parsed::Help) => {
+            println!("{}", usage(module.binary));
+            return 0;
+        }
+        Ok(Parsed::Install(request)) => request,
+        Err(refusal) => {
+            eprintln!("{}", refusal_line(module.binary, &refusal));
+            eprintln!("{}", usage(module.binary));
+            return 2;
+        }
+    };
+    match install(module, &request, Fault::None) {
+        Ok(placed) => {
+            println!(
+                "{} {SUBCOMMAND}: placed {} as {}; the previous {} are in {}; {SIDECAR_FILE} was left in place, so the module's next start runs restore detection",
+                module.binary,
+                request.scratch.display(),
+                placed.store.display(),
+                if placed.moved.is_empty() {
+                    "files (none existed)".to_string()
+                } else {
+                    placed.moved.join(", ")
+                },
+                placed.undo.display(),
+            );
+            if let Some(detail) = &placed.live_unreadable {
+                println!(
+                    "{} {SUBCOMMAND}: the live store could not be read ({detail}); its files are in {}",
+                    module.binary,
+                    placed.undo.display()
+                );
+            }
+            0
+        }
+        Err(refusal) => {
+            eprintln!("{}", refusal_line(module.binary, &refusal));
+            1
+        }
+    }
+}
+
+/// The single line a refusal prints.
+pub fn refusal_line(binary: &str, refusal: &Refusal) -> String {
+    format!(
+        "{binary} {SUBCOMMAND}: refused: {}: {refusal}",
+        refusal.code()
+    )
+}
+
+/// What the restored file says about itself, read before anything else happens.
+#[derive(Debug)]
+struct Restored {
+    /// The `(module_id, storage_namespace)` the store's owner row records, if any.
+    owner: Option<(String, String)>,
+    /// The high-water marker's store id, if the store has one.
+    store_id: Option<String>,
+}
+
+/// Place `request.scratch` over the live store in `request.into`. See the module
+/// documentation for the order of steps.
+pub fn install(module: &Module<'_>, request: &Request, fault: Fault) -> Result<Placed, Refusal> {
+    let dir = &request.into;
+    let live = dir.join(STORE_FILE);
+
+    // The restored file on its own. Nothing here touches the live directory, so a
+    // refusal leaves it exactly as it was, the lease file included.
+    let restored = check_restored(module, &request.scratch, &live)?;
+
+    // The lease key must be the one the module's own opener uses, and that is the
+    // owner the store recorded: the daemon's descriptor names it. A store too old to
+    // record one is leased the way the daemon would deliver it.
+    let (module_id, namespace) = restored
+        .owner
+        .clone()
+        .unwrap_or_else(|| (module.module_id.into(), module.default_namespace.into()));
+    let descriptor = StorageDescriptor {
+        module_id,
+        storage_namespace: namespace,
+        isolation: Isolation::Module,
+        backend: StorageBackend::Sqlite {
+            path: live.to_string_lossy().into_owned(),
+        },
+    };
+    // Held until this function returns, so the daemon cannot start the module on a
+    // half-placed directory.
+    let lease = match acquire_store_lease(&descriptor) {
+        Ok(lease) => lease,
+        Err(StoreError::Lease(error)) => return Err(Refusal::ModuleRunning(error.to_string())),
+        Err(error) => return Err(Refusal::Io(format!("take the store lease: {error}"))),
+    };
+
+    recover_interrupted(module.binary, dir)?;
+    let live_unreadable = check_live(module, &descriptor, &restored, dir)?;
+
+    let undo = create_undo_dir(dir)?;
+    let incoming = undo.join(INCOMING_FILE);
+    let staged = stage(module, &lease, &request.scratch, &incoming);
+    if let Err(refusal) = staged {
+        discard_undo_dir(dir, &undo);
+        return Err(refusal);
+    }
+    let mut placed = place(dir, &undo, &incoming, fault)?;
+    placed.live_unreadable = live_unreadable;
+    Ok(placed)
+}
+
+/// Copy the restored file to `incoming`, then migrate and verify the copy. It is
+/// closed and fsynced when this returns successfully.
+fn stage(
+    module: &Module<'_>,
+    lease: &StoreLease,
+    scratch: &Path,
+    incoming: &Path,
+) -> Result<(), Refusal> {
+    fs::copy(scratch, incoming).map_err(|e| Refusal::Io(format!("copy the restored file: {e}")))?;
+    sync_file(incoming)?;
+    let store = lease
+        .open_scratch(incoming, SqliteOpenOptions::default())
+        .map_err(|error| match error {
+            StoreError::OwnershipMismatch { .. } => Refusal::ForeignStore(error.to_string()),
+            other => Refusal::VerifyFailed(format!("open the copy: {other}")),
+        })?;
+    let store = Arc::new(store);
+    (module.migrate)(Arc::clone(&store)).map_err(|error| match error {
+        VerifyError::Ahead {
+            namespace,
+            recorded,
+            chain,
+        } => Refusal::NamespaceAhead {
+            namespace,
+            recorded,
+            chain,
+        },
+        VerifyError::Other(detail) => Refusal::VerifyFailed(detail),
+    })?;
+    let problems = store
+        .with_conn(integrity_problems)
+        .map_err(|e| Refusal::VerifyFailed(format!("integrity check of the migrated copy: {e}")))?;
+    if let Some(problems) = problems {
+        return Err(Refusal::VerifyFailed(format!(
+            "integrity check of the migrated copy: {problems}"
+        )));
+    }
+    // The copy must be closed before it moves: closing checkpoints its WAL into the
+    // main file and removes the -wal and -shm, so the file that is renamed into place
+    // holds everything on its own.
+    let store = Arc::try_unwrap(store)
+        .map_err(|_| Refusal::VerifyFailed("the module's migrations kept the copy open".into()))?;
+    drop(store);
+    for suffix in JOURNALS {
+        let journal = with_suffix(incoming, suffix);
+        if journal.exists() {
+            return Err(Refusal::VerifyFailed(format!(
+                "{} was left beside the copy after it closed",
+                journal.display()
+            )));
+        }
+    }
+    sync_file(incoming)?;
+    Ok(())
+}
+
+/// Move the live files aside, rename the copy into place and fsync. Puts the moved
+/// files back if any step fails.
+fn place(dir: &Path, undo: &Path, incoming: &Path, fault: Fault) -> Result<Placed, Refusal> {
+    let present: Vec<&str> = MOVED_ASIDE
+        .iter()
+        .copied()
+        .filter(|name| dir.join(name).symlink_metadata().is_ok())
+        .collect();
+    // Written before anything moves, so a crash in between is found by the next run.
+    write_placing(undo, &present)?;
+    let mut moved: Vec<&str> = Vec::new();
+    let result = (|| -> Result<(), String> {
+        for name in &present {
+            fs::rename(dir.join(name), undo.join(name))
+                .map_err(|e| format!("move {name} into {}: {e}", undo.display()))?;
+            moved.push(name);
+        }
+        sync_dir(dir).map_err(|e| e.to_string())?;
+        sync_dir(undo).map_err(|e| e.to_string())?;
+        match fault {
+            Fault::None => {}
+            Fault::FailAfterUndo => return Err("injected failure after the undo move".into()),
+            Fault::CrashAfterUndo => return Err(CRASHED.into()),
+        }
+        fs::rename(incoming, dir.join(STORE_FILE))
+            .map_err(|e| format!("rename the copy to {STORE_FILE}: {e}"))?;
+        sync_dir(dir).map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => {
+            let _ = fs::remove_file(undo.join(PLACING_FILE));
+            let _ = sync_dir(undo);
+            Ok(Placed {
+                store: dir.join(STORE_FILE),
+                undo: undo.to_path_buf(),
+                moved: present.iter().map(|name| name.to_string()).collect(),
+                live_unreadable: None,
+            })
+        }
+        Err(detail) if detail == CRASHED => Err(Refusal::PlaceFailed {
+            detail,
+            rolled_back: false,
+        }),
+        Err(detail) => {
+            let rolled_back = roll_back(dir, undo, &moved).is_ok();
+            if rolled_back {
+                discard_undo_dir(dir, undo);
+            }
+            Err(Refusal::PlaceFailed {
+                detail,
+                rolled_back,
+            })
+        }
+    }
+}
+
+/// The detail of [`Fault::CrashAfterUndo`], which skips the rollback a real failure
+/// would run.
+const CRASHED: &str = "injected crash after the undo move";
+
+/// Put the moved files back, last moved first.
+fn roll_back(dir: &Path, undo: &Path, moved: &[&str]) -> std::io::Result<()> {
+    for name in moved.iter().rev() {
+        fs::rename(undo.join(name), dir.join(name))?;
+    }
+    sync_dir(dir)?;
+    let _ = fs::remove_file(undo.join(INCOMING_FILE));
+    fs::remove_file(undo.join(PLACING_FILE))?;
+    sync_dir(undo)
+}
+
+/// Find an install that stopped between moving the live files and renaming the copy,
+/// and finish putting the directory back. Runs under the lease.
+///
+/// The `PLACING` file lists the names that were going to move. A name still in the
+/// undo folder and missing from the directory moved before the stop and is put back.
+/// When the copy is gone and `store.db` exists, the rename happened and only the
+/// `PLACING` file was left; the install completed.
+fn recover_interrupted(binary: &str, dir: &Path) -> Result<(), Refusal> {
+    let root = dir.join(UNDO_DIR);
+    let Ok(entries) = fs::read_dir(&root) else {
+        return Ok(());
+    };
+    let mut attempts: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.join(PLACING_FILE).exists())
+        .collect();
+    attempts.sort();
+    for undo in attempts {
+        let listed = fs::read_to_string(undo.join(PLACING_FILE))?;
+        let names: Vec<&str> = listed.lines().filter(|line| !line.is_empty()).collect();
+        if names.iter().any(|name| !MOVED_ASIDE.contains(name)) {
+            return Err(Refusal::InterruptedInstall(format!(
+                "{} lists files this command never moves; inspect it by hand",
+                undo.join(PLACING_FILE).display()
+            )));
+        }
+        let incoming = undo.join(INCOMING_FILE);
+        if !incoming.exists() && dir.join(STORE_FILE).exists() {
+            fs::remove_file(undo.join(PLACING_FILE))?;
+            sync_dir(&undo)?;
+            continue;
+        }
+        let back: Vec<&str> = names
+            .iter()
+            .copied()
+            .filter(|name| undo.join(name).symlink_metadata().is_ok())
+            .collect();
+        if let Some(clash) = back
+            .iter()
+            .find(|name| dir.join(name).symlink_metadata().is_ok())
+        {
+            return Err(Refusal::InterruptedInstall(format!(
+                "an earlier install stopped part-way and {clash} now exists both in {} and in {}; \
+                 something recreated it, so decide by hand which one to keep",
+                dir.display(),
+                undo.display()
+            )));
+        }
+        for name in &back {
+            fs::rename(undo.join(name), dir.join(name))?;
+        }
+        sync_dir(dir)?;
+        let _ = fs::remove_file(&incoming);
+        fs::remove_file(undo.join(PLACING_FILE))?;
+        discard_undo_dir(dir, &undo);
+        eprintln!(
+            "{binary} {SUBCOMMAND}: an earlier install stopped part-way; put {} back from {}",
+            if back.is_empty() {
+                "nothing".to_string()
+            } else {
+                back.join(", ")
+            },
+            undo.display()
+        );
+    }
+    Ok(())
+}
+
+fn write_placing(undo: &Path, names: &[&str]) -> Result<(), Refusal> {
+    let mut file = fs::File::create(undo.join(PLACING_FILE))?;
+    for name in names {
+        writeln!(file, "{name}")?;
+    }
+    file.sync_all()?;
+    sync_dir(undo)?;
+    Ok(())
+}
+
+/// Create `restore-undo/<UTC stamp>/`, owner-only, with a numeric suffix if two
+/// installs land in the same second.
+fn create_undo_dir(dir: &Path) -> Result<PathBuf, Refusal> {
+    use std::os::unix::fs::DirBuilderExt;
+    let root = dir.join(UNDO_DIR);
+    if !root.is_dir() {
+        fs::DirBuilder::new().mode(0o700).create(&root)?;
+        sync_dir(dir)?;
+    }
+    let stamp = utc_stamp(std::time::SystemTime::now());
+    for attempt in 0u32.. {
+        let name = if attempt == 0 {
+            stamp.clone()
+        } else {
+            format!("{stamp}-{attempt}")
+        };
+        let undo = root.join(name);
+        match fs::DirBuilder::new().mode(0o700).create(&undo) {
+            Ok(()) => {
+                sync_dir(&root)?;
+                return Ok(undo);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    unreachable!("an unbounded range always yields")
+}
+
+/// Remove an undo folder nothing was moved into, and `restore-undo/` with it when it
+/// is empty, so a refused install leaves no trace.
+fn discard_undo_dir(dir: &Path, undo: &Path) {
+    let _ = fs::remove_dir_all(undo);
+    let root = dir.join(UNDO_DIR);
+    if fs::remove_dir(&root).is_ok() {
+        let _ = sync_dir(dir);
+    } else {
+        let _ = sync_dir(&root);
+    }
+}
+
+/// `YYYYMMDDTHHMMSSZ` for `time`.
+pub fn utc_stamp(time: std::time::SystemTime) -> String {
+    let secs = time
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let (days, rem) = ((secs / 86_400) as i64, secs % 86_400);
+    // Howard Hinnant's days-to-civil conversion for the proleptic Gregorian calendar.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}{month:02}{day:02}T{:02}{:02}{:02}Z",
+        rem / 3_600,
+        rem % 3_600 / 60,
+        rem % 60
+    )
+}
+
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+fn sync_file(path: &Path) -> Result<(), Refusal> {
+    fs::File::open(path)
+        .and_then(|file| file.sync_all())
+        .map_err(|e| Refusal::Io(format!("fsync {}: {e}", path.display())))
+}
+
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    fs::File::open(dir)?.sync_all()
+}
+
+/// Every check on the restored file that needs nothing but the file. It is opened
+/// read-only and immutable: no journal exists beside it (that is checked first), so the
+/// main file is all there is, and SQLite creates nothing next to it.
+fn check_restored(module: &Module<'_>, scratch: &Path, live: &Path) -> Result<Restored, Refusal> {
+    let meta = fs::metadata(scratch).map_err(|_| Refusal::ScratchMissing(scratch.into()))?;
+    if !meta.is_file() {
+        return Err(Refusal::ScratchMissing(scratch.into()));
+    }
+    if same_file(scratch, live) {
+        return Err(Refusal::ScratchIsLive(scratch.into()));
+    }
+    for suffix in JOURNALS {
+        let journal = with_suffix(scratch, suffix);
+        if journal.symlink_metadata().is_ok() {
+            return Err(Refusal::ScratchHasJournal(journal));
+        }
+    }
+    let mut header = [0u8; 16];
+    let read = fs::File::open(scratch)
+        .and_then(|mut file| std::io::Read::read_exact(&mut file, &mut header));
+    if read.is_err() || &header != b"SQLite format 3\0" {
+        return Err(Refusal::NotSqlite(scratch.into()));
+    }
+    let conn = open_read_only(scratch)
+        .map_err(|e| Refusal::ScratchUnreadable(format!("open {}: {e}", scratch.display())))?;
+    let unreadable = |e: rusqlite::Error| Refusal::ScratchUnreadable(e.to_string());
+    // Damage bad enough to stop the check itself is reported as its result.
+    match integrity_problems(&conn) {
+        Ok(None) => {}
+        Ok(Some(problems)) => return Err(Refusal::IntegrityFailed(problems)),
+        Err(error) => return Err(Refusal::IntegrityFailed(error.to_string())),
+    }
+    let versions = namespace_versions(&conn).map_err(unreadable)?;
+    if versions.is_empty() {
+        return Err(Refusal::ForeignStore(
+            "the file records no migrations, so it is not a module store".into(),
+        ));
+    }
+    if !module
+        .identifying_namespaces
+        .iter()
+        .any(|ns| versions.iter().any(|(recorded, _)| recorded == ns))
+    {
+        return Err(Refusal::ForeignStore(format!(
+            "the file has none of this module's migration namespaces ({}); it records {}",
+            module.identifying_namespaces.join(", "),
+            versions
+                .iter()
+                .map(|(ns, _)| ns.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )));
+    }
+    let owner = read_owner(&conn).map_err(unreadable)?;
+    if let Some((module_id, namespace)) = &owner {
+        if module_id != module.module_id {
+            return Err(Refusal::ForeignStore(format!(
+                "the file's owner row names module {module_id:?} (namespace {namespace:?}), not {:?}",
+                module.module_id
+            )));
+        }
+    }
+    for (namespace, recorded) in &versions {
+        if let Some((_, chain)) = module.chains.iter().find(|(known, _)| known == namespace) {
+            if recorded > chain {
+                return Err(Refusal::NamespaceAhead {
+                    namespace: namespace.clone(),
+                    recorded: *recorded,
+                    chain: *chain,
+                });
+            }
+        }
+    }
+    Ok(Restored {
+        owner,
+        store_id: read_store_id(&conn).map_err(unreadable)?,
+    })
+}
+
+/// The checks against the live directory, under the lease. Returns why the live store
+/// could not be read, when it could not; that is not a refusal.
+///
+/// The store id is compared with `store.high-water`'s, read without changing it: that
+/// is the value the module's next open compares the placed copy with. Only when there
+/// is no usable sidecar is it compared with the live store's own marker. A copy too
+/// old to carry a store id is not compared.
+///
+/// A live store that cannot be read does not stop the install. A damaged store is
+/// what a restore is for, and its files are kept in the undo folder like any other.
+fn check_live(
+    module: &Module<'_>,
+    descriptor: &StorageDescriptor,
+    restored: &Restored,
+    dir: &Path,
+) -> Result<Option<String>, Refusal> {
+    let live_path = dir.join(STORE_FILE);
+    let mut unreadable = None;
+    let live = if live_path.symlink_metadata().is_ok() {
+        match read_live(&live_path) {
+            Ok(live) => Some(live),
+            Err(error) => {
+                unreadable = Some(format!("{}: {error}", live_path.display()));
+                None
+            }
+        }
+    } else {
+        None
+    };
+    if let Some((Some((module_id, namespace)), _)) = &live {
+        if *module_id != descriptor.module_id || *namespace != descriptor.storage_namespace {
+            return Err(Refusal::ForeignStore(format!(
+                "the live store belongs to ({module_id:?}, {namespace:?}), the restored file to ({:?}, {:?})",
+                descriptor.module_id, descriptor.storage_namespace
+            )));
+        }
+    }
+    let expected = match crate::sidecar::read(&dir.join(SIDECAR_FILE), module.high_water_module_id)
+    {
+        crate::sidecar::Found::Usable(body) => Some((body.store_uuid, SIDECAR_FILE.to_string())),
+        _ => live
+            .and_then(|(_, id)| id)
+            .map(|id| (id, "the live store".to_string())),
+    };
+    if let (Some(restored), Some((expected, source))) = (&restored.store_id, expected) {
+        if *restored != expected {
+            return Err(Refusal::StoreIdMismatch {
+                restored: restored.clone(),
+                live: expected,
+                source,
+                dir: dir.to_path_buf(),
+            });
+        }
+    }
+    Ok(unreadable)
+}
+
+/// The live store's owner row and store id.
+///
+/// Read as immutable, so SQLite takes no lock and writes nothing, not even the `-shm`
+/// a plain read-only open of a store with a `-wal` would rebuild. That ignores a
+/// `-wal` the module left by stopping without a clean close, which is safe for the two
+/// rows read here: both are written once, at the store's first open, and are in the
+/// main file after its first checkpoint.
+#[allow(clippy::type_complexity)]
+fn read_live(path: &Path) -> rusqlite::Result<(Option<(String, String)>, Option<String>)> {
+    let conn = open_read_only(path)?;
+    Ok((read_owner(&conn)?, read_store_id(&conn)?))
+}
+
+/// Open `path` read-only and immutable: SQLite takes no locks, reads only the main
+/// file, and creates and writes nothing beside it.
+fn open_read_only(path: &Path) -> rusqlite::Result<Connection> {
+    let uri = format!("file:{}?mode=ro&immutable=1", uri_path(path));
+    Connection::open_with_flags(
+        uri,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+}
+
+/// `path` as the path part of a SQLite `file:` URI: absolute, with every byte outside
+/// the unreserved set and `/` percent-encoded, so `?`, `#` and `%` in a name stay part
+/// of it.
+fn uri_path(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut out = String::new();
+    for &byte in absolute.as_os_str().as_bytes() {
+        if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// `None` when `PRAGMA integrity_check` reports `ok`, otherwise its first lines.
+fn integrity_problems(conn: &Connection) -> rusqlite::Result<Option<String>> {
+    let mut statement = conn.prepare("PRAGMA integrity_check(20)")?;
+    let lines: Vec<String> = statement
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    if lines.len() == 1 && lines[0] == "ok" {
+        Ok(None)
+    } else {
+        Ok(Some(lines.join("; ")))
+    }
+}
+
+fn table_exists(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)",
+        [table],
+        |row| row.get(0),
+    )
+}
+
+/// Each migration namespace and its highest recorded version.
+fn namespace_versions(conn: &Connection) -> rusqlite::Result<Vec<(String, u32)>> {
+    if !table_exists(conn, "cortexkit_schema_version")? {
+        return Ok(Vec::new());
+    }
+    let mut statement = conn.prepare(
+        "SELECT namespace, MAX(version) FROM cortexkit_schema_version GROUP BY namespace ORDER BY namespace",
+    )?;
+    let rows = statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect();
+    rows
+}
+
+/// The owner row cortexkit-store records on a store's first open.
+fn read_owner(conn: &Connection) -> rusqlite::Result<Option<(String, String)>> {
+    if !table_exists(conn, "cortexkit_owner")? {
+        return Ok(None);
+    }
+    conn.query_row(
+        "SELECT module_id, storage_namespace FROM cortexkit_owner WHERE id = 1",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .optional()
+}
+
+/// The high-water marker's store id: set when the store first opened with a sidecar
+/// and never changed, so a copy of the same store carries the same one.
+fn read_store_id(conn: &Connection) -> rusqlite::Result<Option<String>> {
+    if !table_exists(conn, "high_water_marker")? {
+        return Ok(None);
+    }
+    conn.query_row(
+        "SELECT store_uuid FROM high_water_marker WHERE id = 0",
+        [],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
+/// Whether two paths name the same file (the same inode, or the same path when
+/// either does not exist).
+fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (fs::metadata(a), fs::metadata(b)) {
+        (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
+        _ => std::path::absolute(a).ok() == std::path::absolute(b).ok(),
+    }
+}

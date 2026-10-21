@@ -30,22 +30,23 @@ impl ProviderContext {
     }
 }
 
+/// The provider-context chain, named so `--migration-chains` reports it.
+pub(crate) const NAMESPACE: &str = "cc_step_provider_context";
+pub(crate) const MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    statements: "CREATE TABLE cc_step_provider_context (
+                    lineage_id TEXT PRIMARY KEY,
+                    context_json TEXT NOT NULL
+                );",
+}];
+
 pub struct ProviderContexts {
     store: Arc<SqliteStore>,
 }
 
 impl ProviderContexts {
     pub fn from_shared(store: Arc<SqliteStore>) -> Result<Self, StoreError> {
-        let migration = store.migrate(
-            "cc_step_provider_context",
-            &[Migration {
-                version: 1,
-                statements: "CREATE TABLE cc_step_provider_context (
-                    lineage_id TEXT PRIMARY KEY,
-                    context_json TEXT NOT NULL
-                );",
-            }],
-        )?;
+        let migration = store.migrate(NAMESPACE, MIGRATIONS)?;
         if migration.store_ahead() {
             return Err(StoreError::Io(std::io::Error::other(
                 "provider context schema is ahead of this binary",

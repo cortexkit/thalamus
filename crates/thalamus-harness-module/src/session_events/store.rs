@@ -8,7 +8,9 @@ use subc_protocol::{scope::ScopeStamp, Principal};
 
 pub(super) const MAX_AGE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 pub(super) const MAX_BODIES: usize = 10_000;
-const MIGRATIONS: &[Migration] = &[Migration {
+/// The session-event store's chain, named so `--migration-chains` reports it.
+pub(crate) const NAMESPACE: &str = "harness_events";
+pub(crate) const MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
     statements: "
 CREATE TABLE harness_event_body (
@@ -21,7 +23,7 @@ CREATE INDEX harness_event_age ON harness_event_body(retained_at);",
 pub struct Bodies(Arc<SqliteStore>);
 impl Bodies {
     pub fn open(store: Arc<SqliteStore>) -> Result<Arc<Self>, Error> {
-        if store.migrate("harness_events", MIGRATIONS)?.store_ahead() {
+        if store.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {
             return Err("harness_events_schema_ahead".into());
         }
         Ok(Arc::new(Self(store)))

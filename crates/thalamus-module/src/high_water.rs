@@ -7,6 +7,9 @@ use thalamus_high_water::{HighWater, Scrub, LINEAGES};
 use thalamus_runner_core::high_water::{self as runner, LostSession, RunnerStateLost};
 
 pub const PRESERVE: &str = "gateway-sidecar";
+/// The module id the gateway's high-water check writes into `store.high-water`,
+/// whatever module id the daemon gives the gateway.
+pub const SIDECAR_MODULE_ID: &str = "thalamus";
 pub const FAMILIES: &[thalamus_high_water::Family] = &[runner::TAGS, runner::NOTICES, LINEAGES];
 
 pub fn start_top_up(handle: &Arc<HighWater>) {
@@ -68,7 +71,7 @@ fn repair(tx: &Transaction<'_>, scrub: &Scrub) -> rusqlite::Result<()> {
 pub fn open(store: Arc<SqliteStore>, path: &Path) -> Result<Arc<HighWater>, String> {
     let handle = thalamus_high_water::check(
         &store,
-        &thalamus_high_water::Config::new("thalamus", path, FAMILIES),
+        &thalamus_high_water::Config::new(SIDECAR_MODULE_ID, path, FAMILIES),
     )
     .and_then(|opening| opening.finish(store, repair))
     .map_err(|e| e.to_string())?;
