@@ -224,6 +224,7 @@ pub struct FakeSession {
 /// test answers it with [`FakeHost::answer`]; a steer lands at once; a queued prompt
 /// waits in the ledger while a turn runs.
 pub struct FakeHost {
+    pub fail_next_delete: Mutex<bool>,
     pub relaunch_delay: Mutex<std::time::Duration>,
     pub relaunching: std::sync::atomic::AtomicUsize,
     pub peak_relaunching: std::sync::atomic::AtomicUsize,
@@ -264,6 +265,7 @@ pub struct FakeHost {
 impl FakeHost {
     pub fn new(ledger: SharedLedger, provider: Option<Arc<FakeProvider>>) -> Arc<Self> {
         Arc::new(Self {
+            fail_next_delete: Mutex::new(false),
             relaunch_delay: Mutex::default(),
             relaunching: std::sync::atomic::AtomicUsize::new(0),
             peak_relaunching: std::sync::atomic::AtomicUsize::new(0),
@@ -610,6 +612,9 @@ impl Host for FakeHost {
     }
 
     async fn delete(&self, _key: &str, session: &SessionId) -> bool {
+        if std::mem::take(&mut *self.fail_next_delete.lock().unwrap()) {
+            return false;
+        }
         let mut sessions = self.sessions.lock().unwrap();
         if let Some(s) = sessions.get_mut(&session.0) {
             s.deleted = true;

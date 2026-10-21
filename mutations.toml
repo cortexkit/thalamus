@@ -7186,9 +7186,9 @@ timeout_s = 60
 [[control]]
 id = "runner-system-retention-erases-prefix"
 guards = "Retention deletes frozen host text as session content."
-file = "crates/thalamus-harness-module/src/runner/store.rs"
-old = '            "DELETE FROM harness_runner_system WHERE session_ref=?1",'
-new = '            "DELETE FROM harness_runner_system WHERE session_ref=?1 AND 0", /* NON-VACUITY BREAK */'
+file = "crates/thalamus-harness-module/src/runner/store/retention.rs"
+old = '    "harness_runner_system",'
+new = '    /* NON-VACUITY BREAK: retain frozen system text. */'
 test_file = "crates/thalamus-harness-module/src/runner/system_tests.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
@@ -10009,6 +10009,7 @@ package = "thalamus-harness-pi"
 target = "--lib"
 select = "expected"
 expect_red = ["rpc::tests::truncated_eof_is_protocol_failure_and_closes_stdin"]
+
 # The store high-water sidecar: each row breaks one check that keeps a never-reused number
 # unused after the store is restored from an older copy.
 
@@ -12268,3 +12269,90 @@ package = "thalamus-harness-module"
 target = "--lib"
 select = "expected"
 expect_red = ["runner::tests::notices::notice_checkpoint_retry_reuses_the_recorded_sequence"]
+
+[[control]]
+id = "runner-retention-retries-every-sweep"
+guards = "A tombstoned session retries compaction cleanup after the first sweep, including when its host is gone."
+file = "crates/thalamus-harness-module/src/runner/events.rs"
+old = "self.finish_cleanup(session_ref, &session).await?;"
+new = "if starting { self.finish_cleanup(session_ref, &session).await?; } // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-module/src/runner/tests_retention.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::retention_tests::expiry_retries_compaction_erasure_after_a_busy_engine"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "runner-retention-scrubs-landings"
+guards = "Delivered tool-result entry and rendered bodies are erased in the tombstone transaction."
+file = "crates/thalamus-harness-module/src/runner/events.rs"
+old = "ordered.tool_result = None;"
+new = "/* NON-VACUITY BREAK: retain the delivered landing. */"
+test_file = "crates/thalamus-harness-module/src/runner/tests_retention.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::retention_tests::expiry_erases_landing_and_setup_payloads"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "runner-retention-erases-native-shim-bodies"
+guards = "The native-session-keyed shim journal is a session content copy, independent of private host deletion."
+file = "crates/thalamus-harness-module/src/runner/retention.rs"
+old = "if pending[1] {"
+new = "if false && pending[1] { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-module/src/runner/tests_retention.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::retention_tests::expiry_erases_shim_journal_bodies"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "runner-retention-fences-stale-engines"
+guards = "A held engine cannot write a retired generation or become valid when its binding is re-admitted."
+file = "crates/thalamus-runner-core/src/retention.rs"
+old = "if generation != self.generation || (retired && !allow_retired) {"
+new = "if false && (generation != self.generation || (retired && !allow_retired)) { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-module/src/runner/tests_retention.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::retention_tests::retired_engine_cannot_resurrect_view_bodies_even_after_readmission"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "runner-delete-uses-retention-path"
+guards = "Permanent harness deletion erases the module transcript and shared journals, not just the native host."
+file = "crates/thalamus-harness-module/src/runner.rs"
+old = """let deleted = match self.expire(&session_ref, record).await {
+            Ok(()) => self
+                .cleanup_complete(&session_ref, &lineage)
+                .unwrap_or(false),
+            Err(error) => {
+                tracing::warn!(target: "runner", %error, "permanent deletion will retry");
+                false
+            }
+        };"""
+new = """let _ = lineage; // NON-VACUITY BREAK
+        let deleted = match &record.host {
+            Some(host) => self.host.delete(&record.key, &host.id).await,
+            None => true,
+        };"""
+test_file = "crates/thalamus-harness-module/src/runner/tests_retention.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::retention_tests::harness_delete_erases_module_and_native_conversation_copies"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800

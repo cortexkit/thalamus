@@ -1367,12 +1367,42 @@ impl Runner {
             .expired_at
             .or_else(|| self.expiry(session_ref, &session))
             .unwrap_or_else(|| self.now());
-        if session.expired_at.is_none() {
+        // A pre-upgrade tombstone may not yet have a resumable cleanup receipt.
+        let starting = !self
+            .store
+            .read(session_ref, |tx| tx.cleanup_started(&session.lineage))?;
+        if starting {
+            let host_deleted = self
+                .store
+                .tombstone(session_ref, &session.lineage)?
+                .is_some_and(|(_, deleted)| deleted);
             session.expired_at = Some(expired_at);
-            // Expiry deletes the session's content. The system text frozen into the
-            // launch when the session was admitted (`launch.bootstrap`) is content too,
-            // so it goes with the prompts.
+            // Configuration is not ID-only: selections, Setup and provider params
+            // can all embed conversation text, just like the primary transcript.
             session.launch.bootstrap = Default::default();
+            session.launch.selections.clear();
+            session.launch.scope = None;
+            session.launch.model = None;
+            session.launch.variant = None;
+            session.registrations.clear();
+            session.compaction = None;
+            session.host_model = None;
+            session.baseline.items.clear();
+            session.baseline.absent_items.clear();
+            session.baseline.tool_names.clear();
+            session.baseline.effective = None;
+            session.baseline.pending = None;
+            session.baseline.rungs = None;
+            session.baseline.session_capabilities.clear();
+            session.crash_edits.clear();
+            session.ended_reason = Some(
+                if session.ended_reason.as_deref() == Some("deleted") {
+                    "deleted"
+                } else {
+                    "expired"
+                }
+                .into(),
+            );
             session.history.clear();
             session.written_at.clear();
             session.senders.clear();
@@ -1386,34 +1416,26 @@ impl Runner {
                     send.prompt = None;
                     if let Some(ordered) = &mut send.ordered {
                         ordered.dedupe_key = None;
+                        ordered.tool_result = None;
                     }
                     tx.put_send(&send.send_id.clone(), send)?;
                 }
                 tx.erase_content()?;
+                tx.start_cleanup(
+                    &session.lineage,
+                    session.host.as_ref().map(|host| host.native_id.0.as_str()),
+                )?;
+                if host_deleted {
+                    tx.cleanup_done(&session.lineage, "host")?;
+                }
                 Ok(())
             })?;
-            // Stored tag text and views are session content too.
-            self.erase_compaction(session_ref);
             // The tombstone and the content erasure are durable; the host's own copy
             // is not yet deleted.
             #[cfg(feature = "runner-crash-hooks")]
             super::crash_hook::reached(cortexkit_role_llm_runner::points::RETENTION_TOMBSTONED);
         }
-        if self
-            .store
-            .tombstone(session_ref, &session.lineage)?
-            .is_some_and(|(_, deleted)| deleted)
-        {
-            return Ok(());
-        }
-        let deleted = match &session.host {
-            Some(host) => self.host.delete(&session.key, &host.id).await,
-            None => true,
-        };
-        if deleted {
-            self.store
-                .write(session_ref, |tx| tx.tombstone_deleted(&session.lineage))?;
-        }
+        self.finish_cleanup(session_ref, &session).await?;
         Ok(())
     }
 

@@ -14,6 +14,8 @@ mod crash_points;
 mod fakes;
 #[path = "tests_recovery.rs"]
 mod recovery;
+#[path = "tests_retention.rs"]
+mod retention_tests;
 #[path = "tests_run_limits.rs"]
 mod run_limits;
 #[path = "tests_send_status.rs"]

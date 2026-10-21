@@ -430,8 +430,25 @@ Version 2 adds the frozen host prefix in its own table, so changing run records
 does not rewrite that text. A version-1 runner is not a rollback for version 2.
 `probes/test_rollback_floor_check.py` pins both directions. A send's prompt is kept in
 the runner's own records only until the receipt ledger holds it. When retention expires, the runner writes a
-tombstone, erases the run records and the private host history, and keeps only ids and
-digests.
+tombstone and scrubs conversation-bearing launch configuration, compaction Setup,
+send landings (both the entry and exact rendered bytes), runs, events, adoption
+requests and the system prefix in that transaction. It durably records independent
+cleanup receipts for compaction/tag/view storage, the native-session-keyed shim
+journal and the private host. Every sweep retries unfinished components, even
+after the host is gone. Session lifetime generations reject late engine writes;
+durable ledger and shim fences prevent stale uploads from restoring erased bodies.
+New admission is refused transiently until cleanup completes; it never revalidates
+the old engine generation.
+
+`harness.delete` uses this same permanent-erasure path, including the module's own
+transcript and configuration copies, not just the native host history. Its reply
+shape remains `{"ok":true|false}` (`not_admitted` still has its existing error);
+`ok:true` means every cleanup component has finished. An unfinished deletion stays
+tombstoned and the watcher retries it. This deliberately replaces the previous
+behavior that retained the runner-held transcript after explicit host deletion.
+Callback outboxes and agent-data transfer journals have independent lifetimes and
+are not deleted by session retirement. Logical SQL deletion does not promise
+forensic erasure of SQLite free pages, WAL files or external backups.
 
 The loopback-provider test `real_opencode1_frozen_system_and_fail_closed` runs
 against both OpenCode 1.18.35 builds using `THALAMUS_OPENCODE_BIN`. It restarts

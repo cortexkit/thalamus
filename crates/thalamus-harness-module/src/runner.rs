@@ -24,6 +24,7 @@ mod read;
 #[cfg(test)]
 mod real_system_tests;
 mod recovery;
+mod retention;
 mod run_params;
 mod send;
 pub(crate) mod store;
@@ -725,23 +726,24 @@ impl Runner {
         })
     }
 
-    /// The runner extension: retire the bound session and erase its private host history.
+    /// Permanently erase both the native history and the module's session copies.
     async fn delete(&self, binding: &Binding) -> Result<Value, Refusal> {
         let session_ref = binding.session_ref()?;
         let _guard = self.lock(&session_ref).await;
         let Some(mut record) = self.owned(binding)? else {
             return Ok(json!({"ok": false, "error": "not_admitted"}));
         };
-        let deleted = match &record.host {
-            Some(host) => self.host.delete(&record.key, &host.id).await,
-            None => true,
+        record.ended_reason = Some("deleted".into());
+        let lineage = record.lineage.clone();
+        let deleted = match self.expire(&session_ref, record).await {
+            Ok(()) => self
+                .cleanup_complete(&session_ref, &lineage)
+                .unwrap_or(false),
+            Err(error) => {
+                tracing::warn!(target: "runner", %error, "permanent deletion will retry");
+                false
+            }
         };
-        if deleted {
-            record.ended_reason = Some("deleted".into());
-            self.store
-                .write(&session_ref, |tx| tx.put_session(&record, self.now()))?;
-            self.erase_compaction(&session_ref);
-        }
         Ok(json!({"ok": deleted}))
     }
 }

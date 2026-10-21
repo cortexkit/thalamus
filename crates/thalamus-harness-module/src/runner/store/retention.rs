@@ -1,0 +1,119 @@
+//! Durable cleanup receipts and write fences for retired session lifetimes.
+use super::*;
+
+// Add per-session user-command invocation/job tables here when they are introduced.
+const CONTENT_TABLES: &[&str] = &[
+    "harness_runner_system",
+    "harness_runner_run",
+    "harness_runner_event",
+    "harness_runner_adopt",
+];
+
+pub(super) fn enable(db: &SqliteStore) -> Result<(), Error> {
+    thalamus_runner_core::retention::enable(db)?;
+    if db.migrate("harness_runner_cleanup", &[cortexkit_store::Migration {
+        version: 1,
+        statements: "CREATE TABLE harness_runner_cleanup (session_ref TEXT NOT NULL, lineage TEXT NOT NULL, compaction INTEGER NOT NULL, shim INTEGER NOT NULL, host INTEGER NOT NULL, PRIMARY KEY(session_ref,lineage));
+        CREATE TABLE harness_runner_retired_native (native_id TEXT PRIMARY KEY NOT NULL);",
+    }])?.store_ahead() {
+        return Err("harness runner cleanup schema ahead".into());
+    }
+    Ok(())
+}
+
+impl Store {
+    pub fn erase_shim(&self, native: Option<&str>) -> Result<(), Error> {
+        if let Some(native) = native {
+            self.db.with_conn_fenced(|tx| {
+                tx.execute(
+                    "DELETE FROM harness_shim_message WHERE session=?1",
+                    [native],
+                )?;
+                tx.execute("DELETE FROM harness_shim_cursor WHERE session=?1", [native])?;
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+}
+
+impl Tx<'_> {
+    pub fn cleanup_started(&self, lineage: &str) -> rusqlite::Result<bool> {
+        self.tx.query_row("SELECT EXISTS(SELECT 1 FROM harness_runner_cleanup WHERE session_ref=?1 AND lineage=?2)", params![self.session_ref, lineage], |r| r.get(0))
+    }
+    pub fn start_cleanup(&self, lineage: &str, native: Option<&str>) -> rusqlite::Result<()> {
+        self.tx.execute(
+            "INSERT OR IGNORE INTO harness_runner_cleanup VALUES (?1,?2,1,1,1)",
+            params![self.session_ref, lineage],
+        )?;
+        if let Some(native) = native {
+            self.tx.execute(
+                "INSERT OR IGNORE INTO harness_runner_retired_native VALUES (?1)",
+                [native],
+            )?;
+        }
+        thalamus_runner_core::retention::retire(self.tx, self.session_ref)?;
+        // Transaction-level fences cover journal and ledger writers that do not take
+        // the runner lock, including handles opened before the tombstone committed.
+        let mut tables = vec![
+            ("harness_shim_message", "session"),
+            ("harness_shim_cursor", "session"),
+            ("harness_compaction_state", "session_ref"),
+            ("runner_tag_session", "session_id"),
+            ("runner_tag_message", "session_id"),
+            ("runner_tag_part", "session_id"),
+            ("harness_runner_send", "session_ref"),
+        ];
+        tables.extend(CONTENT_TABLES.iter().map(|table| (*table, "session_ref")));
+        for (table, key) in tables {
+            let exists: bool = self.tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                [table],
+                |r| r.get(0),
+            )?;
+            if !exists {
+                continue;
+            }
+            let retired = if table.starts_with("harness_shim_") {
+                format!(
+                    "EXISTS(SELECT 1 FROM harness_runner_retired_native WHERE native_id=NEW.{key})"
+                )
+            } else {
+                format!(
+                    "EXISTS(SELECT 1 FROM runner_retention WHERE session=NEW.{key} AND retired=1)"
+                )
+            };
+            let old_lineage = match table {
+                "runner_tag_message" => format!(" OR EXISTS(SELECT 1 FROM harness_runner_tombstone WHERE session_ref=NEW.{key} AND lineage=NEW.lineage)"),
+                "harness_runner_send" | "harness_runner_run" => format!(" OR EXISTS(SELECT 1 FROM harness_runner_tombstone WHERE session_ref=NEW.{key} AND lineage=json_extract(NEW.record,'$.lineage'))"),
+                "harness_compaction_state" => format!(" OR EXISTS(SELECT 1 FROM harness_runner_tombstone WHERE session_ref=NEW.{key} AND lineage=json_extract(NEW.state,'$.lineage'))"),
+                _ => String::new(),
+            };
+            for op in ["INSERT", "UPDATE"] {
+                self.tx.execute_batch(&format!("CREATE TRIGGER IF NOT EXISTS retention_{table}_{op} BEFORE {op} ON {table} WHEN {retired}{old_lineage} BEGIN SELECT RAISE(ABORT,'retired session writer'); END;"))?;
+            }
+        }
+        self.tx.execute_batch("CREATE TRIGGER IF NOT EXISTS retention_session_update BEFORE UPDATE ON harness_runner_session WHEN json_extract(NEW.record,'$.expired_at') IS NULL AND EXISTS(SELECT 1 FROM harness_runner_tombstone WHERE session_ref=NEW.session_ref AND lineage=json_extract(NEW.record,'$.lineage')) BEGIN SELECT RAISE(ABORT,'retired session writer'); END;")?;
+        Ok(())
+    }
+
+    pub fn cleanup_pending(&self, lineage: &str) -> rusqlite::Result<[bool; 3]> {
+        self.tx.query_row("SELECT compaction,shim,host FROM harness_runner_cleanup WHERE session_ref=?1 AND lineage=?2", params![self.session_ref, lineage], |r| Ok([r.get(0)?,r.get(1)?,r.get(2)?]))
+    }
+
+    pub fn cleanup_done(&self, lineage: &str, component: &str) -> rusqlite::Result<()> {
+        assert!(["compaction", "shim", "host"].contains(&component));
+        self.tx.execute(&format!("UPDATE harness_runner_cleanup SET {component}=0 WHERE session_ref=?1 AND lineage=?2"), params![self.session_ref, lineage])?;
+        Ok(())
+    }
+
+    pub fn erase_session_tables(&self) -> rusqlite::Result<()> {
+        for table in CONTENT_TABLES {
+            self.tx.execute(
+                &format!("DELETE FROM {table} WHERE session_ref=?1"),
+                [self.session_ref],
+            )?;
+        }
+        Ok(())
+    }
+}

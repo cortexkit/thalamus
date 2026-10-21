@@ -867,16 +867,21 @@ impl Compaction {
 
     /// Erase the session's tags, views, notices and compaction state.
     pub fn erase(&self, session_ref: &str) -> Result<(), crate::Error> {
+        self.holds
+            .lock()
+            .map_err(|_| "compaction holds poisoned")?
+            .remove(session_ref);
         let engine = self
             .engines
             .lock()
             .map_err(|_| "compaction engines poisoned")?
             .remove(session_ref);
-        let engine = match engine {
-            Some(engine) => Arc::try_unwrap(engine).map_err(|_| "compaction engine busy")?,
-            None => Engine::open(self.store.clone(), self.high_water.clone(), session_ref)
-                .map_err(store_error)?,
-        };
+        if let Some(engine) = engine {
+            // Drop the old lifetime's cache before opening a cleanup-only engine.
+            drop(Arc::try_unwrap(engine).map_err(|_| "compaction engine busy")?);
+        }
+        let engine = Engine::open(self.store.clone(), self.high_water.clone(), session_ref)
+            .map_err(store_error)?;
         engine.erase().map_err(store_error)?;
         self.ledger.erase_session(session_ref)?;
         self.store.with_conn_fenced(|conn| {

@@ -31,6 +31,7 @@ pub mod compaction;
 pub mod high_water;
 mod kind;
 mod ledger;
+pub mod retention;
 mod tag;
 
 #[cfg(test)]

@@ -21,6 +21,8 @@ use std::{
 };
 use tokio::sync::watch;
 
+mod retention;
+
 #[derive(Clone)]
 pub(crate) struct Store {
     db: Arc<SqliteStore>,
@@ -117,6 +119,9 @@ impl Tx<'_> {
     pub fn put_session<T: Serialize>(&self, record: &T, now: u64) -> rusqlite::Result<()> {
         let next = serde_json::to_value(record)
             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        if next["expired_at"].is_null() {
+            thalamus_runner_core::retention::activate(self.tx, self.session_ref)?;
+        }
         let old = self.session::<Value>()?.unwrap_or(Value::Null);
         if old["lineage"].is_string() && old["lineage"] != next["lineage"] {
             super::part_identity::replace(self.tx, self.session_ref, &old, &next)?;
@@ -242,18 +247,9 @@ impl Tx<'_> {
         )?;
         Ok(())
     }
-    /// Remove every run and the stream of a lineage being deleted at expiry. Send and
-    /// adoption records hold only ids and digests, which the contract lets a runner keep.
+    /// Erase the session-owned tables, including event/error and adoption payloads.
     pub fn erase_content(&self) -> rusqlite::Result<()> {
-        self.tx.execute(
-            "DELETE FROM harness_runner_system WHERE session_ref=?1",
-            [self.session_ref],
-        )?;
-        self.tx.execute(
-            "DELETE FROM harness_runner_run WHERE session_ref=?1",
-            [self.session_ref],
-        )?;
-        Ok(())
+        self.erase_session_tables()
     }
     /// Append the queued events. True when there were any, so the caller signals the
     /// session's subscribers once the transaction has committed.
@@ -380,6 +376,8 @@ impl Store {
     }
     pub fn open(store: Arc<SqliteStore>) -> Result<Self, Error> {
         thalamus_harness::ledger::llm_runner::enable(&store)?;
+        retention::enable(&store)?;
+        crate::bridge::shim::Journal::open(store.clone())?;
         Ok(Self {
             db: store,
             high_water: None,

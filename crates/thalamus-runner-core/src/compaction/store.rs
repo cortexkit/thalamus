@@ -303,7 +303,7 @@ impl Cache {
 /// One engine owns a session's boundary cache. Entries within a lineage are
 /// immutable; appends extend it, while reverts invalidate its retained cursor.
 pub struct Engine {
-    store: Arc<SqliteStore>,
+    store: crate::retention::SessionStore,
     /// Counts every notice sequence number, so a restored store never reuses one.
     high_water: Arc<HighWater>,
     session: String,
@@ -517,6 +517,7 @@ impl Engine {
                 "compaction schema is ahead of this binary".into(),
             ));
         }
+        let store = crate::retention::SessionStore::open(store, session)?;
         let cache = store.with_read(|conn| {
             let scalar = read_scalar(conn, session)?.unwrap_or_else(|| Scalar {
                 seq: floor,
@@ -980,7 +981,7 @@ impl Engine {
     /// Erase every record of the session's views, decisions, events and notices, for a
     /// session whose content is deleted. Consumes the engine: its cache describes them.
     pub fn erase(self) -> Result<(), Error> {
-        self.store.with_conn_fenced(|conn| {
+        self.store.erase(|conn| {
             for table in [
                 "runner_compaction_state",
                 "runner_compaction_view",

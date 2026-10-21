@@ -526,6 +526,9 @@ impl Runner {
         if let Some(session) = &record {
             if self.expiry(&session_ref, session).is_some() || session.expired_at.is_some() {
                 self.expire(&session_ref, session.clone()).await?;
+                if !self.cleanup_complete(&session_ref, &session.lineage)? {
+                    return Err(Refusal::transient("session deletion is still pending"));
+                }
                 record = None;
             }
         }

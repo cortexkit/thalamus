@@ -753,12 +753,14 @@ impl Runner {
     }
 
     /// Erase the session's compaction records with its content.
-    pub(super) fn erase_compaction(&self, session_ref: &str) {
+    pub(super) fn erase_compaction(&self, session_ref: &str) -> bool {
         if let Some(compaction) = self.compaction() {
             if let Err(error) = compaction.erase(session_ref) {
                 tracing::warn!(target: "compaction", reason = "erase_failed", error = %error, "compaction records were not erased");
+                return false;
             }
         }
+        true
     }
 
     /// Take one `view_ready` event: fetch and store its view for the session the event
