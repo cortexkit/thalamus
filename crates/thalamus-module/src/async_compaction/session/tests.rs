@@ -87,6 +87,33 @@ fn transcript() -> Vec<Transcript> {
         }],
     }]
 }
+/// Gives every part of the fixture transcript its tag, as the gateway's admission does in
+/// the same commit that admits a message. A step refuses to reach a view boundary while any
+/// part that needs a tag has none.
+fn admit(session: &Session) {
+    let kind = thalamus_runner_core::PartKind::new(thalamus_runner_core::PartKind::TEXT).unwrap();
+    for entry in transcript() {
+        for (index, part) in entry.parts.iter().enumerate() {
+            let value: serde_json::Value = serde_json::from_str(&part.bytes).unwrap();
+            let text = value["text"].as_str().unwrap();
+            let digest = thalamus_runner_core::part_digest(text);
+            session
+                .tags
+                .assign(
+                    REFERENCE,
+                    "lineage",
+                    thalamus_runner_core::NewPart {
+                        mid: &entry.mid,
+                        part: u32::try_from(index).unwrap(),
+                        kind: &kind,
+                        digest: &digest,
+                        content: text,
+                    },
+                )
+                .unwrap();
+        }
+    }
+}
 struct Host;
 impl Harness for Host {
     fn is_signed_reasoning(&self, _: &Part) -> bool {
@@ -247,6 +274,7 @@ async fn view_ready_is_durable_before_ack_and_applies_only_at_a_boundary() {
         .setup(&fake, &request(), Duration::from_secs(1))
         .await
         .unwrap();
+    admit(&session);
     let ready = ViewReady::for_view(&fake.view.lock().unwrap());
     let delivery = Delivery {
         receipt: "stream-sequence-1".into(),
@@ -277,6 +305,7 @@ async fn mismatched_view_never_reaches_the_applied_boundary() {
         .setup(&fake, &request(), Duration::from_secs(1))
         .await
         .unwrap();
+    admit(&session);
     let ready = ViewReady::for_view(&fake.view.lock().unwrap());
     *fake.view.lock().unwrap() = CompactionView::new(
         REFERENCE,
