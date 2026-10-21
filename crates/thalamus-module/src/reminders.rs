@@ -156,12 +156,12 @@ impl Reminders {
             .delivery_order()
             .map_err(Refusal::invalid)?
             .ok_or_else(|| Refusal::unsupported(request.delivery()))?;
-        // The gateway can deliver a reminder only as a steer. A delivery list without
-        // steer could never land here, so it is refused delivery_unsupported at once,
-        // echoing the caller's list, instead of being queued until it expires. Runner
-        // contract 0.3.6 makes this the rule; until the gateway links that version,
-        // the check lives here.
-        if !delivery.modes.contains(&order::Mode::Steer) {
+        let describe = crate::runner_read::describe();
+        if !delivery
+            .modes
+            .iter()
+            .any(|mode| mode.is_declared_by(&describe))
+        {
             return Err(Refusal::unsupported_list(&params["delivery"]));
         }
         let identity = serde_json::to_string(params).map_err(Refusal::unavailable)?;

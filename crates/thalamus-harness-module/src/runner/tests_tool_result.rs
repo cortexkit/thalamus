@@ -309,3 +309,47 @@ async fn under_a_compaction_view_the_send_follows_the_engines_edits_and_never_na
     assert_eq!(resumed.edits, rendered.edits);
     assert_eq!(holding(&h.read().await, "reminder rides"), vec![entry]);
 }
+
+#[tokio::test]
+async fn pending_tool_result_send_is_retractable_before_its_boundary() {
+    let h = hosted();
+    h.f.call(&owner(), "session.send", send("hello", "first"))
+        .await
+        .unwrap();
+    let parent = first_user(&h);
+    h.f.host
+        .push_raw(&tool_step("a1", &parent, "c1", false).to_string());
+    let pending =
+        h.f.call(
+            &owner(),
+            "session.send",
+            ordered("withdrawn", json!(["tool_result"])),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pending["state"], "pending");
+    let submission = pending["submission_id"]
+        .as_str()
+        .expect("pending send has a submission id");
+    for expected in ["retracted", "not_pending"] {
+        assert_eq!(
+            h.f.call(
+                &owner(),
+                "session.retract",
+                json!({"submission_id":submission})
+            )
+            .await
+            .unwrap(),
+            expected
+        );
+    }
+    set_row(&h, 1, &tool_step("a1", &parent, "c1", true));
+    h.f.host.push_raw(&next_step("a2", &parent).to_string());
+    assert!(appends(&h.step().await).is_empty());
+    assert!(holding(&h.read().await, "reminder withdrawn").is_empty());
+    assert!(!h
+        .f
+        .host
+        .session(|s| s.rows.join(""))
+        .contains("reminder withdrawn"));
+}

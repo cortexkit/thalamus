@@ -18,6 +18,31 @@ pub(crate) struct OrderedSend {
     pub tool_result: Option<super::tool_result::Landing>,
 }
 
+pub(super) fn declared_modes(
+    modes: &[Mode],
+    describe: &cortexkit_role_llm_runner::describe::RoleDescribe,
+) -> Vec<Mode> {
+    modes
+        .iter()
+        .copied()
+        .filter(|mode| mode.is_declared_by(describe))
+        .collect()
+}
+
+pub(super) fn check_declared(
+    modes: &[Mode],
+    describe: &cortexkit_role_llm_runner::describe::RoleDescribe,
+) -> Result<(), Refusal> {
+    if declared_modes(modes, describe).is_empty() {
+        return Err(Refusal::new(
+            errors::DELIVERY_UNSUPPORTED,
+            "no delivery mode in the list is declared",
+            Some(cortexkit_role_llm_runner::send::delivery_unsupported_detail(modes)),
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn sender(binding: &Binding) -> Result<String, Refusal> {
     match binding.attested() {
         Some(Principal::Reserved { module_id }) => Ok(module_id.clone()),
@@ -110,15 +135,7 @@ pub(super) fn prepare(
         ..
     }) = list
     {
-        // `turn_system` cannot land on OpenCode 1 at any boundary: it has no
-        // turn-scoped system message. A list needs one mode that can land; a mixed list
-        // still lands via its supported modes, in the order the sender supplied.
-        if !modes
-            .iter()
-            .any(|m| matches!(m, Mode::ToolResult | Mode::Steer | Mode::IdleStart))
-        {
-            return Err(Refusal::invalid("delivery"));
-        }
+        check_declared(&modes, &describe_contract(host::RunLimitSupport::default()))?;
         Some(OrderedSend {
             modes,
             sender: caller,
@@ -150,7 +167,13 @@ pub(super) fn choose(ordered: &OrderedSend, busy: bool, tool_due: bool) -> Optio
     if tool_due {
         boundary = boundary.with_tool_result();
     }
-    order::choose(&ordered.modes, &boundary)
+    order::choose(
+        &declared_modes(
+            &ordered.modes,
+            &describe_contract(host::RunLimitSupport::default()),
+        ),
+        &boundary,
+    )
 }
 
 pub(super) fn plan_senders(object: &Map<String, Value>) -> Result<Vec<PlanSender>, Refusal> {

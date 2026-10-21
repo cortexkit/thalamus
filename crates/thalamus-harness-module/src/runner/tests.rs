@@ -4,6 +4,10 @@ use crate as hm;
 mod admission;
 #[path = "tests_compaction.rs"]
 mod compaction_tests;
+#[path = "tests_035.rs"]
+mod contract_035;
+#[path = "tests_036.rs"]
+mod contract_036;
 #[path = "tests_crash.rs"]
 mod crash_points;
 #[path = "../../tests/support/runner_fakes.rs"]
@@ -169,6 +173,14 @@ fn describe_declares_exactly_the_served_groups_and_the_delete_extension() {
     cortexkit_role_llm_runner::describe::check_describe(&value)
         .expect("describe fails the consumer check");
     assert_eq!(decoded.capabilities, GROUPS);
+    assert_eq!(
+        decoded.delivery_order_modes,
+        Some(vec![
+            "tool_result".into(),
+            "steer".into(),
+            "idle_start".into()
+        ])
+    );
     // Compaction is hosted with its required `tags` group: both are declared.
     assert!(decoded.declares("compaction") && decoded.declares("tags"));
     for absent in [

@@ -67,7 +67,8 @@ pub(super) fn calls(
 ) -> Vec<RunToolCall> {
     tool_parts(row)
         .iter()
-        .map(|part| {
+        .enumerate()
+        .map(|(position, part)| {
             let state = &part["state"];
             let (outcome, result) = match state["status"].as_str() {
                 _ if never_executed(part) => (outcomes::NOT_EXECUTED, state.get("error")),
@@ -77,9 +78,12 @@ pub(super) fn calls(
                 // native call is unknown, not proof that a provider executed it.
                 _ => ("pending", None),
             };
-            let mut call = call(part, outcome, ordinal);
+            let mut call = call(part, outcome, ordinal).with_position(position as u32);
             call.result_bytes =
                 result.map(|v| serde_json::to_vec(v).expect("stored result is JSON").len() as u64);
+            if result.is_some() {
+                call.result_ordinal = Some(ordinal);
+            }
             if dispatched(part) {
                 call.dispatched_to = dispatched_to(part, registrations);
             }
@@ -105,8 +109,10 @@ pub(super) fn unfinished_calls(
     tool_parts(row)
         .iter()
         .take_while(|part| dispatched(part))
-        .map(|part| {
-            let mut call = call(part, outcomes::INDETERMINATE, ordinal);
+        .enumerate()
+        .map(|(position, part)| {
+            let mut call =
+                call(part, outcomes::INDETERMINATE, ordinal).with_position(position as u32);
             call.dispatched_to = dispatched_to(part, registrations);
             call
         })

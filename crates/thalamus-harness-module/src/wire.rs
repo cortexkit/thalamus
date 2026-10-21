@@ -455,7 +455,7 @@ async fn run_inner(
         Ok::<_, Error>(())
     });
     let result = tokio::select! {
-        result = serve_with_participant(&mut reader, &tx, ledger.clone(), health.clone(), manager.clone(), door, participant, runner) => result,
+        result = serve_with_participant(&mut reader, &tx, ledger.clone(), health.clone(), manager.clone(), door, participant, runner.clone()) => result,
         result = &mut writer_task => match result { Ok(Ok(())) => Ok(()), Ok(Err(e)) => Err(e), Err(e) => Err(e.into()) },
     };
     if let Some(watcher) = backup_watcher {
@@ -464,9 +464,12 @@ async fn run_inner(
     if let Some(watcher) = watcher {
         watcher.abort();
     }
-    if let Some(manager) = manager {
-        manager.shutdown().await;
-    }
+    shutdown_with_hosts(runner.as_deref(), async {
+        if let Some(manager) = manager {
+            manager.shutdown().await;
+        }
+    })
+    .await;
     health.connected(false);
     writer_task.abort();
     if let Some(ledger) = ledger {
@@ -481,6 +484,18 @@ async fn run_inner(
         .await??;
     }
     result
+}
+
+pub(crate) async fn shutdown_with_hosts(
+    runner: Option<&crate::runner::Runner>,
+    stop_hosts: impl std::future::Future<Output = ()>,
+) {
+    if let Some(runner) = runner {
+        if let Err(error) = runner.shutdown().await {
+            tracing::warn!(%error, "runner shutdown did not close every run");
+        }
+    }
+    stop_hosts.await;
 }
 
 fn reply(request: &Frame, ty: FrameType, value: serde_json::Value) -> Result<Frame, Error> {

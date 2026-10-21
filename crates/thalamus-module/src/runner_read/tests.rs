@@ -149,8 +149,16 @@ fn describe_and_answers_are_bare_and_declare_only_served_runner_groups() {
     let checked = describe::check_describe(&describe).unwrap();
     assert_eq!(
         checked.capabilities,
-        ["transcript_reads", "tags", "delivery_order", "send_status"]
+        [
+            "transcript_reads",
+            "tags",
+            "delivery_order",
+            "send_status",
+            "steer"
+        ]
     );
+    assert_eq!(checked.delivery_order_modes, Some(vec!["steer".into()]));
+    assert!(!checked.declares("run_ops"));
     assert_eq!(
         checked.session_capabilities_from.as_deref(),
         Some("baseline")

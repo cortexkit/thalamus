@@ -473,6 +473,7 @@ impl Runner {
             _ => {}
         }
         let (prompt, delivery, ordered) = delivery::prepare(binding, record.as_ref(), &request)?;
+        super::directives::requested(&object)?;
         // The namespace includes the attested sender, not just the caller's key.
         let caller = delivery::sender(binding)?;
         let send_id = json!([caller, wire_send_id]).to_string();
@@ -789,6 +790,7 @@ impl Runner {
             fields,
             true,
             ordered,
+            super::directives::requested(&object)?,
         )
         .await
     }
@@ -861,6 +863,7 @@ impl Runner {
             fields,
             false,
             ordered,
+            super::directives::requested(&object)?,
         )
         .await
     }
@@ -879,6 +882,7 @@ impl Runner {
         fields: BTreeMap<String, String>,
         first: bool,
         ordered: Option<delivery::OrderedSend>,
+        directives: Option<Vec<cortexkit_role_llm_runner::directives::DirectiveName>>,
     ) -> Result<Value, Refusal> {
         // The host can finish between owner requests. Refresh its receipts and terminal
         // rows before a legacy steer chooses whether to join or start another run.
@@ -936,6 +940,19 @@ impl Runner {
             delivery
         };
         let joins = delivery == "steer" && active.is_some();
+        let may_join = joins
+            || (active.is_some()
+                && ordered.as_ref().is_some_and(|o| {
+                    o.modes
+                        .contains(&cortexkit_role_llm_runner::delivery_order::Mode::Steer)
+                }));
+        if may_join
+            && directives
+                .as_ref()
+                .is_some_and(|names| names != &active.as_ref().expect("joining run").directives)
+        {
+            return Err(Refusal::invalid("directives"));
+        }
         let run_id = match (&active, joins) {
             (Some(active), true) => active.run_id.clone(),
             _ => format!(
@@ -944,6 +961,7 @@ impl Runner {
             ),
         };
         let send = SendRecord {
+            directives: directives.clone(),
             send_id: send_id.clone(),
             sender: serde_json::from_str::<Vec<String>>(&send_id)
                 .ok()
@@ -1026,6 +1044,7 @@ impl Runner {
                 tx.put_run(
                     &run_id,
                     &RunRecord {
+                        directives: directives.clone().unwrap_or_default(),
                         run_id: run_id.clone(),
                         lineage: session.lineage.clone(),
                         send_id: send_id.clone(),
@@ -1048,6 +1067,7 @@ impl Runner {
                 tx.put_run(
                     &run_id,
                     &RunRecord {
+                        directives: directives.clone().unwrap_or_default(),
                         run_id: run_id.clone(),
                         lineage: session.lineage.clone(),
                         send_id: send_id.clone(),

@@ -7262,16 +7262,16 @@ expect_message = "Missing expected exception"
 timeout_s = 60
 
 [[control]]
-id = "llm-runner030-impossible-landing-refused"
-guards = "A list containing only impossible OpenCode 1 landing modes refuses delivery instead of waiting forever."
+id = "oc1-undeclared-list-refused"
+guards = "A list with no declared mode refuses delivery with the original list in its detail."
 file = "crates/thalamus-harness-module/src/runner/delivery.rs"
-old = '.any(|m| matches!(m, Mode::ToolResult | Mode::Steer | Mode::IdleStart))'
-new = '.any(|_| true) /* NON-VACUITY BREAK */'
-test_file = "crates/thalamus-harness-module/src/runner/tests_030.rs"
+old = 'if declared_modes(modes, describe).is_empty() {'
+new = 'if false && declared_modes(modes, describe).is_empty() { /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/runner/tests_036.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
 target = "--lib"
-expect_red = ["runner::tests::upgrade::impossible_landing_lists_are_refused_without_writes"]
+expect_red = ["runner::tests::contract_036::undeclared_lists_preserve_the_original_delivery_and_skip_undeclared_members"]
 select = "expected"
 timeout_s = 120
 build_timeout_s = 1800
@@ -7483,7 +7483,7 @@ test_file = "crates/thalamus-harness-module/src/runner/tests_030.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
 target = "--lib"
-expect_red = ["runner::tests::upgrade::impossible_landing_lists_are_refused_without_writes"]
+expect_red = ["runner::tests::upgrade::malformed_delivery_lists_are_refused_without_writes"]
 select = "expected"
 timeout_s = 120
 build_timeout_s = 1800
@@ -7629,8 +7629,8 @@ build_timeout_s = 1800
 id = "llm-runner-unknown-start-timeout-is-not-non-delivery"
 guards = "Reconciliation timeout preserves outcome_unknown rather than falsely declaring not_sent."
 file = "crates/thalamus-harness-module/src/runner/events.rs"
-old = 'run.reason = Some("outcome_unknown".into());'
-new = 'run.reason = Some("not_sent".into()); /* NON-VACUITY BREAK */'
+old = 'Some(interrupted_reason(recovering, state, "outcome_unknown"))'
+new = 'Some("not_sent".into()) /* NON-VACUITY BREAK */'
 test_file = "crates/thalamus-harness-module/src/runner/tests_steer.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
@@ -8154,8 +8154,8 @@ build_timeout_s = 1800
 id = "llm-runner-tool-calls-running-call-read-as-succeeded"
 guards = "A call the host is still running reads indeterminate until its result is in the runner's record, never succeeded."
 file = "crates/thalamus-harness-module/src/runner/tool_calls.rs"
-old = """            let mut call = call(part, outcomes::INDETERMINATE, ordinal);"""
-new = """            let mut call = call(part, outcomes::SUCCEEDED, ordinal); // NON-VACUITY BREAK"""
+old = 'call(part, outcomes::INDETERMINATE, ordinal)'
+new = 'call(part, outcomes::SUCCEEDED, ordinal) /* NON-VACUITY BREAK */'
 test_file = "crates/thalamus-harness-module/src/runner/tests_usage.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
@@ -9119,8 +9119,8 @@ build_timeout_s = 1800
 id = "gateway-reminder-refuse-lists-without-declared-modes"
 guards = "A list with no declared delivery mode must be refused without recording instead of queued forever."
 file = "crates/thalamus-module/src/reminders.rs"
-old = 'if !delivery.modes.contains(&order::Mode::Steer) {'
-new = 'if false && !delivery.modes.contains(&order::Mode::Steer) { // NON-VACUITY BREAK'
+old = 'mode.is_declared_by(&describe)'
+new = 'true /* NON-VACUITY BREAK */'
 test_file = "crates/thalamus-module/src/reminders/tests.rs"
 runner = "cargo"
 package = "thalamus-module"
@@ -10642,6 +10642,22 @@ select = "expected"
 timeout_s = 600
 build_timeout_s = 1800
 
+# OpenCode 1's llm-runner 0.3.5 additions, selected by exact test name.
+[[control]]
+id = "oc1-wake-shared-parser"
+guards = "Completed opted-in runs parse wake directives with the shared parser on both result surfaces."
+file = "crates/thalamus-harness-module/src/runner/directives.rs"
+old = 'parse_trailing(&text)'
+new = 'parse_trailing("") /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/runner/tests_035.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::contract_035::wake_uses_stored_final_text_parts_on_both_surfaces"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
 [[control]]
 id = "head-backup-read-only-open"
 guards = "Continuous native reads cannot write to OpenCode even if a caller attempts SQL writes."
@@ -10655,6 +10671,21 @@ runner = "cargo"
 package = "thalamus-harness-module"
 target = "--lib"
 expect_red = ["head_backup::tests::read_only_change_connection_rejects_writes"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "oc1-wake-completed-only"
+guards = "Active and non-completed terminal runs never evaluate directives."
+file = "crates/thalamus-harness-module/src/runner/directives.rs"
+old = 'run.state != "completed" ||'
+new = 'false /* NON-VACUITY BREAK */ ||'
+test_file = "crates/thalamus-harness-module/src/runner/tests_035.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::contract_035::wake_is_absent_without_opt_in_or_normal_completion"]
 select = "expected"
 timeout_s = 600
 build_timeout_s = 1800
@@ -10682,6 +10713,21 @@ timeout_s = 600
 build_timeout_s = 1800
 
 [[control]]
+id = "oc1-wake-opt-in"
+guards = "Unrequested wake tags never become directives."
+file = "crates/thalamus-harness-module/src/runner/directives.rs"
+old = '!run.directives.contains(&DirectiveName::Wake)'
+new = 'false /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/runner/tests_035.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::contract_035::wake_is_absent_without_opt_in_or_normal_completion"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
 id = "head-backup-pi-move-no-second-upload"
 guards = "Pi moves admit only their byte-and-ledger envelope, never a second ledger-only stream."
 file = "crates/thalamus-harness-module/src/head_backup.rs"
@@ -10694,6 +10740,21 @@ runner = "cargo"
 package = "thalamus-harness-module"
 target = "--lib"
 expect_red = ["head_backup::tests::pi_move_uses_backup_stream_without_ledger_only_upload"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "oc1-wake-stored-not-rendered"
+guards = "Runner-added tag prefixes never contaminate joined stored assistant text."
+file = "crates/thalamus-harness-module/src/runner/directives.rs"
+old = 'cortexkit_role_llm_runner::run::join_text_parts(&row.text)'
+new = 'row.text.join("§0§ ") /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/runner/tests_035.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::contract_035::rendered_tag_prefixes_never_enter_the_wake_parser"]
 select = "expected"
 timeout_s = 600
 build_timeout_s = 1800
@@ -10716,6 +10777,21 @@ timeout_s = 600
 build_timeout_s = 1800
 
 [[control]]
+id = "oc1-directive-validation"
+guards = "Invalid names, shapes and duplicates are refused before admission writes."
+file = "crates/thalamus-harness-module/src/runner/directives.rs"
+old = 'request.directives().map_err(Refusal::invalid)'
+new = 'Ok(Some(vec![DirectiveName::Wake])) /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/runner/tests_035.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::contract_035::invalid_directives_refuse_before_writing_and_joining_steers_inherit"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
 id = "head-backup-pi-no-raw-splice"
 guards = "Pi bytes are explicitly framed with the ledger rather than spliced into its JSON stream."
 file = "crates/thalamus-harness-module/src/head_backup/pi.rs"
@@ -10731,6 +10807,21 @@ timeout_s = 600
 build_timeout_s = 1800
 
 [[control]]
+id = "oc1-directive-steer-freeze"
+guards = "A joining steer cannot change its run's frozen directive names."
+file = "crates/thalamus-harness-module/src/runner/send.rs"
+old = 'if may_join'
+new = 'if false /* NON-VACUITY BREAK */ && may_join'
+test_file = "crates/thalamus-harness-module/src/runner/tests_035.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::contract_035::invalid_directives_refuse_before_writing_and_joining_steers_inherit"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
 id = "head-backup-move-refuses-flips"
 guards = "An explicit head move cannot append while its residence flip is open."
 file = "crates/thalamus-harness-module/src/head_backup.rs"
@@ -10741,6 +10832,21 @@ runner = "cargo"
 package = "thalamus-harness-module"
 target = "--lib"
 expect_red = ["head_backup::tests::moves_reuse_only_live_heads_and_refuse_flips_with_allowed_codes"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "oc1-tool-call-position"
+guards = "Sibling call positions count tool parts from zero, excluding text and reasoning."
+file = "crates/thalamus-harness-module/src/runner/tool_calls.rs"
+old = 'call(part, outcome, ordinal).with_position(position as u32)'
+new = 'call(part, outcome, ordinal).with_position(position as u32 + 1) /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/runner/tests_035.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::contract_035::tool_positions_count_calls_and_results_locate_the_embedded_part"]
 select = "expected"
 timeout_s = 600
 build_timeout_s = 1800
@@ -10773,6 +10879,21 @@ timeout_s = 600
 build_timeout_s = 1800
 
 [[control]]
+id = "oc1-tool-result-location"
+guards = "Finished tool results live in the requesting OpenCode entry, not the next entry."
+file = "crates/thalamus-harness-module/src/runner/tool_calls.rs"
+old = 'call.result_ordinal = Some(ordinal);'
+new = 'call.result_ordinal = Some(ordinal + 1); // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-module/src/runner/tests_035.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::contract_035::tool_positions_count_calls_and_results_locate_the_embedded_part"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
 id = "head-backup-append-no-prefix-rehash"
 guards = "A warm stream append hashes only suffix bytes, never the cumulative prefix."
 file = "crates/thalamus-harness-module/src/spool_digest.rs"
@@ -10797,6 +10918,21 @@ timeout_s = 600
 build_timeout_s = 1800
 
 [[control]]
+id = "oc1-planned-shutdown-reason"
+guards = "Planned module shutdown durably seals unfinished runs as runner_shutdown."
+file = "crates/thalamus-harness-module/src/runner/events.rs"
+old = 'run.reason = Some(RUNNER_SHUTDOWN.into());'
+new = 'run.reason = Some(RUNNER_CRASH.into()); // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-module/src/runner/tests_035.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::contract_035::planned_shutdown_reason_survives_restart_on_all_surfaces"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
 id = "head-backup-removes-orphan-scratch"
 guards = "Crash-orphan scratch files disappear on startup without deleting retained spools."
 file = "crates/thalamus-harness-module/src/head_backup.rs"
@@ -10807,6 +10943,21 @@ runner = "cargo"
 package = "thalamus-harness-module"
 target = "--lib"
 expect_red = ["head_backup::tests::startup_removes_orphan_scratch_but_preserves_durable_spools"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "oc1-crash-reason"
+guards = "Runs closed at startup after module death record runner_crash, not planned shutdown."
+file = "crates/thalamus-harness-module/src/runner/events.rs"
+old = 'RUNNER_CRASH.into()'
+new = 'RUNNER_SHUTDOWN.into() /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/runner/tests_035.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::contract_035::module_death_is_sealed_as_crash_at_next_start"]
 select = "expected"
 timeout_s = 600
 build_timeout_s = 1800
@@ -10827,6 +10978,21 @@ timeout_s = 600
 build_timeout_s = 1800
 
 [[control]]
+id = "oc1-host-exited-reason"
+guards = "Host exit while the module stays alive is distinct from module death."
+file = "crates/thalamus-harness-module/src/runner/events.rs"
+old = 'HOST_EXITED.into()'
+new = 'RUNNER_CRASH.into() /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/runner/tests_035.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::contract_035::host_exit_while_module_lives_has_its_own_durable_reason"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
 id = "head-backup-ages-user-hot-set"
 guards = "Historical latest-user rows leave the fast path after the bounded summary grace."
 file = "crates/thalamus-harness-module/src/opencode_rows/incremental.rs"
@@ -10837,6 +11003,21 @@ runner = "cargo"
 package = "thalamus-harness-module"
 target = "--lib"
 expect_red = ["head_backup::tests::old_users_expire_but_active_turns_and_summary_grace_stay_hot"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "oc1-send-status-never-paused"
+guards = "This runner reports an active send, never a paused send."
+file = "crates/thalamus-harness-module/src/runner/send.rs"
+old = 'Some(run) => SendReply::new(cortexkit_role_llm_runner::send::states::ACTIVE)'
+new = 'Some(run) => SendReply::new("paused") /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/runner/tests_035.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::contract_035::send_status_never_pauses_and_does_not_resume_a_run"]
 select = "expected"
 timeout_s = 600
 build_timeout_s = 1800
@@ -10856,6 +11037,22 @@ select = "expected"
 timeout_s = 600
 build_timeout_s = 1800
 
+# Explicit delivery-list declarations narrow capability-group defaults.
+[[control]]
+id = "oc1-declared-mode-helper"
+guards = "Declared list modes follow the contract helper, not host support or a private mapping."
+file = "crates/thalamus-harness-module/src/runner/delivery.rs"
+old = 'mode.is_declared_by(describe)'
+new = 'true /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/runner/tests_036.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::contract_036::undeclared_lists_preserve_the_original_delivery_and_skip_undeclared_members"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
 [[control]]
 id = "head-backup-closes-reader-before-activation"
 guards = "Installing a moved session into a stopped OpenCode requires an exclusive database lock. The module closes its own idle read connection first so that connection cannot block the installation."
@@ -10867,6 +11064,21 @@ runner = "cargo"
 package = "thalamus-harness-module"
 target = "--lib"
 expect_red = ["head_backup::tests::activation_releases_its_own_backup_wal_observer"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "oc1-pending-boundary-retract"
+guards = "A pending tool_result send stays queued and retractable until delivery."
+file = "crates/thalamus-harness-module/src/runner/send.rs"
+old = 'let starts_run = run.as_ref().is_some_and(|r| r.send_id == send.send_id);'
+new = 'if send.delivery.is_empty() { return Ok(json!("already_started")); } /* NON-VACUITY BREAK */ let starts_run = run.as_ref().is_some_and(|r| r.send_id == send.send_id);'
+test_file = "crates/thalamus-harness-module/src/runner/tests_tool_result.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::tool_result_sends::pending_tool_result_send_is_retractable_before_its_boundary"]
 select = "expected"
 timeout_s = 600
 build_timeout_s = 1800
@@ -11812,3 +12024,128 @@ package = "thalamus-harness-module"
 target = "--lib"
 expect_red = ["runner::tests::admission::admission_projects_only_owner_senders_and_provider_from_stored_records"]
 expect_message = "admission must not decode history"
+
+[[control]]
+id = "oc1-turn-system-undeclared-refused"
+guards = "OpenCode excludes turn_system from declared list modes and refuses a list containing only it without writes."
+file = "crates/thalamus-harness-module/src/runner.rs"
+old = '"tool_result".into(),'
+new = '"turn_system".into(), "tool_result".into(), /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/runner/tests_036.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::contract_036::turn_system_only_is_refused_without_writes_and_mixed_lists_fall_through"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "oc1-shutdown-sealing-budget"
+guards = "Blocked run sealing cannot consume the host-teardown window; unsealed runs recover as runner_crash."
+file = "crates/thalamus-harness-module/src/runner/events.rs"
+old = 'tokio::time::timeout(SHUTDOWN_SEAL_BUDGET, sealing).await?'
+new = 'sealing.await /* NON-VACUITY BREAK: remove the total sealing budget */'
+test_file = "crates/thalamus-harness-module/src/runner/tests_035.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::contract_035::blocked_shutdown_sealing_still_tears_down_hosts_and_recovers_as_crash"]
+select = "expected"
+timeout_s = 120
+build_timeout_s = 1800
+
+[[control]]
+id = "oc1-describe-delivery-order-modes"
+guards = "OpenCode's checked describe declares exactly the three list modes it can deliver."
+file = "crates/thalamus-harness-module/src/runner.rs"
+old = '"tool_result".into(),'
+new = '"turn_system".into(), /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/runner/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::describe_declares_exactly_the_served_groups_and_the_delete_extension"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "gateway-describe-delivery-order-modes"
+guards = "The gateway advertises only steer for delivery lists, not tool_result or turn_system."
+file = "crates/thalamus-module/src/runner_read.rs"
+old = 'vec!["steer".into()]'
+new = 'vec!["tool_result".into(), "steer".into()] /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-module/src/runner_read/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["runner_read::tests::describe_and_answers_are_bare_and_declare_only_served_runner_groups"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "gateway-describe-steer-group"
+guards = "The gateway declares the steer group required by its explicit steer list mode, without run_ops."
+file = "crates/thalamus-module/src/runner_read.rs"
+old = '"steer".into(),'
+new = '"queue".into(), /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-module/src/runner_read/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["runner_read::tests::describe_and_answers_are_bare_and_declare_only_served_runner_groups"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "oc1-open-call-reserves-unfinished-slot"
+guards = "A later finished host row cannot take the unread ordinal reserved for an unfinished embedded tool call."
+file = "crates/thalamus-harness-module/src/runner/events.rs"
+old = '.take_while(|r| match r.role.as_str() {'
+new = '.filter(|r| match r.role.as_str() { /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/runner/tests_usage.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::usage_and_tool_calls::embedded_open_call_reserves_its_ordinal_until_finished_and_then_freezes_bytes"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "oc1-embedded-result-at-reserved-ordinal"
+guards = "A released embedded call stores its arguments and output at its reserved ordinal, not the next entry."
+file = "crates/thalamus-harness-module/src/runner/tool_calls.rs"
+old = 'call.result_ordinal = Some(ordinal);'
+new = 'call.result_ordinal = Some(ordinal + 1); /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/runner/tests_usage.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::usage_and_tool_calls::embedded_open_call_reserves_its_ordinal_until_finished_and_then_freezes_bytes"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "oc1-embedded-result-bytes-stay-frozen"
+guards = "Host metadata rewrites cannot refresh bytes already served for the embedded call's finished entry."
+file = "crates/thalamus-harness-module/src/runner/events.rs"
+old = 'let host_rows = if changed { 0 } else { stored.len() };'
+new = '''if !changed {
+                for (body, row) in session.history.iter_mut().zip(&finished) {
+                    *body = row.raw.get().to_owned();
+                }
+            }
+            let host_rows = if changed { 0 } else { stored.len() }; /* NON-VACUITY BREAK */'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_usage.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::usage_and_tool_calls::embedded_open_call_reserves_its_ordinal_until_finished_and_then_freezes_bytes"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800

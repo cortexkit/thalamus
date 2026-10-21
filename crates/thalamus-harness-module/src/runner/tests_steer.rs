@@ -398,7 +398,7 @@ async fn ended_host_without_the_start_message_is_definitively_not_sent() {
         .await
         .unwrap();
     assert_eq!(status["state"], "interrupted");
-    assert_eq!(status["reason"], "not_sent");
+    assert_eq!(status["reason"], "host_exited");
     assert_eq!(
         first_receipt(&f).state,
         ReceiptState::NotSent {

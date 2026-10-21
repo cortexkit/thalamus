@@ -524,6 +524,7 @@ impl Runner {
         // `run.result` builds its usage with this same `run_usage` call over the same rows,
         // so a run's status and its result always report identical token counts.
         status = status.with_usage(super::usage::run_usage(&rows, &attribution, &run.run_id));
+        status.directives = super::directives::evaluate(&run, &rows, &attribution);
         let mut value = serde_json::to_value(status).expect("run status is JSON");
         if run.terminal() {
             if let Some(last) = rows
@@ -572,6 +573,7 @@ impl Runner {
         let rows = self.rows(&session).await?;
         let attribution = attribute(&rows, &self.delivered_messages(&session_ref, &session)?);
         result = result.with_usage(super::usage::run_usage(&rows, &attribution, &run.run_id));
+        result.directives = super::directives::evaluate(&run, &rows, &attribution);
         if run.state == "completed" {
             let index = rows
                 .iter()

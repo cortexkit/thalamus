@@ -35,7 +35,7 @@ async fn startup_reconciles_uncertain_handoffs_against_native_history() {
             ));
             let runs: Vec<RunRecord> = f.runner.store.read(&key, |tx| tx.runs()).unwrap();
             assert_eq!(runs[0].state, "interrupted");
-            assert_eq!(runs[0].reason.as_deref(), Some("not_sent"));
+            assert_eq!(runs[0].reason.as_deref(), Some("runner_crash"));
         }
     }
 }
@@ -82,7 +82,16 @@ async fn admitted_and_send_recorded_sends_are_recovered() {
         let recovered: Vec<RunRecord> = f.runner.store.read(&key, |tx| tx.runs()).unwrap();
         if point == "PlanStale" {
             assert_eq!(recovered[0].state, "interrupted");
-            assert_eq!(recovered[0].reason.as_deref(), Some("plan_stale"));
+            assert_eq!(recovered[0].reason.as_deref(), Some("runner_crash"));
+            assert_eq!(
+                f.runner
+                    .session(&key)
+                    .unwrap()
+                    .unwrap()
+                    .ended_reason
+                    .as_deref(),
+                Some("plan_stale")
+            );
             assert_eq!(
                 f.host.session(|s| s.rows.len()),
                 0,
@@ -141,7 +150,7 @@ async fn startup_resumes_idle_sessions_before_any_read() {
 }
 
 #[tokio::test]
-async fn refused_readmission_ends_the_session_and_run_by_name() {
+async fn refused_readmission_names_the_session_failure_and_records_the_run_crash() {
     let mut f = compaction_tests::hosted().f;
     let compaction = f.runner.compaction().unwrap();
     let first = f
@@ -158,7 +167,16 @@ async fn refused_readmission_ends_the_session_and_run_by_name() {
         .await
         .unwrap();
     assert_eq!(result["state"], "interrupted");
-    assert_eq!(result["reason"], "project_root_not_allowed");
+    assert_eq!(result["reason"], "runner_crash");
+    assert_eq!(
+        f.runner
+            .session(&owner().session_ref().unwrap())
+            .unwrap()
+            .unwrap()
+            .ended_reason
+            .as_deref(),
+        Some("project_root_not_allowed")
+    );
     assert!(matches!(
         f.runner
             .compaction_step(&owner().session_ref().unwrap(), &[])

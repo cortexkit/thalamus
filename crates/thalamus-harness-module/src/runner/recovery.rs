@@ -194,6 +194,9 @@ fn remap_calls(
             };
             let mut call = call.clone();
             call.ordinal = *ordinal;
+            if call.result_ordinal.is_some() {
+                call.result_ordinal = Some(*ordinal);
+            }
             calls.push(call);
         }
         offsets.push(calls.len());
@@ -408,7 +411,7 @@ impl Runner {
                 remap_calls(run, &old_history, &session.history, &dropped_calls, tail_mid.as_deref());
                 if !run.terminal() && cut_runs.contains(&run.run_id) {
                     run.state = "interrupted".into();
-                    run.reason = Some("runner_restarted".into());
+                    run.reason = Some(RUNNER_CRASH.into());
                     run.ended_at = Some(now);
                     tx.event(json!({"event":"run_ended", "run_id":run.run_id, "state":run.state, "reason":run.reason}));
                 }

@@ -411,8 +411,13 @@ impl Runner {
                 continue;
             };
             if ordered.expires_at_ms.is_some_and(|at| now >= at)
-                || cortexkit_role_llm_runner::delivery_order::choose(&ordered.modes, &boundary)
-                    != Some(Mode::ToolResult)
+                || cortexkit_role_llm_runner::delivery_order::choose(
+                    &super::delivery::declared_modes(
+                        &ordered.modes,
+                        &describe_contract(host::RunLimitSupport::default()),
+                    ),
+                    &boundary,
+                ) != Some(Mode::ToolResult)
             {
                 continue;
             }

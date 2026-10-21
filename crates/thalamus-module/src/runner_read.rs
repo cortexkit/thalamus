@@ -322,7 +322,9 @@ pub(crate) fn describe() -> describe::RoleDescribe {
         "tags".into(),
         "delivery_order".into(),
         "send_status".into(),
+        "steer".into(),
     ])
+    .with_delivery_order_modes(vec!["steer".into()])
     .with_session_capabilities_from("baseline")
     .with_max_bytes(DEFAULT_BYTES, MAX_BYTES)
 }

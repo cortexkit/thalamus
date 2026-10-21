@@ -68,14 +68,9 @@ async fn ordered_delivery_uses_the_first_supported_boundary_and_never_starts_fro
 }
 
 #[tokio::test]
-async fn impossible_landing_lists_are_refused_without_writes() {
+async fn malformed_delivery_lists_are_refused_without_writes() {
     let f = fixture();
-    for modes in [
-        json!(["turn_system"]),
-        json!([]),
-        json!(["steer", "steer"]),
-        json!(["unknown"]),
-    ] {
+    for modes in [json!([]), json!(["steer", "steer"]), json!(["unknown"])] {
         let error = f
             .call(&owner(), "session.send", ordered("x", modes))
             .await
@@ -84,8 +79,8 @@ async fn impossible_landing_lists_are_refused_without_writes() {
         assert_eq!(error.detail.unwrap()["field"], "delivery");
         assert_eq!(f.sessions_written(), 0);
     }
-    // OpenCode 1 can carry a send on a tool result, so a list whose only landable
-    // mode is tool_result is admitted and waits for one.
+    // A send stays pending until a supported mode is possible. Unsupported
+    // turn_system is skipped when a later listed mode is declared.
     for (id, modes) in [
         ("tool", json!(["tool_result"])),
         ("tool-after-system", json!(["turn_system", "tool_result"])),

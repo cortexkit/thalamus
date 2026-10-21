@@ -360,6 +360,7 @@ fn list_without_a_declared_delivery_mode_is_refused_without_writing() {
         .unwrap();
     assert_eq!(counts, (0, 0));
     for (id, modes) in [
+        ("steer", json!(["steer"])),
         ("usual", json!(["turn_system", "tool_result", "steer"])),
         ("mixed", json!(["idle_start", "steer", "tool_result"])),
     ] {
@@ -370,7 +371,7 @@ fn list_without_a_declared_delivery_mode_is_refused_without_writing() {
         );
     }
     assert!(fixture.take(None).is_empty());
-    assert_eq!(fixture.take(Some(SendDelivery::Steer)).len(), 2);
+    assert_eq!(fixture.take(Some(SendDelivery::Steer)).len(), 3);
 }
 
 #[test]

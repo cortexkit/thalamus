@@ -15,6 +15,7 @@ pub(crate) mod compaction;
 #[cfg(feature = "runner-crash-hooks")]
 pub(crate) mod crash_hook;
 mod delivery;
+mod directives;
 mod events;
 pub mod host;
 pub mod plan;
@@ -71,6 +72,10 @@ pub const RETENTION_DELETE_WITHIN_MS: u64 = 5 * 60 * 1000;
 /// The runner extension this module serves beside the role's ops: delete the bound
 /// session and its private host history. It is not part of `llm-runner/v1`.
 pub const DELETE_EXTENSION: &str = "harness.delete";
+
+use cortexkit_role_llm_runner::run::interrupt_reasons::{
+    HOST_EXITED, RUNNER_CRASH, RUNNER_SHUTDOWN,
+};
 
 /// Whether a held delivery may still be handed to the host, as the private-host runner
 /// asks just before each handoff.
@@ -129,6 +134,8 @@ pub const GROUPS: &[&str] = &[
     groups::SEND_STATUS,
     groups::RUN_TOOL_CALLS,
     groups::RUN_USAGE,
+    groups::TURN_DIRECTIVES,
+    groups::INTERRUPT_REASON,
     groups::TAGS,
     groups::COMPACTION,
 ];
@@ -178,6 +185,14 @@ pub fn describe() -> Value {
 /// the `no_tools`, `max_output_tokens` and `max_steps` groups is declared only while the
 /// host enforces it, so an owner never sends a limit that would be refused.
 pub fn describe_with(limits: host::RunLimitSupport) -> Value {
+    let mut value = serde_json::to_value(describe_contract(limits)).expect("role.describe is JSON");
+    value["extensions"] = json!([DELETE_EXTENSION]);
+    value
+}
+
+fn describe_contract(
+    limits: host::RunLimitSupport,
+) -> cortexkit_role_llm_runner::describe::RoleDescribe {
     let mut capabilities: Vec<String> = GROUPS.iter().map(|g| (*g).to_owned()).collect();
     for (group, enforced) in [
         (groups::MAX_STEPS, limits.max_steps),
@@ -188,7 +203,7 @@ pub fn describe_with(limits: host::RunLimitSupport) -> Value {
             capabilities.push(group.to_owned());
         }
     }
-    let describe = cortexkit_role_llm_runner::describe::RoleDescribe::new(
+    cortexkit_role_llm_runner::describe::RoleDescribe::new(
         vec![Major::new(
             cortexkit_role_llm_runner::PROVIDES,
             OPS.iter().map(|op| (*op).to_owned()).collect(),
@@ -200,10 +215,12 @@ pub fn describe_with(limits: host::RunLimitSupport) -> Value {
     .with_session_capabilities_from(groups::source::ADMISSION)
     .with_max_bytes(MAX_BYTES_DEFAULT, MAX_BYTES_MAXIMUM)
     .with_steer_receipt(cortexkit_role_llm_runner::describe::steer_receipt::CONFIRM)
-    .with_retention(RETENTION_MAX_SECONDS, RETENTION_DELETE_WITHIN_MS);
-    let mut value = serde_json::to_value(describe).expect("role.describe is JSON");
-    value["extensions"] = json!([DELETE_EXTENSION]);
-    value
+    .with_delivery_order_modes(vec![
+        "tool_result".into(),
+        "steer".into(),
+        "idle_start".into(),
+    ])
+    .with_retention(RETENTION_MAX_SECONDS, RETENTION_DELETE_WITHIN_MS)
 }
 
 /// A refusal: the `{code, message, detail?}` body of an ERROR frame.
@@ -429,6 +446,8 @@ pub(crate) enum SendState {
 /// One accepted `session.send`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct SendRecord {
+    #[serde(default)]
+    pub directives: Option<Vec<cortexkit_role_llm_runner::directives::DirectiveName>>,
     pub send_id: String,
     #[serde(default)]
     pub sender: Option<String>,
@@ -457,6 +476,8 @@ pub(crate) struct SendRecord {
 /// joined by later steers.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct RunRecord {
+    #[serde(default)]
+    pub directives: Vec<cortexkit_role_llm_runner::directives::DirectiveName>,
     pub run_id: String,
     pub lineage: String,
     pub send_id: String,

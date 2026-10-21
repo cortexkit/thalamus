@@ -20,6 +20,20 @@ const WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 pub const SUBSCRIBE_BATCH: usize = 256;
 pub(super) const RECOVERY_CONCURRENCY: usize = 4;
 pub(super) const RECOVERY_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+// The daemon allows 25 seconds for module shutdown. Use at most five seconds to seal
+// runs, leaving time to tear down hosts even if a session lock or observation
+// stalls. Runs left unsealed are recorded as runner_crash at the next start.
+const SHUTDOWN_SEAL_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn interrupted_reason(recovering: bool, state: host::HostState, fallback: &str) -> String {
+    if recovering {
+        RUNNER_CRASH.into()
+    } else if state == host::HostState::Ended {
+        HOST_EXITED.into()
+    } else {
+        fallback.into()
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Recovery {
@@ -200,6 +214,35 @@ pub struct Subscription {
 }
 
 impl Runner {
+    /// Seal unfinished runs before the module tears down its hosts. If teardown is
+    /// killed before the shutdown write commits, startup recovery records a crash instead.
+    pub(crate) async fn shutdown(&self) -> Result<(), Error> {
+        let sealing = self.seal_shutdown_runs();
+        tokio::time::timeout(SHUTDOWN_SEAL_BUDGET, sealing).await?
+    }
+
+    async fn seal_shutdown_runs(&self) -> Result<(), Error> {
+        for session_ref in self.store.session_refs()? {
+            let _guard = self.lock(&session_ref).await;
+            self.observe_locked(&session_ref).await;
+            let now = self.now();
+            self.store.write(&session_ref, |tx| {
+                let Some(session) = tx.session::<SessionRecord>()? else { return Ok(()); };
+                for mut run in tx.runs::<RunRecord>()? {
+                    if run.lineage == session.lineage && !run.terminal() {
+                        run.state = "interrupted".into();
+                        run.reason = Some(RUNNER_SHUTDOWN.into());
+                        run.ended_at = Some(now);
+                        tx.put_run(&run.run_id, &run)?;
+                        tx.event(json!({"event":"run_ended", "run_id":run.run_id, "state":run.state, "reason":run.reason}));
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
     fn defer_recovery(&self, session_ref: &str, error: &Error) {
         let reason = error
             .downcast_ref::<super::recovery::Failure>()
@@ -695,6 +738,7 @@ impl Runner {
                     changed_runs.insert(active.run_id.clone());
                 } else {
                     runs.push(RunRecord {
+                        directives: send.directives.clone().unwrap_or_default(),
                         run_id: send.run_id.clone(),
                         lineage: session.lineage.clone(),
                         send_id: send.send_id.clone(),
@@ -757,12 +801,11 @@ impl Runner {
                                 .find(|run| run.run_id == send.run_id && !run.terminal())
                             {
                                 run.state = "interrupted".into();
-                                run.reason = Some(
-                                    session
-                                        .ended_reason
-                                        .clone()
-                                        .unwrap_or_else(|| "handoff_failed".into()),
-                                );
+                                run.reason = Some(interrupted_reason(
+                                    recovering,
+                                    state,
+                                    session.ended_reason.as_deref().unwrap_or("handoff_failed"),
+                                ));
                                 run.ended_at = Some(now);
                                 changed_runs.insert(run.run_id.clone());
                                 events.push(json!({"event":"run_ended", "run_id":run.run_id, "state":run.state, "reason":run.reason}));
@@ -865,7 +908,8 @@ impl Runner {
                                 && r.state == "pending"
                         }) {
                             run.state = "interrupted".into();
-                            run.reason = Some("outcome_unknown".into());
+                            run.reason =
+                                Some(interrupted_reason(recovering, state, "outcome_unknown"));
                             run.ended_at = Some(now);
                             changed_runs.insert(run.run_id.clone());
                             session.last_activity = now;
@@ -937,12 +981,11 @@ impl Runner {
                         }
                         _ if not_sent => {
                             run.state = "interrupted".into();
-                            run.reason = Some(
-                                session
-                                    .ended_reason
-                                    .clone()
-                                    .unwrap_or_else(|| "not_sent".into()),
-                            );
+                            run.reason = Some(interrupted_reason(
+                                recovering,
+                                state,
+                                session.ended_reason.as_deref().unwrap_or("not_sent"),
+                            ));
                             run.ended_at = Some(now);
                             changed_runs.insert(run.run_id.clone());
                             events.push(json!({"event": "run_ended", "run_id": run.run_id, "state": run.state, "reason": run.reason}));
@@ -1219,7 +1262,11 @@ impl Runner {
                 };
                 run.state = terminal;
                 if run.state == "interrupted" {
-                    run.reason = session.ended_reason.clone();
+                    run.reason = Some(interrupted_reason(
+                        recovering,
+                        state,
+                        session.ended_reason.as_deref().unwrap_or(HOST_EXITED),
+                    ));
                 }
                 if run.state == "context_ceiling" {
                     run.context_ceiling = ceiling.clone();

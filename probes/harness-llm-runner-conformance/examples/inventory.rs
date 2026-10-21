@@ -6,9 +6,14 @@ fn main() {
     let declared: BTreeSet<_> = thalamus_harness_module::runner::GROUPS
         .iter()
         .filter_map(|group| Capability::from_group(group))
+        .chain([
+            Capability::MaxSteps,
+            Capability::MaxOutputTokens,
+            Capability::NoTools,
+        ])
         .collect();
     println!(
-        "Published kit 0.7.0: {} cases. No live adapter was run.\n",
+        "Published kit 0.8.7: {} cases. No live adapter was run.\n",
         CASES.len()
     );
     println!("| Case | Status | Adapter requirements / reason |");

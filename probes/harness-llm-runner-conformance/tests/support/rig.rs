@@ -65,12 +65,26 @@ async fn wait_file(path: &Path) -> Result<(), HarnessError> {
 pub struct Instance {
     pub root: PathBuf,
     daemon: Mutex<Child>,
+    planned_stop: bool,
 }
 impl Drop for Instance {
     fn drop(&mut self) {
         let daemon = self.daemon.get_mut().unwrap();
-        unsafe {
-            libc::kill(-(daemon.id() as i32), libc::SIGKILL);
+        // Let the daemon stop its modules before killing anything: an ordinary
+        // handle drop exercises planned shutdown, not crash recovery.
+        if self.planned_stop {
+            unsafe {
+                libc::kill(daemon.id() as i32, libc::SIGTERM);
+            }
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            while matches!(daemon.try_wait(), Ok(None)) && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        if matches!(daemon.try_wait(), Ok(None)) {
+            unsafe {
+                libc::kill(-(daemon.id() as i32), libc::SIGKILL);
+            }
         }
         let _ = daemon.wait();
         // OpenCode servers run in their own process groups and outlive a killed
@@ -302,6 +316,7 @@ impl Subject {
         let instance = Instance {
             root: root.into(),
             daemon: Mutex::new(command.spawn().map_err(error)?),
+            planned_stop: true,
         };
         wait_file(&root.join("runtime/subc-connection.json")).await?;
         for id in SCOPE_OWNERS {
@@ -387,7 +402,7 @@ impl Harness for Subject {
     }
     async fn kill_at(
         &self,
-        handle: Instance,
+        mut handle: Instance,
         point: &KillPoint,
         mut trigger: Trigger<'_>,
     ) -> Result<KillReport, HarnessError> {
@@ -405,6 +420,7 @@ impl Harness for Subject {
         // Stop supervision first so it cannot race the test's same-root restart.
         crash::signal(handle.daemon.lock().unwrap().id() as i32, libc::SIGSTOP)?;
         crash::signal(pid, libc::SIGKILL)?;
+        handle.planned_stop = false;
         drop(handle);
         Ok(KillReport {
             point: point.clone(),
