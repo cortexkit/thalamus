@@ -12726,7 +12726,7 @@ select = "expected"
 
 [[control]]
 id = "harness-runner-lineage-transition-durable"
-guards = "A replacement retains a durable old/new manifest until tag and descent replay completes."
+guards = "A transcript replacement records its move from the old lineage to the new one durably, so a restart can finish carrying the kept prefix's tags over and reclaiming the old rows."
 file = "crates/thalamus-harness-module/src/runner/store/transcript.rs"
 old = 'INSERT INTO harness_runner_transition(session_ref,old_lineage,new_lineage,prefix_count) VALUES (?1,?2,?3,?4)'
 new = 'INSERT INTO harness_runner_transition(session_ref,old_lineage,new_lineage,prefix_count) SELECT ?1,?2,?3,?4 WHERE 0 /* NON-VACUITY BREAK */'

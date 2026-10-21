@@ -602,8 +602,10 @@ impl Runner {
         if session.expired_at.is_some() {
             return Ok(());
         }
-        // Reconcile full native history until a producer journal can prove that the
-        // stored prefix is unchanged.
+        // Compare OpenCode's whole history with the stored entries on every observation:
+        // nothing yet proves that OpenCode left the earlier messages unchanged. Reading
+        // only new messages needs such a proof first, for example OpenCode's own durable
+        // record of message changes.
         let mut snapshot = self.store.snapshot(session_ref, |tx| {
             tx.temporary_full_snapshot(&session.lineage)
         })?;

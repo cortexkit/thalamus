@@ -98,8 +98,10 @@ impl Tx<'_> {
         Ok(())
     }
 
-    /// Persist only a suffix on append. Replacement retains the old lineage until its
-    /// durable tag/descent transition is completed, so restart can retry that work.
+    /// An append writes only the new entries. A replacement moves the session to a new
+    /// lineage and keeps the old lineage's rows until the move is recorded as complete:
+    /// the kept prefix's tags carry over and the old rows are then reclaimed. The move is
+    /// a durable row, so a restart finishes it.
     pub(crate) fn put_transcript(
         &self,
         session: &SessionRecord,
@@ -245,7 +247,8 @@ impl Tx<'_> {
         Ok(())
     }
 
-    /// A loss-only lineage move copies rows in SQL; no body is materialized in Rust.
+    /// Copies a lineage's rows to a new lineage inside SQLite, so moving a session to a new
+    /// lineage without changing its stored entries never loads a transcript body into memory.
     pub(crate) fn copy_lineage(&self, old: &str, new: &str) -> rusqlite::Result<()> {
         self.tx.execute("UPDATE harness_runner_landing_intent SET record=json_set(record,'$.lineage',?3) WHERE session_ref=?1 AND json_extract(record,'$.lineage')=?2", params![self.session_ref,old,new])?;
         self.tx.execute("INSERT INTO harness_runner_lineage SELECT session_ref,?3,entry_count,host_count,last_mid,last_assistant_ordinal,latest_attributed_run,source_epoch,source_revision,source_cursor,tagged_through,projection_through FROM harness_runner_lineage WHERE session_ref=?1 AND lineage=?2", params![self.session_ref,old,new])?;

@@ -51,8 +51,9 @@ fn repair(tx: &Transaction<'_>, scrub: &Scrub) -> rusqlite::Result<()> {
     thalamus_harness::high_water::repair(tx, scrub)?;
     let mut highest = 0;
     if exists(tx, "harness_runner_session")? {
-        // Session-record repair changes only lineage clocks. Project those fields so this barrier
-        // cannot materialize transcript bodies, including in a legacy dev record.
+        // The restore check needs only each session's lineage counters, so it reads just those
+        // two fields. It never loads a transcript, even from an old development record that
+        // still carries one.
         let mut q = tx.prepare("SELECT session_ref,json_extract(record,'$.lineage_no'),json_extract(record,'$.lineage_generation') FROM harness_runner_session")?;
         let rows = q
             .query_map([], |r| {
