@@ -44,6 +44,7 @@ pub mod codex;
 pub use codex::{empty_codex_route_slot, CodexRoute, CodexRouteSlot, CodexUpstream};
 
 use std::{
+    collections::VecDeque,
     convert::Infallible,
     net::SocketAddr,
     pin::Pin,
@@ -2503,6 +2504,7 @@ impl Body for ProxyBody {
 /// Only the diagnostic capture of an unusually large body is truncated (its true length
 /// is still recorded).
 const TEE_ACCUMULATE_CAP: usize = 16 * 1024 * 1024;
+const TOOL_USE_JSON_BUFFER_CAP: usize = 1024 * 1024;
 /// Maximum bytes delivered in one response frame slice.
 const DELIVERY_FRAME_SLICE_BYTES: usize = 4 * 1024;
 /// Delivered bytes allowed before forcing a cooperative scheduler turn.
@@ -2687,6 +2689,18 @@ fn is_event_stream(headers: &[(String, String)]) -> bool {
     )
 }
 
+fn is_json_response(headers: &[(String, String)]) -> bool {
+    matches!(
+        header_values(headers, "content-type").as_slice(),
+        [value] if value
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .eq_ignore_ascii_case("application/json")
+    )
+}
+
 impl ResponseDetector {
     fn new(status: u16, headers: &[(String, String)]) -> Self {
         let media = header_values(headers, "content-type");
@@ -2705,22 +2719,22 @@ impl ResponseDetector {
         Self::with_payload(status, headers, payload, false)
     }
 
-    /// A detector that only looks for `tool_use` blocks in a successful streamed
-    /// response, recording each one before the bytes carrying it are forwarded. `None`
-    /// for any other response: only a streamed success can ask for a tool call.
+    /// A detector for `tool_use` blocks in a successful event stream, recording each
+    /// one before the bytes carrying it are forwarded. Returns the recorder unchanged
+    /// for other responses; successful JSON replies use the bounded whole-body parser.
     fn recording_tool_uses(
         status: u16,
         headers: &[(String, String)],
         recorder: crate::instance_map::ToolUseRecorder,
-    ) -> Option<Self> {
+    ) -> Result<Self, crate::instance_map::ToolUseRecorder> {
         if !(200..300).contains(&status) || !is_event_stream(headers) {
-            return None;
+            return Err(recorder);
         }
         let payload = ResponsePayload::Sse(SseCompletion {
             tool_uses: Some(ToolUseScan::new(recorder)),
             ..SseCompletion::default()
         });
-        Some(Self::with_payload(status, headers, payload, true))
+        Ok(Self::with_payload(status, headers, payload, true))
     }
 
     fn with_payload(
@@ -3061,6 +3075,10 @@ pub struct TeeBody<B = Incoming> {
     usage_record: Option<UsageRecord>,
     /// Undelivered remainder of a received frame, sliced to bound each poll.
     pending_data: Option<Bytes>,
+    /// Frames held until a successful JSON reply is complete and can be parsed.
+    pending_frames: VecDeque<Frame<Bytes>>,
+    upstream_done: bool,
+    deferred_error: Option<String>,
     /// Bounds consecutive `Ready` delivery even when the downstream collector repeatedly
     /// polls without yielding.
     delivered_since_yield: usize,
@@ -3073,10 +3091,11 @@ pub struct TeeBody<B = Incoming> {
     usage_detector: Option<ResponseDetector>,
     credential_request: Option<crate::upstream_credential::RegisteredRequest>,
     credential_dispatch: Option<Box<dyn crate::upstream_credential::CredentialDispatch>>,
-    /// Records the tool calls this response asks for, for `session.resolve`. It reads
-    /// each slice before the slice is handed to the client, because Claude Code can run
-    /// a tool as soon as it has the block asking for it.
+    /// Records the tool calls this response asks for, for `session.resolve`. Event
+    /// streams are scanned before delivery; JSON replies are held until their complete
+    /// bounded body can be parsed.
     tool_use_scan: Option<ResponseDetector>,
+    tool_use_json: Option<ToolUseJsonBuffer>,
     error_body_observer: Option<Arc<dyn crate::transform::ErrorBodyObserver>>,
 }
 
@@ -3135,6 +3154,9 @@ impl<B> TeeBody<B> {
             flushed: false,
             usage_record: records.usage,
             pending_data: None,
+            pending_frames: VecDeque::new(),
+            upstream_done: false,
+            deferred_error: None,
             delivered_since_yield: 0,
             reduce_record: records.reduce,
             lineage_request: records.lineage,
@@ -3143,15 +3165,25 @@ impl<B> TeeBody<B> {
             credential_request: None,
             credential_dispatch: None,
             tool_use_scan: None,
+            tool_use_json: None,
             error_body_observer: None,
         }
     }
 
     /// Record the tool calls this response asks for against `recorder`'s conversation.
-    /// Does nothing unless the response is a successful event stream.
     fn record_tool_uses(&mut self, recorder: crate::instance_map::ToolUseRecorder) {
-        self.tool_use_scan =
-            ResponseDetector::recording_tool_uses(self.status, &self.resp_headers, recorder);
+        match ResponseDetector::recording_tool_uses(self.status, &self.resp_headers, recorder) {
+            Ok(scanner) => self.tool_use_scan = Some(scanner),
+            Err(recorder)
+                if (200..300).contains(&self.status) && is_json_response(&self.resp_headers) =>
+            {
+                self.tool_use_json = Some(ToolUseJsonBuffer {
+                    recorder,
+                    bytes: Vec::new(),
+                });
+            }
+            Err(_) => {}
+        }
     }
 
     /// Append a streamed frame to the bounded side copy: always count the true
@@ -3185,6 +3217,14 @@ impl<B> TeeBody<B> {
     }
 
     fn next_pending_frame(&mut self) -> Option<Frame<Bytes>> {
+        while self.pending_data.is_none() {
+            let frame = self.pending_frames.pop_front()?;
+            match frame.into_data() {
+                Ok(data) if !data.is_empty() => self.pending_data = Some(data),
+                Ok(data) => return Some(Frame::data(data)),
+                Err(frame) => return Some(frame),
+            }
+        }
         let pending = self.pending_data.as_mut()?;
         let take = pending.len().min(DELIVERY_FRAME_SLICE_BYTES);
         let data = pending.split_to(take);
@@ -3338,6 +3378,53 @@ impl<B> Drop for TeeBody<B> {
     }
 }
 
+/// Holds a small non-streamed reply until its complete message envelope and tool IDs
+/// can be checked before any bytes that could trigger a Claude Code tool invocation leave.
+#[derive(Clone)]
+struct ToolUseJsonBuffer {
+    recorder: crate::instance_map::ToolUseRecorder,
+    bytes: Vec<u8>,
+}
+
+impl ToolUseJsonBuffer {
+    fn into_bytes(self) -> Bytes {
+        Bytes::from(self.bytes)
+    }
+
+    fn record_ids(&self, headers: &[(String, String)]) {
+        let encodings = header_values(headers, "content-encoding");
+        let encoding = match encodings.as_slice() {
+            [] => None,
+            [encoding] => Some(*encoding),
+            _ => return,
+        };
+        let Ok(decoded) = crate::cache_probe::decode_body_with_limit(
+            &self.bytes,
+            encoding,
+            TOOL_USE_JSON_BUFFER_CAP,
+        ) else {
+            return;
+        };
+        let Ok(message) = serde_json::from_slice::<serde_json::Value>(&decoded) else {
+            return;
+        };
+        if message.get("type").and_then(serde_json::Value::as_str) != Some("message") {
+            return;
+        }
+        let Some(content) = message.get("content").and_then(serde_json::Value::as_array) else {
+            return;
+        };
+        let now_ms = i64::try_from(now_ms()).unwrap_or(i64::MAX);
+        for block in content {
+            if block.get("type").and_then(serde_json::Value::as_str) == Some("tool_use") {
+                if let Some(id) = block.get("id").and_then(serde_json::Value::as_str) {
+                    self.recorder.record(id, now_ms);
+                }
+            }
+        }
+    }
+}
+
 impl<B> Body for TeeBody<B>
 where
     B: Body<Data = Bytes> + Unpin,
@@ -3351,41 +3438,133 @@ where
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         let this = self.get_mut();
-        if this.delivered_since_yield >= DELIVERY_BUDGET_BYTES {
-            this.delivered_since_yield = 0;
-            cx.waker().wake_by_ref();
-            return Poll::Pending;
-        }
-        if this.pending_data.is_some() {
-            let frame = this.next_pending_frame();
-            if let Some(data) = frame.as_ref().and_then(Frame::data_ref) {
-                this.delivered_since_yield = this.delivered_since_yield.saturating_add(data.len());
+        // Keep event-stream and other ordinary response paths on their original
+        // frame-by-frame route; only successful JSON replies enter the buffer loop.
+        if this.tool_use_json.is_none() && this.pending_frames.is_empty() && !this.upstream_done {
+            if this.delivered_since_yield >= DELIVERY_BUDGET_BYTES {
+                this.delivered_since_yield = 0;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
             }
-            return Poll::Ready(frame.map(Ok));
-        }
-        match Pin::new(&mut this.upstream).poll_frame(cx) {
-            Poll::Ready(Some(Ok(frame))) => match frame.into_data() {
-                Ok(data) if !data.is_empty() => {
-                    this.pending_data = Some(data);
-                    let frame = this.next_pending_frame();
-                    if let Some(data) = frame.as_ref().and_then(Frame::data_ref) {
-                        this.delivered_since_yield += data.len();
-                    }
-                    Poll::Ready(frame.map(Ok))
+            if this.pending_data.is_some() {
+                let frame = this.next_pending_frame();
+                if let Some(data) = frame.as_ref().and_then(Frame::data_ref) {
+                    this.delivered_since_yield =
+                        this.delivered_since_yield.saturating_add(data.len());
                 }
-                Ok(data) => Poll::Ready(Some(Ok(Frame::data(data)))),
-                Err(frame) => Poll::Ready(Some(Ok(frame))),
-            },
-            Poll::Ready(Some(Err(e))) => {
-                // Upstream stream error: flush what we captured, surface the error.
-                this.flush_capture(StreamOutcome::UpstreamError);
-                Poll::Ready(Some(Err(format!("upstream body stream: {e}"))))
+                return Poll::Ready(frame.map(Ok));
             }
-            Poll::Ready(None) => {
+            return match Pin::new(&mut this.upstream).poll_frame(cx) {
+                Poll::Ready(Some(Ok(frame))) => match frame.into_data() {
+                    Ok(data) if !data.is_empty() => {
+                        this.pending_data = Some(data);
+                        let frame = this.next_pending_frame();
+                        if let Some(data) = frame.as_ref().and_then(Frame::data_ref) {
+                            this.delivered_since_yield += data.len();
+                        }
+                        Poll::Ready(frame.map(Ok))
+                    }
+                    Ok(data) => Poll::Ready(Some(Ok(Frame::data(data)))),
+                    Err(frame) => Poll::Ready(Some(Ok(frame))),
+                },
+                Poll::Ready(Some(Err(error))) => {
+                    // Upstream stream error: flush what we captured, surface the error.
+                    this.flush_capture(StreamOutcome::UpstreamError);
+                    Poll::Ready(Some(Err(format!("upstream body stream: {error}"))))
+                }
+                Poll::Ready(None) => {
+                    this.flush_capture(StreamOutcome::CleanEof);
+                    Poll::Ready(None)
+                }
+                Poll::Pending => Poll::Pending,
+            };
+        }
+        loop {
+            if this.delivered_since_yield >= DELIVERY_BUDGET_BYTES {
+                this.delivered_since_yield = 0;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            if this.pending_data.is_some() || !this.pending_frames.is_empty() {
+                let frame = this.next_pending_frame();
+                if let Some(data) = frame.as_ref().and_then(Frame::data_ref) {
+                    this.delivered_since_yield =
+                        this.delivered_since_yield.saturating_add(data.len());
+                }
+                return Poll::Ready(frame.map(Ok));
+            }
+            if this.upstream_done {
+                if let Some(error) = this.deferred_error.take() {
+                    this.flush_capture(StreamOutcome::UpstreamError);
+                    return Poll::Ready(Some(Err(error)));
+                }
                 this.flush_capture(StreamOutcome::CleanEof);
-                Poll::Ready(None)
+                return Poll::Ready(None);
             }
-            Poll::Pending => Poll::Pending,
+            match Pin::new(&mut this.upstream).poll_frame(cx) {
+                Poll::Ready(Some(Ok(frame))) => match frame.into_data() {
+                    Ok(data) if !data.is_empty() => {
+                        if let Some(json) = this.tool_use_json.as_mut() {
+                            if json.bytes.len().saturating_add(data.len())
+                                <= TOOL_USE_JSON_BUFFER_CAP
+                            {
+                                json.bytes.extend_from_slice(&data);
+                                continue;
+                            }
+                            // An oversized reply cannot be safely inspected within the
+                            // memory bound. Its IDs stay unresolved, so session.resolve
+                            // refuses them rather than attributing them to the wrong conversation.
+                            let buffered = this.tool_use_json.take().unwrap().bytes;
+                            this.pending_frames.push_front(Frame::data(data));
+                            if !buffered.is_empty() {
+                                this.pending_frames
+                                    .push_front(Frame::data(Bytes::from(buffered)));
+                            }
+                            continue;
+                        }
+                        this.pending_data = Some(data);
+                        continue;
+                    }
+                    Ok(data) => {
+                        if this.tool_use_json.is_some() {
+                            this.pending_frames.push_back(Frame::data(data));
+                            continue;
+                        }
+                        return Poll::Ready(Some(Ok(Frame::data(data))));
+                    }
+                    Err(frame) => {
+                        if this.tool_use_json.is_some() {
+                            this.pending_frames.push_back(frame);
+                            continue;
+                        }
+                        return Poll::Ready(Some(Ok(frame)));
+                    }
+                },
+                Poll::Ready(Some(Err(error))) => {
+                    if let Some(json) = this.tool_use_json.take() {
+                        if !json.bytes.is_empty() {
+                            this.pending_frames
+                                .push_front(Frame::data(json.into_bytes()));
+                        }
+                        this.upstream_done = true;
+                        this.deferred_error = Some(format!("upstream body stream: {error}"));
+                        continue;
+                    }
+                    this.flush_capture(StreamOutcome::UpstreamError);
+                    return Poll::Ready(Some(Err(format!("upstream body stream: {error}"))));
+                }
+                Poll::Ready(None) => {
+                    this.upstream_done = true;
+                    if let Some(json) = this.tool_use_json.take() {
+                        json.record_ids(&this.resp_headers);
+                        if !json.bytes.is_empty() {
+                            this.pending_frames
+                                .push_front(Frame::data(json.into_bytes()));
+                        }
+                    }
+                }
+                Poll::Pending => return Poll::Pending,
+            }
         }
     }
 }
@@ -8006,6 +8185,172 @@ data: {"type":"message_stop"}
         let captured = fs::read(dir.join("000-resp-body")).unwrap();
         assert_eq!(captured, data.as_ref());
         let _ = fs::remove_dir_all(dir);
+    }
+
+    async fn drain_tee_bytes<B>(tee: &mut TeeBody<B>) -> Vec<u8>
+    where
+        B: Body<Data = Bytes> + Unpin,
+        B::Error: std::fmt::Display,
+    {
+        let mut received = Vec::new();
+        while let Some(frame) = tee.frame().await {
+            if let Ok(bytes) = frame.unwrap().into_data() {
+                received.extend_from_slice(&bytes);
+            }
+        }
+        received
+    }
+
+    /// Successful JSON replies are parsed before delivery; this test checks that their
+    /// bytes remain unchanged and each tool-use ID resolves to its request's session.
+    #[tokio::test]
+    async fn tee_records_non_streamed_tool_use_ids_before_releasing_exact_json() {
+        use crate::instance_map::ToolUseResolution;
+
+        let responses = [
+            (
+                "head-session",
+                "toolu_json_head",
+                br#" { "type" : "message", "stop_reason":"tool_use", "content" : [{"type":"tool_use","id":"toolu_json_head","name":"Read","input":{}}] } "#
+                    .to_vec(),
+                usize::MAX,
+            ),
+            (
+                "subagent-session",
+                "toolu_json_subagent",
+                br#"{"type":"message","stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_json_subagent","name":"Read","input":{}}]}"#.to_vec(),
+                11,
+            ),
+        ];
+        let map = InstanceMap::new();
+        for (session, tool_use_id, body, chunk_size) in responses {
+            let frames = body
+                .chunks(chunk_size)
+                .map(|chunk| Ok::<_, io::Error>(Frame::data(Bytes::copy_from_slice(chunk))))
+                .collect::<Vec<_>>();
+            let mut tee = TeeBody::new(
+                StreamBody::new(iter(frames)),
+                CaptureSink::disabled(),
+                None,
+                200,
+                vec![(
+                    "content-type".into(),
+                    "application/json; charset=utf-8".into(),
+                )],
+                ResponseRecords {
+                    usage: None,
+                    reduce: None,
+                    lineage: None,
+                    completion: None,
+                },
+            );
+            tee.record_tool_uses(map.tool_use_recorder("token", session, 0));
+
+            let first = tee.frame().await.unwrap().unwrap().into_data().unwrap();
+            assert_eq!(
+                map.resolve_tool_use("token", tool_use_id, Duration::ZERO)
+                    .await,
+                ToolUseResolution::Session(session.to_owned()),
+                "the complete JSON body must be recorded before its first frame is released"
+            );
+            let mut received = first.to_vec();
+            received.extend_from_slice(&drain_tee_bytes(&mut tee).await);
+            assert_eq!(received, body, "JSON body bytes changed for {session}");
+        }
+        assert_eq!(map.tool_use_count(), 2);
+    }
+
+    /// A resolver waiting for a tool-use ID wakes when the non-streamed reply is
+    /// recorded, rather than timing out after the caller receives the tool call.
+    #[tokio::test]
+    async fn tee_records_non_streamed_tool_use_ids_and_wakes_waiting_resolution() {
+        use crate::instance_map::ToolUseResolution;
+
+        let map = InstanceMap::new();
+        let body = br#"{"type":"message","stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_json_wait","name":"Read","input":{}}]}"#;
+        let frames = vec![Ok::<_, io::Error>(Frame::data(Bytes::from_static(body)))];
+        let mut tee = TeeBody::new(
+            StreamBody::new(iter(frames)),
+            CaptureSink::disabled(),
+            None,
+            200,
+            vec![("content-type".into(), "application/json".into())],
+            ResponseRecords {
+                usage: None,
+                reduce: None,
+                lineage: None,
+                completion: None,
+            },
+        );
+        tee.record_tool_uses(map.tool_use_recorder("token", "subagent-session", 0));
+        let waiting_map = map.clone();
+        let waiting = tokio::spawn(async move {
+            waiting_map
+                .resolve_tool_use("token", "toolu_json_wait", Duration::from_secs(5))
+                .await
+        });
+        tokio::task::yield_now().await;
+
+        let first = tee.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(first.as_ref(), body);
+        assert_eq!(
+            waiting.await.unwrap(),
+            ToolUseResolution::Session("subagent-session".into())
+        );
+        assert_eq!(drain_tee_bytes(&mut tee).await, Vec::<u8>::new());
+        assert_eq!(map.tool_use_count(), 1);
+    }
+
+    /// Malformed JSON, a bounded-buffer overflow, and an HTTP error response all pass
+    /// through byte-for-byte without creating a conversation binding.
+    #[tokio::test]
+    async fn tee_forwards_invalid_oversized_and_error_json_without_recording_ids() {
+        use crate::instance_map::ToolUseResolution;
+
+        let malformed = b"{not-json".to_vec();
+        let mut oversized = br#"{"type":"message","content":[{"type":"tool_use","id":"toolu_json_oversize","name":"Read","input":{}}],"padding":""#.to_vec();
+        oversized.resize(oversized.len() + TOOL_USE_JSON_BUFFER_CAP, b'x');
+        oversized.extend_from_slice(b"\"}");
+        assert!(oversized.len() > TOOL_USE_JSON_BUFFER_CAP);
+        let non_message = br#"{"type":"error","content":[{"type":"tool_use","id":"toolu_json_non_message","name":"Read","input":{}}]}"#.to_vec();
+        let failed = br#"{"type":"message","content":[{"type":"tool_use","id":"toolu_json_error","name":"Read","input":{}}]}"#.to_vec();
+
+        let map = InstanceMap::new();
+        for (status, tool_use_id, body, chunk_size) in [
+            (200, "toolu_json_malformed", malformed, 3),
+            (200, "toolu_json_non_message", non_message, 13),
+            (200, "toolu_json_oversize", oversized, 32 * 1024),
+            (500, "toolu_json_error", failed, 17),
+        ] {
+            let frames = body
+                .chunks(chunk_size)
+                .map(|chunk| Ok::<_, io::Error>(Frame::data(Bytes::copy_from_slice(chunk))))
+                .collect::<Vec<_>>();
+            let mut tee = TeeBody::new(
+                StreamBody::new(iter(frames)),
+                CaptureSink::disabled(),
+                None,
+                status,
+                vec![("content-type".into(), "application/json".into())],
+                ResponseRecords {
+                    usage: None,
+                    reduce: None,
+                    lineage: None,
+                    completion: None,
+                },
+            );
+            tee.record_tool_uses(map.tool_use_recorder("token", "session", 0));
+            assert_eq!(drain_tee_bytes(&mut tee).await, body);
+            assert_eq!(
+                map.resolve_tool_use("token", tool_use_id, Duration::ZERO)
+                    .await,
+                ToolUseResolution::Unresolved(
+                    crate::instance_map::UnresolvedReason::UnknownToolUse
+                ),
+                "HTTP {status} must not record {tool_use_id}"
+            );
+        }
+        assert_eq!(map.tool_use_count(), 0);
     }
 
     /// Each `tool_use` block's id is recorded by the time the frame completing its start

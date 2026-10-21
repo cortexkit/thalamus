@@ -10711,6 +10711,7 @@ timeout_s = 600
 build_timeout_s = 1800
 
 # OpenCode 1's llm-runner 0.3.5 additions, selected by exact test name.
+
 [[control]]
 id = "oc1-wake-shared-parser"
 guards = "Completed opted-in runs parse wake directives with the shared parser on both result surfaces."
@@ -11106,6 +11107,7 @@ timeout_s = 600
 build_timeout_s = 1800
 
 # Explicit delivery-list declarations narrow capability-group defaults.
+
 [[control]]
 id = "oc1-declared-mode-helper"
 guards = "Declared list modes follow the contract helper, not host support or a private mapping."
@@ -12399,5 +12401,55 @@ package = "thalamus-harness-module"
 target = "--lib"
 expect_red = ["runner::store::entries::tests::first_seen_raw_bytes_and_timestamp_are_never_reencoded"]
 select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "proxy-json-tool-use-recording-required"
+guards = "A successful non-streamed message records its tool_use IDs before the body reaches the client."
+file = "crates/thalamus-core/src/proxy.rs"
+old = "json.record_ids(&this.resp_headers);"
+new = "// NON-VACUITY BREAK: skip JSON tool-use recording"
+test_file = "crates/thalamus-core/src/proxy.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["proxy::tests::tee_records_non_streamed_tool_use_ids_before_releasing_exact_json"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "proxy-json-tool-use-recording-before-forward"
+guards = "Record non-streamed tool_use IDs before yielding any of the response bytes to Claude Code."
+file = "crates/thalamus-core/src/proxy.rs"
+old = "json.record_ids(&this.resp_headers);"
+new = '''let delayed = json.clone();
+                        let headers = this.resp_headers.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            delayed.record_ids(&headers);
+                        }); // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-core/src/proxy.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["proxy::tests::tee_records_non_streamed_tool_use_ids_before_releasing_exact_json"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "proxy-json-forward-original-bytes"
+guards = "The complete buffered JSON body is forwarded exactly as upstream sent it, not re-encoded."
+file = "crates/thalamus-core/src/proxy.rs"
+old = "Bytes::from(self.bytes)"
+new = "Bytes::from(serde_json::to_vec(&serde_json::from_slice::<serde_json::Value>(&self.bytes).unwrap()).unwrap()) // NON-VACUITY BREAK"
+test_file = "crates/thalamus-core/src/proxy.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["proxy::tests::tee_records_non_streamed_tool_use_ids_before_releasing_exact_json"]
 timeout_s = 600
 build_timeout_s = 1800
