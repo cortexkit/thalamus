@@ -297,36 +297,21 @@ prompt-cache lifetime, so the rules that depend on either aren't exercised. The
 historian model gets its own 200,000-token window (Magic Context sends its whole ~63 KB
 historian system prompt with every firing). Magic Context at revision c8fa8ebf reads the
 runner's `role.describe` and sends only the run limits declared there; its historian
-needs `no_tools` and `max_steps`, which the runner declares while it enforces them. A
-harness restart cannot continue the session, because the manager refuses to reopen a
-native session in a new host (`resume_unsupported`).
+needs `no_tools` and `max_steps`, which the runner declares while it enforces them.
+Magic Context may fire its historian while the over-window prompt waits; those requests
+go to the historian model, so the ceiling check compares each request with the window
+of the model it names. After the harness module restarts, the runner relaunches the
+session's OpenCode on its existing data and the session continues.
 
 ## Status and checks
 
-Last run on 2026-10-19 on macOS (arm64), runner contract 0.3.0, stock OpenCode
-1.18.35, daemon at the pinned revision; about 520 s. The independent model/echo
-preflight passes (two model requests, one echo invocation, scripted result in the
-second request). Of 109 cases: **46 PASS, 5 FAIL, 50 SKIP, 8 N/A**. Four named real
-kills were recorded (`Admitted`, `SendRecorded`, `ToolResultRecorded`, `Terminal`, each
-`fault_hook_then_process_kill`), each followed by a same-root restart. The suite
-**fails** on the cases below (the table lists the two that still fail as of the
-kit 0.8.1 run above); every one is a runner or host behaviour, not a rig
-defect:
-
-| Case | Kit output | Cause |
-|---|---|---|
-| `crash_at_Admitted`, `crash_at_SendRecorded` | the run did not end within 400 polls | After the restart the module refuses to reopen the OpenCode session (`harness_launch` refused with `resume_unsupported`), so the accepted-but-never-delivered send is never handed over and its run stays `pending` |
-
-The 50 skips name what is missing: groups the runner does not advertise (adopt,
-structured_output, input_token_cap, tags, dispatch_attribution and compaction-related
-kill points), `run_cancel.at: step_boundary`, unimplemented fixture capabilities
-(`hold_context_ceiling`, `host_metadata_change`), and `advance_retention_clock` for
-retention waits of 303–605 s. The 8 N/A lines are three compaction cases, three rules
-with nothing to refuse because the group is declared
-(`delivery_order_list_refused_without_group`, `undeclared_delivery_refused`,
-`retention_without_group_refused`), `guaranteed_steer_never_pending_or_unknown` (steer
-receipts are `confirm`), and `send_id_retry_settled_same_answer`, whose queued send's
-reply names no run.
+Last run on 2026-10-21 on macOS (arm64): runner contract 0.3.8, kit 0.8.7, stock
+OpenCode 1.18.35, daemon at the pinned revision. Every case the kit ran passed: **80
+PASS, 0 FAIL**, including the named real kills, each followed by a same-root restart
+that relaunches the session's OpenCode on its existing data. The kit prints each skip
+and N/A line with its reason: groups the runner does not declare, fixture capabilities
+the rig doesn't implement, and rules with nothing to refuse because the group is
+declared.
 
 ```sh
 cargo metadata --locked --manifest-path probes/harness-llm-runner-conformance/Cargo.toml --format-version 1

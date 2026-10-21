@@ -739,9 +739,13 @@ async fn scenario(rig: &Arc<mc_rig::Rig>, model: &mc_model::Model, report: &mut 
     let waited = statuses
         .iter()
         .any(|s| s.to_string().contains("context_ceiling_wait"));
+    // Magic Context may fire its historian while the prompt waits, to make room. Those
+    // requests go to the historian model, which has a window of its own, so each
+    // request is compared with the window of the model it names.
+    let windows = model.shared.lock().unwrap().windows.clone();
     let sent_over = model.seen()[before..]
         .iter()
-        .any(|s| s.input_tokens > WINDOW);
+        .any(|s| s.input_tokens > windows.get(&s.model).copied().unwrap_or(WINDOW));
     report.step(format!(
         "ceiling turn: active wait reported={waited} run={} after {}s; requests over the window sent={sent_over}",
         state_of(&status),
@@ -756,7 +760,7 @@ async fn scenario(rig: &Arc<mc_rig::Rig>, model: &mc_model::Model, report: &mut 
         9,
         if waited && typed && !sent_over { Outcome::Passed } else { Outcome::Failed },
         format!(
-            "a prompt above the {WINDOW}-token window: the run reported an active `context_ceiling_wait` ({waited}) and ended `{}` with detail {detail} after {}s; no request over the window reached the model: {}",
+            "a prompt above the {WINDOW}-token window: the run reported an active `context_ceiling_wait` ({waited}) and ended `{}` with detail {detail} after {}s; no request over its model's window reached the model: {}",
             state_of(&status),
             held.as_secs(),
             !sent_over
