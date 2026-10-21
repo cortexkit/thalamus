@@ -168,7 +168,7 @@ fn only_attested_provider_is_admitted_without_existence_or_body_oracles() {
 }
 
 #[test]
-fn describe_and_answers_are_bare_and_declare_only_served_runner_groups() {
+fn describe_and_answers_are_wrapped_once_and_declare_only_served_runner_groups() {
     let fixture = Fixture::new();
     fixture.admit("hello");
     let describe = fixture.call(ops::ROLE_DESCRIBE, json!({})).unwrap();
@@ -198,9 +198,32 @@ fn describe_and_answers_are_bare_and_declare_only_served_runner_groups() {
         (ops::SESSION_HEAD, "lineage_id"),
         (ops::SESSION_BASELINE, "state"),
     ] {
-        let value = fixture.call(method, json!({})).unwrap();
-        assert!(value.get("result").is_none(), "{method} was wrapped");
-        assert!(value.get(member).is_some(), "{method}: {value}");
+        // Through the role route's framing, as Magic Context receives it: the
+        // RESPONSE body is exactly one `result` member holding the answer.
+        let request = serde_json::to_vec(&json!({"method":method,"params":{}})).unwrap();
+        let frame = subc_protocol::Frame::build(
+            subc_protocol::FrameType::Request,
+            crate::control_flags(),
+            5,
+            17,
+            1,
+            request,
+        )
+        .unwrap();
+        let reply = wire::handle(&provider(), Some(&fixture.runner), &frame).unwrap();
+        assert_eq!(
+            reply.header.ty,
+            subc_protocol::FrameType::Response,
+            "{method}"
+        );
+        let body: Value = serde_json::from_slice(&reply.body).unwrap();
+        let keys: Vec<&String> = body
+            .as_object()
+            .unwrap_or_else(|| panic!("{method}: {body}"))
+            .keys()
+            .collect();
+        assert_eq!(keys, ["result"], "{method} is not wrapped once: {body}");
+        assert!(body["result"].get(member).is_some(), "{method}: {body}");
     }
     for method in [
         ops::RUN_RESULT,
@@ -816,7 +839,7 @@ async fn role_route_and_legacy_management_resolve_are_distinct() {
     .await;
     assert_eq!(role.header.ty, subc_protocol::FrameType::Response);
     assert_eq!(
-        serde_json::from_slice::<Value>(&role.body).unwrap()["content"],
+        serde_json::from_slice::<Value>(&role.body).unwrap()["result"]["content"],
         "tag content"
     );
     let wrong_surface = crate::tests::management_frame(

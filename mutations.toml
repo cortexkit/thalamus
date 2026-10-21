@@ -7418,8 +7418,8 @@ target = "--lib"
 expect_red = ["runner::system_tests::new_lineage_refreezes_even_if_an_old_prefix_row_remains"]
 
 [[control]]
-id = "gateway-runner-bare-answers"
-guards = "Runner role answers must be bare objects, never the legacy management result envelope."
+id = "gateway-runner-answer-wrapped-once"
+guards = "The dispatcher returns the answer itself, so the role route's one result envelope is never doubled."
 file = "crates/thalamus-module/src/runner_read.rs"
 old = 'serde_json::to_vec(value).map_err(Refusal::unavailable)'
 new = 'serde_json::to_vec(&json!({"result":value})).map_err(Refusal::unavailable) // NON-VACUITY BREAK'
@@ -7427,7 +7427,22 @@ test_file = "crates/thalamus-module/src/runner_read/tests.rs"
 runner = "cargo"
 package = "thalamus-module"
 target = "--bin ck-thalamus"
-expect_red = ["runner_read::tests::describe_and_answers_are_bare_and_declare_only_served_runner_groups"]
+expect_red = ["runner_read::tests::describe_and_answers_are_wrapped_once_and_declare_only_served_runner_groups", "runner_read::tests::role_route_and_legacy_management_resolve_are_distinct"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "gateway-runner-reply-envelope"
+guards = "Every llm-runner role RESPONSE body is exactly {\"result\": <answer>}, never the bare answer."
+file = "crates/thalamus-module/src/runner_read/wire.rs"
+old = 'Ok(answer) => (FrameType::Response, reply_body(answer)),'
+new = 'Ok(answer) => (FrameType::Response, answer), // NON-VACUITY BREAK'
+test_file = "crates/thalamus-module/src/runner_read/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["runner_read::tests::describe_and_answers_are_wrapped_once_and_declare_only_served_runner_groups", "runner_read::tests::role_route_and_legacy_management_resolve_are_distinct"]
 select = "expected"
 timeout_s = 600
 build_timeout_s = 1800
@@ -7762,16 +7777,16 @@ timeout_s = 120
 build_timeout_s = 1800
 
 [[control]]
-id = "llm-runner030-wire-reply-is-bare"
-guards = "Role RESPONSE bodies are the role reply itself, never the older harness management result envelope."
+id = "llm-runner-wire-reply-envelope"
+guards = "Every llm-runner role RESPONSE body is exactly {\"result\": <answer>}, never the bare answer."
 file = "crates/thalamus-harness-module/src/wire.rs"
-old = 'reply_text(request, FrameType::Response, text)'
-new = 'reply_text(request, FrameType::Response, &format!("{{\"result\":{text}}}")) /* NON-VACUITY BREAK */'
+old = 'let body = format!("{{\"result\":{text}}}");'
+new = 'let body = text.to_owned(); // NON-VACUITY BREAK'
 test_file = "crates/thalamus-harness-module/src/wire.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
 target = "--lib"
-expect_red = ["wire::runner_wire_tests::role_replies_are_bare_and_harness_extension_keeps_its_envelope"]
+expect_red = ["runner::tests::admission::role_replies_leave_the_module_wrapped_in_one_result_member", "wire::runner_wire_tests::role_replies_and_the_harness_extension_share_one_result_envelope"]
 select = "expected"
 timeout_s = 120
 build_timeout_s = 1800
@@ -12556,7 +12571,7 @@ test_file = "crates/thalamus-module/src/runner_read/tests.rs"
 runner = "cargo"
 package = "thalamus-module"
 target = "--bin ck-thalamus"
-expect_red = ["runner_read::tests::describe_and_answers_are_bare_and_declare_only_served_runner_groups"]
+expect_red = ["runner_read::tests::describe_and_answers_are_wrapped_once_and_declare_only_served_runner_groups"]
 select = "expected"
 timeout_s = 600
 build_timeout_s = 1800
@@ -12571,7 +12586,7 @@ test_file = "crates/thalamus-module/src/runner_read/tests.rs"
 runner = "cargo"
 package = "thalamus-module"
 target = "--bin ck-thalamus"
-expect_red = ["runner_read::tests::describe_and_answers_are_bare_and_declare_only_served_runner_groups"]
+expect_red = ["runner_read::tests::describe_and_answers_are_wrapped_once_and_declare_only_served_runner_groups"]
 select = "expected"
 timeout_s = 600
 build_timeout_s = 1800

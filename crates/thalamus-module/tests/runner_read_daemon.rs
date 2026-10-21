@@ -336,10 +336,17 @@ async fn gateway_provider_reads_session_over_real_daemon() {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let answers: Value = serde_json::from_slice(&std::fs::read(&answers).unwrap()).unwrap();
+    let wrapped: Value = serde_json::from_slice(&std::fs::read(&answers).unwrap()).unwrap();
+    // Every role reply body is exactly `{"result": <answer>}`; check the envelope
+    // before reading the answers inside it.
+    let mut answers = serde_json::Map::new();
+    for (method, body) in wrapped.as_object().unwrap() {
+        let keys: Vec<&String> = body.as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["result"], "{method} is not wrapped once: {body}");
+        answers.insert(method.clone(), body["result"].clone());
+    }
     cortexkit_role_llm_runner::describe::check_describe(&answers["role.describe"]).unwrap();
     let page = &answers["session.read"];
-    assert!(page.get("result").is_none());
     assert_eq!(page["messages"].as_array().unwrap().len(), 1);
     assert_eq!(
         page["messages"][0]["message"]["content"],

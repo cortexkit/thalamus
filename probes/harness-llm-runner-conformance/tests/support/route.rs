@@ -87,6 +87,21 @@ pub async fn rpc(
         ty => Err(failure(format!("unexpected RPC frame {ty:?}"))),
     }
 }
+/// The answer inside an llm-runner role RESPONSE body, which must be exactly
+/// `{"result": <answer>}`. The kit checks typed answers, so the envelope is removed
+/// here, and any other body shape (a bare answer, extra members) fails the call by
+/// name rather than reaching the kit. Refusals are ERROR frames and never get here.
+fn role_answer(method: &str, body: Value) -> Result<Value, RouteFailure> {
+    match body {
+        Value::Object(mut members) if members.len() == 1 && members.contains_key("result") => {
+            Ok(members.remove("result").unwrap())
+        }
+        other => Err(failure(format!(
+            "{method} reply is not exactly {{\"result\": <answer>}}: {other}"
+        ))),
+    }
+}
+
 pub struct Route {
     pub stream: Mutex<TcpStream>,
     pub channel: u16,
@@ -130,14 +145,18 @@ impl Route {
 #[async_trait::async_trait]
 impl RunnerRoute for Route {
     async fn request(&self, method: &str, params: Value) -> Result<Reply, RouteFailure> {
-        rpc(
+        let reply = rpc(
             &mut *self.stream.lock().await,
             self.channel,
             self.epoch,
             1000,
             json!({"method":method,"params":params}),
         )
-        .await
+        .await?;
+        match reply {
+            Reply::Response(body) => Ok(Reply::Response(role_answer(method, body)?)),
+            refusal => Ok(refusal),
+        }
     }
     async fn subscribe(&self, params: Value) -> Result<SubscribeOutcome, RouteFailure> {
         let mut stream = self.stream.lock().await;

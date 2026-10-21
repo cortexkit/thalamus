@@ -51,6 +51,18 @@ pub(crate) fn bind(
     }
 }
 
+/// The RESPONSE body of an llm-runner role reply: exactly `{"result": <answer>}`,
+/// the answer's encoded bytes kept as they are inside the one envelope. Refusals are
+/// ERROR frames carrying the refusal object and never pass through here. When
+/// llm-runner 0.4.1 publishes, this becomes `cortexkit_role_llm_runner::wire::reply_body`.
+pub(crate) fn reply_body(answer: Vec<u8>) -> Vec<u8> {
+    let mut body = Vec::with_capacity(answer.len() + 11);
+    body.extend_from_slice(br#"{"result":"#);
+    body.extend_from_slice(&answer);
+    body.push(b'}');
+    body
+}
+
 pub(crate) fn handle(
     binding: &Binding,
     runner: Option<&RunnerRead>,
@@ -62,7 +74,7 @@ pub(crate) fn handle(
             .dispatch(binding, &frame.body)
     });
     let (ty, body) = match result {
-        Ok(body) => (FrameType::Response, body),
+        Ok(answer) => (FrameType::Response, reply_body(answer)),
         Err(error) => (
             FrameType::Error,
             serde_json::to_vec(&error).map_err(crate::ModuleError::Json)?,

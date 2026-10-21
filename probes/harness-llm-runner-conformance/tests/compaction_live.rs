@@ -103,10 +103,11 @@ impl Report {
     }
 }
 
-/// A role op's answer: the response's `result` (or the whole body), or the refusal.
+/// A role op's answer (the route has already removed the reply's `result`
+/// envelope), or a refusal or route failure.
 async fn call(route: &route::Route, method: &str, params: Value) -> Result<Value, Value> {
     match route.request(method, params).await {
-        Ok(Reply::Response(value)) => Ok(value.get("result").cloned().unwrap_or(value)),
+        Ok(Reply::Response(value)) => Ok(value),
         Ok(Reply::Error(error)) => Err(serde_json::to_value(error).unwrap()),
         Err(failure) => Err(json!({"route_failure": failure.message})),
     }

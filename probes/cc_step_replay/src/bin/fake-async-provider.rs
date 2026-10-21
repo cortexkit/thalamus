@@ -172,7 +172,16 @@ async fn runner_call(
         )
         .await
     {
-        Ok(bytes) => serde_json::from_slice::<Value>(&bytes).unwrap(),
+        // An llm-runner role reply body is exactly `{"result": <answer>}`. Hand back
+        // the answer, and report any other shape as an error rather than a reply.
+        Ok(bytes) => match serde_json::from_slice::<Value>(&bytes).unwrap() {
+            Value::Object(mut body) if body.len() == 1 && body.contains_key("result") => {
+                body.remove("result").unwrap()
+            }
+            other => {
+                json!({"error":format!("{method} reply is not exactly {{\"result\": <answer>}}: {other}")})
+            }
+        },
         Err(error) => json!({"error":error.to_string()}),
     }
 }

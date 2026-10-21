@@ -430,3 +430,70 @@ async fn admission_projects_only_owner_senders_and_provider_from_stored_records(
         .unwrap()
         .is_none());
 }
+
+/// Every llm-runner role reply leaves the module as exactly `{"result": <answer>}`.
+/// Each answer here is a real one from the runner, framed by the one function the
+/// wire loop uses for every role RESPONSE, so a bare or doubled envelope on any of
+/// these operations fails by name.
+#[tokio::test]
+async fn role_replies_leave_the_module_wrapped_in_one_result_member() {
+    let h = compaction_tests::hosted();
+    let owner = binding_as("broca");
+    let answer = |method: &'static str, params: Value| {
+        let body = json!({"method": method, "params": params}).to_string();
+        let runner = h.f.runner.clone();
+        let owner = owner.clone();
+        async move {
+            let text = runner
+                .dispatch(&owner, body.as_bytes())
+                .await
+                .unwrap_or_else(|refusal| panic!("{method} refused: {refusal:?}"));
+            (method, text)
+        }
+    };
+    let mut first = send("hello there", "first");
+    first["plan"] = compaction_tests::plan();
+    let sent = answer("session.send", first).await;
+    let run_id = serde_json::from_str::<Value>(&sent.1).unwrap()["run_id"].clone();
+    h.f.host
+        .answer(&h.f.host.only(), "general kenobi", Some("call_1"));
+    let page = h.f.call(&owner, "session.read", json!({})).await.unwrap();
+    let tag = page["messages"][0]["tags"][0]["tag"].clone();
+    let answers = vec![
+        sent,
+        answer("role.describe", json!({})).await,
+        answer("session.read", json!({})).await,
+        answer("session.head", json!({})).await,
+        answer("session.resolve", json!({"tag": tag})).await,
+        answer("run.status", json!({"run_id": run_id})).await,
+    ];
+    let request = subc_protocol::Frame::build(
+        subc_protocol::FrameType::Request,
+        subc_protocol::Flags::new(false, subc_protocol::Priority::Passive, false),
+        7,
+        1,
+        99,
+        b"{}".to_vec(),
+    )
+    .unwrap();
+    for (method, text) in answers {
+        let frame = crate::wire::runner_reply(&request, &text).unwrap();
+        assert_eq!(
+            frame.header.ty,
+            subc_protocol::FrameType::Response,
+            "{method}"
+        );
+        let body: Value = serde_json::from_slice(&frame.body).unwrap();
+        let keys: Vec<&String> = body
+            .as_object()
+            .unwrap_or_else(|| panic!("{method}: {body}"))
+            .keys()
+            .collect();
+        assert_eq!(keys, ["result"], "{method} is not wrapped once: {body}");
+        assert_eq!(
+            body["result"],
+            serde_json::from_str::<Value>(&text).unwrap(),
+            "{method}"
+        );
+    }
+}

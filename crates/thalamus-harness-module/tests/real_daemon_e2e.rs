@@ -273,8 +273,18 @@ async fn real_daemon_handshake_role_describe_and_clean_eof() {
         json!({"method":"role.describe","params":{}}),
     )
     .await;
-    // The llm-runner surface answers on the module's own management route.
-    assert_eq!(result["extensions"], json!(["harness.delete"]), "{result}");
+    // The llm-runner surface answers on the module's own management route, its
+    // reply body exactly `{"result": <answer>}`.
+    assert_eq!(
+        result.as_object().map(|body| body.len()),
+        Some(1),
+        "{result}"
+    );
+    assert_eq!(
+        result["result"]["extensions"],
+        json!(["harness.delete"]),
+        "{result}"
+    );
     daemon.child.kill().unwrap();
     daemon.child.wait().unwrap();
     wait_for_file(&exit_file).await;

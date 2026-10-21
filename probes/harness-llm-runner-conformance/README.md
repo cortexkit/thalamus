@@ -39,8 +39,10 @@ the runner must refuse) and `conformance-sender` (the module a plan names in
 `senders`, for the delivery-order cases). `route.open` asks the daemon for the
 management route bound to
 `(opencode, private project root, kit session name)`. The daemon stamps its
-principal and scope. `RunnerRoute` returns the actual RESPONSE or ERROR body;
-it **does not unwrap `result`, repair schemas or call `Runner::dispatch`**.
+principal and scope. `RunnerRoute` returns the actual ERROR body, and the answer
+inside a RESPONSE body, which must be exactly `{"result": <answer>}`: any other
+shape fails the call by name. It **does not repair schemas or call
+`Runner::dispatch`**.
 Subscriptions collect actual STREAM_DATA until a 500 ms quiet window, then send
 CANCEL. Only warming/unavailable route-open failures are retried.
 

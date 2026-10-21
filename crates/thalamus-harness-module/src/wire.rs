@@ -861,7 +861,7 @@ async fn serve_with_participant<R: AsyncRead + Unpin>(
                         runner_jobs.spawn(async move {
                             let response = match runner.dispatch(&runner_binding, &frame.body).await
                             {
-                                Ok(text) => runner_reply(&frame, &method, &text),
+                                Ok(text) => runner_reply(&frame, &text),
                                 Err(refusal) => refusal_frame(&frame, &refusal),
                             };
                             if let Ok(frame) = response {
@@ -938,17 +938,22 @@ fn reply_text(request: &Frame, ty: FrameType, text: &str) -> Result<Frame, Error
     )?)
 }
 
-fn runner_reply(request: &Frame, method: &str, text: &str) -> Result<Frame, Error> {
-    if method == crate::runner::DELETE_EXTENSION {
-        // The extension keeps the older harness management envelope; role ops do not.
-        reply_text(
-            request,
-            FrameType::Response,
-            &format!("{{\"result\":{text}}}"),
-        )
-    } else {
-        reply_text(request, FrameType::Response, text)
-    }
+/// The RESPONSE frame of every llm-runner role reply, and of the `harness.delete`
+/// extension, which shares the envelope: the body is exactly `{"result": <answer>}`,
+/// the answer's text kept as it is inside the one member. Refusals are ERROR frames
+/// carrying the refusal object (`refusal_frame`), and `session.subscribe` events are
+/// bare STREAM_DATA frames (`stream_frame`); neither passes through here. When
+/// llm-runner 0.4.1 publishes, this envelope becomes
+/// `cortexkit_role_llm_runner::wire::reply_body`.
+pub(crate) fn runner_reply(request: &Frame, text: &str) -> Result<Frame, Error> {
+    let body = format!("{{\"result\":{text}}}");
+    reply_text(request, FrameType::Response, &body)
+}
+
+/// One `session.subscribe` event as a STREAM_DATA frame: the event object itself,
+/// never the `result` envelope role replies carry.
+fn stream_frame(request: &Frame, event: serde_json::Value) -> Result<Frame, Error> {
+    reply(request, FrameType::StreamData, event)
 }
 
 fn refusal_frame(request: &Frame, refusal: &crate::runner::Refusal) -> Result<Frame, Error> {
@@ -991,7 +996,7 @@ async fn subscribe_stream(
             }
         };
         for event in events {
-            let Ok(data) = reply(&frame, FrameType::StreamData, event) else {
+            let Ok(data) = stream_frame(&frame, event) else {
                 return;
             };
             if send(&egress, data).await.is_err() {
@@ -1064,39 +1069,38 @@ mod runner_wire_tests {
     use super::*;
     use serde_json::json;
 
+    /// The member names of a RESPONSE body, which must be a JSON object.
+    fn keys(frame: &Frame) -> Vec<String> {
+        serde_json::from_slice::<serde_json::Value>(&frame.body)
+            .unwrap()
+            .as_object()
+            .expect("a role reply body is an object")
+            .keys()
+            .cloned()
+            .collect()
+    }
+
     #[test]
-    fn role_replies_are_bare_and_harness_extension_keeps_its_envelope() {
+    fn role_replies_and_the_harness_extension_share_one_result_envelope() {
         let request = Frame::build(FrameType::Request, flags(), 7, 1, 99, b"{}".to_vec()).unwrap();
         let describe = crate::runner::describe();
-        let frame = runner_reply(
-            &request,
-            cortexkit_role_llm_runner::ops::ROLE_DESCRIBE,
-            &describe.to_string(),
-        )
-        .unwrap();
+        let frame = runner_reply(&request, &describe.to_string()).unwrap();
+        assert_eq!(keys(&frame), ["result"]);
+        let body: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();
         let decoded: cortexkit_role_llm_runner::describe::RoleDescribe =
-            serde_json::from_slice(&frame.body)
-                .expect("the top-level role answer must contain majors");
+            serde_json::from_value(body["result"].clone())
+                .expect("the answer inside the envelope must contain majors");
         assert_eq!(
             decoded.majors[0].version,
             cortexkit_role_llm_runner::PROVIDES
         );
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&frame.body).unwrap(),
-            describe
-        );
-        for method in crate::runner::OPS
-            .iter()
-            .filter(|m| **m != cortexkit_role_llm_runner::ops::SESSION_SUBSCRIBE)
-        {
-            for text in ["{\"state\":\"active\"}", "\"ack\"", "{\"messages\":[]}"] {
-                let response = runner_reply(&request, method, text).unwrap();
-                assert_eq!(response.header.ty, FrameType::Response);
-                assert_eq!(response.body, text.as_bytes(), "{method}");
-            }
+        assert_eq!(body["result"], describe);
+        for text in ["{\"state\":\"active\"}", "\"ack\"", "{\"messages\":[]}"] {
+            let response = runner_reply(&request, text).unwrap();
+            assert_eq!(response.header.ty, FrameType::Response);
+            assert_eq!(response.body, format!("{{\"result\":{text}}}").as_bytes());
         }
-        let extension =
-            runner_reply(&request, crate::runner::DELETE_EXTENSION, "{\"ok\":true}").unwrap();
+        let extension = runner_reply(&request, "{\"ok\":true}").unwrap();
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&extension.body).unwrap(),
             json!({"result":{"ok":true}})
@@ -1107,6 +1111,18 @@ mod runner_wire_tests {
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&error.body).unwrap(),
             json!({"code":"invalid_params","message":refusal.message,"detail":{"field":"delivery"}})
+        );
+    }
+
+    #[test]
+    fn subscribe_stream_frames_carry_the_bare_event() {
+        let request = Frame::build(FrameType::Request, flags(), 7, 1, 99, b"{}".to_vec()).unwrap();
+        let event = json!({"kind":"run_started","seq":3,"run_id":"r1"});
+        let frame = stream_frame(&request, event.clone()).unwrap();
+        assert_eq!(frame.header.ty, FrameType::StreamData);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&frame.body).unwrap(),
+            event
         );
     }
 }
