@@ -12310,7 +12310,7 @@ select = "expected"
 
 [[control]]
 id = "harness-runner-uncompacted-model-step-capture"
-guards = "Plain and tag-only managed steps without a compaction provider create attributed canonical input observations."
+guards = "Model steps of sessions without a compaction provider are captured with their exact model input and message attribution, so the conformance kit can check what the model saw."
 file = "crates/thalamus-harness-module/src/compaction/model_capture.rs"
 old = "if let Some(entries) = model_entries(entries, plan, initial) {"
 new = "if let Some(entries) = model_entries(entries, plan, initial).filter(|_| false) { // NON-VACUITY BREAK"

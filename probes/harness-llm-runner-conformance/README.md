@@ -9,9 +9,10 @@ contract matches the production workspace's 0.3.10 pin.
 The module is consumed by path with its opt-in `test-support` and
 `runner-crash-hooks` features. The binary uses the module's actual `src/main.rs`,
 not a replacement wire server. The kit and runner contract are pinned exactly
-(`=0.8.11`, `=0.3.10`; the kit requires a matching llm-runner 0.3.x). Keeping this
-probe outside the root workspace isolates the kit's SUBC 0.32 dependencies from
-production's 0.31 graph.
+(`=0.8.11`, `=0.3.10`; the kit requires a matching llm-runner 0.3.x). The kit links
+SUBC's 0.32 wire crates (subc-protocol 0.32), while the production workspace still
+links 0.31, so this probe lives outside the root workspace to keep the two versions
+apart.
 
 The `inventory` example prints all published cases with their requirements,
 read from the kit's own `CASES`:
