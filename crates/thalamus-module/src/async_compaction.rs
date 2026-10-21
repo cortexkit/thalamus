@@ -12,8 +12,8 @@ pub mod provider;
 mod session;
 
 pub use session::{
-    Binding, Error, Guidance, Provider, RecoveryFloors, Session, SetupRefusal, MIGRATIONS,
-    NAMESPACE,
+    Binding, Error, Guidance, Provider, RecoveryFloors, Session, SetupFailure, SetupRefusal,
+    MIGRATIONS, NAMESPACE,
 };
 pub use thalamus_runner_core::compaction::contract;
 

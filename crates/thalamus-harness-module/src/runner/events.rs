@@ -1374,13 +1374,13 @@ impl Runner {
     /// while a run has not ended. `None` while it has not expired.
     pub(super) fn expiry(&self, session_ref: &str, session: &SessionRecord) -> Option<u64> {
         let seconds = session.retention?;
-        let runs: Vec<RunRecord> = self.store.read(session_ref, |tx| tx.runs()).ok()?;
+        let runs: Vec<RunRecord> = self.store.snapshot(session_ref, |tx| tx.runs()).ok()?;
         if runs.iter().any(|r| {
             r.lineage == session.lineage && matches!(r.state.as_str(), "pending" | "active")
         }) {
             return None;
         }
-        let sends: Vec<SendRecord> = self.store.read(session_ref, |tx| tx.sends()).ok()?;
+        let sends: Vec<SendRecord> = self.store.snapshot(session_ref, |tx| tx.sends()).ok()?;
         if sends.iter().any(|s| {
             s.lineage == session.lineage
                 && s.state == SendState::Accepted
@@ -1413,7 +1413,7 @@ impl Runner {
         // A pre-upgrade tombstone may not yet have a resumable cleanup receipt.
         let starting = !self
             .store
-            .read(session_ref, |tx| tx.cleanup_started(&session.lineage))?;
+            .snapshot(session_ref, |tx| tx.cleanup_started(&session.lineage))?;
         if starting {
             let host_deleted = self
                 .store
@@ -1433,6 +1433,7 @@ impl Runner {
             session.baseline.items.clear();
             session.baseline.absent_items.clear();
             session.baseline.tool_names.clear();
+            session.baseline.user_commands.clear();
             session.baseline.effective = None;
             session.baseline.pending = None;
             session.baseline.rungs = None;
@@ -1506,9 +1507,12 @@ impl Runner {
             if self.recovery_ready(&session_ref).is_err() {
                 continue;
             }
+            if let Err(error) = self.poll_user_commands(&session_ref, &session).await {
+                tracing::warn!(target: "runner", ?error, "user command status pull will retry");
+            }
             let outstanding = self
                 .store
-                .read(&session_ref, |tx| {
+                .snapshot(&session_ref, |tx| {
                     let runs: Vec<RunRecord> = tx.runs()?;
                     let sends: Vec<SendRecord> = tx.sends()?;
                     Ok(runs

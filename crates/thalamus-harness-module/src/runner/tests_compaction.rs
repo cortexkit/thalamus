@@ -17,6 +17,10 @@ use crate::compaction::{
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use thalamus_runner_core::compaction::notice::message_digest;
 
+#[cfg(feature = "runner-crash-hooks")]
+#[path = "tests_model_capture.rs"]
+mod model_capture_tests;
+
 /// A compaction provider written to the 0.3.1 contract's wire shapes, scripted per test.
 /// (This whole file is test code; the attribute tells the shipped-slot audit so.)
 #[cfg(test)]
@@ -518,6 +522,35 @@ async fn setup_refusal_and_outage_end_the_run_by_code_and_the_next_send_retries(
         assert_ne!(retry["state"], "error");
         assert_eq!(h.f.host.session(|s| s.rows.len()), 1);
     }
+}
+
+#[tokio::test]
+async fn setup_identity_mismatch_ends_run_error_without_automatic_retry() {
+    let h = hosted();
+    *h.mc.setup.lock().unwrap() = Some(
+        json!({"answer":"refuse","code":"setup_identity_mismatch","reason":"session route does not match Setup"}),
+    );
+    let mut params = send("never sent", "identity-mismatch");
+    params["plan"] = plan();
+    let reply = h.f.call(&owner(), ops::SESSION_SEND, params).await.unwrap();
+    for _ in 0..3 {
+        h.f.runner.sweep().await;
+        let status =
+            h.f.call(&owner(), ops::RUN_STATUS, json!({"run_id":reply["run_id"]}))
+                .await
+                .unwrap();
+        assert_eq!(status["state"], "error");
+        let code: crate::compaction::contract::errors::RefuseCode =
+            serde_json::from_value(status["error"]["provider_code"].clone()).unwrap();
+        assert!(code.is_setup_identity_mismatch());
+        assert!(!code.retryable());
+        assert_eq!(
+            setup_calls(&h).len(),
+            1,
+            "a structural Setup refusal was retried"
+        );
+    }
+    assert!(h.f.host.session(|session| session.rows.is_empty()));
 }
 
 #[tokio::test]

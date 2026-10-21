@@ -12128,6 +12128,201 @@ expect_red = ["runner::tests::entry_authority::admission_does_not_materialize_en
 expect_message = "admission materialized transcript bodies"
 
 [[control]]
+id = "harness-runner-user-command-interactive"
+guards = "Non-person sessions refuse even declared commands with no_person."
+file = "crates/thalamus-harness-module/src/runner/user_commands.rs"
+old = "if !interactive {"
+new = "if false && !interactive { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-module/src/runner/tests_user_commands.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::user_commands::user_commands_interactive_refusal"]
+select = "expected"
+
+[[control]]
+id = "harness-runner-user-command-read-isolation"
+guards = "Person-only replies must never be exposed by session.read."
+file = "crates/thalamus-harness-module/src/runner/read.rs"
+old = "let head = self.store.last_cursor(&session_ref)?;"
+new = '''let head = self.store.last_cursor(&session_ref)?;
+        let commands: Vec<serde_json::Value> = self.store.read(&session_ref, |tx| tx.user_commands())?;
+        if !commands.is_empty() { // NON-VACUITY BREAK
+            return Ok(json!({"messages":commands}).to_string());
+        }'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_user_commands.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::user_commands::user_commands_replies_never_reach_session_read"]
+select = "expected"
+
+[[control]]
+id = "harness-runner-user-command-collision"
+guards = "Different plan providers cannot declare the same person-only command name."
+file = "crates/thalamus-harness-module/src/runner/plan.rs"
+old = "command_providers.iter().find(|(_, p)| p.len() > 1)"
+new = "command_providers.iter().find(|(_, p)| p.len() > usize::MAX) /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/runner/tests_user_commands.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::user_commands::user_commands_collision_refusal"]
+select = "expected"
+
+[[control]]
+id = "harness-runner-user-command-invoke-admission"
+guards = "Command invocation rejects non-owners before operation-specific decoding."
+file = "crates/thalamus-harness-module/src/runner/compaction.rs"
+old = "if method == ops::ROLE_DESCRIBE {"
+new = "if matches!(method, ops::ROLE_DESCRIBE | ops::SESSION_USER_COMMAND) { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-module/src/runner/tests_user_commands.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::user_commands::user_commands_admission_owner_only"]
+select = "expected"
+
+[[control]]
+id = "harness-runner-user-command-status-admission"
+guards = "Command status rejects non-owners before operation-specific decoding."
+file = "crates/thalamus-harness-module/src/runner/compaction.rs"
+old = "if method == ops::ROLE_DESCRIBE {"
+new = "if matches!(method, ops::ROLE_DESCRIBE | ops::SESSION_USER_COMMAND_STATUS) { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-module/src/runner/tests_user_commands.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::user_commands::user_commands_admission_owner_only"]
+select = "expected"
+
+[[control]]
+id = "harness-runner-user-command-invoke-lock-liveness"
+guards = "An invocation awaiting its module cannot hold the conversation's model-step lock."
+file = "crates/thalamus-harness-module/src/runner/user_commands.rs"
+old = "let answer = self.command_reply(&opened, body).await;"
+new = '''let _io_lock = self.lock(session_ref).await; // NON-VACUITY BREAK
+                let answer = self.command_reply(&opened, body).await;'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_user_command_liveness.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::user_commands::liveness::user_command_invoke_releases_model_step_lock_and_duplicates_wait"]
+select = "expected"
+
+[[control]]
+id = "harness-runner-user-command-pull-lock-liveness"
+guards = "A late-result pull cannot hold the conversation's model-step lock."
+file = "crates/thalamus-harness-module/src/runner/user_commands.rs"
+old = '''        let body = json!({"name":"late_results","arguments":{"since":record.cursor,"limit":100}});
+        let answer = self.command_request(&route, &record.provider, body).await;'''
+new = '''        let body = json!({"name":"late_results","arguments":{"since":record.cursor,"limit":100}});
+        let _io_lock = self.lock(session_ref).await; // NON-VACUITY BREAK
+        let answer = self.command_request(&route, &record.provider, body).await;'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_user_command_liveness.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::user_commands::liveness::user_command_pull_releases_model_step_lock_and_sweep_other_sessions"]
+select = "expected"
+
+[[control]]
+id = "harness-runner-user-command-idle-write-cost"
+guards = "Idle sessions and unchanged pulls do not open write transactions on each sweep tick."
+file = "crates/thalamus-harness-module/src/runner/user_commands.rs"
+old = "    fn expire_commands_if_needed(&self, session_ref: &str) -> Result<(), Refusal> {"
+new = '''    fn expire_commands_if_needed(&self, session_ref: &str) -> Result<(), Refusal> {
+        self.store.write(session_ref, |_tx| Ok(()))?; // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_user_command_liveness.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::user_commands::liveness::user_command_idle_sweeps_and_unchanged_pulls_make_no_write_transactions"]
+select = "expected"
+
+[[control]]
+id = "cc-step-setup-identity-mismatch-http-terminal"
+guards = "The explicit setup_identity_mismatch role refusal is HTTP 400, not a retryable overloaded response."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = ".is_some_and(|code| code.is_setup_identity_mismatch())"
+new = ".is_some_and(|code| code.is_setup_identity_mismatch() && false) /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["cc_step_lane::tests::setup_identity_mismatch_is_http_terminal_and_never_retries"]
+select = "expected"
+
+[[control]]
+id = "harness-runner-user-command-policy-marker-required"
+guards = "A missing person-only policy marker cannot silently authorize an invocation, even after recovery."
+file = "crates/thalamus-harness-module/src/runner/store/user_commands.rs"
+old = "record.as_deref().map(decode).transpose()"
+new = "record.as_deref().map(decode).transpose().map(|policy| Some(policy.unwrap_or(true))) /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/runner/tests_user_command_policy.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::user_commands::policy::user_command_missing_policy_refuses_before_and_after_recovery_without_writing_invocations"]
+select = "expected"
+
+[[control]]
+id = "harness-runner-describe-doc-groups"
+guards = "The documented capability groups match the runner's actual role.describe, including user_commands."
+file = "docs/harness-llm-runner.md"
+old = "`tags`, `compaction`, `user_commands` |"
+new = "`tags`, `compaction` | <!-- NON-VACUITY BREAK -->"
+test_file = "crates/thalamus-harness-module/tests/llm_runner_vectors.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--test llm_runner_vectors"
+expect_red = ["role_describe_documentation_lists_actual_ops_and_groups"]
+select = "expected"
+
+[[control]]
+id = "harness-runner-user-command-reservation-stops-repeat"
+guards = "A durable reservation whose reply was lost must stop a repeat from forwarding the same call_key again."
+file = "crates/thalamus-harness-module/src/runner/user_commands.rs"
+old = "return record.answer();"
+new = '''let replay_route = CommandRoute::from(session.as_ref().ok_or_else(|| Refusal::transient("session missing"))?);
+            let replay_body = json!({"name":"user_command.invoke","call_key":record.call_key,"invocation_id":invocation_id,"arguments":{"command":command,"input":input}});
+            let _ = self.command_request(&replay_route,&record.provider,replay_body).await; // NON-VACUITY BREAK
+            return record.answer();'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_user_commands.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::user_commands::user_commands_unanswered_reservations_replay_unknown_after_timeout_or_crash"]
+select = "expected"
+
+[[control]]
+id = "harness-runner-user-command-unknown-is-not-failed"
+guards = "A forwarded command with a lost reply reports terminal outcome_unknown, not a false failure."
+file = "crates/thalamus-harness-module/src/runner/user_commands.rs"
+old = "UserCommandReply::new(OUTCOME_UNKNOWN, text)"
+new = "UserCommandReply::new(\"failed\", text) /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/runner/tests_user_commands.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::user_commands::user_commands_unanswered_reservations_replay_unknown_after_timeout_or_crash"]
+select = "expected"
+
+[[control]]
+id = "harness-runner-uncompacted-model-step-capture"
+guards = "Plain and tag-only managed steps without a compaction provider create attributed canonical input observations."
+file = "crates/thalamus-harness-module/src/compaction/model_capture.rs"
+old = "if let Some(entries) = model_entries(entries, plan, initial) {"
+new = "if let Some(entries) = model_entries(entries, plan, initial).filter(|_| false) { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-module/src/runner/tests_model_capture.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+features = ["runner-crash-hooks"]
+expect_red = ["runner::tests::compaction_tests::model_capture_tests::non_compaction_plain_and_tag_only_steps_are_captured"]
+select = "expected"
+
+[[control]]
 id = "oc1-turn-system-undeclared-refused"
 guards = "OpenCode excludes turn_system from declared list modes and refuses a list containing only it without writes."
 file = "crates/thalamus-harness-module/src/runner.rs"

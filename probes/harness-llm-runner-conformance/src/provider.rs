@@ -33,7 +33,7 @@ async fn tool(arguments: Value) -> Result<Value, Box<dyn std::error::Error + Sen
 
 /// The scripted compaction provider's answer to one request on its route, or `None`
 /// when the call must fail without an answer.
-async fn compaction(body: &Value) -> Option<Value> {
+async fn compaction(body: &Value, route_identity: &Value) -> Option<Value> {
     match body["method"].as_str()? {
         "role.describe" => Some(json!({
             "majors": [{"version": "compaction-provider/v1",
@@ -41,7 +41,12 @@ async fn compaction(body: &Value) -> Option<Value> {
             "implementation_version": "conformance-scripted",
             "capabilities": []
         })),
-        "compaction.setup" => match post("/compaction/setup", &body["params"]).await {
+        "compaction.setup" => match post(
+            "/compaction/setup",
+            &json!({"setup":body["params"], "route_identity":route_identity}),
+        )
+        .await
+        {
             Ok((true, answer)) => Some(answer),
             _ => None,
         },
@@ -96,7 +101,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Every module but the two providers is a scope owner.
     let owner = !matches!(id.as_str(), "conformance-tools" | "conformance-compaction");
     if owner {
-        let sync = json!({"op":"scope.sync","generation":1,"scopes":[{"ref":"conformance","scope_epoch":1,"kind":"head","carriers":[{"principal":{"kind":"reserved","module_id":"thalamus-harness"},"targets":["conformance-tools"]}]}]});
+        let sync = json!({"op":"scope.sync","generation":1,"scopes":[{"ref":"conformance","scope_epoch":1,"kind":"head","carriers":[{"principal":{"kind":"reserved","module_id":"thalamus-harness"},"targets":["conformance-tools","conformance-compaction"]}]}]});
         write_frame(
             &mut stream,
             &Frame::build(
@@ -112,6 +117,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
     let (mut reader, writer) = stream.into_split();
     let writer = std::sync::Arc::new(tokio::sync::Mutex::new(writer));
+    let mut bindings = std::collections::BTreeMap::new();
     while let Some(request) = read_frame(&mut reader).await? {
         if request.header.ty == FrameType::Response && request.header.corr == 2 && owner {
             let response: Value = serde_json::from_slice(&request.body)?;
@@ -151,9 +157,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
         let writer = writer.clone();
         let id = id.clone();
+        let body: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
+        if body["op"] == "route.bind" {
+            if let (Some(channel), Some(epoch)) =
+                (body["route_channel"].as_u64(), body["epoch"].as_u64())
+            {
+                bindings.insert((channel, epoch), body["identity"].clone());
+            }
+        }
+        let route_identity = bindings
+            .get(&(request.header.channel as u64, request.header.epoch as u64))
+            .cloned()
+            .unwrap_or(Value::Null);
         // A held tool call must not block route binds, health checks or sibling calls.
         tokio::spawn(async move {
-            let body: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
             let mut ty = if request.header.ty == FrameType::Ping {
                 FrameType::Pong
             } else {
@@ -163,7 +180,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 json!(null)
             } else if body.get("method").is_some() && id == "conformance-compaction" {
                 // A call the script makes unavailable fails without an answer.
-                match compaction(&body).await {
+                match compaction(&body, &route_identity).await {
                     Some(answer) => answer,
                     None => {
                         ty = FrameType::Error;
@@ -174,8 +191,49 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 json!({"op":"route.bind"})
             } else if body["op"] == "health.check" {
                 json!({"status":"ok","reason":null,"metrics":{}})
+            } else if matches!(
+                body["name"].as_str(),
+                Some("user_command.invoke" | "late_results")
+            ) {
+                let path = if body["name"] == "user_command.invoke" {
+                    "/user-command/invoke"
+                } else {
+                    "/user-command/late"
+                };
+                match post(
+                    path,
+                    &json!({"session":route_identity["session"],"module":id,"request":body}),
+                )
+                .await
+                {
+                    Ok((true, answer)) => answer,
+                    _ => {
+                        ty = FrameType::Error;
+                        json!({"code":"invalid_request","message":"scripted command fixture unavailable"})
+                    }
+                }
             } else if body["name"] == "tool.catalog" {
                 let mut catalog = json!({"generation":"conformance-v1","catalog_digest":"conformance-v1","tools":[{"name":"conformance_echo","description":"Return the scripted conformance result","input_schema":{"type":"object","properties":{},"additionalProperties":true},"schema_digest":"a".repeat(64),"semantics":1,"capabilities":[]}]});
+                if id != "conformance-tools" {
+                    catalog["tools"] = json!([]);
+                }
+                if let Some(session) = body["arguments"]["params"].get("user_command_fixture") {
+                    match post(
+                        "/user-command/catalog",
+                        &json!({"session":session,"module":id}),
+                    )
+                    .await
+                    {
+                        Ok((true, commands)) => {
+                            catalog["user_commands"] = commands;
+                            catalog["capabilities"] = json!({"late_results":true});
+                        }
+                        _ => {
+                            ty = FrameType::Error;
+                            catalog = json!({"code":"invalid_request","message":"scripted command catalog unavailable"});
+                        }
+                    }
+                }
                 if let Some(composition) = body["arguments"].get("composition") {
                     catalog["composition_digest"] = json!(
                         cortexkit_role_tool_provider::catalog::composition_digest(composition)

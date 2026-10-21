@@ -15,7 +15,7 @@ impl Runner {
     ) -> Result<(), Error> {
         let pending = self
             .store
-            .read(session_ref, |tx| tx.cleanup_pending(&session.lineage))?;
+            .snapshot(session_ref, |tx| tx.cleanup_pending(&session.lineage))?;
         // Stop native writers before removing shared content. A failed stop leaves
         // all cleanup receipts pending; the watcher will try again.
         if pending[2] {

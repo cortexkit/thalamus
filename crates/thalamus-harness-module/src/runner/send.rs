@@ -619,6 +619,7 @@ impl Runner {
             .max(self.store.lineage_floor().saturating_add(1));
         let mut compaction_item = None;
         let mut render_tags = false;
+        let mut interactive = true;
         let limits = super::run_params::parse(&object)?;
         let (admitted, plan_identity) = match &plan {
             None => (None, None),
@@ -631,6 +632,7 @@ impl Runner {
                 let spec = plan::PlanSpec::decode(plan, self.compaction().is_some())?;
                 compaction_item = spec.compaction.clone();
                 render_tags = spec.render_tags;
+                interactive = spec.interactive;
                 let scope = scope.as_ref().ok_or_else(|| {
                     Refusal::new(
                         errors::INVALID_PARAMS,
@@ -790,6 +792,7 @@ impl Runner {
             true,
             ordered,
             super::directives::requested(&object)?,
+            Some(interactive),
         )
         .await
     }
@@ -863,6 +866,7 @@ impl Runner {
             false,
             ordered,
             super::directives::requested(&object)?,
+            None,
         )
         .await
     }
@@ -882,7 +886,11 @@ impl Runner {
         first: bool,
         ordered: Option<delivery::OrderedSend>,
         directives: Option<Vec<cortexkit_role_llm_runner::directives::DirectiveName>>,
+        interactive: Option<bool>,
     ) -> Result<Value, Refusal> {
+        if first && interactive.is_none() {
+            return Err(super::user_commands::missing_policy());
+        }
         // The host can finish between owner requests. Refresh its receipts and terminal
         // rows before a legacy steer chooses whether to join or start another run.
         if !first {
@@ -1001,10 +1009,11 @@ impl Runner {
         let interrupting = interrupting && setup_failed.is_none();
         let now = self.now();
         self.store.write(session_ref, |tx| {
+            tx.put_session(&session, now)?;
             if first {
+                if let Some(interactive) = interactive { tx.reset_user_commands(interactive)?; }
                 tx.event(json!({"event": "admitted", "lineage_id": session.lineage}));
             }
-            tx.put_session(&session, now)?;
             if let Some(order) = &send.ordered {
                 let previous: Vec<SendRecord> = tx.sends()?;
                 for mut old in previous {
@@ -1131,6 +1140,7 @@ impl Runner {
         Ok(self.reply_for(&session, &send, run.as_ref()))
     }
 
+    // Future adopted-session admission must write its user-command interactive marker from the adopted plan in this transaction.
     pub(super) async fn adopt(&self, binding: &Binding, params: &Value) -> Result<Value, Refusal> {
         let request: AdoptRequest = decode_strict(params, &["send_id", "plan"])?;
         let session_ref = binding.session_ref()?;

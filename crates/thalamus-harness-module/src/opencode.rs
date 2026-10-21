@@ -143,6 +143,8 @@ type Slot = Arc<Mutex<Option<Live>>>;
 /// The lane name stored on every session record this manager writes, marking which
 /// host adapter owns it (OpenCode 1, through the module-launched host and its plugin).
 const LANE_NAME: &str = "v1";
+#[cfg(feature = "runner-crash-hooks")]
+mod command_capture;
 mod delete;
 mod open;
 pub struct Manager {
@@ -1057,6 +1059,9 @@ impl Manager {
             status.ended_reason = Some(reason);
             status
         } else {
+            #[cfg(feature = "runner-crash-hooks")]
+            command_capture::record(caller, live.host.0.endpoint(), live.project_root.as_deref())
+                .await;
             live.runner.status_snapshot(&live.session).await?
         };
         live.last_read_status = Some(status.clone());

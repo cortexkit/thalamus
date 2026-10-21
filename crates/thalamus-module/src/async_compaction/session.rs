@@ -54,6 +54,31 @@ impl From<cortexkit_store::StoreError> for Error {
     }
 }
 
+/// Keep a Setup refusal's wire code separate from its diagnostic text. The
+/// gateway must not infer a terminal structural refusal from a reason string or
+/// from another concurrent turn's last-refusal diagnostic.
+#[derive(Debug)]
+pub struct SetupFailure {
+    pub code: Option<contract::errors::RefuseCode>,
+    error: Error,
+}
+impl std::fmt::Display for SetupFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.error, f)
+    }
+}
+impl std::error::Error for SetupFailure {}
+impl From<Error> for SetupFailure {
+    fn from(error: Error) -> Self {
+        Self { code: None, error }
+    }
+}
+impl From<cortexkit_store::StoreError> for SetupFailure {
+    fn from(error: cortexkit_store::StoreError) -> Self {
+        Error::from(error).into()
+    }
+}
+
 #[async_trait]
 pub trait Provider: Send + Sync {
     async fn catalog(
@@ -500,7 +525,7 @@ impl Session {
         provider: &impl Provider,
         request: &SetupRequest,
         budget: Duration,
-    ) -> Result<SetupAnswer, Error> {
+    ) -> Result<SetupAnswer, SetupFailure> {
         let _setup = self.setup_lock.lock().await;
         *self
             .last_setup_refusal
@@ -523,7 +548,7 @@ impl Session {
             .and_then(serde_json::Value::as_str)
             != Some(super::SERIALIZER_PROFILE)
         {
-            return Err(Error("invalid_params: params.serializer_profile".into()));
+            return Err(Error("invalid_params: params.serializer_profile".into()).into());
         }
         let wire = tokio::time::timeout(budget, provider.setup(request, budget))
             .await
@@ -532,9 +557,7 @@ impl Session {
         let answer: SetupAnswer = serde_json::from_slice(&wire)
             .map_err(|_| Error("compaction_unavailable: invalid setup".into()))?;
         if answer.request_id() != request.request_id {
-            return Err(Error(
-                "compaction_unavailable: setup request mismatch".into(),
-            ));
+            return Err(Error("compaction_unavailable: setup request mismatch".into()).into());
         }
         let SetupAnswer::Ready {
             initial, ceiling, ..
@@ -556,7 +579,10 @@ impl Session {
                 code: code.as_str().to_string(),
                 provider_code: provider_code.clone(),
             });
-            return Err(Error(format!("{}: {reason}", code.as_str())));
+            return Err(SetupFailure {
+                code: Some(code.clone()),
+                error: Error(format!("{}: {reason}", code.as_str())),
+            });
         };
         super::check_setup_echo(&serde_json::from_slice(&wire).map_err(|e| Error(e.to_string()))?)?;
         initial.check().map_err(|e| Error(e.name().into()))?;
@@ -569,7 +595,7 @@ impl Session {
             .map_or(Some(0), |m| m.ordinal.checked_add(1))
             .ok_or_else(|| Error("setup coverage overflow".into()))?;
         if initial.range.to > end {
-            return Err(Error("setup range beyond admitted history".into()));
+            return Err(Error("setup range beyond admitted history".into()).into());
         }
         self.store.with_conn_fenced(|conn| {
             conn.execute(
@@ -580,6 +606,7 @@ impl Session {
         })?;
         self.recorded_setup()?
             .ok_or_else(|| Error("setup record missing".into()))
+            .map_err(Into::into)
     }
 
     pub fn recorded_setup(&self) -> Result<Option<SetupAnswer>, Error> {

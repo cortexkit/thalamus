@@ -230,10 +230,10 @@ fn role_describe_reply_is_pinned() {
             "majors": [{"version": "llm-runner/v1", "ops": [
                 "role.describe", "session.baseline", "session.send", "send.status", "session.read", "session.head",
                 "run.result", "run.status", "run.cancel", "session.retract", "session.subscribe", "run.tool_calls",
-                "session.resolve"
+                "session.resolve", "session.user_command", "session.user_command_status"
             ], "stability": "alpha"}],
             "implementation_version": env!("CARGO_PKG_VERSION"),
-            "capabilities": ["transcript_reads", "run_ops", "run_status", "run_cancel", "queue", "steer", "interrupt", "retract", "streaming", "plans", "retention", "delivery_order", "send_status", "run_tool_calls", "run_usage", "turn_directives", "interrupt_reason", "tags", "compaction"],
+            "capabilities": ["transcript_reads", "run_ops", "run_status", "run_cancel", "queue", "steer", "interrupt", "retract", "streaming", "plans", "retention", "delivery_order", "send_status", "run_tool_calls", "run_usage", "turn_directives", "interrupt_reason", "tags", "compaction", "user_commands"],
             "delivery_order_modes": ["tool_result", "steer", "idle_start"],
             "session_capabilities_from": "admission",
             "max_bytes": {"default": 1048576, "maximum": 3145728},
@@ -241,6 +241,55 @@ fn role_describe_reply_is_pinned() {
             "retention": {"max_seconds": 31536000, "delete_within_ms": 300000},
             "extensions": ["harness.delete"]
         })
+    );
+}
+
+#[test]
+fn role_describe_documentation_lists_actual_ops_and_groups() {
+    let documentation = include_str!("../../../docs/harness-llm-runner.md");
+    let row = |name: &str| -> Vec<String> {
+        let prefix = format!("| {name} |");
+        documentation
+            .lines()
+            .find(|line| line.starts_with(&prefix))
+            .expect("describe table row missing")
+            .split('|')
+            .nth(2)
+            .unwrap()
+            .split('`')
+            .enumerate()
+            .filter(|(index, _)| index % 2 == 1)
+            .map(|(_, name)| name.to_owned())
+            .collect()
+    };
+    let describe = hm::runner::describe();
+    let strings = |value: &Value| {
+        value
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|name| name.as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(row("ops"), strings(&describe["majors"][0]["ops"]));
+    let base = strings(&describe["capabilities"]);
+    assert_eq!(
+        row("base capabilities"),
+        base,
+        "documented capability groups differ from role.describe"
+    );
+    let limits = hm::runner::host::RunLimitSupport {
+        max_steps: true,
+        max_output_tokens: true,
+        no_tools: true,
+    };
+    let with_limits = hm::runner::describe_with(limits);
+    assert_eq!(
+        row("conditional capabilities"),
+        strings(&with_limits["capabilities"])
+            .into_iter()
+            .filter(|name| !base.contains(name))
+            .collect::<Vec<_>>()
     );
 }
 

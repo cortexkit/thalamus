@@ -76,6 +76,20 @@ fn session_ref_matches_the_published_runner_contract() {
 }
 
 #[test]
+fn setup_identity_mismatch_is_terminal_without_a_new_enum_variant() {
+    let answer: SetupAnswer = serde_json::from_value(serde_json::json!({"answer":"refuse","request_id":"setup-identity","code":"setup_identity_mismatch","reason":"route does not match Setup"})).unwrap();
+    assert_eq!(answer.retryable(), Some(false));
+    let SetupAnswer::Refuse { code, .. } = answer else {
+        panic!("expected a Setup refusal");
+    };
+    assert!(matches!(
+        &code,
+        super::contract::errors::RefuseCode::Unknown(_)
+    ));
+    assert!(code.is_setup_identity_mismatch());
+}
+
+#[test]
 fn notices_round_trip_with_independent_digests() {
     let file = file();
     let account = str_of(&file, "account");

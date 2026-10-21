@@ -18,9 +18,7 @@ use cortexkit_role_llm_runner::{
     baseline::{AbsentItem, Baseline, BaselineItem},
     errors,
 };
-use cortexkit_role_tool_provider::catalog::{
-    composition_digest, CatalogAnswer, CatalogRequest, SystemTextItem,
-};
+use cortexkit_role_tool_provider::catalog::{composition_digest, CatalogRequest, SystemTextItem};
 use serde_json::{json, Map, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -61,6 +59,7 @@ pub struct PlanSpec {
     /// Whether the session's tags are rendered to the model (`render_tags`), with or
     /// without a compaction provider. Frozen with the plan.
     pub render_tags: bool,
+    pub interactive: bool,
 }
 
 /// What a plan admits to: the joined system text, one module-named native-tool
@@ -233,11 +232,14 @@ impl PlanSpec {
             "composition_digest",
             "senders",
             "render_tags",
+            "interactive",
         ];
         if let Some(name) = plan.keys().find(|k| !MEMBERS.contains(&k.as_str())) {
             return Err(invalid(format!("plan.{name}")));
         }
         super::delivery::validate_senders(plan)?;
+        let interactive =
+            cortexkit_role_llm_runner::user_commands::check_interactive(plan).map_err(invalid)?;
         cortexkit_role_llm_runner::tags::check_plan(plan, super::GROUPS).map_err(invalid)?;
         let composition = plan
             .get("composition")
@@ -293,6 +295,7 @@ impl PlanSpec {
             identity: identity(plan)?,
             compaction,
             render_tags,
+            interactive,
         })
     }
 
@@ -372,6 +375,8 @@ pub async fn fetch(
     let mut absent = Vec::new();
     let mut differences = Vec::new();
     let mut offered: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut commands = Vec::new();
+    let mut command_providers: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for item in &plan.tool_items {
         if !modules.contains(&item.provider) {
             return Err(fetch_unavailable(&item.provider, "unknown_module", None));
@@ -379,9 +384,22 @@ pub async fn fetch(
         let request = CatalogRequest::new(item.params.clone())
             .with_preset(&item.preset)
             .with_composition(plan.composition.clone());
-        let answer: CatalogAnswer = get(item.provider.clone(), request)
+        let fetched = get(item.provider.clone(), request)
             .await
             .map_err(|(reason, code)| fetch_unavailable(&item.provider, reason, code.as_deref()))?;
+        for command in fetched.user_commands {
+            command_providers
+                .entry(command.name.clone())
+                .or_default()
+                .push(item.provider.clone());
+            commands.push(
+                cortexkit_role_llm_runner::user_commands::FrozenUserCommand {
+                    provider: item.provider.clone(),
+                    command,
+                },
+            );
+        }
+        let answer = fetched.catalog;
         if let Some(got) = &answer.composition_digest {
             if *got != plan.composition_digest {
                 differences.push(json!({"kind":"composition_digest","provider":item.provider,"expected":plan.composition_digest,"got":got}));
@@ -417,6 +435,13 @@ pub async fn fetch(
         items.push(BaselineItem::new(&item.provider, &answer.catalog_digest).with_item("tools"));
         tools.push((item.provider.clone(), names));
     }
+    if let Some((name, providers)) = command_providers.iter().find(|(_, p)| p.len() > 1) {
+        return Err(Refusal::new(
+            errors::USER_COMMAND_COLLISION,
+            "plan providers declare the same user command",
+            Some(json!({"name":name,"providers":providers})),
+        ));
+    }
     if let Some((name, providers)) = offered.iter().find(|(_, p)| p.len() > 1) {
         return Err(Refusal::new(
             errors::TOOL_NAME_COLLISION,
@@ -441,7 +466,7 @@ pub async fn fetch(
             Err(("unknown_module", None))
         };
         let answer = match answer {
-            Ok(answer) => answer,
+            Ok(answer) => answer.catalog,
             Err((reason, code)) if item.optional => {
                 absent.push(AbsentItem {
                     provider: item.provider.clone(),
@@ -500,8 +525,11 @@ pub async fn fetch(
         return Err(stale(differences));
     }
     let tool_names = tools.iter().flat_map(|(_, n)| n.clone()).collect();
-    let baseline =
+    let mut baseline =
         Baseline::new(items, &plan.composition_digest, tool_names).with_absent_items(absent);
+    if plan.interactive {
+        baseline.user_commands = commands;
+    }
     Ok(Admitted {
         system: (!texts.is_empty()).then(|| texts.join(SYSTEM_JOIN)),
         selections: plan

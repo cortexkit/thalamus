@@ -30,6 +30,8 @@ mod tool_result_sends;
 mod upgrade;
 #[path = "tests_usage.rs"]
 mod usage_and_tool_calls;
+#[path = "tests_user_commands.rs"]
+mod user_commands;
 
 use super::*;
 use fakes::*;

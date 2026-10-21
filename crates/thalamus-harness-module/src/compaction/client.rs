@@ -33,6 +33,12 @@ pub struct SubcTransport {
     provider: String,
     identity: ConsumerIdentity,
 }
+
+fn shared_compaction_binding(root: &std::path::Path) -> BindIdentity {
+    // Setup supplies the actual session. This module-level route is shared
+    // across sessions, so it must not attest a different non-empty session.
+    BindIdentity::new(root, super::RUNNER_BIND_HARNESS, "")
+}
 impl SubcTransport {
     pub fn new(
         consumer: Arc<SubcConsumer>,
@@ -56,7 +62,7 @@ impl Transport for SubcTransport {
                 RouteTarget::ToolProvider {
                     module_id: self.provider.clone(),
                 },
-                BindIdentity::new(self.root.clone(), super::RUNNER_BIND_HARNESS, ""),
+                shared_compaction_binding(&self.root),
                 body,
                 CallOptions {
                     timeout: budget,
@@ -437,5 +443,13 @@ mod tests {
             RideAnswer::Nothing
         );
         assert_eq!(start.elapsed(), Duration::from_millis(50));
+    }
+    #[test]
+    fn shared_compaction_route_binds_no_session() {
+        let binding = shared_compaction_binding(std::path::Path::new("/project"));
+        assert_eq!(binding.project_root, std::path::PathBuf::from("/project"));
+        assert_eq!(binding.harness, "runner");
+        assert!(binding.session.is_empty());
+        assert!(!setup_request().session.is_empty());
     }
 }

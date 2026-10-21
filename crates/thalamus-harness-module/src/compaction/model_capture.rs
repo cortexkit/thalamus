@@ -1,19 +1,18 @@
-//! The model input the runner rendered at each compacted model step, recorded for the
-//! published `llm-runner/v1` conformance kit, which asks its adapter for the canonical
-//! model-view entries of every model request (`compaction_observation.model_inputs`).
+//! Canonical model-view entries rendered for managed model steps, with or without a
+//! compaction provider, recorded for the published `llm-runner/v1` conformance kit
+//! (`compaction_observation.model_inputs`). Plain steps keep their stored message
+//! bytes; tag-only and compacted steps apply their renderer's part edits.
 //!
 //! Compiled only with the test-only `runner-crash-hooks` feature, and active only when
 //! [`crate::runner::crash_hook::CRASH_DIR_ENV`] names an owner-only directory. A normal
 //! build has none of this code.
 //!
-//! What it records is what the runner sent to OpenCode for the step: the transcript
-//! entries with the plan's part edits applied, and the Setup head's replacement
-//! messages, each with the source the runner itself rendered it from (its ordinal and
-//! message id, or the CompactionMessage and range). It is not what the model provider
-//! received: OpenCode builds the provider request from these messages afterwards.
-//! A step under an applied view is not recorded, because a view's replacements name
-//! no CompactionMessage in compaction-provider 0.3.1, so their source is not one the
-//! model view can name.
+//! Stored messages retain their ordinal and message id. Setup-head replacements
+//! name their CompactionMessage and range. This is the canonical renderer input,
+//! not the provider's wire request, which OpenCode assembles afterwards. Applied
+//! views remain unrecorded: compaction-provider views carry no CompactionMessage
+//! id, so their replacement source cannot be expressed by ModelEntry. Missing
+//! source attribution returns None instead of inventing an id.
 use super::contract::message::CompactionMessage;
 use cortexkit_role_llm_runner::read::{EntrySource, ModelEntry};
 use serde_json::{json, Value};
@@ -22,6 +21,18 @@ use thalamus_runner_core::compaction::{Edit, Plan};
 
 /// The file, in the crash directory, that holds one JSON line per recorded step.
 pub(crate) const MODEL_INPUTS_FILE: &str = "runner-model-inputs.jsonl";
+
+/// Record a canonical renderer plan, including steps with no head or edits.
+pub(crate) fn record_step(
+    session_ref: &str,
+    entries: &[(u64, Value)],
+    plan: &Plan,
+    initial: Option<&CompactionMessage>,
+) {
+    if let Some(entries) = model_entries(entries, plan, initial) {
+        record(session_ref, &entries);
+    }
+}
 
 /// The model-view entries of one step: `entries` with `plan`'s part edits applied,
 /// and each replacement range's messages sourced from `initial`. `None` when a

@@ -134,6 +134,13 @@ impl Runner {
         if session.owner.admits(binding) {
             return Ok(());
         }
+        // Person-only command replies belong to the owner, never a plan sender or provider.
+        match method {
+            ops::SESSION_USER_COMMAND | ops::SESSION_USER_COMMAND_STATUS => {
+                return Err(Refusal::not_owner(Some(&session.owner)));
+            }
+            _ => {}
+        }
         if matches!(method, ops::SESSION_SEND | ops::SEND_STATUS)
             && session
                 .senders
@@ -632,6 +639,13 @@ impl Runner {
         }
         if session.compaction.is_none() && !session.render_tags {
             // No provider and no rendered tags: the history goes out as written.
+            #[cfg(feature = "runner-crash-hooks")]
+            crate::compaction::model_capture::record_step(
+                session_ref,
+                &current,
+                &thalamus_runner_core::compaction::Plan::default(),
+                None,
+            );
             return StepOutcome::Send(crate::compaction::service::Rendered {
                 version: 0,
                 edits: vec![],

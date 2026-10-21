@@ -48,6 +48,25 @@ impl From<async_compaction::Error> for Stop {
         unavailable(error.to_string())
     }
 }
+impl From<async_compaction::SetupFailure> for Stop {
+    fn from(error: async_compaction::SetupFailure) -> Self {
+        // Only this explicit structural role code is terminal at the HTTP
+        // boundary. Other refusals, including future codes, retain the 503 path.
+        if error
+            .code
+            .as_ref()
+            .is_some_and(|code| code.is_setup_identity_mismatch())
+        {
+            Stop(TransformOutcome::PeerRefused {
+                code: "setup_identity_mismatch".into(),
+                message: "setup_identity_mismatch: The session's route does not match its Setup."
+                    .into(),
+            })
+        } else {
+            unavailable(error.to_string())
+        }
+    }
+}
 struct Prepared<'a> {
     held: HeldActor,
     logical: Vec<Vec<u8>>,

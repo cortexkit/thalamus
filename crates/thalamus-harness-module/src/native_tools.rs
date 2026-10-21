@@ -270,19 +270,59 @@ pub(crate) async fn fetch_plan_catalog(
     module_id: &str,
     scope: &crate::management::SessionScope,
     request: CatalogRequest,
-) -> Result<CatalogAnswer, OpenSessionError> {
+) -> Result<PlanCatalogAnswer, OpenSessionError> {
     // Plan admission reports the catalog's refusal by name; legacy discovery
     // keeps its existing unavailable/refused distinction.
-    fetch_catalog_inner(provider, module_id, scope, request, true).await
+    let wire: Value = fetch_catalog_inner(provider, module_id, scope, request, true).await?;
+    let invalid = |field: &str| OpenSessionError::NativeCatalogRefused {
+        module_id: module_id.into(),
+        code: field.into(),
+    };
+    // The runner owns these wire types independently of the tool-provider release.
+    // Decode the new member before the older catalog type can discard it.
+    let user_commands: Vec<cortexkit_role_llm_runner::user_commands::UserCommand> =
+        match wire.get("user_commands") {
+            None => vec![],
+            Some(value) => {
+                serde_json::from_value(value.clone()).map_err(|_| invalid("user_commands"))?
+            }
+        };
+    let mut names = std::collections::BTreeSet::new();
+    for command in &user_commands {
+        command.check().map_err(invalid)?;
+        if !names.insert(&command.name) {
+            return Err(invalid("user_commands.name"));
+        }
+    }
+    let catalog: CatalogAnswer =
+        serde_json::from_value(wire).map_err(|_| OpenSessionError::NativeCatalogUnavailable {
+            module_id: module_id.into(),
+        })?;
+    if catalog
+        .tools
+        .iter()
+        .any(|tool| tool.name == "user_command.invoke")
+    {
+        return Err(invalid("tools.name"));
+    }
+    Ok(PlanCatalogAnswer {
+        catalog,
+        user_commands,
+    })
 }
 
-async fn fetch_catalog_inner(
+pub(crate) struct PlanCatalogAnswer {
+    pub catalog: CatalogAnswer,
+    pub user_commands: Vec<cortexkit_role_llm_runner::user_commands::UserCommand>,
+}
+
+async fn fetch_catalog_inner<T: serde::de::DeserializeOwned>(
     provider: &Arc<dyn Provider>,
     module_id: &str,
     scope: &crate::management::SessionScope,
     request: CatalogRequest,
     preserve_refusal: bool,
-) -> Result<CatalogAnswer, OpenSessionError> {
+) -> Result<T, OpenSessionError> {
     let unavailable = || OpenSessionError::NativeCatalogUnavailable {
         module_id: module_id.into(),
     };

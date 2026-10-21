@@ -1,12 +1,13 @@
 # The harness module as an `llm-runner/v1` runner (OpenCode 1)
 
 `ck-thalamus-harness` serves the CortexKit `llm-runner/v1` role
-(`cortexkit-role-llm-runner` **=0.3.4**, published from commons
-`6f7f122e5cd4b1c0298b082422b9d86b93934348`) for sessions it runs in a private OpenCode 1
+(`cortexkit-role-llm-runner` **=0.3.10**, published on crates.io) for sessions it runs in a private OpenCode 1
 host. A consumer drives these sessions exactly as it drives any other runner: every op
 is a `{method, params}` request on a session-bound management route to
 `thalamus-harness`. The session is the route bind's `(harness, project_root, session)`.
-It is keyed by its `session_ref` (contract §14.1) and is never a request field.
+It is keyed by its `session_ref` (contract §14.1). The user-command invoke/status
+requests explicitly repeat that reference (§9.10); it must match the bound route
+and cannot select another session.
 
 Every role RESPONSE body is the **bare role reply**, not `{result: reply}`. ERROR
 frames carry the bare `{code,message,detail?}` refusal. The runner's `harness.delete`
@@ -22,11 +23,13 @@ management dialect is gone, and any method not listed here or in the
 | Member | Value |
 |---|---|
 | major | `llm-runner/v1`, stability `alpha` |
-| ops | `role.describe`, `session.baseline`, `session.send`, `session.read`, `session.head`, `run.result`, `run.status`, `run.cancel`, `session.retract`, `session.subscribe`, `run.tool_calls`, `session.resolve` |
-| capabilities | `transcript_reads`, `run_ops`, `run_status`, `run_cancel`, `queue`, `steer`, `interrupt`, `retract`, `streaming`, `plans`, `retention`, `delivery_order`, `run_tool_calls`, `run_usage`, `tags`, `compaction` |
+| ops | `role.describe`, `session.baseline`, `session.send`, `send.status`, `session.read`, `session.head`, `run.result`, `run.status`, `run.cancel`, `session.retract`, `session.subscribe`, `run.tool_calls`, `session.resolve`, `session.user_command`, `session.user_command_status` |
+| base capabilities | `transcript_reads`, `run_ops`, `run_status`, `run_cancel`, `queue`, `steer`, `interrupt`, `retract`, `streaming`, `plans`, `retention`, `delivery_order`, `send_status`, `run_tool_calls`, `run_usage`, `turn_directives`, `interrupt_reason`, `tags`, `compaction`, `user_commands` |
+| conditional capabilities | `max_steps`, `max_output_tokens`, `no_tools`, each added only when the host reports that it enforces that limit |
 | `session_capabilities_from` | `admission` |
 | `max_bytes` | default 1 MiB, maximum 3 MiB |
-| `steer_receipt` | `confirm`: a steer counts as delivered only once the host's own history shows it |
+| `steer_receipt` | `confirm`: durable acceptance alone does not confirm delivery |
+| `delivery_order_modes` | `tool_result`, `steer`, `idle_start` |
 | `retention` | `max_seconds` 31,536,000 (one year), `delete_within_ms` 300,000 |
 | `extensions` | `["harness.delete"]`. This is not part of the role. On a session route, `harness.delete` with no `session` param deletes the bound session and its private host history, and only its owner may call it. |
 
@@ -34,12 +37,24 @@ Not declared, and therefore refused: `session_change`,
 `adopt`, `structured_output`, `input_token_cap`, `model_view` and `dispatch_attribution`.
 `compaction` is declared together with the `tags` group it requires (see
 [Hosting a compaction provider](#hosting-a-compaction-provider)).
+The base groups and ops above match `runner.rs::GROUPS` and `OPS`;
+`describe_with` adds only the three host-enforced run-limit groups listed above.
 Hooks (step transforms) and the `fetch-plan-optional-tools/v1` token are not declared
 either. `run.cancel` lists no `at` points, so every cancellation happens now.
 
 The surface is served only when the module hosts OpenCode 1, which means OpenCode 2 is
 not configured and an OpenCode executable is. In any other configuration a runner op
 gets `transient`.
+
+The session owner invokes `user_commands` through the runner, which forwards the
+person's arguments to the declaring provider. No host-menu items are registered.
+The plan's frozen catalog declarations appear only in the owner's baseline.
+Command replies, progress and results never enter model input or the transcript.
+The runner reserves the user-command invocation's own `call_key` durably before
+dispatch (separate from model tool-call keys), and never forwards that key twice. If a forwarded
+command's reply is lost, invoke/status return terminal `outcome_unknown` with a
+warning that it may have run; callers must not retry it automatically. Terminal
+records, including unknown outcomes, expire after 24 hours or at session end.
 
 ## Sessions and ownership
 
@@ -66,10 +81,13 @@ gets `transient`.
 - **Owners.** The owners are the daemon-attested principal of the route that admitted
   the session, and the owner of that route's scope stamp. Either one is admitted on any
   route. A `direct` or unverified caller can never admit a session or become its owner.
-- **Owner-only ops.** These are `session.baseline`, `session.adopt`,
-  `session.retract`, `run.cancel` and `harness.delete`. Reads and `session.subscribe`
-  are open to any caller that can reach the route. `session.send` also admits the
-  plan's named senders, using only their daemon-attested identity; an `idle_start`
+- **Admission.** Session operations are owner-only except for explicit grants:
+  the frozen compaction provider may call `session.read`, `session.head` and
+  `session.resolve` when its attested principal matches the compaction provider
+  named in the frozen plan and its route declares
+  `llm-runner: v1`. Subscriptions and both user-command operations remain
+  owner-only. `session.adopt` is not declared. `session.send` and `send.status`
+  also admit the plan's named senders, using only their daemon-attested identity; an `idle_start`
   requires their explicit plan grant. Owner and named-sender send IDs have separate
   namespaces. Submission IDs are opaque, not the caller's send ID.
 - **Delivery modes.** `queue` (the default) waits in the module until the running turn
@@ -389,6 +407,14 @@ change signal, which the writer raises after each commit that appends events.
 
 ## Storage and rollback
 
+User-command policy markers and invocation/job records use the separate
+`runner_user_commands` migration namespace (v1), not transcript storage. A missing
+policy marker refuses commands as `user_command_state_missing`; recovery never
+guesses or repairs its value. Normal recovery and lineage replacement preserve
+the marker written from the admission plan. Session expiry and deletion remove
+these records through the shared content-table cleanup; its SQL fences reject
+writes while that session is retired.
+
 When the module finds at startup that an older copy of its database was restored, it
 runs a scrub: one transaction that raises every affected counter past the numbers the
 store could have handed out, discards views the model may already have seen past,
@@ -460,6 +486,10 @@ reopen the killed child's store and require exactly one recovered prompt and an
 ended run.
 
 ## 0.3.0 capability and landing matrix
+
+This matrix and the 0.7.0 kit handoff below are historical. The current describe
+surface is listed above; current 0.8.11 live-kit instructions and user-command
+fixtures are in [the conformance probe README](../probes/harness-llm-runner-conformance/README.md).
 
 Only the groups marked **served** appear in `role.describe`. A refused op gets
 `invalid_params` naming `method`; unsupported send/plan members are refused naming

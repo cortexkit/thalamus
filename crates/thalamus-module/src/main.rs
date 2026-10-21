@@ -863,6 +863,13 @@ struct PipelineCommandState {
     compaction_observations: CompactionObservations,
 }
 
+/// The module's launch nonce and optional replay-harness lane used to install a pipeline.
+struct PipelineInstallContext<'a> {
+    launch_nonce: Option<&'a subc_os::LaunchNonce>,
+    #[cfg(feature = "replay-harness")]
+    replay_lane: &'a Mutex<Option<StepLane>>,
+}
+
 impl ValueLeg {
     /// The stable first-token class for the health detail / status snapshot.
     fn token(&self) -> &'static str {
@@ -1457,9 +1464,11 @@ where
                 response_observations: response_observations.clone(),
                 compaction_observations: compaction_observations.clone(),
             },
-            launch_nonce,
-            #[cfg(feature = "replay-harness")]
-            &status.replay_lane,
+            PipelineInstallContext {
+                launch_nonce,
+                #[cfg(feature = "replay-harness")]
+                replay_lane: &status.replay_lane,
+            },
         )
         .await
         {
@@ -1662,8 +1671,7 @@ async fn install_pipeline(
     high_water: Arc<thalamus_high_water::HighWater>,
     usage_store: UsageStore,
     command_state: PipelineCommandState,
-    launch_nonce: Option<&subc_os::LaunchNonce>,
-    #[cfg(feature = "replay-harness")] replay_lane: &Mutex<Option<StepLane>>,
+    context: PipelineInstallContext<'_>,
 ) -> Result<
     (
         TransformPipeline,
@@ -1675,6 +1683,9 @@ async fn install_pipeline(
     ),
     InstallFailure,
 > {
+    let launch_nonce = context.launch_nonce;
+    #[cfg(feature = "replay-harness")]
+    let replay_lane = context.replay_lane;
     let PipelineCommandState {
         commands,
         response_observations,

@@ -1,0 +1,719 @@
+//! Person-only owner relay (llm-runner CONTRACT §9.10).
+//!
+//! No host menu is registered here. Host built-in/user-name aliases belong to the
+//! menu adapter. Duplicate command names within a provider catalog or across plan
+//! providers refuse admission.
+//! Invocation records live outside SessionRecord and never use transcript events,
+//! notices, tool dispatch, or the model-input lane.
+//! An unconfirmed forward has the terminal `outcome_unknown` state: a lost reply
+//! cannot establish that the person's action failed.
+use super::*;
+use cortexkit_role_llm_runner::user_commands::{
+    UserCommandReply, UserCommandStatus, OUTCOME_UNKNOWN,
+};
+use sha2::{Digest, Sha256};
+use std::collections::VecDeque;
+mod tasks;
+pub(super) use tasks::Tasks;
+
+const PULL_MS: u64 = 5_000;
+const HOUR_MS: u64 = 60 * 60 * 1000;
+const SEEN_LIMIT: usize = 256;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct Invocation {
+    pub invocation_id: String,
+    pub call_key: String,
+    provider: String,
+    first: Option<UserCommandReply>,
+    latest: Option<UserCommandReply>,
+    #[serde(default)]
+    forwarded: bool,
+    progress: Vec<String>,
+    #[serde(deserialize_with = "bounded_seen")]
+    seen: VecDeque<String>,
+    cursor: Value,
+    started_ms: u64,
+    next_pull_ms: u64,
+    pub terminal_ms: Option<u64>,
+}
+
+fn bounded_seen<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<VecDeque<String>, D::Error> {
+    let seen = VecDeque::<String>::deserialize(deserializer)?;
+    Ok(seen
+        .into_iter()
+        .rev()
+        .take(SEEN_LIMIT)
+        .map(|value| {
+            if value.len() == 64
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            {
+                value
+            } else {
+                format!("{:x}", Sha256::digest(value.as_bytes()))
+            }
+        })
+        .collect::<VecDeque<_>>()
+        .into_iter()
+        .rev()
+        .collect())
+}
+
+impl Invocation {
+    fn answer(&self) -> Result<Value, Refusal> {
+        let first = self
+            .first
+            .as_ref()
+            .ok_or_else(|| Refusal::transient("Stored user-command reply is unavailable."))?;
+        let reply = self
+            .latest
+            .as_ref()
+            .filter(|reply| reply.is_outcome_unknown())
+            .unwrap_or(first);
+        Ok(json!({"call_key": self.call_key, "reply": reply}))
+    }
+    fn status(&self) -> Result<Value, Refusal> {
+        let latest = self
+            .latest
+            .as_ref()
+            .ok_or_else(|| Refusal::transient("Stored user-command reply is unavailable."))?;
+        Ok(json!(UserCommandStatus {
+            state: latest.state.clone(),
+            text: latest.text.clone(),
+            progress: self.progress.clone(),
+            job: latest.job.clone(),
+        }))
+    }
+    fn finish(&mut self, reply: UserCommandReply, now: u64) {
+        self.latest = Some(reply);
+        self.terminal_ms = Some(now);
+        self.seen.clear();
+    }
+    fn progress(&mut self, text: String) {
+        self.progress.push(text);
+        while self.progress.len() > 20
+            || self.progress.iter().map(String::len).sum::<usize>() > 64 * 1024
+        {
+            self.progress.remove(0);
+        }
+    }
+    fn uncertain(&mut self, text: &str, now: u64) {
+        let reply = if self.forwarded || self.first.is_some() {
+            UserCommandReply::new(OUTCOME_UNKNOWN, text)
+        } else {
+            UserCommandReply::new("failed", "The command was not forwarded.")
+        };
+        if self.first.is_none() {
+            self.first = Some(reply.clone());
+        }
+        self.finish(reply, now);
+    }
+    fn cutoff(&mut self, now: u64) {
+        self.uncertain("No result arrived within one hour. The command may have run; the job may still be running.",now);
+    }
+    fn active(&self) -> bool {
+        self.first.is_some() && self.terminal_ms.is_none()
+    }
+    fn resolve_pending(&mut self, now: u64) -> bool {
+        if self.first.is_some() {
+            return false;
+        }
+        self.uncertain(
+            "This command may have run, but its reply was lost. It will not be sent again.",
+            now,
+        );
+        true
+    }
+    fn remember(&mut self, event: &str) -> bool {
+        // The cursor is the primary position. A bounded fingerprint window also
+        // suppresses overlapping pages without retaining arbitrarily large IDs.
+        let fingerprint = format!("{:x}", Sha256::digest(event.as_bytes()));
+        if self.seen.contains(&fingerprint) {
+            return false;
+        }
+        self.seen.push_back(fingerprint);
+        while self.seen.len() > SEEN_LIMIT {
+            self.seen.pop_front();
+        }
+        true
+    }
+    fn apply_late(&mut self, wire: Value, now: u64) {
+        let Some(entries) = wire["entries"].as_array() else {
+            return;
+        };
+        for entry in entries.iter().take(100) {
+            if entry["call_key"] != self.call_key || !self.active() {
+                continue;
+            }
+            let Some(event) = entry["event_id"].as_str() else {
+                continue;
+            };
+            if !self.remember(event) {
+                continue;
+            }
+            match entry["kind"].as_str() {
+                Some("progress") => {
+                    if let Some(text) = entry["text"].as_str().filter(|text|text.len()<=64*1024) { self.progress(text.into()); }
+                }
+                Some("result") => {
+                    if let Ok(reply) = serde_json::from_value::<UserCommandReply>(entry["result"].clone()) {
+                        if matches!(reply.state.as_str(),"done"|"failed") && reply.check().is_ok() { self.finish(reply,now); }
+                    }
+                }
+                // Runner CONTRACT §9.10 bounds pulls at one hour.
+                // Tool-provider CONTRACT §7 says not_started never ran, whereas
+                // expired lost its result. Neither contract pins the runner's
+                // replies for these cases; only confirmed non-execution is failed.
+                Some("not_started") => self.finish(UserCommandReply::new("failed","The provider reports this command never started."),now),
+                Some("expired") => self.uncertain("The provider's result expired before it was read. The command may have run, but its result is unknown.",now),
+                _ => {},
+            }
+        }
+        self.cursor = wire["cursor"].clone();
+    }
+}
+
+struct CommandRoute {
+    project_root: String,
+    session: String,
+    scope: Option<crate::management::SessionScope>,
+}
+impl From<&SessionRecord> for CommandRoute {
+    fn from(session: &SessionRecord) -> Self {
+        Self {
+            project_root: session.project_root.clone(),
+            session: session.session.clone(),
+            scope: session.launch.scope.clone(),
+        }
+    }
+}
+
+fn request_session(binding: &Binding, params: &Value) -> Result<String, Refusal> {
+    let session_ref = binding.session_ref()?;
+    if params.get("session_ref").and_then(Value::as_str) != Some(session_ref.as_str()) {
+        return Err(Refusal::invalid("session_ref"));
+    }
+    Ok(session_ref)
+}
+
+pub(super) fn missing_policy() -> Refusal {
+    Refusal::new(
+        "user_command_state_missing",
+        "The session's person-only command policy is unavailable.",
+        None,
+    )
+}
+
+fn string<'a>(params: &'a Value, field: &str) -> Result<&'a str, Refusal> {
+    params
+        .get(field)
+        .and_then(Value::as_str)
+        .ok_or_else(|| Refusal::invalid(field))
+}
+
+impl Runner {
+    pub(super) async fn poll_user_commands(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+    ) -> Result<(), Refusal> {
+        // Callers hold the session lock only for this short scheduling pass.
+        // Deletion owns durable command cleanup. Ended sessions only forget
+        // process-local pull state here, without erasing records on each tick.
+        // Pull tasks have a separate, non-queuing global cap.
+        if session.ended_reason.is_some() || session.expired_at.is_some() {
+            self.command_tasks.forget_session(session_ref);
+            return Ok(());
+        }
+        self.expire_commands_if_needed(session_ref)?;
+        let now = self.now();
+        if !self
+            .store
+            .snapshot(session_ref, |tx| tx.commands_due(now))?
+        {
+            return Ok(());
+        }
+        let records: Vec<Invocation> = self
+            .store
+            .snapshot(session_ref, |tx| tx.due_user_commands(now))?;
+        for mut record in records {
+            if record.first.is_none() {
+                if self
+                    .command_tasks
+                    .flight(session_ref, &record.invocation_id, &record.call_key)
+                    .is_some()
+                {
+                    continue;
+                }
+                record.resolve_pending(now);
+                self.store
+                    .write(session_ref, |tx| tx.put_user_command(&record))?;
+                continue;
+            }
+            // Runner CONTRACT §9.10: stop pulling after an
+            // hour and say no result arrived. It does not establish failure.
+            if now.saturating_sub(record.started_ms) >= HOUR_MS {
+                record.cutoff(now);
+                self.store
+                    .write(session_ref, |tx| tx.put_user_command(&record))?;
+                self.command_tasks
+                    .forget_call(session_ref, &record.call_key);
+                continue;
+            }
+            if now < self.command_tasks.started_ms.saturating_add(PULL_MS) {
+                continue;
+            }
+            let Some(mut permit) =
+                self.command_tasks
+                    .pull(session_ref, &record.call_key, now, PULL_MS)
+            else {
+                continue;
+            };
+            let Some(runner) = self.command_tasks.runner.upgrade() else {
+                continue;
+            };
+            let session_ref = session_ref.to_owned();
+            tokio::spawn(async move {
+                match runner
+                    .pull_user_command(&session_ref, &record.call_key)
+                    .await
+                {
+                    Ok(active) if !active => permit.finished(),
+                    Err(error) => {
+                        tracing::warn!(target:"runner",?error,"user command status pull will retry")
+                    }
+                    _ => {}
+                }
+                permit.retry_at(runner.now().saturating_add(PULL_MS));
+            });
+        }
+        Ok(())
+    }
+
+    fn expire_commands_if_needed(&self, session_ref: &str) -> Result<(), Refusal> {
+        let now = self.now();
+        if self
+            .store
+            .snapshot(session_ref, |tx| tx.commands_expired(now))?
+        {
+            self.store
+                .write(session_ref, |tx| tx.expire_user_commands(now))?;
+        }
+        Ok(())
+    }
+
+    async fn pull_user_command(&self, session_ref: &str, key: &str) -> Result<bool, Refusal> {
+        let (record, route) = {
+            let _guard = self.lock(session_ref).await;
+            let Some(session) = self.session(session_ref)? else {
+                return Ok(false);
+            };
+            if session.ended_reason.is_some() || session.expired_at.is_some() {
+                return Ok(false);
+            }
+            let Some(record): Option<Invocation> = self
+                .store
+                .snapshot(session_ref, |tx| tx.user_command_key(key))?
+            else {
+                return Ok(false);
+            };
+            if !record.active() {
+                return Ok(false);
+            }
+            if self.now().saturating_sub(record.started_ms) >= HOUR_MS {
+                let mut record = record;
+                record.cutoff(self.now());
+                self.store
+                    .write(session_ref, |tx| tx.put_user_command(&record))?;
+                return Ok(false);
+            }
+            (record, CommandRoute::from(&session))
+        };
+        let body = json!({"name":"late_results","arguments":{"since":record.cursor,"limit":100}});
+        let answer = self.command_request(&route, &record.provider, body).await;
+        let received = self.now();
+        let _guard = self.lock(session_ref).await;
+        let Some(session) = self.session(session_ref)? else {
+            return Ok(false);
+        };
+        if session.ended_reason.is_some() || session.expired_at.is_some() {
+            return Ok(false);
+        }
+        let Some(mut latest): Option<Invocation> = self
+            .store
+            .snapshot(session_ref, |tx| tx.user_command_key(key))?
+        else {
+            return Ok(false);
+        };
+        if !latest.active() {
+            return Ok(false);
+        }
+        let before = latest.clone();
+        if received.saturating_sub(latest.started_ms) >= HOUR_MS {
+            latest.cutoff(received);
+        } else {
+            match answer {
+                Ok(wire) => latest.apply_late(wire, received),
+                Err(error) if error.code == "cursor_incarnation_changed" => {
+                    latest.cursor = Value::Null
+                }
+                _ => {}
+            }
+        }
+        if latest != before {
+            self.store
+                .write(session_ref, |tx| tx.put_user_command(&latest))?;
+        }
+        Ok(latest.active())
+    }
+
+    pub(super) async fn user_command(
+        &self,
+        binding: &Binding,
+        params: &Value,
+        deadline: tokio::time::Instant,
+    ) -> Result<Value, Refusal> {
+        let session_ref = request_session(binding, params)?;
+        let command = string(params, "command")?;
+        let input = string(params, "input")?;
+        let invocation_id = string(params, "invocation_id")?;
+        if input.len() > 4096 {
+            return Err(Refusal::invalid("input"));
+        }
+        let guard = self.command_lock(&session_ref, deadline).await?;
+        let session = self.owned(binding)?;
+        let interactive = self.command_policy(&session_ref)?;
+        if !interactive {
+            return Err(Refusal::new(
+                errors::NO_PERSON,
+                "this session is not driven by a person",
+                None,
+            ));
+        }
+        self.expire_commands_if_needed(&session_ref)?;
+        let record: Option<Invocation> = self
+            .store
+            .snapshot(&session_ref, |tx| tx.user_command(invocation_id))?;
+        if let Some(mut record) = record {
+            if let Some(flight) =
+                self.command_tasks
+                    .flight(&session_ref, invocation_id, &record.call_key)
+            {
+                drop(guard);
+                return flight.wait(deadline).await;
+            }
+            if record.resolve_pending(self.now()) {
+                self.store
+                    .write(&session_ref, |tx| tx.put_user_command(&record))?;
+            }
+            return record.answer();
+        }
+        let declared = session.as_ref().and_then(|s| {
+            s.baseline
+                .user_commands
+                .iter()
+                .find(|c| c.command.name == command)
+        });
+        let Some(declared) = declared else {
+            return Err(Refusal::new(
+                errors::UNKNOWN_USER_COMMAND,
+                "command was not frozen in this session",
+                Some(json!({"command":command})),
+            ));
+        };
+        let session = session.as_ref().ok_or_else(|| {
+            Refusal::new(
+                errors::UNKNOWN_USER_COMMAND,
+                "command was not frozen in this session",
+                Some(json!({"command":command})),
+            )
+        })?;
+        if session.ended_reason.is_some() {
+            return Err(Refusal::new(
+                errors::UNKNOWN_INVOCATION,
+                "session ended",
+                None,
+            ));
+        }
+        let now = self.now();
+        // Reserve before touching the network: a lost reply or restart must never
+        // execute the person's action a second time. A retry gets this explicit
+        // uncertainty if the provider's first answer could not be recorded.
+        let call_key = format!("uc_{}", uuid::Uuid::new_v4().simple());
+        let record = Invocation {
+            invocation_id: invocation_id.into(),
+            call_key,
+            provider: declared.provider.clone(),
+            first: None,
+            latest: None,
+            forwarded: false,
+            progress: vec![],
+            seen: VecDeque::new(),
+            cursor: Value::Null,
+            started_ms: now,
+            next_pull_ms: now.saturating_add(PULL_MS),
+            terminal_ms: None,
+        };
+        self.store
+            .write(&session_ref, |tx| tx.put_user_command(&record))?;
+        let body = json!({"name":"user_command.invoke", "call_key":record.call_key,
+            "invocation_id":invocation_id, "arguments":{"command":command,"input":input}});
+        let route = CommandRoute::from(session);
+        let (flight, completion) =
+            self.command_tasks
+                .reserve(&session_ref, invocation_id, record.call_key.clone());
+        drop(guard);
+        let runner = self
+            .command_tasks
+            .runner
+            .upgrade()
+            .ok_or_else(|| Refusal::transient("command runner unavailable"))?;
+        let task = tokio::spawn(async move {
+            let answer = runner
+                .forward_command(&session_ref, route, record, body)
+                .await;
+            completion.finish(answer);
+        });
+        flight.track(&task);
+        flight.wait(deadline).await
+    }
+
+    async fn forward_command(
+        &self,
+        session_ref: &str,
+        route: CommandRoute,
+        record: Invocation,
+        body: Value,
+    ) -> Result<Value, Refusal> {
+        let answer = match self.open_command_route(&route, &record.provider).await {
+            Err(error) => Err(error),
+            Ok(opened) => {
+                if let Err(error) = self
+                    .record_command_forward(session_ref, &record.call_key)
+                    .await
+                {
+                    let _ =
+                        tokio::time::timeout(std::time::Duration::from_millis(250), opened.close())
+                            .await;
+                    return Err(error);
+                }
+                let answer = self.command_reply(&opened, body).await;
+                #[cfg(feature = "runner-crash-hooks")]
+                super::crash_hook::reached(
+                    cortexkit_role_llm_runner::points::USER_COMMAND_FORWARDED,
+                );
+                answer
+            }
+        };
+        let received = self.now();
+        let _guard = self.lock(session_ref).await;
+        let Some(session) = self.session(session_ref)? else {
+            return Err(Refusal::new(
+                errors::UNKNOWN_INVOCATION,
+                "session ended",
+                None,
+            ));
+        };
+        if session.ended_reason.is_some() || session.expired_at.is_some() {
+            return Err(Refusal::new(
+                errors::UNKNOWN_INVOCATION,
+                "session ended",
+                None,
+            ));
+        }
+        let Some(mut record): Option<Invocation> = self
+            .store
+            .snapshot(session_ref, |tx| tx.user_command_key(&record.call_key))?
+        else {
+            return Err(Refusal::new(
+                errors::UNKNOWN_INVOCATION,
+                "invocation is no longer held",
+                None,
+            ));
+        };
+        let before = record.clone();
+        if let Ok(wire) = answer {
+            if let Ok(reply) = serde_json::from_value::<UserCommandReply>(wire) {
+                if reply.check().is_ok() {
+                    record.started_ms = received;
+                    record.next_pull_ms = received.saturating_add(PULL_MS);
+                    record.terminal_ms = (reply.state != "accepted").then_some(received);
+                    record.first = Some(reply.clone());
+                    record.latest = Some(reply);
+                }
+            }
+        }
+        record.resolve_pending(received);
+        if record != before {
+            self.store
+                .write(session_ref, |tx| tx.put_user_command(&record))?;
+        }
+        self.wake.notify_one();
+        record.answer()
+    }
+
+    async fn record_command_forward(&self, session_ref: &str, key: &str) -> Result<(), Refusal> {
+        let _guard = self.lock(session_ref).await;
+        let Some(session) = self.session(session_ref)? else {
+            return Err(Refusal::new(
+                errors::UNKNOWN_INVOCATION,
+                "session ended",
+                None,
+            ));
+        };
+        if session.ended_reason.is_some() || session.expired_at.is_some() {
+            return Err(Refusal::new(
+                errors::UNKNOWN_INVOCATION,
+                "session ended",
+                None,
+            ));
+        }
+        let Some(mut record): Option<Invocation> = self
+            .store
+            .snapshot(session_ref, |tx| tx.user_command_key(key))?
+        else {
+            return Err(Refusal::new(
+                errors::UNKNOWN_INVOCATION,
+                "invocation is no longer held",
+                None,
+            ));
+        };
+        if record.first.is_some() || record.forwarded {
+            return Err(Refusal::transient("command dispatch was already recorded"));
+        }
+        // Commit dispatch intent after route open, immediately before handing
+        // the request to the transport. A crash at that network handoff is
+        // uncertain; an open failure before it is known not to have forwarded.
+        record.forwarded = true;
+        self.store
+            .write(session_ref, |tx| tx.put_user_command(&record))?;
+        Ok(())
+    }
+
+    pub(super) async fn user_command_status(
+        &self,
+        binding: &Binding,
+        params: &Value,
+        deadline: tokio::time::Instant,
+    ) -> Result<Value, Refusal> {
+        let session_ref = request_session(binding, params)?;
+        let key = string(params, "call_key")?;
+        let guard = self.command_lock(&session_ref, deadline).await?;
+        self.command_policy(&session_ref)?;
+        if let Some(session) = self.owned(binding)? {
+            self.poll_user_commands(&session_ref, &session).await?;
+        }
+        self.expire_commands_if_needed(&session_ref)?;
+        let record: Option<Invocation> = self
+            .store
+            .snapshot(&session_ref, |tx| tx.user_command_key(key))?;
+        let mut record = record.ok_or_else(|| {
+            Refusal::new(
+                errors::UNKNOWN_INVOCATION,
+                "invocation is not held by this session",
+                None,
+            )
+        })?;
+        if let Some(flight) = self
+            .command_tasks
+            .flight(&session_ref, &record.invocation_id, key)
+        {
+            drop(guard);
+            flight.wait(deadline).await?;
+            let _guard = self.command_lock(&session_ref, deadline).await?;
+            let record: Option<Invocation> = self
+                .store
+                .snapshot(&session_ref, |tx| tx.user_command_key(key))?;
+            return record
+                .ok_or_else(|| {
+                    Refusal::new(
+                        errors::UNKNOWN_INVOCATION,
+                        "invocation is no longer held",
+                        None,
+                    )
+                })?
+                .status();
+        }
+        if record.resolve_pending(self.now()) {
+            self.store
+                .write(&session_ref, |tx| tx.put_user_command(&record))?;
+        }
+        record.status()
+    }
+
+    async fn command_lock(
+        &self,
+        session_ref: &str,
+        deadline: tokio::time::Instant,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>, Refusal> {
+        tokio::time::timeout_at(deadline, self.lock(session_ref))
+            .await
+            .map_err(|_| Refusal::transient("command request deadline elapsed"))
+    }
+
+    fn command_policy(&self, session_ref: &str) -> Result<bool, Refusal> {
+        self.store
+            .snapshot(session_ref, |tx| tx.commands_interactive())?
+            .ok_or_else(missing_policy)
+    }
+
+    async fn command_request(
+        &self,
+        session: &CommandRoute,
+        module: &str,
+        body: Value,
+    ) -> Result<Value, Refusal> {
+        let opened = self.open_command_route(session, module).await?;
+        self.command_reply(&opened, body).await
+    }
+
+    async fn open_command_route(
+        &self,
+        session: &CommandRoute,
+        module: &str,
+    ) -> Result<Arc<dyn crate::native_tools::Route>, Refusal> {
+        let provider = self
+            .plans
+            .clone()
+            .ok_or_else(|| Refusal::transient("command provider unavailable"))?;
+        let provider = provider
+            .for_root(std::path::Path::new(&session.project_root))
+            .unwrap_or(provider);
+        let opened = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            provider.open(module, Some(&session.session), session.scope.as_ref()),
+        )
+        .await
+        .map_err(|_| Refusal::transient("command route timed out"))?
+        .map_err(|_| Refusal::transient("command route unavailable"))?;
+        Ok(opened.route)
+    }
+
+    async fn command_reply(
+        &self,
+        opened: &Arc<dyn crate::native_tools::Route>,
+        body: Value,
+    ) -> Result<Value, Refusal> {
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            opened.request(body, std::time::Duration::from_secs(2)),
+        )
+        .await;
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(250), opened.close()).await;
+        let wire = result
+            .map_err(|_| Refusal::transient("command reply timed out"))?
+            .map_err(|outcome| match outcome {
+                crate::native_tools::Outcome::ProviderError {
+                    code,
+                    message,
+                    detail,
+                } => Refusal::new(&code, &message, Some(detail)),
+                _ => Refusal::transient("command request failed"),
+            })?;
+        Ok(wire.get("result").cloned().unwrap_or(wire))
+    }
+}

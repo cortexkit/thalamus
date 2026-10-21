@@ -14,8 +14,8 @@ rusqlite = { workspace = true }
 serde = { workspace = true }
 sha2 = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
-cortexkit-role-compaction-provider = "=0.3.1"
-cortexkit-role-llm-runner = "=0.3.8"
+cortexkit-role-compaction-provider = "=0.3.3"
+cortexkit-role-llm-runner = "=0.3.10"
 # Tag numbers and notice sequence numbers are counted on the store's high-water clock
 # inside the transaction that hands them out, so a restored older store never hands
 # one out again.

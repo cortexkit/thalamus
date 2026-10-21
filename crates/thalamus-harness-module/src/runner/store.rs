@@ -68,6 +68,8 @@ fn decode<T: DeserializeOwned>(text: &str) -> rusqlite::Result<T> {
     })
 }
 
+pub(crate) mod user_commands;
+
 impl Tx<'_> {
     /// Read only the stored owner, senders, and provider for admission, without
     /// deserializing transcript history.
@@ -393,6 +395,7 @@ impl Store {
         })?;
         retention::enable(&store)?;
         crate::bridge::shim::Journal::open(store.clone())?;
+        user_commands::enable(&store)?;
         Ok(Self {
             db: store,
             high_water: None,

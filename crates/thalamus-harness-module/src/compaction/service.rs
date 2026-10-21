@@ -664,6 +664,8 @@ impl Compaction {
             )
             .map_err(store_error)?;
         let edits = opencode::render(&plan, &transcript, None)?;
+        #[cfg(feature = "runner-crash-hooks")]
+        super::model_capture::record_step(lin.session_ref, lin.entries, &plan, None);
         Ok(Rendered {
             version: rendered_version(&edits),
             edits,
@@ -1034,11 +1036,12 @@ impl Compaction {
         // kit; a step under a view has no nameable replacement source and is skipped.
         #[cfg(feature = "runner-crash-hooks")]
         if version.is_none() {
-            if let Some(entries) =
-                super::model_capture::model_entries(lin.entries, &plan, Some(&setup.initial))
-            {
-                super::model_capture::record(lin.session_ref, &entries);
-            }
+            super::model_capture::record_step(
+                lin.session_ref,
+                lin.entries,
+                &plan,
+                Some(&setup.initial),
+            );
         }
         self.put_state(lin.session_ref, &state)?;
         self.publish(&engine).await;

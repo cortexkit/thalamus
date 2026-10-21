@@ -84,7 +84,7 @@ fn version_and_migration_chains_are_offline() {
     assert!(output.status.success());
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
-        serde_json::json!({"runner_retention":1,"harness_runner_cleanup":1,"high_water":1,"harness_head_backup":1,"harness_head_backup_scan":1,"harness_head_backup_receive":1,"harness_head_backup_spool":1,"harness_head_backup_admission":1,"harness_head_backup_policy":1,"harness_delete":1,"harness_ledger":5,"harness_open":1,"harness_runner":4,"harness_shim":1,"harness_ui":1,"harness_compaction":1,"runner_compaction":3,"runner_tags":1,"harness_events":1,"harness_head_backup_retention":1,"harness_opencode_rows":1,"harness_opencode_agent_data":1})
+        serde_json::json!({"runner_user_commands":1,"runner_retention":1,"harness_runner_cleanup":1,"high_water":1,"harness_head_backup":1,"harness_head_backup_scan":1,"harness_head_backup_receive":1,"harness_head_backup_spool":1,"harness_head_backup_admission":1,"harness_head_backup_policy":1,"harness_delete":1,"harness_ledger":5,"harness_open":1,"harness_runner":4,"harness_shim":1,"harness_ui":1,"harness_compaction":1,"runner_compaction":3,"runner_tags":1,"harness_events":1,"harness_head_backup_retention":1,"harness_opencode_rows":1,"harness_opencode_agent_data":1})
     );
 }
 

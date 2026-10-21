@@ -1,20 +1,19 @@
 # Harness llm-runner private-daemon conformance
 
 `real_runner_conformance` is an opt-in Mac integration test of the published
-`cortexkit-role-llm-runner-conformance = 0.8.7` kit against the real
+`cortexkit-role-llm-runner-conformance = 0.8.11` kit against the real
 `ck-thalamus-harness` process and stock OpenCode **1.18.35**. It is not a CI job.
 The kit is a dev-dependency of this separate workspace, with its own lockfile;
 its SUBC 0.32 dependencies stay isolated from production's 0.31 graph. The runner
-contract matches the production workspace's 0.3.8 pin.
+contract matches the production workspace's 0.3.10 pin.
 The module is consumed by path with its opt-in `test-support` and
 `runner-crash-hooks` features. The binary uses the module's actual `src/main.rs`,
 not a replacement wire server. The kit and runner contract are pinned exactly
-(`=0.8.7`, `=0.3.8`; the kit requires a matching llm-runner 0.3.x). Keeping this
+(`=0.8.11`, `=0.3.10`; the kit requires a matching llm-runner 0.3.x). Keeping this
 probe outside the root workspace isolates the kit's SUBC 0.32 dependencies from
-production's 0.31 graph, preserving the lock/daemon invariant checked by
-`probes/pin_reachability.py`.
+production's 0.31 graph.
 
-The `inventory` example prints all 132 published cases with their requirements,
+The `inventory` example prints all published cases with their requirements,
 read from the kit's own `CASES`:
 
 ```sh
@@ -213,12 +212,15 @@ session with a scripted provider has its plan name it, and its model answers are
 until `release_compaction_model`.
 
 `compaction_observation.model_inputs` comes from the runner itself: with the
-test-only `runner-crash-hooks` feature, each compacted model step records the
-model-view entries it rendered (`src/compaction/model_capture.rs` in the module),
-each with the ordinal and message id, or the Setup CompactionMessage and range, it
-was rendered from, into `crash/runner-model-inputs.jsonl`. It is what the runner sent
-to OpenCode, not the bytes the provider received; a step under an applied view is not
-recorded, since a 0.3.1 view's replacements name no CompactionMessage. A build
+test-only `runner-crash-hooks` feature, each managed non-view model step records
+the model-view entries it rendered, whether or not it has a compaction provider
+(`src/compaction/model_capture.rs` in the module), into
+`crash/runner-model-inputs.jsonl`. Each entry identifies its source: the stored
+message's ordinal and id, or the Setup CompactionMessage and replacement range. Plain steps preserve
+stored message bytes; tagged steps apply their renderer's edits. This is the
+canonical model view, not the provider's wire request, which OpenCode assembles
+afterwards. A step under an applied view is not recorded, since 0.3.x views name
+no CompactionMessage for their replacements. A build
 without the feature contains none of this code (`tests/runner_crash_hooks.rs`).
 
 Capture lookup follows the instance used to open each session's route. The kit
@@ -243,6 +245,64 @@ and `compaction_unavailable_distinct_from_refuse`, where the adapter read model-
 captures from a restart case's instance instead of the session's main instance.
 The latter was an observation bug: Setup was retried, but the wrong capture file
 and project-root-derived session reference made the adapter report no model input.
+
+## Person-only module commands
+
+The adapter implements the kit's `prepare_user_commands` and
+`user_command_observation` hooks. `conformance-tools`, using the existing
+`conformance-provider` executable, declares `ctx-status` and `ctx-wrapup` only
+for plans carrying the command fixture. Collision cases add a declaration of
+`ctx-status` from `conformance-compaction`. Non-person cases freeze
+`interactive: false`. All invocation and status requests still travel over the
+real daemon-stamped owner management route; relayed `user_command.invoke`
+requests are recorded at the supervised tool provider's ingress, outside the
+runner process. `ctx-wrapup`
+returns a job immediately, followed by two ordered progress entries and a final
+result through `late_results`.
+
+Model observations include both the existing canonical model-input capture and
+the complete HTTP requests received by the scripted model, including tool
+definitions. Host-menu observations are real, not an assumed empty list:
+the test build queries the private OpenCode server's `GET /command` endpoint on
+host status reads. A fresh `session.head` before observation refreshes the
+capture. The endpoint is pinned in OpenCode v1.18.35's
+`packages/opencode/src/server/routes/instance/httpapi/groups/instance.ts`;
+its response is an array of `Command.Info` objects. The capture records names
+only in `crash/runner-host-commands.jsonl`, never server credentials. Missing,
+malformed, or failed observations fail explicitly.
+
+The runner registers **no host menus**. The unsafe-menu case nevertheless runs
+against the actual command list and would see a bare `ctx-*` name or a
+provider-qualified alias if one were registered. No menu case is rewritten into
+a pass or skip. The runner forwards each owner's invocation to its declaring
+provider once and refuses duplicate command names across providers, as specified
+by llm-runner CONTRACT §9.10; built-in/user-registered name qualification is left to
+the later host-menu adapter, not treated as a relay collision.
+
+The runner durably reserves before forwarding and releases the conversation lock
+for module I/O. Concurrent retries share the live first answer, bounded by each
+request's deadline; they do not report an unknown outcome while that call is
+still in flight. Late-result pulls run separately from the sweep with at most
+four active tasks, and unchanged replies do not rewrite their records.
+
+Contract 0.3.10 §9.10 pins a durable reservation before forwarding. If the runner
+loses the reply after dispatch, invocation retries and status reads return the
+terminal `outcome_unknown` state and warn that the command may have run; the
+runner never forwards the call_key again. Consumers preserve unrecognized state strings. The new
+`UserCommandForwarded` crash cut stops after the provider request but before the
+reply is stored. A reply already stored before a crash replays unchanged.
+
+§9.10 also pins the one-hour pull cutoff, counted here from the first accepted
+reply. Its outcome and tool-provider §7's late-entry mappings remain unpinned:
+after forwarding, the cutoff and an `expired` late result yield terminal
+`outcome_unknown`; definitive `not_started` yields `failed`. A reservation known
+not to have reached dispatch, including route-open failure, yields `failed`.
+All terminal states share the contract's 24-hour retention, bounded by session
+expiry/deletion. There is no separate outcome_unknown ERROR-frame extension.
+
+Linux tests cover the fixture plans, verbatim provider observations, pull cursor
+ordering, and actual HTTP menu parsing; they do not replace the opt-in Mac live
+test above.
 
 ## Live compaction run (Magic Context)
 

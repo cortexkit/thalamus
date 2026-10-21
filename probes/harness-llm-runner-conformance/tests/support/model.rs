@@ -7,6 +7,9 @@ use std::{
     sync::{Arc, Condvar, Mutex},
     time::Duration,
 };
+#[path = "user_commands.rs"]
+mod user_commands;
+pub use user_commands::UserCommandScript;
 
 #[derive(Default)]
 pub struct State {
@@ -18,6 +21,7 @@ pub struct State {
     pub requests: Vec<Value>,
     /// The scripted compaction provider of each session that has one, by session.
     pub compaction: BTreeMap<String, CompactionScript>,
+    pub user_commands: BTreeMap<String, UserCommandScript>,
 }
 
 /// One session's scripted compaction provider: the Setup answer it gives (`None`
@@ -26,7 +30,7 @@ pub struct State {
 #[derive(Default)]
 pub struct CompactionScript {
     pub answer: Option<Value>,
-    pub calls: Vec<String>,
+    pub calls: Vec<cortexkit_role_llm_runner_conformance::CompactionCall>,
     pub released: usize,
     pub answered: usize,
 }
@@ -282,15 +286,38 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
     let mut bytes = Vec::new();
     request.as_reader().read_to_end(&mut bytes).unwrap();
     let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-    let answer = if request.url() == "/compaction/setup" {
+    let answer = if request.url().starts_with("/user-command/") {
+        user_commands::serve(request.url(), &body, &mut shared.0.lock().unwrap())
+            .map(|answer| (answer.to_string(), "application/json"))
+    } else if request.url() == "/compaction/setup" {
         // The scripted provider's Setup: record the call, then answer as configured.
         let mut state = shared.0.lock().unwrap();
-        let session = body["session"].as_str().unwrap_or_default().to_owned();
+        let setup = &body["setup"];
+        let route = &body["route_identity"];
+        let session = setup["session"].as_str().unwrap_or_default().to_owned();
         match state.compaction.get_mut(&session) {
             None => Err(format!("no scripted compaction provider for {session:?}")),
             Some(script) => {
-                let request_id = body["request_id"].as_str().unwrap_or_default().to_owned();
-                script.calls.push(request_id.clone());
+                let request_id = setup["request_id"].as_str().unwrap_or_default().to_owned();
+                script
+                    .calls
+                    .push(cortexkit_role_llm_runner_conformance::CompactionCall {
+                        request_id: request_id.clone(),
+                        setup_identity:
+                            cortexkit_role_llm_runner_conformance::CompactionSetupIdentity {
+                                harness: setup["harness"].as_str().unwrap_or_default().into(),
+                                session: session.clone(),
+                            },
+                        route_identity:
+                            cortexkit_role_llm_runner_conformance::CompactionRouteIdentity {
+                                harness: route["harness"].as_str().unwrap_or_default().into(),
+                                session: route["session"].as_str().unwrap_or_default().into(),
+                                project_root: route["project_root"]
+                                    .as_str()
+                                    .unwrap_or_default()
+                                    .into(),
+                            },
+                    });
                 match &script.answer {
                     None => Err("scripted compaction provider unavailable".into()),
                     Some(answer) => {

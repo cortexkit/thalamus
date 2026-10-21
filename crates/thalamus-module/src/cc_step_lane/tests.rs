@@ -98,7 +98,7 @@ impl Transport for FakeMc {
         body: Vec<u8>,
         options: CallOptions,
     ) -> Result<Vec<u8>, CallError> {
-        assert_eq!(serde_json::to_value(bind).unwrap()["harness"], "runner");
+        assert_eq!(serde_json::to_value(&bind).unwrap()["harness"], "runner");
         assert_eq!(options.role_versions.unwrap()["compaction-provider"], "v1");
         let op: Value = serde_json::from_slice(&body).unwrap();
         self.calls.lock().unwrap().push(op.clone());
@@ -153,6 +153,11 @@ impl Transport for FakeMc {
                 json!({"content":[{"type":"text","text":"queued"}],"isError":false})
             }
             "compaction.setup" => {
+                assert_eq!(
+                    bind.session,
+                    p["session"].as_str().unwrap(),
+                    "a single-session provider route must match Setup"
+                );
                 if let Some((code, provider_code)) = self.setup_refusal.lock().unwrap().clone() {
                     let mut refusal = json!({"answer":"refuse","request_id":p["request_id"],"code":code,"reason":"refused by the fake provider"});
                     if let Some(provider_code) = provider_code {
@@ -1022,6 +1027,100 @@ async fn status_reports_the_last_setup_refusal_by_its_typed_codes() {
     assert!(rig.turn(HELLO).await.starts_with("HTTP/1.1 200"));
     let status = super::status::snapshot(&rig.mids, &rig.inner.step_stats).unwrap();
     assert!(status["last_setup_refusal"].is_null(), "{status}");
+}
+
+#[tokio::test]
+async fn setup_identity_mismatch_is_http_terminal_and_never_retries() {
+    let rig = rig().await;
+    *rig.mc.setup_refusal.lock().unwrap() = Some(("setup_identity_mismatch".into(), None));
+    let refused = rig.turn(HELLO).await;
+    assert!(
+        refused.starts_with("HTTP/1.1 400"),
+        "identity mismatch must be terminal at the HTTP boundary: {refused}"
+    );
+    let (headers, body) = refused.split_once("\r\n\r\n").unwrap();
+    let mut payload = Vec::new();
+    if headers
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
+        let mut source = body.as_bytes();
+        loop {
+            let end = source
+                .windows(2)
+                .position(|bytes| bytes == b"\r\n")
+                .unwrap();
+            let length =
+                usize::from_str_radix(std::str::from_utf8(&source[..end]).unwrap(), 16).unwrap();
+            source = &source[end + 2..];
+            if length == 0 {
+                break;
+            }
+            payload.extend_from_slice(&source[..length]);
+            assert_eq!(&source[length..length + 2], b"\r\n");
+            source = &source[length + 2..];
+        }
+    } else {
+        payload.extend_from_slice(body.as_bytes());
+    }
+    let body: Value = serde_json::from_slice(&payload).unwrap();
+    assert_eq!(body["type"], "error");
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+    assert_eq!(
+        body["error"]["message"],
+        "setup_identity_mismatch: The session's route does not match its Setup."
+    );
+    assert!(rig.forwarded_raw().is_empty());
+    let completed = completion_tests::completed(&rig).await;
+    assert_eq!(completed.len(), 1);
+    assert_eq!(
+        completed[0].state,
+        thalamus_core::mid::cc_step_state::CompletionState::Unclean
+    );
+    for _ in 0..3 {
+        let status = super::status::snapshot(&rig.mids, &rig.inner.step_stats).unwrap();
+        let code = contract::errors::RefuseCode::from_code(
+            status["last_setup_refusal"]["code"].as_str().unwrap(),
+        );
+        assert!(code.is_setup_identity_mismatch());
+        assert!(!code.retryable());
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        rig.mc
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| request["method"] == "compaction.setup")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn setup_other_refusals_remain_http_unavailable() {
+    for code in ["provider_busy", "future_setup_refusal"] {
+        let rig = rig().await;
+        *rig.mc.setup_refusal.lock().unwrap() =
+            Some((code.into(), Some("setup_identity_mismatch".into())));
+        let refused = rig.turn(HELLO).await;
+        assert!(
+            refused.starts_with("HTTP/1.1 503"),
+            "only the explicit role code is terminal: {refused}"
+        );
+        assert!(rig.forwarded_raw().is_empty());
+        assert_eq!(
+            rig.mc
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|request| request["method"] == "compaction.setup")
+                .count(),
+            1
+        );
+    }
 }
 
 /// A provider reads the transcript only after an advance notice, and the model

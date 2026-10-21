@@ -19,6 +19,47 @@ fn error(e: impl std::fmt::Display) -> HarnessError {
 }
 
 impl Captures {
+    pub fn root_for(&self, session: &str) -> Result<PathBuf, HarnessError> {
+        let instance = self
+            .sessions
+            .get(session)
+            .ok_or_else(|| error("no instance routed for this session"))?;
+        self.instances
+            .get(*instance)
+            .cloned()
+            .ok_or_else(|| error("instance missing"))
+    }
+
+    pub fn user_commands(
+        &self,
+        session: &str,
+        provider_calls: Vec<Value>,
+    ) -> Result<cortexkit_role_llm_runner_conformance::UserCommandObservation, HarnessError> {
+        let root = self.root_for(session)?;
+        let record = super::native::session(&root, session)?;
+        let key = record["key"]
+            .as_str()
+            .ok_or_else(|| error("session has no native host key"))?;
+        let host_commands = host_commands(&root.join("crash/runner-host-commands.jsonl"), key)?;
+        let captured = self.observe(session, Vec::new())?;
+        if captured.model_inputs.is_empty() {
+            return Err(error(
+                "user-command observation has no captured canonical model input",
+            ));
+        }
+        Ok(
+            cortexkit_role_llm_runner_conformance::UserCommandObservation {
+                provider_calls,
+                model_inputs: captured
+                    .model_inputs
+                    .into_iter()
+                    .map(|input| json!(input))
+                    .collect(),
+                host_commands,
+            },
+        )
+    }
+
     pub fn launched(&mut self, root: &Path) {
         self.instances.push(root.to_path_buf());
     }
@@ -94,10 +135,66 @@ impl Captures {
     }
 }
 
+fn host_commands(path: &Path, key: &str) -> Result<Vec<String>, HarnessError> {
+    let record = std::fs::read_to_string(path).map_err(error)?;
+    let mut latest = None;
+    for line in record.lines() {
+        let entry: Value = serde_json::from_str(line).map_err(error)?;
+        if entry["key"] == key {
+            latest = Some(entry);
+        }
+    }
+    let latest =
+        latest.ok_or_else(|| error("host command-list observation missing for this session"))?;
+    if let Some(reason) = latest["error"].as_str() {
+        return Err(error(format!(
+            "host command-list observation failed: {reason}"
+        )));
+    }
+    let names: Vec<String> = serde_json::from_value(latest["commands"].clone()).map_err(error)?;
+    Ok(names
+        .into_iter()
+        .filter(|name| {
+            matches!(name.as_str(), "ctx-status" | "ctx-wrapup")
+                || ["conformance-tools-", "conformance-compaction-"]
+                    .iter()
+                    .any(|prefix| name.starts_with(prefix))
+        })
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use cortexkit_role_llm_runner::read::{EntrySource, ModelEntry};
+
+    #[test]
+    fn host_command_observation_never_substitutes_an_empty_menu() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("menus.jsonl");
+        assert!(host_commands(&path, "session-key").is_err());
+        std::fs::write(&path,format!("{}\n{}\n",json!({"key":"other","commands":[]}),json!({"key":"session-key","commands":["init","ctx-status","conformance-tools-ctx-wrapup"]}))).unwrap();
+        assert_eq!(
+            host_commands(&path, "session-key").unwrap(),
+            ["ctx-status", "conformance-tools-ctx-wrapup"]
+        );
+        assert!(host_commands(&path, "missing").is_err());
+        std::fs::write(
+            &path,
+            json!({"key":"session-key","error":"endpoint failed"}).to_string(),
+        )
+        .unwrap();
+        assert!(host_commands(&path, "session-key")
+            .unwrap_err()
+            .to_string()
+            .contains("endpoint failed"));
+        std::fs::write(
+            &path,
+            json!({"key":"session-key","commands":[]}).to_string(),
+        )
+        .unwrap();
+        assert!(host_commands(&path, "session-key").unwrap().is_empty());
+    }
 
     fn instance(root: &Path, session: &str, text: &str) -> String {
         std::fs::create_dir_all(root.join("project")).unwrap();
@@ -142,6 +239,15 @@ mod tests {
             .into_iter()
             .map(|id| CompactionCall {
                 request_id: id.into(),
+                setup_identity: cortexkit_role_llm_runner_conformance::CompactionSetupIdentity {
+                    harness: "opencode".into(),
+                    session: "refusals".into(),
+                },
+                route_identity: cortexkit_role_llm_runner_conformance::CompactionRouteIdentity {
+                    harness: "runner".into(),
+                    session: String::new(),
+                    project_root: main.join("project").display().to_string(),
+                },
             })
             .collect();
         let observation = captures.observe("refusals", calls).unwrap();

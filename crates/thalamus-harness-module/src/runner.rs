@@ -35,6 +35,7 @@ mod tests;
 mod tool_calls;
 mod tool_result;
 mod usage;
+mod user_commands;
 
 pub use events::Subscription;
 
@@ -140,6 +141,7 @@ pub const GROUPS: &[&str] = &[
     groups::INTERRUPT_REASON,
     groups::TAGS,
     groups::COMPACTION,
+    groups::USER_COMMANDS,
 ];
 
 /// The role ops served, which are exactly the ops of [`GROUPS`] plus the required ones.
@@ -157,6 +159,8 @@ pub const OPS: &[&str] = &[
     ops::SESSION_SUBSCRIBE,
     ops::RUN_TOOL_CALLS,
     ops::SESSION_RESOLVE,
+    ops::SESSION_USER_COMMAND,
+    ops::SESSION_USER_COMMAND_STATUS,
 ];
 
 /// Recognized role methods that must get a role refusal, not another management
@@ -226,7 +230,7 @@ fn describe_contract(
 }
 
 /// A refusal: the `{code, message, detail?}` body of an ERROR frame.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Refusal {
     pub code: String,
     pub message: String,
@@ -524,6 +528,7 @@ pub struct Runner {
     recovery_changed: tokio::sync::Notify,
     recovery_priority: tokio::sync::Notify,
     relaunch_slots: tokio::sync::Semaphore,
+    command_tasks: user_commands::Tasks,
 }
 
 impl Runner {
@@ -564,7 +569,8 @@ impl Runner {
             .lock()
             .map_err(|_| "ledger mutex poisoned")?
             .on_receipt_change(wake_on_outcome(wake.clone()));
-        Ok(Arc::new(Self {
+        let commands_started = clock();
+        Ok(Arc::new_cyclic(|weak| Self {
             store,
             ledger,
             host,
@@ -579,6 +585,7 @@ impl Runner {
             recovery_changed: tokio::sync::Notify::new(),
             recovery_priority: tokio::sync::Notify::new(),
             relaunch_slots: tokio::sync::Semaphore::new(events::RECOVERY_CONCURRENCY),
+            command_tasks: user_commands::Tasks::new(weak.clone(), commands_started),
         }))
     }
     /// Host a compaction provider for sessions whose plan names one.
@@ -653,6 +660,10 @@ impl Runner {
         match method {
             ops::ROLE_DESCRIBE => text(describe_with(self.host.run_limit_support())),
             ops::SESSION_BASELINE => text(self.baseline(binding, &params).await?),
+            ops::SESSION_USER_COMMAND => text(self.user_command(binding, &params, deadline).await?),
+            ops::SESSION_USER_COMMAND_STATUS => {
+                text(self.user_command_status(binding, &params, deadline).await?)
+            }
             ops::SESSION_SEND => text(self.send(binding, params).await?),
             ops::SEND_STATUS => text(self.send_status(binding, &params).await?),
             ops::SESSION_ADOPT if GROUPS.contains(&groups::ADOPT) => {
@@ -676,7 +687,7 @@ impl Runner {
     fn session(&self, session_ref: &str) -> Result<Option<SessionRecord>, Refusal> {
         let mut record = self
             .store
-            .read(session_ref, |tx| tx.session::<SessionRecord>())?;
+            .snapshot(session_ref, |tx| tx.session::<SessionRecord>())?;
         if let Some(record) = &mut record {
             if let Some(host) = &record.host {
                 // A version-one move did not carry the source's tag ledger. Tags

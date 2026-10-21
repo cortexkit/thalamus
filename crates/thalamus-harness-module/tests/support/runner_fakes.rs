@@ -44,6 +44,15 @@ pub struct FakeProvider {
     /// The last composition seen, used for fetches that carry none (the host's own).
     pub composition: Mutex<Option<Value>>,
     pub requests: Mutex<Vec<(String, Value)>>,
+    pub commands: Mutex<BTreeMap<String, Value>>,
+    pub command_replies: Mutex<BTreeMap<String, Value>>,
+    pub command_delay_ms: Mutex<u64>,
+    pub command_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+    pub command_open_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+    pub invocation_log: Mutex<Option<std::path::PathBuf>>,
+    pub pull_gates: Mutex<BTreeMap<String, Arc<tokio::sync::Semaphore>>>,
+    pub late: Mutex<Vec<Value>>,
+    pub opened: Mutex<Vec<(String, Option<String>, SessionScope)>>,
 }
 
 impl FakeProvider {
@@ -110,6 +119,51 @@ impl Route for FakeRoute {
             });
         }
         let arguments = &body["arguments"];
+        if body["name"] == "user_command.invoke" {
+            if let Some(path) = self.provider.invocation_log.lock().unwrap().as_ref() {
+                use std::io::Write;
+                let mut file = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                    .unwrap();
+                writeln!(file, "{body}").unwrap();
+                file.sync_all().unwrap();
+            }
+            let gate = self.provider.command_gate.lock().unwrap().clone();
+            if let Some(gate) = gate {
+                let _permit = gate.acquire().await.unwrap();
+            }
+            let delay = *self.provider.command_delay_ms.lock().unwrap();
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            return Ok(self
+                .provider
+                .command_replies
+                .lock()
+                .unwrap()
+                .get(arguments["command"].as_str().unwrap())
+                .cloned()
+                .unwrap_or_else(|| json!({"state":"done","text":"private reply"})));
+        }
+        if body["name"] == "late_results" {
+            let gate = self
+                .provider
+                .pull_gates
+                .lock()
+                .unwrap()
+                .get(&self.module)
+                .cloned();
+            if let Some(gate) = gate {
+                let _permit = gate.acquire().await.unwrap();
+            }
+            let entries = self.provider.late.lock().unwrap();
+            let since = arguments["since"]["seq"].as_u64().unwrap_or(0) as usize;
+            let limit = arguments["limit"].as_u64().unwrap_or(100) as usize;
+            let page: Vec<_> = entries.iter().skip(since).take(limit).cloned().collect();
+            let next = since + page.len();
+            return Ok(json!({"entries":page,
+                "cursor":{"provider_incarnation":"fake","seq":next},"more":next<entries.len()}));
+        }
         let composition = arguments.get("composition").cloned();
         if let Some(composition) = &composition {
             *self.provider.composition.lock().unwrap() = Some(composition.clone());
@@ -117,6 +171,9 @@ impl Route for FakeRoute {
         let tools = self.provider.tools(&self.module, composition.as_ref());
         let mut answer =
             json!({"generation": "fake", "catalog_digest": format!("catalog-{}", self.module)});
+        if let Some(commands) = self.provider.commands.lock().unwrap().get(&self.module) {
+            answer["user_commands"] = commands.clone();
+        }
         if let Some(composition) = &composition {
             answer["composition_digest"] = json!(digest(composition));
         }
@@ -183,10 +240,21 @@ impl Provider for ProviderHandle {
     async fn open(
         &self,
         module_id: &str,
-        _session: Option<&str>,
+        session: Option<&str>,
         scope: Option<&SessionScope>,
     ) -> Result<OpenedRoute, Outcome> {
-        scope.ok_or(Outcome::SessionScopeMissing)?;
+        let scope = scope.ok_or(Outcome::SessionScopeMissing)?;
+        self.0.opened.lock().unwrap().push((
+            module_id.into(),
+            session.map(str::to_owned),
+            scope.clone(),
+        ));
+        if session.is_some() {
+            let gate = self.0.command_open_gate.lock().unwrap().clone();
+            if let Some(gate) = gate {
+                let _permit = gate.acquire().await.unwrap();
+            }
+        }
         let (_tx, pushes) = tokio::sync::mpsc::channel(1);
         Ok(OpenedRoute {
             route: Arc::new(FakeRoute {
@@ -239,6 +307,7 @@ pub struct FakeHost {
     /// The reply the next launch refuses with, if any.
     pub refuse: Mutex<Option<Value>>,
     pub fail_next_rows: Mutex<Option<ReadError>>,
+    pub refuse_delete: Mutex<bool>,
     pub history_reads: std::sync::atomic::AtomicUsize,
     pub next: Mutex<u64>,
     pub defer_next_landing: Mutex<bool>,
@@ -278,6 +347,7 @@ impl FakeHost {
             launches: Mutex::default(),
             refuse: Mutex::default(),
             fail_next_rows: Mutex::default(),
+            refuse_delete: Mutex::new(false),
             history_reads: std::sync::atomic::AtomicUsize::new(0),
             next: Mutex::new(0),
             defer_next_landing: Mutex::new(false),
@@ -612,7 +682,9 @@ impl Host for FakeHost {
     }
 
     async fn delete(&self, _key: &str, session: &SessionId) -> bool {
-        if std::mem::take(&mut *self.fail_next_delete.lock().unwrap()) {
+        if std::mem::take(&mut *self.fail_next_delete.lock().unwrap())
+            || *self.refuse_delete.lock().unwrap()
+        {
             return false;
         }
         let mut sessions = self.sessions.lock().unwrap();

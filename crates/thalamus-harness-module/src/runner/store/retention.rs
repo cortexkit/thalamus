@@ -1,7 +1,6 @@
 //! Durable cleanup receipts and write fences for retired session lifetimes.
 use super::*;
 
-// Add per-session user-command invocation/job tables here when they are introduced.
 const CONTENT_TABLES: &[&str] = &[
     "harness_runner_system",
     "harness_runner_run",
@@ -14,6 +13,7 @@ const CONTENT_TABLES: &[&str] = &[
     "harness_runner_crash_edit",
     "harness_runner_transition",
     "harness_runner_landing_intent",
+    "harness_runner_user_command",
 ];
 
 pub(super) fn enable(db: &SqliteStore) -> Result<(), Error> {

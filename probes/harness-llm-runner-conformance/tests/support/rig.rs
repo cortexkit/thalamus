@@ -170,6 +170,22 @@ fn setup_answer(setup: &cortexkit_role_llm_runner_conformance::CompactionSetup) 
         }
     }
 }
+
+fn command_plan(
+    session: &str,
+    fixture: &cortexkit_role_llm_runner_conformance::UserCommandFixture,
+) -> Value {
+    let mut providers = vec![
+        json!({"provider":"conformance-tools","tools":[{"name":"conformance_echo","capabilities":[]}]}),
+    ];
+    if fixture.collision {
+        providers.insert(0, json!({"provider":"conformance-compaction","tools":[]}));
+    }
+    let composition = json!({"providers":providers,"step_transform_items":[]});
+    json!({"tool_items":providers.iter().map(|provider|json!({"provider":provider["provider"],"preset":"conformance","params":{"user_command_fixture":session}})).collect::<Vec<_>>(),
+        "system_text_items":[],"step_transform_items":[],"interactive":fixture.interactive,
+        "composition_digest":cortexkit_role_tool_provider::catalog::composition_digest(&composition).unwrap(),"composition":composition})
+}
 impl Subject {
     pub fn new() -> Self {
         let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -331,6 +347,14 @@ impl Subject {
         session: &str,
         stamp: &RouteStamp,
     ) -> Result<route::Route, HarnessError> {
+        self.bound_root(&instance.root, session, stamp).await
+    }
+    async fn bound_root(
+        &self,
+        root: &Path,
+        session: &str,
+        stamp: &RouteStamp,
+    ) -> Result<route::Route, HarnessError> {
         let id = stamp
             .principal
             .strip_prefix("reserved:")
@@ -338,19 +362,13 @@ impl Subject {
         if !SCOPE_OWNERS.contains(&id) {
             return Err(error("unknown fixture principal"));
         }
-        let consumer: Value = serde_json::from_slice(
-            &std::fs::read(instance.root.join(format!("{id}.json"))).map_err(error)?,
-        )
-        .map_err(error)?;
+        let consumer: Value =
+            serde_json::from_slice(&std::fs::read(root.join(format!("{id}.json"))).map_err(error)?)
+                .map_err(error)?;
         // The principal and scope in the bind are produced by the daemon, not injected into the runner.
-        let request = json!({"op":"route.open","target":{"kind":"management_surface","module_id":"thalamus-harness"},"identity":{"project_root":instance.root.join("project"),"harness":"opencode","session":session},"consumer_identity":consumer,"scope":{"owner":{"kind":"reserved","module_id":id},"ref":"conformance","scope_epoch":1}});
-        let route =
-            route::Route::open(&instance.root.join("runtime/subc-connection.json"), request)
-                .await?;
-        self.captures
-            .lock()
-            .unwrap()
-            .routed(session, &instance.root)?;
+        let request = json!({"op":"route.open","target":{"kind":"management_surface","module_id":"thalamus-harness"},"identity":{"project_root":root.join("project"),"harness":"opencode","session":session},"consumer_identity":consumer,"scope":{"owner":{"kind":"reserved","module_id":id},"ref":"conformance","scope_epoch":1}});
+        let route = route::Route::open(&root.join("runtime/subc-connection.json"), request).await?;
+        self.captures.lock().unwrap().routed(session, root)?;
         Ok(route)
     }
 }
@@ -364,14 +382,15 @@ impl Harness for Subject {
         // The runner's crash hooks (compiled with its `runner-crash-hooks` feature)
         // sit at these points. StepRecorded and DispatchIntent have none: OpenCode
         // runs the model step and the tool dispatch itself, and the runner only sees
-        // them afterwards in host history. FoldRecorded and CompactionApplied belong
-        // to compaction, which the runner does not serve.
+        // them afterwards in host history. This adapter does not yet arm the
+        // FoldRecorded and CompactionApplied cuts for its compaction fixtures.
         [
             (ADMITTED, "after the transaction holding the new session, its send and run"),
             (SEND_RECORDED, "after the send's transaction, before the host receives the prompt"),
             (TOOL_RESULT_RECORDED, "after the transaction ingesting a finished host row that closes a tool call; OpenCode may already be past it"),
             (TERMINAL, "after the transaction recording the run's terminal state"),
             (RETENTION_TOMBSTONED, "after the tombstone and content erasure, before the host copy is deleted"),
+            (USER_COMMAND_FORWARDED, "after the durable command reservation and provider request, before storing the first reply"),
         ]
         .into_iter()
         .map(|(point, note)| PointDeclaration {
@@ -431,6 +450,69 @@ impl Harness for Subject {
 
 #[async_trait::async_trait]
 impl LlmRunnerSubject for Subject {
+    async fn prepare_user_commands(
+        &self,
+        session: &str,
+        fixture: &cortexkit_role_llm_runner_conformance::UserCommandFixture,
+    ) -> Result<(String, Map<String, Value>), HarnessError> {
+        self.model.shared.0.lock().unwrap().user_commands.insert(
+            session.into(),
+            model::UserCommandScript::new(fixture.collision),
+        );
+        let mut fields = self.send_fields(session, true);
+        fields.insert("plan".into(), command_plan(session, fixture));
+        let root = self.captures.lock().unwrap().root_for(session)?;
+        let project = std::fs::canonicalize(root.join("project")).map_err(error)?;
+        let reference = cortexkit_role_llm_runner::session_ref(
+            "opencode",
+            project
+                .to_str()
+                .ok_or_else(|| error("project root is not UTF-8"))?,
+            session,
+        );
+        Ok((reference.as_str().into(), fields))
+    }
+    async fn user_command_observation(
+        &self,
+        session: &str,
+    ) -> Result<cortexkit_role_llm_runner_conformance::UserCommandObservation, HarnessError> {
+        use cortexkit_role_llm_runner_conformance::RunnerRoute;
+        let root = self.captures.lock().unwrap().root_for(session)?;
+        // A fresh owner read makes the test build query the private host's real
+        // /command endpoint. Missing or failed observations never mean no menus.
+        let route = self.bound_root(&root, session, &self.owner_stamp()).await?;
+        match route.request("session.head", json!({})).await {
+            Ok(cortexkit_role_llm_runner_conformance::Reply::Response(_)) => {}
+            other => return Err(error(format!("host observation read failed: {other:?}"))),
+        }
+        let (calls, requests) = {
+            let state = self.model.shared.0.lock().unwrap();
+            let calls = state
+                .user_commands
+                .get(session)
+                .ok_or_else(|| error("command fixture not installed"))?
+                .calls
+                .clone();
+            let model = state
+                .sessions
+                .get(session)
+                .ok_or_else(|| error("model script not installed"))?;
+            let requests: Vec<_> = state
+                .requests
+                .iter()
+                .filter(|request| request["model"] == model.as_str())
+                .cloned()
+                .collect();
+            (calls, requests)
+        };
+        let mut observation = self
+            .captures
+            .lock()
+            .unwrap()
+            .user_commands(session, calls)?;
+        observation.model_inputs.extend(requests);
+        Ok(observation)
+    }
     fn capabilities(&self) -> BTreeSet<Capability> {
         let mut declared = advertised(thalamus_harness_module::runner::GROUPS);
         // The one fixture capability the rig implements: the provider holds a call
@@ -569,10 +651,7 @@ impl LlmRunnerSubject for Subject {
             .compaction
             .get(session)
             .map(|script| script.calls.clone())
-            .unwrap_or_default()
-            .into_iter()
-            .map(|request_id| cortexkit_role_llm_runner_conformance::CompactionCall { request_id })
-            .collect();
+            .unwrap_or_default();
         self.captures.lock().unwrap().observe(session, calls)
     }
     fn tool_provider_module(&self) -> String {
@@ -705,4 +784,27 @@ fn declared_groups_are_exactly_the_runner_advertised_ones() {
     }
     // The runner hosts a compaction provider, so the compaction group is declared.
     assert!(advertised(groups).contains(&Capability::Compaction));
+    assert!(advertised(groups).contains(&Capability::UserCommands));
+}
+
+#[test]
+fn user_command_fixture_plans_are_admitted_and_collision_has_two_providers() {
+    for collision in [false, true] {
+        let fixture = cortexkit_role_llm_runner_conformance::UserCommandFixture {
+            collision,
+            interactive: false,
+            host_replies_outside_history: false,
+        };
+        let plan = command_plan("fixture-session", &fixture);
+        let decoded = thalamus_harness_module::runner::plan::PlanSpec::decode(
+            plan.as_object().unwrap(),
+            false,
+        )
+        .unwrap();
+        assert!(!decoded.interactive);
+        assert_eq!(decoded.tool_items.len(), if collision { 2 } else { 1 });
+        for item in decoded.tool_items {
+            assert_eq!(item.params["user_command_fixture"], "fixture-session");
+        }
+    }
 }
