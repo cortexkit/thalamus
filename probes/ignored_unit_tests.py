@@ -58,6 +58,9 @@ CORPUS_REPLAYS = {
 LOCAL_HOST_BINARY = {
     # Private pinned hosts expose the effective bootstrap config/runtime; no operator state or quota.
     "thalamus-harness-opencode host::tests::real_opencode_bootstrap_config",
+    # THALAMUS_OPENCODE_BIN (1.18.35) and a not-yet-existing THALAMUS_LIVE_EVIDENCE: one private
+    # host start, timed, proving OpenCode's config-dir npm install has nothing to do.
+    "thalamus-harness-opencode host::tests::real_opencode_config_dirs_need_no_install",
     "thalamus-harness-pi host::tests::real_pi_bootstrap_config",
     # THALAMUS_OPENCODE_BIN (1.18.35), python3: the llm-runner/v1 surface admits a private
     # session, sends, steers, reads, checks status and subscribes; loopback fake model.

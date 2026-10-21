@@ -17,6 +17,8 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod config_dirs;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod logging;
 pub use identity::ProcessIdentity;
 use thalamus_harness::process_identity as identity;
@@ -1065,6 +1067,14 @@ fn prepare_spawn_mode(
             if launch.native_tools {
                 command.env("THALAMUS_NATIVE_TOOLS", "true");
             }
+        }
+        if lane == HostLane::V1 {
+            // OpenCode 1.x holds plugin loading until a dependency install in each of its
+            // configuration directories finishes, and that install goes to the npm registry
+            // unless the directory is already in its installed state. The directories are read
+            // from the finished command's environment, and only those inside the launch
+            // directory are seeded.
+            config_dirs::seed_owned(&command, &state_dir, &version)?;
         }
         // OpenCode cannot inherit our temporary listening socket, so release its chosen port
         // before spawn. If another listener claims the port, it cannot pass authenticated

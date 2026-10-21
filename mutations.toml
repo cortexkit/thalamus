@@ -1246,6 +1246,20 @@ expect_red = ["host::tests::initial_identity_read_failure_kills_and_reaps_child"
 expect_message = "initial identity failure must kill and reap the owned child"
 
 [[control]]
+id = "opencode-host-seeds-config-dirs"
+guards = "A V1 launch seeds every OpenCode configuration directory inside its launch directory, so OpenCode's per-directory npm install is a no-op instead of a registry install that delays plugin loading past the startup budget"
+file = "crates/thalamus-harness-opencode/src/host.rs"
+old = "config_dirs::seed_owned(&command, &state_dir, &version)?;"
+new = "let _ = config_dirs::seed_owned; // NON-VACUITY BREAK: launch without seeding"
+test_file = "crates/thalamus-harness-opencode/src/host/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-opencode"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["host::tests::every_opencode_config_dir_of_a_v1_launch_is_seeded"]
+expect_message = "node_modules is missing"
+
+[[control]]
 id = "opencode-host-startup-log-cap"
 guards = "Private startup diagnostics never exceed one MiB, even while both output streams keep draining"
 file = "crates/thalamus-harness-opencode/src/host/logging.rs"

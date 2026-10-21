@@ -56,6 +56,7 @@ assert args[args.index("--hostname") + 1] == "127.0.0.1"
 port = int(args[args.index("--port") + 1])
 root = Path(os.environ["HOME"]).parent
 (root / "captured.json").write_text(json.dumps(dict(os.environ)))
+(root / "captured_cwd.txt").write_text(os.getcwd())
 token = inherited_token()
 if token is not None:
     (root / "token_read.json").write_text(json.dumps({"token": token}))

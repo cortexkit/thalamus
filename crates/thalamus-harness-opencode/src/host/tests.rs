@@ -528,6 +528,71 @@ async fn real_opencode_bootstrap_config() {
     host.shutdown().await.unwrap();
 }
 
+/// Live startup measurement against an installed OpenCode 1.18.35: one private host start
+/// with a configured plugin, which makes OpenCode wait for its configuration directories'
+/// dependency installs before loading plugins. The launch's `server.log`, a listing of its
+/// global configuration directory and the wall-clock timings are copied into the new
+/// directory `THALAMUS_LIVE_EVIDENCE` before anything is asserted, so a run without seeding
+/// still leaves its evidence.
+#[tokio::test]
+#[ignore = "requires THALAMUS_OPENCODE_BIN (1.18.35) and THALAMUS_LIVE_EVIDENCE; live startup measurement"]
+async fn real_opencode_config_dirs_need_no_install() {
+    let evidence = PathBuf::from(
+        std::env::var_os("THALAMUS_LIVE_EVIDENCE")
+            .expect("set THALAMUS_LIVE_EVIDENCE to a directory path that does not exist yet"),
+    );
+    fs::create_dir(&evidence).unwrap();
+    let fixture = Fixture::new(serde_json::json!({}));
+    let mut config = fixture.config.clone();
+    config.executable = std::env::var_os("THALAMUS_OPENCODE_BIN")
+        .expect("set THALAMUS_OPENCODE_BIN")
+        .into();
+    let started = Instant::now();
+    let mut host = start_managed(config, fixture.bridge(HostLane::V1))
+        .await
+        .unwrap();
+    let ready = started.elapsed();
+    // A request served by the launch's own instance makes OpenCode load that instance's
+    // configuration and plugins.
+    host.endpoint().get("/config").await.unwrap();
+    let configured = started.elapsed();
+    let state_dir = host.record().unwrap().state_dir.clone();
+    host.shutdown().await.unwrap();
+    let config_dir = state_dir.join("config/opencode");
+    fs::copy(
+        state_dir.join(STARTUP_LOG_FILE),
+        evidence.join("server.log"),
+    )
+    .unwrap();
+    let listing = |dir: &Path| {
+        fs::read_dir(dir)
+            .map(|entries| {
+                let mut names: Vec<String> = entries
+                    .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                    .collect();
+                names.sort();
+                names.join(" ")
+            })
+            .unwrap_or_else(|e| format!("unreadable: {e}"))
+    };
+    let summary = format!(
+        "state_dir={}\nready_ms={}\nconfig_served_ms={}\nconfig_dir=[{}]\nnode_modules=[{}]\n",
+        state_dir.display(),
+        ready.as_millis(),
+        configured.as_millis(),
+        listing(&config_dir),
+        listing(&config_dir.join("node_modules")),
+    );
+    fs::write(evidence.join("summary.txt"), &summary).unwrap();
+    eprintln!("LIVE_CONFIG_DIRS {summary}");
+    let log = fs::read_to_string(evidence.join("server.log")).unwrap();
+    assert!(
+        !log.contains("dependency install"),
+        "OpenCode ran a dependency install"
+    );
+    assert_eq!(listing(&config_dir.join("node_modules")), "");
+}
+
 #[tokio::test]
 async fn readiness_deadline_stops_failed_host() {
     let fixture = Fixture::new(serde_json::json!({"healthy": false}));
@@ -1702,4 +1767,233 @@ async fn real_opencode2_kill_escalation_reaps_tool_groups() {
     eprintln!("KILL_ESCALATION tools={tools:?} left_after={left:?}");
     assert!(left.is_ok(), "tool processes outlived the server's SIGKILL");
     assert_eq!(operator_listener(), before, "operator port 9999 changed");
+}
+
+/// Whether OpenCode 1.18.35's `Npm.install(dir, {add: [@opencode-ai/plugin]})` takes its
+/// no-op path in a writable `dir`: `node_modules` exists, and every name declared in
+/// `package.json` (any dependency kind) or added is a key of the root entry of
+/// `package-lock.json` (any dependency kind). Unreadable JSON counts as `{}`, as in OpenCode.
+/// Only names are compared, never versions.
+fn npm_install_is_noop(dir: &Path) -> Result<(), String> {
+    if !dir.join("node_modules").exists() {
+        return Err("node_modules is missing, so OpenCode installs from the registry".into());
+    }
+    let read = |name: &str| -> serde_json::Value {
+        fs::read(dir.join(name))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_else(|| serde_json::json!({}))
+    };
+    let names = |value: &serde_json::Value| -> std::collections::BTreeSet<String> {
+        [
+            "dependencies",
+            "devDependencies",
+            "peerDependencies",
+            "optionalDependencies",
+        ]
+        .iter()
+        .filter_map(|kind| value.get(kind).and_then(serde_json::Value::as_object))
+        .flat_map(|map| map.keys().cloned())
+        .collect()
+    };
+    let mut declared = names(&read("package.json"));
+    declared.insert(config_dirs::PLUGIN_PACKAGE.into());
+    let lock = read("package-lock.json");
+    let locked = names(&lock["packages"][""]);
+    match declared.difference(&locked).next() {
+        Some(name) => Err(format!(
+            "{name} is declared but not locked, so OpenCode reinstalls"
+        )),
+        None => Ok(()),
+    }
+}
+
+/// OpenCode 1.18.35's `ConfigPaths.directories`, recomputed from the environment and working
+/// directory the launched child actually received. It is kept apart from the launch's own
+/// computation, so a configuration directory the launch forgets to seed is still found here.
+fn child_config_directories(env: &serde_json::Value, cwd: &Path) -> Vec<PathBuf> {
+    let var = |key: &str| {
+        env.get(key)
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
+    let home = var("HOME").expect("the child has a HOME");
+    let mut directories = vec![var("XDG_CONFIG_HOME")
+        .unwrap_or_else(|| home.join(".config"))
+        .join("opencode")];
+    let project_config_off = env
+        .get("OPENCODE_DISABLE_PROJECT_CONFIG")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|value| matches!(value.to_ascii_lowercase().as_str(), "true" | "1"));
+    if !project_config_off {
+        directories.extend(
+            cwd.ancestors()
+                .map(|ancestor| ancestor.join(".opencode"))
+                .filter(|candidate| candidate.exists()),
+        );
+    }
+    let opencode_home = var("OPENCODE_TEST_HOME").unwrap_or(home);
+    directories.extend(Some(opencode_home.join(".opencode")).filter(|c| c.exists()));
+    directories.extend(var("OPENCODE_CONFIG_DIR"));
+    directories
+}
+
+fn sorted_entries(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// The exact files a seeded directory holds, with their modes, and its emptied `node_modules`.
+fn assert_seeded_shape(dir: &Path) {
+    assert_eq!(
+        sorted_entries(dir),
+        [
+            ".gitignore",
+            "node_modules",
+            "package-lock.json",
+            "package.json"
+        ],
+        "{}",
+        dir.display()
+    );
+    assert!(
+        sorted_entries(&dir.join("node_modules")).is_empty(),
+        "{}",
+        dir.display()
+    );
+    for (name, mode) in [
+        ("", 0o700),
+        ("node_modules", 0o700),
+        ("package.json", 0o600),
+        ("package-lock.json", 0o600),
+        (".gitignore", 0o600),
+    ] {
+        let path = dir.join(name);
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            mode,
+            "{}",
+            path.display()
+        );
+    }
+}
+
+#[test]
+fn seeded_config_dir_makes_opencode_npm_install_a_no_op() {
+    let root = thalamus_core::test_scratch_dir("opencode-config-seed");
+    fs::create_dir_all(&root).unwrap();
+    let scratch = Scratch(root);
+    let dir = scratch.path().join("config/opencode");
+
+    // The oracle refuses an unseeded directory, so a pass below is not vacuous.
+    fs::create_dir_all(&dir).unwrap();
+    assert!(npm_install_is_noop(&dir)
+        .unwrap_err()
+        .contains("node_modules"));
+
+    config_dirs::seed_config_dir(&dir, "1.18.35").unwrap();
+    npm_install_is_noop(&dir).unwrap();
+    assert_seeded_shape(&dir);
+    let read = |name: &str| fs::read(dir.join(name)).unwrap();
+    let json = |name: &str| serde_json::from_slice::<serde_json::Value>(&read(name)).unwrap();
+    assert_eq!(
+        json("package.json"),
+        serde_json::json!({"dependencies": {"@opencode-ai/plugin": "1.18.35"}})
+    );
+    assert_eq!(
+        json("package-lock.json")["packages"][""]["dependencies"],
+        serde_json::json!({"@opencode-ai/plugin": "1.18.35"})
+    );
+    assert_eq!(
+        String::from_utf8(read(".gitignore")).unwrap(),
+        "node_modules\npackage.json\npackage-lock.json\nbun.lock\n.gitignore"
+    );
+
+    // Seeding the same directory again, even over a temporary file an interrupted launch left
+    // behind, leaves the same bytes and nothing else.
+    let before: Vec<Vec<u8>> = ["package.json", "package-lock.json", ".gitignore"]
+        .map(read)
+        .to_vec();
+    fs::write(dir.join(".package.json.thalamus-pending"), b"partial").unwrap();
+    config_dirs::seed_config_dir(&dir, "1.18.35").unwrap();
+    assert_seeded_shape(&dir);
+    assert_eq!(
+        ["package.json", "package-lock.json", ".gitignore"]
+            .map(read)
+            .to_vec(),
+        before
+    );
+    npm_install_is_noop(&dir).unwrap();
+
+    // Each condition is necessary: an unlocked declared name, or a lock without the plugin
+    // package, sends OpenCode back to the registry.
+    fs::write(
+        dir.join("package.json"),
+        r#"{"dependencies":{"@opencode-ai/plugin":"1.18.35","left-pad":"1.3.0"}}"#,
+    )
+    .unwrap();
+    assert!(npm_install_is_noop(&dir).unwrap_err().contains("left-pad"));
+    config_dirs::seed_config_dir(&dir, "1.18.35").unwrap();
+    fs::write(dir.join("package-lock.json"), r#"{"packages":{"":{}}}"#).unwrap();
+    assert!(npm_install_is_noop(&dir)
+        .unwrap_err()
+        .contains("@opencode-ai/plugin"));
+}
+
+/// The configuration directories inside `state_dir` that the most recently started child
+/// will use, each checked to be in OpenCode's installed state.
+fn assert_child_config_dirs_seeded(state_dir: &Path) -> Vec<PathBuf> {
+    let env: serde_json::Value =
+        serde_json::from_slice(&fs::read(state_dir.join("captured.json")).unwrap()).unwrap();
+    let cwd = PathBuf::from(fs::read_to_string(state_dir.join("captured_cwd.txt")).unwrap());
+    // Directories outside the launch directory belong to the operator or a project and are
+    // never written, so only the launch's own are required to be seeded.
+    let mut owned: Vec<PathBuf> = child_config_directories(&env, &cwd)
+        .into_iter()
+        .filter(|dir| dir.starts_with(state_dir))
+        .collect();
+    for dir in &owned {
+        npm_install_is_noop(dir).unwrap_or_else(|why| panic!("{}: {why}", dir.display()));
+        assert_seeded_shape(dir);
+    }
+    owned.sort();
+    owned
+}
+
+#[tokio::test]
+async fn every_opencode_config_dir_of_a_v1_launch_is_seeded() {
+    let fixture = Fixture::new(serde_json::json!({}));
+    let mut host = start_managed(fixture.config.clone(), fixture.bridge(HostLane::V1))
+        .await
+        .unwrap();
+    let state_dir = host.record().unwrap().state_dir.clone();
+    assert_eq!(
+        assert_child_config_dirs_seeded(&state_dir),
+        [state_dir.join("config/opencode")]
+    );
+    host.shutdown().await.unwrap();
+
+    // A tool run can create `.opencode` in the private home or working directory; OpenCode
+    // then installs there too, so a relaunch on the same tree must seed them as well.
+    fs::create_dir(state_dir.join("home/.opencode")).unwrap();
+    fs::create_dir(state_dir.join("work/.opencode")).unwrap();
+    fs::remove_file(state_dir.join("captured.json")).unwrap();
+    let mut resumed = TestHost(
+        super::resume_managed(fixture.config.clone(), fixture.bridge(HostLane::V1))
+            .await
+            .unwrap(),
+    );
+    let mut expected = vec![
+        state_dir.join("config/opencode"),
+        state_dir.join("home/.opencode"),
+        state_dir.join("work/.opencode"),
+    ];
+    expected.sort();
+    assert_eq!(assert_child_config_dirs_seeded(&state_dir), expected);
+    resumed.shutdown().await.unwrap();
 }
