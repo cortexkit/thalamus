@@ -181,13 +181,17 @@ mod tests {
     use super::*;
     #[test]
     fn participant_io_does_not_hold_the_delivery_ledger_mutex() {
+        // A file store in a temporary directory, not `:memory:`: the store takes its lease
+        // beside the database, and for `:memory:` that is the working directory, which
+        // under `cargo test` is this crate's source folder.
+        let dir = tempfile::tempdir().unwrap();
         let store = std::sync::Arc::new(
             cortexkit_store::open_sqlite(&cortexkit_store_types::StorageDescriptor {
                 module_id: "test".into(),
                 storage_namespace: "test".into(),
                 isolation: cortexkit_store_types::Isolation::Module,
                 backend: cortexkit_store_types::StorageBackend::Sqlite {
-                    path: ":memory:".into(),
+                    path: dir.path().join("store.db").to_string_lossy().into_owned(),
                 },
             })
             .unwrap(),
