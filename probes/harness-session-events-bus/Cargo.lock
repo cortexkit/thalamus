@@ -288,9 +288,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-llm-runner"
-version = "0.3.4"
+version = "0.3.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ddd8d0b337a66b5a558860a6919d41407d505d6eb0f37c5e9528fc9006f1b009"
+checksum = "7006b726f98b86c3ba000edd46a920fd89312a812053bb350640e27bcd23c10b"
 dependencies = [
  "serde",
  "serde_jcs",
@@ -1723,6 +1723,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "subtle",
+ "thalamus-high-water",
  "tokio",
  "tokio-stream",
 ]
@@ -1782,6 +1783,7 @@ dependencies = [
  "thalamus-harness-claude",
  "thalamus-harness-opencode",
  "thalamus-harness-pi",
+ "thalamus-high-water",
  "thalamus-runner-core",
  "tokio",
  "tracing",
@@ -1823,6 +1825,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "thalamus-high-water"
+version = "0.1.0"
+dependencies = [
+ "cortexkit-store",
+ "libc",
+ "rand 0.8.7",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "thalamus-runner-core"
 version = "0.1.0"
 dependencies = [
@@ -1833,6 +1848,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "thalamus-high-water",
 ]
 
 [[package]]

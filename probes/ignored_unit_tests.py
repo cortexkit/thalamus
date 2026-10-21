@@ -178,11 +178,14 @@ def listed(run_ignored: str) -> set[str]:
 
 
 def listed_in(run_ignored: str, selection: list[str]) -> set[str]:
+    # --locked: a stale lockfile must fail this check. Without it, cargo quietly rewrites
+    # the lockfile, which dirties the checkout and hides the staleness from everyone else.
     result = subprocess.run(
         [
             "cargo",
             "nextest",
             "list",
+            "--locked",
             *selection,
             "--color",
             "never",
