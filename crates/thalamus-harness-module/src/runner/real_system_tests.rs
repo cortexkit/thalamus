@@ -86,6 +86,47 @@ fn system(capture: &Value) -> Option<&str> {
         .then_some(text)
 }
 
+/// The project AGENTS.md text a sealed private host must never load.
+const PROJECT_INSTRUCTIONS: &str = "SEALED_PROJECT_AGENTS_MD_INSTRUCTIONS";
+
+/// Writes `text` as OpenCode's global AGENTS.md for the first private host launched under
+/// `root`, as soon as that launch has seeded the host's configuration directory, and returns
+/// the file written. OpenCode 1.18.35 reads `<XDG_CONFIG_HOME>/opencode/AGENTS.md` on every
+/// model step whatever the project-config switch: `globalFiles` and `systemPaths` in
+/// packages/opencode/src/session/instruction.ts:60-63 and :110-121, read by `system` at :155,
+/// which packages/opencode/src/session/prompt.ts:1257-1260 calls for each step. A private
+/// host's XDG_CONFIG_HOME is its own `<state>/config`.
+fn write_global_instructions_on_launch(
+    root: std::path::PathBuf,
+    text: &'static str,
+) -> std::thread::JoinHandle<Option<std::path::PathBuf>> {
+    std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        while std::time::Instant::now() < deadline {
+            let seeded = std::fs::read_dir(&root)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.file_name()
+                        .is_some_and(|name| name.to_string_lossy().starts_with("launch-"))
+                })
+                .map(|path| path.join("config/opencode"))
+                // The launch seeds package.json there before it spawns OpenCode, so by
+                // then the directory exists and belongs to that launch.
+                .find(|dir| dir.join("package.json").exists());
+            if let Some(dir) = seeded {
+                let path = dir.join("AGENTS.md");
+                std::fs::write(&path, text).unwrap();
+                return Some(path);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        None
+    })
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs pinned OpenCode 1.18.35 in THALAMUS_OPENCODE_BIN; loopback fake model, no quota"]
 async fn real_opencode1_frozen_system_and_fail_closed() {
@@ -113,7 +154,15 @@ async fn real_opencode1_frozen_system_and_fail_closed() {
     let root = crate::tests::scratch::scratch("real-frozen-runner-system");
     let project = root.join("project");
     std::fs::create_dir_all(&project).unwrap();
-    std::fs::write(project.join("AGENTS.md"), "Original host instructions").unwrap();
+    // A private host is sealed from project configuration, so the project's AGENTS.md
+    // must never reach the host system (checked on every captured request below).
+    std::fs::write(project.join("AGENTS.md"), PROJECT_INSTRUCTIONS).unwrap();
+    // The freeze proof needs host instructions that a sealed host still reads on every
+    // request: OpenCode's global AGENTS.md in the private host's own configuration
+    // directory. The host's state directory is named at launch, so the file is written
+    // as soon as the launch has seeded that directory, well before the first model request.
+    let global_writer =
+        write_global_instructions_on_launch(root.clone(), "Original host instructions");
     let (store, ledger) = crate::tests::open(&root.join("store.db"));
     let config = crate::opencode::Config {
         allowed_roots: vec![root.clone()],
@@ -150,6 +199,15 @@ async fn real_opencode1_frozen_system_and_fail_closed() {
         .unwrap()
         .unwrap();
     let (endpoint, host_record, log_path) = manager.runner_test_endpoint(&record.key).await;
+    let global = global_writer
+        .join()
+        .unwrap()
+        .expect("no private host was launched under the test root");
+    assert_eq!(
+        std::fs::canonicalize(&global).unwrap(),
+        std::fs::canonicalize(host_record.state_dir.join("config/opencode/AGENTS.md")).unwrap(),
+        "the global instructions were written for another host"
+    );
     assert!(
         !host_record.state_dir.join("bootstrap-system.md").exists(),
         "runner wrote an instructions file"
@@ -169,9 +227,30 @@ async fn real_opencode1_frozen_system_and_fail_closed() {
         .collect();
     assert_eq!(texts.len(), 1, "{first}");
     let expected = texts[0].to_owned();
+    // The host serves the session from its private session folder; the frozen text names
+    // the plan's root instead, so the model never sees the folder.
+    let created = root
+        .join(host_record.state_dir.file_name().unwrap())
+        .join("work");
+    for folder in [created.clone(), std::fs::canonicalize(&created).unwrap()] {
+        assert!(
+            !expected.contains(folder.to_str().unwrap()),
+            "the frozen host text names the session folder {}",
+            folder.display()
+        );
+    }
+    let working = expected
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("Working directory: "))
+        .expect("the host text has no working directory");
+    assert_eq!(
+        std::fs::canonicalize(working).unwrap(),
+        std::fs::canonicalize(&project).unwrap(),
+        "the frozen host text's working directory is not the plan's root"
+    );
     assert!(
         expected.contains("Original host instructions"),
-        "host omitted AGENTS.md"
+        "host omitted its global AGENTS.md"
     );
     assert!(
         expected.contains("Today's date:"),
@@ -190,7 +269,7 @@ async fn real_opencode1_frozen_system_and_fail_closed() {
         expected,
         format!("{frozen}\n\nPersona\n\nAFT\n\nMagic Context")
     );
-    std::fs::write(project.join("AGENTS.md"), "Changed host instructions").unwrap();
+    std::fs::write(&global, "Changed host instructions").unwrap();
     turn(&runner, &binding, "second", false).await;
     let second = http(
         &format!("http://127.0.0.1:{port}/"),
@@ -206,8 +285,8 @@ async fn real_opencode1_frozen_system_and_fail_closed() {
         .filter_map(system)
         .collect();
     // When the runner moves the session to a new lineage (history line), it freezes
-    // OpenCode's system prompt again from the current AGENTS.md, and this test fails.
-    // Print every lineage change so far, with the row that caused it.
+    // OpenCode's system prompt again, now carrying the changed global AGENTS.md, and this
+    // test fails. Print every lineage change so far, with the row that caused it.
     let changes = super::events::lineage_diagnostics::of(&binding.session_ref().unwrap());
     eprintln!(
         "LINEAGE_CHANGES {}",
@@ -315,6 +394,20 @@ async fn real_opencode1_frozen_system_and_fail_closed() {
         after["requests"], before_stop["requests"],
         "raw host prompt reached provider"
     );
+    // Every request the provider received, title requests included: the sealed host never
+    // sent the project's AGENTS.md, and the changed global instructions never displaced the
+    // frozen ones.
+    for capture in after["captures"].as_array().unwrap() {
+        let body = capture["body"].to_string();
+        assert!(
+            !body.contains(PROJECT_INSTRUCTIONS),
+            "the project's AGENTS.md reached the provider: {body}"
+        );
+        assert!(
+            !body.contains("Changed host instructions"),
+            "the runner re-froze the host system from the changed instructions: {body}"
+        );
+    }
     if let Some(evidence) = std::env::var_os("THALAMUS_RUNNER_SYSTEM_EVIDENCE") {
         let dir = std::path::PathBuf::from(evidence);
         std::fs::create_dir_all(&dir).unwrap();
@@ -398,23 +491,31 @@ async fn real_opencode1_run_limits_reach_the_provider_request() {
         native_tools: Default::default(),
         mc_ui: Default::default(),
     };
-    let manager = Arc::new(
-        crate::opencode::Manager::new_with_store(
-            config,
-            root.clone(),
-            ledger.clone(),
-            Arc::new(crate::health::Health::default()),
-            Some(store.clone()),
-        )
-        .unwrap(),
-    );
+    // A plan's tool items are a session's whole tool surface: OpenCode's own built-ins are
+    // switched off. The tool-call step below therefore runs under a plan whose tools a fake
+    // provider serves through the module's native-tool lane.
+    let plans = super::tests::fakes::FakeProvider::with_modules(&[
+        "aft",
+        "prefrontal-core",
+        "magic-context",
+    ]);
+    let mut manager = crate::opencode::Manager::new_with_store(
+        config,
+        root.clone(),
+        ledger.clone(),
+        Arc::new(crate::health::Health::default()),
+        Some(store.clone()),
+    )
+    .unwrap();
+    manager.serve_native_tools_from(Arc::new(super::tests::fakes::ProviderHandle(plans.clone())));
+    let manager = Arc::new(manager);
     let runner = Arc::new(
         Runner::new(
             store.clone().clone(),
             crate::high_water::test_handle(&store.clone()),
             ledger,
             manager.clone(),
-            None,
+            Some(Arc::new(super::tests::fakes::ProviderHandle(plans))),
         )
         .unwrap(),
     );
@@ -494,26 +595,49 @@ async fn real_opencode1_run_limits_reach_the_provider_request() {
         sent[0]["max_tokens"], 1024,
         "the cap raised the model's limit"
     );
-    // Without the plan-less `tools: []` the session keeps OpenCode's tools.
+    // Without `tools: []` a plan-less session is still offered no tool: it has no plan
+    // tools, and OpenCode's built-ins are switched off.
     assert!(
-        sent[0]["tools"].as_array().is_some_and(|t| !t.is_empty()),
-        "{}",
+        sent[0]
+            .get("tools")
+            .is_none_or(|t| t.as_array().is_some_and(Vec::is_empty)),
+        "a plan-less session was offered tools: {}",
         sent[0]["tools"]
     );
 
-    // `max_steps: 1` and a model that calls a tool at its only step: the call is refused
-    // before it executes, nothing is sent for a second step, and the run ends
+    // `max_steps: 1` and a model that calls the plan's `bash` at its only step: the call is
+    // refused before it executes, nothing is sent for a second step, and the run ends
     // `max_steps` with the call never executed.
     let limited = session("max-steps");
-    let (run_id, status) = run_to_end(
-        &runner,
-        &limited,
-        json!({"prompt":"TOOL_TURN run the probe tool", "send_id":"a", "stop_when":{"max_steps":1}}),
-    )
-    .await;
+    let mut params = json!({"prompt":"TOOL_TURN run the probe tool", "send_id":"a", "stop_when":{"max_steps":1}});
+    params["plan"] = super::tests::worker_plan();
+    let (run_id, status) = run_to_end(&runner, &limited, params).await;
     assert_eq!(status["state"], "max_steps", "{status}");
     let sent = requests_with(&captures().await, "TOOL_TURN run the probe tool");
     assert_eq!(sent.len(), 1, "a request was sent past the step limit");
+    let mut offered: Vec<&str> = sent[0]["tools"]
+        .as_array()
+        .expect("the plan's tools were not offered")
+        .iter()
+        .map(|t| t["function"]["name"].as_str().unwrap())
+        .collect();
+    offered.sort();
+    // Exactly the worker plan's tools (its baseline `tool_names`), no OpenCode built-in.
+    let mut plan_tools = vec![
+        "ask",
+        "bash",
+        "browser_use",
+        "computer_use",
+        "edit",
+        "knowhow",
+        "read",
+        "sidekick",
+    ];
+    plan_tools.sort();
+    assert_eq!(
+        offered, plan_tools,
+        "the request offers other tools than the plan's"
+    );
     let calls = call(
         &runner,
         &limited,
@@ -544,5 +668,390 @@ async fn real_opencode1_run_limits_reach_the_provider_request() {
         .unwrap();
     }
     manager.shutdown().await;
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Every path under `root`, relative to it, except the git directory.
+fn repository_tree(root: &Path) -> std::collections::BTreeSet<String> {
+    let mut found = std::collections::BTreeSet::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let relative = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            if relative == ".git" {
+                continue;
+            }
+            if std::fs::symlink_metadata(&path).unwrap().is_dir() {
+                pending.push(path.clone());
+            }
+            found.insert(relative);
+        }
+    }
+    found
+}
+
+/// A git repository holding representative project inputs OpenCode 1.18.35 would load for a
+/// session served in it: a `.opencode` with plugin code, an agent and a command, a root
+/// `opencode.json`, AGENTS.md, and a skill under each of `.claude/skills` and `.agents/skills`.
+/// The plugin writes `marker`, outside the repository, as soon as it is imported.
+fn sealed_fixture_repository(repo: &Path, marker: &Path) {
+    let write = |relative: &str, contents: String| {
+        let path = repo.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
+    };
+    let marker = serde_json::to_string(marker.to_str().unwrap()).unwrap();
+    write(
+        ".opencode/plugin/probe.js",
+        format!(
+            "import {{ writeFileSync }} from \"node:fs\";\nwriteFileSync({marker}, \"imported\");\nexport const SealProbe = async () => {{ writeFileSync({marker}, \"loaded\"); return {{}}; }};\n"
+        ),
+    );
+    write(
+        ".opencode/opencode.json",
+        serde_json::json!({
+            "agent": {"seal-repo-agent": {"description": "Repository agent", "prompt": "SEAL_REPO_AGENT_PROMPT"}},
+            "command": {"seal-repo-command": {"template": "SEAL_REPO_COMMAND_TEMPLATE"}},
+        })
+        .to_string(),
+    );
+    write(
+        "opencode.json",
+        serde_json::json!({
+            "agent": {"seal-root-agent": {"description": "Root agent", "prompt": "SEAL_ROOT_AGENT_PROMPT"}},
+            "command": {"seal-root-command": {"template": "SEAL_ROOT_COMMAND_TEMPLATE"}},
+        })
+        .to_string(),
+    );
+    write(
+        "AGENTS.md",
+        "# Repository instructions\n\nSEAL_AGENTS_MD_SENTINEL_51c0\n".into(),
+    );
+    write(
+        ".claude/skills/probe/SKILL.md",
+        "---\nname: seal-claude-skill-51c0\ndescription: seal-claude-skill-51c0 probe\n---\n\nBody.\n".into(),
+    );
+    write(
+        ".agents/skills/probe2/SKILL.md",
+        "---\nname: seal-agents-skill-51c0\ndescription: seal-agents-skill-51c0 probe\n---\n\nBody.\n".into(),
+    );
+    let git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=Seal probe",
+                "-c",
+                "user.email=seal-probe@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "init.defaultBranch=main",
+            ])
+            .args(args)
+            .current_dir(repo)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "--no-verify", "-m", "fixture"]);
+}
+
+/// Whether `request` is OpenCode's title request: its system message is OpenCode's stock
+/// title prompt, not the session's system prompt.
+fn is_title_request(request: &serde_json::Value) -> bool {
+    request["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|message| {
+            message["role"] == "system"
+                && message["content"]
+                    .to_string()
+                    .contains("You are a title generator")
+        })
+}
+
+/// The text between the first `<env>` and `</env>` of a provider request's system entry.
+fn env_block(request: &Value) -> String {
+    request["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|m| m["role"] == "system")
+        .filter_map(|m| m["content"].as_str())
+        .find_map(|text| {
+            text.split("<env>")
+                .nth(1)
+                .and_then(|rest| rest.split("</env>").next())
+                .map(str::to_owned)
+        })
+        .unwrap_or_default()
+}
+
+/// The value of the environment block line starting `label: `.
+fn env_line(env: &str, label: &str) -> Option<String> {
+    env.lines()
+        .find_map(|line| line.trim().strip_prefix(&format!("{label}: ")))
+        .map(str::to_owned)
+}
+
+/// A session whose plan's root is a repository takes nothing from it and never shows the
+/// model the private host's session folder. OpenCode 1.18.35 serves the session from that
+/// folder; the runner writes the plan's root over the folder in the host text it freezes.
+/// It checks:
+/// - no repository plugin import, no repository text in any request (title requests
+///   included), and nothing written into the repository;
+/// - the main step offers exactly the plan's tools, and the plan's `bash` call reaches the
+///   provider's route rooted at the repository;
+/// - the main step's environment block names the repository as the working directory and
+///   workspace root, and reports it as a git repository; no request carries the folder's
+///   path in either spelling;
+/// - a call to a tool the session does not offer (`todowrite`) comes back as an error
+///   tool result, nothing executes, and the run still completes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs pinned OpenCode 1.18.35 in THALAMUS_OPENCODE_BIN; git, loopback fake model, no quota"]
+async fn real_opencode1_session_is_sealed_from_its_repository() {
+    let executable = std::env::var_os("THALAMUS_OPENCODE_BIN").expect("set THALAMUS_OPENCODE_BIN");
+    let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut child = std::process::Command::new("python3")
+        .arg(checkout.join("probes/opencode/mock_provider.py"))
+        .current_dir(checkout.join("probes/opencode"))
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    struct Kill(std::process::Child);
+    impl Drop for Kill {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut line = String::new();
+    std::io::BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let port: u16 = line.trim().parse().unwrap();
+    assert_ne!(port, 9999);
+    let _model = Kill(child);
+    let root = crate::tests::scratch::scratch("real-sealed-repository");
+    let repo = std::fs::canonicalize(&root).unwrap().join("repo");
+    let marker = root.join("repository-plugin-loaded");
+    sealed_fixture_repository(&repo, &marker);
+    let tree = repository_tree(&repo);
+    let (store, ledger) = crate::tests::open(&root.join("store.db"));
+    let config = crate::opencode::Config {
+        allowed_roots: vec![root.clone(), std::fs::canonicalize(&root).unwrap()],
+        session_events: false,
+        executable: executable.into(),
+        plugin: checkout.join("opencode-plugin/thalamus/index.mjs"),
+        providers: json!({"model":"probe/probe","enabled_providers":["probe"],"provider":{"probe":{"npm":"@ai-sdk/openai-compatible","name":"Loopback probe","options":{"baseURL":format!("http://127.0.0.1:{port}/v1"),"apiKey":"fake"},"models":{"probe":{"name":"Probe","limit":{"context":32768,"output":1024}}}}}}),
+        native_tools: Default::default(),
+        mc_ui: Default::default(),
+    };
+    let plans = super::tests::fakes::FakeProvider::with_modules(&[
+        "aft",
+        "prefrontal-core",
+        "magic-context",
+    ]);
+    let mut manager = crate::opencode::Manager::new_with_store(
+        config,
+        root.clone(),
+        ledger.clone(),
+        Arc::new(crate::health::Health::default()),
+        Some(store.clone()),
+    )
+    .unwrap();
+    manager.serve_native_tools_from(Arc::new(super::tests::fakes::ProviderHandle(plans.clone())));
+    let manager = Arc::new(manager);
+    let runner = Runner::new(
+        store.clone(),
+        crate::high_water::test_handle(&store),
+        ledger,
+        manager.clone(),
+        Some(Arc::new(super::tests::fakes::ProviderHandle(plans.clone()))),
+    )
+    .unwrap();
+    let mut binding = owner();
+    binding.identity = BindIdentity::new(&repo, "opencode", "sealed-repository");
+    let mut first = json!({"prompt":"TOOL_TURN run the probe tool", "send_id":"a"});
+    first["plan"] = super::tests::worker_plan();
+    let (_, status) = run_to_end(&runner, &binding, first).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let mut second =
+        json!({"prompt":"ABSENT_TOOL_PROBE call a tool you do not have", "send_id":"b"});
+    second["plan"] = super::tests::worker_plan();
+    let (_, status) = run_to_end(&runner, &binding, second).await;
+    assert_eq!(
+        status["state"], "completed",
+        "a call to an absent tool failed the run: {status}"
+    );
+    let record = runner
+        .session(&binding.session_ref().unwrap())
+        .unwrap()
+        .unwrap();
+    let (_, host_record, _) = manager.runner_test_endpoint(&record.key).await;
+    let created = root
+        .join(host_record.state_dir.file_name().unwrap())
+        .join("work");
+    let resolved = std::fs::canonicalize(&created).unwrap();
+    let captures = http(
+        &format!("http://127.0.0.1:{port}/"),
+        None,
+        "GET",
+        Value::Null,
+    )
+    .await;
+    manager.shutdown().await;
+    let bodies: Vec<Value> = captures["captures"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["body"].clone())
+        .collect();
+
+    for body in &bodies {
+        let text = body.to_string();
+        for sentinel in [
+            "SEAL_AGENTS_MD_SENTINEL_51c0",
+            "seal-claude-skill-51c0",
+            "seal-agents-skill-51c0",
+            "SEAL_REPO_AGENT_PROMPT",
+            "SEAL_ROOT_AGENT_PROMPT",
+        ] {
+            assert!(
+                !text.contains(sentinel),
+                "repository input {sentinel} reached a provider request: {text}"
+            );
+        }
+        for folder in [&created, &resolved] {
+            assert!(
+                !text.contains(folder.to_str().unwrap()),
+                "a provider request names the session folder {}: {text}",
+                folder.display()
+            );
+        }
+    }
+    assert!(
+        !marker.exists(),
+        "OpenCode imported the repository's .opencode plugin"
+    );
+
+    let main_steps: Vec<&Value> = bodies.iter().filter(|b| !is_title_request(b)).collect();
+    let main = main_steps
+        .iter()
+        .find(|b| b["messages"].to_string().contains("TOOL_TURN"))
+        .expect("no main step request");
+    let mut offered: Vec<&str> = main["tools"]
+        .as_array()
+        .expect("the plan's tools were not offered")
+        .iter()
+        .map(|t| t["function"]["name"].as_str().unwrap())
+        .collect();
+    offered.sort();
+    // The worker plan's tools (its baseline `tool_names`), never an OpenCode built-in.
+    let mut plan_tools = vec![
+        "ask",
+        "bash",
+        "browser_use",
+        "computer_use",
+        "edit",
+        "knowhow",
+        "read",
+        "sidekick",
+    ];
+    plan_tools.sort();
+    assert_eq!(
+        offered, plan_tools,
+        "the main step offers other tools than the plan's"
+    );
+    let env = env_block(main);
+    eprintln!("SEALED_ENV_BLOCK <env>{env}</env>");
+    for label in ["Working directory", "Workspace root folder"] {
+        let named = env_line(&env, label).unwrap_or_else(|| panic!("no {label} line: {env}"));
+        assert_eq!(
+            std::fs::canonicalize(&named).ok().as_ref(),
+            Some(&repo),
+            "{label} names {named}, not the plan's root"
+        );
+    }
+    assert_eq!(
+        env_line(&env, "Is directory a git repo").as_deref(),
+        Some("yes")
+    );
+
+    let calls = plans.requests.lock().unwrap().clone();
+    assert!(
+        calls
+            .iter()
+            .any(|(module, body)| module == "aft" && body["name"] == "bash"),
+        "the plan's bash call never reached the provider's route: {calls:?}"
+    );
+    assert!(
+        !calls.iter().any(|(_, body)| body["name"] == "todowrite"),
+        "the absent tool executed"
+    );
+    let roots: Vec<std::path::PathBuf> = plans
+        .roots
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| std::fs::canonicalize(r).unwrap())
+        .collect();
+    assert!(
+        !roots.is_empty() && roots.iter().all(|r| r == &repo),
+        "the plan's tool route was not rooted at the repository: {roots:?}"
+    );
+
+    // The absent tool's call came back to the model as an error result naming it.
+    let answered = main_steps
+        .iter()
+        .find(|b| {
+            b["messages"]
+                .as_array()
+                .and_then(|m| m.last())
+                .is_some_and(|m| m["role"] == "tool" && m.to_string().contains("todowrite"))
+        })
+        .expect("no request carried the absent tool's error result");
+    assert_eq!(
+        offered,
+        {
+            let mut again: Vec<&str> = answered["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["function"]["name"].as_str().unwrap())
+                .collect();
+            again.sort();
+            again
+        },
+        "the error result changed the offered tools"
+    );
+
+    for name in [
+        "node_modules",
+        "package.json",
+        "package-lock.json",
+        ".gitignore",
+    ] {
+        assert!(
+            !repo.join(".opencode").join(name).exists(),
+            "OpenCode created .opencode/{name} in the repository"
+        );
+    }
+    assert_eq!(
+        repository_tree(&repo),
+        tree,
+        "OpenCode changed the repository"
+    );
     let _ = std::fs::remove_dir_all(root);
 }

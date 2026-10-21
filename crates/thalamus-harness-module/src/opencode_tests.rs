@@ -605,8 +605,19 @@ async fn provider_report(port: u16) -> Value {
     task.abort();
     value
 }
-async fn provider_requests(port: u16) -> u64 {
-    provider_report(port).await["requests"].as_u64().unwrap()
+/// Whether `request` is OpenCode's title request: its system message is OpenCode's stock
+/// title prompt, not the session's system prompt.
+fn is_title_request(request: &Value) -> bool {
+    request["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|message| {
+            message["role"] == "system"
+                && message["content"]
+                    .to_string()
+                    .contains("You are a title generator")
+        })
 }
 fn real_config(executable: PathBuf, plugin: PathBuf, port: u16) -> Config {
     Config {
@@ -1040,19 +1051,51 @@ async fn real_opencode_native_tools_off_and_on_provider_envelope() {
                 )
                 .await
                 .unwrap();
-            tokio::time::timeout(Duration::from_secs(15), async {
-                while provider_requests(port).await < 2 {
+            // Title requests carry OpenCode's own title prompt and no tools; only the
+            // session's main steps are compared.
+            let main_steps = |report: Value| -> Vec<Value> {
+                report["captures"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|capture| !is_title_request(&capture["body"]))
+                    .cloned()
+                    .collect()
+            };
+            let needed = if enabled { 2 } else { 1 };
+            let captures = tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    let steps = main_steps(provider_report(port).await);
+                    if steps.len() >= needed {
+                        return steps;
+                    }
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             })
             .await
-            .expect("host never completed tool loop");
-            let captures = provider_report(port).await["captures"]
-                .as_array()
-                .unwrap()
-                .clone();
-            let definitions =
-                |capture: &Value| capture["body"]["tools"].as_array().unwrap().clone();
+            .expect("host never sent the expected main steps");
+            let definitions = |capture: &Value| {
+                capture["body"]["tools"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+            };
+            if !enabled {
+                // Every OpenCode built-in is switched off and the plan offered nothing, so
+                // the model is offered no tool at all.
+                assert!(
+                    definitions(&captures[0]).is_empty(),
+                    "built-in tools reached the model: {}",
+                    captures[0]["body"]["tools"]
+                );
+                assert!(
+                    owner.opens.lock().unwrap().is_empty(),
+                    "flag-off connected to AFT"
+                );
+                println!("OpenCode 1.18.35 native_tools=false model={model}: no tool offered");
+                manager.shutdown().await;
+                continue;
+            }
             assert_eq!(
                 definitions(&captures[0]),
                 definitions(&captures[1]),
@@ -1069,12 +1112,27 @@ async fn real_opencode_native_tools_off_and_on_provider_envelope() {
                 names.len(),
                 "duplicate builtin names in outgoing request"
             );
-            assert!(!names.contains(&"shell") && !names.contains(&"patch"));
-            assert!(names.contains(&"read") && names.contains(&"bash"));
-            assert_eq!(names.contains(&"edit"), model == "probe");
-            assert_eq!(names.contains(&"write"), model == "probe");
-            assert_eq!(names.contains(&"apply_patch"), model != "probe");
-            if enabled {
+            // Exactly the plan's tools, as OpenCode offers them to this model: `apply_patch`
+            // to gpt models, `edit` and `write` to the others.
+            let mut expected: Vec<String> = crate::native_tools::tests::catalog(3000)["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["name"].as_str().unwrap().to_owned())
+                .filter(|name| match name.as_str() {
+                    "apply_patch" => model != "probe",
+                    "edit" | "write" => model == "probe",
+                    _ => true,
+                })
+                .collect();
+            expected.sort();
+            let mut sorted: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+            sorted.sort();
+            assert_eq!(
+                sorted, expected,
+                "the request offers other tools than the plan's"
+            );
+            {
                 for name in ["read", "bash", "outline"] {
                     let def = defs.iter().find(|t| t["function"]["name"] == name).unwrap();
                     assert_eq!(def["function"]["description"], format!("AFT OWNER {name}"));
@@ -1103,22 +1161,8 @@ async fn real_opencode_native_tools_off_and_on_provider_envelope() {
                 assert!(captures[1]["body"]["messages"]
                     .to_string()
                     .contains("AFT_MODULE_EXECUTED"));
-            } else {
-                assert!(
-                    owner.opens.lock().unwrap().is_empty(),
-                    "flag-off connected to AFT"
-                );
-                assert!(!names.contains(&"outline"));
-                let bash = defs
-                    .iter()
-                    .find(|t| t["function"]["name"] == "bash")
-                    .unwrap();
-                assert_ne!(bash["function"]["description"], "AFT OWNER bash");
-                assert!(captures[1]["body"]["messages"]
-                    .to_string()
-                    .contains("PROBE_TOOL"));
             }
-            println!("OpenCode 1.18.35 native_tools={enabled} model={model}: {} captured requests, {} unique tools; builtin and module-call controls passed", captures.len(), names.len());
+            println!("OpenCode 1.18.35 native_tools={enabled} model={model}: {} main steps, {} unique tools; plan-only and module-call controls passed", captures.len(), names.len());
             manager.shutdown().await;
         }
     }

@@ -13,7 +13,7 @@ mod crash_points;
 #[path = "tests_entry_authority.rs"]
 mod entry_authority;
 #[path = "../../tests/support/runner_fakes.rs"]
-mod fakes;
+pub(super) mod fakes;
 #[path = "tests_recovery.rs"]
 mod recovery;
 #[path = "tests_retention.rs"]
@@ -947,6 +947,26 @@ async fn plan_admission_refusals_write_nothing() {
             }),
             "plan_stale",
             json!({"differences": [{"kind": "tools", "provider": "aft", "missing": [], "unexpected": ["write"]}]}),
+        ),
+        // OpenCode checks `write` and `apply_patch` under the `edit` permission, so a plan
+        // with either and no `edit` would lose them to the switch that keeps OpenCode's own
+        // `edit` out; it is refused instead.
+        (
+            Box::new(|_, p| {
+                p["plan"]["composition"]["providers"][0]["tools"] = json!([
+                    {"name": "apply_patch", "capabilities": ["code.edit/v1"]},
+                    {"name": "bash", "capabilities": ["shell.exec/v1"]},
+                    {"name": "read", "capabilities": ["code.read/v1"]},
+                    {"name": "write", "capabilities": ["code.edit/v1"]},
+                ]);
+                p["plan"]["composition_digest"] =
+                    json!(cortexkit_role_tool_provider::catalog::composition_digest(
+                        &p["plan"]["composition"]
+                    )
+                    .unwrap());
+            }),
+            "invalid_params",
+            json!({"field": "plan.composition", "conflict": "edit_permission", "tools": ["write", "apply_patch"], "requires": "edit"}),
         ),
     ];
     for (setup, code, detail) in cases {

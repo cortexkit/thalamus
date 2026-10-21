@@ -53,6 +53,8 @@ pub struct FakeProvider {
     pub pull_gates: Mutex<BTreeMap<String, Arc<tokio::sync::Semaphore>>>,
     pub late: Mutex<Vec<Value>>,
     pub opened: Mutex<Vec<(String, Option<String>, SessionScope)>>,
+    /// Every project root a session's tools were asked to be served for.
+    pub roots: Mutex<Vec<std::path::PathBuf>>,
 }
 
 impl FakeProvider {
@@ -234,6 +236,11 @@ pub struct ProviderHandle(pub Arc<FakeProvider>);
 
 #[async_trait]
 impl Provider for ProviderHandle {
+    /// Records the root and keeps serving from the same fake.
+    fn for_root(&self, root: &std::path::Path) -> Option<Arc<dyn Provider>> {
+        self.0.roots.lock().unwrap().push(root.to_owned());
+        None
+    }
     async fn modules(&self) -> Result<Vec<String>, Outcome> {
         Ok(self.0.modules.lock().unwrap().iter().cloned().collect())
     }

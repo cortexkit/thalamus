@@ -207,6 +207,50 @@ async fn bridge_system_route_serves_the_modules_durable_composition() {
     }
 }
 
+/// OpenCode's host text names the host's private session folder; the shim writes the plan's
+/// root over it, in either spelling, before the text is frozen, and reports the root's git
+/// status. Later requests replay the frozen bytes whatever the host sends.
+#[tokio::test]
+async fn system_text_names_the_plan_root_instead_of_the_session_folder() {
+    use super::real_system_tests::http;
+    let (f, key, native) = admitted().await;
+    let bridge = crate::bridge::Bridge::with_shim_store_for_tests(
+        Arc::new(crate::health::Health::default()),
+        f.store.clone(),
+    )
+    .unwrap();
+    let launch = bridge.launch().unwrap();
+    launch.set_runner_session(Some(&key));
+    let folder = std::path::Path::new("/state/launch-a/work");
+    launch.set_session_paths(
+        thalamus_harness_opencode::runner::host_text::SessionPaths::with_git_status(
+            folder,
+            std::path::Path::new("/plan/root"),
+            false,
+        ),
+    );
+    let auth = format!("Bearer {}", launch.token);
+    let reply = http(&format!("{}/bridge/v2/admit", bridge.url), Some(&auth), "POST", json!({"protocol_version":2,"request_id":uuid::Uuid::new_v4(),"session_id":native,"plugin_version":"0.1.0","opencode_version":"1.18.35","capabilities":{"model_send_gate":true,"tool_gate":true,"observe_hooks":["event","chat.message","tool.execute.after"],"native_tools":false}})).await;
+    assert_eq!(reply["runner_managed"], true);
+    let host = "<env>\n  Working directory: /state/launch-a/work\n  Workspace root folder: /state/launch-a/work\n  Is directory a git repo: yes\n</env>\nSee /state/launch-a/work/src.";
+    let expected = "<env>\n  Working directory: /plan/root\n  Workspace root folder: /plan/root\n  Is directory a git repo: no\n</env>\nSee /plan/root/src.\n\nPersona\n\nAFT\n\nMagic Context";
+    for sent in [host, "Changed host naming /state/launch-a/work"] {
+        let reply = http(&format!("{}/bridge/v3/shim/system", bridge.url), Some(&auth), "POST", json!({"protocol_version":3,"request_id":uuid::Uuid::new_v4(),"session_id":native,"model":"p/m","host_system":sent})).await;
+        assert_eq!(reply["system"], expected);
+    }
+    let frozen: String = f
+        .store
+        .with_conn(|c| {
+            c.query_row(
+                "SELECT host FROM harness_runner_system WHERE session_ref=?1",
+                [&key],
+                |r| r.get(0),
+            )
+        })
+        .unwrap();
+    assert!(!frozen.contains(folder.to_str().unwrap()), "{frozen}");
+}
+
 #[tokio::test]
 async fn expiry_erases_prefix_and_new_lineage_captures_fresh_host() {
     let (f, key, native) = admitted().await;

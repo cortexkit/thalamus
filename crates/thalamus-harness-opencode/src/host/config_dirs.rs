@@ -63,6 +63,11 @@ fn truthy(value: Option<OsString>) -> bool {
 ///   or at `/` outside a repository; walking to `/` here yields a superset;
 /// - an existing `.opencode` in the home directory (`OPENCODE_TEST_HOME`, else `HOME`);
 /// - `OPENCODE_CONFIG_DIR`, when set.
+///
+/// A private host launch sets `OPENCODE_DISABLE_PROJECT_CONFIG` and removes every inherited
+/// `OPENCODE_*` variable, so for its child this is only the launch's own global configuration
+/// directory and, when a tool run has created it, the private home's `.opencode`. No project
+/// or operator directory is in the set, whichever project a session is served in.
 pub(super) fn config_directories(command: &Command) -> io::Result<Vec<PathBuf>> {
     let home = non_empty(child_env(command, "HOME"))
         .map(PathBuf::from)

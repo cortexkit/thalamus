@@ -95,7 +95,16 @@ class Mock(BaseHTTPRequestHandler):
             self.wfile.write(b'{"error":{"message":"PROBE_FAILURE","type":"invalid_request_error"}}')
             return
         text = json.dumps(body.get("messages", []))
-        if "TOOL_TURN" in text and not any(m.get("role") == "tool" for m in body.get("messages", [])):
+        messages = body.get("messages", [])
+        last = messages[-1] if messages else {}
+        if last.get("role") == "user" and "ABSENT_TOOL_PROBE" in json.dumps(last.get("content")):
+            # A call to a tool the session does not offer; OpenCode must answer it with an
+            # error result instead of failing the run.
+            answer["choices"][0]["message"] = {"role": "assistant", "content": None,
+                "tool_calls": [{"id": "call_absent", "type": "function", "function": {
+                    "name": "todowrite", "arguments": '{"todos":[]}'}}]}
+            answer["choices"][0]["finish_reason"] = "tool_calls"
+        elif "TOOL_TURN" in text and not any(m.get("role") == "tool" for m in body.get("messages", [])):
             answer["choices"][0]["message"] = {"role": "assistant", "content": None,
                 "tool_calls": [{"id": "call_probe", "type": "function", "function": {
                     "name": "bash", "arguments": '{"command":"printf PROBE_TOOL","description":"Print a probe marker"}'}}]}

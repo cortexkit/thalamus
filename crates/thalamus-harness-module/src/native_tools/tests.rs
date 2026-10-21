@@ -17,6 +17,8 @@ pub(crate) struct FakeAft {
     pub targets: std::sync::Mutex<Vec<String>>,
     pub open_errors: std::sync::Mutex<OpenErrors>,
     pub catalog_errors: std::sync::Mutex<std::collections::HashMap<String, Value>>,
+    /// Every project root the provider was asked to serve a session's tools for.
+    pub roots: std::sync::Mutex<Vec<std::path::PathBuf>>,
 }
 impl FakeAft {
     pub fn new(budget_ms: u64) -> Arc<Self> {
@@ -31,6 +33,7 @@ impl FakeAft {
             targets: std::sync::Mutex::new(vec![]),
             open_errors: std::sync::Mutex::new(Default::default()),
             catalog_errors: std::sync::Mutex::new(Default::default()),
+            roots: std::sync::Mutex::new(vec![]),
         })
     }
 }
@@ -46,6 +49,12 @@ pub(crate) fn catalog(budget_ms: u64) -> Value {
 }
 #[async_trait]
 impl Provider for FakeAft {
+    /// Records the root and keeps serving from this one fake, so every route it opens
+    /// afterwards belongs to that root.
+    fn for_root(&self, root: &std::path::Path) -> Option<Arc<dyn Provider>> {
+        self.roots.lock().unwrap().push(root.to_owned());
+        None
+    }
     async fn modules(&self) -> Result<Vec<String>, Outcome> {
         Ok(self.modules.lock().unwrap().clone())
     }

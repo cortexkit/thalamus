@@ -169,6 +169,148 @@ async fn bootstrap_fields_reach_the_private_host_config() {
     assert_eq!(config["tools"]["edit"], false);
 }
 
+/// A module-launched host never offers OpenCode's `skill` tool, nor its system-prompt
+/// listing of skills (which always includes OpenCode's built-in `customize-opencode`),
+/// unless the session's plan registered a tool named `skill`.
+#[tokio::test]
+async fn private_host_denies_skill_unless_the_plan_grants_it() {
+    let root = Scratch(scratch::scratch("core-skill"));
+    let (_, manager) = manager(&root.0, fake_config(&root.0, true));
+    let reply = manager
+        .open_managed(OWNER, &params(&root.0), None)
+        .await
+        .unwrap();
+    assert_eq!(reply["ok"], true, "{reply}");
+    let launch = root
+        .0
+        .join(reply["session"]["host"]["id"].as_str().unwrap());
+    let config: Value =
+        serde_json::from_slice(&fs::read(launch.join("opencode.json")).unwrap()).unwrap();
+    assert_eq!(config["permission"]["skill"], "deny", "{config}");
+
+    let registration = |names: &[&str]| crate::native_tools::Registration {
+        module_id: "provider".into(),
+        preset: None,
+        names: names.iter().map(|name| name.to_string()).collect(),
+        dropped: vec![],
+    };
+    // An operator's own allow does not survive a plan that grants no `skill` tool.
+    let mut settings = json!({"permission": {"*": "allow", "skill": "allow"}});
+    deny_ungranted_skill(&mut settings, &[registration(&["read", "skills"])]);
+    assert_eq!(
+        settings["permission"],
+        json!({"*": "allow", "skill": "deny"})
+    );
+    let mut settings = json!({"permission": {"bash": "deny"}});
+    deny_ungranted_skill(
+        &mut settings,
+        &[registration(&["read"]), registration(&["skill"])],
+    );
+    assert_eq!(settings["permission"], json!({"bash": "deny"}));
+}
+
+/// Every request a module-launched host is sent: one JSON line per POST the fake OpenCode
+/// received, with the `x-opencode-directory` location it named.
+fn host_posts(launch: &std::path::Path) -> Vec<Value> {
+    fs::read_to_string(launch.join("posts.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+fn same_path(a: &std::path::Path, b: &str) -> bool {
+    fs::canonicalize(a).unwrap() == fs::canonicalize(b).unwrap()
+}
+
+/// A module-launched session is served from the host's private session folder: the host
+/// runs there, the session is created there, and every request names it as OpenCode's
+/// location, so nothing of the caller's project is loaded into it. The session itself is
+/// still named by the plan's root: the agent-data record carries the project, not the
+/// folder. Every prompt switches off each OpenCode built-in tool the plan did not register.
+#[tokio::test]
+async fn private_host_serves_its_session_from_its_own_folder_under_the_plan_root() {
+    let root = Scratch(scratch::scratch("core-session-folder"));
+    let (ledger, manager) = manager(&root.0, fake_config(&root.0, true));
+    let project = root.0.join("project");
+    fs::create_dir_all(&project).unwrap();
+    let mut params = params(&root.0);
+    params.project_root = project.to_string_lossy().into_owned();
+    let reply = manager.open_managed(OWNER, &params, None).await.unwrap();
+    assert_eq!(reply["ok"], true, "{reply}");
+    let launch = root
+        .0
+        .join(reply["session"]["host"]["id"].as_str().unwrap());
+    let folder = launch.join("work");
+    assert!(
+        folder.join(".git/HEAD").is_file(),
+        "the session folder is not its own repository"
+    );
+    assert!(same_path(
+        &folder,
+        &fs::read_to_string(launch.join("captured_cwd.txt")).unwrap()
+    ));
+    let posts = host_posts(&launch);
+    let created = posts
+        .iter()
+        .find(|post| post["path"] == "/session")
+        .expect("no session was created");
+    assert!(
+        same_path(&folder, created["directory"].as_str().unwrap()),
+        "the session was created in {}, not the session folder",
+        created["directory"]
+    );
+    let records = ledger.lock().unwrap().agent_session_records().unwrap();
+    assert_eq!(records.len(), 1);
+    assert!(
+        same_path(&project, &records[0].project_root),
+        "the session is named by {}, not the plan's root",
+        records[0].project_root
+    );
+
+    let session: SessionHandle = serde_json::from_value(reply["session"].clone()).unwrap();
+    manager
+        .deliver(
+            OWNER,
+            request(
+                &session,
+                "FOLDER_PROMPT",
+                DeliveryClass::Steer,
+                DeliveryOrigin::Person,
+            ),
+        )
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let prompt = loop {
+        if let Some(prompt) = host_posts(&launch)
+            .into_iter()
+            .find(|post| post["path"].as_str().unwrap().ends_with("/prompt_async"))
+        {
+            break prompt;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no prompt reached the host"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    for post in host_posts(&launch) {
+        assert!(
+            same_path(&folder, post["directory"].as_str().unwrap()),
+            "{} named {} as OpenCode's location",
+            post["path"],
+            post["directory"]
+        );
+    }
+    assert_eq!(
+        prompt["body"]["tools"],
+        thalamus_harness_opencode::runner::builtins::prompt_tools(&[], false),
+        "a plan with no tools must switch off every built-in"
+    );
+    manager.shutdown().await;
+}
+
 #[test]
 fn permissions_only_add_denies_and_never_accept_allows() {
     use crate::management::Permissions;

@@ -35,6 +35,9 @@ struct LaunchState {
     /// model steps through its thin shim, and only then may it call the shim routes.
     runner_managed: bool,
     runner_session_ref: Option<String>,
+    /// The host's private session folder and the plan's root that stands for it in the
+    /// host system text the shim freezes, so no model sees the folder.
+    session_paths: Option<thalamus_harness_opencode::runner::host_text::SessionPaths>,
 }
 #[derive(Clone)]
 pub struct Launch {
@@ -98,6 +101,16 @@ impl Launch {
         if let Ok(mut state) = self.state.lock() {
             state.runner_managed = session_ref.is_some();
             state.runner_session_ref = session_ref.map(str::to_owned);
+        }
+    }
+    /// Names the host's private session folder and the plan's root: before the shim freezes
+    /// OpenCode's own system text, it writes the root wherever that text names the folder.
+    pub(crate) fn set_session_paths(
+        &self,
+        paths: thalamus_harness_opencode::runner::host_text::SessionPaths,
+    ) {
+        if let Ok(mut state) = self.state.lock() {
+            state.session_paths = Some(paths);
         }
     }
     pub fn require_scope(&self, missing: bool) {

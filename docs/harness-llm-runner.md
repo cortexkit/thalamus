@@ -69,11 +69,63 @@ records, including unknown outcomes, expire after 24 hours or at session end.
   items in plan order (or the plan-less send's `system`). The result replaces
   the original system entry. Without plan text (absent or empty), the result is
   exactly the frozen host text, with no added separator. The frozen host includes
-  the environment date and
-  AGENTS.md. It survives store reopen, and is re-frozen only on a new lineage
+  the environment date, but never a repository's AGENTS.md or CLAUDE.md nor a skill
+  listing (see the sealed host below). It survives store reopen, and is re-frozen only on a new lineage
   or the first request to a different provider/model. A missing composition
   refuses the conversation before any provider send; `chat.params` independently
   verifies the retained array. Stock OpenCode's title prompt is left untouched.
+- **Sealed host.** A module-launched session takes its tools from the session plan core
+  sends, and its system text from that plan (or a plan-less send's `system`); core never
+  relies on the host discovering repository instructions. Core delivers them itself: a
+  short-lived worker session gets them spliced into its prompt, and a head (a long-lived
+  agent session core runs for a project) gets them as a plan system-text item. The
+  module therefore seals every OpenCode 1 session from the project it works on:
+  - *Private session folder.* The session is never opened in the project. OpenCode 1.18.35
+    reads `opencode.json`, plugin code, agents, commands and skills from every `.opencode`
+    directory between the directory a session is opened in and that directory's project
+    root, and its core configuration layer does so whatever
+    `OPENCODE_DISABLE_PROJECT_CONFIG` says. Every session is instead served from the
+    private host's session folder, `<host state>/work`: the host runs there, the session
+    is created there, and every request names it as `x-opencode-directory`. OpenCode takes
+    a directory's project root from git, so the folder holds its own empty git repository
+    and is its own project root; no walk from it reaches a parent directory, the
+    module's data or the operator's `~/.opencode`. The folder lives in the host's durable
+    state, so a resumed session reopens the same one.
+  - *The model never sees the folder.* OpenCode's environment block names the folder as
+    the working directory and workspace root. Before the runner freezes the host text,
+    it replaces every occurrence of the folder's path, both as the module created it and
+    as the filesystem resolves it (`/var` and `/private/var` on macOS), with the plan's
+    root, the bind identity's `project_root`; a path below the folder becomes the same
+    path below the root. The block's exact `Is directory a git repo: yes|no` line, when
+    present, reports whether the root is a git repository, found as OpenCode finds one.
+    Nothing else in the text changes, and every later request replays the frozen bytes.
+  - *Roots stay the plan's.* The session is still named by the bind identity's project
+    root: the ledger, `session_ref`, agent data, session events, Magic Context's binding,
+    restart recovery and the plan's tool routes all use it, never OpenCode's session
+    directory. The plugin's Magic Context lane checks a session against the host's
+    session folder, and takes the project from the module's binding.
+  - *No OpenCode built-in.* A plan's tool items are the session's whole tool surface.
+    Every prompt carries OpenCode's `tools` prompt input switching off each built-in tool
+    1.18.35 offers that the plan did not register itself (`bash`, `read`, `glob`,
+    `grep`, `edit`, `write`, `apply_patch`, `task`, `webfetch`, `websearch`, `todowrite`,
+    `question`, `skill`, `execute`, `lsp`, `plan_exit` and the MCP resource tools), and
+    OpenCode drops a switched-off tool from the request. A plan tool with a built-in's
+    name replaces that built-in and is kept. OpenCode's internal `invalid` tool stays on:
+    OpenCode never offers it to the model, and it turns a call to a tool the session does
+    not have into an error result the model can read, so the run goes on. The built-in
+    `customize-opencode` skill is listed in the system prompt unless the agent's `skill`
+    permission is denied, so the module also denies `skill` in the private host's
+    configuration unless the plan registered a tool of that name.
+  - *`edit` comes with `write` and `apply_patch`.* OpenCode checks `write` and
+    `apply_patch` under the `edit` permission, so switching off its own `edit` would also
+    hide a plan's `write` or `apply_patch`. A plan whose tools include either without
+    `edit` is refused at admission as `invalid_params`, with detail
+    `{"field": "plan.composition", "conflict": "edit_permission", "tools": [...],
+    "requires": "edit"}`.
+  - *Project configuration off.* Every private host, OpenCode 1 and 2, also starts with
+    `OPENCODE_DISABLE_PROJECT_CONFIG=true` and `OPENCODE_DISABLE_EXTERNAL_SKILLS=true` and
+    without any inherited `OPENCODE_*` variable, or `GIT_DIR`, `GIT_WORK_TREE` or
+    `GIT_COMMON_DIR`.
 - **Model.** The send's `model` is `{provider, model, variant?}`. The host runs
   `provider/model`, and `variant` (core sends `"max"`) rides on every prompt of the
   session as OpenCode's `variant` prompt input. A later send may repeat the model or
@@ -165,8 +217,10 @@ groups. The runner honours them on OpenCode 1 and declares each group in
   native session is created with a session permission that denies every tool
   (`{permission: "*", pattern: "*", action: "deny"}`). OpenCode checks a session's own
   rules after the agent's, the last matching rule winning, so the model is offered no
-  tool at all: built-in, plugin, the plan's native tools and MCP tools alike. The rule
-  is never rewritten later. `tools` on any later send, or a non-empty list, is refused
+  tool at all: built-in, plugin, the plan's native tools and MCP tools alike. Every
+  prompt's tool switches (see the sealed host above) replace a session's rules with
+  their own, so for such a session they carry `"*": false` as well, which keeps the
+  same rule. `tools` on any later send, or a non-empty list, is refused
   naming `tools`.
 - **`generation.max_output_tokens`** is frozen at admission. Each model step carries it
   to the plugin, which sets OpenCode's `maxOutputTokens` in `chat.params` to the smaller

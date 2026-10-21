@@ -1260,6 +1260,183 @@ expect_red = ["host::tests::every_opencode_config_dir_of_a_v1_launch_is_seeded"]
 expect_message = "node_modules is missing"
 
 [[control]]
+id = "opencode-host-seals-project-config"
+guards = "Every private host, on both lanes, starts with OpenCode's project configuration off, so a session served in a repository never loads its .opencode config, plugins, agents or commands, its opencode.json, or its AGENTS.md"
+file = "crates/thalamus-harness-opencode/src/host.rs"
+old = '.env("OPENCODE_DISABLE_PROJECT_CONFIG", "true")'
+new = '.env("THALAMUS_MUTANT_PROJECT_CONFIG", "true") // NON-VACUITY BREAK: project config left on'
+test_file = "crates/thalamus-harness-opencode/src/host/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-opencode"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["host::tests::private_hosts_of_both_lanes_never_load_project_config_or_external_skills", "host::tests::every_opencode_config_dir_of_a_v1_launch_is_seeded", "host::tests::v2_launch_uses_api_info_and_pins_environment_and_config"]
+expect_message = "launch is missing OPENCODE_DISABLE_PROJECT_CONFIG"
+
+[[control]]
+id = "opencode-host-seals-external-skills"
+guards = "Every private host, on both lanes, starts with OpenCode's external skill discovery off, so no .claude/skills or .agents/skills above a session's project reaches the model"
+file = "crates/thalamus-harness-opencode/src/host.rs"
+old = '.env("OPENCODE_DISABLE_EXTERNAL_SKILLS", "true");'
+new = '.env("THALAMUS_MUTANT_EXTERNAL_SKILLS", "true"); // NON-VACUITY BREAK: external skills left on'
+test_file = "crates/thalamus-harness-opencode/src/host/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-opencode"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["host::tests::private_hosts_of_both_lanes_never_load_project_config_or_external_skills"]
+expect_message = "launch is missing OPENCODE_DISABLE_EXTERNAL_SKILLS"
+
+[[control]]
+id = "opencode-config-dirs-follow-project-config-switch"
+guards = "The launch's own list of OpenCode configuration directories drops every project .opencode when project configuration is off, so a launch never writes into a directory OpenCode will not load"
+file = "crates/thalamus-harness-opencode/src/host/config_dirs.rs"
+old = 'if !truthy(child_env(command, "OPENCODE_DISABLE_PROJECT_CONFIG")) {'
+new = 'if true || !truthy(child_env(command, "OPENCODE_DISABLE_PROJECT_CONFIG")) { // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-opencode/src/host/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-opencode"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["host::tests::config_directories_drop_project_dirs_when_project_config_is_off", "host::tests::every_opencode_config_dir_of_a_v1_launch_is_seeded"]
+
+[[control]]
+id = "opencode-module-denies-ungranted-skill"
+guards = "A module-launched OpenCode 1 host denies the skill permission unless the plan registered a skill tool, so neither OpenCode's skill tool nor its built-in customize-opencode skill listing reaches the model"
+file = "crates/thalamus-harness-module/src/opencode.rs"
+old = "deny_ungranted_skill(&mut providers, &native_registrations);"
+new = "let _ = deny_ungranted_skill; // NON-VACUITY BREAK: skill left to OpenCode's default"
+test_file = "crates/thalamus-harness-module/src/core_open_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["opencode::tests::core_open::private_host_denies_skill_unless_the_plan_grants_it"]
+
+[[control]]
+id = "opencode-module-skill-grant-is-honoured"
+guards = "A plan that registers a tool named skill keeps it: the skill deny applies only when no registration grants it"
+file = "crates/thalamus-harness-module/src/opencode.rs"
+old = "    if !granted {"
+new = "    if !granted || true { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-module/src/core_open_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["opencode::tests::core_open::private_host_denies_skill_unless_the_plan_grants_it"]
+
+[[control]]
+id = "opencode-session-folder-is-its-own-root"
+guards = "A private host's session folder holds its own git repository, so OpenCode takes the folder as the session's project root and no .opencode walk from it reaches a parent, even inside another repository"
+file = "crates/thalamus-harness-opencode/src/host/session_dir.rs"
+old = '    let git = folder.join(".git");'
+new = """    return Ok(folder); // NON-VACUITY BREAK: no repository in the session folder
+    #[allow(unreachable_code)]
+    let git = folder.join(".git");"""
+test_file = "crates/thalamus-harness-opencode/src/host/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-opencode"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["host::tests::session_folder_is_its_own_project_root_and_survives_a_relaunch"]
+
+[[control]]
+id = "opencode-builtins-switch-off-every-ungranted"
+guards = "The prompt tool switches turn off every OpenCode 1.18.35 built-in the plan did not register, so none reaches the model"
+file = "crates/thalamus-harness-opencode/src/runner/builtins.rs"
+old = "        if !granted.iter().any(|name| name == id) {"
+new = '        if !granted.iter().any(|name| name == id) && *id != "bash" { // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-opencode/src/runner/builtins.rs"
+runner = "cargo"
+package = "thalamus-harness-opencode"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["runner::builtins::tests::every_ungranted_builtin_is_switched_off_and_granted_names_are_left_alone"]
+
+[[control]]
+id = "opencode-prompt-carries-tool-switches"
+guards = "Every OpenCode 1 prompt and notice carries the session's tool switches, which OpenCode applies per user message"
+file = "crates/thalamus-harness-opencode/src/runner.rs"
+old = """    if let Some(tools) = tools {
+        body["tools"] = tools.clone();
+    }"""
+new = "    let _ = tools; // NON-VACUITY BREAK: prompts carry no tool switches"
+test_file = "crates/thalamus-harness-opencode/src/runner.rs"
+runner = "cargo"
+package = "thalamus-harness-opencode"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["runner::prompt_body_tests::every_prompt_and_notice_carries_the_session_tool_switches"]
+
+[[control]]
+id = "opencode-module-serves-session-from-host-folder"
+guards = "A module-launched session is created and served in the private host's session folder, never the caller's project, while the ledger still names it by the plan's root"
+file = "crates/thalamus-harness-module/src/opencode.rs"
+old = """            let host_directory = host
+                .session_directory()
+                .map(|folder| folder.to_string_lossy().into_owned());"""
+new = "            let host_directory = project_root.clone(); // NON-VACUITY BREAK: serve the session in the project"
+test_file = "crates/thalamus-harness-module/src/core_open_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["opencode::tests::core_open::private_host_serves_its_session_from_its_own_folder_under_the_plan_root"]
+
+[[control]]
+id = "opencode-module-switches-off-builtins"
+guards = "Every module-launched session's prompts switch off each OpenCode built-in its plan did not register"
+file = "crates/thalamus-harness-module/src/opencode.rs"
+old = "                tools: Some(runner::builtins::prompt_tools(&granted, no_tools)),"
+new = "                tools: None, // NON-VACUITY BREAK: built-ins stay on"
+test_file = "crates/thalamus-harness-module/src/core_open_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["opencode::tests::core_open::private_host_serves_its_session_from_its_own_folder_under_the_plan_root"]
+
+[[control]]
+id = "opencode-plan-without-edit-is-refused"
+guards = "A plan whose tools include write or apply_patch without edit is refused at admission by name, instead of losing those tools to the switch that keeps OpenCode's own edit out"
+file = "crates/thalamus-harness-module/src/runner/plan.rs"
+old = "        edit_family_complete(&listed)?;"
+new = "        let _ = edit_family_complete; // NON-VACUITY BREAK: admit the plan anyway"
+test_file = "crates/thalamus-harness-module/src/runner/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["runner::tests::plan_admission_refusals_write_nothing"]
+
+[[control]]
+id = "opencode-host-text-names-the-plan-root"
+guards = "Before the runner freezes OpenCode's host text, every spelling of the private session folder's path becomes the plan's root, so no model sees the folder"
+file = "crates/thalamus-harness-opencode/src/runner/host_text.rs"
+old = "            text = replace_path(&text, spelling, &self.root);"
+new = "            let _ = (spelling, replace_path); // NON-VACUITY BREAK: the folder stays in the text"
+test_file = "crates/thalamus-harness-opencode/src/runner/host_text.rs"
+runner = "cargo"
+package = "thalamus-harness-opencode"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["runner::host_text::tests::the_session_folder_becomes_the_plan_root_in_both_spellings_and_the_git_line_follows_the_root"]
+
+[[control]]
+id = "opencode-shim-rewrites-host-text-before-freezing"
+guards = "The shim rewrites the session folder to the plan's root in the host text before composing, so the frozen system never names the folder"
+file = "crates/thalamus-harness-module/src/bridge/shim.rs"
+old = "            Some(paths) => paths.rewrite(host),"
+new = "            Some(_) => host.to_owned(), // NON-VACUITY BREAK: freeze the folder's path"
+test_file = "crates/thalamus-harness-module/src/runner/system_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["runner::system_tests::system_text_names_the_plan_root_instead_of_the_session_folder"]
+
+[[control]]
 id = "opencode-host-startup-log-cap"
 guards = "Private startup diagnostics never exceed one MiB, even while both output streams keep draining"
 file = "crates/thalamus-harness-opencode/src/host/logging.rs"
@@ -2625,17 +2802,17 @@ expect_red = ["opencode::tests::core_open::scope_epoch_rotation_keeps_the_same_h
 
 [[control]]
 id = "opencode1-create-carries-project-header"
-guards = "Every OpenCode 1 request selects the project; create cannot silently use the host's private working directory"
+guards = "Every OpenCode 1 request, the create request included, names the host's private session folder as OpenCode's location, so no request falls back to the server's default location"
 file = "crates/thalamus-harness-opencode/src/runner/http.rs"
-old = "if let Some(root) = &self.project_root {"
-new = '''if let Some(root) = self.project_root.as_ref().filter(|_| path != "/session") { // NON-VACUITY BREAK'''
+old = "if let Some(directory) = &self.directory {"
+new = '''if let Some(directory) = self.directory.as_ref().filter(|_| path != "/session") { // NON-VACUITY BREAK'''
 test_file = "crates/thalamus-harness-opencode/src/runner/http.rs"
 runner = "cargo"
 package = "thalamus-harness-opencode"
 target = "--lib"
 select = "expected"
-expect_red = ["runner::http::directory_tests::project_directory_header_is_sent_on_every_session_request"]
-expect_message = "project directory header missing on /session"
+expect_red = ["runner::http::directory_tests::session_folder_header_is_sent_on_every_session_request"]
+expect_message = "session folder header missing on /session"
 
 [[control]]
 id = "opencode2-create-carries-project-header"

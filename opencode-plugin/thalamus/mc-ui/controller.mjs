@@ -29,7 +29,7 @@ export function renderRead(model, stale = false) {
     `${value === undefined || value === null ? "unknown / —" : JSON.stringify(value, null, 2)}`;
 }
 
-export function createUiController({ transport, nativeClient, present, journal = async () => {}, now = Date.now, pause = (ms) => new Promise((r) => setTimeout(r, ms)), report = (error) => process.stderr.write(JSON.stringify({ code: "THALAMUS_UI_FAILED", error }) + "\n") }) {
+export function createUiController({ transport, nativeClient, sessionDirectory, present, journal = async () => {}, now = Date.now, pause = (ms) => new Promise((r) => setTimeout(r, ms)), report = (error) => process.stderr.write(JSON.stringify({ code: "THALAMUS_UI_FAILED", error }) + "\n") }) {
   let binding;
   let capabilities;
   let stale = true;
@@ -54,7 +54,10 @@ export function createUiController({ transport, nativeClient, present, journal =
     const nativeDirectory = result.data.directory;
     if (directory !== undefined && !await sameDirectory(directory, nativeDirectory)) throw uiError("scope_stale", "Directory differs from native session");
     const next = await transport.binding(session);
-    if (!await sameDirectory(next.project_root, nativeDirectory)) throw uiError("scope_stale", "Native directory differs from admitted project");
+    // The module serves every session from the host's private session folder, never from
+    // the admitted project, whose root the binding names. A session served anywhere else
+    // is not this host's.
+    if (typeof sessionDirectory !== "string" || !await sameDirectory(sessionDirectory, nativeDirectory)) throw uiError("scope_stale", "Native directory differs from the host's session folder");
     if (!sameTarget(binding?.target, next.target)) {
       confirmations.clear();
       capabilities = undefined;
@@ -250,7 +253,9 @@ export function createUiController({ transport, nativeClient, present, journal =
       return readDisplay(bound, "mc.read_status", "show-status");
     }
     if (name === "embed-detail") return readDisplay(bound, "mc.read_embed", "embed");
-    return execute(session, `ctx-${name}`, args, bound.project_root, `opencode.rpc/${name}`);
+    // `execute` checks its directory against the native session's, which is the host's
+    // session folder, not the project root the binding names.
+    return execute(session, `ctx-${name}`, args, params.directory, `opencode.rpc/${name}`);
   }
   function controls() {
     return COMMANDS.map((name) => {

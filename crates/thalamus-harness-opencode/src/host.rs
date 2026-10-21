@@ -18,6 +18,8 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod config_dirs;
+mod session_dir;
+pub use session_dir::session_directory;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod logging;
 pub use identity::ProcessIdentity;
@@ -252,6 +254,14 @@ impl HostHandle {
         self.process
             .as_ref()
             .map(|p| p.record.state_dir.join(STARTUP_LOG_FILE))
+    }
+
+    /// The private folder this host serves every session from: its own project root inside
+    /// the host's state directory, the same folder on every launch of that directory.
+    pub fn session_directory(&self) -> Option<PathBuf> {
+        self.process
+            .as_ref()
+            .map(|p| session_directory(&p.record.state_dir))
     }
 
     /// Waits for termination and removes the inventory only after the owned process is gone.
@@ -937,9 +947,12 @@ fn prepare_spawn_mode(
         let state_dir = fs::canonicalize(&config.state_dir)?;
         let executable = fs::canonicalize(&config.executable)?;
         let inventory_dir = fs::canonicalize(&config.inventory_dir)?;
-        for name in ["home", "config", "data", "state", "cache", "work"] {
+        for name in ["home", "config", "data", "state", "cache"] {
             private_dir(&state_dir.join(name))?;
         }
+        // Every session is served from this folder, never from the caller's project; it is
+        // also the host's working directory.
+        let session_folder = session_dir::prepare(&state_dir)?;
         if lane == HostLane::V2 {
             private_dir(&state_dir.join("tmp"))?;
         }
@@ -994,7 +1007,7 @@ fn prepare_spawn_mode(
         let mut command = Command::new(&executable);
         command
             .args(&arguments)
-            .current_dir(state_dir.join("work"))
+            .current_dir(&session_folder)
             .stdin(Stdio::null())
             .stdout(stdout)
             .stderr(stderr)
@@ -1011,6 +1024,11 @@ fn prepare_spawn_mode(
                 || key == "THALAMUS_OPENCODE_VERSION"
                 || key == "OPENAI_API_KEY"
                 || key == "ANTHROPIC_API_KEY"
+                // These would point OpenCode's git at another repository than the
+                // session folder's own, and so give its sessions another project root.
+                || key == "GIT_DIR"
+                || key == "GIT_WORK_TREE"
+                || key == "GIT_COMMON_DIR"
             {
                 command.env_remove(key);
             }
@@ -1023,6 +1041,17 @@ fn prepare_spawn_mode(
             .env("XDG_CACHE_HOME", state_dir.join("cache"))
             .env("OPENCODE_CONFIG", config_path)
             .env("OPENCODE_DISABLE_AUTOUPDATE", "true");
+        // A module-launched session takes its tools and system text only from the session
+        // plan core sends. OpenCode would otherwise read the session's project as well:
+        // every `.opencode` directory from the project up to its git root (or up to `/`
+        // outside git, which reaches the operator's own `~/.opencode`) with its config,
+        // plugin code, agents and commands, plus the project's `opencode.json` and its
+        // AGENTS.md or CLAUDE.md; and it would scan `.claude/skills` and `.agents/skills`
+        // from the project upward. The first flag turns off all project configuration and
+        // instructions, the second the external skill scan. Both lanes are sealed alike.
+        command
+            .env("OPENCODE_DISABLE_PROJECT_CONFIG", "true")
+            .env("OPENCODE_DISABLE_EXTERNAL_SKILLS", "true");
         if lane == HostLane::V1 && bridge.as_ref().is_some_and(|b| b.mc_ui) {
             command.env("OPENCODE_TUI_CONFIG", state_dir.join("tui.json"));
         }
@@ -1035,13 +1064,12 @@ fn prepare_spawn_mode(
             HostLane::V2 => {
                 // OpenCode 2 roots its temp directory at TMPDIR/opencode, shared machine-wide
                 // without a private TMPDIR; it fetches a model catalogue unless told not to;
-                // it reads project config from the working tree; and its shell tool runs the
-                // inherited SHELL. Each is pinned so the launch depends only on this config.
+                // and its shell tool runs the inherited SHELL. Each is pinned so the launch
+                // depends only on this config.
                 command
                     .env("OPENCODE_PASSWORD", &password)
                     .env("TMPDIR", state_dir.join("tmp"))
                     .env("OPENCODE_DISABLE_MODELS_FETCH", "true")
-                    .env("OPENCODE_DISABLE_PROJECT_CONFIG", "true")
                     .env("SHELL", "/bin/sh");
             }
         }

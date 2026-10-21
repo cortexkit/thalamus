@@ -12,14 +12,13 @@ use std::time::Duration;
 pub(super) struct Http {
     base: String,
     authorization: String,
-    project_root: Option<String>,
+    /// The OpenCode location every request is served in: the host's private session
+    /// folder, never the caller's project.
+    directory: Option<String>,
     client: Client<HttpConnector, Full<Bytes>>,
 }
 impl Http {
-    pub fn new(
-        endpoint: ServerEndpoint,
-        project_root: Option<String>,
-    ) -> Result<Self, RunnerError> {
+    pub fn new(endpoint: ServerEndpoint, directory: Option<String>) -> Result<Self, RunnerError> {
         let uri: Uri = endpoint
             .base_url
             .parse()
@@ -35,7 +34,7 @@ impl Http {
             return Err(RunnerError::InvalidEndpoint);
         }
         Ok(Self {
-            project_root,
+            directory,
             base: endpoint.base_url.trim_end_matches('/').into(),
             authorization: format!(
                 "Basic {}",
@@ -60,8 +59,8 @@ impl Http {
             .uri(format!("{}{path}", self.base))
             .header(header::AUTHORIZATION, &self.authorization)
             .header(header::CONTENT_TYPE, "application/json");
-        if let Some(root) = &self.project_root {
-            request = request.header("x-opencode-directory", root);
+        if let Some(directory) = &self.directory {
+            request = request.header("x-opencode-directory", directory);
         }
         let request = request
             .body(Full::new(Bytes::from(bytes)))
@@ -250,7 +249,7 @@ fn base64(input: &[u8]) -> String {
 mod directory_tests {
     use super::*;
     #[tokio::test]
-    async fn project_directory_header_is_sent_on_every_session_request() {
+    async fn session_folder_header_is_sent_on_every_session_request() {
         use hyper::service::service_fn;
         use hyper_util::rt::TokioIo;
         use std::sync::{Arc, Mutex};
@@ -289,7 +288,7 @@ mod directory_tests {
                 base_url: format!("http://{address}"),
                 password: "private".into(),
             },
-            Some("/work/project-a".into()),
+            Some("/state/launch-a/work".into()),
         )
         .unwrap();
         let requests = [
@@ -318,8 +317,8 @@ mod directory_tests {
         for (path, root) in seen.iter() {
             assert_eq!(
                 root.as_deref(),
-                Some("/work/project-a"),
-                "project directory header missing on {path}"
+                Some("/state/launch-a/work"),
+                "session folder header missing on {path}"
             );
         }
     }

@@ -54,6 +54,31 @@ fn empty_object() -> Value {
     json!({})
 }
 
+/// The OpenCode 1 permission, and tool, that loads skills.
+const SKILL_PERMISSION: &str = "skill";
+
+/// Denies OpenCode's `skill` permission in a private host's `settings` unless the session's
+/// plan registered a tool of that name. OpenCode 1.18.35 always registers a built-in
+/// `customize-opencode` skill, offers the `skill` tool, and lists every available skill in
+/// the system prompt unless the agent's `skill` permission is denied
+/// (`SystemPrompt.skills`, packages/opencode/src/session/system.ts:107-118). None of that
+/// comes from the plan, so it must not reach the model. Every prompt's tool switches
+/// (`runner::builtins::prompt_tools`) already drop the `skill` tool from the request, but
+/// not the listing: OpenCode decides that from the agent's permission alone, never the
+/// session's. So the deny also goes into the config's top-level `permission`, which
+/// OpenCode merges into every agent.
+fn deny_ungranted_skill(settings: &mut Value, registrations: &[crate::native_tools::Registration]) {
+    let granted = registrations
+        .iter()
+        .any(|r| r.names.iter().any(|name| name == SKILL_PERMISSION));
+    if !granted {
+        crate::management::Permissions {
+            deny: vec![json!(SKILL_PERMISSION)],
+        }
+        .apply(settings);
+    }
+}
+
 impl Config {
     pub fn from_env() -> Result<Self, Error> {
         let path = std::env::var_os("THALAMUS_HARNESS_CONFIG")
@@ -297,6 +322,15 @@ impl Manager {
     }
 
     /// Route runner-managed model steps through the runner's compaction boundary.
+    /// Serves every session's native tools from `provider`, as a configured provider would.
+    #[cfg(test)]
+    pub(crate) fn serve_native_tools_from(
+        &mut self,
+        provider: Arc<dyn crate::native_tools::Provider>,
+    ) {
+        self.config.native_tools.enabled = true;
+        self.native_provider = Some(provider);
+    }
     pub fn set_step_hook(&self, steps: Arc<dyn crate::bridge::shim::StepHook>) {
         self.bridge.set_step_hook(steps);
     }
@@ -635,6 +669,7 @@ impl Manager {
                             .apply(&mut providers);
                         }
                     }
+                    deny_ungranted_skill(&mut providers, &native_registrations);
                     providers
                 },
                 native_tools: offered,
@@ -688,10 +723,25 @@ impl Manager {
                 base_url: host.endpoint().base_url.clone(),
                 password: host.endpoint().password.clone(),
             };
+            if let (Some(folder), Some(root)) = (host.session_directory(), project_root) {
+                // Two short `git rev-parse` runs, once per launch.
+                launch.set_session_paths(runner::host_text::SessionPaths::new(&folder, root));
+            }
             let project_root = project_root.map(|p| p.to_string_lossy().into_owned());
+            // The session is served from the host's private folder, never from the caller's
+            // project; the project root names the session and roots its plan tools.
+            let host_directory = host
+                .session_directory()
+                .map(|folder| folder.to_string_lossy().into_owned());
+            let granted: Vec<String> = native_registrations
+                .iter()
+                .flat_map(|r| r.names.iter().cloned())
+                .collect();
             let options = RunnerOptions {
                 session_id: session_id.cloned(),
                 project_root,
+                host_directory,
+                tools: Some(runner::builtins::prompt_tools(&granted, no_tools)),
                 admission: Arc::new(launch.clone()),
                 // The same selected model configures the host and every prompt.
                 model: effective_model

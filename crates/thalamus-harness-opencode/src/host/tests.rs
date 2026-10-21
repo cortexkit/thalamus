@@ -613,12 +613,22 @@ async fn readiness_deadline_stops_failed_host() {
     assert!(fixture.records().is_empty());
 }
 
+/// A launch deadline far beyond any machine load, for tests whose fake host never becomes
+/// ready: only the test's own cancellation ends such a start.
+const SCRIPTED_LAUNCH_DEADLINE: Duration = Duration::from_secs(600);
+
 #[tokio::test]
 async fn cancelling_start_reaps_the_inventoried_process() {
-    let fixture = Fixture::new(serde_json::json!({"delay": 10}));
+    // The fake host never answers health, and the start runs under a deadline far longer
+    // than any spawn can take, so it is still waiting for readiness, whatever the load,
+    // when the test sees its inventory record and cancels it.
+    let fixture = Fixture::new(serde_json::json!({"delay": 3600}));
     let config = fixture.config.clone();
-    let task = tokio::spawn(async move { start(config).await });
-    let path = tokio::time::timeout(Duration::from_secs(3), async {
+    let bridge = fixture.bridge(HostLane::V1);
+    let task = tokio::spawn(async move {
+        super::start_managed_within(config, bridge, SCRIPTED_LAUNCH_DEADLINE).await
+    });
+    let path = tokio::time::timeout(SCRIPTED_LAUNCH_DEADLINE, async {
         loop {
             if let Ok(entries) = fs::read_dir(&fixture.config.inventory_dir) {
                 for entry in entries {
@@ -637,7 +647,7 @@ async fn cancelling_start_reaps_the_inventoried_process() {
     task.abort();
     assert!(matches!(task.await, Err(error) if error.is_cancelled()));
     gone(record.process.pid).await;
-    tokio::time::timeout(Duration::from_secs(1), async {
+    tokio::time::timeout(Duration::from_secs(60), async {
         while path.exists() {
             tokio::task::yield_now().await;
         }
@@ -1978,8 +1988,10 @@ async fn every_opencode_config_dir_of_a_v1_launch_is_seeded() {
     );
     host.shutdown().await.unwrap();
 
-    // A tool run can create `.opencode` in the private home or working directory; OpenCode
-    // then installs there too, so a relaunch on the same tree must seed them as well.
+    // A tool run can create `.opencode` in the private home or working directory. OpenCode
+    // always reads the home one, so a relaunch on the same tree must seed it as well. The
+    // working directory's one is project configuration, which a private host never loads,
+    // so it is neither a configuration directory of the child nor written by the launch.
     fs::create_dir(state_dir.join("home/.opencode")).unwrap();
     fs::create_dir(state_dir.join("work/.opencode")).unwrap();
     fs::remove_file(state_dir.join("captured.json")).unwrap();
@@ -1991,9 +2003,157 @@ async fn every_opencode_config_dir_of_a_v1_launch_is_seeded() {
     let mut expected = vec![
         state_dir.join("config/opencode"),
         state_dir.join("home/.opencode"),
-        state_dir.join("work/.opencode"),
     ];
     expected.sort();
     assert_eq!(assert_child_config_dirs_seeded(&state_dir), expected);
+    assert!(
+        sorted_entries(&state_dir.join("work/.opencode")).is_empty(),
+        "the working directory's .opencode is project configuration and must stay untouched"
+    );
+    resumed.shutdown().await.unwrap();
+}
+
+/// Every private host, on either lane, is launched with OpenCode's project configuration and
+/// external skill discovery switched off, so a session served in a repository never loads that
+/// repository's `.opencode` config, plugins, agents, commands, `opencode.json`, AGENTS.md or
+/// CLAUDE.md, nor any `.claude/skills` or `.agents/skills` above it.
+#[tokio::test]
+async fn private_hosts_of_both_lanes_never_load_project_config_or_external_skills() {
+    for (lane, options) in [
+        (HostLane::V1, serde_json::json!({})),
+        (
+            HostLane::V2,
+            serde_json::json!({"lane": "v2", "print_password": true}),
+        ),
+    ] {
+        let fixture = Fixture::new(options);
+        let mut host = start_managed(fixture.config.clone(), fixture.bridge(lane))
+            .await
+            .unwrap();
+        assert_eq!(host.lane(), lane);
+        let state_dir = host.record().unwrap().state_dir.clone();
+        let env: serde_json::Value =
+            serde_json::from_slice(&fs::read(state_dir.join("captured.json")).unwrap()).unwrap();
+        for flag in [
+            "OPENCODE_DISABLE_PROJECT_CONFIG",
+            "OPENCODE_DISABLE_EXTERNAL_SKILLS",
+        ] {
+            assert_eq!(env[flag], "true", "{lane:?} launch is missing {flag}");
+        }
+        host.shutdown().await.unwrap();
+    }
+}
+
+/// The launch's own list of OpenCode configuration directories honours the project-config
+/// switch the way OpenCode does: `true` or `1` in any case drops every project `.opencode`,
+/// and any other value keeps the upward walk.
+#[test]
+fn config_directories_drop_project_dirs_when_project_config_is_off() {
+    let root = thalamus_core::test_scratch_dir("opencode-config-dirs-flag");
+    fs::create_dir_all(&root).unwrap();
+    let scratch = Scratch(root);
+    let home = scratch.path().join("home");
+    let project = scratch.path().join("repo/sub");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&project).unwrap();
+    let project_config = scratch.path().join("repo/.opencode");
+    fs::create_dir(&project_config).unwrap();
+    let mut command = Command::new("true");
+    command
+        .current_dir(&project)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", scratch.path().join("config"))
+        .env_remove("OPENCODE_TEST_HOME")
+        .env_remove("OPENCODE_CONFIG_DIR")
+        .env_remove("OPENCODE_DISABLE_PROJECT_CONFIG");
+    // With the switch absent the project's `.opencode` is found, so the checks below are not
+    // vacuous.
+    assert!(config_dirs::config_directories(&command)
+        .unwrap()
+        .contains(&project_config));
+    for value in ["true", "1", "TRUE"] {
+        command.env("OPENCODE_DISABLE_PROJECT_CONFIG", value);
+        assert_eq!(
+            config_dirs::config_directories(&command).unwrap(),
+            [scratch.path().join("config/opencode")],
+            "{value}"
+        );
+    }
+    // OpenCode reads only `true` and `1` as set.
+    command.env("OPENCODE_DISABLE_PROJECT_CONFIG", "yes");
+    assert!(config_dirs::config_directories(&command)
+        .unwrap()
+        .contains(&project_config));
+}
+
+/// Runs git in `directory` with only the environment and configuration its result depends
+/// on, so the operator's git settings cannot change which repository it finds.
+fn git_in(directory: &Path, args: &[&str]) -> std::process::Output {
+    Command::new("git")
+        .args(args)
+        .current_dir(directory)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_CEILING_DIRECTORIES")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .expect("git must be installed to check the session folder's project root")
+}
+
+/// Every session of a private host is served from its private session folder, which is the
+/// host's working directory and its own project root. OpenCode 1.18.35 takes a directory's
+/// project root from git, as the worktree of the nearest repository at or above it, so git
+/// must find the folder's own repository from the folder and from below it, even when the
+/// whole launch sits inside another repository. A relaunch on the same state directory
+/// reopens the same folder with its contents.
+#[tokio::test]
+async fn session_folder_is_its_own_project_root_and_survives_a_relaunch() {
+    let fixture = Fixture::new(serde_json::json!({}));
+    // The launch lives inside an unrelated repository, whose root a walk must not reach.
+    let outer = git_in(fixture.scratch.path(), &["init", "-q"]);
+    assert!(outer.status.success(), "{outer:?}");
+    let mut host = start(fixture.config.clone()).await.unwrap();
+    let state_dir = host.record().unwrap().state_dir.clone();
+    let folder = host.session_directory().unwrap();
+    assert_eq!(folder, state_dir.join("work"));
+    assert_eq!(
+        fs::read_to_string(state_dir.join("captured_cwd.txt")).unwrap(),
+        folder.to_str().unwrap(),
+        "the host does not run in its session folder"
+    );
+    assert_eq!(
+        fs::read_to_string(folder.join(".git/HEAD")).unwrap(),
+        "ref: refs/heads/main\n"
+    );
+    let below = folder.join("nested/deeper");
+    fs::create_dir_all(&below).unwrap();
+    for start in [&folder, &below] {
+        for query in ["--git-dir", "--git-common-dir"] {
+            let found = git_in(start, &["rev-parse", query]);
+            assert!(found.status.success(), "rev-parse {query}: {found:?}");
+        }
+        let top = git_in(start, &["rev-parse", "--show-toplevel"]);
+        assert!(top.status.success(), "{top:?}");
+        assert_eq!(
+            fs::canonicalize(String::from_utf8(top.stdout).unwrap().trim()).unwrap(),
+            fs::canonicalize(&folder).unwrap(),
+            "git found another project root than the session folder from {}",
+            start.display()
+        );
+    }
+    fs::write(folder.join("kept.txt"), b"session file").unwrap();
+    host.shutdown().await.unwrap();
+
+    let mut resumed =
+        TestHost(prepare_spawn_mode(fixture.config.clone(), v1(), None, true, None).unwrap());
+    assert_eq!(resumed.session_directory().unwrap(), folder);
+    assert_eq!(fs::read(folder.join("kept.txt")).unwrap(), b"session file");
+    let top = git_in(&folder, &["rev-parse", "--show-toplevel"]);
+    assert_eq!(
+        fs::canonicalize(String::from_utf8(top.stdout).unwrap().trim()).unwrap(),
+        fs::canonicalize(&folder).unwrap()
+    );
     resumed.shutdown().await.unwrap();
 }

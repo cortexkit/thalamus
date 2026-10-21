@@ -227,10 +227,12 @@ impl Adapter for Runner {
             .await
             .map_err(|_| OpenSessionError::TransportUnavailable)?
             .ok_or(OpenSessionError::HostGone)?;
-        if let Some(root) = &self.inner.options.project_root {
+        // OpenCode creates the session in the location the request named: the host's
+        // private session folder. A session reporting any other directory was not.
+        if let Some(folder) = &self.inner.options.host_directory {
             if !row["directory"]
                 .as_str()
-                .is_some_and(|actual| crate::same_project_root(root, actual))
+                .is_some_and(|actual| crate::same_project_root(folder, actual))
             {
                 return Err(OpenSessionError::ProjectRootNotApplied);
             }
@@ -272,12 +274,12 @@ impl Adapter for Runner {
         if self
             .inner
             .options
-            .project_root
+            .host_directory
             .as_ref()
-            .is_some_and(|root| {
+            .is_some_and(|folder| {
                 !row["directory"]
                     .as_str()
-                    .is_some_and(|actual| crate::same_project_root(root, actual))
+                    .is_some_and(|actual| crate::same_project_root(folder, actual))
             })
         {
             return Err(ResumeSessionError::NotAdmitted);

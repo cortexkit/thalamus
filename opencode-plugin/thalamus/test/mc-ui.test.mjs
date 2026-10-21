@@ -17,8 +17,11 @@ const read = (model = "sidebar", state = "available", value = { count: 0, ttl: -
 } });
 const event = (overrides = {}) => ({ schema_version: "1", event_id: "event-1", sequence: 1, target: target(), kind: "terminal", title: "Embedding", text: "UI_RESULT_ONLY", level: "info", currentness: { policy: "current_until_withdrawn", notice_id: "notice-1" }, ...overrides });
 const caps = () => ({ schema_version: "1", ui_capabilities: Object.fromEntries([...COMMANDS.map((n) => `command/${n}`), ...RPCS.map((n) => `opencode.rpc/${n}`)].map((n) => [n, { support: "supported" }])), release: { version: "fake-1", features: ["reads", "flush"], footer: "Fake only" } });
+const SESSION_FOLDER = "/host/launch-1/work";
 function fake() {
-  const state = { binding: { harness: "opencode", project_root: "/native/project", target: target() }, calls: [], acks: [], shows: [], intents: [], reads: 0 };
+  // The binding names the plan's project; OpenCode serves the session from the host's
+  // private session folder, which is a different directory.
+  const state = { binding: { harness: "opencode", project_root: "/plan/project", target: target() }, calls: [], acks: [], shows: [], intents: [], reads: 0 };
   const transport = {
     binding: async () => structuredClone(state.binding),
     ack: async (_session, ack) => { state.acks.push(ack); },
@@ -32,8 +35,8 @@ function fake() {
       return { kind: "admission", value: { result: "accepted", command_id: commandId, job_id: "job-embed" } };
     },
   };
-  const nativeClient = { session: { get: async ({ path }) => ({ data: path.id === "session-1" ? { directory: "/native/project" } : undefined }) } };
-  const controller = createUiController({ transport, nativeClient, present: async (notice) => { state.shows.push(notice); return "shown"; }, journal: async (intent) => state.intents.push(intent), pause: async () => {} });
+  const nativeClient = { session: { get: async ({ path }) => ({ data: path.id === "session-1" ? { directory: SESSION_FOLDER } : undefined }) } };
+  const controller = createUiController({ transport, nativeClient, sessionDirectory: SESSION_FOLDER, present: async (notice) => { state.shows.push(notice); return "shown"; }, journal: async (intent) => state.intents.push(intent), pause: async () => {} });
   return { state, transport, nativeClient, controller };
 }
 
@@ -69,7 +72,7 @@ test("ack waits for native presentation", async () => {
   let release;
   let entered;
   const entry = new Promise((r) => { entered = r; });
-  const controller = createUiController({ transport: f.transport, nativeClient: f.nativeClient, present: async () => { entered(); await new Promise((r) => { release = r; }); return "shown"; } });
+  const controller = createUiController({ transport: f.transport, nativeClient: f.nativeClient, sessionDirectory: SESSION_FOLDER, present: async () => { entered(); await new Promise((r) => { release = r; }); return "shown"; } });
   await controller.resolve("session-1");
   const pending = controller.consume({ kind: "event", value: event() });
   await entry;
@@ -102,7 +105,7 @@ test("old epoch and withdrawn completions are suppressed never shown", async () 
 
 test("native failure is typed and never acknowledged or silently text-fallbacked", async () => {
   const f = fake();
-  const controller = createUiController({ transport: f.transport, nativeClient: f.nativeClient, present: async () => { throw Error("native renderer broken"); } });
+  const controller = createUiController({ transport: f.transport, nativeClient: f.nativeClient, sessionDirectory: SESSION_FOLDER, present: async () => { throw Error("native renderer broken"); } });
   await controller.resolve("session-1");
   await assert.rejects(controller.consume({ kind: "event", value: event() }), { code: "ui_notice_unsupported" });
   assert.equal(f.state.acks.length, 0);
@@ -155,6 +158,7 @@ test("RPC grammar routing and all fifteen names are deliberate", async () => {
   for (const params of [{ messagesToKeep: 0 }, { messagesToKeep: "20" }, { messagesToKeep: 1.5 }]) await assert.rejects(f.controller.rpc("wrapup", { sessionId: "session-1", ...params }), { code: "invalid_arguments" });
   await assert.rejects(f.controller.rpc("embed", { sessionId: "session-1", action: "typo" }), { code: "invalid_arguments" });
   await assert.rejects(f.controller.rpc("sidebar-snapshot", { sessionId: "session-1", directory: "/other" }), { code: "scope_stale" });
+  await assert.rejects(f.controller.rpc("sidebar-snapshot", { sessionId: "session-1", directory: "/plan/project" }), { code: "scope_stale" });
   assert.equal(f.state.calls.length, 0);
   assert.deepEqual(await f.controller.rpc("session-owner", { sessionId: "absent" }), { owned: false });
   assert.equal((await f.controller.rpc("compartment-count", { sessionId: "session-1" })).count, 0);
@@ -317,4 +321,15 @@ test("current rescore confirmation forwards the opaque MC token exactly once", a
   await f.controller.execute("session-1", "ctx-rescore", "confirm snap-1");
   assert.deepEqual(f.state.calls.find((c) => c.operation === "mc.rescore").params.confirmation, token);
   await assert.rejects(f.controller.execute("session-1", "ctx-rescore", "confirm snap-1"), { code: "scope_stale" });
+});
+
+test("a session is resolved against the host's session folder, never the admitted project", async () => {
+  const f = fake();
+  assert.equal((await f.controller.resolve("session-1")).project_root, "/plan/project");
+  assert.deepEqual(await f.controller.rpc("session-owner", { sessionId: "session-1" }), { owned: true, directory: "/plan/project", target: target() });
+  for (const sessionDirectory of ["/plan/project", undefined]) {
+    const controller = createUiController({ transport: f.transport, nativeClient: f.nativeClient, sessionDirectory, present: async () => "shown" });
+    await assert.rejects(controller.resolve("session-1"), { code: "scope_stale" });
+  }
+  assert.equal(f.state.calls.length, 0);
 });

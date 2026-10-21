@@ -15,7 +15,9 @@ use thalamus_harness::{contract::*, ledger::*};
 use tokio::sync::{broadcast, Mutex as AsyncMutex};
 
 mod adapter;
+pub mod builtins;
 mod events;
+pub mod host_text;
 mod http;
 mod ids;
 mod read_surface;
@@ -62,9 +64,17 @@ impl Admission for Unadmitted {
 pub struct RunnerOptions {
     /// A durable module reservation, allocated before starting the host.
     pub session_id: Option<SessionId>,
-    /// Selects the project on every request, including the event stream; the server's
-    /// private working directory is state isolation, not the caller's project.
+    /// The session's project root as the caller bound it (the plan's root). It names the
+    /// session in the ledger; it is never sent to OpenCode.
     pub project_root: Option<String>,
+    /// The host's private session folder: OpenCode serves every request, the event stream
+    /// included, in this location, and a session it creates or resumes must report it as
+    /// its directory. It is its own project root, so nothing of the caller's project is
+    /// loaded into the session.
+    pub host_directory: Option<String>,
+    /// The prompt-level tool switches every prompt carries (OpenCode 1's `tools` prompt
+    /// input): each OpenCode built-in the session's plan did not register, switched off.
+    pub tools: Option<Value>,
     pub admission: Arc<dyn Admission>,
     pub open_timeout: Duration,
     pub http_timeout: Duration,
@@ -80,6 +90,8 @@ impl Default for RunnerOptions {
         Self {
             session_id: None,
             project_root: None,
+            host_directory: None,
+            tools: None,
             admission: Arc::new(Unadmitted),
             open_timeout: Duration::from_secs(30),
             http_timeout: Duration::from_secs(5),
@@ -170,7 +182,7 @@ impl Runner {
     ) -> Result<Self, RunnerError> {
         Ok(Self {
             inner: Arc::new(Inner {
-                http: http::Http::new(endpoint, options.project_root.clone())?,
+                http: http::Http::new(endpoint, options.host_directory.clone())?,
                 ledger,
                 currentness,
                 clock,
@@ -468,6 +480,7 @@ impl Runner {
             notice,
             self.inner.options.model.as_ref(),
             self.inner.options.variant.as_deref(),
+            self.inner.options.tools.as_ref(),
         );
         let route = if notice {
             body["noReply"] = json!(true);
@@ -622,14 +635,17 @@ impl Runner {
 }
 
 /// The body of one OpenCode 1 prompt (`prompt_async`) or notice (`message`): the
-/// delivery's text under its pre-allocated ids, plus the session's model and variant
-/// (OpenCode 1.18.35 `PromptInput`, packages/opencode/src/session/prompt.ts:1499-1521).
+/// delivery's text under its pre-allocated ids, plus the session's model, variant and
+/// tool switches (OpenCode 1.18.35 `PromptInput`,
+/// packages/opencode/src/session/prompt.ts:1499-1521). The switches ride on every prompt
+/// because OpenCode applies them per user message (see [`builtins`]).
 fn prompt_body(
     ids: &HostDeliveryMetadata,
     text: &str,
     notice: bool,
     model: Option<&Value>,
     variant: Option<&str>,
+    tools: Option<&Value>,
 ) -> Value {
     let mut body = json!({ "messageID": ids.message_id.0, "parts": [{ "id": ids.part_id, "type": "text", "text": text, "synthetic": notice }] });
     if let Some(model) = model {
@@ -637,6 +653,9 @@ fn prompt_body(
     }
     if let Some(variant) = variant {
         body["variant"] = json!(variant);
+    }
+    if let Some(tools) = tools {
+        body["tools"] = tools.clone();
     }
     body
 }
@@ -652,11 +671,28 @@ mod prompt_body_tests {
             part_id: "prt_1".into(),
         };
         let model = json!({"providerID": "anthropic", "modelID": "claude-opus-5"});
-        let body = prompt_body(&ids, "hello", false, Some(&model), Some("max"));
+        let body = prompt_body(&ids, "hello", false, Some(&model), Some("max"), None);
         assert_eq!(body["variant"], "max");
         assert_eq!(body["model"], model);
-        assert!(prompt_body(&ids, "hello", false, Some(&model), None)
+        assert!(body.get("tools").is_none());
+        assert!(prompt_body(&ids, "hello", false, Some(&model), None, None)
             .get("variant")
             .is_none());
+    }
+
+    #[test]
+    fn every_prompt_and_notice_carries_the_session_tool_switches() {
+        let ids = HostDeliveryMetadata {
+            encoding: ENCODING.into(),
+            message_id: MessageId("msg_1".into()),
+            part_id: "prt_1".into(),
+        };
+        let tools = builtins::prompt_tools(&["read".to_owned()], false);
+        for notice in [false, true] {
+            assert_eq!(
+                prompt_body(&ids, "hello", notice, None, None, Some(&tools))["tools"],
+                tools
+            );
+        }
     }
 }

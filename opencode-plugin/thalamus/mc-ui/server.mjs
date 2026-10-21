@@ -9,6 +9,9 @@ export async function createUiLane(input, { env = process.env, transport, root, 
   let ipc;
   const controller = createUiController({
     transport: transport ?? moduleUiTransport(settings), nativeClient: input.client,
+    // OpenCode loads this plugin in the location the session is served from: the host's
+    // private session folder.
+    sessionDirectory: input.directory,
     present: present ?? ((notice) => ipc.present(notice)),
     journal: (intent) => ipc.journal(intent),
   });

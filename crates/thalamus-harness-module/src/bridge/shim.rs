@@ -487,7 +487,7 @@ pub(super) async fn exchange(
         .as_str()
         .expect("validated session")
         .to_owned();
-    let session_ref = {
+    let (session_ref, session_paths) = {
         let Ok(launch) = launch.lock() else {
             return response(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -501,7 +501,10 @@ pub(super) async fn exchange(
         {
             return response(StatusCode::UNAUTHORIZED, json!({"error":"not_admitted"}));
         }
-        launch.runner_session_ref.clone()
+        (
+            launch.runner_session_ref.clone(),
+            launch.session_paths.clone(),
+        )
     };
     let unavailable = || {
         response(
@@ -525,7 +528,13 @@ pub(super) async fn exchange(
             steps.limits(&session_ref, limit("context"), limit("output"));
         }
         let model = model.to_owned();
-        let host = host.to_owned();
+        // OpenCode's text names the host's private session folder; the model is given the
+        // plan's root instead, before the text can be frozen, so every later request
+        // replays the same bytes.
+        let host = match &session_paths {
+            Some(paths) => paths.rewrite(host),
+            None => host.to_owned(),
+        };
         let shim = shim.clone();
         let composed = tokio::task::spawn_blocking(move || {
             shim.compose_system(&session_ref, &session, &model, &host)
