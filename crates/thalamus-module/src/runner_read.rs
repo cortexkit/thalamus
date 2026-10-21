@@ -160,11 +160,20 @@ pub(crate) struct RunnerRead {
     store: Arc<cortexkit_store::SqliteStore>,
     tags: TagLedger,
     reminders: crate::reminders::Reminders,
+    #[cfg(feature = "replay-harness")]
+    replay_reads: std::sync::Mutex<std::collections::HashMap<String, (u64, Option<u64>)>>,
     #[cfg(test)]
     loaded: std::sync::atomic::AtomicUsize,
 }
 
 impl RunnerRead {
+    #[cfg(feature = "replay-harness")]
+    pub(crate) fn replay_read_status(&self, reference: &str) -> Value {
+        let reads = self.replay_reads.lock().unwrap();
+        let (count, through) = reads.get(reference).copied().unwrap_or_default();
+        json!({"count": count, "through_ordinal": through})
+    }
+
     pub(crate) fn from_mids(
         mids: &MidStore,
         high_water: Arc<thalamus_high_water::HighWater>,
@@ -178,6 +187,8 @@ impl RunnerRead {
             reminders: crate::reminders::Reminders::open(store.clone())?,
             store,
             tags,
+            #[cfg(feature = "replay-harness")]
+            replay_reads: Default::default(),
             #[cfg(test)]
             loaded: Default::default(),
         })

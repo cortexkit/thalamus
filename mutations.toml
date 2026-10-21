@@ -1,6 +1,73 @@
 # Each control injects an independent regression; never apply these edits to production.
 
 [[control]]
+id = "cc-async-held-notice-filter-keeps-post-hold-sequences"
+guards = "The stale-delivery filter may discard only notices recorded before hold; a later sequence must fail the escape check even at the initial ordinal."
+file = "probes/cc_step_replay/tests/async_bus.rs"
+old = "&& notice.seq <= self.recorded_seq"
+new = "&& true /* NON-VACUITY BREAK: discard post-hold sequences too */"
+test_file = "probes/cc_step_replay/tests/async_bus.rs"
+runner = "command"
+command = ["cargo", "test", "--locked", "--manifest-path", "probes/cc_step_replay/Cargo.toml", "--test", "async_bus", "{test}", "--", "--exact"]
+list_command = ["python3", "-c", "import json,subprocess,sys; result=subprocess.run(['cargo','test','--locked','--manifest-path','probes/cc_step_replay/Cargo.toml','--test','async_bus','-j','4',sys.argv[1],'--','--list','--exact'],text=True,stdout=subprocess.PIPE); result.check_returncode(); print(json.dumps([line.removesuffix(': test') for line in result.stdout.splitlines() if line.endswith(': test')]))", "{test}"]
+test_count_pattern = "running {count} test"
+expect_red = ["held_notice_filter_never_discards_a_post_hold_sequence_or_new_ordinal"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-async-unknown-tag-drop-uses-real-tool-route"
+guards = "The held-notice catch-up proof must call ctx_reduce on Magic Context's real Claude Code tool route."
+file = "probes/cc_step_replay/tests/async_bus.rs"
+old = 'module_id: "magic-context".into(),'
+new = 'module_id: "missing-ctx-reduce-route".into(), // NON-VACUITY BREAK'
+test_file = "probes/cc_step_replay/tests/async_bus.rs"
+runner = "command"
+command = ["cargo", "test", "--locked", "--manifest-path", "probes/cc_step_replay/Cargo.toml", "--test", "async_bus", "{test}", "--", "--ignored", "--exact", "--nocapture"]
+test_count_pattern = "running {count} test"
+expect_red = ["private_magic_context_catches_up_drop_before_advance_notice"]
+platforms = ["macos"]
+timeout_s = 240
+build_timeout_s = 1800
+
+[control.scope]
+after = "async fn ctx_reduce("
+
+[[control]]
+id = "cc-replay-held-notice-must-release"
+guards = "Releasing the replay-only gate must flush the durable notices recorded while publication was held."
+file = "crates/thalamus-module/src/cc_step_lane/replay.rs"
+old = '"release" => gate.held = false,'
+new = '"release" => gate.held = true, // NON-VACUITY BREAK'
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+features = ["replay-harness"]
+select = "expected"
+expect_red = ["cc_step_lane::tests::replay_advance_notice_hold_releases_durable_outbox"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-replay-notice-control-is-not-production"
+guards = "Normal builds must not recognize any notice-hold control; a recognizer stub models removing the compile gate without feature-only helpers."
+file = "crates/thalamus-module/src/main.rs"
+old = '''#[cfg(feature = "replay-harness")]
+        "replay.advance_notices" => {'''
+new = '''"replay.advance_notices" => return send_route_error(writer, ver, channel, epoch, corr, "invalid_request", "replay seam leaked").await, /* NON-VACUITY BREAK */
+        #[cfg(feature = "replay-harness")]
+        "replay.advance_notices_mutant_unused" => {'''
+test_file = "crates/thalamus-module/src/main.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["tests::replay_advance_notice_control_is_unknown_without_replay_feature"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
 id = "cc-step-ingest-cache-exact-wire-key"
 guards = "Cached ingest validation is reusable only for the exact original message bytes."
 file = "crates/thalamus-module/src/cc_step_lane/message_cache.rs"

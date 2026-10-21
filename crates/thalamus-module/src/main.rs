@@ -2353,6 +2353,48 @@ async fn handle_status_request_with_principal(
 
     let result = match request.method.as_str() {
         #[cfg(feature = "replay-harness")]
+        "replay.advance_notices" => {
+            let reference = request.params.get("session_ref").and_then(|v| v.as_str());
+            let action = request.params.get("action").and_then(|v| v.as_str());
+            let lane = status.replay_lane.lock().unwrap().clone();
+            let reply = match (lane, reference, action) {
+                (Some(lane), Some(reference), Some(action)) => lane
+                    .replay_advance_notices(reference, action)
+                    .await
+                    .map(|mut reply| {
+                        reply["session_read"] = status
+                            .runner_read
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .map(|reader| reader.replay_read_status(reference))
+                            .unwrap_or_default();
+                        reply
+                    }),
+                _ => Err(ManagementError {
+                    code: "invalid_request",
+                    message:
+                        "replay.advance_notices requires an installed lane, session_ref and action"
+                            .into(),
+                }),
+            };
+            match reply {
+                Ok(reply) => reply,
+                Err(error) => {
+                    return send_route_error(
+                        writer,
+                        ver,
+                        channel,
+                        epoch,
+                        corr,
+                        error.code,
+                        &error.message,
+                    )
+                    .await
+                }
+            }
+        }
+        #[cfg(feature = "replay-harness")]
         "replay.session_status" => {
             let lineage_id = match request.params.get("lineage_id").and_then(|v| v.as_str()) {
                 Some(id) if !id.is_empty() => id,
@@ -3081,6 +3123,26 @@ mod tests {
         assert_eq!(reply.header.ty, FrameType::Error);
         let body: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
         assert_eq!(body["code"], "unknown_method");
+    }
+
+    #[cfg(not(feature = "replay-harness"))]
+    #[tokio::test]
+    async fn replay_advance_notice_control_is_unknown_without_replay_feature() {
+        let status = Arc::new(status_with_storage(None));
+        for action in ["hold", "release", "status"] {
+            let reply = management_frame(
+                &status,
+                3,
+                json!({
+                    "method": "replay.advance_notices",
+                    "params": {"session_ref": "unknown", "action": action}
+                }),
+            )
+            .await;
+            assert_eq!(reply.header.ty, FrameType::Error);
+            let body: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
+            assert_eq!(body["code"], "unknown_method", "{action}: {body}");
+        }
     }
 
     #[tokio::test]

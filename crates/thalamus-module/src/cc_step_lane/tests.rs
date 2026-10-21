@@ -19,6 +19,52 @@ const MAX_TOKENS: u64 = 1000;
 const HELLO: &str = r#"[{"role":"user","content":"hello"}]"#;
 const HELLO_NEXT: &str = r#"[{"role":"user","content":"hello"},{"role":"assistant","content":"hi"},{"role":"user","content":"next"}]"#;
 
+#[cfg(feature = "replay-harness")]
+#[tokio::test]
+async fn replay_advance_notice_hold_releases_durable_outbox() {
+    let rig = rig().await;
+    assert!(rig.turn(HELLO).await.starts_with("HTTP/1.1 200"));
+    let runtime = rig.runtime().await;
+    let lane = StepLane {
+        inner: rig.inner.clone(),
+    };
+    lane.replay_advance_notices(&runtime.reference, "hold")
+        .await
+        .unwrap();
+    // The hold takes the publisher's gate, so this count cannot race an in-flight
+    // publish. Admission must remain live while its notices stay in the outbox.
+    let before = rig.bus.notices.lock().unwrap().len();
+    assert!(rig.turn(HELLO_NEXT).await.starts_with("HTTP/1.1 200"));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let state = lane
+                .replay_advance_notices(&runtime.reference, "status")
+                .await
+                .unwrap();
+            if state["skipped"].as_u64().unwrap() > 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(rig.bus.notices.lock().unwrap().len(), before);
+    lane.replay_advance_notices(&runtime.reference, "release")
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if rig.bus.notices.lock().unwrap().len() > before {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("released notice must reach the bus");
+}
+
 #[derive(Default)]
 struct FakeMc {
     down: AtomicBool,

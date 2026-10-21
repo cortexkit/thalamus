@@ -59,6 +59,72 @@ Build `ck-subc` and `ck-bus` from a subconscious commit whose bus provisions
 `m_thalamus` (ck-bus 0.4.7 or later, for example subconscious `481b9d4a`); an older
 bus has no such consumer, and the gateway can never bind it.
 
+### Unknown-tag catch-up with Magic Context b2bc512a (Mac integration gate)
+
+The real-provider proofs pin `ckdev-mc.b2bc512a` and its
+`ckdev-mc.b2bc512a.context-v102.db` fixture by SHA-256 in `staged_magic_context`.
+The existing real-view proof remains separate from the new held-notice scenario.
+Run both on the Mac; the staged provider is a macOS-only executable, not a Linux binary:
+
+```sh
+cargo build --locked -p thalamus-module --bin ck-thalamus --features replay-harness
+export CK_THALAMUS_BIN="$PWD/target/debug/ck-thalamus"
+export CK_SUBC_BIN="$DAEMON" CK_BUS_BIN="$CK_BUS"
+export CK_MC_BIN="$STAGED_MC/ckdev-mc.b2bc512a"
+export CK_MC_FIXTURE="$STAGED_MC/ckdev-mc.b2bc512a.context-v102.db"
+cargo test --locked --manifest-path probes/cc_step_replay/Cargo.toml \
+  --test async_bus private_magic_context_ -- --ignored --nocapture
+```
+
+`private_magic_context_catches_up_drop_before_advance_notice` first waits for
+Magic Context to read the initial message. It then uses the feature-only management
+operation `replay.advance_notices {session_ref, action: "hold"}` before forwarding
+the turn containing the new admission tag. The publisher skips that session under
+its existing bus mutex; the notices remain in its durable outbox. The mutex also
+serializes hold/release with in-flight publication. No turn or `session.read` is
+blocked. `release` clears the hold and wakes the publisher; the proof observes the
+new notice on the real bus before asking for the next view.
+
+The initial request records more than one advance. Reading its first notice does
+not drain NATS's subscriber buffer, and holding the publisher cannot retract a
+notice it already published. Immediately after hold, before sending the tagged
+turn, the probe snapshots the session's durable recorded sequence. The 150 ms
+escape checks ignore only notices for the same session and lineage whose sequence
+is at or below that snapshot **and** whose `through_ordinal` is at or below the
+initial notice's `through_ordinal`. Any later sequence or newer ordinal still fails the
+check; draining stale deliveries does not restart the deadline. Release uses the
+same filter, then requires a notice covering the new turn. An escape failure
+prints its event ID, sequence and ordinal, plus the session's durable sequence and
+pending outbox notices, each with the same identifying fields.
+
+Reader observations record successful pages' count and highest returned ordinal.
+Before `ctx_reduce` the target ordinal must be unread. While publication is still
+held, the tool must accept the queued drop (its "1 tag stamped" answer) or explicitly
+answer "try again", never "not found". If it accepts the drop, the proof requires a new `session.read` covering the
+target and prints that catch-up path. If it asks for a retry, the proof releases
+the notice and retries the same real tool-provider route until the drop is accepted. It then
+requires durable view application, absence of the marked message in three later
+forwards, and literal byte equality of the retained signed thinking block.
+
+The control module, publisher branch, state and read observations are all compiled
+only with `replay-harness`. The no-feature test
+`tests::replay_advance_notice_control_is_unknown_without_replay_feature` dispatches
+hold, release and status through the real management handler and requires
+`unknown_method` for each. The feature-enabled lane test
+`cc_step_lane::tests::replay_advance_notice_hold_releases_durable_outbox` checks that
+admission proceeds while notices are withheld and that release publishes them.
+
+The catalogue control `cc-async-unknown-tag-drop-uses-real-tool-route` breaks the
+actual `ctx_reduce` target and selects only the held-notice scenario,
+`private_magic_context_catches_up_drop_before_advance_notice`, which runs only on the
+Mac. For a standalone
+mutation run with the same exported binaries, use
+`bash probes/cc_step_replay/mutate_unknown_tag.sh`. It requires a clean scenario
+file, saves it, installs an EXIT restore trap **before** mutating, and prints the
+non-empty source diff while mutated and the empty diff after restoration.
+A nonzero exit is evidence only if the named
+scenario reached `ctx_reduce`; missing prerequisites are not a successful proof.
+
 For the real read-only capture corpus, use Magic Context's release binary and a
 copied provisioned `context.db`. The bus launcher comes from this workspace's
 release build. Release latency still requires the gateway executable/hash receipt

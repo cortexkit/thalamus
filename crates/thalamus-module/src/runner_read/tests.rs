@@ -103,6 +103,32 @@ impl Fixture {
     }
 }
 
+#[cfg(feature = "replay-harness")]
+#[test]
+fn replay_read_observations_track_only_successful_returned_pages() {
+    let fixture = Fixture::new();
+    fixture.admit("first");
+    fixture.admit("second");
+    let reference = session_ref("/project", "session", None);
+    assert_eq!(
+        fixture.runner.replay_read_status(&reference),
+        json!({"count":0,"through_ordinal":null})
+    );
+    fixture.page(json!({"from_ordinal":0,"limit":1}));
+    assert_eq!(
+        fixture.runner.replay_read_status(&reference),
+        json!({"count":1,"through_ordinal":0})
+    );
+    assert!(fixture.call(ops::SESSION_READ, json!({"limit":0})).is_err());
+    assert_eq!(fixture.runner.replay_read_status(&reference)["count"], 1);
+    fixture.page(json!({"from_ordinal":1}));
+    fixture.page(json!({"from_ordinal":99}));
+    assert_eq!(
+        fixture.runner.replay_read_status(&reference),
+        json!({"count":3,"through_ordinal":1})
+    );
+}
+
 #[test]
 fn only_attested_provider_is_admitted_without_existence_or_body_oracles() {
     let fixture = Fixture::new();

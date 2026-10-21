@@ -32,6 +32,8 @@ mod cut;
 mod delivery;
 pub mod message_cache;
 pub(crate) mod profile;
+#[cfg(feature = "replay-harness")]
+mod replay;
 pub(crate) mod status;
 #[cfg(test)]
 mod tests;
@@ -109,6 +111,8 @@ pub(crate) struct LaneInner {
     message_cache: Mutex<message_cache::MessageCache>,
     /// Woken when a turn records an advance notice, so the publisher sends it now.
     notice_wake: Arc<tokio::sync::Notify>,
+    #[cfg(feature = "replay-harness")]
+    replay_notices: Mutex<HashMap<String, replay::NoticeGate>>,
 }
 #[derive(Clone)]
 pub struct StepLane {
@@ -318,6 +322,8 @@ impl StepLane {
             step_stats: Arc::default(),
             message_cache: Mutex::default(),
             notice_wake: Arc::default(),
+            #[cfg(feature = "replay-harness")]
+            replay_notices: Mutex::default(),
         });
         thalamus_runner_core::high_water::settle_lost_sessions(
             &inner.mids.shared_store(),
@@ -463,6 +469,10 @@ async fn bus_publisher(weak: Weak<LaneInner>, wake: Arc<tokio::sync::Notify>) {
             .collect();
         for runtime in runtimes {
             let _bus = runtime.bus_gate.lock().await;
+            #[cfg(feature = "replay-harness")]
+            if replay::hold_notice(&lane, &runtime.reference) {
+                continue;
+            }
             if runtime
                 .session
                 .pending_state_loss()

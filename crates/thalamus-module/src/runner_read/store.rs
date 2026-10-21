@@ -208,6 +208,15 @@ impl RunnerRead {
             );
             return Err(refusal);
         }
+        #[cfg(feature = "replay-harness")]
+        {
+            // Count only successful pages, including the highest ordinal actually
+            // returned, so a replay can distinguish catch-up reads from notices.
+            let mut reads = self.replay_reads.lock().unwrap();
+            let (count, through) = reads.entry(session).or_default();
+            *count += 1;
+            *through = (*through).max(page.messages.last().map(|message| message.ordinal));
+        }
         Ok(encoded)
     }
 }

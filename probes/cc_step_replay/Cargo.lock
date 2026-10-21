@@ -1635,8 +1635,22 @@ dependencies = [
  "serde_json",
  "sha2",
  "subtle",
+ "thalamus-high-water",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "thalamus-high-water"
+version = "0.1.0"
+dependencies = [
+ "cortexkit-store",
+ "libc",
+ "rand 0.8.7",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]
