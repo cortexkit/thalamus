@@ -41,6 +41,93 @@ fn siblings(signed: bool) -> Value {
 }
 
 #[tokio::test]
+async fn computed_identity_survives_filtered_sibling_and_reopen() {
+    let mut h = hosted();
+    h.admit().await;
+    assistant(&h, "msg_identity", siblings(false));
+    sent(h.step().await);
+    forget_hosts(&h.f.host);
+    h.restart();
+    h.f.runner.recover().await.unwrap();
+    h.restart();
+    let page = h.read().await;
+    let entry = page["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["mid"] == "msg_identity")
+        .unwrap();
+    assert_eq!(entry["message"]["parts"][0]["id"], "provider-text");
+    assert_eq!(entry["message"]["parts"][1]["id"], "ordinary");
+    assert_eq!(
+        entry["tags"][1]["part"], "1",
+        "native IDs must not leak onto the old wire"
+    );
+    let edits =
+        h.f.runner
+            .store
+            .read(&h.session_ref(), |tx| tx.crash_edits())
+            .unwrap();
+    assert!(edits
+        .iter()
+        .any(|e| e.mid == "msg_identity" && e.part_key == "pending"));
+    let (wire, native): (u32,u32) = h.f.store.with_conn(|conn| conn.query_row("SELECT wire_part,native_position FROM harness_runner_entry_part WHERE session_ref=?1 AND lineage=?2 AND mid='msg_identity' AND native_id='ordinary'",rusqlite::params![h.session_ref(),page["lineage_id"].as_str().unwrap()],|r|Ok((r.get(0)?,r.get(1)?)))).unwrap();
+    assert_eq!((wire, native), (1, 2));
+    let after = sent(h.step().await);
+    assert!(after
+        .iter()
+        .any(|e| matches!(e, Edit::RemovePart {mid,part:0} if mid == "msg_identity")));
+    {
+        let mut hosts = h.f.host.sessions.lock().unwrap();
+        let session = hosts.values_mut().next_back().unwrap();
+        let raw = session
+            .rows
+            .iter_mut()
+            .find(|raw| raw.contains("msg_identity"))
+            .unwrap();
+        let mut row: Value = serde_json::from_str(raw).unwrap();
+        row["parts"].as_array_mut().unwrap().swap(0, 2);
+        *raw = row.to_string();
+    }
+    let reordered = h.read().await;
+    let entry = reordered["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["mid"] == "msg_identity")
+        .unwrap();
+    assert_eq!(entry["message"]["parts"][0]["id"], "ordinary");
+    let after = sent(h.step().await);
+    assert!(
+        after
+            .iter()
+            .any(|e| matches!(e,Edit::RemovePart{mid,part:2} if mid == "msg_identity")),
+        "suppression lost its native ID after reorder: {after:?}"
+    );
+    {
+        let mut hosts = h.f.host.sessions.lock().unwrap();
+        let session = hosts.values_mut().next_back().unwrap();
+        let raw = session
+            .rows
+            .iter_mut()
+            .find(|raw| raw.contains("msg_identity"))
+            .unwrap();
+        let mut row: Value = serde_json::from_str(raw).unwrap();
+        row["parts"][2] = json!({"id":"pending","type":"text","text":"changed native content"});
+        *raw = row.to_string();
+    }
+    let changed = h.read().await;
+    assert!(changed.to_string().contains("changed native content"));
+    let after = sent(h.step().await);
+    assert!(
+        !after
+            .iter()
+            .any(|e| matches!(e,Edit::RemovePart{mid,part:2} if mid == "msg_identity")),
+        "old suppression erased different content: {after:?}"
+    );
+}
+
+#[tokio::test]
 async fn crash_cut_preserves_the_retained_texts_first_render_choice() {
     let mut h = hosted();
     h.admit().await;
@@ -243,13 +330,14 @@ async fn a_failed_identity_transfer_rolls_back_the_replacement_history() {
     assistant(&h, "msg_identity", siblings(false));
     sent(h.step().await);
     let before = h.f.runner.session(&h.session_ref()).unwrap().unwrap();
+    let before_history = h.f.history();
     sql(&h, "CREATE TRIGGER reject_part_transfer BEFORE INSERT ON runner_compaction_part_map BEGIN SELECT RAISE(ABORT, 'part transfer failed'); END;");
     forget_hosts(&h.f.host);
     h.restart();
     let _ = h.f.runner.recover().await;
     let failed = h.f.runner.session(&h.session_ref()).unwrap().unwrap();
     assert_eq!(failed.lineage, before.lineage);
-    assert_eq!(failed.history, before.history);
+    assert_eq!(h.f.history(), before_history);
     sql(&h, "DROP TRIGGER reject_part_transfer");
     h.restart();
     h.f.runner.recover().await.unwrap();

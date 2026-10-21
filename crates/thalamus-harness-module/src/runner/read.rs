@@ -191,6 +191,7 @@ impl Runner {
     }
 
     fn readable_snapshot(&self, session_ref: &str) -> Result<Option<SessionRecord>, Refusal> {
+        self.observed(session_ref)?;
         let Some(session) = self.session(session_ref)? else {
             return Ok(None);
         };
@@ -200,22 +201,18 @@ impl Runner {
         {
             return Err(Refusal::expired(at));
         }
-        if let Some(compaction) = self.compaction() {
-            let current = super::compaction::entries(&session.history)
-                .map_err(|_| Refusal::transient("invalid ingested history"))?;
-            compaction
-                .ready(&super::compaction::lineage_of(
-                    session_ref,
-                    &session,
-                    &current,
-                ))
-                .map_err(|_| Refusal::transient("tag assignments are not ready"))?;
-        }
         Ok(Some(session))
     }
 
-    async fn rows(&self, session: &SessionRecord) -> Result<Vec<Row>, Refusal> {
-        let raw = session
+    pub(super) async fn temporary_run_snapshot(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+    ) -> Result<Vec<Row>, Refusal> {
+        let snapshot = self.store.snapshot(session_ref, |tx| {
+            tx.temporary_full_snapshot(&session.lineage)
+        })?;
+        let raw = snapshot
             .history
             .iter()
             .map(|s| RawValue::from_string(s.clone()))
@@ -262,7 +259,9 @@ impl Runner {
         }
         let session_ref = binding.session_ref()?;
         let head = self.store.last_cursor(&session_ref)?;
-        let rows = self.rows(&session).await?;
+        let catalog = self
+            .store
+            .snapshot(&session_ref, |tx| tx.entry_catalog(&session.lineage))?;
         let sends: Vec<SendRecord> = self.store.read(&session_ref, |tx| tx.sends())?;
         let mut deliveries = BTreeMap::new();
         {
@@ -294,16 +293,17 @@ impl Runner {
                 }
             }
         }
-        let messages = self.delivered_messages(&session_ref, &session)?;
         let runs: Vec<RunRecord> = self.store.read(&session_ref, |tx| tx.runs())?;
-        let attribution = attribute(&rows, &messages);
-        let finals: BTreeMap<String, usize> = runs
+        let finals: BTreeMap<String, u64> = runs
             .iter()
             .filter(|r| r.terminal() && r.lineage == session.lineage)
             .filter_map(|r| {
-                attribution
-                    .iter()
-                    .rposition(|a| a.as_deref() == Some(&r.run_id))
+                self.store
+                    .read(&session_ref, |tx| {
+                        tx.last_run_ordinal(&session.lineage, &r.run_id)
+                    })
+                    .ok()
+                    .flatten()
                     .map(|i| (r.run_id.clone(), i))
             })
             .collect();
@@ -319,8 +319,13 @@ impl Runner {
             tracing::warn!(target: "runner", reason = "read_entry_unreadable", ordinal = index, problem, "session.read page refused");
             Refusal::transient("a transcript entry cannot be read right now")
         };
-        let encode = |index: usize| -> Result<String, Refusal> {
-            let row = &rows[index];
+        let encode = |stored: &super::store::entries::Entry| -> Result<String, Refusal> {
+            let index = stored.ordinal as usize;
+            let mut parsed = parse_rows(vec![RawValue::from_string(stored.raw.clone())
+                .map_err(|_| unreadable(index, "not_json"))?]);
+            let row = parsed
+                .pop()
+                .ok_or_else(|| unreadable(index, "not_message"))?;
             if row.id.is_empty() {
                 return Err(unreadable(index, "message_id_missing"));
             }
@@ -334,21 +339,17 @@ impl Runner {
                     .map(|i| cortexkit_role_llm_runner::tags::PartTag::untagged(i.to_string()))
                     .collect(),
             };
-            let run = attribution[index].as_ref().map(|run_id| RunAttribution {
+            let run = stored.run_id.as_ref().map(|run_id| RunAttribution {
                 run_id: run_id.clone(),
                 episode: "1".into(),
-                is_final: finals.get(run_id) == Some(&index),
+                is_final: finals.get(run_id) == Some(&stored.ordinal),
             });
             serde_json::to_string(&Entry {
                 ordinal: index as u64,
                 mid: &row.id,
                 role: &row.role,
                 time: &row.time,
-                written_at: session
-                    .written_at
-                    .get(index)
-                    .copied()
-                    .unwrap_or(session.last_activity),
+                written_at: stored.written_at,
                 delivered_as: deliveries.get(&row.id).cloned(),
                 tool_calls: row
                     .tool_calls
@@ -363,9 +364,14 @@ impl Runner {
         };
         let start = match mode {
             ReadMode::Tail => None,
-            ReadMode::Range { from_ordinal } => Some((from_ordinal as usize).min(rows.len())),
-            ReadMode::After { mid, .. } => match rows.iter().position(|r| r.id == mid) {
-                Some(index) => Some(index + 1),
+            ReadMode::Range { from_ordinal } => {
+                Some(from_ordinal.min(catalog.entry_count) as usize)
+            }
+            ReadMode::After { mid, .. } => match self
+                .store
+                .read(&session_ref, |tx| tx.entry_ordinal(&session.lineage, mid))?
+            {
+                Some(index) => Some(index as usize + 1),
                 None => {
                     return Err(Refusal::new(
                         errors::UNKNOWN_MID,
@@ -377,13 +383,55 @@ impl Runner {
         };
         let mut picked: Vec<(usize, String)> = Vec::new();
         let mut bytes = 0;
+        let fetch = |index: usize| -> Result<super::store::entries::Entry, Refusal> {
+            let size = self
+                .store
+                .read(&session_ref, |tx| {
+                    tx.entry_size(&session.lineage, index as u64)
+                })?
+                .ok_or_else(|| unreadable(index, "entry_missing"))?;
+            if size as u64 + FRAME_HEADER > FRAME_LIMIT {
+                return Err(Refusal::new(
+                    errors::REPLY_TOO_LARGE,
+                    "the message does not fit one transport frame",
+                    Some(
+                        json!({"bytes":size as u64 + FRAME_HEADER,"limit":FRAME_LIMIT,"subject":{"kind":"message","session":session_ref,"ordinal":index}}),
+                    ),
+                ));
+            }
+            self.store
+                .snapshot(&session_ref, |tx| {
+                    tx.entry_page(
+                        &session.lineage,
+                        super::store::entries::PageFrom::Range(index as u64),
+                        1,
+                        super::store::entries::MAX_ENTRY_BYTES,
+                    )
+                })?
+                .entries
+                .into_iter()
+                .next()
+                .ok_or_else(|| unreadable(index, "entry_missing"))
+        };
         let fits =
             |bytes: usize, entry: &String, count: usize| count == 0 || bytes + entry.len() < cap;
         match start {
             Some(start) => {
-                for index in start..rows.len() {
-                    let entry = encode(index)?;
-                    if picked.len() == limit || !fits(bytes, &entry, picked.len()) {
+                for index in start..catalog.entry_count as usize {
+                    if picked.len() == limit {
+                        break;
+                    }
+                    let stored = match fetch(index) {
+                        Ok(stored) => stored,
+                        Err(error)
+                            if error.code == errors::REPLY_TOO_LARGE && !picked.is_empty() =>
+                        {
+                            break
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    let entry = encode(&stored)?;
+                    if !fits(bytes, &entry, picked.len()) {
                         break;
                     }
                     bytes += entry.len() + 1;
@@ -391,9 +439,21 @@ impl Runner {
                 }
             }
             None => {
-                for index in (0..rows.len()).rev() {
-                    let entry = encode(index)?;
-                    if picked.len() == limit || !fits(bytes, &entry, picked.len()) {
+                for index in (0..catalog.entry_count as usize).rev() {
+                    if picked.len() == limit {
+                        break;
+                    }
+                    let stored = match fetch(index) {
+                        Ok(stored) => stored,
+                        Err(error)
+                            if error.code == errors::REPLY_TOO_LARGE && !picked.is_empty() =>
+                        {
+                            break
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    let entry = encode(&stored)?;
+                    if !fits(bytes, &entry, picked.len()) {
                         break;
                     }
                     bytes += entry.len() + 1;
@@ -406,7 +466,7 @@ impl Runner {
             .last()
             .map(|(index, _)| index + 1)
             .or(start)
-            .filter(|next| *next < rows.len());
+            .filter(|next| *next < catalog.entry_count as usize);
         let mut page = format!(
             "{{\"lineage_id\":{},\"messages\":[{}]",
             json!(session.lineage),
@@ -439,13 +499,19 @@ impl Runner {
 
     pub(super) async fn head(&self, binding: &Binding, params: &Value) -> Result<Value, Refusal> {
         strict_empty(params)?;
-        let Some(session) = self.readable(binding).await? else {
+        let session_ref = binding.session_ref()?;
+        let _guard = self.lock(&session_ref).await;
+        self.observe_locked(&session_ref).await;
+        let Some(session) = self.readable_snapshot(&session_ref)? else {
             return Ok(serde_json::to_value(HeadMeta::no_lineage()).expect("head is JSON"));
         };
-        let session_ref = binding.session_ref()?;
         let mut meta = HeadMeta::new(&session.lineage, session.last_activity);
-        if session.observed_rows > 0 {
-            meta = meta.with_last_ordinal(session.observed_rows - 1);
+        let count = self
+            .store
+            .read(&session_ref, |tx| tx.entry_catalog(&session.lineage))?
+            .entry_count;
+        if count > 0 {
+            meta = meta.with_last_ordinal(count - 1);
         }
         if let Some(head) = self.store.last_cursor(&session_ref)? {
             meta = meta.with_head(head.to_head());
@@ -537,7 +603,7 @@ impl Runner {
                 .collect();
             status = status.with_undelivered_steers(undelivered);
         }
-        let rows = self.rows(&session).await?;
+        let rows = self.temporary_run_snapshot(&session_ref, &session).await?;
         let attribution = attribute(&rows, &self.delivered_messages(&session_ref, &session)?);
         // `run.result` builds its usage with this same `run_usage` call over the same rows,
         // so a run's status and its result always report identical token counts.
@@ -588,7 +654,7 @@ impl Runner {
         {
             result = result.with_error(error);
         }
-        let rows = self.rows(&session).await?;
+        let rows = self.temporary_run_snapshot(&session_ref, &session).await?;
         let attribution = attribute(&rows, &self.delivered_messages(&session_ref, &session)?);
         result = result.with_usage(super::usage::run_usage(&rows, &attribution, &run.run_id));
         result.directives = super::directives::evaluate(&run, &rows, &attribution);

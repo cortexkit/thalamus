@@ -79,13 +79,7 @@ async fn marker_only_change_announces_without_new_entries() {
     let view = h.summary_view(1, 0, true).await;
     assert_eq!(h.deliver(&view).await, 1);
     assert!(matches!(h.step().await, StepOutcome::Send(_)));
-    let before =
-        h.f.runner
-            .session(&h.session_ref())
-            .unwrap()
-            .unwrap()
-            .history
-            .len();
+    let before = h.f.history().len();
     h.read().await;
     h.restart();
     let page = h.read().await;

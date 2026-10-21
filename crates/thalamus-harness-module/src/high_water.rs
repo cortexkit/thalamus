@@ -51,21 +51,23 @@ fn repair(tx: &Transaction<'_>, scrub: &Scrub) -> rusqlite::Result<()> {
     thalamus_harness::high_water::repair(tx, scrub)?;
     let mut highest = 0;
     if exists(tx, "harness_runner_session")? {
-        let mut q = tx.prepare("SELECT session_ref,record FROM harness_runner_session")?;
+        // Session-record repair changes only lineage clocks. Project those fields so this barrier
+        // cannot materialize transcript bodies, including in a legacy dev record.
+        let mut q = tx.prepare("SELECT session_ref,json_extract(record,'$.lineage_no'),json_extract(record,'$.lineage_generation') FROM harness_runner_session")?;
         let rows = q
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<u64>>(1)?.unwrap_or(0),
+                    r.get::<_, Option<u64>>(2)?.unwrap_or(0),
+                ))
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        for (session, raw) in rows {
-            let mut value: serde_json::Value = serde_json::from_str(&raw)
-                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-            for field in ["lineage_no", "lineage_generation"] {
-                let old = value[field].as_u64().unwrap_or(0);
-                highest = highest.max(old);
-                value[field] = scrub.raise(LINEAGES.name).apply(old).into();
-            }
+        for (session, lineage_no, lineage_generation) in rows {
+            highest = highest.max(lineage_no).max(lineage_generation);
             tx.execute(
-                "UPDATE harness_runner_session SET record=?2 WHERE session_ref=?1",
-                params![session, value.to_string()],
+                "UPDATE harness_runner_session SET record=json_set(record,'$.lineage_no',?2,'$.lineage_generation',?3) WHERE session_ref=?1",
+                params![session, scrub.raise(LINEAGES.name).apply(lineage_no),scrub.raise(LINEAGES.name).apply(lineage_generation)],
             )?;
             scrub.mark_affected(tx, runner::OWNER, &session)?;
             let wal: i64 = tx.query_row(

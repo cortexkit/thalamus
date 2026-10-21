@@ -7,7 +7,7 @@
 use super::*;
 
 pub const NAMESPACE: &str = "harness_runner";
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 pub const MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
     statements: "CREATE TABLE harness_runner_session (session_ref TEXT PRIMARY KEY NOT NULL, record TEXT NOT NULL, updated_at INTEGER NOT NULL);
@@ -22,6 +22,9 @@ CREATE TABLE harness_runner_tombstone (session_ref TEXT NOT NULL, lineage TEXT N
 }, Migration {
     version: 3,
     statements: include_str!("llm_runner_entries.sql"),
+}, Migration {
+    version: 4,
+    statements: include_str!("llm_runner_authority.sql"),
 }];
 
 /// Install the runner tables on `store`. A store recorded at a newer version of this

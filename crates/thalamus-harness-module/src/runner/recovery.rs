@@ -61,13 +61,16 @@ impl Failure {
 thread_local! { static FILTER_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
 pub(super) fn visible_rows(
-    session: &SessionRecord,
+    edits: &[super::store::transcript::CrashEdit],
     rows: Vec<Box<RawValue>>,
 ) -> Vec<Box<RawValue>> {
-    visible_with(&session.crash_edits, rows)
+    visible_with(edits, rows)
 }
 
-fn visible_with(edits: &[Edit], rows: Vec<Box<RawValue>>) -> Vec<Box<RawValue>> {
+fn visible_with(
+    edits: &[super::store::transcript::CrashEdit],
+    rows: Vec<Box<RawValue>>,
+) -> Vec<Box<RawValue>> {
     if edits.is_empty() {
         return rows;
     }
@@ -83,26 +86,24 @@ fn visible_with(edits: &[Edit], rows: Vec<Box<RawValue>>) -> Vec<Box<RawValue>> 
             };
             if edits
                 .iter()
-                .any(|edit| matches!(edit, Edit::Drop { from_mid, .. } if from_mid == mid))
+                .any(|edit| edit.mid == mid && edit.part_key == "*")
             {
                 return None;
             }
-            let removed: Vec<usize> = edits
-                .iter()
-                .filter_map(|edit| match edit {
-                    Edit::RemovePart { mid: target, part } if target == mid => Some(*part as usize),
-                    _ => None,
-                })
-                .collect();
+            let removed: Vec<_> = edits.iter().filter(|edit| edit.mid == mid).collect();
             if removed.is_empty() {
                 return Some(row);
             }
             if let Some(parts) = value["parts"].as_array_mut() {
-                let mut at = 0;
-                parts.retain(|_| {
-                    let keep = !removed.contains(&at);
-                    at += 1;
-                    keep
+                parts.retain(|part| {
+                    !part["id"].as_str().is_some_and(|id| {
+                        removed.iter().any(|edit| {
+                            edit.part_key == id
+                                && edit.content_digest.as_ref().is_none_or(|digest| {
+                                    *digest == super::store::transcript::digest(part)
+                                })
+                        })
+                    })
                 });
             }
             Some(RawValue::from_string(value.to_string()).expect("filtered JSON"))
@@ -111,10 +112,10 @@ fn visible_with(edits: &[Edit], rows: Vec<Box<RawValue>>) -> Vec<Box<RawValue>> 
 }
 
 pub(super) fn hide_dropped(
-    session: &SessionRecord,
+    crash_edits: &[super::store::transcript::CrashEdit],
     rendered: &mut crate::compaction::service::Rendered,
 ) {
-    if session.crash_edits.is_empty() {
+    if crash_edits.is_empty() {
         return;
     }
     // Engine edits address the filtered transcript; the shim still receives native
@@ -128,13 +129,10 @@ pub(super) fn hide_dropped(
             | Edit::ReplacePart { mid, part, .. } => (mid, part),
             _ => continue,
         };
-        let mut removed: Vec<_> = session
-            .crash_edits
+        let mut removed: Vec<_> = crash_edits
             .iter()
-            .filter_map(|edit| match edit {
-                Edit::RemovePart { mid: target, part } if target == mid => Some(*part),
-                _ => None,
-            })
+            .filter(|edit| edit.mid == *mid && edit.part_key != "*")
+            .filter_map(|edit| edit.native_position)
             .collect();
         removed.sort_unstable();
         removed.dedup();
@@ -144,7 +142,19 @@ pub(super) fn hide_dropped(
             }
         }
     }
-    rendered.edits.extend(session.crash_edits.clone());
+    rendered.edits.extend(crash_edits.iter().filter_map(|edit| {
+        if edit.part_key == "*" {
+            Some(Edit::Drop {
+                from_mid: edit.mid.clone(),
+                through_mid: edit.mid.clone(),
+            })
+        } else {
+            edit.native_position.map(|part| Edit::RemovePart {
+                mid: edit.mid.clone(),
+                part,
+            })
+        }
+    }));
     rendered.version = super::tool_result::version(&rendered.edits);
 }
 
@@ -252,7 +262,11 @@ impl Runner {
             }
             Err(_) => return Err(Failure::transient("recovery_history_unavailable").into()),
         };
-        let dropped: Vec<Edit> = rows
+        let crash_edits = self.store.read(session_ref, |tx| tx.crash_edits())?;
+        let mut snapshot = self.store.snapshot(session_ref, |tx| {
+            tx.temporary_full_snapshot(&session.lineage)
+        })?;
+        let dropped: Vec<super::store::transcript::CrashEdit> = rows
             .iter()
             .filter_map(|row| {
                 let value: Value = serde_json::from_str(row.get()).ok()?;
@@ -277,32 +291,39 @@ impl Runner {
                 Some(if dispatched_sibling {
                     pending
                         .into_iter()
-                        .map(|(at, _)| Edit::RemovePart {
+                        .map(|(at, part)| super::store::transcript::CrashEdit {
                             mid: mid.into(),
-                            part: at as u32,
+                            part_key: part["id"].as_str().unwrap_or_default().into(),
+                            content_digest: Some(super::store::transcript::digest(part)),
+                            native_position: Some(at as u32),
                         })
                         .collect::<Vec<_>>()
                 } else {
-                    vec![Edit::Drop {
-                        from_mid: mid.into(),
-                        through_mid: mid.into(),
+                    vec![super::store::transcript::CrashEdit {
+                        mid: mid.into(),
+                        part_key: "*".into(),
+                        content_digest: None,
+                        native_position: None,
                     }]
                 })
             })
             .flatten()
-            .filter(|edit| !session.crash_edits.contains(edit))
+            .filter(|edit| {
+                !crash_edits.iter().any(|prior| {
+                    prior.mid == edit.mid
+                        && prior.part_key == edit.part_key
+                        && prior.content_digest == edit.content_digest
+                })
+            })
             .collect();
+        if dropped.iter().any(|edit| edit.part_key.is_empty()) {
+            return Err(Failure::transient("native_part_identity_missing").into());
+        }
         if dropped.is_empty() {
             return Ok(());
         }
-        let pending_mids: std::collections::BTreeSet<_> = dropped
-            .iter()
-            .filter_map(|edit| match edit {
-                Edit::Drop { from_mid, .. } => Some(from_mid.as_str()),
-                Edit::RemovePart { mid, .. } => Some(mid.as_str()),
-                _ => None,
-            })
-            .collect();
+        let pending_mids: std::collections::BTreeSet<_> =
+            dropped.iter().map(|edit| edit.mid.as_str()).collect();
         let sends: Vec<SendRecord> = self.store.read(session_ref, |tx| tx.sends())?;
         let messages = {
             let ledger = self.ledger.lock().map_err(|_| "ledger mutex poisoned")?;
@@ -330,12 +351,9 @@ impl Runner {
                     .flatten()
                     .enumerate()
                     .filter_map(|(at, part)| {
-                        let removed = dropped.iter().any(|edit| match edit {
-                            Edit::Drop { from_mid, .. } => from_mid == mid,
-                            Edit::RemovePart { mid: target, part } => {
-                                target == mid && *part as usize == at
-                            }
-                            _ => false,
+                        let removed = dropped.iter().any(|edit| {
+                            edit.mid == mid
+                                && (edit.part_key == "*" || edit.native_position == Some(at as u32))
                         });
                         (removed && part["type"] == "tool" && part["state"]["status"] == "pending")
                             .then(|| {
@@ -348,7 +366,7 @@ impl Runner {
                     .collect::<Vec<_>>()
             })
             .collect();
-        let host_rows = session
+        let host_rows = snapshot
             .history
             .iter()
             .filter(|raw| {
@@ -356,7 +374,7 @@ impl Runner {
                 !crate::compaction::opencode::delivered_send(&value)
             })
             .count();
-        let old_native = super::read::parse_rows(visible_rows(session, rows.clone()));
+        let old_native = super::read::parse_rows(visible_rows(&crash_edits, rows.clone()));
         let tail_mid = old_native
             .iter()
             .filter(|row| !row.marker && !row.summary)
@@ -365,7 +383,7 @@ impl Runner {
             .filter(|row| {
                 !dropped
                     .iter()
-                    .any(|edit| matches!(edit, Edit::Drop { from_mid, .. } if *from_mid == row.id))
+                    .any(|edit| edit.mid == row.id && edit.part_key == "*")
             })
             .map(|row| row.id.clone());
         let parsed = super::read::parse_rows(rows);
@@ -377,29 +395,46 @@ impl Runner {
             .filter_map(|(_, run)| run)
             .collect();
         let old_lineage = session.lineage.clone();
-        let old_history = session.history.clone();
-        let old_written_at = session.written_at.clone();
-        let kept_times: Vec<u64> = old_history.iter().enumerate().filter_map(|(ordinal, row)| {
-            let value: Value = serde_json::from_str(row).unwrap_or(Value::Null);
-            if dropped.iter().any(|edit| matches!(edit, Edit::Drop { from_mid, .. } if value["info"]["id"] == *from_mid)) { return None; }
-            Some(old_written_at.get(ordinal).copied().unwrap_or_else(|| super::read::written_at(&value["info"]["time"], session.last_activity)))
-        }).collect();
+        let old_history = snapshot.history.clone();
+        let old_written_at = snapshot.written_at.clone();
+        let kept_times: Vec<u64> = old_history
+            .iter()
+            .enumerate()
+            .filter_map(|(ordinal, row)| {
+                let value: Value = serde_json::from_str(row).unwrap_or(Value::Null);
+                if dropped
+                    .iter()
+                    .any(|edit| edit.part_key == "*" && value["info"]["id"] == edit.mid)
+                {
+                    return None;
+                }
+                Some(old_written_at.get(ordinal).copied().unwrap_or_else(|| {
+                    super::read::written_at(&value["info"]["time"], session.last_activity)
+                }))
+            })
+            .collect();
         // CONTRACT.md 0.3.2 §14 lines 2003–2010: a never-dispatched call may be
         // dropped, including its assistant text, but rewriting history changes lineage.
         session.lineage_generation += 1;
         session.lineage = super::compaction::lineage_id(session_ref, session.lineage_generation);
         let kept = visible_with(
             &dropped,
-            session
+            snapshot
                 .history
                 .iter()
                 .map(|s| RawValue::from_string(s.clone()).expect("stored JSON"))
                 .collect(),
         );
-        session.crash_edits.extend(dropped);
-        session.history = kept.into_iter().map(|row| row.get().to_owned()).collect();
-        session.written_at = kept_times;
-        session.observed_rows = session.history.len() as u64;
+        snapshot.history = kept.into_iter().map(|row| row.get().to_owned()).collect();
+        snapshot.written_at = kept_times;
+        let kept_rows = super::read::parse_rows(
+            snapshot
+                .history
+                .iter()
+                .map(|s| RawValue::from_string(s.clone()).expect("stored JSON"))
+                .collect(),
+        );
+        let kept_attribution = super::read::attribute(&kept_rows, &messages);
         let now = self.now();
         self.store.write(session_ref, |tx| {
             let mut runs: Vec<RunRecord> = tx.runs()?;
@@ -408,7 +443,7 @@ impl Runner {
                 // A new lineage remaps retained calls and page offsets. If stored
                 // positions cannot be mapped, serve lineage_changed instead of an
                 // invented ordinal or an empty list (§4.2, §6.3 and §14).
-                remap_calls(run, &old_history, &session.history, &dropped_calls, tail_mid.as_deref());
+                remap_calls(run, &old_history, &snapshot.history, &dropped_calls, tail_mid.as_deref());
                 if !run.terminal() && cut_runs.contains(&run.run_id) {
                     run.state = "interrupted".into();
                     run.reason = Some(RUNNER_CRASH.into());
@@ -421,12 +456,13 @@ impl Runner {
                 send.lineage = session.lineage.clone();
                 tx.put_send(&send.send_id, &send)?;
             }
+            tx.put_crash_edits(&session.lineage, &dropped)?;
+            tx.put_transcript(session, &snapshot, &kept_attribution, &runs)?;
             tx.put_session(session, now)?;
             tx.event(json!({"event":"lineage_changed", "lineage_id":session.lineage}));
             Ok(())
         })?;
-        self.compaction_observed(session_ref, Some((old_lineage, old_history)))
-            .await?;
+        self.compaction_observed(session_ref).await?;
         Ok(())
     }
 }

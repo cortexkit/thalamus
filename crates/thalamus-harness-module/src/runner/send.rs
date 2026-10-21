@@ -766,9 +766,6 @@ impl Runner {
             frozen,
             retention,
             last_activity: now,
-            observed_rows: 0,
-            history: vec![],
-            written_at: vec![],
             launches: 1,
             expired_at: None,
             compaction: compaction_item.map(|item| crate::compaction::service::SessionCompaction {
@@ -782,7 +779,6 @@ impl Runner {
             host_model: launched.model,
             render_tags,
             ended_reason: None,
-            crash_edits: vec![],
         };
         self.accept(
             session_ref,
@@ -1047,6 +1043,7 @@ impl Runner {
                 tx.put_run(
                     &run_id,
                     &RunRecord {
+                        tag_rendered: session.render_tags,
                         directives: directives.clone().unwrap_or_default(),
                         run_id: run_id.clone(),
                         lineage: session.lineage.clone(),
@@ -1070,6 +1067,7 @@ impl Runner {
                 tx.put_run(
                     &run_id,
                     &RunRecord {
+                        tag_rendered: session.render_tags,
                         directives: directives.clone().unwrap_or_default(),
                         run_id: run_id.clone(),
                         lineage: session.lineage.clone(),
@@ -1175,8 +1173,12 @@ impl Runner {
         })?;
         let record = record.expect("a plan was applied, so the session exists");
         let mut reply = AdoptReply::new(&sent);
-        if record.observed_rows > 0 {
-            reply = reply.with_last_ordinal(record.observed_rows - 1);
+        let count = self
+            .store
+            .read(&session_ref, |tx| tx.entry_catalog(&record.lineage))?
+            .entry_count;
+        if count > 0 {
+            reply = reply.with_last_ordinal(count - 1);
         }
         let adoption = Adoption { request, reply };
         self.store.write(&session_ref, |tx| {

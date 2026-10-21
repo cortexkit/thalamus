@@ -130,6 +130,7 @@ impl Runner {
         let session_ref = binding.session_ref()?;
         let _guard = self.lock(&session_ref).await;
         self.observe_locked(&session_ref).await;
+        self.observed(&session_ref)?;
         let session = self.session(&session_ref)?.ok_or_else(|| {
             Refusal::new(errors::UNKNOWN_RUN, "the session has no such run", None)
         })?;

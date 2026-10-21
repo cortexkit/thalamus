@@ -1,16 +1,19 @@
 //! Immutable transcript rows. Callers hold the session transaction for writes and one
 //! `Store::snapshot` for related catalog, page, and projection reads. These APIs are
-//! not used by the runner yet; it still reads and writes its existing session records.
+//! the sole transcript authority; session records contain metadata only.
 use super::{params, OptionalExtension, Tx};
 use rusqlite::{types::Type, Row};
 use serde_json::value::RawValue;
 
-pub(crate) const MAX_ENTRY_BYTES: usize = 4_194_304 - 21;
+// Wire frames are smaller than many image messages. Keep storage independently
+// bounded, with headroom below SQLite's one-billion-byte per-value ceiling.
+pub(crate) const MAX_ENTRY_BYTES: usize = 256 * 1024 * 1024;
 pub(crate) const MAX_PAGE_ENTRIES: usize = 500;
 
 #[derive(Debug)]
 pub(crate) enum EntryError {
     ReplyTooLarge { bytes: usize, cap: usize },
+    StorageTooLarge { bytes: usize },
     Invalid(&'static str),
     UnknownLineage,
     UnknownMid,
@@ -22,6 +25,7 @@ impl std::fmt::Display for EntryError {
                 f,
                 "reply_too_large: entry requires {bytes} bytes, cap is {cap}"
             ),
+            Self::StorageTooLarge { bytes } => write!(f, "entry_storage_too_large: entry requires {bytes} bytes, storage cap is {MAX_ENTRY_BYTES}"),
             Self::Invalid(reason) => write!(f, "invalid_entry: {reason}"),
             Self::UnknownLineage => f.write_str("unknown_lineage"),
             Self::UnknownMid => f.write_str("unknown_mid"),
@@ -215,9 +219,8 @@ impl Tx<'_> {
         let mut last = catalog.last_mid.as_deref();
         for (offset, input) in inputs.iter().enumerate() {
             if input.raw.len() > MAX_ENTRY_BYTES {
-                return Err(refusal(EntryError::ReplyTooLarge {
+                return Err(refusal(EntryError::StorageTooLarge {
                     bytes: input.raw.len(),
-                    cap: MAX_ENTRY_BYTES,
                 }));
             }
             if input.mid.is_empty() {
@@ -293,6 +296,14 @@ impl Tx<'_> {
     pub(crate) fn entry_ordinal(&self, lineage: &str, mid: &str) -> rusqlite::Result<Option<u64>> {
         self.tx.query_row("SELECT ordinal FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND mid=?3",
             params![self.session_ref, lineage, mid], |r| r.get(0)).optional()
+    }
+
+    pub(crate) fn entry_size(
+        &self,
+        lineage: &str,
+        ordinal: u64,
+    ) -> rusqlite::Result<Option<usize>> {
+        self.tx.query_row("SELECT raw_bytes FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3", params![self.session_ref,lineage,ordinal], |r| r.get(0)).optional()
     }
 
     pub(crate) fn entry_by_mid(&self, lineage: &str, mid: &str) -> rusqlite::Result<Option<Entry>> {
@@ -377,6 +388,16 @@ impl Tx<'_> {
         let entries: Vec<Entry> = statement
             .query_map(params![self.session_ref, lineage], extract)?
             .collect::<rusqlite::Result<_>>()?;
+        if entries.len() as u64 != catalog.entry_count
+            || entries
+                .iter()
+                .enumerate()
+                .any(|(i, e)| e.ordinal != i as u64)
+        {
+            return Err(refusal(EntryError::Invalid(
+                "entry catalog is not contiguous",
+            )));
+        }
         #[cfg(test)]
         visit(|v| v.rebuild_rows += entries.len());
         Ok(Page { catalog, entries })

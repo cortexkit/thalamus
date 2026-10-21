@@ -30,6 +30,7 @@ use cortexkit_role_llm_runner::{
     delivery_order::{Boundary, EntryDelivery, Mode},
     send::delivered_as,
 };
+use serde_json::value::RawValue;
 use std::collections::BTreeSet;
 
 /// What separates a tool's own output from a send appended to it.
@@ -54,6 +55,14 @@ pub(crate) struct Landing {
     pub entry: String,
     /// When it was delivered, in milliseconds since the Unix epoch.
     pub at: u64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct LandingIntent {
+    lineage: String,
+    landing: Landing,
+    tag_rendered: bool,
+    run_id: Option<String>,
 }
 
 /// Whether a tool result is about to be sent for the first time, judged from the
@@ -132,7 +141,7 @@ fn entry(send_id: &str, native: &str, mid: &str, call_key: &str, text: &str, at:
     let mut info = json!({"id": mid, "sessionID": native, "role": "user", "time": {"created": at}});
     info[DELIVERED_SEND] =
         json!({"send_id": send_id, "mode": delivered.mode, "call_key": delivered.call_key});
-    json!({"info": info, "parts": [{"type": "text", "text": text}]}).to_string()
+    json!({"info": info, "parts": [{"id": format!("runner:{mid}:text"), "type": "text", "text": text}]}).to_string()
 }
 
 /// The landings of a lineage's sends, in the order they were delivered.
@@ -162,19 +171,28 @@ pub(super) fn entries_after<'a>(
         .into_iter()
         .map(|(_, landing)| landing)
         .filter(|landing| landing.mid == anchor)
-        .filter(|landing| !history.contains(&landing.entry))
+        .filter(|landing| {
+            !history.iter().any(|raw| {
+                serde_json::from_str::<Value>(raw)
+                    .ok()
+                    .is_some_and(|v| v["info"]["id"] == landing.entry_mid)
+            })
+        })
         .collect()
 }
 
 /// The `append` edits that replay every delivered send of the lineage.
-fn appends(sends: &[SendRecord], lineage: &str) -> Vec<Edit> {
+fn appends(sends: &[SendRecord], lineage: &str, tx: &store::Tx<'_>) -> rusqlite::Result<Vec<Edit>> {
     landings(sends, lineage)
         .into_iter()
-        .map(|(_, landing)| Edit::Append {
-            mid: landing.mid.clone(),
-            part: landing.part,
-            text: landing.rendered.clone(),
-            field: Field::Output,
+        .map(|(_, landing)| {
+            let position = tx.native_part_position(lineage, &landing.mid, &landing.call_key)?;
+            Ok(Edit::Append {
+                mid: landing.mid.clone(),
+                part: position.ok_or(rusqlite::Error::InvalidQuery)?,
+                text: landing.rendered.clone(),
+                field: Field::Output,
+            })
         })
         .collect()
 }
@@ -318,7 +336,7 @@ impl Runner {
         })?;
         if landed {
             // The new entry gets its tags and notice like any other.
-            if let Err(error) = self.compaction_observed(session_ref, None).await {
+            if let Err(error) = self.compaction_observed(session_ref).await {
                 tracing::warn!(target: "runner", reason = "compaction_observe_failed", error = %error, "tags or notices were not brought up to date");
             }
         }
@@ -330,11 +348,20 @@ impl Runner {
             .store
             .read(session_ref, |tx| tx.sends())
             .map_err(|_| "sends_unreadable")?;
-        let appends = appends(&sends, &session.lineage);
+        let appends = self
+            .store
+            .snapshot(session_ref, |tx| appends(&sends, &session.lineage, tx))
+            .map_err(|_| "native_part_mapping_unreadable")?;
         if appends.is_empty() {
             return Ok(rendered);
         }
-        let mut edits = remap(rendered.edits, &session.history);
+        let snapshot = self
+            .store
+            .snapshot(session_ref, |tx| {
+                tx.temporary_full_snapshot(&session.lineage)
+            })
+            .map_err(|_| "transcript_unreadable")?;
+        let mut edits = remap(rendered.edits, &snapshot.history);
         // After the engine's edits, so a tag the engine prepends to the same output
         // stays in front of the tool's text and the send follows it.
         edits.extend(appends);
@@ -352,7 +379,8 @@ impl Runner {
     fn shown(
         &self,
         session_ref: &str,
-        session: &SessionRecord,
+        lineage: &str,
+        tag_rendered: bool,
         entry: &str,
         text: &str,
     ) -> Result<String, Error> {
@@ -361,13 +389,11 @@ impl Runner {
         };
         let value: Value = serde_json::from_str(entry)?;
         let tag = compaction
-            .tag(session_ref, &session.lineage, &value)?
+            .tag(session_ref, lineage, &value)?
             .into_iter()
             .find_map(|(part, tag)| (part == 0).then_some(tag));
         Ok(match tag {
-            Some(tag) => {
-                thalamus_runner_core::render_for_run(text, tag, session.render_tags).into_owned()
-            }
+            Some(tag) => thalamus_runner_core::render_for_run(text, tag, tag_rendered).into_owned(),
             None => text.to_owned(),
         })
     }
@@ -381,10 +407,27 @@ impl Runner {
         if session.expired_at.is_some() {
             return Ok(false);
         }
-        let Some((mid, part, call_key)) = carrier(&session.history) else {
+        let mut sends: Vec<SendRecord> = self.store.read(session_ref, |tx| tx.sends())?;
+        if !sends.iter().any(|send| {
+            send.lineage == session.lineage
+                && send.state == SendState::Accepted
+                && send.delivery.is_empty()
+                && send.ordered.is_some()
+        }) {
+            return Ok(false);
+        }
+        let mut snapshot = self.store.snapshot(session_ref, |tx| {
+            tx.temporary_full_snapshot(&session.lineage)
+        })?;
+        let Some((mid, _wire_part, call_key)) = carrier(&snapshot.history) else {
             return Ok(false);
         };
-        let mut sends: Vec<SendRecord> = self.store.read(session_ref, |tx| tx.sends())?;
+        let part = self
+            .store
+            .snapshot(session_ref, |tx| {
+                tx.native_part_position(&session.lineage, &mid, &call_key)
+            })?
+            .ok_or("native carrier part identity is unavailable")?;
         let mut runs: Vec<RunRecord> = self.store.read(session_ref, |tx| tx.runs())?;
         let now = self.now();
         let native = session
@@ -424,46 +467,113 @@ impl Runner {
             let Some(text) = send.prompt.take() else {
                 continue;
             };
-            let entry_mid = entry_mid(&send.send_id);
-            let entry = entry(&send.send_id, &native, &entry_mid, &call_key, &text, now);
-            let shown = self.shown(session_ref, &session, &entry, &text)?;
+            let intent = match self.store.read(session_ref, |tx| {
+                tx.landing_intent::<LandingIntent>(&send.send_id)
+            })? {
+                Some(intent) => intent,
+                None => {
+                    let entry_mid = entry_mid(&send.send_id);
+                    let intent = LandingIntent {
+                        lineage: session.lineage.clone(),
+                        tag_rendered: runs
+                            .iter()
+                            .rev()
+                            .find(|r| {
+                                r.lineage == session.lineage
+                                    && matches!(r.state.as_str(), "active" | "pending")
+                            })
+                            .is_some_and(|r| r.tag_rendered),
+                        run_id: runs
+                            .iter()
+                            .rev()
+                            .find(|r| {
+                                r.lineage == session.lineage
+                                    && matches!(r.state.as_str(), "active" | "pending")
+                            })
+                            .map(|r| r.run_id.clone()),
+                        landing: Landing {
+                            mid: mid.clone(),
+                            part,
+                            call_key: call_key.clone(),
+                            rendered: String::new(),
+                            entry: entry(&send.send_id, &native, &entry_mid, &call_key, &text, now),
+                            entry_mid,
+                            at: now,
+                        },
+                    };
+                    // A retry must tag and append the same entry, even if the process
+                    // died before the tag transaction or the final delivery commit.
+                    self.store.write(session_ref, |tx| {
+                        tx.put_landing_intent(&send.send_id, &intent)
+                    })?;
+                    intent
+                }
+            };
+            let entry_mid = intent.landing.entry_mid.clone();
+            let entry = intent.landing.entry.clone();
+            let at = intent.landing.at;
+            let shown = self.shown(
+                session_ref,
+                &session.lineage,
+                intent.tag_rendered,
+                &entry,
+                &text,
+            )?;
+            let call_key = intent.landing.call_key.clone();
             ordered.landed_as = Some(Mode::ToolResult);
             ordered.tool_result = Some(Landing {
-                mid: mid.clone(),
-                part,
-                call_key: call_key.clone(),
                 rendered: format!("{SEPARATOR}{shown}"),
-                entry_mid: entry_mid.clone(),
-                entry: entry.clone(),
-                at: now,
+                ..intent.landing
             });
             send.delivery = Mode::ToolResult.as_str().into();
             let delivered = Delivered::new(delivered_as::STEP).with_ref(&call_key);
             send.delivered = Some(delivered.clone());
             // It joins the run whose step carries it, as a steer does.
-            if let Some(run) = runs.iter_mut().rev().find(|r| {
-                r.lineage == session.lineage && matches!(r.state.as_str(), "active" | "pending")
-            }) {
+            if let Some(run) = runs
+                .iter_mut()
+                .find(|r| Some(&r.run_id) == intent.run_id.as_ref())
+            {
                 send.run_id = run.run_id.clone();
                 run.steers.push(send.send_id.clone());
                 run_changed.insert(run.run_id.clone());
             }
-            events.push(json!({"event": "message", "ordinal": session.history.len(), "mid": entry_mid, "role": "user"}));
+            events.push(json!({"event": "message", "ordinal": snapshot.history.len(), "mid": entry_mid, "role": "user"}));
             events.push(json!({"event": "delivered", "send_id": send.send_id, "as": delivered.r#as, "ref": delivered.r#ref}));
-            session.history.push(entry);
-            session.written_at.push(now);
+            snapshot.history.push(entry);
+            snapshot.written_at.push(at);
             changed.push(index);
         }
         if changed.is_empty() {
             return Ok(false);
         }
-        session.observed_rows = session.history.len() as u64;
         session.last_activity = now;
         // Recorded before the view goes out: the step that sends it replays from here.
         self.store.write(session_ref, |tx| {
+            let rows = super::read::parse_rows(
+                snapshot
+                    .history
+                    .iter()
+                    .map(|s| RawValue::from_string(s.clone()).expect("stored JSON"))
+                    .collect(),
+            );
+            let mut messages = BTreeMap::new();
+            for (send, landing) in landings(&sends, &session.lineage) {
+                messages.insert(landing.entry_mid.clone(), send.run_id.clone());
+            }
+            // Keep existing run assignments. The new reminder joins the run carrying
+            // its step without changing attribution of assistant rows with no parent.
+            let mut attribution: Vec<_> =
+                snapshot.entries.iter().map(|e| e.run_id.clone()).collect();
+            attribution.extend(
+                super::read::attribute(&rows, &messages)
+                    .into_iter()
+                    .skip(attribution.len()),
+            );
+            tx.put_transcript(&session, &snapshot, &attribution, &runs)?;
             tx.put_session(&session, now)?;
             for index in &changed {
                 tx.put_send(&sends[*index].send_id, &sends[*index])?;
+                tx.finish_landing_intent(&sends[*index].send_id)?;
             }
             for run in runs.iter().filter(|r| run_changed.contains(&r.run_id)) {
                 tx.put_run(&run.run_id, run)?;

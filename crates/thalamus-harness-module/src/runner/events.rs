@@ -288,16 +288,41 @@ impl Runner {
     /// Bring `session_ref`'s records up to date. Callers hold its lock.
     pub(super) async fn observe_locked(&self, session_ref: &str) {
         match self.observe_inner(session_ref, false).await {
-            Ok(changed) => {
+            Ok(()) => {
+                self.observation_errors
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(session_ref);
                 // Tags and notices follow every durable transcript write, and also catch
                 // up after a crash between the write and them.
-                if let Err(error) = self.compaction_observed(session_ref, changed).await {
+                if let Err(error) = self.compaction_observed(session_ref).await {
                     tracing::warn!(target: "runner", reason = "compaction_observe_failed", error = %error, "tags or notices were not brought up to date");
                 }
             }
             Err(error) => {
+                self.observation_errors
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(session_ref.into(), error.to_string());
                 tracing::warn!(target: "runner", reason = "observe_failed", error = %error, "runner state was not refreshed");
             }
+        }
+    }
+
+    pub(super) fn observed(&self, session_ref: &str) -> Result<(), Refusal> {
+        match self
+            .observation_errors
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(session_ref)
+        {
+            Some(message) if message.contains("entry_storage_too_large") => Err(Refusal::new(
+                "entry_storage_too_large",
+                "a host entry exceeds the runner storage limit",
+                None,
+            )),
+            Some(_) => Err(Refusal::transient("transcript observation failed")),
+            None => Ok(()),
         }
     }
 
@@ -561,30 +586,30 @@ impl Runner {
         self.store
             .write(session_ref, |tx| tx.put_session(&session, self.now()))?;
         self.seal_cut(session_ref, &mut session).await?;
-        let changed = self.observe_inner(session_ref, true).await?;
-        self.compaction_observed(session_ref, changed).await?;
+        self.observe_inner(session_ref, true).await?;
+        self.compaction_observed(session_ref).await?;
         Ok(())
     }
 
-    /// Returns the replaced lineage and its stored entries when the host's history
-    /// changed under the session.
-    async fn observe_inner(
-        &self,
-        session_ref: &str,
-        recovering: bool,
-    ) -> Result<Option<(String, Vec<String>)>, Error> {
-        let mut replaced = None;
+    /// Reconcile host history and commit any replacement with its durable transition.
+    async fn observe_inner(&self, session_ref: &str, recovering: bool) -> Result<(), Error> {
         let Some(mut session) = self
             .store
             .read(session_ref, |tx| tx.session::<SessionRecord>())?
         else {
-            return Ok(None);
+            return Ok(());
         };
         if session.expired_at.is_some() {
-            return Ok(None);
+            return Ok(());
         }
+        // Reconcile full native history until a producer journal can prove that the
+        // stored prefix is unchanged.
+        let mut snapshot = self.store.snapshot(session_ref, |tx| {
+            tx.temporary_full_snapshot(&session.lineage)
+        })?;
+        let mut crash_edits = self.store.read(session_ref, |tx| tx.crash_edits())?;
         let Some(host) = session.host.clone() else {
-            return Ok(None);
+            return Ok(());
         };
         let mut state = self.host.state(&session.key, &host.id).await;
         if matches!(
@@ -678,13 +703,28 @@ impl Runner {
         let mut refusal_reported = false;
         // Even an ended host may expose its persisted history. A failed read is not
         // an empty history and cannot prove that an uncertain POST never landed.
-        let live_rows = self
-            .host
-            .rows(&session.key, &host.id)
-            .await
-            .ok()
-            .map(|rows| super::recovery::visible_rows(&session, rows))
-            .map(parse_rows);
+        let native_rows = match self.host.rows(&session.key, &host.id).await {
+            Ok(rows) => Some(rows),
+            // Permanent relaunch refusal marks the session ended. Its durable transcript
+            // remains readable, and its active runs must still be interrupted.
+            Err(_) if session.ended_reason.is_some() => None,
+            Err(_) => {
+                return Err(super::recovery::Failure::transient("host_history_unavailable").into())
+            }
+        };
+        let live_rows = if let Some(native_rows) = native_rows {
+            if !crash_edits.is_empty() {
+                self.store
+                    .write(session_ref, |tx| tx.refresh_crash_positions(&native_rows))?;
+                crash_edits = self.store.read(session_ref, |tx| tx.crash_edits())?;
+            }
+            Some(parse_rows(super::recovery::visible_rows(
+                &crash_edits,
+                native_rows,
+            )))
+        } else {
+            None
+        };
         for (index, send) in sends.iter_mut().enumerate() {
             if send.lineage != session.lineage || send.state != SendState::Accepted {
                 continue;
@@ -738,6 +778,7 @@ impl Runner {
                     changed_runs.insert(active.run_id.clone());
                 } else {
                     runs.push(RunRecord {
+                        tag_rendered: session.render_tags,
                         directives: send.directives.clone().unwrap_or_default(),
                         run_id: send.run_id.clone(),
                         lineage: session.lineage.clone(),
@@ -996,9 +1037,6 @@ impl Runner {
             }
         }
         if let Some(rows) = &live_rows {
-            if session.history.is_empty() {
-                session.observed_rows = 0;
-            }
             // The receipts of this lineage's deliveries, by the host message id each
             // was written under, to tell when a delivered user row is complete.
             let receipts: BTreeMap<String, Receipt> = {
@@ -1024,7 +1062,7 @@ impl Runner {
             // The history holds the host's finished rows in order, with the runner's own
             // entries for sends delivered with a tool result between them; only the
             // host's rows are compared with what the host holds now.
-            let stored: Vec<Value> = session
+            let stored: Vec<Value> = snapshot
                 .history
                 .iter()
                 .map(|stored| serde_json::from_str(stored).unwrap_or(Value::Null))
@@ -1050,10 +1088,8 @@ impl Runner {
                     &mut session.lineage,
                     super::compaction::lineage_id(session_ref, session.lineage_generation),
                 );
-                replaced = Some((old.clone(), session.history.clone()));
-                session.history.clear();
-                session.written_at.clear();
-                session.observed_rows = 0;
+                snapshot.history.clear();
+                snapshot.written_at.clear();
                 for (index, send) in sends
                     .iter_mut()
                     .enumerate()
@@ -1071,9 +1107,9 @@ impl Runner {
                 events.push(json!({"event": "lineage_changed", "lineage_id": session.lineage}));
             }
             for row in finished.iter().skip(host_rows) {
-                events.push(json!({"event": "message", "ordinal": session.history.len(), "mid": row.id, "role": row.role}));
-                session.history.push(row.raw.get().to_owned());
-                session
+                events.push(json!({"event": "message", "ordinal": snapshot.history.len(), "mid": row.id, "role": row.role}));
+                snapshot.history.push(row.raw.get().to_owned());
+                snapshot
                     .written_at
                     .push(super::read::written_at(&row.time, now));
                 // When a new lineage re-ingests the host's rows, each send's own entry
@@ -1082,17 +1118,16 @@ impl Runner {
                     &sends,
                     &session.lineage,
                     &row.id,
-                    &session.history,
+                    &snapshot.history,
                 ) {
-                    events.push(json!({"event": "message", "ordinal": session.history.len(), "mid": landing.entry_mid, "role": "user"}));
-                    session.history.push(landing.entry.clone());
-                    session.written_at.push(landing.at);
+                    events.push(json!({"event": "message", "ordinal": snapshot.history.len(), "mid": landing.entry_mid, "role": "user"}));
+                    snapshot.history.push(landing.entry.clone());
+                    snapshot.written_at.push(landing.at);
                 }
             }
-            session.observed_rows = session.history.len() as u64;
         }
         let rows = Some(parse_rows(
-            session
+            snapshot
                 .history
                 .iter()
                 .map(|s| {
@@ -1284,16 +1319,22 @@ impl Runner {
                 .store
                 .read(session_ref, |tx| tx.session::<SessionRecord>())?;
             if unchanged.as_ref().is_some_and(|u| {
-                u.observed_rows == session.observed_rows
+                snapshot.entries.len() == snapshot.history.len()
                     && u.launches == session.launches
                     && u.ended_reason == session.ended_reason
             }) {
-                return Ok(replaced);
+                return Ok(());
             }
         }
         #[cfg(feature = "runner-crash-hooks")]
         let terminal_written = events.iter().any(|e| e["event"] == "run_ended");
         self.store.write(session_ref, |tx| {
+            tx.put_transcript(
+                &session,
+                &snapshot,
+                attribution.as_deref().unwrap_or_default(),
+                &runs,
+            )?;
             tx.put_session(&session, now)?;
             for index in &changed_sends {
                 tx.put_send(&sends[*index].send_id, &sends[*index])?;
@@ -1324,7 +1365,7 @@ impl Runner {
                 super::crash_hook::reached(cortexkit_role_llm_runner::points::TERMINAL);
             }
         }
-        Ok(replaced)
+        Ok(())
     }
 
     /// When the lineage expires: wall-clock last activity plus its retention, and never
@@ -1394,7 +1435,6 @@ impl Runner {
             session.baseline.pending = None;
             session.baseline.rungs = None;
             session.baseline.session_capabilities.clear();
-            session.crash_edits.clear();
             session.ended_reason = Some(
                 if session.ended_reason.as_deref() == Some("deleted") {
                     "deleted"
@@ -1403,8 +1443,6 @@ impl Runner {
                 }
                 .into(),
             );
-            session.history.clear();
-            session.written_at.clear();
             session.senders.clear();
             session.frozen.clear();
             let now = self.now();

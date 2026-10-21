@@ -1,6 +1,5 @@
 //! Retained part identities are transferred with a replacement session record,
 //! never inferred later from the new positional addresses alone.
-use crate::bridge::shim::Edit;
 use rusqlite::Connection;
 use serde_json::Value;
 use thalamus_runner_core::compaction::store::{transfer_part_state, RetainedPart};
@@ -16,14 +15,6 @@ fn history(record: &Value) -> rusqlite::Result<Vec<Value>> {
                 .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
         })
         .collect()
-}
-
-fn crash_edits(record: &Value) -> rusqlite::Result<Vec<Edit>> {
-    match &record["crash_edits"] {
-        Value::Null => Ok(Vec::new()),
-        edits => serde_json::from_value(edits.clone())
-            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e))),
-    }
 }
 
 pub(super) fn replace(
@@ -42,18 +33,21 @@ pub(super) fn replace(
     }
     let before = history(old)?;
     let after = history(new)?;
-    // A record whose crash edits don't decode is refused rather than read as having
-    // none: an empty list would quietly fall back to matching parts by position.
-    let old_edits = crash_edits(old)?;
-    let new_edits = crash_edits(new)?;
+    let before_by_mid: std::collections::BTreeMap<_, _> = before
+        .iter()
+        .filter_map(|message| Some((message["info"]["id"].as_str()?, message)))
+        .collect();
     let mut retained = Vec::new();
     for message in &after {
-        let Some(previous) = before.iter().find(|p| {
-            p["info"]["id"] == message["info"]["id"]
-                && p["info"]["role"] == message["info"]["role"]
-                && p["info"]["providerID"] == message["info"]["providerID"]
-                && p["info"]["modelID"] == message["info"]["modelID"]
-        }) else {
+        let Some(previous) = message["info"]["id"]
+            .as_str()
+            .and_then(|id| before_by_mid.get(id).copied())
+            .filter(|p| {
+                p["info"]["role"] == message["info"]["role"]
+                    && p["info"]["providerID"] == message["info"]["providerID"]
+                    && p["info"]["modelID"] == message["info"]["modelID"]
+            })
+        else {
             continue;
         };
         let (Some(old_parts), Some(new_parts)) =
@@ -61,32 +55,19 @@ pub(super) fn replace(
         else {
             continue;
         };
-        let removed: Vec<_> = new_edits
-            .iter()
-            .filter(|edit| !old_edits.contains(edit))
-            .filter_map(|edit| match edit {
-                Edit::RemovePart { mid, part } if *mid == message["info"]["id"] => {
-                    Some(*part as usize)
-                }
-                _ => None,
-            })
-            .collect();
-        let cut_parts: Vec<_> = old_parts
-            .iter()
-            .enumerate()
-            .filter(|(at, _)| !removed.contains(at))
-            .collect();
-        let exact_cut =
-            !removed.is_empty() && cut_parts.iter().map(|(_, part)| *part).eq(new_parts);
+        if previous != message
+            && old_parts
+                .iter()
+                .chain(new_parts)
+                .any(|part| part["id"].as_str().is_none_or(str::is_empty))
+        {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
         for (next, part) in new_parts.iter().enumerate() {
-            // When removing the recorded crash-edit positions leaves exactly the new
-            // parts, their original positions are known even without native IDs.
-            // Other replacements require a unique native ID, or an unchanged no-ID
-            // part at the same position. Complete JSON equality includes provider
-            // metadata, not merely the visible text.
-            let original = if exact_cut {
-                Some(cut_parts[next])
-            } else if let Some(id) = part["id"].as_str().filter(|id| !id.is_empty()) {
+            // The ledger stores part indexes. Transfer state between old and new
+            // positions only for a unique native ID and identical full part content.
+            // An entirely unchanged legacy message can keep its original positions.
+            let original = if let Some(id) = part["id"].as_str().filter(|id| !id.is_empty()) {
                 let candidates: Vec<_> = old_parts
                     .iter()
                     .enumerate()

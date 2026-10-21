@@ -153,7 +153,7 @@ fn empty_legacy_migrates_and_nonempty_or_unknown_history_refuses_without_changes
             assert_eq!(
                 c.query_row("SELECT record FROM harness_runner_session", [], |r| r
                     .get::<_, String>(0))?,
-                record
+                if empty { r#"{}"# } else { record }
             );
             let installed: bool = c.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='harness_runner_entry')",
@@ -189,7 +189,7 @@ fn schema_ahead_and_rollback_floor_still_refuse() {
 }
 
 #[test]
-fn huge_entry_is_reply_too_large_without_truncation_or_cursor_advance() {
+fn huge_entry_is_storage_too_large_without_truncation_or_cursor_advance() {
     let (_, store) = fixture();
     let body = raw("huge", MAX_ENTRY_BYTES);
     let error = store
@@ -205,7 +205,10 @@ fn huge_entry_is_reply_too_large_without_truncation_or_cursor_advance() {
             )
         })
         .unwrap_err();
-    assert!(error.to_string().contains("reply_too_large"), "{error}");
+    assert!(
+        error.to_string().contains("entry_storage_too_large"),
+        "{error}"
+    );
     store
         .snapshot("session", |tx| {
             let snapshot = tx.full_entry_snapshot("lineage")?;

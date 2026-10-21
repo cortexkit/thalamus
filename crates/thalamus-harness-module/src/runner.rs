@@ -397,12 +397,6 @@ pub(crate) struct SessionRecord {
     pub retention: Option<u64>,
     pub last_activity: u64,
     #[serde(default)]
-    pub observed_rows: u64,
-    #[serde(default)]
-    pub history: Vec<String>,
-    #[serde(default)]
-    pub written_at: Vec<u64>,
-    #[serde(default)]
     pub launches: u64,
     /// Set once retention expired and the tombstone was written; the lineage serves
     /// `expired` from then on.
@@ -429,11 +423,6 @@ pub(crate) struct SessionRecord {
     /// transient failure such as a startup timeout leaves it unset, and recovery retries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_reason: Option<String>,
-    /// Edits that hide tool calls a module crash cut off before they ran. They apply to
-    /// every request this session sends the model, identically each time, so the model
-    /// never sees a call that didn't run. OpenCode's own stored history is never changed.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub crash_edits: Vec<crate::bridge::shim::Edit>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -478,6 +467,9 @@ pub(crate) struct SendRecord {
 /// joined by later steers.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct RunRecord {
+    /// The producing run's frozen tag-rendering policy, independent of later plans.
+    #[serde(default)]
+    pub tag_rendered: bool,
     #[serde(default)]
     pub directives: Vec<cortexkit_role_llm_runner::directives::DirectiveName>,
     pub run_id: String,
@@ -523,6 +515,7 @@ pub struct Runner {
     host: Arc<dyn host::Host>,
     plans: Option<Arc<dyn Provider>>,
     locks: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    observation_errors: Mutex<BTreeMap<String, String>>,
     wake: Arc<tokio::sync::Notify>,
     clock: Clock,
     compaction: std::sync::RwLock<Option<Arc<crate::compaction::service::Compaction>>>,
@@ -577,6 +570,7 @@ impl Runner {
             host,
             plans,
             locks: Mutex::new(BTreeMap::new()),
+            observation_errors: Mutex::new(BTreeMap::new()),
             wake,
             clock,
             compaction: std::sync::RwLock::new(None),

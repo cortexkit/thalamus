@@ -10,6 +10,8 @@ mod contract_035;
 mod contract_036;
 #[path = "tests_crash.rs"]
 mod crash_points;
+#[path = "tests_entry_authority.rs"]
+mod entry_authority;
 #[path = "../../tests/support/runner_fakes.rs"]
 mod fakes;
 #[path = "tests_recovery.rs"]
@@ -82,6 +84,27 @@ fn runner_on(
 }
 
 impl Fixture {
+    pub fn history(&self) -> Vec<String> {
+        let session_ref = owner().session_ref().unwrap();
+        self.store.with_conn(|conn| {
+            let mut query = conn.prepare("SELECT raw FROM harness_runner_entry e JOIN harness_runner_session s USING(session_ref) WHERE e.session_ref=?1 AND e.lineage=json_extract(s.record,'$.lineage') ORDER BY ordinal")?;
+            let rows = query.query_map([session_ref], |r| r.get(0))?.collect();
+            rows
+        }).unwrap()
+    }
+
+    pub fn all_history(&self) -> Vec<String> {
+        self.store
+            .with_conn(|conn| {
+                let mut query =
+                    conn.prepare("SELECT raw FROM harness_runner_entry WHERE session_ref=?1")?;
+                let rows = query
+                    .query_map([owner().session_ref().unwrap()], |r| r.get(0))?
+                    .collect();
+                rows
+            })
+            .unwrap()
+    }
     pub fn step_message_ids(&self) -> Vec<String> {
         self.host.session(|s| {
             s.rows

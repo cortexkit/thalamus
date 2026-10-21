@@ -7,6 +7,13 @@ const CONTENT_TABLES: &[&str] = &[
     "harness_runner_run",
     "harness_runner_event",
     "harness_runner_adopt",
+    "harness_runner_entry",
+    "harness_runner_entry_part",
+    "harness_runner_lineage",
+    "harness_runner_run_summary",
+    "harness_runner_crash_edit",
+    "harness_runner_transition",
+    "harness_runner_landing_intent",
 ];
 
 pub(super) fn enable(db: &SqliteStore) -> Result<(), Error> {
@@ -85,7 +92,9 @@ impl Tx<'_> {
             };
             let old_lineage = match table {
                 "runner_tag_message" => format!(" OR EXISTS(SELECT 1 FROM harness_runner_tombstone WHERE session_ref=NEW.{key} AND lineage=NEW.lineage)"),
-                "harness_runner_send" | "harness_runner_run" => format!(" OR EXISTS(SELECT 1 FROM harness_runner_tombstone WHERE session_ref=NEW.{key} AND lineage=json_extract(NEW.record,'$.lineage'))"),
+                "harness_runner_send" | "harness_runner_run" | "harness_runner_landing_intent" => format!(" OR EXISTS(SELECT 1 FROM harness_runner_tombstone WHERE session_ref=NEW.{key} AND lineage=json_extract(NEW.record,'$.lineage'))"),
+                "harness_runner_entry" | "harness_runner_entry_part" | "harness_runner_lineage" | "harness_runner_run_summary" => format!(" OR EXISTS(SELECT 1 FROM harness_runner_tombstone WHERE session_ref=NEW.{key} AND lineage=NEW.lineage)"),
+                "harness_runner_transition" => format!(" OR EXISTS(SELECT 1 FROM harness_runner_tombstone WHERE session_ref=NEW.{key} AND lineage=NEW.new_lineage)"),
                 "harness_compaction_state" => format!(" OR EXISTS(SELECT 1 FROM harness_runner_tombstone WHERE session_ref=NEW.{key} AND lineage=json_extract(NEW.state,'$.lineage'))"),
                 _ => String::new(),
             };

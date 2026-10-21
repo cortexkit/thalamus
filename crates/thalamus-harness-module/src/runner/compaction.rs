@@ -102,6 +102,17 @@ pub(super) fn lineage_of<'a>(
 }
 
 impl Runner {
+    /// Temporary full codec input until compaction can consume entries incrementally.
+    fn temporary_compaction_snapshot(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+    ) -> Result<Vec<(u64, Value)>, Error> {
+        let snapshot = self.store.snapshot(session_ref, |tx| {
+            tx.temporary_full_snapshot(&session.lineage)
+        })?;
+        Ok(entries(&snapshot.history)?)
+    }
     /// Admit the caller before recovery, observation, or operation-specific store reads.
     /// Provider authority comes from the recorded principal, never the bind harness.
     /// Modules named as senders in the frozen plan may send and read their own send.status.
@@ -198,20 +209,21 @@ impl Runner {
                 }
             }
         }
-        let newest = match session.history.len().checked_sub(1) {
-            None => None,
-            Some(ordinal) => {
-                let message = entry(ordinal as u64, &session.history[ordinal])
-                    .map_err(|error| refused(&error.to_string(), "setup_newest_unreadable"))?;
-                Some(crate::compaction::contract::lineage::MessageRef {
-                    ordinal: ordinal as u64,
-                    mid: message["info"]["id"]
-                        .as_str()
-                        .expect("entry() checked the id")
-                        .into(),
-                })
-            }
-        };
+        let newest = self
+            .store
+            .read(session_ref, |tx| {
+                if tx.session::<Value>()?.is_none() {
+                    return Ok(None);
+                }
+                let catalog = tx.entry_catalog(&session.lineage)?;
+                Ok(catalog
+                    .last_mid
+                    .map(|mid| crate::compaction::contract::lineage::MessageRef {
+                        ordinal: catalog.entry_count - 1,
+                        mid,
+                    }))
+            })
+            .map_err(|error| refused(&error.to_string(), "setup_newest_unreadable"))?;
         let project_root = canonical_root(std::path::Path::new(&session.project_root))
             .map_err(|refusal| refused(&refusal.message, "setup_project_root_unresolved"))?;
         let setup = compaction
@@ -240,11 +252,7 @@ impl Runner {
     /// After the transcript moved: carry tags across a lineage change, detect lost
     /// runner state, tag and announce new entries, and write a due native marker.
     /// Callers hold the session's lock.
-    pub(super) async fn compaction_observed(
-        &self,
-        session_ref: &str,
-        changed: Option<(String, Vec<String>)>,
-    ) -> Result<(), Error> {
+    pub(super) async fn compaction_observed(&self, session_ref: &str) -> Result<(), Error> {
         let Some(compaction) = self.compaction() else {
             return Ok(());
         };
@@ -254,7 +262,15 @@ impl Runner {
         if session.expired_at.is_some() {
             return Ok(());
         }
-        let current = entries(&session.history)?;
+        let current = self.temporary_compaction_snapshot(session_ref, &session)?;
+        let changed = self.store.snapshot(session_ref, |tx| {
+            tx.pending_transition(&session.lineage)?
+                .map(|old| {
+                    let history = tx.temporary_full_snapshot(&old)?.history;
+                    Ok((old, history))
+                })
+                .transpose()
+        })?;
         let old = changed
             .as_ref()
             .map(|(_, history)| entries(history))
@@ -273,7 +289,10 @@ impl Runner {
         }
         let Some(mut record) = session.compaction.clone() else {
             // Every session's parts carry tags, compacted or not.
-            return compaction.tag_session(&lineage_of(session_ref, &session, &current));
+            compaction.tag_session(&lineage_of(session_ref, &session, &current))?;
+            self.store
+                .write(session_ref, |tx| tx.complete_transition(&session.lineage))?;
+            return Ok(());
         };
         let mut lineage_moved = false;
         if changed.is_none() && compaction.state_lost(session_ref, &record)? {
@@ -314,6 +333,8 @@ impl Runner {
             self.store
                 .write(session_ref, |tx| tx.put_session(&session, now))?;
         }
+        self.store
+            .write(session_ref, |tx| tx.complete_transition(&session.lineage))?;
         Ok(())
     }
 
@@ -339,7 +360,7 @@ impl Runner {
         let now = self.now();
         self.store
             .write(session_ref, |tx| tx.put_session(&session, now))?;
-        self.compaction_observed(session_ref, None).await
+        self.compaction_observed(session_ref).await
     }
 
     fn lost(
@@ -402,6 +423,7 @@ impl Runner {
         let now = self.now();
         let new = session.lineage.clone();
         self.store.write(session_ref, |tx| {
+            tx.copy_lineage(&old, &new)?;
             for mut send in tx.sends::<SendRecord>()? {
                 if send.lineage == old {
                     send.lineage = new.clone();
@@ -510,8 +532,12 @@ impl Runner {
             };
         }
         if let StepOutcome::Send(rendered) = &mut outcome {
-            if let Ok(Some(session)) = self.session(session_ref) {
-                super::recovery::hide_dropped(&session, rendered);
+            if let Ok(Some(_session)) = self.session(session_ref) {
+                let edits = match self.store.read(session_ref, |tx| tx.crash_edits()) {
+                    Ok(edits) => edits,
+                    Err(_) => return StepOutcome::Unavailable("crash_edits_unreadable"),
+                };
+                super::recovery::hide_dropped(&edits, rendered);
             } else {
                 return StepOutcome::Unavailable("session_unreadable");
             }
@@ -566,6 +592,12 @@ impl Runner {
         let session = {
             let _guard = self.lock(session_ref).await;
             self.observe_locked(session_ref).await;
+            if self.observed(session_ref).is_err() {
+                if let Ok(Some(session)) = self.session(session_ref) {
+                    *run_id = self.stepping_run(session_ref, &session);
+                }
+                return StepOutcome::Unavailable("transcript_unreadable");
+            }
             match self.session(session_ref) {
                 Ok(Some(session)) => session,
                 Ok(None) => return StepOutcome::Unavailable("session_missing"),
@@ -579,7 +611,7 @@ impl Runner {
             return StepOutcome::Unavailable("session_ended");
         }
         *run_id = self.stepping_run(session_ref, &session);
-        let current = match entries(&session.history) {
+        let current = match self.temporary_compaction_snapshot(session_ref, &session) {
             Ok(current) => current,
             Err(_) => return StepOutcome::Unavailable("transcript_unreadable"),
         };
@@ -605,13 +637,6 @@ impl Runner {
                 edits: vec![],
             });
         }
-        let current = match entries(&session.history) {
-            Ok(current) => current,
-            Err(error) => {
-                tracing::warn!(target: "compaction", reason = "transcript_unreadable", error = %error, "model step refused");
-                return StepOutcome::Unavailable("transcript_unreadable");
-            }
-        };
         let Some(mut record) = session.compaction.clone() else {
             // No provider, but the plan renders tags: the views engine renders them
             // over an empty plan, as it would under a view.
@@ -730,18 +755,15 @@ impl Runner {
         if resolved.lineage != session.lineage {
             return Err(unknown());
         }
-        let ordinal = session
-            .history
-            .iter()
-            .enumerate()
-            .find_map(|(ordinal, text)| {
-                let message = entry(ordinal as u64, text).ok()?;
-                (message["info"]["id"] == resolved.row.mid.as_str()).then_some(ordinal)
-            })
+        let ordinal = self
+            .store
+            .read(&binding.session_ref()?, |tx| {
+                tx.entry_ordinal(&session.lineage, &resolved.row.mid)
+            })?
             .ok_or_else(unknown)?;
         let mut reply = ResolveReply::new(
             request.tag.clone(),
-            ordinal as u64,
+            ordinal,
             resolved.row.mid.clone(),
             resolved.row.part.to_string(),
             resolved.text,
@@ -788,7 +810,7 @@ impl Runner {
                     .expect("filtered on a compaction record")
                     .item
                     .provider;
-                let current = match entries(&session.history) {
+                let current = match self.temporary_compaction_snapshot(&session_ref, session) {
                     Ok(current) => current,
                     Err(error) => {
                         tracing::warn!(target: "compaction", reason = "view_ready_transcript_unreadable", error = %error, "view_ready left for redelivery");

@@ -345,10 +345,10 @@ async fn admission_projects_only_owner_senders_and_provider_from_stored_records(
     first["plan"]["senders"] = json!([{"module": "aft", "idle_start": true}]);
     h.f.call(&carrier, "session.send", first).await.unwrap();
     let session_ref = carrier.session_ref().unwrap();
-    // Valid JSON with an incompatible history shape proves admission does not decode it.
+    // Admission must not decode unrelated typed metadata, even after bodies move out.
     let stored: String = h.f.store.with_conn(|conn| {
         conn.execute(
-            "UPDATE harness_runner_session SET record=json_set(record, '$.history', json('[{}]')) WHERE session_ref=?1",
+            "UPDATE harness_runner_session SET record=json_set(record, '$.launches', json('{}')) WHERE session_ref=?1",
             [&session_ref],
         )?;
         conn.query_row("SELECT record FROM harness_runner_session WHERE session_ref=?1", [&session_ref], |row| row.get(0))

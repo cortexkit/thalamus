@@ -7989,10 +7989,11 @@ build_timeout_s = 1800
 [[control]]
 id = "opencode-async-compaction-immutable-reads"
 guards = "Later OpenCode metadata writes cannot change a message already exposed in session reads."
-file = "crates/thalamus-harness-module/src/runner/events.rs"
-old = """            for row in finished.iter().skip(host_rows) {"""
-new = """            for (index, row) in finished.iter().enumerate().take(session.history.len()) { session.history[index] = row.raw.get().to_owned(); } /* NON-VACUITY BREAK */
-            for row in finished.iter().skip(host_rows) {"""
+edits = [
+  { file = "crates/thalamus-harness-module/src/runner/events.rs", old = "for row in finished.iter().skip(host_rows) {", new = "for (index, row) in finished.iter().enumerate().take(snapshot.history.len()) { snapshot.history[index] = row.raw.get().to_owned(); } /* NON-VACUITY BREAK */ for row in finished.iter().skip(host_rows) {" },
+  { file = "crates/thalamus-harness-module/src/runner/store/transcript.rs", old = "let replacement = snapshot.lineage != session.lineage;", new = "let replacement = snapshot.lineage != session.lineage; for (ordinal,raw) in snapshot.history.iter().enumerate().take(snapshot.entries.len()) { self.tx.execute(\"UPDATE harness_runner_entry SET raw=?4,raw_bytes=?5 WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3\",params![self.session_ref,session.lineage,ordinal,raw,raw.len()])?; } // NON-VACUITY BREAK" },
+  { file = "crates/thalamus-harness-module/src/runner/events.rs", old = "snapshot.entries.len() == snapshot.history.len()", new = "false /* NON-VACUITY BREAK */ && snapshot.entries.len() == snapshot.history.len()" },
+]
 test_file = "crates/thalamus-harness-module/src/runner/tests_compaction.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
@@ -8175,7 +8176,7 @@ build_timeout_s = 1800
 id = "llm-runner-tags-on-sessions-without-a-compaction-item"
 guards = "A session without a compaction provider still tags every entry: a runner that declares tags tags every session."
 file = "crates/thalamus-harness-module/src/runner/compaction.rs"
-old = """            return compaction.tag_session(&lineage_of(session_ref, &session, &current));"""
+old = """            compaction.tag_session(&lineage_of(session_ref, &session, &current))?;"""
 new = """            return Ok(()); // NON-VACUITY BREAK"""
 test_file = "crates/thalamus-harness-module/src/runner/tests_compaction.rs"
 runner = "cargo"
@@ -8250,8 +8251,12 @@ build_timeout_s = 1800
 id = "llm-runner-tool-result-replay-re-rendered"
 guards = "A send delivered with a tool result is replayed on the tool result that first carried it, from its record, never re-rendered onto the newest tool result."
 file = "crates/thalamus-harness-module/src/runner/tool_result.rs"
-old = """        let appends = appends(&sends, &session.lineage);"""
-new = """        let appends: Vec<Edit> = appends(&sends, &session.lineage).into_iter().map(|edit| match (edit, carrier(&session.history)) { (Edit::Append { text, field, .. }, Some((mid, part, _))) => Edit::Append { mid, part, text, field }, (edit, _) => edit }).collect(); // NON-VACUITY BREAK"""
+old = '''        let appends = self
+            .store
+            .snapshot(session_ref, |tx| appends(&sends, &session.lineage, tx))
+            .map_err(|_| "native_part_mapping_unreadable")?;'''
+new = '''        let appends = self.store.snapshot(session_ref, |tx| appends(&sends, &session.lineage, tx)).map_err(|_| "native_part_mapping_unreadable")?;
+        let appends: Vec<Edit> = appends.into_iter().map(|edit| match (edit, carrier(&self.store.snapshot(session_ref, |tx| tx.temporary_full_snapshot(&session.lineage)).unwrap().history)) { (Edit::Append { text, field, .. }, Some((mid, part, _))) => Edit::Append { mid, part, text, field }, (edit, _) => edit }).collect(); // NON-VACUITY BREAK'''
 test_file = "crates/thalamus-harness-module/src/runner/tests_tool_result.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
@@ -8280,8 +8285,8 @@ build_timeout_s = 1800
 id = "llm-runner-tool-result-append-drops-tag"
 guards = "A send delivered with a tool result carries its entry's tag in the append whenever the plan renders tags, so a read never shows a tag the model did not receive."
 file = "crates/thalamus-harness-module/src/runner/tool_result.rs"
-old = """                thalamus_runner_core::render_for_run(text, tag, session.render_tags).into_owned()"""
-new = """                thalamus_runner_core::render_for_run(text, tag, false).into_owned() // NON-VACUITY BREAK"""
+old = 'Some(tag) => thalamus_runner_core::render_for_run(text, tag, tag_rendered).into_owned(),'
+new = 'Some(tag) => thalamus_runner_core::render_for_run(text, tag, false).into_owned(), // NON-VACUITY BREAK'
 test_file = "crates/thalamus-harness-module/src/runner/tests_tool_result.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
@@ -9305,8 +9310,8 @@ build_timeout_s = 1800
 id = "harness-runner-crash-seal-hides-never-dispatched-call"
 guards = "A drop-and-new-lineage crash seal hides the never-dispatched native call from every later model request"
 file = "crates/thalamus-harness-module/src/runner/compaction.rs"
-old = "super::recovery::hide_dropped(&session, rendered);"
-new = "let _ = (&session, rendered); // NON-VACUITY BREAK: expose the sealed call to the model"
+old = "super::recovery::hide_dropped(&edits, rendered);"
+new = "let _ = (&edits, rendered); // NON-VACUITY BREAK: expose the sealed call to the model"
 test_file = "crates/thalamus-harness-module/src/runner/tests_recovery.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
@@ -9466,7 +9471,7 @@ build_timeout_s = 1800
 id = "harness-recovery-preserves-completed-call-pages"
 guards = "A crash seal preserves completed tool calls and remaps opaque page offsets into the new lineage"
 file = "crates/thalamus-harness-module/src/runner/recovery.rs"
-old = "remap_calls(run, &old_history, &session.history, &dropped_calls, tail_mid.as_deref());"
+old = "remap_calls(run, &old_history, &snapshot.history, &dropped_calls, tail_mid.as_deref());"
 new = "run.calls.clear(); run.call_cursors.clear(); // NON-VACUITY BREAK: erase completed calls and paging state"
 test_file = "crates/thalamus-harness-module/src/runner/tests_recovery.rs"
 runner = "cargo"
@@ -9481,8 +9486,8 @@ build_timeout_s = 1800
 id = "harness-recovery-preserves-written-time"
 guards = "A seal carries each retained row's durable written_at instead of inventing a recovery timestamp"
 file = "crates/thalamus-harness-module/src/runner/recovery.rs"
-old = "session.written_at = kept_times;"
-new = "let _ = kept_times; session.written_at = vec![self.now(); session.history.len()]; // NON-VACUITY BREAK: replace old observation times"
+old = "snapshot.written_at = kept_times;"
+new = "let _ = kept_times; snapshot.written_at = vec![self.now(); snapshot.history.len()]; // NON-VACUITY BREAK: replace old observation times"
 test_file = "crates/thalamus-harness-module/src/runner/tests_recovery.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
@@ -12110,17 +12115,17 @@ expect_message = "a refused session operation observed host history: session.rea
 
 [[control]]
 id = "harness-runner-admission-skips-transcript-decode"
-guards = "Admission projects frozen grants without deserializing unrelated transcript history."
+guards = "Admission projects frozen grants without materializing per-entry transcript bodies."
 file = "crates/thalamus-harness-module/src/runner/store.rs"
 old = "pub fn admission(&self) -> rusqlite::Result<Option<Admission>> {"
 new = '''pub fn admission(&self) -> rusqlite::Result<Option<Admission>> {
-        let _: Option<super::SessionRecord> = self.session()?; // NON-VACUITY BREAK'''
-test_file = "crates/thalamus-harness-module/src/runner/tests_admission.rs"
+        if let Some(session) = self.session::<super::SessionRecord>()? { let _ = self.full_entry_snapshot(&session.lineage)?; } // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_entry_authority.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
 target = "--lib"
-expect_red = ["runner::tests::admission::admission_projects_only_owner_senders_and_provider_from_stored_records"]
-expect_message = "admission must not decode history"
+expect_red = ["runner::tests::entry_authority::admission_does_not_materialize_entry_bodies"]
+expect_message = "admission materialized transcript bodies"
 
 [[control]]
 id = "oc1-turn-system-undeclared-refused"
@@ -12230,14 +12235,11 @@ build_timeout_s = 1800
 [[control]]
 id = "oc1-embedded-result-bytes-stay-frozen"
 guards = "Host metadata rewrites cannot refresh bytes already served for the embedded call's finished entry."
-file = "crates/thalamus-harness-module/src/runner/events.rs"
-old = 'let host_rows = if changed { 0 } else { stored.len() };'
-new = '''if !changed {
-                for (body, row) in session.history.iter_mut().zip(&finished) {
-                    *body = row.raw.get().to_owned();
-                }
-            }
-            let host_rows = if changed { 0 } else { stored.len() }; /* NON-VACUITY BREAK */'''
+edits = [
+  { file = "crates/thalamus-harness-module/src/runner/events.rs", old = "let host_rows = if changed { 0 } else { stored.len() };", new = "if !changed { for (body,row) in snapshot.history.iter_mut().zip(&finished) { *body = row.raw.get().to_owned(); } } let host_rows = if changed { 0 } else { stored.len() }; /* NON-VACUITY BREAK */" },
+  { file = "crates/thalamus-harness-module/src/runner/store/transcript.rs", old = "let replacement = snapshot.lineage != session.lineage;", new = "let replacement = snapshot.lineage != session.lineage; for (ordinal,raw) in snapshot.history.iter().enumerate().take(snapshot.entries.len()) { self.tx.execute(\"UPDATE harness_runner_entry SET raw=?4,raw_bytes=?5 WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3\",params![self.session_ref,session.lineage,ordinal,raw,raw.len()])?; } // NON-VACUITY BREAK" },
+  { file = "crates/thalamus-harness-module/src/runner/events.rs", old = "snapshot.entries.len() == snapshot.history.len()", new = "false /* NON-VACUITY BREAK */ && snapshot.entries.len() == snapshot.history.len()" },
+]
 test_file = "crates/thalamus-harness-module/src/runner/tests_usage.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
@@ -12627,3 +12629,136 @@ package = "thalamus-high-water"
 target = "--lib"
 select = "expected"
 expect_red = ["restore_install_tests::a_corrupt_live_store_with_a_matching_sidecar_is_placed"]
+[[control]]
+id = "harness-runner-admission-projects-metadata"
+guards = "Admission decodes only grants, not unrelated typed session metadata."
+file = "crates/thalamus-harness-module/src/runner/store.rs"
+old = "pub fn admission(&self) -> rusqlite::Result<Option<Admission>> {"
+new = '''pub fn admission(&self) -> rusqlite::Result<Option<Admission>> {
+        let _: Option<super::SessionRecord> = self.session()?; // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_admission.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::admission::admission_projects_only_owner_senders_and_provider_from_stored_records"]
+select = "expected"
+
+[[control]]
+id = "harness-runner-metadata-skips-entry-bodies"
+guards = "Baseline, send status and system context cannot hydrate transcript bodies."
+file = "crates/thalamus-harness-module/src/runner.rs"
+old = "if let Some(record) = &mut record {"
+new = '''if let Some(record) = &mut record {
+            let _ = self.store.snapshot(session_ref, |tx| tx.full_entry_snapshot(&record.lineage))?; // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_entry_authority.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::entry_authority::metadata_only_baseline_send_status_and_system_context_do_not_visit_bodies"]
+select = "expected"
+
+[[control]]
+id = "computed-tags-native-id-not-offset"
+guards = "Crash suppressions use native part IDs across filtered siblings and reopen, not array offsets."
+file = "crates/thalamus-harness-module/src/runner/recovery.rs"
+old = 'part_key: part["id"].as_str().unwrap_or_default().into(),'
+new = 'part_key: at.to_string(), // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-module/src/runner/tests_part_identity.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::part_identity::computed_identity_survives_filtered_sibling_and_reopen"]
+select = "expected"
+
+[[control]]
+id = "computed-tags-producer-bit-frozen"
+guards = "The producing run freezes entry provenance; later plans cannot relabel old output."
+file = "crates/thalamus-harness-module/src/runner/store/transcript.rs"
+old = 'let semantic = digest(&json!([value["info"]["id"], value["parts"]]));'
+new = '''let tag_rendered = session.render_tags; // NON-VACUITY BREAK
+            let semantic = digest(&json!([value["info"]["id"], value["parts"]]));'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_entry_authority.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::entry_authority::computed_producer_bit_tracks_writer_not_current_plan"]
+select = "expected"
+
+[[control]]
+id = "harness-runner-storage-cap-is-not-frame-cap"
+guards = "Large image messages fit storage even when a wire frame cannot serve them."
+file = "crates/thalamus-harness-module/src/runner/store/entries.rs"
+old = 'pub(crate) const MAX_ENTRY_BYTES: usize = 256 * 1024 * 1024;'
+new = 'pub(crate) const MAX_ENTRY_BYTES: usize = 4_194_304 - 21; // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-module/src/runner/tests_entry_authority.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::entry_authority::image_above_frame_stores_whole_and_paging_continues_after_it"]
+select = "expected"
+
+[[control]]
+id = "harness-runner-ingestion-failure-fences-reads"
+guards = "An ingestion failure never turns into an empty or stale successful page."
+file = "crates/thalamus-harness-module/src/runner/events.rs"
+old = "pub(super) fn observed(&self, session_ref: &str) -> Result<(), Refusal> {"
+new = '''pub(super) fn observed(&self, session_ref: &str) -> Result<(), Refusal> {
+        if !session_ref.is_empty() { return Ok(()); } // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_entry_authority.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::entry_authority::ingestion_failure_never_serves_an_empty_or_stale_page"]
+select = "expected"
+
+[[control]]
+id = "harness-runner-tool-result-staged-intent"
+guards = "Tagging and append retries use a durable intent before delivery can be acknowledged."
+file = "crates/thalamus-harness-module/src/runner/tool_result.rs"
+old = "tx.put_landing_intent(&send.send_id, &intent)"
+new = "Ok(()) // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-module/src/runner/tests_tool_result.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::tool_result_sends::tool_result_intent_retries_tag_entry_and_delivery_cuts_without_acknowledging"]
+select = "expected"
+
+[[control]]
+id = "harness-runner-lineage-transition-durable"
+guards = "A replacement retains a durable old/new manifest until tag and descent replay completes."
+file = "crates/thalamus-harness-module/src/runner/store/transcript.rs"
+old = 'INSERT INTO harness_runner_transition(session_ref,old_lineage,new_lineage,prefix_count) VALUES (?1,?2,?3,?4)'
+new = 'INSERT INTO harness_runner_transition(session_ref,old_lineage,new_lineage,prefix_count) SELECT ?1,?2,?3,?4 WHERE 0 /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/runner/tests_entry_authority.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::entry_authority::lineage_transition_reopens_with_prefix_tags_and_reclaims_old_bodies"]
+select = "expected"
+
+[[control]]
+id = "harness-runner-entry-retention-fence"
+guards = "Old entry catalogs and landing intents stay retired after a new lifetime is admitted."
+file = "crates/thalamus-harness-module/src/runner/store/retention.rs"
+old = 'let old_lineage = match table {'
+new = 'let old_lineage = match "" { // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-module/src/runner/tests_retention.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::retention_tests::retired_shim_and_runner_writers_cannot_resurrect_bodies"]
+select = "expected"
+
+[[control]]
+id = "harness-runner-tool-result-native-target"
+guards = "Tool-result replay follows its native part ID when siblings change position."
+file = "crates/thalamus-harness-module/src/runner/tool_result.rs"
+old = 'let position = tx.native_part_position(lineage, &landing.mid, &landing.call_key)?;'
+new = 'let position = Some(landing.part); // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-module/src/runner/tests_tool_result.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::tool_result_sends::tool_result_replay_maps_native_id_after_sibling_reorder"]
+select = "expected"

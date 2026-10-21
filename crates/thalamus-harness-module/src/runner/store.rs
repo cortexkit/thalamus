@@ -25,6 +25,7 @@ mod retention;
 // Entry storage is installed but does not replace the legacy session record yet.
 #[allow(dead_code)]
 pub(crate) mod entries;
+pub(crate) mod transcript;
 
 #[derive(Clone)]
 pub(crate) struct Store {
@@ -126,8 +127,14 @@ impl Tx<'_> {
             thalamus_runner_core::retention::activate(self.tx, self.session_ref)?;
         }
         let old = self.session::<Value>()?.unwrap_or(Value::Null);
-        if old["lineage"].is_string() && old["lineage"] != next["lineage"] {
-            super::part_identity::replace(self.tx, self.session_ref, &old, &next)?;
+        if let Some(lineage) = next["lineage"]
+            .as_str()
+            .filter(|_| next["expired_at"].is_null())
+        {
+            self.tx.execute(
+                "INSERT OR IGNORE INTO harness_runner_lineage(session_ref,lineage) VALUES (?1,?2)",
+                params![self.session_ref, lineage],
+            )?;
         }
         if let Some(handle) = self.high_water {
             let count = ["lineage_no", "lineage_generation"]
@@ -379,6 +386,11 @@ impl Store {
     }
     pub fn open(store: Arc<SqliteStore>) -> Result<Self, Error> {
         thalamus_harness::ledger::llm_runner::enable(&store)?;
+        store.with_conn(|conn| {
+            let invalid: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM harness_runner_lineage l WHERE entry_count != (SELECT COUNT(*) FROM harness_runner_entry e WHERE e.session_ref=l.session_ref AND e.lineage=l.lineage) OR (entry_count>0 AND (SELECT MAX(ordinal) FROM harness_runner_entry e WHERE e.session_ref=l.session_ref AND e.lineage=l.lineage)!=entry_count-1))", [], |r| r.get(0))?;
+            if invalid { return Err(rusqlite::Error::InvalidQuery); }
+            Ok(())
+        })?;
         retention::enable(&store)?;
         crate::bridge::shim::Journal::open(store.clone())?;
         Ok(Self {

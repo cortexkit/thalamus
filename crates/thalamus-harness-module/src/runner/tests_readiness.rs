@@ -49,9 +49,8 @@ async fn read_refuses_a_committed_but_untagged_part() {
     );
     fail_review_tags(&h);
     let result = h.f.call(&owner(), "session.read", json!({})).await;
-    let stored = h.f.runner.session(&h.session_ref()).unwrap().unwrap();
     assert!(
-        stored.history.iter().any(|raw| raw.contains("msg_review")),
+        h.f.history().iter().any(|raw| raw.contains("msg_review")),
         "entry never committed"
     );
     if let Ok(page) = result {

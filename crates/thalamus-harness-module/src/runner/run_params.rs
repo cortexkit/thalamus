@@ -194,18 +194,17 @@ impl Runner {
         let (session, run, steps) = {
             let _guard = self.lock(session_ref).await;
             self.observe_locked(session_ref).await;
+            self.observed(session_ref)
+                .map_err(|_| "transcript_unreadable")?;
             let session = match self.session(session_ref) {
                 Ok(Some(session)) => session,
                 Ok(None) => return Err("session_missing"),
                 Err(_) => return Err("session_unreadable"),
             };
-            let rows = super::read::parse_rows(
-                session
-                    .history
-                    .iter()
-                    .filter_map(|s| serde_json::value::RawValue::from_string(s.clone()).ok())
-                    .collect(),
-            );
+            let rows = self
+                .temporary_run_snapshot(session_ref, &session)
+                .await
+                .map_err(|_| "transcript_unreadable")?;
             let messages = self
                 .delivered_messages(session_ref, &session)
                 .map_err(|_| "ledger_unavailable")?;

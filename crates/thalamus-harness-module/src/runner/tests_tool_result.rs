@@ -168,6 +168,135 @@ async fn a_tool_result_send_rides_the_first_tool_result_and_replays_byte_identic
 }
 
 #[tokio::test]
+async fn tool_result_intent_retries_tag_entry_and_delivery_cuts_without_acknowledging() {
+    for cut in ["tag", "entry", "delivery"] {
+        let mut h = hosted();
+        let first =
+            h.f.call(&owner(), "session.send", send("hello", "first"))
+                .await
+                .unwrap();
+        let parent = first_user(&h);
+        h.f.host
+            .push_raw(&tool_step("a1", &parent, "c1", false).to_string());
+        h.f.call(
+            &owner(),
+            "session.send",
+            ordered("rides", json!(["tool_result", "steer", "idle_start"])),
+        )
+        .await
+        .unwrap();
+        set_row(&h, 1, &tool_step("a1", &parent, "c1", true));
+        h.f.host.push_raw(&next_step("a2", &parent).to_string());
+        h.f.runner.observe(&h.session_ref()).await;
+        let sql = match cut {
+            "tag" => "CREATE TRIGGER fail_landing BEFORE INSERT ON runner_tag_part WHEN NEW.mid LIKE 'thalamus-send-%' BEGIN SELECT RAISE(ABORT,'tag cut'); END;",
+            "entry" => "CREATE TRIGGER fail_landing BEFORE INSERT ON harness_runner_entry WHEN NEW.origin='runner' BEGIN SELECT RAISE(ABORT,'entry cut'); END;",
+            _ => "CREATE TRIGGER fail_landing BEFORE UPDATE ON harness_runner_send WHEN json_extract(NEW.record,'$.delivery')='tool_result' BEGIN SELECT RAISE(ABORT,'delivery cut'); END;",
+        };
+        h.f.store.with_conn(|conn| conn.execute_batch(sql)).unwrap();
+        assert!(
+            matches!(
+                h.step().await,
+                StepOutcome::Unavailable("tool_result_unrecorded")
+            ),
+            "{cut}"
+        );
+        let reply =
+            h.f.call(&owner(), "send.status", json!({"send_id":"rides"}))
+                .await
+                .unwrap();
+        assert!(
+            reply.get("delivered").is_none(),
+            "incomplete landing acknowledged at {cut}: {reply}"
+        );
+        let staged: String =
+            h.f.store
+                .with_conn(|conn| {
+                    conn.query_row(
+                        "SELECT record FROM harness_runner_landing_intent WHERE session_ref=?1",
+                        [h.session_ref()],
+                        |r| r.get(0),
+                    )
+                })
+                .unwrap();
+        let staged: Value = serde_json::from_str(&staged).unwrap();
+        let at = staged["landing"]["at"].as_u64().unwrap();
+        assert_eq!(
+            h.f.history().len(),
+            2,
+            "entry escaped failed delivery commit at {cut}"
+        );
+        h.f.store
+            .with_conn(|conn| conn.execute_batch("DROP TRIGGER fail_landing"))
+            .unwrap();
+        h.f.clock.fetch_add(1000, Ordering::SeqCst);
+        h.restart();
+        let append = appends(&h.step().await);
+        assert_eq!(
+            append,
+            vec![Edit::Append {
+                mid: "a1".into(),
+                part: 1,
+                text: "\n\nreminder rides".into(),
+                field: Field::Output
+            }]
+        );
+        let reply =
+            h.f.call(&owner(), "send.status", json!({"send_id":"rides"}))
+                .await
+                .unwrap();
+        assert_eq!(reply["run_id"], first["run_id"]);
+        assert_eq!(reply["delivered"], json!({"as":"step","ref":"p-c1"}));
+        let page = h.read().await;
+        let own = holding(&page, "reminder rides");
+        assert_eq!(own.len(), 1);
+        assert_eq!(
+            own[0]["written_at"], at,
+            "retry changed first-written timestamp at {cut}"
+        );
+        assert_eq!(
+            appends(&h.step().await),
+            append,
+            "lost shim reply changed append"
+        );
+    }
+}
+
+#[tokio::test]
+async fn tool_result_replay_maps_native_id_after_sibling_reorder() {
+    let h = hosted();
+    h.f.call(&owner(), "session.send", send("hello", "first"))
+        .await
+        .unwrap();
+    let parent = first_user(&h);
+    h.f.host
+        .push_raw(&tool_step("a1", &parent, "c1", false).to_string());
+    h.f.call(
+        &owner(),
+        "session.send",
+        ordered("rides", json!(["tool_result", "steer", "idle_start"])),
+    )
+    .await
+    .unwrap();
+    let mut completed = tool_step("a1", &parent, "c1", true);
+    set_row(&h, 1, &completed);
+    h.f.host.push_raw(&next_step("a2", &parent).to_string());
+    assert!(matches!(
+        appends(&h.step().await)[0],
+        Edit::Append { part: 1, .. }
+    ));
+    completed["parts"].as_array_mut().unwrap().swap(0, 1);
+    set_row(&h, 1, &completed);
+    let page = h.read().await;
+    assert_eq!(page["messages"][1]["message"]["parts"][0]["id"], "p-c1");
+    let edits = appends(&h.step().await);
+    assert!(
+        matches!(&edits[0],Edit::Append{mid,part:0,text,..} if mid == "a1" && text == "\n\nreminder rides"),
+        "landing followed a stale part position: {edits:?}"
+    );
+}
+
+#[tokio::test]
 async fn with_no_tool_result_coming_a_tool_result_send_falls_through() {
     let h = hosted();
     let first =

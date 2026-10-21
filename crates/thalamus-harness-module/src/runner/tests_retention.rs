@@ -186,12 +186,12 @@ async fn retired_engine_cannot_resurrect_view_bodies_even_after_readmission() {
     h.admit().await;
     let view = h.summary_view(71, 1, false).await;
     let session = h.f.runner.session(&h.session_ref()).unwrap().unwrap();
-    let entries: Vec<_> = session
-        .history
-        .iter()
-        .enumerate()
-        .map(|(i, raw)| (i as u64, serde_json::from_str(raw).unwrap()))
-        .collect();
+    let entries: Vec<_> =
+        h.f.history()
+            .iter()
+            .enumerate()
+            .map(|(i, raw)| (i as u64, serde_json::from_str(raw).unwrap()))
+            .collect();
     let transcript = opencode::transcript(&entries);
     let engine = h.compaction().engine(&h.session_ref()).unwrap();
     h.f.runner
@@ -264,20 +264,37 @@ async fn retired_shim_and_runner_writers_cannot_resurrect_bodies() {
         .write(&h.session_ref(), |tx| tx.put_session(&session, 99))
         .is_err());
     assert!(journal.history(&native).unwrap().is_empty());
-    assert!(h
-        .f
-        .runner
-        .session(&h.session_ref())
-        .unwrap()
-        .unwrap()
-        .history
-        .is_empty());
+    assert!(h.f.all_history().is_empty());
     assert_eq!(
         h.f.call(&owner(), "session.read", json!({}))
             .await
             .unwrap_err()
             .code,
         "expired"
+    );
+    h.f.call(
+        &owner(),
+        "session.send",
+        send("fresh lifetime", "fresh-lifetime"),
+    )
+    .await
+    .unwrap();
+    assert!(
+        h.f.runner
+            .store
+            .write(&h.session_ref(), |tx| tx.create_lineage(&session.lineage))
+            .is_err(),
+        "retired entry catalog was resurrected after readmission"
+    );
+    assert!(
+        h.f.runner
+            .store
+            .write(&h.session_ref(), |tx| tx.put_landing_intent(
+                "stale",
+                &json!({"lineage":session.lineage,"body":"retired landing payload"})
+            ))
+            .is_err(),
+        "retired landing intent was resurrected after readmission"
     );
 }
 
@@ -296,12 +313,11 @@ async fn harness_delete_erases_module_and_native_conversation_copies() {
     );
     let session = h.f.runner.session(&h.session_ref()).unwrap().unwrap();
     assert!(
-        !session
-            .history
+        !h.f.all_history()
             .iter()
             .any(|raw| raw.contains("hello there") || raw.contains("general kenobi")),
         "explicit deletion retained transcript bodies: {:?}",
-        session.history
+        h.f.all_history()
     );
     assert!(!serde_json::to_string(&session)
         .unwrap()
@@ -480,7 +496,7 @@ async fn assert_landing_and_setup_erased(explicit: bool) {
             .unwrap();
     assert!(!events.iter().any(|e| e.contains("PRIVATE_EVENT")));
     assert!(
-        session.history.is_empty(),
+        h.f.all_history().is_empty(),
         "primary transcript was not erased"
     );
     let sends: Vec<SendRecord> = h.f.runner.store.read(&key, |tx| tx.sends()).unwrap();

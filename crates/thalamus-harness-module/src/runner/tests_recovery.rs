@@ -48,12 +48,17 @@ async fn admitted_and_send_recorded_sends_are_recovered() {
             .await
             .unwrap();
         let key = owner().session_ref().unwrap();
+        // Model a crash before transcript ingestion, keeping the admitted send/run.
+        f.store.with_conn_fenced(|conn| {
+            conn.execute("DELETE FROM harness_runner_entry_part WHERE session_ref=?1", [&key])?;
+            conn.execute("DELETE FROM harness_runner_entry WHERE session_ref=?1", [&key])?;
+            conn.execute("UPDATE harness_runner_lineage SET entry_count=0,host_count=0,last_mid=NULL,last_assistant_ordinal=NULL,latest_attributed_run=NULL,source_epoch=NULL,source_revision=NULL,source_cursor=NULL,tagged_through=NULL,projection_through=NULL WHERE session_ref=?1", [&key])?;
+            Ok(())
+        }).unwrap();
         f.runner
             .store
             .write(&key, |tx| {
                 let mut session: SessionRecord = tx.session()?.unwrap();
-                session.history.clear();
-                session.observed_rows = 0;
                 if point == "PlanStale" {
                     session.registrations.push(Registration {
                         module_id: "missing".into(),
@@ -132,7 +137,7 @@ async fn startup_resumes_idle_sessions_before_any_read() {
         .unwrap()
         .unwrap();
     assert_eq!(session.launches, 2);
-    assert_eq!(session.history.len(), 2);
+    assert_eq!(f.history().len(), 2);
     let mut stream = f
         .runner
         .subscribe(&owner(), &json!({"from":"start"}))
@@ -382,7 +387,6 @@ async fn dropping_one_pending_call_preserves_executed_siblings_and_native_part_i
     let page = f.call(&owner(), "session.read", json!({})).await.unwrap();
     assert!(!page.to_string().contains("never_executed"));
     assert!(page.to_string().contains("executed_sibling"));
-    let session = f.runner.session(&key).unwrap().unwrap();
     let mut view = crate::compaction::service::Rendered {
         version: 0,
         edits: vec![Edit::Append {
@@ -392,7 +396,8 @@ async fn dropping_one_pending_call_preserves_executed_siblings_and_native_part_i
             text: "tag".into(),
         }],
     };
-    super::super::recovery::hide_dropped(&session, &mut view);
+    let edits = f.runner.store.read(&key, |tx| tx.crash_edits()).unwrap();
+    super::super::recovery::hide_dropped(&edits, &mut view);
     assert!(matches!(view.edits[0], Edit::Append { part: 1, .. }));
     assert!(matches!(view.edits[1], Edit::RemovePart { part: 0, .. }));
     f.runner.recover().await.unwrap();
@@ -922,11 +927,10 @@ async fn completed_tool_calls_and_page_cursors_survive_a_crash_seal() {
     let before = f.call(&owner(), "session.read", json!({})).await.unwrap();
     let key = owner().session_ref().unwrap();
     let mut record = f.runner.session(&key).unwrap().unwrap();
-    record.written_at[2] = 424242;
-    f.runner
-        .store
-        .write(&key, |tx| tx.put_session(&record, f.runner.now()))
-        .unwrap();
+    f.store.with_conn(|conn| {
+        conn.execute("UPDATE harness_runner_entry SET written_at=424242 WHERE session_ref=?1 AND lineage=?2 AND ordinal=2", rusqlite::params![key,record.lineage])?;
+        Ok(())
+    }).unwrap();
     f.runner.seal_cut(&key, &mut record).await.unwrap();
     let durable: RunRecord = f
         .runner
