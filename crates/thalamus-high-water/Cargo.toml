@@ -5,6 +5,9 @@ edition = "2021"
 publish = false
 description = "Detect and repair a store restored from an older copy, so never-reused numbers stay unused."
 
+[features]
+test-support = []
+
 [dependencies]
 # The clocks live in the module's leased store and are raised inside the caller's own
 # transaction, so this uses the same cortexkit-store and bundled rusqlite as every

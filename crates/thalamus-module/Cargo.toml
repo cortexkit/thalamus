@@ -58,6 +58,7 @@ tokio = { workspace = true }
 async-trait = { workspace = true }
 
 [dev-dependencies]
+thalamus-high-water = { path = "../thalamus-high-water", features = ["test-support"] }
 rusqlite = { workspace = true, features = ["backup"] }
 tempfile = { workspace = true }
 cortexkit-chatgpt-policy = { version = "=0.1.0", features = ["test-vectors"] }

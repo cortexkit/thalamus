@@ -22,6 +22,7 @@ cortexkit-role-llm-runner = "=0.3.8"
 thalamus-high-water = { path = "../thalamus-high-water" }
 
 [dev-dependencies]
+thalamus-high-water = { path = "../thalamus-high-water", features = ["test-support"] }
 # raw_value lets the shared admission-tag vector test find each target string's
 # exact byte offsets in the source message, as the gateway's splice does.
 serde_json = { workspace = true, features = ["raw_value"] }

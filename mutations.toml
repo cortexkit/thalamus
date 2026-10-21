@@ -10132,6 +10132,19 @@ select = "expected"
 expect_red = ["tests::a_crash_and_a_reboot_take_the_bound_of_the_reservation"]
 
 [[control]]
+id = "high-water-test-boot-identity"
+guards = "Store reopen tests use the fixed test boot identity, so a host with no boot identity cannot turn their process restart into a machine crash."
+file = "crates/thalamus-high-water/src/boot.rs"
+old = 'Some(format!("{TEST_BOOT_IDENTITY_OVERRIDE}{TEST_BOOT_IDENTITY}"))'
+new = '''None // NON-VACUITY BREAK: reopen tests see what a host with no boot identity reports'''
+test_file = "crates/thalamus-runner-core/src/ledger/tests.rs"
+runner = "cargo"
+package = "thalamus-runner-core"
+target = "--lib"
+expect_red = ["ledger::tests::numbers_stay_monotonic_across_reopen"]
+select = "expected"
+
+[[control]]
 id = "high-water-reserve-before-commit"
 guards = "No number is committed beyond the sidecar's durable reservation."
 file = "crates/thalamus-high-water/src/handle.rs"

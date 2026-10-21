@@ -5,11 +5,28 @@
 /// on every boot, or `None` when the system offers none. A caller that gets `None`
 /// cannot tell a process crash from a machine crash, so the open check treats every
 /// unclean restart as a machine crash.
+#[cfg(not(all(feature = "test-support", not(test))))]
 pub fn boot_identity() -> Option<String> {
     platform()
 }
 
+/// Tests in other crates drop stores without a clean close and reopen them, expecting a
+/// process crash. Reading the host would make them fail on machines with no boot
+/// identity, so the `test-support` feature, enabled only from dev-dependencies, gives
+/// every caller in the process one fixed identity. This crate's own unit tests (`test`)
+/// still read the platform so they check the real implementation.
+#[cfg(all(feature = "test-support", not(test)))]
+pub fn boot_identity() -> Option<String> {
+    Some(format!("{TEST_BOOT_IDENTITY_OVERRIDE}{TEST_BOOT_IDENTITY}"))
+}
+
+#[cfg(all(feature = "test-support", not(test)))]
+const TEST_BOOT_IDENTITY: &str = "thalamus-high-water-test-boot-identity-v1";
+#[cfg(all(feature = "test-support", not(test)))]
+const TEST_BOOT_IDENTITY_OVERRIDE: &str = "test-boot-identity-override:";
+
 #[cfg(target_os = "macos")]
+#[cfg_attr(all(feature = "test-support", not(test)), allow(dead_code))]
 fn platform() -> Option<String> {
     // The boot session UUID is new on every boot. Older systems without it still have
     // the boot time, which also changes on every boot.
@@ -69,6 +86,7 @@ fn sysctl(name: &std::ffi::CStr) -> Option<Vec<u8>> {
 }
 
 #[cfg(target_os = "linux")]
+#[cfg_attr(all(feature = "test-support", not(test)), allow(dead_code))]
 fn platform() -> Option<String> {
     let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
     let id = id.trim();
@@ -76,6 +94,7 @@ fn platform() -> Option<String> {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg_attr(all(feature = "test-support", not(test)), allow(dead_code))]
 fn platform() -> Option<String> {
     None
 }
@@ -84,8 +103,24 @@ fn platform() -> Option<String> {
 mod tests {
     #[test]
     fn this_machine_reports_a_stable_boot_identity() {
-        let first = super::boot_identity().expect("macOS and Linux both report one");
-        assert_eq!(super::boot_identity().as_deref(), Some(first.as_str()));
-        assert!(first.len() > "boot_id:".len(), "{first}");
+        let first = super::boot_identity();
+        assert_eq!(super::boot_identity(), first);
+
+        #[cfg(target_os = "macos")]
+        assert!(first
+            .as_deref()
+            .is_some_and(|identity| !identity.is_empty()));
+
+        #[cfg(target_os = "linux")]
+        match std::fs::read_to_string("/proc/sys/kernel/random/boot_id") {
+            Ok(contents) => {
+                // Same `boot_id:` prefix the stores' sidecars have always recorded, so a
+                // deploy never reads an existing sidecar as written on another boot.
+                let id = contents.trim();
+                let expected = (!id.is_empty()).then(|| format!("boot_id:{id}"));
+                assert_eq!(first, expected);
+            }
+            Err(_) => assert_eq!(first, None),
+        }
     }
 }
