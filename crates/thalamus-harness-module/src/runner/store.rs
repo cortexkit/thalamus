@@ -724,8 +724,10 @@ impl Store {
     }
     pub fn session_refs(&self) -> Result<Vec<String>, Error> {
         Ok(self.db.with_conn(|c| {
+            // Leave malformed records to per-session recovery: decoding one bad
+            // record here would prevent every other session from recovering.
             let mut query =
-                c.prepare("SELECT session_ref FROM harness_runner_session s WHERE json_extract(record,'$.expired_at') IS NOT NULL OR EXISTS(SELECT 1 FROM harness_runner_window w WHERE w.session_ref=s.session_ref AND w.lineage=json_extract(s.record,'$.lineage')) ORDER BY session_ref")?;
+                c.prepare("SELECT session_ref FROM harness_runner_session s WHERE CASE WHEN json_valid(record) THEN (json_extract(record,'$.expired_at') IS NOT NULL OR EXISTS(SELECT 1 FROM harness_runner_window w WHERE w.session_ref=s.session_ref AND w.lineage=json_extract(s.record,'$.lineage'))) ELSE 1 END ORDER BY session_ref")?;
             let refs = query
                 .query_map([], |r| r.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;

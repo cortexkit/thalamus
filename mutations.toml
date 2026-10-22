@@ -1,6 +1,5 @@
 # Each control injects an independent regression; never apply these edits to production.
 
-# Protocol 4 asynchronous transport guards.
 [[control]]
 id = "opencode-v4-queue-byte-bound"
 guards = "A stalled module cannot make the queue retain more than 64 MiB of serialized message bytes."
@@ -16674,3 +16673,17 @@ expect_red = ["runner::store::window::tests::removing_first_mid_without_a_new_cu
 timeout_s = 600
 build_timeout_s = 1800
 
+[[control]]
+id = "runner-window-recovery-isolates-malformed-session"
+guards = "Filtering legacy sessions cannot let one malformed session record abort recovery enumeration."
+file = "crates/thalamus-harness-module/src/runner/store.rs"
+old = '''"SELECT session_ref FROM harness_runner_session s WHERE CASE WHEN json_valid(record) THEN (json_extract(record,'$.expired_at') IS NOT NULL OR EXISTS(SELECT 1 FROM harness_runner_window w WHERE w.session_ref=s.session_ref AND w.lineage=json_extract(s.record,'$.lineage'))) ELSE 1 END ORDER BY session_ref"'''
+new = '''"SELECT session_ref FROM harness_runner_session s WHERE json_extract(record,'$.expired_at') IS NOT NULL OR EXISTS(SELECT 1 FROM harness_runner_window w WHERE w.session_ref=s.session_ref AND w.lineage=json_extract(s.record,'$.lineage')) ORDER BY session_ref /* NON-VACUITY BREAK */"'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_recovery.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::recovery::a_session_recovery_store_error_does_not_abort_other_sessions_or_control"]
+timeout_s = 600
+build_timeout_s = 1800
