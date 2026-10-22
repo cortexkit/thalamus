@@ -24,6 +24,7 @@ import glob
 import os
 import re
 import sys
+import tempfile
 
 # A field declaration, not a struct literal that initializes one: `flag: AtomicBool,` is a
 # slot, `flag: AtomicBool::new(false),` in a constructor is the same slot again and would be
@@ -270,10 +271,37 @@ def declared_test_only(parent_text, stem):
     return bool(declared.search(parent_text)) and not declared.search(shipped)
 
 
-def shipped_source(path):
-    """The file's source with its test-only items removed; empty for a test-only file."""
+def path_declarers(path):
+    """Files that pull `path` in with `#[path = "<its file name>"] mod <name>;`.
+
+    Rust lets any module name its file this way, so a test fixture `m/fixture_tests.rs` can
+    be declared from the test-only `m/tests.rs` instead of from its conventional parent
+    `m.rs`. Only the file's siblings and its conventional parent are searched, which is
+    where such declarations live in this tree.
+    """
+    directory, base = os.path.split(path)
+    declaration = re.compile(r'#\[path\s*=\s*"' + re.escape(base) + r'"\]')
+    candidates = [os.path.join(directory, name) for name in sorted(os.listdir(directory))
+                  if name.endswith(".rs") and name != base]
+    if os.path.isfile(directory + ".rs"):
+        candidates.append(directory + ".rs")
+    return [c for c in candidates if declaration.search(open(c).read())], declaration
+
+
+def shipped_source(path, seen=frozenset()):
+    """The file's source with its test-only items removed; empty for a test-only file.
+
+    A file is test-only when its conventional parent declares it under `#[cfg(test)]`, or
+    when every `#[path]` declaration of it sits in test code: inside a test-only file, or
+    under `#[cfg(test)]` in a shipped one.
+    """
     parent, stem = parent_module_file(path)
     if parent is not None and declared_test_only(open(parent).read(), stem):
+        return ""
+    declarers, declaration = path_declarers(path)
+    declarers = [d for d in declarers if d not in seen]
+    if declarers and not any(
+            declaration.search(shipped_source(d, seen | {path})) for d in declarers):
         return ""
     return strip_test_items(open(path).read())
 
@@ -370,6 +398,16 @@ mod tests;
 mod commented;
 """
 CONTROL_TEST_ONLY = {"tests": True, "shipped_child": False, "commented": False}
+# Files pulled in with `#[path]`: test code when every module declaring them is test code.
+CONTROL_PATH_FILES = {
+    "a.rs": "mod live;\n#[cfg(test)]\nmod tests;\n",
+    "a/tests.rs": '#[path = "fixture_tests.rs"]\nmod fixture_tests;\n',
+    "a/live.rs": '#[path = "helper.rs"]\nmod helper;\n#[cfg(test)]\n#[path = "live_fixture.rs"]\nmod live_fixture;\n',
+    "a/fixture_tests.rs": "fn fixture() {}\n",
+    "a/helper.rs": "fn helper() {}\n",
+    "a/live_fixture.rs": "fn fixture() {}\n",
+}
+CONTROL_PATH_TEST_ONLY = {"a/fixture_tests.rs": True, "a/helper.rs": False, "a/live_fixture.rs": True}
 CONTROL_LINES = {"ready": 8, "after_comment": 17}
 
 
@@ -408,6 +446,16 @@ def control_failures():
     for stem, expected in CONTROL_TEST_ONLY.items():
         if declared_test_only(CONTROL_PARENT, stem) != expected:
             failures.append(f"module file {stem} read as test-only={not expected}")
+    with tempfile.TemporaryDirectory() as root:
+        for name, text in CONTROL_PATH_FILES.items():
+            full = os.path.join(root, name)
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            with open(full, "w") as handle:
+                handle.write(text)
+        for name, expected in CONTROL_PATH_TEST_ONLY.items():
+            got = shipped_source(os.path.join(root, name)) == ""
+            if got != expected:
+                failures.append(f"#[path] module {name} read as test-only={got}")
     return failures
 
 
