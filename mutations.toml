@@ -15508,6 +15508,7 @@ select = "expected"
 timeout_s = 600
 build_timeout_s = 1800
 
+# Cost counters and their fixture
 [[control]]
 id = "harness-module-step-cost-bridge-route-recorded"
 guards = "The scaling benchmark's per-step recorder is on the bridge's shim step route: a model step served there is recorded with the runner work it caused."
@@ -15535,7 +15536,7 @@ runner = "cargo"
 package = "thalamus-harness-module"
 target = "--lib"
 select = "expected"
-expect_red = ["runner::tests::step_cost_wiring::a_model_step_through_the_bridge_records_the_runner_work_it_caused"]
+expect_red = ["runner::tests::step_cost_wiring::step_cost_counts_today_scale_with_session_length"]
 expect_message = "the step's history read was not counted"
 timeout_s = 600
 build_timeout_s = 1800

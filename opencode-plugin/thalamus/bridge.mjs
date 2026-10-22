@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { nativeTools } from "./native-tools.mjs";
 import { createShim } from "./shim/index.mjs";
+import { createCost } from "./shim/cost.mjs";
 import {
   CAPABILITIES, DEADLINE_MS, PLUGIN_VERSION, PROTOCOL_VERSION,
   encode, exchange, failure, settingsFromEnv, within,
@@ -41,7 +42,8 @@ export function createBridge({ env = process.env, now = () => performance.now(),
   let overflow = 0;
   let failed = 0;
   let nativeReady = false;
-  const shim = createShim({ now, report });
+  const cost = createCost();
+  const shim = createShim({ now, report, cost });
 
   function envelope(sessionID) {
     return { protocol_version: PROTOCOL_VERSION, request_id: randomUUID(), session_id: identity(sessionID) };
@@ -228,6 +230,7 @@ export function createBridge({ env = process.env, now = () => performance.now(),
 
   return {
     hooks,
+    cost,
     async initializeNativeTools() {
       try {
         const lane = await nativeTools({ settings, env, now, admit: (sessionID) => admit(sessionID, now() + DEADLINE_MS) });

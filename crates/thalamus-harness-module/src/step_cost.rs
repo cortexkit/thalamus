@@ -42,10 +42,14 @@ pub(crate) struct Totals {
     pub store_media_rows: u64,
     /// Write (and read-through-write) transactions on the runner store.
     pub store_write_transactions: u64,
-    /// Reads of the host's message history, the messages they returned, and their bytes.
+    /// Reads of the host's whole message list, with no page limit. The next two totals
+    /// count the rows and bytes they returned, which is where a step whose work grows
+    /// with session length shows.
     pub host_history_reads: u64,
     pub host_rows_read: u64,
     pub host_bytes_read: u64,
+    /// Calls from the model-step hook that wait for the module's reply.
+    pub shim_sync_calls: u64,
 }
 
 impl Totals {
@@ -71,12 +75,16 @@ impl Totals {
             host_history_reads: moved(self.host_history_reads, before.host_history_reads),
             host_rows_read: moved(self.host_rows_read, before.host_rows_read),
             host_bytes_read: moved(self.host_bytes_read, before.host_bytes_read),
+            shim_sync_calls: moved(self.shim_sync_calls, before.shim_sync_calls),
         }
     }
 
-    /// No runner work at all: no store row or transaction and no history read.
+    /// No runner work at all: no store row or transaction and no host read. A shim
+    /// request by itself does not prove that the runner counters are connected.
     pub(crate) fn is_idle(&self) -> bool {
-        *self == Totals::default()
+        let mut work = *self;
+        work.shim_sync_calls = 0;
+        work == Totals::default()
     }
 }
 
@@ -132,6 +140,7 @@ const ZERO: Totals = Totals {
     host_history_reads: 0,
     host_rows_read: 0,
     host_bytes_read: 0,
+    shim_sync_calls: 0,
 };
 
 static GLOBAL: Recorder = Recorder::new();
@@ -201,6 +210,7 @@ impl Recorder {
             .unwrap_or_default()
             .as_nanos() as u64;
         let before = self.totals();
+        self.add(|totals| totals.shim_sync_calls += 1);
         let started = Instant::now();
         let out = serve.await;
         let elapsed_ns = started.elapsed().as_nanos() as u64;
@@ -304,11 +314,15 @@ mod tests {
         );
         assert_eq!(steps[0].counters.store_rows_read, 2);
         assert_eq!(steps[0].counters.host_bytes_read, 100);
+        assert_eq!(steps[0].counters.shim_sync_calls, 1);
         assert_eq!(
             steps[0].counters.host_rows_read, 0,
             "work before the step counted"
         );
-        assert_eq!(steps[1].counters, Totals::default());
+        let mut second_step = steps[1].counters;
+        assert_eq!(second_step.shim_sync_calls, 1);
+        second_step.shim_sync_calls = 0;
+        assert_eq!(second_step, Totals::default());
         r.record_step(1, true, async { r.add(|t| t.store_rows_read += 1) }, none)
             .await;
         assert!(r.finish().is_empty(), "recorded after finish");

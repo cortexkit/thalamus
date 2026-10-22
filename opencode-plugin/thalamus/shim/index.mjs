@@ -150,10 +150,11 @@ function cursorOf(value) {
 // Where the unacknowledged messages start. The cursor's message is searched for by
 // id from the end, so it is found wherever the array now starts. A missing id or a
 // changed digest means the stored history no longer matches the host's: resync all.
-export function locate(completed, cursor) {
+export function locate(completed, cursor, cost) {
   if (cursor.last_mid === null) return { start: 0, reset: true };
   for (let index = completed.length - 1; index >= 0; index--) {
     if (completed[index].info.id === cursor.last_mid) {
+      cost?.digested?.increment();
       return digest(completed[index]) === cursor.last_digest ? { start: index + 1, reset: false } : { start: 0, reset: true };
     }
   }
@@ -186,7 +187,7 @@ function paginate(entries, pendingBytes, cap) {
   return pages;
 }
 
-export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDGET_MS, report = () => {} } = {}) {
+export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDGET_MS, report = () => {}, cost } = {}) {
   // Per session: the module's cursor as last confirmed (null until a handshake), the
   // module's request cap, the compiled view, and the tail of its serialized steps.
   const sessions = new Map();
@@ -200,12 +201,13 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
     return error;
   }
 
-  async function compose(settings, sessionID, request) {
+  async function compose(settings, sessionID, request, inHook = false) {
     try {
       const { model, system } = request;
       if (!Array.isArray(system) || !system.every((s) => typeof s === "string") ||
           typeof model !== "string") throw failure("invalid_system");
       const body = { ...shimEnvelope(sessionID), model, host_system: system.join("\n\n"), limits: request.limits ?? {} };
+      if (inHook) cost?.awaitedInHook?.increment();
       const reply = await shimExchange(settings, SYSTEM, body, JSON.stringify(body), now() + budgetMs, now);
       if (typeof reply.system !== "string") throw failure("invalid_reply");
       // OpenCode copies the system strings into the provider request before it
@@ -232,6 +234,7 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
 
   async function handshake(settings, sessionID, deadline) {
     const request = shimEnvelope(sessionID);
+    cost?.awaitedInHook?.increment();
     const reply = await shimExchange(settings, HANDSHAKE, request, JSON.stringify(request), deadline, now);
     const cursor = cursorOf(reply.cursor);
     if (!Number.isSafeInteger(reply.max_body_bytes) || reply.max_body_bytes < 2 * PAGE_RESERVE_BYTES) throw failure("invalid_reply");
@@ -243,13 +246,16 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
   // Sends the pages, moving the cursor after each acknowledged page. Returns the
   // final page's reply, or null when the module's cursor is not the base sent.
   async function upload(settings, sessionID, state, completed, pending, deadline) {
-    const { start, reset } = locate(completed, state.cursor);
+    const { start, reset } = locate(completed, state.cursor, cost);
     const entries = [];
     for (let index = start; index < completed.length; index++) {
       const message = completed[index];
+      cost?.digested?.increment();
       const hash = digest(message);
+      cost?.serialized?.increment();
       entries.push({ id: message.info.id, digest: hash, text: JSON.stringify({ id: message.info.id, digest: hash, message: wireMessage(message) }) });
     }
+    cost?.serialized?.increment(pending.length);
     const pendingText = JSON.stringify(pending);
     const pages = paginate(entries, Buffer.byteLength(pendingText, "utf8"), state.maxBody - PAGE_RESERVE_BYTES);
     let base = reset ? NO_BASE : { last_mid: state.cursor.last_mid, last_digest: state.cursor.last_digest };
@@ -263,6 +269,7 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
       };
       // The entries are already encoded; splice them into the envelope's text.
       const body = `${JSON.stringify(request).slice(0, -1)},"messages":[${page.map((e) => e.text).join(",")}],"pending":${final ? pendingText : "[]"}}`;
+      cost?.awaitedInHook?.increment();
       reply = await shimExchange(settings, STEP, request, body, deadline, now);
       if (reply.accepted === false && reply.reason === "cursor_mismatch") {
         cursorOf(reply.cursor);
@@ -306,6 +313,7 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
         const limits = runLimitsOf(reply.limits);
         if (Object.hasOwn(view, "edits")) state.view = compile(view.view_version, view.edits);
         else if (state.view?.version !== view.view_version) throw failure("invalid_reply");
+        cost?.prefixRenders?.increment();
         apply(messages, state.view);
         state.limits = limits;
         return;
@@ -366,7 +374,7 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
         await run(settings, sessionID, messages, state);
         const request = material.deferred(sessionID, taken);
         if (request) {
-          if (!composed.has(request.system)) await compose(settings, sessionID, request);
+          if (!composed.has(request.system)) await compose(settings, sessionID, request, true);
           material.managed(sessionID, request);
         }
       }).catch((error) => { material.failed(sessionID, taken); throw error; });
