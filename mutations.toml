@@ -1,7 +1,5 @@
 # Each control injects an independent regression; never apply these edits to production.
 
-# App display mapping, pacing and byte-verbatim phone samples.
-
 [[control]]
 id = "app-display-unknown-event-resets"
 guards = "An event type the reader doesn't know, on either lane, discards pending text and reopens display with a gap."
@@ -16405,3 +16403,50 @@ runner = "command"
 command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/shim.test.mjs"]
 test_count_pattern = "# tests {count}\n# suites"
 expect_red = ["prefix_rendered_once_per_view"]
+[[control]]
+id = "opencode-window-freeze-tag-bit"
+guards = "A retained message keeps its first-seen cleaning bit through resync and persistence"
+file = "opencode-plugin/thalamus/shim/window.mjs"
+old = '''    if (!tagRendered.has(mid)) tagRendered.set(mid, current.render_tags);'''
+new = '''    tagRendered.set(mid, current.render_tags); // NON-VACUITY BREAK: overwrite the first-seen bit on every capture.'''
+test_file = "opencode-plugin/thalamus/test/shim.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/shim.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["tag_bits_stay_frozen_when_session_policy_changes"]
+[[control]]
+id = "opencode-window-historical-tag-cleaning"
+guards = "Text cleaning follows the original writer's tag-rendered bit rather than the current session policy"
+file = "opencode-plugin/thalamus/shim/window.mjs"
+old = '''      const bit = bits.get(midOf(message)) ?? state.render_tags;'''
+new = '''      const bit = state.render_tags; // NON-VACUITY BREAK: clean every message using the current policy.'''
+test_file = "opencode-plugin/thalamus/test/shim.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/shim.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["mixed_tag_bits_drive_cleaning_not_numbering"]
+
+[[control]]
+id = "opencode-window-delta-batches"
+guards = "Normal enqueue sends each new message once even when acknowledgements stall; only replay resends the backlog"
+file = "opencode-plugin/thalamus/shim/window.mjs"
+old = '''        messages: added, steps: [confirmation], replay };'''
+new = '''        messages: unacknowledged, steps: [confirmation], replay }; // NON-VACUITY BREAK: enqueue the backlog on every step.'''
+test_file = "opencode-plugin/thalamus/test/shim.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/shim.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["unacknowledged_messages_are_enqueued_once_without_acks"]
+
+[[control]]
+id = "opencode-window-session-tag-prefixes"
+guards = "Session-level rendering policy suppresses visible number prefixes without disabling historical text cleaning"
+file = "opencode-plugin/thalamus/shim/window.mjs"
+old = '''        const prefix = n === null || !state.render_tags ? "" : `§${n}§ `;'''
+new = '''        const prefix = n === null ? "" : `§${n}§ `; // NON-VACUITY BREAK: ignore the session's rendering policy.'''
+test_file = "opencode-plugin/thalamus/test/shim.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/shim.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["tags_disabled_never_add_prefixes_but_keep_historical_cleaning"]
+

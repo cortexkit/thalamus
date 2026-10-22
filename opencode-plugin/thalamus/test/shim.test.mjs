@@ -932,22 +932,25 @@ test("an output edit of a failed call changes the string OpenCode sends the mode
 // rendering rather than the numbering rule itself.
 function windowNumbers(checkpoint, cutMid, parts) {
   let started = cutMid === null;
-  const numbers = parts.map(({ mid, part }) => {
+  const numbers = parts.map(({ mid, part, tagRendered }) => {
     if (mid === cutMid) started = true;
-    return started && part.type === "text" && part.text ? ++checkpoint : null;
+    return started && part.type === "text" && windowExposeModelText(part.text, tagRendered) ? ++checkpoint : null;
   });
   if (!started) throw Object.assign(new Error("cut_missing"), { code: "cut_missing" });
   return numbers;
 }
 const windowInitial = (extra = {}) => ({ lineage: "lineage-1", first_ordinal: 0, cut: null, checkpoint: 0,
-  acked: null, view: { view_version: 0, edits: [] }, ...extra });
+  acked: null, render_tags: true, tag_rendered: [], view: { view_version: 0, edits: [] }, ...extra });
+function windowExposeModelText(text, tagRendered) {
+  return tagRendered ? text.replace(/§\d+§\s*/g, "") : text;
+}
 function windowMessage(id) {
   return msg(id, { parts: [{ id: `${id}-text`, type: "text", text: `body ${id}` }, { id: `${id}-reason`, type: "reasoning", text: "thinking" }] });
 }
 const windowHistory = (ids) => ids.map(windowMessage);
-function windowFixture(initial = windowInitial()) {
+function windowFixture(initial = windowInitial(), options = {}) {
   const cost = {}, reports = [], saved = [];
-  const window = createWindow({ initial, numberParts: windowNumbers, cost, resync: (report) => reports.push(report), persist: (value) => saved.push(value) });
+  const window = createWindow({ initial, numberParts: windowNumbers, cost, resync: (report) => reports.push(report), persist: (value) => saved.push(value), ...options });
   let ordinal = initial.first_ordinal;
   const assigned = new Map(ordinalMap(initial.ordinals));
   const acknowledge = (batch) => {
@@ -1137,7 +1140,7 @@ test("replay after overflow returns only the current unacknowledged suffix by re
   assert.deepEqual(batch.replay().messages.map(({ mid }) => mid), ["m1", "m2"]);
   assert.equal(batch.replay().messages[1].message, newest);
   assert.equal(batch.replay().messages[0].message, newestUnacknowledged);
-  acknowledge(latest);
+  acknowledge({ ...latest, messages: latest.replay().messages });
   assert.deepEqual(batch.replay(), { messages: [], steps: [] });
 });
 
@@ -1267,4 +1270,124 @@ test("a view missing the numbering anchor reports a resync and refuses by name",
   assert.equal(JSON.stringify(raw), snapshot);
   assert.equal(module.reports.length, 1);
   assert.equal(module.reports[0].reason, "cut_missing");
+});
+
+
+test("unacknowledged_messages_are_enqueued_once_without_acks", async () => {
+  const module = fakeWindowModule();
+  const shim = createShim({ connect: module.connect, numberParts: windowNumbers });
+  const ids = ["initial0", "initial1"];
+  for (let step = 0; step < 100; step++) {
+    ids.push(`new${step}`);
+    await shim.step({}, SESSION, windowHistory(ids));
+  }
+  const enqueued = module.batches.flatMap((batch) => batch.messages.map(({ mid }) => mid));
+  assert.deepEqual(enqueued, ids, "normal enqueue must not resend the outstanding backlog");
+  assert.equal(module.batches[0].messages.length, 3, "later steps must not grow an earlier batch");
+  assert.deepEqual(module.batches.at(-1).replay().messages.map(({ mid }) => mid), ids);
+});
+
+test("a resync enqueues the whole unacknowledged window once again", () => {
+  const { window } = windowFixture();
+  const initial = window.step(windowHistory(["m0", "m1"]));
+  const delta = window.step(windowHistory(["m0", "m1", "m2"]));
+  assert.deepEqual(delta.messages.map(({ mid }) => mid), ["m2"]);
+  assert.deepEqual(initial.messages.map(({ mid }) => mid), ["m0", "m1"]);
+  window.remove("m0");
+  const rebuilt = window.step(windowHistory(["m0", "m1", "m2"]));
+  assert.deepEqual(rebuilt.messages.map(({ mid }) => mid), ["m0", "m1", "m2"]);
+  assert.deepEqual(window.step(windowHistory(["m0", "m1", "m2"])).messages, []);
+});
+
+test("a tags-off session leaves its own model text unchanged", async () => {
+  const module = fakeWindowModule({ initial: windowInitial({ render_tags: false }) });
+  const shim = createShim({ connect: module.connect, numberParts: windowNumbers, exposeModelText: windowExposeModelText });
+  const messages = windowHistory(["m0", "m1"]);
+  messages[0].parts[0].text = "§12§ literal model text";
+  messages[1].parts[0].text = "another body";
+  const expected = structuredClone(messages);
+  await shim.step({}, SESSION, messages);
+  assert.deepEqual(messages, expected);
+  assert.ok(module.batches[0].messages.every(({ tags }) => tags.length === 0));
+});
+
+test("mixed_tag_bits_drive_cleaning_not_numbering", () => {
+  const numbered = [];
+  const numberParts = (checkpoint, cutMid, parts) => {
+    const numbers = windowNumbers(checkpoint, cutMid, parts);
+    if (parts.length) numbered.push({ bits: parts.map((part) => part.tagRendered), numbers });
+    return numbers;
+  };
+  const { window } = windowFixture(windowInitial({ checkpoint: 10, tag_rendered: [["old-off", false], ["old-on", true]] }),
+    { numberParts, exposeModelText: windowExposeModelText });
+  const messages = windowHistory(["old-off", "old-on"]);
+  messages[0].parts[0].text = "§91§ old off";
+  messages[1].parts[0].text = "§92§ old on";
+  window.step(messages);
+  assert.deepEqual(numbered[0], { bits: [false, false, true, true], numbers: [11, null, 12, null] });
+  assert.equal(messages[0].parts[0].text, "§11§ §91§ old off");
+  assert.equal(messages[1].parts[0].text, "§12§ old on");
+});
+
+test("tags_disabled_never_add_prefixes_but_keep_historical_cleaning", () => {
+  const numbered = [];
+  const { window } = windowFixture(windowInitial({ render_tags: false, tag_rendered: [["old-on", true], ["old-off", false]] }), {
+    exposeModelText: windowExposeModelText,
+    numberParts(checkpoint, cutMid, parts) {
+      const numbers = windowNumbers(checkpoint, cutMid, parts);
+      if (parts.length) numbered.push(numbers);
+      return numbers;
+    },
+  });
+  const messages = windowHistory(["old-on", "old-off"]);
+  messages[0].parts[0].text = "§71§ from tagged run";
+  messages[1].parts[0].text = "§72§ from untagged run";
+  const batch = window.step(messages);
+  assert.equal(messages[0].parts[0].text, "from tagged run");
+  assert.equal(messages[1].parts[0].text, "§72§ from untagged run");
+  assert.deepEqual(numbered[0], [1, null, 2, null]);
+  assert.ok(batch.messages.every(({ tags }) => tags.length === 0));
+});
+
+test("tag_bits_stay_frozen_when_session_policy_changes", () => {
+  const fixture = windowFixture(windowInitial(), { exposeModelText: windowExposeModelText });
+  const messages = () => {
+    const raw = windowHistory(["old-on", "new-off"]);
+    raw[0].parts[0].text = "§71§ old";
+    raw[1].parts[0].text = "§72§ new";
+    return raw;
+  };
+  fixture.window.step(messages().slice(0, 1));
+  fixture.window.push({ render_tags: false });
+  const next = messages();
+  fixture.window.step(next);
+  assert.equal(next[0].parts[0].text, "old", "the earlier writer's text must still be cleaned");
+  assert.equal(next[1].parts[0].text, "§72§ new", "the later writer's literal text must remain");
+  fixture.window.remove("old-on");
+  const rebuilt = messages();
+  fixture.window.step(rebuilt);
+  assert.deepEqual(rebuilt, next, "a resync must not change a previously frozen bit");
+  assert.equal(fixture.saved.length, 0, "policy changes and steps alone must not write persistence");
+  fixture.window.push({ view: { view_version: 1, edits: [] } });
+  assert.deepEqual(fixture.saved[0].tag_rendered, [["old-on", true], ["new-off", false]]);
+  const restored = createWindow({ initial: fixture.saved[0], numberParts: windowNumbers, exposeModelText: windowExposeModelText });
+  const afterRestart = messages();
+  restored.step(afterRestart);
+  assert.deepEqual(afterRestart, next, "a saved view must retain the historical cleaning policy");
+});
+
+test("an unfinished message freezes its cleaning bit on first sight", () => {
+  const { window } = windowFixture(windowInitial(), { exposeModelText: windowExposeModelText });
+  const messages = () => {
+    const raw = windowHistory(["user", "stream"]);
+    raw[1].info.role = "assistant";
+    raw[1].parts[0].text = "§71§ streaming";
+    return raw;
+  };
+  window.step(messages());
+  window.push({ render_tags: false });
+  const next = messages();
+  window.step(next);
+  assert.equal(next[1].parts[0].text, "streaming");
+  assert.deepEqual(window.snapshot().tag_rendered, [["user", true], ["stream", true]]);
 });

@@ -14,6 +14,11 @@ export function createWindow({ initial, numberParts, exposeModelText = (text) =>
   const count = (name, n = 1) => { cost[name] = (cost[name] ?? 0) + n; };
   const hash = (message) => { count("digested"); return digest(message); };
   let ordinals = ordinalMap(initial?.ordinals);
+  let tagRendered = new Map();
+  for (const [mid, bit] of initial?.tag_rendered ?? []) {
+    if (typeof mid !== "string" || typeof bit !== "boolean" || tagRendered.has(mid)) throw invalid();
+    tagRendered.set(mid, bit);
+  }
   let current = metadata(initial ?? {});
   let pending = null;
   let raw = [];
@@ -31,6 +36,8 @@ export function createWindow({ initial, numberParts, exposeModelText = (text) =>
     if (typeof next.lineage !== "string" || !Number.isSafeInteger(next.first_ordinal) || next.first_ordinal < 0) throw invalid();
     if (next.cut != null && [next.cut.mid, next.cut.summary_mid, next.cut.first_mid, next.cut.digest].some((value) => typeof value !== "string")) throw invalid();
     next.checkpoint ??= 0;
+    next.render_tags ??= false;
+    if (typeof next.render_tags !== "boolean") throw invalid();
     if (!Number.isSafeInteger(next.checkpoint) || next.checkpoint < 0) throw invalid();
     next.view ??= { view_version: 0, edits: [] };
     next.compiled = compile(next.view.view_version, next.view.edits);
@@ -38,15 +45,25 @@ export function createWindow({ initial, numberParts, exposeModelText = (text) =>
   }
 
   const hiddenMarker = (message, state) => midOf(message) === state.cut?.mid || midOf(message) === state.cut?.summary_mid;
-  const snapshot = (state, map = ordinals) => ({
+  const snapshot = (state, map = ordinals, bits = tagRendered) => ({
     lineage: state.lineage, first_ordinal: state.first_ordinal, cut: state.cut ?? null,
     checkpoint: state.checkpoint, view: state.view, ordinals: ordinalRanges(map),
+    render_tags: state.render_tags, tag_rendered: [...bits],
   });
 
-  function tag(messages, checkpoint, cutMid = null) {
+  function freeze(message) {
+    // OpenCode supplies fresh objects each step, so retain each message's cleaning
+    // policy by message id rather than reading it from those objects again.
+    const mid = midOf(message);
+    if (!tagRendered.has(mid)) tagRendered.set(mid, current.render_tags);
+  }
+
+  function tag(messages, checkpoint, cutMid = null, state = current, bits = tagRendered) {
+    // Every counted part advances numbering. Historical bits select cleaning;
+    // the session's current policy separately controls visible number prefixes.
     const parts = [];
     for (const message of messages) for (const part of message.parts) {
-      parts.push({ mid: midOf(message), role: message.info.role, part, tagRendered: message.tagRendered ?? true });
+      parts.push({ mid: midOf(message), role: message.info.role, part, tagRendered: bits.get(midOf(message)) ?? state.render_tags });
     }
     count("tagged", parts.length);
     const numbers = numberParts(checkpoint, cutMid, parts);
@@ -54,14 +71,18 @@ export function createWindow({ initial, numberParts, exposeModelText = (text) =>
     const tags = new Map();
     let offset = 0, highest = checkpoint;
     const output = messages.map((message) => {
+      const bit = bits.get(midOf(message)) ?? state.render_tags;
       const rendered = [];
       const messageTags = [];
       for (const part of message.parts) {
         const n = numbers[offset++];
         if (n !== null && (!Number.isSafeInteger(n) || n <= 0)) throw invalid();
-        if (n !== null) { highest = Math.max(highest, n); messageTags.push({ part_id: part.id, n }); }
-        const prefix = n === null ? "" : `§${n}§ `;
-        const expose = (text) => prefix + exposeModelText(text, message.tagRendered ?? true);
+        if (n !== null) {
+          highest = Math.max(highest, n);
+          if (state.render_tags) messageTags.push({ part_id: part.id, n });
+        }
+        const prefix = n === null || !state.render_tags ? "" : `§${n}§ `;
+        const expose = (text) => prefix + exposeModelText(text, bit);
         if (typeof part.text === "string" && part.type === "text") rendered.push({ ...part, text: expose(part.text) });
         else if (part.type === "tool" && typeof part.state?.output === "string") rendered.push({ ...part, state: { ...part.state, output: expose(part.state.output) } });
         else if (part.type === "tool" && part.state?.status === "error" && typeof part.state?.metadata?.output === "string" && part.state.metadata.interrupted === true) {
@@ -75,11 +96,11 @@ export function createWindow({ initial, numberParts, exposeModelText = (text) =>
     return { output, highest, tags };
   }
 
-  function build(state, source = raw, map = ordinals) {
+  function build(state, source = raw, map = ordinals, bits = tagRendered) {
     count("prefixRenders");
     const visible = source.filter((message) => !hiddenMarker(message, state));
     try {
-      const tagged = tag(render(visible, state.compiled, map), state.checkpoint, state.cut?.first_mid ?? null);
+      const tagged = tag(render(visible, state.compiled, map), state.checkpoint, state.cut?.first_mid ?? null, state, bits);
       return { ...state, prefix: tagged.output, highest: tagged.highest, tags: tagged.tags };
     } catch (error) {
       if (error.code === "cut_missing") resync({ lineage: state.lineage, cut: state.cut, reason: "cut_missing", messages: source });
@@ -107,6 +128,9 @@ export function createWindow({ initial, numberParts, exposeModelText = (text) =>
   function capture(messages) {
     raw = [];
     positions = new Map();
+    const mids = new Set(messages.map(midOf));
+    tagRendered = new Map([...tagRendered].filter(([mid]) => mids.has(mid)));
+    for (const message of messages) freeze(message);
     for (const message of messages) {
       if (typeof midOf(message) !== "string" || !Array.isArray(message.parts)) throw invalid();
       if (!finished(message)) break;
@@ -150,13 +174,16 @@ export function createWindow({ initial, numberParts, exposeModelText = (text) =>
   }
 
   function remember(messages, tags) {
+    const added = [];
     for (const message of messages) {
       const mid = midOf(message);
       if (hiddenMarker(message, current) || ordinals.has(mid) || entries.has(mid)) continue;
       const entry = { mid, message, tags: tags.get(mid) ?? [] };
       entries.set(mid, entry);
       unacknowledged.push(entry);
+      added.push(entry);
     }
+    return added;
   }
 
   function replay() {
@@ -171,23 +198,24 @@ export function createWindow({ initial, numberParts, exposeModelText = (text) =>
     const prior = pending ?? current;
     const state = metadata(change, prior);
     const changed = state.lineage !== prior.lineage || state.cut?.mid !== prior.cut?.mid || state.cut?.summary_mid !== prior.cut?.summary_mid || state.cut?.first_mid !== prior.cut?.first_mid || state.cut?.digest !== prior.cut?.digest || state.view.view_version !== prior.view.view_version;
-    if (changed) {
+    if (changed || state.render_tags !== prior.render_tags) {
       if (started) {
         // If the pushed cut is already in the raw window, build the cut-starting
         // suffix and its message-position index now, not in the next model hook.
         const source = raw.slice(state.cut ? positions.get(state.cut.mid) ?? 0 : 0);
         const indexes = new Map(source.map((message, index) => [midOf(message), index]));
         const map = new Map([...ordinals].filter(([mid, ordinal]) => indexes.has(mid) && ordinal >= state.first_ordinal));
+        const bits = new Map([...tagRendered].filter(([mid]) => !positions.has(mid) || indexes.has(mid)));
         recoverCursor(state, source, indexes, map);
-        pending = build(state, source, map);
+        pending = build(state, source, map, bits);
         sentry(pending, source, indexes);
-        pending.frame = { raw: source, positions: indexes, ordinals: map,
+        pending.frame = { raw: source, positions: indexes, ordinals: map, tagRendered: bits,
           unacknowledged: unacknowledged.filter((entry) => indexes.has(entry.mid)),
           steps: steps.filter((step) => indexes.has(step.included_through_mid)) };
         pending.frame.entries = new Map(pending.frame.unacknowledged.map((entry) => [entry.mid, entry]));
       }
       else current = state;
-      if (save) persist(snapshot(state, pending?.frame.ordinals ?? ordinals));
+      if (changed && save) persist(snapshot(state, pending?.frame.ordinals ?? ordinals, pending?.frame.tagRendered ?? tagRendered));
     } else if (Object.hasOwn(change, "acked") && started) {
       recoverCursor(state);
       current.acked = state.acked;
@@ -220,7 +248,7 @@ export function createWindow({ initial, numberParts, exposeModelText = (text) =>
   return {
     push, acknowledge,
     replay,
-    snapshot: () => snapshot(pending ?? current, pending?.frame.ordinals ?? ordinals),
+    snapshot: () => snapshot(pending ?? current, pending?.frame.ordinals ?? ordinals, pending?.frame.tagRendered ?? tagRendered),
     get view() { return current.view; },
     get prefix() { return current.prefix ?? null; },
     get acked() { return current.acked ?? null; },
@@ -231,16 +259,17 @@ export function createWindow({ initial, numberParts, exposeModelText = (text) =>
         removalBelowCursor = true;
       }
     },
-    dispose() { deleted = true; raw = []; entries.clear(); unacknowledged = []; steps = []; current.prefix = []; pending = null; removed.clear(); },
+    dispose() { deleted = true; raw = []; entries.clear(); tagRendered.clear(); unacknowledged = []; steps = []; current.prefix = []; pending = null; removed.clear(); },
     step(messages) {
       if (deleted || !Array.isArray(messages)) throw invalid();
       if (pending) {
         current = pending;
         pending = null;
-        ({ raw, positions, ordinals, unacknowledged, steps, entries } = current.frame);
+        ({ raw, positions, ordinals, tagRendered, unacknowledged, steps, entries } = current.frame);
         delete current.frame;
       }
       let reason = started ? check(messages) : null;
+      let added = [];
       if (!started || reason) {
         capture(messages);
         recoverCursor(current);
@@ -249,7 +278,7 @@ export function createWindow({ initial, numberParts, exposeModelText = (text) =>
         started = true;
         removed.clear();
         removalBelowCursor = false;
-        remember(raw, current.tags);
+        added = remember(raw, current.tags);
         if (reason) resync({ lineage: current.lineage, cut: current.cut, reason, messages: raw });
       }
       const suffix = [];
@@ -257,6 +286,7 @@ export function createWindow({ initial, numberParts, exposeModelText = (text) =>
       while (split < messages.length && finished(messages[split])) {
         const message = messages[split++];
         if (typeof midOf(message) !== "string" || !Array.isArray(message.parts)) throw invalid();
+        freeze(message);
         positions.set(midOf(message), raw.length);
         raw.push(message);
         suffix.push(message);
@@ -265,10 +295,12 @@ export function createWindow({ initial, numberParts, exposeModelText = (text) =>
       const tagged = tag(render(visible, suffixView(visible), ordinals), current.highest);
       for (const message of tagged.output) current.prefix.push(message);
       current.highest = tagged.highest;
-      remember(suffix, tagged.tags);
+      for (const entry of remember(suffix, tagged.tags)) added.push(entry);
       sentry(current);
-      const unfinished = messages.slice(split).filter((message) => !hiddenMarker(message, current));
-      const tail = tag(render(unfinished, suffixView(unfinished), ordinals), current.highest);
+      const unfinished = messages.slice(split);
+      for (const message of unfinished) freeze(message);
+      const visibleTail = unfinished.filter((message) => !hiddenMarker(message, current));
+      const tail = tag(render(visibleTail, suffixView(), ordinals), current.highest);
       // Retain the newest raw pointers before the host array is overwritten. This
       // updates only message references; it does not copy message contents.
       for (let index = 0; index < raw.length; index++) raw[index] = messages[index];
@@ -279,9 +311,10 @@ export function createWindow({ initial, numberParts, exposeModelText = (text) =>
       for (const message of tail.output) messages[index++] = message;
       messages.length = index;
       const through = midOf(raw.at(-1)) ?? null;
-      steps.push({ included_through_mid: through });
+      const confirmation = { included_through_mid: through };
+      steps.push(confirmation);
       return { lineage: current.lineage, base: current.acked ? { mid: current.acked.mid, ordinal: current.acked.ordinal } : null,
-        messages: unacknowledged, steps, replay };
+        messages: added, steps: [confirmation], replay };
     },
   };
 }
