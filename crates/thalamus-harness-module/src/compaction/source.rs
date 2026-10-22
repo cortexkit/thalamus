@@ -231,8 +231,9 @@ impl Folded {
 }
 
 /// A lineage's entries for [`render_with`](opencode::render_with) when the source can
-/// fail: wraps the three lookups the renderer makes.
+/// fail: wraps the renderer's lookups and the first retained message identity.
 pub struct Lookup<'a, M, L, P> {
+    pub first: Option<(u64, String)>,
     pub mid_at: &'a M,
     pub last: &'a L,
     pub part: &'a P,
@@ -245,6 +246,9 @@ where
     P: Fn(&str, &str) -> Result<Option<(u32, bool)>, crate::Error>,
 {
     type Error = crate::Error;
+    fn first(&self) -> Result<Option<(u64, String)>, crate::Error> {
+        Ok(self.first.clone())
+    }
     fn mid_at(&self, ordinal: u64) -> Result<Option<String>, crate::Error> {
         (self.mid_at)(ordinal)
     }

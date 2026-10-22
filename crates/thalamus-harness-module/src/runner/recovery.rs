@@ -144,9 +144,8 @@ pub(super) fn hide_dropped(
     }
     rendered.edits.extend(crash_edits.iter().filter_map(|edit| {
         if edit.part_key == "*" {
-            Some(Edit::Drop {
-                from_mid: edit.mid.clone(),
-                through_mid: edit.mid.clone(),
+            Some(Edit::RemoveMessage {
+                mid: edit.mid.clone(),
             })
         } else {
             edit.native_position.map(|part| Edit::RemovePart {

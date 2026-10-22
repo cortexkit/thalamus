@@ -49,3 +49,25 @@ pub fn enable(store: &SqliteStore) -> Result<()> {
     }
     Ok(())
 }
+
+pub const WINDOW_NAMESPACE: &str = "runner_window";
+pub const WINDOW_VERSION: u32 = 1;
+
+pub const WINDOW_MIGRATIONS: &[Migration] = &[Migration {
+    version: WINDOW_VERSION,
+    statements: include_str!("llm_runner_window.sql"),
+}];
+
+/// Install window storage without converting older sessions. Their marker digests
+/// were not recorded, so importing them would invent an unverifiable window anchor.
+pub fn enable_window(store: &SqliteStore) -> Result<()> {
+    let outcome = store.migrate(WINDOW_NAMESPACE, WINDOW_MIGRATIONS)?;
+    if outcome.store_ahead() {
+        return Err(LedgerRefusal::SchemaAhead {
+            recorded: outcome.recorded,
+            supported: outcome.chain_max,
+        }
+        .into());
+    }
+    Ok(())
+}

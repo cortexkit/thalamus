@@ -57,6 +57,44 @@ class RollbackFloorCheck(unittest.TestCase):
 
     PRODUCTION = {"mid": 4, "deferred_commands": 2, "descent_edges": 1, "d5_gateway": 2}
 
+    def window(self, store: str, first: int) -> None:
+        with sqlite3.connect(store) as conn:
+            conn.executescript("CREATE TABLE harness_runner_window(session_ref TEXT,lineage TEXT,first_ordinal INTEGER); CREATE TABLE harness_runner_lineage(session_ref TEXT,lineage TEXT,entry_count INTEGER);")
+            conn.execute("INSERT INTO harness_runner_window VALUES ('s','l',?)", (first,))
+            conn.execute("INSERT INTO harness_runner_lineage VALUES ('s','l',20)")
+
+    def test_pruned_runner_window_refuses_a_pre_window_rollback(self) -> None:
+        store = self.store({"harness_runner": 7, "runner_window": 1})
+        self.window(store, 10)
+        staged = self.binary("staged", {"harness_runner": 7, "runner_window": 1})
+        rollback = self.binary("rollback-05986fc95", {"harness_runner": 7})
+        code, out = self.run_probe("--staged", staged, "--rollback", rollback, "--store", store)
+        self.assertEqual(code, 1, out)
+        self.assertIn("rollback_runner_window_unsupported", out)
+        supported = self.binary("rollback-window", {"harness_runner": 7, "runner_window": 1})
+        code, out = self.run_probe("--staged", staged, "--rollback", supported, "--store", store)
+        self.assertEqual(code, 0, out)
+        code, out = self.run_probe("--staged", staged, "--store", store)
+        self.assertEqual(code, 1, out)
+        self.assertIn("rollback_runner_window_unsupported", out)
+
+    def test_unpruned_runner_window_keeps_the_old_rollback(self) -> None:
+        store = self.store({"harness_runner": 7, "runner_window": 1})
+        self.window(store, 0)
+        staged = self.binary("staged", {"harness_runner": 7, "runner_window": 1})
+        rollback = self.binary("rollback-05986fc95", {"harness_runner": 7})
+        code, out = self.run_probe("--staged", staged, "--rollback", rollback, "--store", store)
+        self.assertEqual(code, 0, out)
+
+    def test_a_pre_window_staged_build_cannot_open_pruned_sessions(self) -> None:
+        store = self.store({"harness_runner": 7, "runner_window": 1})
+        self.window(store, 10)
+        staged = self.binary("staged", {"harness_runner": 7})
+        rollback = self.binary("rollback-window", {"harness_runner": 7, "runner_window": 1})
+        code, out = self.run_probe("--staged", staged, "--rollback", rollback, "--store", store)
+        self.assertEqual(code, 1, out)
+        self.assertIn("staged_runner_window_unsupported", out)
+
     def test_equal_chains_plus_a_new_one_are_safe(self) -> None:
         store = self.store(self.PRODUCTION)
         staged = self.binary(

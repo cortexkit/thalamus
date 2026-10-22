@@ -221,18 +221,6 @@ pub(super) fn remap(
             .host_entry_in(lineage, at, u64::MAX, true)?
             .map(|after| (after, InsertPosition::Before)))
     };
-    // The first and last host message of a range, or `None` when it holds none.
-    let bounds = |from_mid: &str,
-                  through_mid: &str|
-     -> rusqlite::Result<Option<(String, String)>> {
-        let (Some((from, _)), Some((through, _))) = (place(from_mid)?, place(through_mid)?) else {
-            return Ok(None);
-        };
-        let first = tx.host_entry_in(lineage, from, through, true)?;
-        let last = tx.host_entry_in(lineage, from, through, false)?;
-        Ok(first.zip(last))
-    };
-    let touches = |a: &str, b: &str| -> rusqlite::Result<bool> { Ok(own(a)? || own(b)?) };
     let mut out = Vec::with_capacity(edits.len());
     for edit in edits {
         match edit {
@@ -258,42 +246,7 @@ pub(super) fn remap(
                     });
                 }
             }
-            Edit::Drop {
-                from_mid,
-                through_mid,
-            } if touches(&from_mid, &through_mid)? => {
-                if let Some((from_mid, through_mid)) = bounds(&from_mid, &through_mid)? {
-                    out.push(Edit::Drop {
-                        from_mid,
-                        through_mid,
-                    });
-                }
-            }
-            Edit::Replace {
-                from_mid,
-                through_mid,
-                messages,
-            } if touches(&from_mid, &through_mid)? => match bounds(&from_mid, &through_mid)? {
-                Some((from_mid, through_mid)) => out.push(Edit::Replace {
-                    from_mid,
-                    through_mid,
-                    messages,
-                }),
-                // The range holds runner entries only: its replacement goes into their
-                // place.
-                None => {
-                    if let Some((anchor_mid, position)) = match place(&from_mid)? {
-                        Some((at, _)) => gap(at)?,
-                        None => None,
-                    } {
-                        out.push(Edit::Insert {
-                            anchor_mid,
-                            position,
-                            messages,
-                        });
-                    }
-                }
-            },
+            // Ordinals include runner entries, so ranges need no host-id remapping.
             Edit::Prepend { ref mid, .. }
             | Edit::Append { ref mid, .. }
             | Edit::ReplaceText { ref mid, .. }

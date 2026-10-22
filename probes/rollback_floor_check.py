@@ -18,7 +18,9 @@ The floor is the store itself: the highest version recorded per namespace in
   - equal: safe.
 
 A namespace only the staged build applies is a new chain, which older binaries ignore, so it is
-safe. A namespace only the store holds is a leftover of removed code, which the staged build
+normally safe. Runner windows are an exception: older runners require every prefix row, so
+a store with a pruned runner session needs a rollback that reports `runner_window`.
+A namespace only the store holds is a leftover of removed code, which the staged build
 ignores the same way. Both are listed rather than silently skipped.
 
 A rollback binary that predates `--migration-chains` cannot report its chains. Its versions are
@@ -143,6 +145,47 @@ def journal_records(path: str) -> int | None:
     return max(complete - 1, 0)
 
 
+def pruned_runner_sessions(path: str) -> bool:
+    """Check the first ordinal and entry count, not just whether migration was installed."""
+    def read(uri: str) -> bool:
+        conn = sqlite3.connect(uri, uri=True)
+        try:
+            if not conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='harness_runner_window'"
+            ).fetchone():
+                return False
+            return bool(conn.execute(
+                "SELECT EXISTS(SELECT 1 FROM harness_runner_window w "
+                "JOIN harness_runner_lineage l USING(session_ref,lineage) "
+                "WHERE w.first_ordinal>0 AND l.entry_count>0)"
+            ).fetchone()[0])
+        finally:
+            conn.close()
+
+    try:
+        return read(f"file:{path}?mode=ro")
+    except sqlite3.Error as err:
+        if os.path.exists(f"{path}-wal"):
+            raise CannotMeasure(f"{path}: {err}") from err
+        try:
+            return read(f"file:{path}?mode=ro&immutable=1")
+        except sqlite3.Error as retry_err:
+            raise CannotMeasure(f"{path}: {err}; immutable read: {retry_err}") from retry_err
+
+
+def check_runner_window(
+    pruned: bool, staged: dict[str, int], rollback: dict[str, int] | None
+) -> tuple[list[str], list[str]]:
+    if not pruned:
+        return [], []
+    refusals = []
+    if staged.get("runner_window", 0) < 1:
+        refusals.append("staged_runner_window_unsupported: pruned runner sessions require runner_window")
+    if rollback is None or rollback.get("runner_window", 0) < 1:
+        refusals.append("rollback_runner_window_unsupported: pruned runner sessions require a rollback reporting runner_window")
+    return ["  runner windows: pruned session content; older runners cannot open this store"], refusals
+
+
 def check_removals(applied: int, records: int | None) -> tuple[list[str], list[str]]:
     """Return (report lines, refusal reasons) for the store's removals journal."""
     if records is None and applied == 0:
@@ -217,6 +260,7 @@ def main(argv: list[str]) -> int:
         staged = binary_chains(args.staged)
         store, applied = store_state(args.store)
         records = journal_records(args.store)
+        pruned = pruned_runner_sessions(args.store)
     except CannotMeasure as err:
         print(f"COULD NOT MEASURE: {err}")
         return 2
@@ -233,8 +277,11 @@ def main(argv: list[str]) -> int:
     print(f"staged chains: {len(staged)}, store namespaces: {len(store)}")
     lines, refusals = check(staged, store, rollback)
     removal_lines, removal_refusals = check_removals(applied, records)
+    window_lines, window_refusals = check_runner_window(pruned, staged, rollback)
     lines += removal_lines
     refusals += removal_refusals
+    lines += window_lines
+    refusals += window_refusals
     print("\n".join(lines))
     if refusals:
         print("REFUSED:")

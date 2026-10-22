@@ -294,7 +294,7 @@ async fn undispatched_call_is_dropped_from_reads_and_every_later_model_view() {
         panic!("step refused")
     };
     assert!(
-        matches!(&view.edits[..], [crate::bridge::shim::Edit::Drop { from_mid, through_mid }] if from_mid == "msg_cut" && through_mid == "msg_cut")
+        matches!(&view.edits[..], [crate::bridge::shim::Edit::RemoveMessage { mid }] if mid == "msg_cut")
     );
     let replay = serde_json::to_string(&view.edits).unwrap();
     f.restart();

@@ -40,8 +40,8 @@ pub enum Field {
     Output,
 }
 
-/// One change the shim applies to the host's message array. Messages are named by
-/// OpenCode message id and parts by their index in the message as the host sent it.
+/// One change the shim applies to the host's message array. Ranges use session-wide,
+/// half-open ordinals; part edits and recovery suppressions use native message ids.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Edit {
@@ -50,17 +50,16 @@ pub enum Edit {
         position: InsertPosition,
         messages: Vec<Value>,
     },
-    /// Removes the messages from `from_mid` through `through_mid`, inclusive.
-    Drop {
-        from_mid: String,
-        through_mid: String,
-    },
+    /// Removes messages whose ordinals are in `from..to`.
+    Drop { from: u64, to: u64 },
     /// Replaces that range with the given messages, for example a summary head.
     Replace {
-        from_mid: String,
-        through_mid: String,
+        from: u64,
+        to: u64,
         messages: Vec<Value>,
     },
+    /// Hides a crash-suppressed host message that was never assigned an ordinal.
+    RemoveMessage { mid: String },
     Prepend {
         mid: String,
         part: u32,

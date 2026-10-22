@@ -309,16 +309,16 @@ async fn entry_cost_snapshot_residuals_at_20000() {
     let reads = take_visits();
     assert_eq!(reads.written_rows, 0);
     eprintln!("ENTRY_COST read100 rows=20000 {reads:?}");
-    let StepOutcome::Send(rendered) = h.step().await else {
+    let StepOutcome::Send(_) = h.step().await else {
         panic!("warm step refused");
     };
-    assert!(rendered
-        .edits
-        .iter()
-        .any(|e| matches!(e,crate::bridge::shim::Edit::Prepend{mid,..} if mid == "seed-19999")));
     let steps = take_visits();
     assert_eq!(steps.written_rows, 0);
     eprintln!("ENTRY_COST step rows=20000 {steps:?}");
+    let numbered = h.f.call(&owner(),"session.read",json!({"lineage_id":page["lineage_id"],"from_ordinal":19999,"limit":1,"max_bytes":4_000_000})).await.unwrap();
+    assert_eq!(numbered["messages"][0]["mid"], "seed-19999");
+    assert!(numbered["messages"][0]["tags"][0]["tag"].is_string());
+    take_visits();
     h.f.host.push_raw(&json!({"info":{"id":"cost-new","role":"assistant","time":{"created":20001,"completed":20001},"finish":"stop"},"parts":[{"id":"cost-new-part","type":"text","text":"new entry"}]}).to_string());
     h.f.runner.observe(&h.session_ref()).await;
     let writes = take_visits();

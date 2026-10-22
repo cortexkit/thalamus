@@ -1,4 +1,5 @@
 use super::*;
+use crate::bridge::shim::InsertPosition;
 use serde_json::json;
 
 fn entries() -> Vec<(u64, Value)> {
@@ -144,15 +145,10 @@ fn render_maps_ranges_tags_and_marker_to_shim_edits() {
         .into(),
     };
     let edits = render(&plan, &transcript, None).unwrap();
-    let ShimEdit::Replace {
-        from_mid,
-        through_mid,
-        messages,
-    } = &edits[0]
-    else {
+    let ShimEdit::Replace { from, to, messages } = &edits[0] else {
         panic!("{edits:?}")
     };
-    assert_eq!((from_mid.as_str(), through_mid.as_str()), ("u1", "a1"));
+    assert_eq!((*from, *to), (0, 2));
     let id = messages[0]["info"]["id"].as_str().unwrap().to_owned();
     assert!(id.starts_with("msg_ckmc"));
     // The same content gets the same id on every step.
@@ -161,15 +157,7 @@ fn render_maps_ranges_tags_and_marker_to_shim_edits() {
         edits[0],
         "provider-authored ids must be stable"
     );
-    assert_eq!(
-        edits[1],
-        ShimEdit::Prepend {
-            mid: "a1".into(),
-            part: 2,
-            text: "§3§ ".into(),
-            field: Field::Output
-        }
-    );
+    assert_eq!(edits.len(), 1, "tags belong to the shim");
     let marker = WrittenMarker {
         through_ordinal: 1,
         compaction_mid: "c".into(),
@@ -178,15 +166,9 @@ fn render_maps_ranges_tags_and_marker_to_shim_edits() {
     };
     let edits = render(&plan, &transcript, Some(&marker)).unwrap();
     assert!(
-        matches!(&edits[0], ShimEdit::Insert { anchor_mid, position: InsertPosition::Before, messages } if anchor_mid == "u2" && messages[0]["info"]["id"] == json!(id))
+        matches!(&edits[0], ShimEdit::Replace { from: 0, to: 2, messages } if messages[0]["info"]["id"] == json!(id))
     );
-    assert_eq!(
-        edits.last().unwrap(),
-        &ShimEdit::Drop {
-            from_mid: "c".into(),
-            through_mid: "s".into()
-        }
-    );
+    assert_eq!(edits.len(), 1, "native markers belong to the shim");
 }
 
 #[test]
@@ -220,13 +202,54 @@ fn a_reading_counts_cached_tokens_and_an_all_zero_row_is_no_reading() {
     assert_eq!(measured_input(&entries, 3), Some((3, 1000)));
 }
 
-/// The renderer as it was before it read through [`RenderLookup`], kept verbatim to
-/// check that every lookup-based rendering produces exactly its edits.
+#[derive(Debug, serde::Serialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum LegacyEdit {
+    Insert {
+        anchor_mid: String,
+        position: InsertPosition,
+        messages: Vec<Value>,
+    },
+    Replace {
+        from_mid: String,
+        through_mid: String,
+        messages: Vec<Value>,
+    },
+    Drop {
+        from_mid: String,
+        through_mid: String,
+    },
+    Prepend {
+        mid: String,
+        part: u32,
+        text: String,
+        field: Field,
+    },
+    RemovePart {
+        mid: String,
+        part: u32,
+    },
+    ReplaceText {
+        mid: String,
+        part: u32,
+        text: String,
+        field: Field,
+    },
+    ReplacePart {
+        mid: String,
+        part: u32,
+        value: Value,
+    },
+}
+
+/// The old renderer is an independent oracle. Normalization below moves its marker
+/// and tag work to the shim without changing replacement bodies or part edits.
 fn reference_render(
     plan: &Plan,
     entries: &[Transcript],
     marker: Option<&WrittenMarker>,
-) -> Result<Vec<ShimEdit>, &'static str> {
+) -> Result<Vec<LegacyEdit>, &'static str> {
+    use LegacyEdit as ShimEdit;
     let at = |ordinal: u64| thalamus_runner_core::compaction::plan::entry_at(entries, ordinal);
     let part_of = |mid: &str, key: &str| -> Option<(u32, Value)> {
         let entry = entries.iter().rev().find(|e| e.mid == mid)?;
@@ -321,6 +344,70 @@ fn reference_render(
             from_mid: marker.compaction_mid.clone(),
             through_mid: marker.summary_mid.clone(),
         });
+    }
+    Ok(out)
+}
+
+fn normalized_reference(
+    plan: &Plan,
+    entries: &[Transcript],
+    marker: Option<&WrittenMarker>,
+) -> Result<Vec<ShimEdit>, &'static str> {
+    let mut out = Vec::new();
+    for edit in &plan.edits {
+        if matches!(edit, Edit::PrependTag { .. }) {
+            continue;
+        }
+        let one = Plan {
+            edits: vec![edit.clone()].into(),
+        };
+        for legacy in reference_render(&one, entries, marker)? {
+            match legacy {
+                LegacyEdit::Drop { .. } | LegacyEdit::Prepend { .. } => {}
+                LegacyEdit::Replace { messages, .. } | LegacyEdit::Insert { messages, .. } => {
+                    let Edit::ReplaceRange { from, to, .. } = edit else {
+                        unreachable!()
+                    };
+                    let mut messages = messages;
+                    if *to == from + 1 && messages.len() == 1 {
+                        let mid = &entries
+                            .iter()
+                            .find(|entry| entry.ordinal == *from)
+                            .unwrap()
+                            .mid;
+                        messages[0]["info"]["id"] = json!(mid);
+                        for part in messages[0]["parts"].as_array_mut().unwrap() {
+                            if part.is_object() {
+                                part["messageID"] = json!(mid);
+                            }
+                        }
+                    }
+                    if let Some(first) = marker.and_then(|marker| {
+                        entries
+                            .iter()
+                            .find(|entry| entry.ordinal == marker.through_ordinal + 1)
+                    }) {
+                        if *from <= first.ordinal
+                            && first.ordinal < *to
+                            && !messages
+                                .iter()
+                                .any(|message| message["info"]["id"] == first.mid)
+                        {
+                            return Err("first_mid_removed_requires_cut");
+                        }
+                    }
+                    out.push(ShimEdit::Replace {
+                        from: *from,
+                        to: *to,
+                        messages,
+                    });
+                }
+                part => out.push(
+                    serde_json::from_value(serde_json::to_value(part).unwrap())
+                        .map_err(|_| "part_edit")?,
+                ),
+            }
+        }
     }
     Ok(out)
 }
@@ -516,6 +603,9 @@ fn lookup_rendering_equals_the_full_renderer_for_every_plan_and_marker() {
     }
     impl RenderLookup for Shapes<'_> {
         type Error = ();
+        fn first(&self) -> Result<Option<(u64, String)>, ()> {
+            Ok(None)
+        }
         fn mid_at(&self, ordinal: u64) -> Result<Option<String>, ()> {
             Ok(self.mids.get(ordinal as usize).cloned())
         }
@@ -556,7 +646,7 @@ fn lookup_rendering_equals_the_full_renderer_for_every_plan_and_marker() {
     ];
     for plan in plans() {
         for marker in &markers {
-            let expected = reference_render(&plan, &transcript, marker.as_ref());
+            let expected = normalized_reference(&plan, &transcript, marker.as_ref());
             assert_eq!(
                 render(&plan, &transcript, marker.as_ref()),
                 expected,

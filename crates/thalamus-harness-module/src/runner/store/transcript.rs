@@ -247,17 +247,19 @@ impl Tx<'_> {
         entries: &[NewEntry<'_>],
     ) -> rusqlite::Result<u64> {
         let start = self.entry_catalog(&session.lineage)?.entry_count;
-        let crash_edits = self.crash_edits()?;
-        for (offset, entry) in entries.iter().enumerate() {
-            let value = super::super::compaction::entry(start + offset as u64, entry.raw)
-                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-            self.insert_entry(session, &value, *entry, &crash_edits)?;
-        }
+        let inputs: Vec<_> = entries
+            .iter()
+            .map(|entry| super::window::WindowInput {
+                entry: *entry,
+                tags: &[],
+            })
+            .collect();
+        self.ingest_window(session, &inputs, None)?;
         Ok(start)
     }
 
     /// Store one entry at the lineage's next ordinal with its part identities.
-    fn insert_entry(
+    pub(super) fn insert_entry(
         &self,
         session: &SessionRecord,
         value: &Value,
@@ -341,6 +343,8 @@ impl Tx<'_> {
             "harness_runner_lineage",
             "harness_runner_run_summary",
             "harness_runner_entry_fact",
+            "harness_runner_window",
+            "harness_runner_window_tag",
         ] {
             self.tx.execute(&format!("DELETE FROM {table} WHERE session_ref=?1 AND lineage IN (SELECT old_lineage FROM harness_runner_transition WHERE session_ref=?1 AND completed=1) AND lineage NOT IN (SELECT old_lineage FROM harness_runner_transition WHERE session_ref=?1 AND completed=0) AND lineage!=?2"), params![self.session_ref,lineage])?;
         }
@@ -357,6 +361,8 @@ impl Tx<'_> {
         self.tx.execute("INSERT INTO harness_runner_entry_part SELECT session_ref,?3,mid,wire_part,native_id,native_position,content_digest FROM harness_runner_entry_part WHERE session_ref=?1 AND lineage=?2", params![self.session_ref,old,new])?;
         self.tx.execute("INSERT INTO harness_runner_run_summary SELECT session_ref,?3,run_id,state,start_ordinal,last_entry_ordinal,final_assistant_ordinal,final_finish,completed_steps,usage,projection_through FROM harness_runner_run_summary WHERE session_ref=?1 AND lineage=?2", params![self.session_ref,old,new])?;
         self.tx.execute("INSERT INTO harness_runner_entry_fact SELECT session_ref,?3,ordinal,mid,parts,chars_through,model_user,marker_user,path_entry,reading,overflow,turn_user,facts FROM harness_runner_entry_fact WHERE session_ref=?1 AND lineage=?2", params![self.session_ref,old,new])?;
+        self.tx.execute("INSERT INTO harness_runner_window SELECT session_ref,?3,first_ordinal,seed_required,cut FROM harness_runner_window WHERE session_ref=?1 AND lineage=?2", params![self.session_ref,old,new])?;
+        self.tx.execute("INSERT INTO harness_runner_window_tag SELECT session_ref,?3,mid,part_id,n FROM harness_runner_window_tag WHERE session_ref=?1 AND lineage=?2", params![self.session_ref,old,new])?;
         Ok(())
     }
 

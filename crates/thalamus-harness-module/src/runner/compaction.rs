@@ -182,8 +182,21 @@ impl Runner {
         let Some(session) = session else {
             return Ok(());
         };
+        let window = || -> Result<(), Refusal> {
+            if self
+                .store
+                .snapshot(&binding.session_ref()?, |tx| tx.window_session_is_legacy())?
+            {
+                return Err(Refusal::new(
+                    "runner_session_predates_window_store",
+                    "this session predates verified window storage",
+                    Some(json!({"reason":"runner_session_predates_window_store"})),
+                ));
+            }
+            Ok(())
+        };
         if session.owner.admits(binding) {
-            return Ok(());
+            return window();
         }
         // Person-only command replies belong to the owner, never a plan sender or provider.
         match method {
@@ -198,7 +211,7 @@ impl Runner {
                 .iter()
                 .any(|sender| &sender.module == module)
         {
-            return Ok(());
+            return window();
         }
         let declared = binding
             .role_versions
@@ -209,7 +222,7 @@ impl Runner {
         if !PROVIDER_OPS.contains(&method) || !declared || provider != Some(module.as_str()) {
             return Err(Refusal::not_owner(Some(&session.owner)));
         }
-        Ok(())
+        window()
     }
 
     /// Run Setup when the session has a compaction provider and no recorded answer.

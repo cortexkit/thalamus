@@ -1021,13 +1021,14 @@ async fn native_marker_is_written_only_after_its_covering_view_applies() {
         .events
         .iter()
         .any(|e| e.token() == "marker_outcome:applied:cut1"));
-    // Later steps drop the marker pair and put the summary before the retained tail.
+    // The shim removes the native marker pair and resolves this history-head range.
     let StepOutcome::Send(rendered) = h.step().await else {
         panic!()
     };
-    assert!(rendered.edits.iter().any(
-        |e| matches!(e, ShimEdit::Drop { from_mid, .. } if *from_mid == pair[0]["info"]["id"])
-    ));
+    assert!(rendered
+        .edits
+        .iter()
+        .any(|e| matches!(e, ShimEdit::Replace { from: 0, to: 1, .. })));
 }
 
 #[tokio::test]
@@ -1433,17 +1434,17 @@ async fn render_tags_without_a_provider_numbers_model_text_on_every_provider() {
         .to_string(),
     );
     let page = h.read().await;
-    let StepOutcome::Send(rendered) = h.step().await else {
+    let StepOutcome::Send(_) = h.step().await else {
         panic!("no rendered step")
     };
-    let prefixed: Vec<(String, String)> = rendered
-        .edits
-        .iter()
-        .filter_map(|edit| match edit {
-            ShimEdit::Prepend { mid, text, .. } => Some((mid.clone(), text.clone())),
-            _ => None,
-        })
-        .collect();
+    let numbered =
+        h.f.call(
+            &owner(),
+            "session.read",
+            json!({"lineage_id":page["lineage_id"]}),
+        )
+        .await
+        .unwrap();
     let mid = |i: usize| page["messages"][i]["mid"].as_str().unwrap().to_owned();
     let tag = |i: usize| {
         page["messages"][i]["tags"][0]["tag"]
@@ -1451,20 +1452,11 @@ async fn render_tags_without_a_provider_numbers_model_text_on_every_provider() {
             .unwrap()
             .to_owned()
     };
-    // User text, plain model text, and the model text part that carries provider
-    // metadata (the `"stateful"` part above) all carry `§N§ `.
-    assert!(
-        prefixed.contains(&(mid(0), format!("{} ", tag(0)))),
-        "{prefixed:?}"
-    );
-    assert!(
-        prefixed.contains(&(mid(1), format!("{} ", tag(1)))),
-        "{prefixed:?}"
-    );
-    assert!(
-        prefixed.contains(&("msg_9100".to_owned(), format!("{} ", tag(2)))),
-        "{prefixed:?}"
-    );
+    // The shim renders these same stored numbers on plain and provider-state text.
+    for i in 0..3 {
+        assert_eq!(numbered["messages"][i]["mid"], mid(i));
+        assert_eq!(numbered["messages"][i]["tags"][0]["tag"], tag(i));
+    }
 }
 
 #[tokio::test]
@@ -1712,15 +1704,22 @@ async fn a_moved_v1_session_never_renders_destination_tags() {
     let mut plan = worker_plan();
     plan["render_tags"] = json!(true);
     plain_turn(&h, "rendered prompt", "first", Some(plan)).await;
-    let StepOutcome::Send(before) = h.step().await else {
+    let StepOutcome::Send(_) = h.step().await else {
         panic!("no rendered step")
     };
-    assert!(
-        before
-            .edits
+    let tags = |page: &Value| {
+        page["messages"]
+            .as_array()
+            .unwrap()
             .iter()
-            .any(|edit| matches!(edit, ShimEdit::Prepend { .. })),
-        "the positive control must actually render tags"
+            .flat_map(|m| m["tags"].as_array().unwrap())
+            .filter_map(|tag| tag["tag"].as_str().map(str::to_owned))
+            .collect::<Vec<_>>()
+    };
+    let before = tags(&h.read().await);
+    assert!(
+        !before.is_empty(),
+        "the positive control must have tag addresses"
     );
     let record = h.f.runner.session(&h.session_ref()).unwrap().unwrap();
     let host = record.host.unwrap();
@@ -1740,40 +1739,37 @@ async fn a_moved_v1_session_never_renders_destination_tags() {
             thalamus_harness::high_water::mark_moved_reference(tx, &other_root)
         })
         .unwrap();
-    let StepOutcome::Send(other) = h.step().await else {
+    let StepOutcome::Send(_) = h.step().await else {
         panic!("no rendered step for the unmoved root")
     };
-    assert!(
-        other
-            .edits
-            .iter()
-            .any(|edit| matches!(edit, ShimEdit::Prepend { .. })),
+    assert_eq!(
+        tags(&h.read().await),
+        before,
         "event-number aliases must not broaden the tag restriction to another bind root"
     );
     h.f.store
         .with_conn_fenced(|tx| thalamus_harness::high_water::mark_moved_reference(tx, &reference))
         .unwrap();
-    let StepOutcome::Send(after) = h.step().await else {
+    let StepOutcome::Send(_) = h.step().await else {
         panic!("no rendered step after move")
     };
     assert!(
-        !after
-            .edits
-            .iter()
-            .any(|edit| matches!(edit, ShimEdit::Prepend { .. })),
+        tags(&h.read().await).is_empty(),
         "v1 snapshots did not carry these tag addresses"
     );
     h.restart();
-    let StepOutcome::Send(restarted) = h.step().await else {
+    let StepOutcome::Send(_) = h.step().await else {
         panic!("no rendered step after restart")
     };
     assert!(
-        !restarted
-            .edits
-            .iter()
-            .any(|edit| matches!(edit, ShimEdit::Prepend { .. })),
+        tags(&h.read().await).is_empty(),
         "restart must not clear the moved-session restriction"
     );
+    let refused =
+        h.f.call(&owner(), "session.resolve", json!({"tag":before[0]}))
+            .await
+            .unwrap_err();
+    assert_eq!(refused.code, "unknown_tag");
 }
 
 #[tokio::test]

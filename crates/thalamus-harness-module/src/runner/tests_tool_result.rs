@@ -539,7 +539,7 @@ async fn a_landing_that_renumbers_shown_parts_moves_the_session_to_a_new_lineage
     assert_eq!(tag_of(&before, "a1", 0).as_deref(), Some("§2§"));
     assert_eq!(tag_of(&before, "a1", 1).as_deref(), Some("§3§"));
     let outcome = h.step().await;
-    let StepOutcome::Send(rendered) = &outcome else {
+    let StepOutcome::Send(_) = &outcome else {
         panic!("the step was not sent: {outcome:?}");
     };
     // The send follows the tool result carrying it, and the text after the call is
@@ -552,12 +552,6 @@ async fn a_landing_that_renumbers_shown_parts_moves_the_session_to_a_new_lineage
             text: "\n\n§3§ reminder rides".into(),
             field: Field::Output
         }]
-    );
-    assert!(
-        rendered.edits.iter().any(|e| matches!(e,
-            Edit::Prepend { mid, part: 1, text, .. } if mid == "a1" && text == "§4§ ")),
-        "{:?}",
-        rendered.edits
     );
     let after = h.read().await;
     assert_ne!(
@@ -595,21 +589,16 @@ async fn a_failed_tool_result_is_numbered_rendered_and_resolved() {
     let page = h.read().await;
     assert_eq!(tag_of(&page, "a1", 0).as_deref(), Some("§2§"));
     assert_eq!(tag_of(&page, "a1", 1).as_deref(), Some("§3§"));
-    let StepOutcome::Send(rendered) = h.step().await else {
+    let StepOutcome::Send(_) = h.step().await else {
         panic!("the step was not sent");
     };
-    assert!(
-        rendered.edits.iter().any(|e| matches!(e,
-            Edit::Prepend { mid, part: 0, text, field: Field::Output } if mid == "a1" && text == "§2§ ")),
-        "{:?}",
-        rendered.edits
-    );
     let resolved =
         h.f.call(&owner(), "session.resolve", json!({"tag": "§2§"}))
             .await
             .unwrap();
     assert_eq!(resolved["content"], "no such file §4§");
     assert_eq!(resolved["part"], "0");
+    assert_eq!(resolved["mid"], "a1");
 }
 
 /// A call still running counts nowhere. When the host later records its result, the
@@ -651,15 +640,9 @@ async fn a_call_finishing_later_renumbers_only_on_a_new_lineage() {
             .expect_err("a read served numbers the step boundary has not adopted");
     assert_eq!(waiting.code, "transient", "{waiting:?}");
     h.f.host.push_raw(&next_step("a2", &parent).to_string());
-    let StepOutcome::Send(rendered) = h.step().await else {
+    let StepOutcome::Send(_) = h.step().await else {
         panic!("the step was not sent");
     };
-    assert!(
-        rendered.edits.iter().any(|e| matches!(e,
-            Edit::Prepend { mid, part: 0, text, field: Field::Output } if mid == "a1" && text == "§2§ ")),
-        "{:?}",
-        rendered.edits
-    );
     let after = h.read().await;
     assert_ne!(
         after["lineage_id"], before["lineage_id"],

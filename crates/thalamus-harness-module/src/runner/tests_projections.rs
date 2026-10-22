@@ -1152,13 +1152,6 @@ fn full_history_remap(edits: Vec<Edit>, history: &[String]) -> Vec<Edit> {
                     .map(|(m, _)| (m.clone(), InsertPosition::Before))
             })
     };
-    let bounds = |from_mid: &str, through_mid: &str| -> Option<(String, String)> {
-        let span = order.get(position(from_mid)?..=position(through_mid)?)?;
-        let first = span.iter().find(|(_, own)| !own)?;
-        let last = span.iter().rev().find(|(_, own)| !own)?;
-        Some((first.0.clone(), last.0.clone()))
-    };
-    let touches = |a: &str, b: &str| own.contains(a) || own.contains(b);
     let mut out = Vec::new();
     for edit in edits {
         match edit {
@@ -1175,37 +1168,6 @@ fn full_history_remap(edits: Vec<Edit>, history: &[String]) -> Vec<Edit> {
                     });
                 }
             }
-            Edit::Drop {
-                from_mid,
-                through_mid,
-            } if touches(&from_mid, &through_mid) => {
-                if let Some((from_mid, through_mid)) = bounds(&from_mid, &through_mid) {
-                    out.push(Edit::Drop {
-                        from_mid,
-                        through_mid,
-                    });
-                }
-            }
-            Edit::Replace {
-                from_mid,
-                through_mid,
-                messages,
-            } if touches(&from_mid, &through_mid) => match bounds(&from_mid, &through_mid) {
-                Some((from_mid, through_mid)) => out.push(Edit::Replace {
-                    from_mid,
-                    through_mid,
-                    messages,
-                }),
-                None => {
-                    if let Some((anchor_mid, position)) = position(&from_mid).and_then(gap) {
-                        out.push(Edit::Insert {
-                            anchor_mid,
-                            position,
-                            messages,
-                        });
-                    }
-                }
-            },
             Edit::Prepend { ref mid, .. }
             | Edit::Append { ref mid, .. }
             | Edit::ReplaceText { ref mid, .. }
@@ -1310,6 +1272,12 @@ async fn tool_result_landing_reads_only_carrier_and_new_entries() {
     );
     f.runner.observe(&key()).await;
     let own = entry["mid"].as_str().unwrap().to_owned();
+    let own_ordinal = f
+        .runner
+        .store
+        .snapshot(&key(), |tx| tx.entry_ordinal(&lineage, &own))
+        .unwrap()
+        .unwrap();
     let message =
         vec![json!({"info": {"role": "user"}, "parts": [{"type": "text", "text": "summary"}]})];
     let edits = vec![
@@ -1324,25 +1292,25 @@ async fn tool_result_landing_reads_only_carrier_and_new_entries() {
             messages: message.clone(),
         },
         Edit::Drop {
-            from_mid: own.clone(),
-            through_mid: own.clone(),
+            from: own_ordinal,
+            to: own_ordinal + 1,
         },
         Edit::Drop {
-            from_mid: "seed-3".into(),
-            through_mid: own.clone(),
+            from: 3,
+            to: own_ordinal + 1,
         },
         Edit::Drop {
-            from_mid: own.clone(),
-            through_mid: "a2".into(),
+            from: own_ordinal,
+            to: 402,
         },
         Edit::Replace {
-            from_mid: own.clone(),
-            through_mid: own.clone(),
+            from: own_ordinal,
+            to: own_ordinal + 1,
             messages: message.clone(),
         },
         Edit::Replace {
-            from_mid: "a1".into(),
-            through_mid: "a2".into(),
+            from: carrier_ordinal,
+            to: 402,
             messages: message.clone(),
         },
         Edit::Prepend {
@@ -1381,10 +1349,10 @@ async fn tool_result_landing_reads_only_carrier_and_new_entries() {
         }
     );
     assert_eq!(
-        remapped[2],
+        remapped[3],
         Edit::Drop {
-            from_mid: "seed-3".into(),
-            through_mid: "a1".into()
+            from: 3,
+            to: own_ordinal + 1
         }
     );
     assert_eq!(

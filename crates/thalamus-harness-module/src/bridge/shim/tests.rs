@@ -340,10 +340,7 @@ async fn step_returns_the_view_source_edits_until_the_plugin_holds_that_version(
     let views = Arc::new(FixedViews::default());
     bridge.set_view_source(views.clone());
     let edits = vec![
-        Edit::Drop {
-            from_mid: "m1".into(),
-            through_mid: "m2".into(),
-        },
+        Edit::Drop { from: 0, to: 2 },
         Edit::Prepend {
             mid: "m3".into(),
             part: 0,

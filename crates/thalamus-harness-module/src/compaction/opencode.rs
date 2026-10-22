@@ -5,7 +5,7 @@
 //!
 //! The engine in runner-core never decodes host bytes; everything OpenCode-shaped
 //! lives here.
-use crate::bridge::shim::{Edit as ShimEdit, Field, InsertPosition};
+use crate::bridge::shim::{Edit as ShimEdit, Field};
 use cortexkit_role_llm_runner::tags::PartKind;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -869,10 +869,8 @@ fn authored(from: u64, to: u64, bytes: &str) -> Result<Vec<Value>, &'static str>
     Ok(messages)
 }
 
-/// Translate an engine plan into the shim's edits. Messages are addressed by id and
-/// parts by index. After the native marker is written, OpenCode no longer hands the
-/// shim the messages through its cut, so replacements of those messages go in front
-/// of the retained tail, and the marker pair itself is dropped from the request.
+/// Render replacement bodies once, leaving ordinal resolution, native marker removal
+/// and tag rendering to the shim. Part edits still address native message ids.
 pub fn render(
     plan: &Plan,
     entries: &[Transcript],
@@ -888,6 +886,8 @@ pub fn render(
 /// What [`render_with`] needs to know about the lineage a plan applies to.
 pub trait RenderLookup {
     type Error;
+    /// The first retained entry, which every view in this lineage must preserve.
+    fn first(&self) -> Result<Option<(u64, String)>, Self::Error>;
     /// The message id at `ordinal`, addressed as [`thalamus_runner_core::compaction::plan::entry_at`]
     /// addresses it.
     fn mid_at(&self, ordinal: u64) -> Result<Option<String>, Self::Error>;
@@ -902,6 +902,9 @@ pub trait RenderLookup {
 struct Entries<'a>(&'a [Transcript]);
 impl RenderLookup for Entries<'_> {
     type Error = std::convert::Infallible;
+    fn first(&self) -> Result<Option<(u64, String)>, Self::Error> {
+        Ok(None)
+    }
     fn mid_at(&self, ordinal: u64) -> Result<Option<String>, Self::Error> {
         Ok(
             thalamus_runner_core::compaction::plan::entry_at(self.0, ordinal)
@@ -934,75 +937,80 @@ pub fn render_with<L: RenderLookup>(
     marker: Option<&WrittenMarker>,
 ) -> Result<Result<Vec<ShimEdit>, &'static str>, L::Error> {
     let field_of = |tool: bool| if tool { Field::Output } else { Field::Text };
-    let hidden = |ordinal: u64| marker.is_some_and(|m| ordinal <= m.through_ordinal);
-    let front = || -> Option<(String, InsertPosition)> {
-        let marker = marker?;
-        Some(match &marker.tail_mid {
-            Some(tail) => (tail.clone(), InsertPosition::Before),
-            None => (marker.summary_mid.clone(), InsertPosition::After),
-        })
+    let first = match (lookup.first()?, marker) {
+        (None, Some(marker)) => {
+            let ordinal = marker.through_ordinal + 1;
+            lookup.mid_at(ordinal)?.map(|mid| (ordinal, mid))
+        }
+        (first, _) => first,
     };
     let mut out = Vec::new();
     for edit in &plan.edits {
         match edit {
             Edit::ReplaceRange { from, to, bytes } => {
-                let messages = match authored(*from, *to, bytes) {
+                let mut messages = match authored(*from, *to, bytes) {
                     Ok(messages) => messages,
                     Err(problem) => return Ok(Err(problem)),
                 };
-                let insert = |anchor: String, position| ShimEdit::Insert {
-                    anchor_mid: anchor,
-                    position,
-                    messages: messages.clone(),
-                };
-                if from < to {
-                    if hidden(to - 1) {
-                        let Some((anchor, position)) = front() else {
-                            return Ok(Err("marker_anchor"));
-                        };
-                        out.push(insert(anchor, position));
-                    } else {
-                        let Some(first) = lookup.mid_at(*from)? else {
-                            return Ok(Err("range_start"));
-                        };
-                        let Some(last) = lookup.mid_at(to - 1)? else {
-                            return Ok(Err("range_end"));
-                        };
-                        out.push(ShimEdit::Replace {
-                            from_mid: first,
-                            through_mid: last,
-                            messages,
-                        });
+                if to.checked_sub(*from) == Some(1) && messages.len() == 1 {
+                    if let Some(mid) = lookup.mid_at(*from)? {
+                        let original: Value =
+                            serde_json::from_str(bytes).expect("authored checked JSON");
+                        if original[0]["info"]["id"]
+                            .as_str()
+                            .is_some_and(|id| !id.is_empty() && id != mid)
+                        {
+                            return Ok(Err("replacement_mid_changed"));
+                        }
+                        messages[0]["info"]["id"] = json!(mid);
+                        for part in messages[0]["parts"]
+                            .as_array_mut()
+                            .expect("authored checked parts")
+                        {
+                            if part.is_object() {
+                                part["messageID"] = json!(mid);
+                            }
+                        }
                     }
-                } else if messages.is_empty() {
-                    continue;
-                } else if let Some(mid) = if hidden(*to) {
-                    None
-                } else {
-                    lookup.mid_at(*to)?
-                } {
-                    out.push(insert(mid, InsertPosition::Before));
-                } else if let Some((anchor, position)) = front().filter(|_| hidden(*to)) {
-                    out.push(insert(anchor, position));
-                } else if let Some((_, mid)) =
-                    lookup.last()?.filter(|(ordinal, _)| ordinal + 1 == *to)
+                }
+                let hidden = |ordinal| {
+                    marker.is_some_and(|m| ordinal <= m.through_ordinal)
+                        || first.as_ref().is_some_and(|(start, _)| ordinal < *start)
+                };
+                if from < to && !hidden(to - 1) {
+                    if lookup.mid_at(*from)?.is_none() {
+                        return Ok(Err("range_start"));
+                    }
+                    if lookup.mid_at(to - 1)?.is_none() {
+                        return Ok(Err("range_end"));
+                    }
+                } else if from == to
+                    && !messages.is_empty()
+                    && !hidden(*to)
+                    && lookup.mid_at(*to)?.is_none()
+                    && !lookup
+                        .last()?
+                        .is_some_and(|(ordinal, _)| ordinal + 1 == *to)
                 {
-                    out.push(insert(mid, InsertPosition::After));
-                } else {
                     return Ok(Err("insert_anchor"));
                 }
+                if let Some((ordinal, mid)) = &first {
+                    if *from <= *ordinal
+                        && *ordinal < *to
+                        && !messages.iter().any(|message| message["info"]["id"] == *mid)
+                    {
+                        return Ok(Err("first_mid_removed_requires_cut"));
+                    }
+                }
+                if from < to || !messages.is_empty() {
+                    out.push(ShimEdit::Replace {
+                        from: *from,
+                        to: *to,
+                        messages,
+                    });
+                }
             }
-            Edit::PrependTag { mid, part, text } => {
-                let Some((index, tool)) = lookup.part(mid, part)? else {
-                    return Ok(Err("tag_part"));
-                };
-                out.push(ShimEdit::Prepend {
-                    mid: mid.clone(),
-                    part: index,
-                    text: text.clone(),
-                    field: field_of(tool),
-                });
-            }
+            Edit::PrependTag { .. } => {}
             Edit::RemovePart { mid, part } => {
                 let Some((index, _)) = lookup.part(mid, part)? else {
                     return Ok(Err("remove_part"));
@@ -1040,12 +1048,6 @@ pub fn render_with<L: RenderLookup>(
                 });
             }
         }
-    }
-    if let Some(marker) = marker {
-        out.push(ShimEdit::Drop {
-            from_mid: marker.compaction_mid.clone(),
-            through_mid: marker.summary_mid.clone(),
-        });
     }
     Ok(Ok(out))
 }

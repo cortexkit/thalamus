@@ -2,7 +2,7 @@
 //! session's exposed bound covers those numbers.
 use super::compaction_tests::{hosted, Hosted};
 use super::*;
-use crate::bridge::shim::{Edit, Field};
+use crate::bridge::shim::Edit;
 use crate::compaction::service::StepOutcome;
 
 fn sql(h: &Hosted, statement: &str) {
@@ -111,12 +111,22 @@ async fn catchup_does_not_freeze_an_assistant_untagged() {
         .expect("catch-up did not assign the tag")
         .to_owned();
     h.restart();
-    let next = sent(h.step().await);
-    assert!(
-        next.iter().any(
-            |e| matches!(e, Edit::Prepend { mid, part: 0, field: Field::Text, text }
-        if mid == "msg_review" && text == &format!("{tag} "))
-        ),
-        "read reports {tag}, but the durable first-render decision suppresses it: {next:?}"
+    sent(h.step().await);
+    let next =
+        h.f.call(
+            &owner(),
+            "session.read",
+            json!({"lineage_id":page["lineage_id"]}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        next["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["mid"] == "msg_review")
+            .unwrap()["tags"][0]["tag"],
+        tag
     );
 }

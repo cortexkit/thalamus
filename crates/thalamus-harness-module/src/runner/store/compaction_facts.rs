@@ -169,19 +169,20 @@ impl Tx<'_> {
         lineage: &str,
         count: u64,
     ) -> rusqlite::Result<()> {
+        let first = self.window_first(lineage)?;
+        let mut previous = self.window_fold_seed(lineage, first)?;
         self.tx.execute(
-            "DELETE FROM harness_runner_entry_fact WHERE session_ref=?1 AND lineage=?2",
-            params![self.session_ref, lineage],
+            "DELETE FROM harness_runner_entry_fact WHERE session_ref=?1 AND lineage=?2 AND ordinal>=?3",
+            params![self.session_ref, lineage, first],
         )?;
         if count == 0 {
             return Ok(());
         }
         let mut statement = self.tx.prepare(&format!(
             "SELECT {COLUMNS} FROM harness_runner_entry
-             WHERE session_ref=?1 AND lineage=?2 AND ordinal<?3 ORDER BY ordinal"
+             WHERE session_ref=?1 AND lineage=?2 AND ordinal<?3 AND ordinal>=?4 ORDER BY ordinal"
         ))?;
-        let mut rows = statement.query(params![self.session_ref, lineage, count])?;
-        let mut previous = None;
+        let mut rows = statement.query(params![self.session_ref, lineage, count, first])?;
         while let Some(row) = rows.next()? {
             let entry = extract(row)?;
             #[cfg(test)]
@@ -199,6 +200,29 @@ impl Tx<'_> {
             previous = Some((folded, own.run));
         }
         Ok(())
+    }
+
+    /// The predecessor's fold outlives its body so rebuilding the window cannot
+    /// mistake a mid-run steer for a new run or forget an aborted tool call.
+    fn window_fold_seed(
+        &self,
+        lineage: &str,
+        first: u64,
+    ) -> rusqlite::Result<Option<(Folded, RunFold)>> {
+        match first.checked_sub(1) {
+            Some(at) => match self.fact_row(lineage, at)? {
+                Some((folded, own)) => Ok(Some((folded, own.run))),
+                None => {
+                    let required: bool = self.tx.query_row("SELECT seed_required FROM harness_runner_window WHERE session_ref=?1 AND lineage=?2", params![self.session_ref,lineage], |r| r.get(0)).optional()?.unwrap_or(false);
+                    if required {
+                        Err(rusqlite::Error::QueryReturnedNoRows)
+                    } else {
+                        Ok(None)
+                    }
+                }
+            },
+            None => Ok(None),
+        }
     }
 
     /// Facts about the first `count` entries of `lineage`, from at most four rows and
@@ -358,7 +382,7 @@ impl Tx<'_> {
         lineage: &str,
         count: u64,
     ) -> rusqlite::Result<Vec<Entry>> {
-        let entries = self.entry_range(lineage, 0, count)?;
+        let entries = self.entry_range(lineage, self.window_first(lineage)?, count)?;
         #[cfg(test)]
         visit(|v| v.rebuild_rows += entries.len());
         Ok(entries)

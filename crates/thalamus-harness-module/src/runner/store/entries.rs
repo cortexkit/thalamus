@@ -74,6 +74,7 @@ pub(crate) struct Entry {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Catalog {
     pub lineage: String,
+    pub first_ordinal: u64,
     pub entry_count: u64,
     pub host_count: u64,
     pub last_mid: Option<String>,
@@ -214,6 +215,10 @@ impl Tx<'_> {
             "INSERT INTO harness_runner_lineage(session_ref,lineage) VALUES (?1,?2)",
             params![self.session_ref, lineage],
         )?;
+        self.tx.execute(
+            "INSERT INTO harness_runner_window(session_ref,lineage) VALUES (?1,?2)",
+            params![self.session_ref, lineage],
+        )?;
         Ok(())
     }
 
@@ -228,6 +233,7 @@ impl Tx<'_> {
                 |r| {
                     Ok(Catalog {
                         lineage: r.get(0)?,
+                        first_ordinal: self.window_first(lineage)?,
                         entry_count: r.get(1)?,
                         host_count: r.get(2)?,
                         last_mid: r.get(3)?,
@@ -304,6 +310,7 @@ impl Tx<'_> {
                     stored_raw.len()
                 ],
             )?;
+            self.tx.execute("INSERT OR IGNORE INTO harness_runner_message_index(session_ref,mid,ordinal,written_at) VALUES (?1,?2,?3,?4)", params![self.session_ref,input.mid,ordinal,input.written_at])?;
             #[cfg(test)]
             visit(|v| {
                 v.written_rows += 1;
@@ -456,19 +463,19 @@ impl Tx<'_> {
         Ok(Page { catalog, entries })
     }
 
-    /// Read every entry into memory for an explicit rebuild. Do not substitute this
-    /// unbounded operation for the bounded paging API.
+    /// Read the retained window for an explicit rebuild, never pre-cut content.
+    /// Ordinary ingest uses point lookups instead of materializing this window.
     pub(crate) fn full_entry_snapshot(&self, lineage: &str) -> rusqlite::Result<Page> {
         let catalog = self.entry_catalog(lineage)?;
         let mut statement = self.tx.prepare(&format!("SELECT {COLUMNS} FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 ORDER BY ordinal"))?;
         let entries: Vec<Entry> = statement
             .query_map(params![self.session_ref, lineage], extract)?
             .collect::<rusqlite::Result<_>>()?;
-        if entries.len() as u64 != catalog.entry_count
+        if entries.len() as u64 != catalog.entry_count - catalog.first_ordinal
             || entries
                 .iter()
                 .enumerate()
-                .any(|(i, e)| e.ordinal != i as u64)
+                .any(|(i, e)| e.ordinal != catalog.first_ordinal + i as u64)
         {
             return Err(refusal(EntryError::Invalid(
                 "entry catalog is not contiguous",

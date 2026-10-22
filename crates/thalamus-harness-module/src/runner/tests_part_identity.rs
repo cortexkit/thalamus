@@ -2,7 +2,7 @@
 //! part IDs across replacement.
 use super::compaction_tests::{hosted, Hosted};
 use super::*;
-use crate::bridge::shim::{Edit, Field};
+use crate::bridge::shim::Edit;
 use crate::compaction::service::StepOutcome;
 
 fn sql(h: &Hosted, statement: &str) {
@@ -132,12 +132,17 @@ async fn crash_cut_keeps_the_retained_texts_number_prefix() {
     let mut h = hosted();
     h.admit().await;
     assistant(&h, "msg_identity", siblings(false));
-    let first = sent(h.step().await);
+    sent(h.step().await);
     // The model's text is numbered whether or not it carries provider state.
+    let first = h.read().await;
     for part in [1, 2] {
-        assert!(first.iter().any(
-            |e| matches!(e, Edit::Prepend { mid, part: p, .. } if mid == "msg_identity" && *p == part)
-        ));
+        assert!(first["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["mid"] == "msg_identity")
+            .unwrap()["tags"][part]["tag"]
+            .is_string());
     }
     forget_hosts(&h.f.host);
     h.restart();
@@ -155,13 +160,23 @@ async fn crash_cut_keeps_the_retained_texts_number_prefix() {
         "cut did not shift the part"
     );
     let tag = entry["tags"][1]["tag"].as_str().unwrap();
-    let after = sent(h.step().await);
-    assert!(
-        after
+    sent(h.step().await);
+    let after =
+        h.f.call(
+            &owner(),
+            "session.read",
+            json!({"lineage_id":page["lineage_id"]}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        after["messages"]
+            .as_array()
+            .unwrap()
             .iter()
-            .any(|e| matches!(e, Edit::Prepend { mid, part: 2, text, .. }
-        if mid == "msg_identity" && text == &format!("{tag} "))),
-        "the retained ordinary text lost its number after the cut: {after:?}"
+            .find(|m| m["mid"] == "msg_identity")
+            .unwrap()["tags"][1]["tag"],
+        tag
     );
 }
 
@@ -212,11 +227,14 @@ async fn crash_cut_never_strips_a_retained_ordinary_text_part() {
     );
 }
 
-fn prefixes(edits: &[Edit], mid: &str, part: u32, tag: &str) -> bool {
-    edits.iter().any(|e| {
-        matches!(e, Edit::Prepend { mid: m, part: p, field: Field::Text, text }
-        if m == mid && *p == part && text == &format!("{tag} "))
-    })
+async fn has_tag(h: &Hosted, mid: &str, part: usize, tag: &str) -> bool {
+    h.read().await["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["mid"] == mid)
+        .unwrap()["tags"][part]["tag"]
+        == tag
 }
 
 fn render_mode(h: &Hosted, enabled: bool) {
@@ -237,10 +255,16 @@ async fn same_message_changed_content_is_numbered_once_tags_render() {
     render_mode(&h, false);
     let original = json!({"id":"same-part","type":"text","text":"original bytes"});
     assistant(&h, "msg_edit", json!([original]));
-    let first = sent(h.step().await);
-    assert!(!first
+    sent(h.step().await);
+    let first = h.read().await;
+    assert!(first["messages"]
+        .as_array()
+        .unwrap()
         .iter()
-        .any(|e| matches!(e, Edit::Prepend { mid, .. } if mid == "msg_edit")));
+        .find(|m| m["mid"] == "msg_edit")
+        .unwrap()["tags"][0]
+        .get("tag")
+        .is_none());
     render_mode(&h, true);
     {
         let mut hosts = h.f.host.sessions.lock().unwrap();
@@ -269,7 +293,7 @@ async fn same_message_changed_content_is_numbered_once_tags_render() {
         .unwrap();
     let after = sent(h.step().await);
     assert!(
-        prefixes(&after, "msg_edit", 0, tag),
+        has_tag(&h, "msg_edit", 0, tag).await,
         "the changed part is not numbered: {after:?}"
     );
     assert!(!after
@@ -307,7 +331,7 @@ async fn a_failed_identity_transfer_rolls_back_the_replacement_history() {
         .unwrap();
     let after = sent(h.step().await);
     assert!(
-        prefixes(&after, "msg_identity", 2, tag),
+        has_tag(&h, "msg_identity", 1, tag).await,
         "rollback lost the original choice: {after:?}"
     );
 }

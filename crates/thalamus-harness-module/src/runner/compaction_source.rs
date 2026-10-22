@@ -30,6 +30,8 @@ pub(super) struct StoredLineage<'r> {
     store: &'r super::store::Store,
     session_ref: String,
     lineage: String,
+    first: u64,
+    base_chars: u64,
     count: u64,
     last_mid: Option<String>,
     facts: StoredFacts,
@@ -51,16 +53,28 @@ impl<'r> StoredLineage<'r> {
         session_ref: &str,
         lineage: &str,
     ) -> Result<Self, Error> {
-        let (count, last_mid, facts) = store.snapshot(session_ref, |tx| {
+        let (count, first, base_chars, last_mid, facts) = store.snapshot(session_ref, |tx| {
             let catalog = tx.entry_catalog(lineage)?;
             let facts = tx.compaction_facts(lineage, catalog.entry_count)?;
-            Ok((catalog.entry_count, catalog.last_mid, facts))
+            let base_chars = match catalog.first_ordinal.checked_sub(1) {
+                Some(at) => tx.chars_through(lineage, at)?.unwrap_or(0),
+                None => 0,
+            };
+            Ok((
+                catalog.entry_count,
+                catalog.first_ordinal,
+                base_chars,
+                catalog.last_mid,
+                facts,
+            ))
         })?;
         Ok(Self {
             store,
             session_ref: session_ref.to_owned(),
             lineage: lineage.to_owned(),
             count,
+            first,
+            base_chars,
             last_mid,
             facts,
             bodies: Mutex::new(BTreeMap::new()),
@@ -120,7 +134,7 @@ impl<'r> StoredLineage<'r> {
     }
 
     fn body(&self, ordinal: u64) -> Result<Option<Value>, Error> {
-        if ordinal >= self.count {
+        if ordinal < self.first || ordinal >= self.count {
             return Ok(None);
         }
         if let Some(message) = self
@@ -146,6 +160,7 @@ impl<'r> StoredLineage<'r> {
     }
 
     fn bodies_from(&self, from: u64) -> Result<Vec<(u64, Value)>, Error> {
+        let from = from.max(self.first);
         if from >= self.count {
             return Ok(Vec::new());
         }
@@ -202,7 +217,9 @@ impl<'r> StoredLineage<'r> {
             known.entry((*mid).to_owned()).or_insert(None);
         }
         for (mid, ordinal, shapes) in found {
-            known.insert(mid, Some((ordinal, shapes)));
+            if ordinal >= self.first {
+                known.insert(mid, Some((ordinal, shapes)));
+            }
         }
         Ok(())
     }
@@ -225,6 +242,7 @@ impl<'r> StoredLineage<'r> {
             })?
             .into_iter()
             .next()
+            .filter(|(_, ordinal, _)| *ordinal >= self.first)
             .map(|(_, ordinal, shapes)| (ordinal, shapes));
         self.shapes
             .lock()
@@ -244,19 +262,21 @@ impl<'r> StoredLineage<'r> {
 
 impl Source for StoredLineage<'_> {
     fn first(&self) -> Option<u64> {
-        (self.count > 0).then_some(0)
+        (self.count > self.first).then_some(self.first)
     }
     fn len(&self) -> usize {
-        self.count as usize
+        (self.count - self.first) as usize
     }
     fn mid_at_index(&self, index: usize) -> Result<Option<String>, EngineError> {
-        self.mid_at(index as u64)
+        self.mid_at(self.first + index as u64)
     }
     fn last_mid(&self) -> Result<Option<String>, EngineError> {
-        Ok(self.last_mid.clone())
+        Ok((self.count > self.first)
+            .then(|| self.last_mid.clone())
+            .flatten())
     }
     fn mid_at(&self, ordinal: u64) -> Result<Option<String>, EngineError> {
-        if ordinal >= self.count {
+        if ordinal < self.first || ordinal >= self.count {
             return Ok(None);
         }
         if let Some(message) = self
@@ -279,7 +299,7 @@ impl Source for StoredLineage<'_> {
     }
     fn suffix(&self, from: usize) -> Result<Cow<'_, [Transcript]>, EngineError> {
         Ok(Cow::Owned(
-            self.bodies_from(from as u64)
+            self.bodies_from(self.first + from as u64)
                 .map_err(source_error)?
                 .iter()
                 .map(|(ordinal, message)| self.transcript(*ordinal, message))
@@ -304,7 +324,7 @@ impl Source for StoredLineage<'_> {
 
 impl EntrySource for StoredLineage<'_> {
     fn messages(&self, from: u64) -> Result<Vec<(u64, Value)>, Error> {
-        self.bodies_from(from)
+        self.bodies_from(self.first + from)
     }
     fn message(&self, ordinal: u64) -> Result<Option<Value>, Error> {
         self.body(ordinal)
@@ -329,15 +349,20 @@ impl EntrySource for StoredLineage<'_> {
             .unwrap_or(false))
     }
     fn facts(&self, count: u64) -> Result<LineageFacts, Error> {
-        if count >= self.count {
-            return Ok(self.facts.facts.clone());
+        if count == 0 {
+            return Ok(LineageFacts::default());
         }
-        Ok(self
-            .store
-            .snapshot(&self.session_ref, |tx| {
-                tx.compaction_facts(&self.lineage, count)
-            })?
-            .facts)
+        let mut facts = if self.first + count >= self.count {
+            self.facts.facts.clone()
+        } else {
+            self.store
+                .snapshot(&self.session_ref, |tx| {
+                    tx.compaction_facts(&self.lineage, self.first + count)
+                })?
+                .facts
+        };
+        facts.chars = facts.chars.saturating_sub(self.base_chars);
+        Ok(facts)
     }
     fn host_after(&self, ordinal: u64) -> Result<Option<String>, Error> {
         let Some(last) = self.count.checked_sub(1) else {
@@ -352,8 +377,12 @@ impl EntrySource for StoredLineage<'_> {
         opencode::estimate_with(
             plan,
             self.count,
-            self.facts.facts.chars,
+            self.facts.facts.chars.saturating_sub(self.base_chars),
             |from, to| {
+                let from = from.max(self.first);
+                if from >= to {
+                    return Ok::<_, Error>(0);
+                }
                 let before = match from.checked_sub(1) {
                     Some(at) => self.chars_through(at)?,
                     None => 0,
@@ -380,7 +409,15 @@ impl EntrySource for StoredLineage<'_> {
     ) -> Result<Result<Vec<crate::bridge::shim::Edit>, &'static str>, Error> {
         self.look_up_shapes(plan)?;
         let mid_at = |ordinal: u64| -> Result<Option<String>, Error> {
-            Source::mid_at(self, ordinal).map_err(|e| e.to_string().into())
+            if ordinal >= self.count {
+                return Ok(None);
+            }
+            match Source::mid_at(self, ordinal).map_err(|e| e.to_string())? {
+                Some(mid) => Ok(Some(mid)),
+                None => self
+                    .store
+                    .snapshot(&self.session_ref, |tx| tx.indexed_mid(ordinal)),
+            }
         };
         let last = || -> Result<Option<(u64, String)>, Error> {
             Ok(self.count.checked_sub(1).zip(self.last_mid.clone()))
@@ -396,6 +433,10 @@ impl EntrySource for StoredLineage<'_> {
         opencode::render_with(
             plan,
             &Lookup {
+                first: self
+                    .store
+                    .snapshot(&self.session_ref, |tx| tx.window_cut(&self.lineage))?
+                    .map(|cut| (cut.first_ordinal, cut.first_mid)),
                 mid_at: &mid_at,
                 last: &last,
                 part: &part,

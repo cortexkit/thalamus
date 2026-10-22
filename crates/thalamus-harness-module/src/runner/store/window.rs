@@ -1,0 +1,856 @@
+//! The retained transcript and its lifetime, content-free message identity index.
+//! Retries never replace an entry: even a finished OpenCode message can acquire a
+//! summary later, but reads must keep the bytes first reported to the runner.
+use super::{params, transcript::NewEntry, OptionalExtension, Tx};
+use crate::runner::SessionRecord;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RenderedTag {
+    pub part_id: String,
+    pub n: u64,
+}
+
+pub(crate) struct WindowInput<'a> {
+    pub entry: NewEntry<'a>,
+    pub tags: &'a [RenderedTag],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Assigned {
+    pub mid: String,
+    pub ordinal: u64,
+    pub written_at: u64,
+}
+
+/// The native marker messages are host-only; the shim removes both before applying
+/// the ordinal view. `first_ordinal` is the first retained runner entry, not a marker.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct WindowCut {
+    pub first_ordinal: u64,
+    pub mid: String,
+    pub summary_mid: String,
+    pub first_mid: String,
+    pub digest: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct WindowHead {
+    pub first_ordinal: u64,
+    pub cut: Option<WindowCut>,
+    pub render_tags: bool,
+}
+
+impl Tx<'_> {
+    /// Older sessions lack the verified anchor and frozen entry state required by
+    /// window reads. Refuse their operations without modifying their stored rows.
+    pub(super) fn require_window_session(&self) -> rusqlite::Result<()> {
+        let legacy = self.window_session_is_legacy()?;
+        if legacy {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "runner_session_predates_window_store".into(),
+            ));
+        }
+        Ok(())
+    }
+    pub(crate) fn window_session_is_legacy(&self) -> rusqlite::Result<bool> {
+        self.tx.query_row("SELECT EXISTS(SELECT 1 FROM harness_runner_session s WHERE s.session_ref=?1 AND json_extract(s.record,'$.expired_at') IS NULL AND NOT EXISTS(SELECT 1 FROM harness_runner_window w WHERE w.session_ref=s.session_ref AND w.lineage=json_extract(s.record,'$.lineage')))", [self.session_ref], |r| r.get(0))
+    }
+    /// Shared open/watch state. The admitted session bit, not the presence of a
+    /// provider, decides whether new messages render tags.
+    pub(crate) fn window_head(&self, lineage: &str) -> rusqlite::Result<WindowHead> {
+        self.require_window_session()?;
+        let session: Option<SessionRecord> = self.session()?;
+        Ok(WindowHead {
+            first_ordinal: self.window_first(lineage)?,
+            cut: self.window_cut(lineage)?,
+            render_tags: session.is_some_and(|session| session.render_tags),
+        })
+    }
+    pub(crate) fn window_first(&self, lineage: &str) -> rusqlite::Result<u64> {
+        let installed: bool = self.tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='harness_runner_window')", [], |r| r.get(0))?;
+        if !installed {
+            return Ok(0);
+        }
+        Ok(self.tx.query_row("SELECT first_ordinal FROM harness_runner_window WHERE session_ref=?1 AND lineage=?2", params![self.session_ref,lineage], |r| r.get(0)).optional()?.unwrap_or(0))
+    }
+
+    pub(crate) fn message_assignment(&self, mid: &str) -> rusqlite::Result<Option<Assigned>> {
+        self.tx.query_row("SELECT ordinal,written_at FROM harness_runner_message_index WHERE session_ref=?1 AND mid=?2", params![self.session_ref,mid], |r| Ok(Assigned { mid: mid.to_owned(), ordinal: r.get(0)?, written_at: r.get(1)? })).optional()
+    }
+
+    pub(crate) fn indexed_mid(&self, ordinal: u64) -> rusqlite::Result<Option<String>> {
+        let mids = self.tx.prepare("SELECT mid FROM harness_runner_message_index WHERE session_ref=?1 AND ordinal=?2 ORDER BY mid LIMIT 2")?.query_map(params![self.session_ref,ordinal], |r| r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        match mids.as_slice() {
+            [] => Ok(None),
+            [mid] => Ok(Some(mid.clone())),
+            _ => Err(rusqlite::Error::InvalidParameterName(
+                "ambiguous_message_ordinal".into(),
+            )),
+        }
+    }
+
+    pub(crate) fn window_cut(&self, lineage: &str) -> rusqlite::Result<Option<WindowCut>> {
+        let raw: Option<String> = self
+            .tx
+            .query_row(
+                "SELECT cut FROM harness_runner_window WHERE session_ref=?1 AND lineage=?2",
+                params![self.session_ref, lineage],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        raw.map(|raw| {
+            serde_json::from_str(&raw)
+                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
+        })
+        .transpose()
+    }
+
+    /// Ingest a batch in the caller's session transaction. Assignment acknowledgements
+    /// include retries, even when a cut already discarded their content. No entry body
+    /// is reread to recognize an id; the index remains authoritative after a cut.
+    pub(crate) fn ingest_window(
+        &self,
+        session: &SessionRecord,
+        inputs: &[WindowInput<'_>],
+        cut: Option<&WindowCut>,
+    ) -> rusqlite::Result<Vec<Assigned>> {
+        self.require_window_session()?;
+        let lineage = &session.lineage;
+        let mut assigned = Vec::with_capacity(inputs.len());
+        let crash_edits = self.crash_edits()?;
+        let mut messages = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            let value: serde_json::Value = serde_json::from_str(input.entry.raw)
+                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+            let mid = value["info"]["id"]
+                .as_str()
+                .filter(|mid| !mid.is_empty())
+                .ok_or(rusqlite::Error::InvalidQuery)?
+                .to_owned();
+            messages.push((mid, value, input));
+        }
+        messages.sort_by(|a, b| a.0.cmp(&b.0));
+        for (mid, value, input) in messages {
+            let mid = mid.as_str();
+            if let Some(existing) = self.message_assignment(mid)? {
+                assigned.push(existing);
+                continue;
+            }
+            // The catalog retains the ordinal high-water mark even when the
+            // retained window is empty.
+            let next: u64 = self.tx.query_row("SELECT MAX(COALESCE((SELECT MAX(ordinal)+1 FROM harness_runner_message_index WHERE session_ref=?1),0),COALESCE((SELECT MAX(entry_count) FROM harness_runner_lineage WHERE session_ref=?1),0))", [self.session_ref], |r| r.get(0))?;
+            let catalog = self.entry_catalog(lineage)?;
+            if catalog.entry_count != next {
+                if catalog.entry_count != 0 {
+                    return Err(rusqlite::Error::InvalidQuery);
+                }
+                self.tx.execute("UPDATE harness_runner_lineage SET entry_count=?3,projection_through=?3 WHERE session_ref=?1 AND lineage=?2", params![self.session_ref,lineage,next])?;
+                self.tx.execute("INSERT INTO harness_runner_window(session_ref,lineage,first_ordinal) VALUES (?1,?2,?3) ON CONFLICT(session_ref,lineage) DO UPDATE SET first_ordinal=excluded.first_ordinal", params![self.session_ref,lineage,next])?;
+            }
+            self.insert_entry(session, &value, input.entry, &crash_edits)?;
+            for tag in input.tags {
+                self.tx.execute("INSERT INTO harness_runner_window_tag(session_ref,lineage,mid,part_id,n) VALUES (?1,?2,?3,?4,?5)", params![self.session_ref,lineage,mid,tag.part_id,tag.n])?;
+            }
+            assigned.push(
+                self.message_assignment(mid)?
+                    .ok_or(rusqlite::Error::InvalidQuery)?,
+            );
+        }
+        if let Some(cut) = cut {
+            self.advance_window(lineage, cut)?;
+        }
+        Ok(assigned)
+    }
+
+    /// Record the cut and reclaim its prefix in the same transaction. The lifetime
+    /// index is deliberately untouched. A predecessor fact row carries the run fold
+    /// through a window that begins in the middle of a tool call or a run.
+    fn advance_window(&self, lineage: &str, cut: &WindowCut) -> rusqlite::Result<()> {
+        let head = self.window_head(lineage)?;
+        if head.cut.as_ref() == Some(cut) {
+            return Ok(());
+        }
+        let first = head.first_ordinal;
+        let end = self.entry_catalog(lineage)?.entry_count;
+        if cut.first_ordinal < first || cut.first_ordinal > end {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        if self.entry_mid(lineage, cut.first_ordinal)?.as_deref() != Some(cut.first_mid.as_str()) {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "cut_first_mid_mismatch".into(),
+            ));
+        }
+        let encoded = serde_json::to_string(cut)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        self.tx.execute("INSERT INTO harness_runner_window(session_ref,lineage,first_ordinal,seed_required,cut) VALUES (?1,?2,?3,1,?4) ON CONFLICT(session_ref,lineage) DO UPDATE SET first_ordinal=excluded.first_ordinal,seed_required=1,cut=excluded.cut", params![self.session_ref,lineage,cut.first_ordinal,encoded])?;
+        self.tx.execute(
+            "DELETE FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND ordinal<?3",
+            params![self.session_ref, lineage, cut.first_ordinal],
+        )?;
+        self.tx.execute("DELETE FROM harness_runner_entry_media WHERE session_ref=?1 AND lineage=?2 AND ordinal<?3", params![self.session_ref,lineage,cut.first_ordinal])?;
+        self.tx.execute("DELETE FROM harness_runner_entry_part WHERE session_ref=?1 AND lineage=?2 AND NOT EXISTS(SELECT 1 FROM harness_runner_entry e WHERE e.session_ref=?1 AND e.lineage=?2 AND e.mid=harness_runner_entry_part.mid)", params![self.session_ref,lineage])?;
+        self.tx.execute("DELETE FROM harness_runner_window_tag WHERE session_ref=?1 AND lineage=?2 AND NOT EXISTS(SELECT 1 FROM harness_runner_entry e WHERE e.session_ref=?1 AND e.lineage=?2 AND e.mid=harness_runner_window_tag.mid)", params![self.session_ref,lineage])?;
+        self.prune_window_facts(lineage)?;
+        Ok(())
+    }
+
+    pub(super) fn prune_window_facts(&self, lineage: &str) -> rusqlite::Result<()> {
+        let first = self.window_first(lineage)?;
+        self.tx.execute("DELETE FROM harness_runner_entry_fact WHERE session_ref=?1 AND lineage=?2 AND ordinal<?3 AND ordinal NOT IN (SELECT ordinal FROM harness_runner_entry_fact WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3-1 UNION SELECT model_user FROM harness_runner_entry_fact WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3-1 AND model_user IS NOT NULL UNION SELECT marker_user FROM harness_runner_entry_fact WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3-1 AND marker_user IS NOT NULL UNION SELECT path_entry FROM harness_runner_entry_fact WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3-1 AND path_entry IS NOT NULL UNION SELECT reading FROM harness_runner_entry_fact WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3-1 AND reading IS NOT NULL UNION SELECT overflow FROM harness_runner_entry_fact WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3-1 AND overflow IS NOT NULL)", params![self.session_ref,lineage,first])?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runner::{
+        store::{
+            entries::{EntryInput, SourceCheckpoint},
+            Store,
+        },
+        tests::{fixture, owner, Fixture},
+    };
+    use serde_json::{json, Value};
+
+    async fn setup() -> (Fixture, SessionRecord) {
+        let f = fixture();
+        f.call(&owner(), "session.send", json!({"send_id":"window-start","prompt":"hello","model":{"provider":"anthropic","model":"claude-opus-5"}})).await.unwrap();
+        let key = owner().session_ref().unwrap();
+        let mut session: SessionRecord = f
+            .runner
+            .store
+            .snapshot(&key, |tx| tx.session())
+            .unwrap()
+            .unwrap();
+        session.key = key;
+        session.lineage = "window-test".into();
+        f.runner
+            .store
+            .write(&session.key, |tx| tx.create_lineage(&session.lineage))
+            .unwrap();
+        (f, session)
+    }
+
+    fn message(mid: &str) -> Value {
+        json!({"info":{"id":mid,"role":"assistant","time":{"created":1,"completed":2},"finish":"stop"},"parts":[{"id":format!("part-{mid}"),"type":"text","text":"original"}]})
+    }
+
+    fn ingest(
+        store: &Store,
+        session: &SessionRecord,
+        messages: &[Value],
+        cut: Option<&WindowCut>,
+    ) -> Vec<Assigned> {
+        let raw: Vec<_> = messages.iter().map(Value::to_string).collect();
+        let tags = vec![RenderedTag {
+            part_id: "part-m1".into(),
+            n: 7,
+        }];
+        let inputs: Vec<_> = raw
+            .iter()
+            .map(|raw| WindowInput {
+                entry: NewEntry {
+                    raw,
+                    written_at: 42,
+                    run_id: None,
+                    delivered_as: None,
+                    tag_rendered: true,
+                },
+                tags: &tags,
+            })
+            .collect();
+        let cut = cut.map(|cut| {
+            let mut cut = cut.clone();
+            cut.first_mid = store
+                .snapshot(&session.key, |tx| {
+                    tx.entry_mid(&session.lineage, cut.first_ordinal)
+                })
+                .unwrap()
+                .unwrap();
+            cut
+        });
+        store
+            .write(&session.key, |tx| {
+                tx.ingest_window(session, &inputs, cut.as_ref())
+            })
+            .unwrap()
+    }
+
+    fn cut(first_ordinal: u64) -> WindowCut {
+        WindowCut {
+            first_ordinal,
+            mid: "marker".into(),
+            summary_mid: "summary".into(),
+            first_mid: String::new(),
+            digest: "digest".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn ingest_is_idempotent_by_message_id() {
+        let (f, s) = setup().await;
+        let rows = [message("m1"), message("m2")];
+        let first = ingest(&f.runner.store, &s, &rows, None);
+        assert_eq!(ingest(&f.runner.store, &s, &rows, None), first);
+        f.runner.store.snapshot(&s.key, |tx| {
+            assert_eq!(tx.full_entry_snapshot(&s.lineage)?.entries.len(), 2);
+            assert_eq!(tx.tx.query_row("SELECT COUNT(*) FROM harness_runner_window_tag WHERE session_ref=?1 AND lineage=?2", params![s.key,s.lineage], |r| r.get::<_, u64>(0))?, 2);
+            Ok(())
+        }).unwrap();
+    }
+
+    #[tokio::test]
+    async fn finished_fields_freeze_at_first_read() {
+        let (f, s) = setup().await;
+        let original = message("m1");
+        let assigned = ingest(&f.runner.store, &s, std::slice::from_ref(&original), None);
+        let mut later = original.clone();
+        later["info"]["summary"] = json!({"title":"changed after finish"});
+        later["parts"][0]["text"] = json!("changed later");
+        assert_eq!(ingest(&f.runner.store, &s, &[later], None), assigned);
+        f.runner
+            .store
+            .snapshot(&s.key, |tx| {
+                let entry = tx.entry_by_mid(&s.lineage, "m1")?.unwrap();
+                assert_eq!(serde_json::from_str::<Value>(&entry.raw).unwrap(), original);
+                assert_eq!(entry.written_at, 42);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn entries_below_a_new_cut_are_dropped() {
+        let (f, s) = setup().await;
+        let assigned = ingest(
+            &f.runner.store,
+            &s,
+            &[message("m0"), message("m1"), message("m2")],
+            None,
+        );
+        let first = assigned[2].ordinal;
+        ingest(&f.runner.store, &s, &[], Some(&cut(first)));
+        f.runner
+            .store
+            .snapshot(&s.key, |tx| {
+                let page = tx.full_entry_snapshot(&s.lineage)?;
+                assert_eq!(
+                    page.entries.iter().map(|e| e.ordinal).collect::<Vec<_>>(),
+                    [first]
+                );
+                for a in &assigned {
+                    assert_eq!(tx.message_assignment(&a.mid)?, Some(a.clone()));
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            ingest(&f.runner.store, &s, &[message("m0")], None),
+            assigned[..1]
+        );
+        let next = ingest(&f.runner.store, &s, &[message("m3")], None);
+        assert_eq!(next[0].ordinal, first + 1);
+        let source = crate::runner::compaction_source::StoredLineage::open(
+            &f.runner.store,
+            &s.key,
+            &s.lineage,
+        )
+        .unwrap();
+        use thalamus_runner_core::compaction::source::Source;
+        assert_eq!(source.first(), Some(first));
+        assert_eq!(source.len(), 2);
+        assert_eq!(source.mid_at_index(0).unwrap().as_deref(), Some("m2"));
+        assert_eq!(
+            source
+                .rebuild_snapshot()
+                .unwrap()
+                .iter()
+                .map(|e| e.ordinal)
+                .collect::<Vec<_>>(),
+            [first, first + 1]
+        );
+    }
+
+    fn prompt(mid: &str, model: &str) -> Value {
+        json!({"info":{"id":mid,"role":"user","model":{"providerID":"anthropic","modelID":model}},"parts":[{"id":format!("p-{mid}"),"type":"text","text":"prompt"}]})
+    }
+
+    fn tool_step(mid: &str, finish: Option<&str>, status: &str, error: Option<&str>) -> Value {
+        let mut m = json!({"info":{"id":mid,"role":"assistant","time":{"completed":2}},"parts":[
+            {"id":format!("r-{mid}"),"type":"reasoning","text":"plan","metadata":{"anthropic":{"signature":"sig"}}},
+            {"id":format!("t-{mid}"),"type":"tool","callID":"call","tool":"read","state":{"status":status,"input":{},"output":"out","error":"aborted","metadata":{"interrupted":status=="error"}}}
+        ]});
+        if let Some(finish) = finish {
+            m["info"]["finish"] = json!(finish);
+        }
+        if let Some(error) = error {
+            m["info"]["error"] = json!({"name":error});
+        }
+        m
+    }
+
+    #[tokio::test]
+    async fn run_fold_survives_dropping_entries_below_a_cut() {
+        use thalamus_runner_core::compaction::source::Source;
+        for model in [
+            "claude-opus-5-5",
+            "claude-haiku-5-5",
+            "claude-opus-4-5",
+            "unplaceable",
+        ] {
+            let u = |id| prompt(id, model);
+            let tool = |finish, status, error| tool_step("a1", finish, status, error);
+            let send = json!({"info":{"id":"send","role":"user","thalamus_delivery":{"mode":"tool_result"}},"parts":[{"type":"text","text":"steer"}]});
+            let mut bare = tool(None, "error", Some("MessageAbortedError"));
+            bare["parts"].as_array_mut().unwrap().truncate(1);
+            let cases = [
+                vec![
+                    u("u1"),
+                    tool(Some("tool-calls"), "completed", None),
+                    u("steer"),
+                ],
+                vec![u("u1"), tool(Some("stop"), "completed", None), u("steer")],
+                vec![u("u1"), tool(None, "running", None), u("steer")],
+                vec![
+                    u("u1"),
+                    tool(Some("tool-calls"), "completed", None),
+                    u("steer"),
+                    tool_step("a2", Some("tool-calls"), "completed", None),
+                    u("queued"),
+                ],
+                vec![
+                    u("u1"),
+                    tool(Some("tool-calls"), "completed", None),
+                    message("answer"),
+                    send.clone(),
+                ],
+                vec![
+                    u("u1"),
+                    tool(Some("tool-calls"), "completed", None),
+                    message("answer"),
+                    send,
+                    u("u2"),
+                ],
+                vec![
+                    u("u1"),
+                    tool(None, "error", Some("MessageAbortedError")),
+                    u("u2"),
+                ],
+                vec![u("u1"), tool(None, "error", Some("MessageAbortedError"))],
+                vec![u("u1"), bare, u("u2")],
+                vec![u("u1"), tool(None, "error", Some("APIError")), u("u2")],
+            ];
+            for mut messages in cases {
+                for (n, message) in messages.iter_mut().enumerate() {
+                    message["info"]["id"] = json!(format!(
+                        "{n:04}-{}",
+                        message["info"]["id"].as_str().unwrap()
+                    ));
+                }
+                for start in 1..messages.len() {
+                    let (f, s) = setup().await;
+                    let a = ingest(&f.runner.store, &s, &messages, None);
+                    let source = crate::runner::compaction_source::StoredLineage::open(
+                        &f.runner.store,
+                        &s.key,
+                        &s.lineage,
+                    )
+                    .unwrap();
+                    let before = source.rebuild_snapshot().unwrap().into_owned();
+                    let facts = f
+                        .runner
+                        .store
+                        .snapshot(&s.key, |tx| {
+                            tx.compaction_facts(&s.lineage, a.last().unwrap().ordinal + 1)
+                        })
+                        .unwrap();
+                    ingest(&f.runner.store, &s, &[], Some(&cut(a[start].ordinal)));
+                    f.runner
+                        .store
+                        .write(&s.key, |tx| {
+                            tx.rebuild_compaction_facts(&s.lineage, a.last().unwrap().ordinal + 1)
+                        })
+                        .unwrap();
+                    let after = crate::runner::compaction_source::StoredLineage::open(
+                        &f.runner.store,
+                        &s.key,
+                        &s.lineage,
+                    )
+                    .unwrap()
+                    .rebuild_snapshot()
+                    .unwrap()
+                    .into_owned();
+                    assert_eq!(
+                        after,
+                        before[start..],
+                        "{model} start={start} messages={messages:?}"
+                    );
+                    let rebuilt = f
+                        .runner
+                        .store
+                        .snapshot(&s.key, |tx| {
+                            tx.compaction_facts(&s.lineage, a.last().unwrap().ordinal + 1)
+                        })
+                        .unwrap();
+                    assert_eq!(rebuilt, facts, "run fold changed at {model} start={start}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_sessions_are_refused_without_changing_rows_and_new_sessions_work() {
+        let (f, s) = setup().await;
+        f.store
+            .with_conn(|c| {
+                c.execute(
+                    "DELETE FROM harness_runner_window WHERE session_ref=?1",
+                    [&s.key],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let snapshot = || {
+            f.store
+                .with_read(|c| {
+                    let mut tables = Vec::new();
+                    for table in [
+                        "harness_runner_session",
+                        "harness_runner_lineage",
+                        "harness_runner_entry",
+                        "harness_runner_entry_fact",
+                        "harness_runner_entry_media",
+                        "harness_runner_entry_part",
+                        "harness_runner_run_summary",
+                        "harness_runner_message_index",
+                    ] {
+                        let mut query = c.prepare(&format!(
+                            "SELECT * FROM {table} WHERE session_ref=?1 ORDER BY 1"
+                        ))?;
+                        let columns = query.column_count();
+                        let rows = query
+                            .query_map([&s.key], |row| {
+                                (0..columns)
+                                    .map(|n| row.get::<_, rusqlite::types::Value>(n))
+                                    .collect::<rusqlite::Result<Vec<_>>>()
+                            })?
+                            .collect::<rusqlite::Result<Vec<_>>>()?;
+                        tables.push(rows);
+                    }
+                    Ok(tables)
+                })
+                .unwrap()
+        };
+        let before = snapshot();
+        Store::open(f.store.clone()).unwrap();
+        let refused_head = f
+            .runner
+            .store
+            .snapshot(&s.key, |tx| tx.window_head(&s.lineage))
+            .unwrap_err();
+        assert!(refused_head
+            .to_string()
+            .contains("runner_session_predates_window_store"));
+        let refused_ingest = f
+            .runner
+            .store
+            .write(&s.key, |tx| tx.ingest_window(&s, &[], None))
+            .unwrap_err();
+        assert!(refused_ingest
+            .to_string()
+            .contains("runner_session_predates_window_store"));
+        let refused = f
+            .call(&owner(), "session.read", json!({}))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, "runner_session_predates_window_store");
+        assert!(
+            format!("{refused:?}").contains("runner_session_predates_window_store"),
+            "{refused:?}"
+        );
+        assert_eq!(
+            snapshot(),
+            before,
+            "opening or touching a legacy session changed its rows"
+        );
+        let mut binding = owner();
+        binding.identity =
+            crate::runner::BindIdentity::new("/tmp/project", "opencode", "new-window-session");
+        f.call(&binding,"session.send",json!({"send_id":"fresh","prompt":"hello","model":{"provider":"anthropic","model":"claude-opus-5"}})).await.unwrap();
+        let page = f.call(&binding, "session.read", json!({})).await.unwrap();
+        assert!(!page["messages"].as_array().unwrap().is_empty());
+        assert_eq!(
+            snapshot(),
+            before,
+            "a new session modified the legacy session"
+        );
+        let mut other = crate::runner::tests::binding_as("not-the-owner");
+        other.principal = None;
+        let legacy = f.call(&other, "session.read", json!({})).await.unwrap_err();
+        other.identity =
+            crate::runner::BindIdentity::new("/tmp/project", "opencode", "missing-session");
+        let absent = f.call(&other, "session.read", json!({})).await.unwrap_err();
+        assert_eq!(legacy.code, absent.code);
+        assert_eq!(legacy.message, absent.message);
+        assert_eq!(legacy.detail, absent.detail);
+    }
+
+    #[tokio::test]
+    async fn cut_first_mid_tracks_the_retained_window_not_the_native_markers() {
+        let (f, s) = setup().await;
+        let assigned = ingest(
+            &f.runner.store,
+            &s,
+            &[
+                message("0-before"),
+                message("1-retained-tail"),
+                message("2-after-summary"),
+            ],
+            None,
+        );
+        ingest(&f.runner.store, &s, &[], Some(&cut(assigned[1].ordinal)));
+        let first = f
+            .runner
+            .store
+            .snapshot(&s.key, |tx| tx.window_cut(&s.lineage))
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.first_mid, "1-retained-tail");
+        assert_eq!(first.mid, "marker");
+        assert_eq!(first.summary_mid, "summary");
+        ingest(&f.runner.store, &s, &[message("3-next")], None);
+        assert_eq!(
+            f.runner
+                .store
+                .snapshot(&s.key, |tx| tx.window_cut(&s.lineage))
+                .unwrap()
+                .unwrap(),
+            first
+        );
+        ingest(&f.runner.store, &s, &[], Some(&cut(assigned[2].ordinal)));
+        let second = f
+            .runner
+            .store
+            .snapshot(&s.key, |tx| tx.window_cut(&s.lineage))
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.first_mid, "2-after-summary");
+        assert_ne!(second.first_mid, first.first_mid);
+    }
+
+    #[tokio::test]
+    async fn replacing_the_first_ordinal_keeps_its_message_id() {
+        use crate::compaction::source::EntrySource;
+        use thalamus_runner_core::compaction::{Edit, Plan};
+        let (f, s) = setup().await;
+        let assigned = ingest(
+            &f.runner.store,
+            &s,
+            &[message("0-before"), message("1-first")],
+            None,
+        );
+        let first = assigned[1].ordinal;
+        ingest(&f.runner.store, &s, &[], Some(&cut(first)));
+        let source = crate::runner::compaction_source::StoredLineage::open(
+            &f.runner.store,
+            &s.key,
+            &s.lineage,
+        )
+        .unwrap();
+        let plan = Plan { edits: vec![Edit::ReplaceRange { from:first,to:first+1,bytes:json!([{"info":{"role":"assistant"},"parts":[{"type":"text","text":"[dropped]"}]}]).to_string() }].into() };
+        let edits = source.render(&plan, None).unwrap().unwrap();
+        assert!(
+            matches!(&edits[0],crate::bridge::shim::Edit::Replace { messages,.. } if messages[0]["info"]["id"] == "1-first" && messages[0]["parts"][0]["messageID"] == "1-first")
+        );
+        let changed_id = Plan {
+            edits: vec![Edit::ReplaceRange {
+                from: first,
+                to: first + 1,
+                bytes: json!([{"info":{"id":"different","role":"assistant"},"parts":[]}])
+                    .to_string(),
+            }]
+            .into(),
+        };
+        assert_eq!(
+            source.render(&changed_id, None).unwrap(),
+            Err("replacement_mid_changed")
+        );
+    }
+
+    #[tokio::test]
+    async fn removing_first_mid_without_a_new_cut_is_refused() {
+        use crate::compaction::source::EntrySource;
+        use thalamus_runner_core::compaction::{Edit, Plan};
+        let (f, s) = setup().await;
+        let assigned = ingest(
+            &f.runner.store,
+            &s,
+            &[message("0-before"), message("1-first"), message("2-next")],
+            None,
+        );
+        let first = assigned[1].ordinal;
+        ingest(&f.runner.store, &s, &[], Some(&cut(first)));
+        let source = crate::runner::compaction_source::StoredLineage::open(
+            &f.runner.store,
+            &s.key,
+            &s.lineage,
+        )
+        .unwrap();
+        let plan = Plan {
+            edits: vec![Edit::ReplaceRange {
+                from: first,
+                to: first + 1,
+                bytes: "[]".into(),
+            }]
+            .into(),
+        };
+        assert_eq!(
+            source.render(&plan, None).unwrap(),
+            Err("first_mid_removed_requires_cut")
+        );
+        ingest(&f.runner.store, &s, &[], Some(&cut(assigned[2].ordinal)));
+        let source = crate::runner::compaction_source::StoredLineage::open(
+            &f.runner.store,
+            &s.key,
+            &s.lineage,
+        )
+        .unwrap();
+        assert!(source.render(&plan, None).unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn open_watch_tag_flag_uses_the_admitted_session_with_or_without_a_provider() {
+        let (f, mut s) = setup().await;
+        for provider in [false, true] {
+            for render_tags in [false, true] {
+                s.render_tags = render_tags;
+                s.compaction = provider.then(|| {
+                    serde_json::from_value(
+                        json!({"item":{"provider":"magic-context","render_tags":render_tags}}),
+                    )
+                    .unwrap()
+                });
+                f.runner
+                    .store
+                    .write(&s.key, |tx| tx.put_session(&s, 1))
+                    .unwrap();
+                let head = f
+                    .runner
+                    .store
+                    .snapshot(&s.key, |tx| tx.window_head(&s.lineage))
+                    .unwrap();
+                assert_eq!(head.render_tags, render_tags, "provider={provider}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_entry_keeps_its_first_tag_setting_after_the_session_changes() {
+        let (f, mut s) = setup().await;
+        s.render_tags = true;
+        f.runner
+            .store
+            .write(&s.key, |tx| tx.put_session(&s, 1))
+            .unwrap();
+        let m = message("m1");
+        ingest(&f.runner.store, &s, std::slice::from_ref(&m), None);
+        s.render_tags = false;
+        let raw = m.to_string();
+        f.runner
+            .store
+            .write(&s.key, |tx| {
+                tx.put_session(&s, 2)?;
+                tx.ingest_window(
+                    &s,
+                    &[WindowInput {
+                        entry: NewEntry {
+                            raw: &raw,
+                            written_at: 99,
+                            run_id: None,
+                            delivered_as: None,
+                            tag_rendered: false,
+                        },
+                        tags: &[],
+                    }],
+                    None,
+                )?;
+                assert!(!tx.window_head(&s.lineage)?.render_tags);
+                assert!(tx.entry_by_mid(&s.lineage, "m1")?.unwrap().tag_rendered);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn message_index_has_only_identity_columns() {
+        let (f, _) = setup().await;
+        f.store
+            .with_read(|c| {
+                let names = c
+                    .prepare("PRAGMA table_info(harness_runner_message_index)")?
+                    .query_map([], |r| r.get::<_, String>(1))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                assert_eq!(names, ["session_ref", "mid", "ordinal", "written_at"]);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn ingest_reads_only_new_rows() {
+        let _exclusive = crate::step_cost::EXCLUSIVE.lock().await;
+        let (f, s) = setup().await;
+        let mids: Vec<_> = (0..20_000).map(|n| format!("seed-{n:05}")).collect();
+        let raws: Vec<_> = mids.iter().map(|mid| message(mid).to_string()).collect();
+        f.runner
+            .store
+            .write(&s.key, |tx| {
+                let inputs: Vec<_> = mids
+                    .iter()
+                    .zip(&raws)
+                    .map(|(mid, raw)| EntryInput {
+                        mid,
+                        raw,
+                        written_at: 1,
+                        role: "assistant",
+                        parent_mid: None,
+                        origin: "host",
+                        host_semantic_digest: "d",
+                        entry_digest: "d",
+                        run_id: None,
+                        delivered_as: None,
+                        anchor_mid: None,
+                        tag_rendered: false,
+                    })
+                    .collect();
+                tx.append_entries(&s.lineage, &inputs, SourceCheckpoint::default())?;
+                Ok(())
+            })
+            .unwrap();
+        crate::step_cost::start();
+        crate::step_cost::record_step(
+            0,
+            true,
+            async {
+                ingest(
+                    &f.runner.store,
+                    &s,
+                    &[message("new-1"), message("new-2")],
+                    None,
+                );
+            },
+            |_| (200, 0),
+        )
+        .await;
+        let steps = crate::step_cost::finish();
+        assert!(
+            steps[0].counters.store_rows_read <= 2 + 2,
+            "{:?}",
+            steps[0].counters
+        );
+        assert_eq!(steps[0].counters.store_rows_written, 2);
+    }
+}

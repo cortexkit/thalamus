@@ -59,6 +59,23 @@ fn sent(outcome: StepOutcome) -> usize {
     rendered.edits.len()
 }
 
+async fn last_seed_is_numbered(h: &super::compaction_tests::Hosted) {
+    let page =
+        h.f.call(
+            &owner(),
+            "session.read",
+            json!({"from_ordinal":ROWS-1,"limit":1,"max_bytes":4_000_000}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(page["messages"][0]["mid"], format!("seed-{}", ROWS - 1));
+    let tag = page["messages"][0]["tags"][0]["tag"].as_str().unwrap();
+    assert!(
+        tag.trim_matches('§').parse::<usize>().unwrap() >= ROWS,
+        "{tag}"
+    );
+}
+
 #[tokio::test]
 async fn compaction_costs_at_20000() {
     let mut h = hosted();
@@ -71,22 +88,27 @@ async fn compaction_costs_at_20000() {
     take_visits();
     h.f.runner.observe(&key).await;
     eprintln!("COMPACTION_COST observe_noop {:?}", take_visits());
-    assert!(sent(h.step().await) > ROWS);
+    sent(h.step().await);
     eprintln!("COMPACTION_COST step_first {:?}", take_visits());
-    assert!(sent(h.step().await) > ROWS);
+    last_seed_is_numbered(&h).await;
+    take_visits();
+    sent(h.step().await);
     eprintln!("COMPACTION_COST step_warm {:?}", take_visits());
+    last_seed_is_numbered(&h).await;
     h.f.host.push_raw(&json!({"info":{"id":"cost-new","role":"assistant","time":{"created":30001,"completed":30001},"finish":"stop"},"parts":[{"id":"cost-new-part","type":"text","text":"new entry"}]}).to_string());
     h.f.runner.observe(&key).await;
     eprintln!("COMPACTION_COST observe_append {:?}", take_visits());
-    assert!(sent(h.step().await) > ROWS);
+    sent(h.step().await);
     eprintln!("COMPACTION_COST step_after_append {:?}", take_visits());
+    last_seed_is_numbered(&h).await;
     forget_hosts(&h.f.host);
     h.restart();
     take_visits();
     h.f.runner.recover().await.unwrap();
     eprintln!("COMPACTION_COST recover_without_cut {:?}", take_visits());
-    assert!(sent(h.step().await) > ROWS);
+    sent(h.step().await);
     eprintln!("COMPACTION_COST step_after_restart {:?}", take_visits());
+    last_seed_is_numbered(&h).await;
     let parent =
         h.f.host
             .session(|s| serde_json::from_str::<Value>(&s.rows[0]).unwrap()["info"]["id"].clone());

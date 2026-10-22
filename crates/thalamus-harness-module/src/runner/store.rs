@@ -29,6 +29,7 @@ pub(crate) mod entries;
 pub(crate) mod media;
 pub(crate) mod projections;
 pub(crate) mod transcript;
+pub(crate) mod window;
 
 #[derive(Clone)]
 pub(crate) struct Store {
@@ -161,10 +162,16 @@ impl Tx<'_> {
             .as_str()
             .filter(|_| next["expired_at"].is_null())
         {
-            self.tx.execute(
+            let created = self.tx.execute(
                 "INSERT OR IGNORE INTO harness_runner_lineage(session_ref,lineage) VALUES (?1,?2)",
                 params![self.session_ref, lineage],
             )?;
+            if created > 0 {
+                self.tx.execute(
+                    "INSERT INTO harness_runner_window(session_ref,lineage) VALUES (?1,?2)",
+                    params![self.session_ref, lineage],
+                )?;
+            }
         }
         if let Some(handle) = self.high_water {
             let count = ["lineage_no", "lineage_generation", "history_version"]
@@ -473,15 +480,22 @@ impl Store {
     }
     pub fn open(store: Arc<SqliteStore>) -> Result<Self, Error> {
         thalamus_harness::ledger::llm_runner::enable(&store)?;
+        thalamus_harness::ledger::llm_runner::enable_window(&store)?;
         store.with_conn(|conn| {
-            let invalid: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM harness_runner_lineage l WHERE entry_count != (SELECT COUNT(*) FROM harness_runner_entry e WHERE e.session_ref=l.session_ref AND e.lineage=l.lineage) OR (entry_count>0 AND (SELECT MAX(ordinal) FROM harness_runner_entry e WHERE e.session_ref=l.session_ref AND e.lineage=l.lineage)!=entry_count-1))", [], |r| r.get(0))?;
+            let invalid: bool = conn.query_row("SELECT EXISTS(
+                SELECT 1 FROM harness_runner_lineage l LEFT JOIN harness_runner_window w USING(session_ref,lineage)
+                WHERE (w.session_ref IS NOT NULL OR NOT EXISTS(SELECT 1 FROM harness_runner_session s WHERE s.session_ref=l.session_ref))
+                AND (entry_count-COALESCE(first_ordinal,0) != (SELECT COUNT(*) FROM harness_runner_entry e WHERE e.session_ref=l.session_ref AND e.lineage=l.lineage)
+                    OR (entry_count>COALESCE(first_ordinal,0) AND (
+                        (SELECT MAX(ordinal) FROM harness_runner_entry e WHERE e.session_ref=l.session_ref AND e.lineage=l.lineage)!=entry_count-1
+                        OR (SELECT MIN(ordinal) FROM harness_runner_entry e WHERE e.session_ref=l.session_ref AND e.lineage=l.lineage)!=COALESCE(first_ordinal,0)))))", [], |r| r.get(0))?;
             if invalid { return Err(rusqlite::Error::InvalidQuery); }
             Ok(())
         })?;
         // Lineages whose entries were stored before run summaries existed get them once
         // here, so no status or result read ever sees entries without their summaries.
         let stale: Vec<(String, String, u64)> = store.with_conn(|conn| {
-            let mut query = conn.prepare("SELECT session_ref, lineage, entry_count FROM harness_runner_lineage WHERE entry_count>0 AND projection_through IS NOT entry_count")?;
+            let mut query = conn.prepare("SELECT session_ref, lineage, entry_count FROM harness_runner_lineage l WHERE entry_count>0 AND projection_through IS NOT entry_count AND (EXISTS(SELECT 1 FROM harness_runner_window w WHERE w.session_ref=l.session_ref AND w.lineage=l.lineage) OR NOT EXISTS(SELECT 1 FROM harness_runner_session s WHERE s.session_ref=l.session_ref))")?;
             let stale = query.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect();
             stale
         })?;
@@ -500,7 +514,7 @@ impl Store {
         // existed get their fact rows once here, so a model step never meets an entry
         // without one.
         let unfolded: Vec<(String, String, u64)> = store.with_conn(|conn| {
-            let mut query = conn.prepare("SELECT session_ref, lineage, entry_count FROM harness_runner_lineage l WHERE entry_count>0 AND NOT EXISTS(SELECT 1 FROM harness_runner_entry_fact f WHERE f.session_ref=l.session_ref AND f.lineage=l.lineage AND f.ordinal=l.entry_count-1)")?;
+            let mut query = conn.prepare("SELECT session_ref, lineage, entry_count FROM harness_runner_lineage l WHERE entry_count>0 AND NOT EXISTS(SELECT 1 FROM harness_runner_entry_fact f WHERE f.session_ref=l.session_ref AND f.lineage=l.lineage AND f.ordinal=l.entry_count-1) AND (EXISTS(SELECT 1 FROM harness_runner_window w WHERE w.session_ref=l.session_ref AND w.lineage=l.lineage) OR NOT EXISTS(SELECT 1 FROM harness_runner_session s WHERE s.session_ref=l.session_ref))")?;
             let unfolded = query.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect();
             unfolded
         })?;
@@ -658,12 +672,13 @@ impl Store {
     ) -> Result<T, Error> {
         Ok(self.db.with_conn(|connection| {
             let tx = connection.unchecked_transaction()?;
-            f(&Tx {
+            let handle = Tx {
                 tx: &tx,
                 session_ref,
                 events: Vec::new(),
                 high_water: None,
-            })
+            };
+            f(&handle)
         })?)
     }
     pub fn last_cursor(&self, session_ref: &str) -> Result<Option<Cursor>, Error> {
@@ -710,7 +725,7 @@ impl Store {
     pub fn session_refs(&self) -> Result<Vec<String>, Error> {
         Ok(self.db.with_conn(|c| {
             let mut query =
-                c.prepare("SELECT session_ref FROM harness_runner_session ORDER BY session_ref")?;
+                c.prepare("SELECT session_ref FROM harness_runner_session s WHERE json_extract(record,'$.expired_at') IS NOT NULL OR EXISTS(SELECT 1 FROM harness_runner_window w WHERE w.session_ref=s.session_ref AND w.lineage=json_extract(s.record,'$.lineage')) ORDER BY session_ref")?;
             let refs = query
                 .query_map([], |r| r.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;

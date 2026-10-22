@@ -16525,3 +16525,152 @@ test_count_pattern = "# tests {count}\n# suites"
 expect_red = ["unreachable_watch_uses_exponential_backoff_and_resets_on_success"]
 timeout_s = 180
 
+[[control]]
+id = "runner-window-cut-drops-prefix"
+guards = "Recording a cut also drops entry bodies below the retained window."
+file = "crates/thalamus-harness-module/src/runner/store/window.rs"
+old = '"DELETE FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND ordinal<?3"'
+new = '"DELETE FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND ordinal<?3 AND 0 /* NON-VACUITY BREAK */"'
+test_file = "crates/thalamus-harness-module/src/runner/store/window.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::store::window::tests::entries_below_a_new_cut_are_dropped"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "runner-window-replacement-keeps-mid"
+guards = "A replacement of one message keeps its original message id."
+file = "crates/thalamus-harness-module/src/compaction/opencode.rs"
+old = '                        messages[0]["info"]["id"] = json!(mid);'
+new = '                        let _ = &mid; // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-module/src/runner/store/window.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::store::window::tests::replacing_the_first_ordinal_keeps_its_message_id"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "runner-window-ingest-incremental"
+guards = "Ingest reads at most the new messages plus a constant number of entry bodies."
+file = "crates/thalamus-harness-module/src/runner/store/window.rs"
+old = "        let mut assigned = Vec::with_capacity(inputs.len());"
+new = '''        let _ = self.full_entry_snapshot(lineage)?; // NON-VACUITY BREAK
+        let mut assigned = Vec::with_capacity(inputs.len());'''
+test_file = "crates/thalamus-harness-module/src/runner/store/window.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::store::window::tests::ingest_reads_only_new_rows"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "runner-window-refuses-legacy-session"
+guards = "A pre-window session is refused without modifying it, while new sessions remain usable."
+file = "crates/thalamus-harness-module/src/runner/store/window.rs"
+old = "AND json_extract(s.record,'$.expired_at') IS NULL AND NOT EXISTS(SELECT 1 FROM harness_runner_window"
+new = "AND json_extract(s.record,'$.expired_at') IS NULL AND 0 /* NON-VACUITY BREAK */ AND NOT EXISTS(SELECT 1 FROM harness_runner_window"
+test_file = "crates/thalamus-harness-module/src/runner/store/window.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::store::window::tests::legacy_sessions_are_refused_without_changing_rows_and_new_sessions_work"]
+timeout_s = 600
+build_timeout_s = 1800
+[[control]]
+id = "runner-window-run-fold-carried"
+guards = "A rebuild starts with the predecessor's run fold, including an aborted tool call."
+file = "crates/thalamus-harness-module/src/runner/store/compaction_facts.rs"
+old = "        let mut previous = self.window_fold_seed(lineage, first)?;"
+new = "        let mut previous = { let _ = self.window_fold_seed(lineage, first)?; None }; // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-module/src/runner/store/window.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::store::window::tests::run_fold_survives_dropping_entries_below_a_cut"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "runner-window-entry-tag-setting-freezes"
+guards = "A session tag-setting change cannot rewrite the producing setting of an ingested message."
+file = "crates/thalamus-harness-module/src/runner/store/window.rs"
+old = "                assigned.push(existing);"
+new = '''                self.tx.execute("UPDATE harness_runner_entry SET tag_rendered=?3 WHERE session_ref=?1 AND mid=?2", params![self.session_ref,mid,input.entry.tag_rendered])?; // NON-VACUITY BREAK
+                assigned.push(existing);'''
+test_file = "crates/thalamus-harness-module/src/runner/store/window.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::store::window::tests::an_entry_keeps_its_first_tag_setting_after_the_session_changes"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "runner-window-finished-fields-freeze"
+guards = "A retried finished message cannot replace the bytes first ingested."
+file = "crates/thalamus-harness-module/src/runner/store/window.rs"
+old = "                assigned.push(existing);"
+new = '''                self.tx.execute("UPDATE harness_runner_entry SET raw=?3,raw_bytes=?4 WHERE session_ref=?1 AND mid=?2", params![self.session_ref,mid,input.entry.raw,input.entry.raw.len()])?; // NON-VACUITY BREAK
+                assigned.push(existing);'''
+test_file = "crates/thalamus-harness-module/src/runner/store/window.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::store::window::tests::finished_fields_freeze_at_first_read"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "runner-window-index-no-content"
+guards = "The lifetime message index has exactly four identity and timing columns."
+file = "crates/thalamus-harness/src/ledger/llm_runner_window.sql"
+old = "    ordinal INTEGER NOT NULL CHECK (ordinal >= 0), written_at INTEGER NOT NULL,"
+new = "    ordinal INTEGER NOT NULL CHECK (ordinal >= 0), written_at INTEGER NOT NULL, raw TEXT, -- NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-module/src/runner/store/window.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::store::window::tests::message_index_has_only_identity_columns"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "runner-window-rollback-semantic-floor"
+guards = "Placement refuses an old runner rollback when the store contains pruned sessions."
+file = "probes/rollback_floor_check.py"
+old = '    if rollback is None or rollback.get("runner_window", 0) < 1:'
+new = '    if False:  # NON-VACUITY BREAK'
+test_file = "probes/test_rollback_floor_check.py"
+runner = "command"
+command = ["python3", "-m", "unittest", "{test}"]
+test_count_pattern = "Ran {count} test"
+expect_red = ["probes.test_rollback_floor_check.RollbackFloorCheck.test_pruned_runner_window_refuses_a_pre_window_rollback"]
+
+[[control]]
+id = "runner-window-first-mid-preserved"
+guards = "A view cannot remove the numbering anchor without recording a new cut."
+file = "crates/thalamus-harness-module/src/compaction/opencode.rs"
+old = "                    if *from <= *ordinal"
+new = "                    if false && *from <= *ordinal // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-module/src/runner/store/window.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::store::window::tests::removing_first_mid_without_a_new_cut_is_refused"]
+timeout_s = 600
+build_timeout_s = 1800
+

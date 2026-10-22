@@ -101,14 +101,24 @@ fn sent(outcome: StepOutcome) -> Vec<ShimEdit> {
     rendered.edits
 }
 
-fn prepends(edits: &[ShimEdit]) -> Vec<&str> {
-    edits
-        .iter()
-        .filter_map(|edit| match edit {
-            ShimEdit::Prepend { mid, .. } => Some(mid.as_str()),
-            _ => None,
-        })
-        .collect()
+async fn assert_tag(h: &Hosted, ordinal: usize, mid: &str) {
+    let lineage =
+        h.f.runner
+            .session(&h.session_ref())
+            .unwrap()
+            .unwrap()
+            .lineage;
+    let page =
+        h.f.call(
+            &owner(),
+            "session.read",
+            json!({"lineage_id":lineage,"from_ordinal":ordinal,"limit":1,"max_bytes":4_000_000}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(page["messages"][0]["mid"], mid);
+    assert_eq!(page["messages"][0]["tags"][0]["part"], "0");
+    assert!(page["messages"][0]["tags"][0]["tag"].is_string(), "{page}");
 }
 
 fn append(h: &Hosted, mid: &str) {
@@ -135,7 +145,7 @@ async fn warm_step_reads_only_suffix_and_view_witnesses() {
     // The first step after open builds its plan from every entry; from then on the
     // cached plan is extended.
     let cold = sent(h.step().await);
-    assert!(prepends(&cold).contains(&"seed-1999"));
+    assert_tag(&h, COUNT - 1, "seed-1999").await;
     let noop = observation(&h).await;
     let edits = sent(h.step().await);
     assert_eq!(edits, cold, "an unchanged lineage rendered differently");
@@ -151,7 +161,7 @@ async fn warm_step_reads_only_suffix_and_view_witnesses() {
     let noop = observation(&h).await;
     let edits = sent(h.step().await);
     let warm = take_visits();
-    assert!(prepends(&edits).contains(&"cost-new"), "{edits:?}");
+    assert_tag(&h, COUNT, "cost-new").await;
     let state = h.compaction().state_for_test(&key);
     assert_eq!(state["sent"]["entries"], COUNT + 1);
     assert_eq!(
@@ -236,11 +246,9 @@ async fn warm_step_reads_only_suffix_and_view_witnesses() {
     let noop = observation(&h).await;
     let edits = sent(h.step().await);
     let warm = take_visits();
-    assert!(
-        matches!(&edits[0], ShimEdit::Replace { through_mid, .. } if *through_mid == mid(COUNT - 11))
-    );
+    assert!(matches!(&edits[0], ShimEdit::Replace { to, .. } if *to == (COUNT - 10) as u64));
     assert!(edits.len() <= 16, "{edits:?}");
-    assert!(prepends(&edits).contains(&"cost-later"));
+    assert_tag(&h, COUNT + 1, "cost-later").await;
     assert_eq!(
         beyond(&warm, &noop),
         (1, 0),
@@ -290,7 +298,7 @@ async fn cold_paths_rebuild_every_entry_deliberately() {
     let noop = observation(&h).await;
     let first = sent(h.step().await);
     let cold = take_visits();
-    assert!(prepends(&first).contains(&"seed-1999"));
+    assert_tag(&h, COUNT - 1, "seed-1999").await;
     assert_eq!(beyond(&cold, &noop).1, COUNT, "{cold:?}");
     // A restart loses the cached plan: its first step rebuilds, renders exactly what
     // it rendered before, and the next one is warm again.
@@ -314,9 +322,9 @@ async fn cold_paths_rebuild_every_entry_deliberately() {
     }
     h.f.runner.observe(&key).await;
     let noop = observation(&h).await;
-    let edited = sent(h.step().await);
+    sent(h.step().await);
     let cold = take_visits();
-    assert!(prepends(&edited).contains(&"seed-1999"));
+    assert_tag(&h, COUNT - 1, "seed-1999").await;
     assert_eq!(beyond(&cold, &noop).1, COUNT, "{cold:?}");
 }
 

@@ -295,7 +295,6 @@ async fn send_status_never_pauses_and_does_not_resume_a_run() {
 
 #[tokio::test]
 async fn rendered_tag_prefixes_never_enter_the_wake_parser() {
-    use crate::bridge::shim::Edit as ShimEdit;
     use crate::compaction::service::StepOutcome;
     let h = compaction_tests::hosted();
     let mut params = send("hello", "first");
@@ -312,23 +311,23 @@ async fn rendered_tag_prefixes_never_enter_the_wake_parser() {
         ]),
         "stop",
     );
-    let StepOutcome::Send(rendered) = h.step().await else {
+    let StepOutcome::Send(_) = h.step().await else {
         panic!("no rendered step")
     };
-    let prefixes: Vec<_> = rendered
-        .edits
+    let page = h.read().await;
+    let tags = page["messages"]
+        .as_array()
+        .unwrap()
         .iter()
-        .filter_map(|edit| match edit {
-            ShimEdit::Prepend { mid, text, .. } if mid == "answer" => Some(text),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(
-        prefixes.len(),
-        2,
-        "both assistant text parts must really render tags"
-    );
-    assert!(prefixes.iter().all(|text| text.contains('§')));
+        .find(|m| m["mid"] == "answer")
+        .unwrap()["tags"]
+        .as_array()
+        .unwrap();
+    assert_eq!(tags.len(), 2, "both assistant text parts must be numbered");
+    for (part, tag) in tags.iter().enumerate() {
+        assert_eq!(tag["part"], part.to_string());
+        assert!(tag["tag"].as_str().unwrap().starts_with('§'));
+    }
     for method in ["run.result", "run.status"] {
         let value =
             h.f.call(&owner(), method, json!({"run_id":run}))
