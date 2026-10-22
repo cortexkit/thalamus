@@ -75,7 +75,7 @@ pub(crate) fn manifest_declaring(
                 ManagementOperation {
                     name: crate::runner::DELETE_EXTENSION.into(), kind: ManagementOperationKind::Mutate, description: None,
                 },
-            ],
+            ].into_iter().chain(crate::app_reader::operations()).collect(),
             // The supervisor supplies THALAMUS_HARNESS_CONFIG with these module-owned launch settings.
             config_schema: serde_json::json!({"type":"object","properties":{"allowed_roots":{"type":"array","items":{"type":"string"},"default":[]},"session_events":{"type":"boolean","default":false},"executable":{"type":"string"},"plugin":{"type":"string"},"providers":{"type":"object"},"opencode_rows":{"type":"object","properties":{"database":{"type":"string"},"server_url":{"type":"string"},"busy_timeout_ms":{"type":"integer","minimum":0}},"required":["database","server_url"],"additionalProperties":false},"native_tools":{"type":"object","properties":{"enabled":{"type":"boolean","default":false},"connection_file":{"type":"string"},"project_root":{"type":"string"}},"additionalProperties":false},"mc_ui":{"type":"object","properties":{"enabled":{"type":"boolean","default":false},"connection_file":{"type":"string"}},"additionalProperties":false}},"required":["executable","plugin"],"additionalProperties":false}),
             observability: vec![],
@@ -102,6 +102,7 @@ pub(crate) fn manifest_declaring(
                 .chain([EventDeclaration::new("compaction.advanced", 1)])
                 .collect(),
         ))
+        .operation_delivery(crate::app_reader::operation_delivery())
         .provenance(Some(cli::provenance(nonce)))
         .build()
 }
@@ -579,7 +580,7 @@ fn error(request: &Frame, code: &str, message: &str) -> Result<Frame, Error> {
         serde_json::json!({"code":code,"message":message}),
     )
 }
-async fn send(tx: &mpsc::Sender<Frame>, frame: Frame) -> Result<(), Error> {
+pub(crate) async fn send(tx: &mpsc::Sender<Frame>, frame: Frame) -> Result<(), Error> {
     tokio::time::timeout(WRITE_TIMEOUT, tx.send(frame))
         .await
         .map_err(|_| "control egress congested")?
@@ -658,6 +659,54 @@ async fn serve_with_participant<R: AsyncRead + Unpin>(
     participant: Option<Arc<crate::agent_data::Participant>>,
     runner: Option<Arc<crate::runner::Runner>>,
 ) -> Result<(), Error> {
+    serve_with_app_participant(
+        reader,
+        tx,
+        ledger,
+        health,
+        manager,
+        door,
+        participant,
+        runner,
+        Arc::new(crate::app_reader::AppReader::default()),
+    )
+    .await
+}
+
+/// Supply source resolution and the session display hub without changing the transport path.
+pub async fn serve_with_app_reader<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    tx: &mpsc::Sender<Frame>,
+    health: Arc<Health>,
+    app: Arc<crate::app_reader::AppReader>,
+) -> Result<(), Error> {
+    serve_with_app_participant(
+        reader,
+        tx,
+        None,
+        health,
+        None,
+        Arc::new(thalamus_harness::agent_data::UnwiredDoor),
+        None,
+        None,
+        app,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_with_app_participant<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    tx: &mpsc::Sender<Frame>,
+    ledger: Option<SharedLedger>,
+    health: Arc<Health>,
+    manager: Option<Arc<crate::opencode::Manager>>,
+    door: Arc<dyn thalamus_harness::agent_data::Door + Send + Sync>,
+    participant: Option<Arc<crate::agent_data::Participant>>,
+    runner: Option<Arc<crate::runner::Runner>>,
+    app: Arc<crate::app_reader::AppReader>,
+) -> Result<(), Error> {
+    let mut app_connection = crate::app_reader::Connection::new(app);
     let mut recovery_jobs = tokio::task::JoinSet::<()>::new();
     if let Some(runner) = &runner {
         health.runner(runner);
@@ -681,6 +730,8 @@ async fn serve_with_participant<R: AsyncRead + Unpin>(
     let mut role_versions =
         std::collections::BTreeMap::<(u16, u32), std::collections::BTreeMap<String, String>>::new();
     let mut agent_jobs = tokio::task::JoinSet::new();
+    let mut closing = std::collections::BTreeSet::new();
+    let result = async {
     loop {
         let frame = match read_frame(reader).await? {
             Some(frame) => frame,
@@ -688,6 +739,32 @@ async fn serve_with_participant<R: AsyncRead + Unpin>(
         };
         match frame.header.ty {
             FrameType::Goodbye if frame.header.channel == 0 => return Ok(()),
+            FrameType::Goodbye => {
+                let key = (frame.header.channel, frame.header.epoch);
+                app_connection.end_route(key.0, key.1);
+                routes.remove(&key);
+                role_versions.remove(&key);
+                closing.remove(&key);
+            }
+            FrameType::Push if frame.header.channel == 0 => {
+                if let Ok(body) = serde_json::from_slice::<serde_json::Value>(&frame.body) {
+                    if matches!(body["op"].as_str(), Some("route.closing" | "route.closed")) {
+                        let channels: Vec<u16> = body["channels"].as_array().into_iter().flatten()
+                            .filter_map(|v| v.as_u64().and_then(|n| u16::try_from(n).ok())).collect();
+                        let affected: Vec<_> = routes.keys().copied().filter(|(c, _)| channels.contains(c)).collect();
+                        for key in affected {
+                            if body["op"] == "route.closing" {
+                                closing.insert(key);
+                            } else {
+                                app_connection.end_route(key.0, key.1);
+                                routes.remove(&key);
+                                role_versions.remove(&key);
+                                closing.remove(&key);
+                            }
+                        }
+                    }
+                }
+            }
             FrameType::Ping if frame.header.channel == 0 => {
                 let pong = Frame::build_with_version(
                     frame.header.ver,
@@ -719,6 +796,10 @@ async fn serve_with_participant<R: AsyncRead + Unpin>(
                                     if let Ok(target) =
                                         serde_json::from_value(body["target"].clone())
                                     {
+                                        for (old_channel, old_epoch) in routes.keys().filter(|(c, _)| *c == channel) {
+                                            app_connection.end_route(*old_channel, *old_epoch);
+                                        }
+                                        closing.retain(|(c, _)| *c != channel);
                                         routes.retain(|(bound_channel, _), _| {
                                             *bound_channel != channel
                                         });
@@ -754,6 +835,24 @@ async fn serve_with_participant<R: AsyncRead + Unpin>(
                 let binding = routes
                     .get(&(frame.header.channel, frame.header.epoch))
                     .cloned();
+                if let Some((method, params)) = crate::app_reader::request(&frame) {
+                    let key = (frame.header.channel, frame.header.epoch);
+                    let refusal = if closing.contains(&key) {
+                        Some(("route_closing", "route admission is closed"))
+                    } else if binding.is_none() {
+                        if routes.keys().any(|(channel, _)| *channel == key.0) {
+                            Some(("stale_route_epoch", "the request names a stale route epoch"))
+                        } else {
+                            Some(("unknown_channel", "the request names an absent channel"))
+                        }
+                    } else { None };
+                    if let Some((code, message)) = refusal {
+                        send(tx, error(&frame, code, message)?).await?;
+                    } else {
+                        app_connection.dispatch(frame, binding, method, params, tx).await?;
+                    }
+                    continue;
+                }
                 if binding.as_ref().is_some_and(|(_, target, _, _)| matches!(target, subc_protocol::RouteTarget::InternalService { module_id, service_id } if module_id == MODULE_ID && service_id == cortexkit_role_agent_data::SERVICE_ID)) {
                     let principal = binding.and_then(|(p, _, _, _)| p);
                     if !crate::agent_data::admitted(principal.as_ref()) {
@@ -893,6 +992,7 @@ async fn serve_with_participant<R: AsyncRead + Unpin>(
                 send(tx, error(&frame, "invalid_request", message)?).await?;
             }
             FrameType::Cancel => {
+                app_connection.cancel((frame.header.channel, frame.header.epoch, frame.header.corr));
                 if let Some(handle) = subscriptions.remove(&(
                     frame.header.channel,
                     frame.header.epoch,
@@ -904,6 +1004,9 @@ async fn serve_with_participant<R: AsyncRead + Unpin>(
             _ => {}
         }
     }
+    }.await;
+    app_connection.shutdown().await;
+    result
 }
 
 /// The method and params of a request this module's `llm-runner/v1` surface serves.

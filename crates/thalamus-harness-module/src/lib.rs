@@ -43,6 +43,7 @@ pub fn now() -> thalamus_harness::ledger::Timestamp {
 
 #[cfg(test)]
 mod agent_data_tests;
+pub mod app_reader;
 #[cfg(test)]
 pub(crate) mod step_cost;
 #[cfg(test)]

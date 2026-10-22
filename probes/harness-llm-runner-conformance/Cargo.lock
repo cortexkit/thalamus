@@ -1731,6 +1731,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "thalamus-app-reader"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "thalamus-harness"
 version = "0.1.0"
 dependencies = [
@@ -1804,6 +1814,7 @@ dependencies = [
  "subc-os",
  "subc-protocol",
  "subc-transport",
+ "thalamus-app-reader",
  "thalamus-harness",
  "thalamus-harness-claude",
  "thalamus-harness-opencode",

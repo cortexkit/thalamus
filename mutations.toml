@@ -1,5 +1,54 @@
 # Each control injects an independent regression; never apply these edits to production.
 
+[[control]]
+id = "app-reader-admission-rejects-scoped-carriers"
+guards = "Even a daemon-attested Callosum route cannot use the app reads with a scope stamp."
+file = "crates/thalamus-harness-module/src/app_reader.rs"
+old = "target, None, identity)) = binding {"
+new = "target, _scope, identity)) = binding { // NON-VACUITY BREAK: admit scoped carriers"
+test_file = "crates/thalamus-harness-module/src/app_reader/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::tests::app_reads_admit_only_unscoped_callosum_routes"]
+timeout_s = 120
+build_timeout_s = 600
+
+[[control]]
+id = "app-reader-watch-capacity"
+guards = "The module refuses its thirty-third app watch by name and releases slots after cancellation."
+file = "crates/thalamus-app-reader/src/watches.rs"
+old = "if state.open.len() >= MAX_OPEN_WATCHES {"
+new = "if state.open.len() >= usize::MAX { // NON-VACUITY BREAK: remove the app watch limit"
+test_file = "crates/thalamus-harness-module/src/app_reader/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::tests::the_thirty_third_watch_is_refused_and_slots_free_when_watches_end"]
+timeout_s = 120
+build_timeout_s = 600
+
+[[control]]
+id = "app-reader-route-goodbye-ends-streams"
+guards = "A per-route GOODBYE ends both transcript and display watches with STREAM_END."
+file = "crates/thalamus-harness-module/src/wire.rs"
+old = "app_connection.end_route(key.0, key.1);"
+new = "// NON-VACUITY BREAK: leave the route's app watches open"
+test_file = "crates/thalamus-harness-module/src/app_reader/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::tests::a_goodbye_on_the_route_ends_its_watches"]
+timeout_s = 120
+build_timeout_s = 600
+
+[control.scope]
+after = "FrameType::Goodbye => {"
+before = "FrameType::Push if frame.header.channel == 0 => {"
+
 # App display mapping, pacing and byte-verbatim phone samples.
 
 [[control]]
