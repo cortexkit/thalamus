@@ -801,6 +801,26 @@ mod tests {
 
     #[tokio::test]
     async fn ingest_reads_only_new_rows() {
+        // The step recorder is process-wide. Isolate this measurement so unrelated
+        // tests cannot contribute entry reads while the cost bound is being checked.
+        if std::env::var_os("THALAMUS_WINDOW_COST_CHILD").is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "runner::store::window::tests::ingest_reads_only_new_rows",
+                    "--test-threads=1",
+                ])
+                .env("THALAMUS_WINDOW_COST_CHILD", "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
         let _exclusive = crate::step_cost::EXCLUSIVE.lock().await;
         let (f, s) = setup().await;
         let mids: Vec<_> = (0..20_000).map(|n| format!("seed-{n:05}")).collect();
