@@ -54,6 +54,16 @@ fn empty_object() -> Value {
     json!({})
 }
 
+/// Module providers cap their own replies; the host denies OpenCode's file-reading tools, so the model cannot recover a truncated reply.
+fn prepare_tool_output_limits(providers: &mut Value) {
+    let frame_limit = crate::bridge::DELIVERED_FRAME_LIMIT;
+    // Splitting on newlines can produce one more line segment than the byte count.
+    providers["tool_output"] = json!({
+        "max_bytes": frame_limit,
+        "max_lines": frame_limit + 1,
+    });
+}
+
 /// The OpenCode 1 permission, and tool, that loads skills.
 const SKILL_PERMISSION: &str = "skill";
 
@@ -628,6 +638,7 @@ impl Manager {
                 token: launch.token.clone(),
                 providers: {
                     let mut providers = providers.clone();
+                    prepare_tool_output_limits(&mut providers);
                     if let Some(model) = &effective_model {
                         providers["model"] = json!(format!("{}/{}", model.provider, model.id));
                     }

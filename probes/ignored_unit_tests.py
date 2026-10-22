@@ -73,6 +73,10 @@ LOCAL_HOST_BINARY = {
     # plan's tools rooted at the repository, never shows the model the host's session
     # folder, survives a call to an absent tool, and writes nothing into the repository.
     "thalamus-harness-module runner::real_system_tests::real_opencode1_session_is_sealed_from_its_repository",
+    # THALAMUS_OPENCODE_BIN (1.18.35) and python3 (loopback model): a module tool's
+    # 5,000-line, 300 KB result reaches the model whole, with no truncation hint and no file
+    # saved under the host's private data folder.
+    "thalamus-harness-module runner::real_system_tests::real_opencode1_large_module_tool_result_is_not_truncated",
     # THALAMUS_OPENCODE_BIN (1.18.35): a private server stopped as a module restart does,
     # then deletion of its owned state; no prompts, operator database, provider
     # credentials, or model requests.

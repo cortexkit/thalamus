@@ -29,7 +29,7 @@ const NATIVE_CALL_ENVELOPE_RESERVE: usize = 64 * 1024;
 /// frame header: a tool provider's reply larger than this ends the call with
 /// `frame_too_large`. The daemon will export it as `subc_protocol::MAX_DELIVERED_FRAME_LEN`;
 /// until a subc-protocol release carries that constant, this is its value.
-const DELIVERED_FRAME_LIMIT: usize = 4_194_304;
+pub(crate) const DELIVERED_FRAME_LIMIT: usize = 4_194_304;
 /// The largest native tool call body the bridge reads. The arguments go on to the tool
 /// provider through the daemon, and its result comes back the same way, so a call is
 /// sized to what the daemon delivers. Every other bridge path keeps [`LIMIT`].

@@ -968,6 +968,18 @@ async fn v1_launch_writes_no_v2_switches_but_turns_off_its_own_compaction() {
     assert!(!fixture.config.state_dir.exists(), "nothing may be spawned");
 }
 
+#[test]
+fn launch_settings_preserve_tool_output_limits_for_both_lanes() {
+    let fixture = Fixture::new(serde_json::json!({}));
+    for lane in [HostLane::V1, HostLane::V2] {
+        let mut bridge = fixture.bridge(lane);
+        let limits = serde_json::json!({"max_bytes":3_000_000,"max_lines":300_000});
+        bridge.providers["tool_output"] = limits.clone();
+        let settings = launch_settings(lane, Some(&bridge)).unwrap();
+        assert_eq!(settings["tool_output"], limits, "lane {lane:?}");
+    }
+}
+
 #[tokio::test]
 async fn v1_mc_ui_opt_in_writes_both_private_plugin_entries() {
     let fixture = Fixture::new(serde_json::json!({}));

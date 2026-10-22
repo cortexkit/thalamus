@@ -14033,6 +14033,37 @@ timeout_s = 900
 build_timeout_s = 1800
 
 [[control]]
+id = "module-opencode-tool-output-byte-limit-covers-delivered-frame"
+guards = "Module-launched OpenCode's configured tool-output byte ceiling reaches the daemon's delivered-frame limit."
+file = "crates/thalamus-harness-module/src/opencode.rs"
+old = '''        "max_bytes": frame_limit,'''
+new = '''        "max_bytes": 50 * 1024, // NON-VACUITY BREAK: restore OpenCode's truncation default'''
+test_file = "crates/thalamus-harness-module/src/opencode_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["opencode::tests::module_prepares_tool_output_limits_for_a_complete_daemon_frame"]
+select = "expected"
+timeout_s = 900
+build_timeout_s = 1800
+
+[[control]]
+id = "module-opencode-large-tool-result-survives-all-configured-lines"
+guards = "A real OpenCode 1 model request receives a module tool's 5,000-line result intact, without a truncation hint or saved truncation file."
+file = "crates/thalamus-harness-module/src/opencode.rs"
+old = '''        "max_lines": frame_limit + 1,'''
+new = '''        "max_lines": 2_000, // NON-VACUITY BREAK: restore OpenCode's line truncation default'''
+test_file = "crates/thalamus-harness-module/src/runner/real_system_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+ignored = "only"
+expect_red = ["runner::real_system_tests::real_opencode1_large_module_tool_result_is_not_truncated"]
+select = "expected"
+timeout_s = 900
+build_timeout_s = 1800
+
+[[control]]
 id = "opencode-plugin-native-call-cap-is-a-readable-tool-error"
 guards = "The plugin refuses a native tool call over the frame-sized cap with an error naming the size and limit, before the module sees it."
 file = "opencode-plugin/thalamus/native-tools.mjs"

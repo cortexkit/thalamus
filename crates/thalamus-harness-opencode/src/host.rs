@@ -797,6 +797,7 @@ fn launch_settings(
         "default_agent",
         "permission",
         "tools",
+        "tool_output",
     ] {
         if let Some(value) = launch.providers.get(key) {
             settings[key] = value.clone();

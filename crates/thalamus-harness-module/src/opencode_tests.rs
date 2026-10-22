@@ -13,6 +13,18 @@ use std::{
 };
 use thalamus_harness::ledger::*;
 
+#[test]
+fn module_prepares_tool_output_limits_for_a_complete_daemon_frame() {
+    let mut providers = json!({"tool_output":{"max_bytes":1,"max_lines":1}});
+    super::prepare_tool_output_limits(&mut providers);
+    let limit = crate::bridge::DELIVERED_FRAME_LIMIT as u64;
+    assert_eq!(providers["tool_output"]["max_bytes"].as_u64(), Some(limit));
+    assert_eq!(
+        providers["tool_output"]["max_lines"].as_u64(),
+        Some(limit + 1)
+    );
+}
+
 struct Scratch(PathBuf);
 impl Drop for Scratch {
     fn drop(&mut self) {

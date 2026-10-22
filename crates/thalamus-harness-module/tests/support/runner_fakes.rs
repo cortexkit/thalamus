@@ -46,6 +46,8 @@ pub struct FakeProvider {
     pub requests: Mutex<Vec<(String, Value)>>,
     pub commands: Mutex<BTreeMap<String, Value>>,
     pub command_replies: Mutex<BTreeMap<String, Value>>,
+    /// Model-facing replies keyed by the provider module and native tool name.
+    pub tool_replies: Mutex<BTreeMap<(String, String), Value>>,
     pub command_delay_ms: Mutex<u64>,
     pub command_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     pub command_open_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
@@ -165,6 +167,16 @@ impl Route for FakeRoute {
             let next = since + page.len();
             return Ok(json!({"entries":page,
                 "cursor":{"provider_incarnation":"fake","seq":next},"more":next<entries.len()}));
+        }
+        if let Some(reply) = body["name"].as_str().and_then(|name| {
+            self.provider
+                .tool_replies
+                .lock()
+                .unwrap()
+                .get(&(self.module.clone(), name.to_owned()))
+                .cloned()
+        }) {
+            return Ok(reply);
         }
         let composition = arguments.get("composition").cloned();
         if let Some(composition) = &composition {

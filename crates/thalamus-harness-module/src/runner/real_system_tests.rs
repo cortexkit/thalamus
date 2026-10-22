@@ -1055,3 +1055,134 @@ async fn real_opencode1_session_is_sealed_from_its_repository() {
     );
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs pinned OpenCode 1.18.35 in THALAMUS_OPENCODE_BIN; loopback fake model, no quota"]
+async fn real_opencode1_large_module_tool_result_is_not_truncated() {
+    let executable = std::env::var_os("THALAMUS_OPENCODE_BIN").expect("set THALAMUS_OPENCODE_BIN");
+    let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut child = std::process::Command::new("python3")
+        .arg(checkout.join("probes/opencode/mock_provider.py"))
+        .current_dir(checkout.join("probes/opencode"))
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    struct Kill(std::process::Child);
+    impl Drop for Kill {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut line = String::new();
+    std::io::BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let port: u16 = line.trim().parse().unwrap();
+    assert_ne!(port, 9999);
+    let _model = Kill(child);
+
+    let root = crate::tests::scratch::scratch("real-opencode-large-tool-result");
+    let (store, ledger) = crate::tests::open(&root.join("store.db"));
+    let config = crate::opencode::Config {
+        allowed_roots: vec![root.clone()],
+        session_events: false,
+        executable: executable.into(),
+        plugin: checkout.join("opencode-plugin/thalamus/index.mjs"),
+        providers: json!({"model":"probe/probe","enabled_providers":["probe"],"provider":{"probe":{"npm":"@ai-sdk/openai-compatible","name":"Loopback probe","options":{"baseURL":format!("http://127.0.0.1:{port}/v1"),"apiKey":"fake"},"models":{"probe":{"name":"Probe","limit":{"context":32768,"output":1024}}}}}}),
+        native_tools: Default::default(),
+        mc_ui: Default::default(),
+    };
+    let plans = super::tests::fakes::FakeProvider::with_modules(&["aft", "prefrontal-core"]);
+    let large_result = (0..5_000)
+        .map(|index| format!("LARGE_OUTPUT_{index:04}_{}", "x".repeat(42)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(large_result.lines().count(), 5_000);
+    assert!(large_result.len() > 300_000 && large_result.len() < 310_000);
+    plans.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        Value::String(large_result.clone()),
+    );
+
+    let mut manager = crate::opencode::Manager::new_with_store(
+        config,
+        root.clone(),
+        ledger.clone(),
+        Arc::new(crate::health::Health::default()),
+        Some(store.clone()),
+    )
+    .unwrap();
+    manager.serve_native_tools_from(Arc::new(super::tests::fakes::ProviderHandle(plans.clone())));
+    let manager = Arc::new(manager);
+    let runner = Runner::new(
+        store.clone(),
+        crate::high_water::test_handle(&store),
+        ledger,
+        manager.clone(),
+        Some(Arc::new(super::tests::fakes::ProviderHandle(plans.clone()))),
+    )
+    .unwrap();
+    let mut binding = owner();
+    binding.identity = BindIdentity::new(&root, "opencode", "large-tool-result");
+    let mut request =
+        json!({"prompt":"TOOL_TURN LARGE_MODULE_TOOL_PROBE", "send_id":"large-output"});
+    request["plan"] = super::tests::worker_plan();
+    let (_, status) = run_to_end(&runner, &binding, request).await;
+    assert_eq!(status["state"], "completed", "{status}");
+
+    let record = runner
+        .session(&binding.session_ref().unwrap())
+        .unwrap()
+        .unwrap();
+    let (_, host_record, _) = manager.runner_test_endpoint(&record.key).await;
+    let captures = http(
+        &format!("http://127.0.0.1:{port}/"),
+        None,
+        "GET",
+        Value::Null,
+    )
+    .await;
+    manager.shutdown().await;
+
+    let bodies: Vec<Value> = captures["captures"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|capture| capture["body"].clone())
+        .collect();
+    let tool_request = bodies
+        .iter()
+        .find(|body| {
+            body["messages"]
+                .as_array()
+                .is_some_and(|messages| messages.iter().any(|message| message["role"] == "tool"))
+        })
+        .expect("the model did not receive the module tool result");
+    let tool_message = tool_request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "tool")
+        .unwrap();
+    let content = tool_message["content"].as_str().unwrap();
+    assert_eq!(content, large_result);
+    assert_eq!(content.lines().count(), 5_000);
+    assert!(!content.contains("Use Grep to search the full content"));
+    assert!(!content.contains("Use the Task tool"));
+    assert!(plans
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(module, body)| module == "aft" && body["name"] == "bash"));
+
+    // OpenCode stores truncated output under the launch's private XDG data root.
+    let truncation_dir = host_record.state_dir.join("data/opencode/tool-output");
+    match std::fs::read_dir(&truncation_dir) {
+        Ok(mut files) => assert!(files.next().is_none(), "unexpected truncation file"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => panic!("cannot inspect the private truncation directory: {error}"),
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
