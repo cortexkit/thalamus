@@ -11,6 +11,7 @@ fn entry(ordinal: u64, role: &str, parts: &[(&str, &str)]) -> Transcript {
         mid: format!("m{ordinal}"),
         role: role.into(),
         completed_turn: true,
+        keep_signed: false,
         tag_rendered: false,
         parts: parts
             .iter()

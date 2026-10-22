@@ -19,6 +19,7 @@ fn entry(ordinal: u64) -> Transcript {
         mid: format!("{:x}", ordinal),
         role: "assistant".into(),
         completed_turn: true,
+        keep_signed: false,
         tag_rendered: false,
         parts: vec![
             Part {

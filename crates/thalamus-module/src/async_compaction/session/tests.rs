@@ -81,6 +81,7 @@ fn transcript() -> Vec<Transcript> {
         mid: "m0".into(),
         role: "user".into(),
         completed_turn: true,
+        keep_signed: false,
         tag_rendered: true,
         parts: vec![Part {
             key: "0".into(),

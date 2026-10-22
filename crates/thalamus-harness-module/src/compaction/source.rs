@@ -209,6 +209,7 @@ pub struct Folded {
     pub path: Option<u64>,
     pub reading: Option<u64>,
     pub overflow: Option<u64>,
+    /// The newest user message that starts a new run (`RunFold::starts`).
     pub turn_user: Option<u64>,
 }
 
@@ -224,7 +225,7 @@ impl Folded {
             path: newest(own.path, base.path),
             reading: newest(own.reading.is_some(), base.reading),
             overflow: newest(own.overflow.is_some(), base.overflow),
-            turn_user: newest(own.turn_user, base.turn_user),
+            turn_user: newest(own.run.starts, base.turn_user),
         }
     }
 }

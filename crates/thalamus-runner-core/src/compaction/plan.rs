@@ -20,8 +20,19 @@ pub struct Transcript {
     pub mid: String,
     pub role: String,
     pub parts: Vec<Part>,
-    /// False for any entry whose reasoning belongs to the current user turn.
+    /// False for any entry whose reasoning belongs to the current user turn. A turn
+    /// completes when the next run starts (or, on a host that can tell, when its run has
+    /// settled); a steer, a delivered notice or a tool result continues the running run,
+    /// so none of them completes the turn before it.
     pub completed_turn: bool,
+    /// The provider still needs this completed entry's signed reasoning exactly as it
+    /// was sent: the request carries the entry's tool calls forward (a run that ended
+    /// mid tool call, followed by a new prompt), and the runner does not know the
+    /// provider to accept that reasoning stripped there. The turn has completed, so the
+    /// view can no longer wait: a plan that would keep the message but not this
+    /// reasoning (the view drops it, or its prefix changes and it would be stripped) is
+    /// refused. A plan that replaces the whole message is not affected.
+    pub keep_signed: bool,
     /// Whether the run that wrote this entry rendered tags. Decides whether the
     /// model's text in it is cleaned of tag notation on every exposure, whatever the
     /// current run renders.
@@ -322,6 +333,14 @@ pub fn build(input: PlanInput<'_, impl Harness>) -> PlanOutcome {
                 } else {
                     PlanOutcome::Deferred
                 };
+            }
+            // A view that replaces the whole entry removes its reasoning together with
+            // the tool call and result that needed it: the original entry is not
+            // forwarded at all. If the message stays, its reasoning would go without it,
+            // either dropped by the view or stripped because its prefix changed, and the
+            // provider is not known to accept that. The deferral is over, so refuse.
+            if entry.keep_signed && !index.covered(entry.ordinal) {
+                return PlanOutcome::Refused("provider_constraint");
             }
             if !index.covered(entry.ordinal) && !index.dropped(&entry.mid, &part.key) {
                 stripped.insert((entry.mid.clone(), part.key.clone()));

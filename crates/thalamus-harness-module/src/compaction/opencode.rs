@@ -234,52 +234,203 @@ impl Harness for OpenCode {
 
 /// The engine's view of the stored entries, in ordinal order. `entries` holds each
 /// entry's first-seen host message, and `tag_rendered[i]` whether the run that wrote
-/// entry `i` rendered tags. A turn is complete once a later user message exists or the
-/// last assistant message ended without asking for tools.
+/// entry `i` rendered tags. An entry's turn is complete when a later user message
+/// started a new run ([`RunFold`]), or when the newest message is an assistant message
+/// that ended the run without an error and without asking for tools. A run that ended
+/// in an error or an abort leaves its turn open until the next prompt.
 pub fn transcript(entries: &[(u64, Value)], tag_rendered: &[bool]) -> Vec<Transcript> {
-    // A send delivered with a tool result is a user entry inside a running turn; it
-    // does not complete the turn before it the way a new user message does.
-    let last_user = entries.iter().rposition(|(_, message)| turn_user(message));
+    let mut run = RunFold::default();
+    let mut run_start = None;
+    for (index, (ordinal, message)) in entries.iter().enumerate() {
+        run = run.next(*ordinal, prompt(message), assistant_facts(message));
+        if run.starts {
+            run_start = Some(index);
+        }
+    }
     let settled = entries
         .last()
         .is_some_and(|(_, message)| settles_turn(message));
+    let strips = model_of(entries).is_some_and(|(_, model)| strips_open_tool_reasoning(&model));
     entries
         .iter()
         .enumerate()
         .map(|(index, (ordinal, message))| {
+            let completed = settled || run_start.is_some_and(|start| index < start);
             transcript_entry(
                 *ordinal,
                 message,
-                settled || last_user.is_some_and(|user| index < user),
+                completed,
+                keeps_signed(completed, run.pair == Some(*ordinal), strips),
                 tag_rendered.get(index).copied().unwrap_or(false),
             )
         })
         .collect()
 }
 
-/// A user message that completes the turns before it: any user message except a send
-/// the runner delivered with a tool result.
-fn turn_user(message: &Value) -> bool {
+/// Whether the step's model, named `provider/model` as OpenCode names it (the newest
+/// user message's `providerID` and `modelID`), is known to accept a request whose final
+/// assistant message still carries its tool calls forward with that message's signed
+/// reasoning stripped. The question arises only when a strip would touch reasoning the
+/// running request still continues from: today, the last assistant message of a run
+/// that ended mid tool call, followed by a new prompt. Any other reasoning of a
+/// completed turn is stripped as usual, whatever this answers.
+///
+/// Only exact names are listed. A wrong yes fails the step with a 400, so a model id
+/// that is not listed, or that cannot be placed, gets no, and the view is refused
+/// rather than risking a request the provider rejects.
+///
+/// - Yes for `anthropic/claude-opus-5-5`, `anthropic/claude-sonnet-5-5`,
+///   `anthropic/claude-fable-5-1` and `anthropic/claude-haiku-5-5`. BROCA's live run of
+///   2026-10-22 (`anthropic-thinking-strip-probe --model <id>`, among the examples of
+///   `broca-module-serve` in the BROCA repository) sent each of these models, through
+///   its production transport, a request mid tool loop with every signed thinking block
+///   removed, the last assistant message's included, followed by its tool result. With
+///   adaptive thinking and with budget-style thinking alike, each was accepted and kept
+///   its cached prefix.
+/// - Gemini models: no. Gemini binds a turn's function calls to their thought
+///   signatures, and a call sent without its signature is rejected.
+/// - Every other model, OpenAI's Responses models included: not verified, so no.
+pub fn strips_open_tool_reasoning(model: &str) -> bool {
+    matches!(
+        model,
+        "anthropic/claude-opus-5-5"
+            | "anthropic/claude-sonnet-5-5"
+            | "anthropic/claude-fable-5-1"
+            | "anthropic/claude-haiku-5-5"
+    )
+}
+
+/// Whether a plan that keeps an entry must keep its signed reasoning exactly as sent:
+/// its turn has completed, so a view touching it can no longer wait, yet the request
+/// still carries its tool calls forward (`carries_pair`) and the step's model is not
+/// known to accept that reasoning stripped (`strips`). A view that replaces the whole
+/// entry is unaffected.
+pub fn keeps_signed(completed: bool, carries_pair: bool, strips: bool) -> bool {
+    completed && carries_pair && !strips
+}
+
+/// How the session's runs stand after each stored entry, folded entry by entry. It
+/// follows OpenCode 1.18.35's session loop (`session/prompt.ts`): a prompt sent while a
+/// run is busy is stored at once and joins that run, whose loop re-reads the messages
+/// before every step (`effect/runner.ts:115-122`, `session/prompt.ts:1088-1096`); the
+/// loop exits only after an assistant message that finished without asking for tools
+/// (`session/prompt.ts:1103-1130`) or that ended in an error, an abort included
+/// (`session/processor.ts:694`, `session/prompt.ts:1319`). The next prompt then starts
+/// a new run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RunFold {
+    /// A run is under way after this entry, so a user message next joins it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub open: bool,
+    /// This entry is a user message that starts a new run.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub starts: bool,
+    /// The newest assistant entry, by ordinal, when only user messages follow it and
+    /// OpenCode sends it with a tool call, so the next request carries that call and its
+    /// result forward.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair: Option<u64>,
+}
+
+impl RunFold {
+    /// The state after the entry at `ordinal`: a host user message when `prompt`, an
+    /// assistant message when `assistant` is set, else a delivered send.
+    pub fn next(self, ordinal: u64, prompt: bool, assistant: Option<AssistantFacts>) -> RunFold {
+        if prompt {
+            return RunFold {
+                open: true,
+                starts: !self.open,
+                pair: self.pair,
+            };
+        }
+        match assistant {
+            Some(assistant) => RunFold {
+                open: !assistant.ends_run,
+                starts: false,
+                pair: assistant.sends_tool_call.then_some(ordinal),
+            },
+            // A send delivered with a tool result rides inside the running run.
+            None => RunFold {
+                starts: false,
+                ..self
+            },
+        }
+    }
+}
+
+/// A user message the host stored: any user message except a send the runner
+/// delivered with a tool result. Whether it starts a run depends on the run before it
+/// ([`RunFold`]).
+fn prompt(message: &Value) -> bool {
     message["info"]["role"] == "user" && !delivered_send(message)
 }
 
-/// An assistant message that ended without asking for tools: as the newest entry, it
-/// completes the turn it belongs to.
-fn settles_turn(message: &Value) -> bool {
-    let info = &message["info"];
-    info["role"] == "assistant"
-        && info["error"].is_null()
-        && info["finish"]
-            .as_str()
-            .is_some_and(|finish| !matches!(finish, "tool-calls" | "unknown"))
+/// What an assistant message means for its run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AssistantFacts {
+    /// OpenCode's loop exits after this message: it ended in an error, or finished
+    /// without asking for tools.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ends_run: bool,
+    /// OpenCode sends the message with at least one tool call whose result the request
+    /// supplies.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sends_tool_call: bool,
 }
 
-/// One entry as the engine sees it. `completed_turn` depends on later entries, so the
-/// caller decides it (see [`transcript`]).
+fn assistant_facts(message: &Value) -> Option<AssistantFacts> {
+    let info = &message["info"];
+    (info["role"] == "assistant").then_some(())?;
+    let parts = message["parts"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    // Tool calls the provider ran itself carry their result inside the message.
+    let client_calls = || {
+        parts
+            .iter()
+            .filter(|part| part["type"] == "tool" && part["metadata"]["providerExecuted"] != true)
+    };
+    let errored = !info["error"].is_null();
+    // OpenCode 1.18.35 `toModelMessages` (`session/message-v2.ts:258-266`) leaves out an
+    // assistant message with an error, unless the error is an abort and the message
+    // holds more than step markers and reasoning; every tool call of a message it sends
+    // goes with a result, an interrupted one with an error result
+    // (`session/message-v2.ts:338-373`).
+    let sent = !errored
+        || (info["error"]["name"] == "MessageAbortedError"
+            && parts
+                .iter()
+                .any(|part| part["type"] != "step-start" && part["type"] != "reasoning"));
+    // The loop keeps going while the newest assistant message holds a tool call, even
+    // after a provider reported `stop`, except one that abort cleanup marked
+    // interrupted (`session/prompt.ts:96-99`, `1103-1109`).
+    let asks_tools = client_calls().any(|part| {
+        !(part["state"]["status"] == "error" && part["state"]["metadata"]["interrupted"] == true)
+    });
+    let finished = info["finish"]
+        .as_str()
+        .is_some_and(|finish| !matches!(finish, "tool-calls" | "unknown"));
+    Some(AssistantFacts {
+        ends_run: errored || (finished && !asks_tools),
+        sends_tool_call: sent && client_calls().next().is_some(),
+    })
+}
+
+/// An assistant message that ended without an error and without asking for tools: as
+/// the newest entry, it completes the turn it belongs to.
+fn settles_turn(message: &Value) -> bool {
+    message["info"]["error"].is_null()
+        && assistant_facts(message).is_some_and(|assistant| assistant.ends_run)
+}
+
+/// One entry as the engine sees it. `completed_turn` and `keep_signed` depend on later
+/// entries, so the caller decides them (see [`transcript`]).
 pub fn transcript_entry(
     ordinal: u64,
     message: &Value,
     completed_turn: bool,
+    keep_signed: bool,
     tag_rendered: bool,
 ) -> Transcript {
     Transcript {
@@ -304,6 +455,7 @@ pub fn transcript_entry(
             })
             .collect(),
         completed_turn,
+        keep_signed,
         tag_rendered,
     }
 }
@@ -336,12 +488,21 @@ pub struct MessageFacts {
     /// A provider's context-overflow refusal ([`overflow`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overflow: Option<Overflow>,
-    /// A user message that completes the turns before it ([`transcript`]).
+    /// A user message the host stored ([`transcript`]); whether it starts a run is
+    /// `run.starts`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub turn_user: bool,
+    pub prompt: bool,
+    /// For an assistant message, what it means for its run ([`transcript`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assistant: Option<AssistantFacts>,
     /// As the newest entry, the message completes its own turn ([`transcript`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub settled: bool,
+    /// How the runs stand after this message, given the entries before it. Unlike the
+    /// other fields this depends on the lineage, so [`message_facts`] leaves it at its
+    /// default and the fold that stores the row fills it in with [`RunFold::next`].
+    #[serde(default)]
+    pub run: RunFold,
 }
 
 /// The [`MessageFacts`] of one message.
@@ -356,8 +517,10 @@ pub fn message_facts(message: &Value) -> MessageFacts {
         reading,
         usage: reading.and_then(|_| last_usage(&one)),
         overflow: overflow(message),
-        turn_user: turn_user(message),
+        prompt: prompt(message),
+        assistant: assistant_facts(message),
         settled: settles_turn(message),
+        run: RunFold::default(),
     }
 }
 
@@ -892,6 +1055,10 @@ pub fn render_with<L: RenderLookup>(
 #[cfg(test)]
 #[path = "opencode_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "opencode_turn_tests.rs"]
+mod turn_tests;
 
 /// An id in OpenCode's ascending format, `msg_`/`prt_` plus twelve hex digits of the
 /// creation time and a counter, then random letters: written now, it sorts after every

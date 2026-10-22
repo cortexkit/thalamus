@@ -947,3 +947,68 @@ fn copied_lineage_keeps_its_descriptor_records() {
         );
     }
 }
+
+/// The stored lineage decides which turns have completed, and which completed
+/// reasoning the request still carries forward, from the fact rows alone; after every
+/// append it must answer as the complete-list functions do. The script covers a steer
+/// and a prompt queued while busy (both join the running run), a run that answers in
+/// text, a run aborted mid tool call, and a delivered send.
+#[test]
+fn stored_turns_answer_as_the_complete_list_does() {
+    use crate::runner::compaction_source::StoredLineage;
+    use thalamus_runner_core::compaction::Source;
+    let user = |id: &str, model: &str| serde_json::json!({"info":{"id":id,"role":"user","model":{"providerID":"anthropic","modelID":model}},"parts":[{"type":"text","text":"go"}]});
+    let step = |id: &str, finish: &str| {
+        serde_json::json!({"info":{"id":id,"role":"assistant","finish":finish},"parts":[
+            {"type":"reasoning","text":"t","metadata":{"anthropic":{"signature":"s"}}},
+            {"type":"tool","callID":format!("call_{id}"),"tool":"read","state":{"status":"completed","input":{},"output":"o"}}]})
+    };
+    let aborted = serde_json::json!({"info":{"id":"x","role":"assistant","error":{"name":"MessageAbortedError","data":{"message":"Aborted"}}},"parts":[
+        {"type":"reasoning","text":"t","metadata":{"anthropic":{"signature":"s"}}},
+        {"type":"tool","callID":"call_x","tool":"read","state":{"status":"error","input":{},"error":"Tool execution aborted","metadata":{"interrupted":true}}}]});
+    let answer = serde_json::json!({"info":{"id":"done","role":"assistant","finish":"stop"},"parts":[
+        {"type":"reasoning","text":"t","metadata":{"anthropic":{"signature":"s"}}},{"type":"text","text":"ok"}]});
+    let delivered = serde_json::json!({"info":{"id":"send","role":"user","thalamus_delivery":{"send_id":"s","mode":"tool_result","call_key":"call_b"}},"parts":[{"type":"text","text":"note"}]});
+    let mut script = Vec::new();
+    for model in ["claude-opus-5-5", "claude-opus-4-5"] {
+        script.extend([
+            user(&format!("u-{model}"), model),
+            step(&format!("a-{model}"), "tool-calls"),
+            user(&format!("steer-{model}"), model),
+            step(&format!("b-{model}"), "tool-calls"),
+            delivered.clone(),
+            user(&format!("queued-{model}"), model),
+            answer.clone(),
+            user(&format!("next-{model}"), model),
+            aborted.clone(),
+            user(&format!("after-{model}"), model),
+        ]);
+    }
+    let (_, store) = fixture();
+    let mut entries = Vec::new();
+    for (ordinal, message) in script.into_iter().enumerate() {
+        let mid = format!("{}-{ordinal}", message["info"]["id"].as_str().unwrap());
+        let mut message = message;
+        message["info"]["id"] = serde_json::json!(mid);
+        let raw = message.to_string();
+        store
+            .write("session", |tx| {
+                tx.append_entries("lineage", &[input(&mid, &raw)], SourceCheckpoint::default())
+            })
+            .unwrap();
+        entries.push((ordinal as u64, message));
+        let stored = StoredLineage::open(&store, "session", "lineage").unwrap();
+        let stored = stored.suffix(0).unwrap();
+        let expected = crate::compaction::opencode::transcript(&entries, &[]);
+        let turns = |t: &[thalamus_runner_core::compaction::Transcript]| {
+            t.iter()
+                .map(|e| (e.mid.clone(), e.completed_turn, e.keep_signed))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(turns(&stored), turns(&expected), "after {mid}");
+    }
+    // The script ends with a prompt after a run aborted under an unlisted model, so the
+    // comparison above covered reasoning that must be kept as sent.
+    let last = crate::compaction::opencode::transcript(&entries, &[]);
+    assert!(last.iter().any(|e| e.keep_signed));
+}

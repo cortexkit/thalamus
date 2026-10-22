@@ -56,6 +56,7 @@ fn entry(n: u64) -> Transcript {
         mid: format!("m{n}"),
         role: "user".into(),
         completed_turn: true,
+        keep_signed: false,
         tag_rendered: false,
         parts: vec![Part {
             key: format!("p{n}"),

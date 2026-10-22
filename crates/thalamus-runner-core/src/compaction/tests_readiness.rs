@@ -8,6 +8,7 @@ fn user_text(mid: &str, text: &str) -> Transcript {
         mid: mid.into(),
         role: "user".into(),
         completed_turn: true,
+        keep_signed: false,
         tag_rendered: false,
         parts: vec![Part {
             key: "0".into(),

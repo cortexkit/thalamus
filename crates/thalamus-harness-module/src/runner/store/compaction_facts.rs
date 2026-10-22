@@ -8,7 +8,7 @@
 //! explicit pass over its entries; ordinary appends never take it.
 use super::{entries::*, params, OptionalExtension, Tx};
 use crate::compaction::{
-    opencode::{message_facts, part_shapes, MessageFacts, PartShapes},
+    opencode::{message_facts, part_shapes, MessageFacts, PartShapes, RunFold},
     source::{Folded, LineageFacts},
 };
 
@@ -16,10 +16,14 @@ use crate::compaction::{
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct StoredFacts {
     pub facts: LineageFacts,
-    /// The newest user message that completes the turns before it.
+    /// The newest user message that starts a new run: every entry before it belongs to
+    /// a run that has ended.
     pub turn_user: Option<u64>,
     /// Whether the newest entry completes its own turn.
     pub settled: bool,
+    /// The newest assistant entry when only user messages follow it and the next
+    /// request carries its tool call forward (`RunFold::pair`).
+    pub pair: Option<u64>,
     /// The newest user message with a `model` object, and the newest message with a
     /// working path: what a native marker is attributed to.
     pub marker_user: Option<u64>,
@@ -32,6 +36,23 @@ fn text<T: serde::Serialize>(value: &T) -> rusqlite::Result<String> {
 
 fn parse<T: serde::de::DeserializeOwned>(raw: &str) -> rusqlite::Result<T> {
     serde_json::from_str(raw).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
+}
+
+/// The row of the entry at `ordinal` holding `message`, from the row before it: its
+/// own facts, with how the runs stand after it, and the lineage's folded pointers.
+fn fold(
+    previous: Option<&(Folded, RunFold)>,
+    ordinal: u64,
+    message: &serde_json::Value,
+) -> (Folded, MessageFacts) {
+    let mut own = message_facts(message);
+    own.run =
+        previous
+            .map(|(_, run)| *run)
+            .unwrap_or_default()
+            .next(ordinal, own.prompt, own.assistant);
+    let folded = Folded::next(previous.map(|(folded, _)| folded), ordinal, &own);
+    (folded, own)
 }
 
 impl Tx<'_> {
@@ -116,18 +137,18 @@ impl Tx<'_> {
         let mut previous = match start.checked_sub(1) {
             None => None,
             Some(last) => match self.fact_row(lineage, last)? {
-                Some((folded, _)) => Some(folded),
+                Some((folded, own)) => Some((folded, own.run)),
                 None => {
                     self.rebuild_compaction_facts(lineage, start)?;
-                    self.fact_row(lineage, last)?.map(|(folded, _)| folded)
+                    self.fact_row(lineage, last)?
+                        .map(|(folded, own)| (folded, own.run))
                 }
             },
         };
         for (offset, input) in inputs.iter().enumerate() {
             let ordinal = start + offset as u64;
             let message = parse(input.raw)?;
-            let own = message_facts(&message);
-            let folded = Folded::next(previous.as_ref(), ordinal, &own);
+            let (folded, own) = fold(previous.as_ref(), ordinal, &message);
             self.put_fact(
                 lineage,
                 ordinal,
@@ -136,7 +157,7 @@ impl Tx<'_> {
                 &folded,
                 &own,
             )?;
-            previous = Some(folded);
+            previous = Some((folded, own.run));
         }
         Ok(())
     }
@@ -166,8 +187,7 @@ impl Tx<'_> {
             #[cfg(test)]
             visit(|v| v.rebuild_rows += 1);
             let message = parse(&entry.raw)?;
-            let own = message_facts(&message);
-            let folded = Folded::next(previous.as_ref(), entry.ordinal, &own);
+            let (folded, own) = fold(previous.as_ref(), entry.ordinal, &message);
             self.put_fact(
                 lineage,
                 entry.ordinal,
@@ -176,7 +196,7 @@ impl Tx<'_> {
                 &folded,
                 &own,
             )?;
-            previous = Some(folded);
+            previous = Some((folded, own.run));
         }
         Ok(())
     }
@@ -220,6 +240,7 @@ impl Tx<'_> {
             },
             turn_user: folded.turn_user,
             settled: own.settled,
+            pair: own.run.pair,
             marker_user: folded.marker_user,
             path: folded.path,
         })

@@ -227,15 +227,11 @@ pub fn transcript(sources: &[SourceMessage]) -> Result<Vec<Transcript>, Error> {
         .map(|s| serde_json::from_slice(&s.ingest).map_err(|e| Error(e.to_string())))
         .collect::<Result<_, _>>()?;
     let live = thalamus_core::turn_phase::is_tool_continuation(&values);
-    let user = values
-        .iter()
-        .rposition(|v| {
-            v["role"] == "user"
-                && v["content"]
-                    .as_array()
-                    .is_none_or(|a| a.iter().any(|p| p["type"] != "tool_result"))
-        })
-        .unwrap_or(0);
+    // Inside a tool loop the current turn began at its prompt: the newest user message
+    // that answers no call of the assistant message before it. Text riding with tool
+    // results, a steered reminder or Claude Code's own system reminder, continues the
+    // turn and does not end a deferral.
+    let user = thalamus_core::turn_phase::turn_start(&values).unwrap_or(0);
     sources
         .iter()
         .zip(&values)
@@ -256,6 +252,10 @@ pub fn transcript(sources: &[SourceMessage]) -> Result<Vec<Transcript>, Error> {
                     })
                     .collect(),
                 completed_turn: !live || at < user,
+                // The gateway's signed policies never strip reasoning: they keep it, and
+                // on a binding model the server drops a block whose prefix changed. No
+                // strip needs refusing.
+                keep_signed: false,
                 // Every gateway message was admitted under tag rendering
                 // (`admission::gateway_tag_rendered`).
                 tag_rendered: true,
@@ -439,6 +439,10 @@ pub fn append_guidance(body: &[u8], text: &str) -> Result<Vec<u8>, Error> {
 }
 
 #[cfg(test)]
+#[path = "model_turn_tests.rs"]
+mod turn_tests;
+
+#[cfg(test)]
 mod provider_state_tests {
     use super::*;
 
@@ -461,6 +465,7 @@ mod provider_state_tests {
             role: "assistant".into(),
             parts: vec![],
             completed_turn: true,
+            keep_signed: false,
             tag_rendered: true,
         };
         for field in ["citations", "signature", "phase", "encrypted_content"] {

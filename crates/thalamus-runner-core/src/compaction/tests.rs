@@ -46,6 +46,7 @@ pub(super) fn transcript() -> Vec<Transcript> {
             mid: format!("m{n}"),
             role: "user".into(),
             completed_turn: true,
+            keep_signed: false,
             tag_rendered: false,
             parts: vec![Part {
                 key: format!("p{n}"),
@@ -694,6 +695,51 @@ fn signed_reasoning_strips_completed_defers_live_and_can_refuse() {
     }
 }
 
+/// A deferral ends at the first step of the next run: the turn it waited for has
+/// completed. When the provider still needs that completed entry's signed reasoning as
+/// sent, the view is refused there, never stripped and never deferred again.
+#[test]
+fn deferral_deadline_refuses_reasoning_the_provider_still_needs() {
+    let dir = scratch();
+    let db = open(dir.path());
+    let engine = crate::test_support::engine(db, SESSION).unwrap();
+    let mut transcript = transcript();
+    transcript[2].parts[0].bytes = "signed".into();
+    transcript[2].completed_turn = false;
+    let v = view(
+        1,
+        vec![ViewRange::replace(0, 1, "[]"), ViewRange::keep(1, 3)],
+    );
+    engine
+        .intake(&ViewReady::for_view(&v), &v, "lineage", &transcript, 2)
+        .unwrap();
+    let policy = SignedPolicy::StripCompletedOrDefer;
+    assert_eq!(
+        step(&engine, &transcript, &Host::default(), policy),
+        Boundary::Initial
+    );
+    assert!(notice(&engine)
+        .events
+        .iter()
+        .any(|e| e.token() == "view_deferred:1:signed_reasoning"));
+    transcript[2].completed_turn = true;
+    transcript[2].keep_signed = true;
+    assert_eq!(
+        step(&engine, &transcript, &Host::default(), policy),
+        Boundary::Initial
+    );
+    assert!(notice(&engine)
+        .events
+        .iter()
+        .any(|e| e.token() == "view_refused:1:provider_constraint"));
+    // Refused for good: a later step neither applies nor defers the view.
+    transcript[2].keep_signed = false;
+    assert_eq!(
+        step(&engine, &transcript, &Host::default(), policy),
+        Boundary::Initial
+    );
+}
+
 #[test]
 fn server_binding_keeps_completed_signed_bytes_across_reopen() {
     let dir = scratch();
@@ -1053,6 +1099,7 @@ pub(super) fn replay_plan(
                 })
                 .collect(),
             completed_turn: true,
+            keep_signed: false,
             tag_rendered: false,
         })
         .collect();

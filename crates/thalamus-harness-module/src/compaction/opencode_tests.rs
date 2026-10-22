@@ -68,8 +68,9 @@ fn only_text_and_finished_tool_output_count_and_signed_reasoning_is_recognised()
             ("a1".to_owned(), "2".to_owned())
         ]
     );
-    assert!(transcript[0].completed_turn && transcript[1].completed_turn);
-    assert!(!transcript[2].completed_turn);
+    // `a1` reported `stop` while holding a tool call, so OpenCode's loop runs on and the
+    // user message after it joins that run: no turn has completed yet.
+    assert!(transcript.iter().all(|entry| !entry.completed_turn));
     assert_eq!(
         model_of(&entries()),
         Some(("anthropic".into(), "anthropic/m".into()))

@@ -14399,3 +14399,200 @@ select = "expected"
 expect_red = ["runner::tests::tool_result_sends::a_revert_while_idle_is_read_at_once_with_new_numbers_on_a_new_lineage"]
 timeout_s = 600
 build_timeout_s = 1800
+
+[[control]]
+id = "signed-deadline-refuses-reasoning-the-provider-needs"
+guards = "At a deferral's deadline the turn has completed; reasoning the provider still needs as sent is refused, never stripped."
+file = "crates/thalamus-runner-core/src/compaction/plan.rs"
+old = '''if entry.keep_signed && !index.covered(entry.ordinal) {'''
+new = '''if false && entry.keep_signed && !index.covered(entry.ordinal) { // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-runner-core/src/compaction/tests.rs"
+runner = "cargo"
+package = "thalamus-runner-core"
+target = "--lib"
+select = "expected"
+expect_red = ["compaction::tests::deferral_deadline_refuses_reasoning_the_provider_still_needs"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "opencode-turn-steer-joins-the-running-run"
+guards = "A user message sent while a run is going (a steer, a prompt queued while busy) joins that run and does not complete its turn."
+file = "crates/thalamus-harness-module/src/compaction/opencode.rs"
+old = '''starts: !self.open,'''
+new = '''starts: true, // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-module/src/compaction/opencode_turn_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["compaction::opencode::turn_tests::a_steer_mid_loop_defers_the_view_and_strips_nothing", "compaction::opencode::tests::only_text_and_finished_tool_output_count_and_signed_reasoning_is_recognised"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "opencode-turn-stop-with-a-tool-call-continues"
+guards = "OpenCode's loop runs on after a step that holds a tool call even when the provider reported stop, so such a step does not end its run."
+file = "crates/thalamus-harness-module/src/compaction/opencode.rs"
+old = '''ends_run: errored || (finished && !asks_tools),'''
+new = '''ends_run: errored || finished, // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-module/src/compaction/opencode_turn_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["compaction::opencode::turn_tests::a_steer_mid_loop_defers_the_view_and_strips_nothing", "compaction::opencode::tests::only_text_and_finished_tool_output_count_and_signed_reasoning_is_recognised"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "opencode-turn-delivered-send-starts-no-run"
+guards = "A send delivered inside a tool result rides in the run that carried it and never starts a run, even when stored after that run's later steps."
+file = "crates/thalamus-harness-module/src/compaction/opencode.rs"
+old = '''message["info"]["role"] == "user" && !delivered_send(message)'''
+new = '''message["info"]["role"] == "user" // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-module/src/compaction/opencode_turn_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["compaction::opencode::turn_tests::a_delivered_send_starts_no_run"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "opencode-turn-unsent-step-carries-no-call"
+guards = "A step OpenCode does not send (an error other than an abort) carries no tool call into the next request, so its reasoning strips as usual."
+file = "crates/thalamus-harness-module/src/compaction/opencode.rs"
+old = '''let sent = !errored'''
+new = '''let sent = true || !errored // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-module/src/compaction/opencode_turn_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["compaction::opencode::turn_tests::abort_then_new_prompt_follows_the_models_answer"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "opencode-turn-aborted-call-is-carried-forward"
+guards = "A run aborted mid tool call carries that call into the next run's request; the step's model decides whether its reasoning may strip."
+file = "crates/thalamus-harness-module/src/compaction/opencode.rs"
+old = '''pair: assistant.sends_tool_call.then_some(ordinal),'''
+new = '''pair: None, // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-module/src/compaction/opencode_turn_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["compaction::opencode::turn_tests::abort_then_new_prompt_follows_the_models_answer", "runner::store::entries::tests::stored_turns_answer_as_the_complete_list_does"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "opencode-turn-strip-answer-is-exact-model"
+guards = "Only models a live check measured accept a strip of reasoning the request carries forward; an unlisted Anthropic model gets no."
+file = "crates/thalamus-harness-module/src/compaction/opencode.rs"
+old = '''pub fn strips_open_tool_reasoning(model: &str) -> bool {
+    matches!('''
+new = '''pub fn strips_open_tool_reasoning(model: &str) -> bool {
+    model.starts_with("anthropic/") || matches!( // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-module/src/compaction/opencode_turn_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["compaction::opencode::turn_tests::abort_then_new_prompt_follows_the_models_answer", "compaction::opencode::turn_tests::only_a_measured_model_accepts_a_strip_of_reasoning_carried_forward", "runner::store::entries::tests::stored_turns_answer_as_the_complete_list_does"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "opencode-turn-fact-rows-fold-the-run"
+guards = "Each stored fact row folds how the runs stand from the row before it, so the stored lineage decides turns as the complete list does."
+file = "crates/thalamus-harness-module/src/runner/store/compaction_facts.rs"
+old = '''.map(|(_, run)| *run)'''
+new = '''.map(|_| RunFold::default()) // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-module/src/runner/store/entries/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::store::entries::tests::stored_turns_answer_as_the_complete_list_does"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "opencode-turn-stored-lineage-keeps-carried-reasoning"
+guards = "The stored lineage marks the reasoning a request carries forward exactly as the complete list does."
+file = "crates/thalamus-harness-module/src/runner/compaction_source.rs"
+old = '''self.facts.pair == Some(ordinal),'''
+new = '''false, // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-module/src/runner/store/entries/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::store::entries::tests::stored_turns_answer_as_the_complete_list_does"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "gateway-turn-start-skips-tool-result-carriers"
+guards = "A user message answering the previous assistant's calls continues the turn whatever text rides with the results."
+file = "crates/thalamus-core/src/turn_phase.rs"
+old = '''Some("user") if !open.as_ref().is_some_and(|calls| answers(message, calls)) => {'''
+new = '''Some("user") => { // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-core/src/turn_phase.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["turn_phase::tests::turn_start_skips_results_carrying_text"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "gateway-turn-reminder-text-defers-the-view"
+guards = "On the gateway, reminder text riding with tool results does not end the turn, so a view touching its thinking waits."
+file = "crates/thalamus-module/src/async_compaction/model.rs"
+old = '''let user = thalamus_core::turn_phase::turn_start(&values).unwrap_or(0);'''
+new = '''let user = values.len().saturating_sub(1); // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-module/src/async_compaction/model_turn_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["async_compaction::model::turn_tests::text_riding_with_tool_results_does_not_end_the_turn", "async_compaction::model::turn_tests::an_interrupt_followed_by_a_prompt_reads_as_the_same_turn"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "gateway-turn-ceiling-applies-inside-a-loop"
+guards = "At the context ceiling a gateway view applies inside the running tool loop, as before."
+file = "crates/thalamus-runner-core/src/compaction/plan.rs"
+old = '''if !entry.completed_turn && !at_ceiling {'''
+new = '''if !entry.completed_turn { // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-module/src/async_compaction/model_turn_tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["async_compaction::model::turn_tests::the_ceiling_applies_the_view_inside_a_tool_loop"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "signed-deadline-allows-a-view-covering-the-entry"
+guards = "A view that replaces the whole entry whose reasoning the request carries forward applies; only a view that keeps the message without its reasoning is refused."
+file = "crates/thalamus-runner-core/src/compaction/plan.rs"
+old = '''if entry.keep_signed && !index.covered(entry.ordinal) {'''
+new = '''if entry.keep_signed { // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-module/src/compaction/opencode_turn_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["compaction::opencode::turn_tests::a_view_covering_the_carried_step_applies_where_a_strip_is_refused"]
+timeout_s = 600
+build_timeout_s = 1800

@@ -69,8 +69,27 @@ impl<'r> StoredLineage<'r> {
         })
     }
 
+    /// Whether the turn of the entry at `ordinal` has completed: a later user message
+    /// started a new run, or the newest entry is an assistant message that ended its run
+    /// without an error and without asking for tools (see [`opencode::transcript`]).
     fn completed_turn(&self, ordinal: u64) -> bool {
         self.facts.settled || self.facts.turn_user.is_some_and(|user| ordinal < user)
+    }
+
+    /// Whether a plan that keeps the entry at `ordinal` must keep its signed reasoning
+    /// as sent (see [`opencode::keeps_signed`]).
+    fn keep_signed(&self, ordinal: u64) -> bool {
+        let strips = self
+            .facts
+            .facts
+            .model
+            .as_ref()
+            .is_some_and(|(_, model)| opencode::strips_open_tool_reasoning(model));
+        opencode::keeps_signed(
+            self.completed_turn(ordinal),
+            self.facts.pair == Some(ordinal),
+            strips,
+        )
     }
 
     fn transcript(&self, ordinal: u64, message: &Value) -> Transcript {
@@ -81,7 +100,13 @@ impl<'r> StoredLineage<'r> {
             .get(&ordinal)
             .copied()
             .unwrap_or(false);
-        opencode::transcript_entry(ordinal, message, self.completed_turn(ordinal), tag_rendered)
+        opencode::transcript_entry(
+            ordinal,
+            message,
+            self.completed_turn(ordinal),
+            self.keep_signed(ordinal),
+            tag_rendered,
+        )
     }
 
     /// Check a stored body the way every compaction reader does, and remember whether
