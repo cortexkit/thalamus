@@ -79,6 +79,51 @@ timeout_s = 120
 build_timeout_s = 600
 
 [[control]]
+id = "opencode-interrupt-grant-refusal-names-delivery"
+guards = "A plan-named sender missing the interrupt grant is refused invalid_params naming delivery, not scope_owner_mismatch, before any effect."
+file = "crates/thalamus-harness-module/src/runner/delivery.rs"
+old = ".map(Refusal::invalid)"
+new = ".map(|_| Refusal::not_owner(Some(&session.owner))) /* NON-VACUITY BREAK: hide the denied grant as an unnamed caller */"
+test_file = "crates/thalamus-harness-module/src/runner/tests_030.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::upgrade::named_sender_without_interrupt_grant_is_refused_before_any_work"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "opencode-head-history-version-follows-resync"
+guards = "A resync that rewrites visible OpenCode history must advance the head's history version."
+file = "crates/thalamus-harness-module/src/runner/read.rs"
+old = ".with_history_version(session.history_version)"
+new = ".with_history_version(0) /* NON-VACUITY BREAK: hide history rewrites */"
+test_file = "crates/thalamus-harness-module/src/runner/tests_compaction.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::compaction_tests::history_version_rises_on_resync_not_appends"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "cc-head-history-version-follows-forks"
+guards = "A gateway head must advance its history version on a rewrite, not answer with a fixed version."
+file = "crates/thalamus-module/src/runner_read/store.rs"
+old = ".with_history_version(snapshot.history_version)"
+new = ".with_history_version(0) /* NON-VACUITY BREAK: hide history rewrites */"
+test_file = "crates/thalamus-module/src/runner_read/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["runner_read::tests::history_version_rises_at_a_fork_but_not_an_append_or_readmission"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
 id = "cc-async-held-notice-filter-keeps-post-hold-sequences"
 guards = "The stale-delivery filter may discard only notices recorded before hold; a later sequence must fail the escape check even at the initial ordinal."
 file = "probes/cc_step_replay/tests/async_bus.rs"
@@ -7746,9 +7791,10 @@ build_timeout_s = 1800
 [[control]]
 id = "llm-runner030-unnamed-sender-refused"
 guards = "Only attested owners or plan-named senders can deliver prompts."
-file = "crates/thalamus-harness-module/src/runner/delivery.rs"
-old = 'Some(""),'
-new = 'Some(&caller), /* NON-VACUITY BREAK */'
+edits = [
+  { file = "crates/thalamus-harness-module/src/runner/compaction.rs", old = '.any(|sender| &sender.module == module)', new = '.any(|_| true) /* NON-VACUITY BREAK: bypass the outer sender check */' },
+  { file = "crates/thalamus-harness-module/src/runner/delivery.rs", old = 'order::admit(&caller, Some(""), &plan_senders, &list.modes)', new = 'order::admit(&caller, Some(&caller), &plan_senders, &list.modes) /* NON-VACUITY BREAK: bypass delivery admission too */' },
+]
 test_file = "crates/thalamus-harness-module/src/runner/tests_030.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
@@ -7762,8 +7808,8 @@ build_timeout_s = 1800
 id = "llm-runner030-idle-start-grant-required"
 guards = "Named senders without an idle_start grant cannot start turns."
 file = "crates/thalamus-harness-module/src/runner/delivery.rs"
-old = 'modes.as_deref().unwrap_or_default(),'
-new = '&[], /* NON-VACUITY BREAK */'
+old = 'order::admit(&caller, Some(""), &plan_senders, &list.modes)'
+new = 'order::admit(&caller, Some(""), &plan_senders, &[]) /* NON-VACUITY BREAK */'
 test_file = "crates/thalamus-harness-module/src/runner/tests_030.rs"
 runner = "cargo"
 package = "thalamus-harness-module"

@@ -79,9 +79,7 @@ fn session_ref_matches_the_published_runner_contract() {
 fn setup_identity_mismatch_is_terminal_and_typed() {
     let answer: SetupAnswer = serde_json::from_value(serde_json::json!({"answer":"refuse","request_id":"setup-identity","code":"setup_identity_mismatch","reason":"route does not match Setup"})).unwrap();
     assert_eq!(answer.retryable(), Some(false));
-    let SetupAnswer::Refuse { code, .. } = answer else {
-        panic!("expected a Setup refusal");
-    };
+    let code = answer.refuse_code().expect("expected a Setup refusal");
     assert!(matches!(
         &code,
         super::contract::errors::RefuseCode::SetupIdentityMismatch
@@ -193,6 +191,7 @@ fn the_largest_well_formed_notice_fits_the_header_bound() {
         max,
         "m".repeat(256),
     )
+    .with_first_ordinal(max)
     .with_window(max)
     .with_last_usage(LastUsage::new(max, max, max, max))
     .with_applied_view_version(max)
@@ -205,8 +204,8 @@ fn the_largest_well_formed_notice_fits_the_header_bound() {
     // 256, and the rest at their widest encodings.
     let names: usize = notice::headers::NOTICE.iter().map(|n| n.len()).sum();
     let descent = 256 + 1 + 20 + 1 + 64;
-    let widest = names + 1024 + 4 * 20 + 3 + 256 + 32 + 64 + 5 * 20 + 256 + descent;
-    assert_eq!(widest, 2280);
+    let widest = names + 1024 + 4 * 20 + 3 + 256 + 32 + 64 + 6 * 20 + 256 + descent;
+    assert_eq!(widest, 2313);
     assert!(widest <= notice::MAX_NOTICE_HEADER_BYTES);
     assert!(notice::header_bytes(&encoded) <= widest);
 }
@@ -313,6 +312,28 @@ fn views_refused_by_name() {
         let name = name(case);
         let view: CompactionView = serde_json::from_value(case["view"].clone())
             .unwrap_or_else(|e| panic!("{name}: does not decode: {e}"));
+        if view.ranges_start().is_some_and(|first| first > 0) {
+            // Nonzero starts are well formed for cut lineages. A view starting
+            // there still cannot be applied to a lineage that starts at zero.
+            assert_eq!(view.check(), Ok(()), "{name}");
+            let disposition = dispose_fetched(
+                &view,
+                &ViewReady::for_view(&view),
+                None,
+                &view.lineage_id,
+                0,
+                |ordinal| {
+                    Some(TranscriptMessage::new(
+                        ordinal,
+                        &view.covers_through.mid,
+                        Vec::new(),
+                        Value::Null,
+                    ))
+                },
+            );
+            assert_eq!(disposition.name(), "refused:ranges_start", "{name}");
+            continue;
+        }
         let problem = view.check().expect_err(name);
         assert_eq!(problem.name(), case["problem"].as_str().unwrap(), "{name}");
     }
@@ -353,6 +374,7 @@ fn check_dispositions(outcomes: &[&str]) -> usize {
             &ready,
             case["current_version"].as_u64(),
             case["lineage_id"].as_str().unwrap(),
+            case["first_ordinal"].as_u64().unwrap_or(0),
             |ordinal| held.iter().find(|m| m.ordinal == ordinal).cloned(),
         );
         assert_eq!(disposition.name(), outcome, "{name}");
@@ -465,6 +487,14 @@ fn ride_vectors() {
     );
     for case in fixtures::cases(ride, "requests_refused") {
         let request: RideRequest = serde_json::from_value(case["params"].clone()).unwrap();
+        if request.deadline_ms > super::contract::ride::MAX_REWRITE_RIDE_DEADLINE_MS
+            && request.deadline_ms <= super::contract::ride::MAX_RIDE_WAIT_MS
+        {
+            // These older fixtures predate provider-negotiated waits. The wire
+            // accepts longer rides now; the runner still enforces its own limit.
+            assert_eq!(request.check(), Ok(()), "{}", name(case));
+            continue;
+        }
         assert_eq!(
             request.check().expect_err(name(case)).name(),
             case["problem"].as_str().unwrap()
@@ -474,7 +504,7 @@ fn ride_vectors() {
         .iter()
         .map(|case| fixtures::round_trip::<RideAnswer>(name(case), &case["answer"]))
         .collect();
-    assert!(matches!(&answers[0], RideAnswer::View { view } if view.check().is_ok()));
+    assert!(matches!(&answers[0], RideAnswer::View { view, .. } if view.check().is_ok()));
     assert_eq!(answers[1], RideAnswer::nothing());
     for case in fixtures::cases(ride, "undecodable_answers") {
         fixtures::refused::<RideAnswer>(name(case), &case["answer"]);
@@ -487,13 +517,11 @@ fn ceiling_vectors() {
     let ceiling = &file["ceiling"];
     let answer =
         fixtures::round_trip::<SetupAnswer>("setup with ceiling", &ceiling["setup_answer"]);
-    match answer {
-        SetupAnswer::Ready { ceiling, .. } => assert_eq!(
-            ceiling,
-            Some(CeilingPolicy::new(0.9, 30000).with_on_overflow())
-        ),
-        other => panic!("expected ready, got {other:?}"),
-    }
+    assert!(answer.is_ready());
+    assert_eq!(
+        answer.ceiling(),
+        Some(&CeilingPolicy::new(0.9, 30000).with_on_overflow())
+    );
     for case in fixtures::cases(ceiling, "policies") {
         let policy = fixtures::round_trip::<CeilingPolicy>(name(case), &case["policy"]);
         assert_eq!(policy.check(), Ok(()), "{}", name(case));
@@ -547,8 +575,8 @@ fn ceiling_absent_keeps_existing_setup_bytes() {
     let setup = fixtures::load("setup.json");
     for case in fixtures::cases(&setup, "answers") {
         let answer: SetupAnswer = serde_json::from_value(case["answer"].clone()).unwrap();
-        if let SetupAnswer::Ready { ceiling, .. } = answer {
-            assert_eq!(ceiling, None, "{}", name(case));
+        if answer.is_ready() {
+            assert_eq!(answer.ceiling(), None, "{}", name(case));
         }
     }
 }

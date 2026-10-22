@@ -140,12 +140,23 @@ impl Tx<'_> {
             .transpose()
     }
     pub fn put_session<T: Serialize>(&self, record: &T, now: u64) -> rusqlite::Result<()> {
-        let next = serde_json::to_value(record)
+        let mut next = serde_json::to_value(record)
             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
         if next["expired_at"].is_null() {
             thalamus_runner_core::retention::activate(self.tx, self.session_ref)?;
         }
         let old = self.session::<Value>()?.unwrap_or(Value::Null);
+        if next["lineage"].is_string() {
+            let previous = old["history_version"].as_u64().unwrap_or(0);
+            let rewritten = old["lineage"].is_string() && old["lineage"] != next["lineage"];
+            // Today lineage changes mean a visible-history rewrite. When cuts
+            // begin lineages, they must preserve this version instead. Derive it
+            // from the stored record so a stale caller cannot rewind the counter.
+            let version = previous
+                .checked_add(u64::from(rewritten))
+                .ok_or(rusqlite::Error::InvalidQuery)?;
+            next["history_version"] = version.into();
+        }
         if let Some(lineage) = next["lineage"]
             .as_str()
             .filter(|_| next["expired_at"].is_null())
@@ -156,7 +167,7 @@ impl Tx<'_> {
             )?;
         }
         if let Some(handle) = self.high_water {
-            let count = ["lineage_no", "lineage_generation"]
+            let count = ["lineage_no", "lineage_generation", "history_version"]
                 .into_iter()
                 .map(|field| {
                     next[field]
@@ -172,7 +183,7 @@ impl Tx<'_> {
         self.tx.execute(
             "INSERT INTO harness_runner_session(session_ref,record,updated_at) VALUES (?1,?2,?3)
              ON CONFLICT(session_ref) DO UPDATE SET record=excluded.record, updated_at=excluded.updated_at",
-            params![self.session_ref, encode(record)?, now as i64],
+            params![self.session_ref, encode(&next)?, now as i64],
         )?;
         Ok(())
     }

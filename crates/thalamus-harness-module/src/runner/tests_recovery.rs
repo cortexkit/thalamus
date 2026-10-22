@@ -261,12 +261,18 @@ async fn undispatched_call_is_dropped_from_reads_and_every_later_model_view() {
     f.host.push_raw(&raw);
     let before = f.call(&owner(), "session.read", json!({})).await.unwrap();
     assert!(before.to_string().contains("never_dispatched"));
+    let before_head = f.call(&owner(), "session.head", json!({})).await.unwrap();
     forget_hosts(&f.host);
     f.restart();
     f.runner.set_compaction(compaction.clone());
     f.runner.recover().await.unwrap();
     let page = f.call(&owner(), "session.read", json!({})).await.unwrap();
     assert_ne!(page["lineage_id"], before["lineage_id"]);
+    let after_head = f.call(&owner(), "session.head", json!({})).await.unwrap();
+    assert!(
+        after_head["history_version"].as_u64().unwrap()
+            > before_head["history_version"].as_u64().unwrap()
+    );
     assert!(!page.to_string().contains("never_dispatched"));
     let result = f
         .call(&owner(), "run.result", json!({"run_id":first["run_id"]}))

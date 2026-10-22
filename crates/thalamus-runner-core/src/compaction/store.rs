@@ -583,7 +583,7 @@ impl Engine {
         let outcome = checked(
             source,
             |source, n| Ok(source.entry_at(n)?.map(|e| e.contract_message())),
-            |message_at| dispose_fetched(view, ready, current, lineage, message_at),
+            |message_at| dispose_fetched(view, ready, current, lineage, 0, message_at),
         )?;
         let stage = outcome == ViewDisposition::Apply
             && scalar.pending.is_none_or(|v| v < view.view_version);

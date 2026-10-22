@@ -14,6 +14,7 @@ const PAGE_ENVELOPE_ROOM: usize = 64 * 1024;
 pub(super) struct Snapshot {
     pub(super) lineage: String,
     pub(super) last: Option<u64>,
+    history_version: u64,
     updated_at_ms: Option<u64>,
 }
 
@@ -84,6 +85,10 @@ fn snapshot(conn: &Connection, binding: &Binding) -> rusqlite::Result<Option<Sna
     Ok(Some(Snapshot {
         lineage,
         last,
+        // The head stores the fork generation; an external high-water floor makes
+        // recovery advance beyond generations already allocated. Today a gateway
+        // lineage changes only when visible history is rewritten, not at a cut.
+        history_version: head.fork,
         updated_at_ms,
     }))
 }
@@ -109,7 +114,8 @@ impl RunnerRead {
         let updated_at = snapshot
             .updated_at_ms
             .ok_or_else(|| Refusal::new(errors::TRANSIENT))?;
-        let mut head = read::HeadMeta::new(snapshot.lineage, updated_at);
+        let mut head = read::HeadMeta::new(snapshot.lineage, 0, updated_at)
+            .with_history_version(snapshot.history_version);
         head.last_ordinal = snapshot.last;
         Ok(head)
     }

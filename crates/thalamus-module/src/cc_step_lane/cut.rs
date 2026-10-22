@@ -174,8 +174,8 @@ async fn try_cut(
             .collect(),
         prefix: layout.prefix,
         profile: async_compaction::SERIALIZER_PROFILE.into(),
-        profile_generation: "llm-runner@0.3.0/anthropic-messages".into(),
-        provider_generation: format!("{}:compaction-provider@0.3.1", lane.module_id),
+        profile_generation: "llm-runner@0.5.2/anthropic-messages".into(),
+        provider_generation: format!("{}:compaction-provider@0.5.1", lane.module_id),
     };
     let mut fresh = false;
     if runtime.session.pending_version().is_some() {
@@ -197,17 +197,12 @@ async fn try_cut(
     }
     report_unavailable_marker(&runtime)?;
     notice.send()?;
-    let policy_wait = match runtime
+    let policy_wait = runtime
         .session
         .recorded_setup()
         .map_err(|e| e.to_string())?
-    {
-        Some(contract::setup::SetupAnswer::Ready {
-            ceiling: Some(policy),
-            ..
-        }) => policy.wait_ms,
-        _ => 300000,
-    };
+        .and_then(|answer| answer.ceiling().map(|policy| policy.wait_ms))
+        .unwrap_or(300000);
     let deadline = hook_deadline
         .min(tokio::time::Instant::now() + std::time::Duration::from_millis(policy_wait));
     let wait = deadline
@@ -227,7 +222,7 @@ async fn try_cut(
         _ = tokio::time::sleep_until(deadline) => None,
     };
     let unavailable = matches!(response, Some(Err(_)));
-    if let Some(Ok(contract::ride::RideAnswer::View { view })) = response {
+    if let Some(Ok(contract::ride::RideAnswer::View { view, .. })) = response {
         runtime
             .session
             .intake(

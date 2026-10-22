@@ -303,6 +303,7 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
                     .calls
                     .push(cortexkit_role_llm_runner_conformance::CompactionCall {
                         request_id: request_id.clone(),
+                        lineage_id: setup["lineage_id"].as_str().map(str::to_owned),
                         setup_identity:
                             cortexkit_role_llm_runner_conformance::CompactionSetupIdentity {
                                 harness: setup["harness"].as_str().unwrap_or_default().into(),

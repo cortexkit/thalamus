@@ -176,7 +176,7 @@ impl Machine {
             return None;
         }
         match outcome {
-            Some(Ok(RideAnswer::View { view })) => Some(view),
+            Some(Ok(RideAnswer::View { view, .. })) => Some(*view),
             _ => None,
         }
     }

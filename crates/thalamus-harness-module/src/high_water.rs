@@ -65,23 +65,27 @@ fn repair(tx: &Transaction<'_>, scrub: &Scrub) -> rusqlite::Result<()> {
     let mut highest = 0;
     if exists(tx, "harness_runner_session")? {
         // The restore check needs only each session's lineage counters, so it reads just those
-        // two fields. It never loads a transcript, even from an old development record that
+        // fields. It never loads a transcript, even from an old development record that
         // still carries one.
-        let mut q = tx.prepare("SELECT session_ref,json_extract(record,'$.lineage_no'),json_extract(record,'$.lineage_generation') FROM harness_runner_session")?;
+        let mut q = tx.prepare("SELECT session_ref,json_extract(record,'$.lineage_no'),json_extract(record,'$.lineage_generation'),json_extract(record,'$.history_version') FROM harness_runner_session")?;
         let rows = q
             .query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, Option<u64>>(1)?.unwrap_or(0),
                     r.get::<_, Option<u64>>(2)?.unwrap_or(0),
+                    r.get::<_, Option<u64>>(3)?.unwrap_or(0),
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        for (session, lineage_no, lineage_generation) in rows {
-            highest = highest.max(lineage_no).max(lineage_generation);
+        for (session, lineage_no, lineage_generation, history_version) in rows {
+            highest = highest
+                .max(lineage_no)
+                .max(lineage_generation)
+                .max(history_version);
             tx.execute(
-                "UPDATE harness_runner_session SET record=json_set(record,'$.lineage_no',?2,'$.lineage_generation',?3) WHERE session_ref=?1",
-                params![session, scrub.raise(LINEAGES.name).apply(lineage_no),scrub.raise(LINEAGES.name).apply(lineage_generation)],
+                "UPDATE harness_runner_session SET record=json_set(record,'$.lineage_no',?2,'$.lineage_generation',?3,'$.history_version',?4) WHERE session_ref=?1",
+                params![session, scrub.raise(LINEAGES.name).apply(lineage_no),scrub.raise(LINEAGES.name).apply(lineage_generation),scrub.raise(LINEAGES.name).apply(history_version)],
             )?;
             scrub.mark_affected(tx, runner::OWNER, &session)?;
             // A retired session has no event log left to tell, and its retention fence

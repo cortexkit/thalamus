@@ -672,6 +672,36 @@ fn admission_notice_digest_matches_the_read_entry_message_only() {
 }
 
 #[test]
+fn history_version_rises_at_a_fork_but_not_an_append_or_readmission() {
+    let mut fixture = Fixture::new();
+    fixture.admit("retained");
+    let first = fixture.call(ops::SESSION_HEAD, json!({})).unwrap();
+    fixture.admit("appended");
+    let appended = fixture.call(ops::SESSION_HEAD, json!({})).unwrap();
+    assert_eq!(appended["history_version"], first["history_version"]);
+    assert_eq!(appended["first_ordinal"], 0);
+    fixture.scope = fixture
+        .ledger
+        .fork(&fixture.scope, "session", None)
+        .unwrap();
+    let source = fixture.admit("retained");
+    let forked = fixture.call(ops::SESSION_HEAD, json!({})).unwrap();
+    assert!(
+        forked["history_version"].as_u64().unwrap() > first["history_version"].as_u64().unwrap()
+    );
+    fixture
+        .ledger
+        .with_actor(&fixture.scope, |actor| {
+            actor.admit(source)?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(fixture.call(ops::SESSION_HEAD, json!({})).unwrap(), forked);
+    let head: read::HeadMeta = serde_json::from_value(forked).unwrap();
+    assert!(head.lineage_consistent());
+}
+
+#[test]
 fn forks_refuse_old_lineage_and_never_read_unadmitted_parent_messages() {
     let mut fixture = Fixture::new();
     let retained = fixture.admit("retained");
@@ -1208,6 +1238,67 @@ fn symlinked_project_root_names_one_session_for_admission_and_provider_reads() {
         session_ref(&admitted_root, "linked-session", None),
         session_ref(bind_root.to_str().unwrap(), "linked-session", None)
     );
+}
+
+#[test]
+fn gateway_interrupts_are_unsupported_even_with_a_sender_grant_and_write_nothing() {
+    use cortexkit_role_llm_runner::delivery_order::PlanSender;
+    assert!(!describe().declares("interrupt"));
+    for granted in [false, true] {
+        let fixture = Fixture::new();
+        fixture.admit("unchanged history");
+        let sender = PlanSender::new(PROVIDER);
+        let sender = if granted {
+            sender.with_interrupt()
+        } else {
+            sender
+        };
+        let described =
+            json!({"reminder_templates":{"sender":sender,"ttl_ms":60000,"templates":[]}});
+        let frozen = crate::reminders::templates_from_describe(&described)
+            .unwrap()
+            .unwrap();
+        fixture
+            .runner
+            .reminders
+            .freeze(&session_ref("/project", "session", None), &frozen)
+            .unwrap();
+        let before = fixture.page(json!({}));
+        let params = json!({"send_id":"interrupt","prompt":"stop","delivery":"interrupt"});
+        let refused = fixture.call(ops::SESSION_SEND, params.clone()).unwrap_err();
+        assert_eq!(refused.code, errors::DELIVERY_UNSUPPORTED);
+        assert_eq!(refused.detail.unwrap()["delivery"], "interrupt");
+        let stranger = binding(
+            "session",
+            Some(Principal::Reserved {
+                module_id: "unnamed".into(),
+            }),
+        );
+        let refused = fixture
+            .runner
+            .dispatch(
+                &stranger,
+                &serde_json::to_vec(&json!({"method":ops::SESSION_SEND,"params":params})).unwrap(),
+            )
+            .unwrap_err();
+        assert_eq!(refused.code, errors::SCOPE_OWNER_MISMATCH);
+        assert_eq!(fixture.page(json!({})), before);
+        let count: u64 = fixture
+            .runner
+            .store
+            .with_read(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM cc_reminder_send", [], |r| r.get(0))
+            })
+            .unwrap();
+        assert_eq!(count, 0);
+        assert!(fixture
+            .runner
+            .reminders
+            .ledger()
+            .take("session", None, Some(thalamus_core::SendDelivery::Steer))
+            .unwrap()
+            .is_empty());
+    }
 }
 
 #[test]

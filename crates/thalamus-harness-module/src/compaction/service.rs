@@ -13,7 +13,7 @@ use super::{
         message::CompactionMessage,
         notice::{LastUsage, ViewReady},
         ride::{Overflow as RideOverflow, RideAnswer, RideCause, RideRequest},
-        setup::{SetupAnswer, SetupRequest},
+        setup::SetupRequest,
         view::CompactionView,
     },
     opencode::{self, OpenCode, Overflow, WrittenMarker},
@@ -656,19 +656,24 @@ impl Compaction {
             request = request.with_newest(newest);
         }
         match client.setup(&request, SETUP_BUDGET).await {
-            Ok(SetupAnswer::Ready {
-                initial, ceiling, ..
-            }) => Ok(Setup { initial, ceiling }),
-            Ok(SetupAnswer::Refuse {
-                code,
-                reason,
-                provider_code,
-                ..
-            }) => Err(SetupFailure {
-                code: code.as_str().to_owned(),
-                reason,
-                provider_code,
-            }),
+            Ok(answer) => {
+                if let Some(initial) = answer.initial() {
+                    Ok(Setup {
+                        initial: initial.clone(),
+                        ceiling: answer.ceiling().cloned(),
+                    })
+                } else if let Some(code) = answer.refuse_code() {
+                    Err(SetupFailure {
+                        code: code.as_str().to_owned(),
+                        reason: answer.refuse_reason().unwrap_or_default().to_owned(),
+                        provider_code: answer.provider_code().map(str::to_owned),
+                    })
+                } else {
+                    Err(unavailable(
+                        "compaction.setup returned an unknown answer".into(),
+                    ))
+                }
+            }
             Err(error) => Err(unavailable(format!("compaction.setup failed: {error:?}"))),
         }
     }

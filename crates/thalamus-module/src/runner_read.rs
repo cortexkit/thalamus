@@ -208,6 +208,22 @@ impl RunnerRead {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_head(&self, project_root: &str, session: &str) -> read::HeadMeta {
+        let binding = Binding {
+            identity: BindIdentity::new(project_root, RUNNER_BIND_HARNESS, session),
+            principal: Some(Principal::Reserved {
+                module_id: PROVIDER.into(),
+            }),
+        };
+        serde_json::from_slice(
+            &self
+                .dispatch(&binding, br#"{"method":"session.head","params":{}}"#)
+                .unwrap(),
+        )
+        .unwrap()
+    }
+
     fn dispatch(&self, binding: &Binding, body: &[u8]) -> Result<Vec<u8>, Refusal> {
         binding.authorize()?;
         let request: Value =

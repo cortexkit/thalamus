@@ -737,7 +737,8 @@ impl Runner {
         let Some(session) = self.readable_snapshot(&session_ref)? else {
             return Ok(serde_json::to_value(HeadMeta::no_lineage()).expect("head is JSON"));
         };
-        let mut meta = HeadMeta::new(&session.lineage, session.last_activity);
+        let mut meta = HeadMeta::new(&session.lineage, 0, session.last_activity)
+            .with_history_version(session.history_version);
         let count = self
             .store
             .read(&session_ref, |tx| tx.entry_catalog(&session.lineage))?

@@ -1131,6 +1131,39 @@ async fn runner_detects_its_own_lost_tags_and_moves_lineage() {
 }
 
 #[tokio::test]
+async fn history_version_rises_on_resync_not_appends() {
+    let mut h = hosted();
+    h.admit().await;
+    let before = h.f.call(&owner(), "session.head", json!({})).await.unwrap();
+    h.f.call(&owner(), "session.send", send("append", "second"))
+        .await
+        .unwrap();
+    h.f.host.answer(&h.f.host.only(), "appended reply", None);
+    let appended = h.f.call(&owner(), "session.head", json!({})).await.unwrap();
+    assert_eq!(appended["history_version"], before["history_version"]);
+    {
+        let mut hosts = h.f.host.sessions.lock().unwrap();
+        let s = hosts.values_mut().next().unwrap();
+        let mut row: Value = serde_json::from_str(&s.rows[1]).unwrap();
+        row["parts"][0]["text"] = json!("rewritten reply");
+        s.rows[1] = row.to_string();
+    }
+    let rewritten = h.f.call(&owner(), "session.head", json!({})).await.unwrap();
+    assert!(
+        rewritten["history_version"].as_u64().unwrap()
+            > appended["history_version"].as_u64().unwrap()
+    );
+    let checked: cortexkit_role_llm_runner::read::HeadMeta =
+        serde_json::from_value(rewritten.clone()).unwrap();
+    assert!(checked.lineage_consistent());
+    h.restart();
+    assert_eq!(
+        h.f.call(&owner(), "session.head", json!({})).await.unwrap()["history_version"],
+        rewritten["history_version"]
+    );
+}
+
+#[tokio::test]
 async fn host_edit_recomputes_numbers_on_a_new_lineage_and_announces_descent() {
     let h = hosted();
     h.admit().await;
@@ -1487,6 +1520,13 @@ async fn sidecar_restore_renumbers_above_the_bound_and_advances_every_counter_an
                 Ok(s.lineage_generation)
             })
             .unwrap();
+    let mut rewritten = h.f.runner.session(&reference).unwrap().unwrap();
+    h.f.runner
+        .renumber_lineage(&reference, &mut rewritten)
+        .unwrap();
+    let lost_head = h.f.call(&owner(), "session.head", json!({})).await.unwrap();
+    let lost_history_version = lost_head["history_version"].as_u64().unwrap();
+    assert!(lost_history_version > 0);
     checkpoints
         .save_adapter_checkpoint("opencode", &adapter_session, &json!({"sequence":11}))
         .unwrap();
@@ -1527,6 +1567,11 @@ async fn sidecar_restore_renumbers_above_the_bound_and_advances_every_counter_an
     let notice_count = h.bus.notices.lock().unwrap().len();
     h.f.runner = runner;
     let after = h.read().await;
+    let restored_head = h.f.call(&owner(), "session.head", json!({})).await.unwrap();
+    assert!(
+        restored_head["history_version"].as_u64().unwrap() > lost_history_version,
+        "restored head reused a history version already served"
+    );
     assert!(
         h.bus
             .notices

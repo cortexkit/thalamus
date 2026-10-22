@@ -208,20 +208,15 @@ impl Client {
         if answer.request_id() != request.request_id {
             return Err(Error::Invalid("request_id".into()));
         }
-        match &answer {
-            SetupAnswer::Ready {
-                initial, ceiling, ..
-            } => {
-                initial
-                    .check()
-                    .map_err(|e| Error::Invalid(e.name().into()))?;
-                if let Some(ceiling) = ceiling {
-                    ceiling
-                        .check()
-                        .map_err(|e| Error::Invalid(e.name().into()))?;
-                }
-            }
-            SetupAnswer::Refuse { .. } => {}
+        if let Some(initial) = answer.initial() {
+            initial
+                .check()
+                .map_err(|e| Error::Invalid(e.name().into()))?;
+        }
+        if let Some(ceiling) = answer.ceiling() {
+            ceiling
+                .check()
+                .map_err(|e| Error::Invalid(e.name().into()))?;
         }
         Ok(answer)
     }
@@ -324,7 +319,10 @@ mod tests {
         let (client, fake) = client(json!({"answer":"future"}));
         let request =
             RideRequest::new("a".repeat(32), RideCause::Ceiling, 25).with_overflow(Overflow::new());
-        assert!(matches!(client.ride(&request).await, RideAnswer::Nothing));
+        assert!(matches!(
+            client.ride(&request).await,
+            RideAnswer::Nothing { .. }
+        ));
         assert_eq!(
             fake.calls.lock().unwrap()[0]["params"]["overflow"],
             json!({})
@@ -440,7 +438,7 @@ mod tests {
             client
                 .ride(&RideRequest::new("a".repeat(32), RideCause::Ceiling, 50))
                 .await,
-            RideAnswer::Nothing
+            RideAnswer::nothing()
         );
         assert_eq!(start.elapsed(), Duration::from_millis(50));
     }

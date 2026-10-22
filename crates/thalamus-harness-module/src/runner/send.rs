@@ -756,6 +756,7 @@ impl Runner {
             session: binding.identity.session.clone(),
             lineage: lineage.clone(),
             lineage_no,
+            history_version: 0,
             owner,
             key,
             launch,

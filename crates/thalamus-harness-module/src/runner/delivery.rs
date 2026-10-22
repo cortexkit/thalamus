@@ -96,21 +96,18 @@ pub(super) fn prepare(
     };
     let list = DeliveryOrder::decode(request.delivery_order.as_deref(), &request.runner_params)
         .map_err(Refusal::invalid)?;
-    let modes = list
-        .as_ref()
-        .map(|o| o.modes.clone())
-        .or_else(|| order::legacy_equivalent(request.delivery.unwrap_or(Delivery::Queue)));
     if let Some(session) = session.filter(|s| !s.owner.admits(binding)) {
-        if request.delivery == Some(Delivery::Interrupt) && list.is_none() {
-            return Err(Refusal::not_owner(Some(&session.owner)));
-        }
-        order::admit(
-            &caller,
-            Some(""),
-            &plan_senders,
-            modes.as_deref().unwrap_or_default(),
-        )
-        .map_err(|(_code, field)| {
+        // Interrupt is a string with its own grant, not an empty delivery list.
+        let admission = match &list {
+            Some(list) => order::admit(&caller, Some(""), &plan_senders, &list.modes),
+            None => order::admit_delivery(
+                &caller,
+                Some(""),
+                &plan_senders,
+                request.delivery.unwrap_or(Delivery::Queue),
+            ),
+        };
+        admission.map_err(|(_code, field)| {
             field
                 .map(Refusal::invalid)
                 .unwrap_or_else(|| Refusal::not_owner(Some(&session.owner)))

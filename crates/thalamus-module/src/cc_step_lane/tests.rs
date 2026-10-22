@@ -1246,6 +1246,22 @@ async fn sidecar_restore_renumbers_above_the_bound_and_skips_notices_and_lineage
         .ledger
         .fork(&binding.scope, &binding.scope.conversation_key, None)
         .unwrap();
+    {
+        let actor = rig.inner.ledger.actor(&lost_scope).await.unwrap();
+        let raw = br#"{"role":"user","content":"lost fork"}"#.to_vec();
+        actor
+            .admit(thalamus_core::mid::cc_step_state::SourceMessage::native(
+                0,
+                raw.clone(),
+                raw,
+            ))
+            .unwrap();
+    }
+    let reads =
+        crate::runner_read::RunnerRead::from_mids(&rig.mids, rig.inner.high_water.clone()).unwrap();
+    let lost_head = reads.test_head(project(), "step-session");
+    let lost_version = lost_head.history_version.unwrap();
+    assert_eq!(lost_version, lost_scope.epoch);
     rig.inner.high_water.close().unwrap();
     let source = rusqlite::Connection::open(&backup).unwrap();
     let mut destination = rusqlite::Connection::open(&path).unwrap();
@@ -1315,6 +1331,12 @@ async fn sidecar_restore_renumbers_above_the_bound_and_skips_notices_and_lineage
         "restored numbers {numbers:?} reuse one at or below {lost_tag}"
     );
     assert_eq!(unnumbered, split_tags(&before).1);
+    let reads = crate::runner_read::RunnerRead::from_mids(&rig.mids, handle.clone()).unwrap();
+    let restored_head = reads.test_head(project(), "step-session");
+    assert!(
+        restored_head.history_version.unwrap() > lost_version,
+        "restored head reused a history version it already served"
+    );
     let next = recovered
         .session
         .advanced(thalamus_runner_core::compaction::NoticeInput {

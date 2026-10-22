@@ -23,8 +23,8 @@ libc = "0.2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time", "io-util", "signal"] }
 subc-client-rs = "=0.30.6"
 async-trait = "0.1"
-cortexkit-role-compaction-provider = "=0.4.1"
-cortexkit-role-llm-runner = "=0.4.2"
+cortexkit-role-compaction-provider = "=0.5.1"
+cortexkit-role-llm-runner = "=0.5.2"
 cortexkit-role-tool-provider = "=0.10.1"
 cortexkit-bus-testkit = "=0.1.1"
 # cortexkit-bus-testkit 0.1.1 depends on 0.29.3; replay-bus serves its signer with that client version.

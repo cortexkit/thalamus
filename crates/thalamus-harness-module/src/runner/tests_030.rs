@@ -153,6 +153,112 @@ fn template_plan() -> (Value, Value) {
     )
 }
 
+async fn interrupt_sender_fixture(granted: bool) -> (Fixture, Value) {
+    use cortexkit_role_llm_runner::delivery_order::PlanSender;
+    let f = fixture();
+    let sender = if granted {
+        PlanSender::new("magic-context").with_interrupt()
+    } else {
+        PlanSender::new("magic-context").with_idle_start()
+    };
+    let mut first = send("owner is running", "first");
+    first["plan"] = worker_plan();
+    first["plan"]["senders"] = json!([sender]);
+    let reply = f.call(&owner(), "session.send", first).await.unwrap();
+    (f, reply)
+}
+
+fn interrupt_snapshot(f: &Fixture) -> Value {
+    let reference = owner().session_ref().unwrap();
+    let stored = f.runner.store.read(&reference, |tx| {
+        Ok(json!({"session": tx.session::<Value>()?, "sends": tx.sends::<Value>()?, "runs": tx.runs::<Value>()?}))
+    }).unwrap();
+    json!({
+        "stored": stored,
+        "records": f.sessions_written(),
+        "host": f.host.session(|s| json!({"rows": s.rows, "pending": s.pending_user_rows, "busy": s.busy, "interrupts": s.interrupts}))
+    })
+}
+
+#[tokio::test]
+async fn named_sender_without_interrupt_grant_is_refused_before_any_work() {
+    let (f, _) = interrupt_sender_fixture(false).await;
+    let before = interrupt_snapshot(&f);
+    let refusal = f
+        .call(
+            &binding_as("magic-context"),
+            "session.send",
+            json!({"send_id":"interrupt", "prompt":"stop", "delivery":"interrupt"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.code, errors::INVALID_PARAMS);
+    assert_eq!(refusal.detail.unwrap()["field"], "delivery");
+    assert_eq!(interrupt_snapshot(&f), before);
+}
+
+#[tokio::test]
+async fn unnamed_sender_interrupt_is_refused_before_any_work() {
+    let (f, _) = interrupt_sender_fixture(true).await;
+    let before = interrupt_snapshot(&f);
+    let refusal = f
+        .call(
+            &binding_as("aft"),
+            "session.send",
+            json!({"send_id":"interrupt", "prompt":"stop", "delivery":"interrupt"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.code, errors::SCOPE_OWNER_MISMATCH);
+    assert_eq!(interrupt_snapshot(&f), before);
+}
+
+#[tokio::test]
+async fn granted_sender_interrupts_once_without_queueing_or_changing_owner() {
+    let (f, first) = interrupt_sender_fixture(true).await;
+    let owner_before = f
+        .runner
+        .session(&owner().session_ref().unwrap())
+        .unwrap()
+        .unwrap()
+        .owner;
+    let params = json!({"send_id":"interrupt", "prompt":"stop", "delivery":"interrupt"});
+    let reply = f
+        .call(&binding_as("magic-context"), "session.send", params.clone())
+        .await
+        .unwrap();
+    assert_eq!(reply["state"], "active");
+    assert_ne!(reply["run_id"], first["run_id"]);
+    let result = f
+        .call(&owner(), "run.result", json!({"run_id":first["run_id"]}))
+        .await
+        .unwrap();
+    assert_eq!(result["state"], "cancelled");
+    assert_eq!(f.host.session(|s| s.interrupts), 1);
+    let session = f
+        .runner
+        .session(&owner().session_ref().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(session.owner).unwrap(),
+        serde_json::to_value(owner_before).unwrap()
+    );
+    assert!(f.host.session(|s| s.pending_user_rows.is_empty()));
+    let runs = f
+        .runner
+        .store
+        .read(&owner().session_ref().unwrap(), |tx| tx.runs::<RunRecord>())
+        .unwrap();
+    assert_eq!(runs.len(), 2);
+    assert!(runs.iter().all(|run| run.state != "pending"));
+    let before_retry = interrupt_snapshot(&f);
+    f.call(&binding_as("magic-context"), "session.send", params)
+        .await
+        .unwrap();
+    assert_eq!(interrupt_snapshot(&f), before_retry);
+}
+
 #[tokio::test]
 async fn template_slots_are_validated_before_fallthrough_and_render_once_at_user_authority() {
     let f = fixture();

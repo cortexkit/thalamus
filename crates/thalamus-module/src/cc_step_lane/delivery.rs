@@ -48,17 +48,15 @@ impl TurnPublication {
                 version,
             }
         } else {
-            let Some(crate::async_compaction::contract::setup::SetupAnswer::Ready {
-                initial, ..
-            }) = runtime
+            let answer = runtime
                 .session
                 .recorded_setup()
-                .map_err(|e| e.to_string())?
-            else {
+                .map_err(|e| e.to_string())?;
+            let Some(initial) = answer.as_ref().and_then(|answer| answer.initial()) else {
                 return Err("compaction_unavailable: no recorded Setup".into());
             };
             ViewGeneration {
-                compaction_id: initial.compaction_id,
+                compaction_id: initial.compaction_id.clone(),
                 version: initial.version,
             }
         };

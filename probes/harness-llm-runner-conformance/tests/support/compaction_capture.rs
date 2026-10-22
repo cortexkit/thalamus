@@ -115,6 +115,9 @@ impl Captures {
             standalone_handoffs: 0,
             calls,
             model_inputs,
+            // This fixture has no bus observer or view-publishing hook. Cases
+            // that need cut notices remain inapplicable until those are supplied.
+            notices: Vec::new(),
         };
         // Keep the two counts separately: the kit reports the same failure for an
         // incorrect Setup count and an incorrect model-input count.
@@ -242,6 +245,7 @@ mod tests {
             .into_iter()
             .map(|id| CompactionCall {
                 request_id: id.into(),
+                lineage_id: None,
                 setup_identity: cortexkit_role_llm_runner_conformance::CompactionSetupIdentity {
                     harness: "opencode".into(),
                     session: "refusals".into(),

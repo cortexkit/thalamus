@@ -593,25 +593,17 @@ impl Session {
         if answer.request_id() != request.request_id {
             return Err(Error("compaction_unavailable: setup request mismatch".into()).into());
         }
-        let SetupAnswer::Ready {
-            initial, ceiling, ..
-        } = &answer
-        else {
-            let SetupAnswer::Refuse {
-                code,
-                reason,
-                provider_code,
-                ..
-            } = &answer
-            else {
-                unreachable!()
+        let Some(initial) = answer.initial() else {
+            let Some(code) = answer.refuse_code() else {
+                return Err(Error("compaction_unavailable: unknown setup answer".into()).into());
             };
+            let reason = answer.refuse_reason().unwrap_or_default();
             *self
                 .last_setup_refusal
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = Some(SetupRefusal {
                 code: code.as_str().to_string(),
-                provider_code: provider_code.clone(),
+                provider_code: answer.provider_code().map(str::to_owned),
             });
             return Err(SetupFailure {
                 code: Some(code.clone()),
@@ -620,7 +612,7 @@ impl Session {
         };
         super::check_setup_echo(&serde_json::from_slice(&wire).map_err(|e| Error(e.to_string()))?)?;
         initial.check().map_err(|e| Error(e.name().into()))?;
-        if let Some(ceiling) = ceiling {
+        if let Some(ceiling) = answer.ceiling() {
             ceiling.check().map_err(|e| Error(e.name().into()))?;
         }
         let end = request
@@ -685,7 +677,8 @@ impl Session {
     }
 
     pub fn initial_plan(&self) -> Result<Plan, Error> {
-        let Some(SetupAnswer::Ready { initial, .. }) = self.recorded_setup()? else {
+        let answer = self.recorded_setup()?;
+        let Some(initial) = answer.as_ref().and_then(SetupAnswer::initial) else {
             return Err(Error("compaction_unavailable: setup not recorded".into()));
         };
         let mut plan = Plan::default();
@@ -802,9 +795,10 @@ impl Session {
         budget: &RequestBudget,
         sent_ttl_ms: Option<u64>,
     ) -> Result<thalamus_runner_core::compaction::rides::Machine, Error> {
-        let Some(SetupAnswer::Ready { mut ceiling, .. }) = self.recorded_setup()? else {
+        let Some(answer) = self.recorded_setup()?.filter(SetupAnswer::is_ready) else {
             return Err(Error("compaction_unavailable: setup not recorded".into()));
         };
+        let mut ceiling = answer.ceiling().cloned();
         if let Some(policy) = &mut ceiling {
             policy.wait_ms = budget
                 .pause_ms(policy.wait_ms)

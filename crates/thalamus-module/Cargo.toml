@@ -37,7 +37,7 @@ subc-transport = { workspace = true }
 subc-client-rs = { workspace = true }
 subc-os = { workspace = true }
 cortexkit-role-compaction-provider = { workspace = true }
-cortexkit-role-llm-runner = "=0.4.2"
+cortexkit-role-llm-runner = { workspace = true }
 cortexkit-role-tool-provider = { workspace = true }
 cortexkit-store-types = { workspace = true }
 cortexkit-log = { workspace = true }
@@ -59,7 +59,7 @@ async-trait = { workspace = true }
 
 [dev-dependencies]
 # The published descriptor vectors the anthropic-messages adapter is checked against.
-cortexkit-role-llm-runner = { version = "=0.4.2", features = ["test-vectors"] }
+cortexkit-role-llm-runner = { workspace = true, features = ["test-vectors"] }
 thalamus-high-water = { path = "../thalamus-high-water", features = ["test-support"] }
 rusqlite = { workspace = true, features = ["backup"] }
 tempfile = { workspace = true }

@@ -385,6 +385,9 @@ pub(crate) struct SessionRecord {
     pub session: String,
     pub lineage: String,
     pub lineage_no: u64,
+    /// Persisted by the session transaction, independently of callers' snapshots.
+    #[serde(default)]
+    pub history_version: u64,
     pub owner: Owner,
     /// The manager caller key the private host is launched under.
     pub key: String,

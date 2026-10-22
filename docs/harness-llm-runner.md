@@ -1,7 +1,7 @@
 # The harness module as an `llm-runner/v1` runner (OpenCode 1)
 
 `ck-thalamus-harness` serves the CortexKit `llm-runner/v1` role
-(`cortexkit-role-llm-runner` **=0.3.10**, published on crates.io) for sessions it runs in a private OpenCode 1
+(`cortexkit-role-llm-runner` **=0.5.2**, published on crates.io) for sessions it runs in a private OpenCode 1
 host. A consumer drives these sessions exactly as it drives any other runner: every op
 is a `{method, params}` request on a session-bound management route to
 `thalamus-harness`. The session is the route bind's `(harness, project_root, session)`.
@@ -140,7 +140,11 @@ records, including unknown outcomes, expire after 24 hours or at session end.
   `llm-runner: v1`. Subscriptions and both user-command operations remain
   owner-only. `session.adopt` is not declared. `session.send` and `send.status`
   also admit the plan's named senders, using only their daemon-attested identity; an `idle_start`
-  requires their explicit plan grant. Owner and named-sender send IDs have separate
+  requires their explicit plan grant. A named sender's string `interrupt` requires
+  the separate frozen `interrupt: true` grant; without it the request is refused
+  `invalid_params` naming `delivery`, before anything is queued or interrupted.
+  An unnamed caller remains `scope_owner_mismatch`. A granted interrupt uses the
+  owner's authority, as the owner's interrupt does. Owner and named-sender send IDs have separate
   namespaces. Submission IDs are opaque, not the caller's send ID.
 - **Delivery modes.** `queue` (the default) waits in the module until the running turn
   ends. `steer` joins the running turn as OpenCode's native steer, or starts a turn when
@@ -194,6 +198,12 @@ records, including unknown outcomes, expire after 24 hours or at session end.
   and page offsets map into the new lineage. If stored positions cannot be mapped,
   `run.tool_calls` refuses `lineage_changed` rather than inventing a position or
   answering an empty list. Retained messages keep their durable `written_at`.
+- **History versions.** Every head with a lineage carries `history_version`, a
+  per-session counter persisted in the same transaction as a lineage rewrite.
+  Appends keep it; a resync, crash cut or rewriting recovery raises it. The store's
+  external high-water sidecar prevents an older restored copy from reusing a version
+  already served. Today compaction cuts do not start lineages; when they do, they
+  must keep this version unchanged.
 - **User rows.** OpenCode 1 stores a user message before its parts, and a user row
   carries no completion time, so the runner takes a user row into the transcript only
   once it is complete: a row the runner delivered when it holds exactly the delivered
@@ -601,7 +611,7 @@ ended run.
 ## 0.3.0 capability and landing matrix
 
 This matrix and the 0.7.0 kit handoff below are historical. The current describe
-surface is listed above; current 0.8.11 live-kit instructions and user-command
+surface is listed above; current 0.10.2 live-kit instructions and user-command
 fixtures are in [the conformance probe README](../probes/harness-llm-runner-conformance/README.md).
 
 Only the groups marked **served** appear in `role.describe`. A refused op gets
