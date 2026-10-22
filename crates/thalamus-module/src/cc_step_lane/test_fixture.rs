@@ -297,20 +297,24 @@ impl Rig {
         .await
         .expect("decision writer drained")
     }
-    async fn post(&self, path: &str, body: &[u8]) -> String {
+    async fn post_in(&self, session: &str, path: &str, body: &[u8]) -> String {
         let headers = if path.starts_with("/thalamus/v1/") {
             format!("x-thalamus-plugin-secret: {}\r\n", self.plugin_secret)
         } else {
             String::new()
         };
-        self.post_headers(path, body, &headers).await
+        self.post_as(session, path, body, &headers).await
     }
 
     async fn post_headers(&self, path: &str, body: &[u8], headers: &str) -> String {
+        self.post_as("step-session", path, body, headers).await
+    }
+
+    async fn post_as(&self, session: &str, path: &str, body: &[u8], headers: &str) -> String {
         let mut client = TcpStream::connect(("127.0.0.1", self.port)).await.unwrap();
         let head = format!(
             "POST {path} HTTP/1.1\r\nHost: api.anthropic.com\r\n\
-             X-Claude-Code-Session-Id: step-session\r\nContent-Type: application/json\r\n\
+             X-Claude-Code-Session-Id: {session}\r\nContent-Type: application/json\r\n\
              {headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
         );
@@ -325,14 +329,16 @@ impl Rig {
     }
 
     async fn turn(&self, messages: &str) -> String {
-        let response = self.post("/v1/messages", &body(messages)).await;
+        self.turn_in("step-session", messages).await
+    }
+
+    /// A turn of the Claude Code session `session`.
+    async fn turn_in(&self, session: &str, messages: &str) -> String {
+        let response = self.post_in(session, "/v1/messages", &body(messages)).await;
         // HTTP EOF precedes the detached completion transaction. Ordinary turns need
         // its durable evidence before appending an assistant or reopening the store.
         // Wait only for this turn's newest row, not an earlier deliberately live send.
-        let key = self
-            .mids
-            .current_conversation_key("step-session", None)
-            .unwrap();
+        let key = self.mids.current_conversation_key(session, None).unwrap();
         if self.inner.ledger.head(&key).unwrap().is_some() {
             let scope = self.inner.ledger.current_scope(project(), &key).unwrap();
             let rows = {

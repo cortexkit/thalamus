@@ -195,6 +195,22 @@ pub fn splice_admission_tags(
     Ok(served)
 }
 
+/// Place an image-only tool result's numbered label (`§N§ [image]`) as a text block
+/// first inside that `tool_result`, before its images, which is where Anthropic's API
+/// accepts text beside an image. `part_index` is the tool result's native content
+/// index. Every byte the message already held keeps its spelling and order.
+pub fn splice_image_label(
+    message: &RawValue,
+    part_index: usize,
+    label: &str,
+) -> Result<Box<RawValue>, CodecError> {
+    Ok(RawValue::from_string(raw::splice_image_label(
+        message.get(),
+        part_index,
+        label,
+    )?)?)
+}
+
 pub struct CacheRequest<'a> {
     /// Cache directives on system blocks and tool definitions, counted by the
     /// gateway before rendering; they consume the same four-marker provider budget.

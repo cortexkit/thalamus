@@ -4138,17 +4138,18 @@ expect_red = ["mid::cc_step_state::tests::completion_pruned_higher_sequence_side
 id = "cc-completion-main-row-before-freeze"
 guards = "A completion row exists before any main-path step freeze."
 file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-old = '''let completion =
-        completion::open(lane, &held, &sources[..carried], isolated).map_err(ledger_error)?;
-    admission::freeze_all(&held.actor(), &lane.tags, &runtime.reference, &sources)?;'''
-new = '''admission::freeze_all(&held.actor(), &lane.tags, &runtime.reference, &sources)?; /* NON-VACUITY BREAK */
+old = '''    let completion =
+        completion::open(lane, &held, &sources[..carried], isolated).map_err(ledger_error)?;'''
+new = '''    admission::freeze_all(&held.actor(), &lane.tags, &runtime.reference, &sources)?; /* NON-VACUITY BREAK */
     let completion = completion::open(lane, &held, &sources[..carried], isolated).map_err(ledger_error)?;'''
 test_file = "crates/thalamus-module/src/cc_step_lane/completion_tests.rs"
 runner = "cargo"
 package = "thalamus-module"
 target = "--bin ck-thalamus"
 select = "expected"
-expect_red = ["cc_step_lane::tests::completion_tests::completion_main_row_precedes_freeze_and_finishes_clean"]
+# A freeze ahead of the completion row also freezes numbers before Setup's checkpoint
+# anchors them, which the checkpoint and restore tests catch as well.
+expect_red = ["cc_step_lane::tests::completion_tests::completion_main_row_precedes_freeze_and_finishes_clean", "cc_step_lane::tests::gateway_restore_starts_at_sidecar_high_water", "cc_step_lane::tests::gateway_setup_checkpoint_anchors_numbering_at_its_cut", "cc_step_lane::tests::gateway_setup_checkpoint_cut_gone_numbers_from_the_lineage_start", "cc_step_lane::tests::gateway_setup_checkpoint_is_honoured_on_every_setup"]
 
 [[control]]
 id = "cc-completion-last-view-carried-bound"
@@ -9019,9 +9020,7 @@ id = "cc-async-no-fit-never-forwards-raw"
 guards = "An expired ceiling with no fitting view refuses instead of forwarding the native request."
 file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
 old = '''advance(lane, runtime, input, &sources, &lineage, estimate, None)?;
-                return Err(unavailable(format!(
-                    "context_ceiling: {cause}: size={size}, window={window}"
-                )));'''
+                return Err(ceiling(cause, size, window));'''
 new = '''advance(lane, runtime, input, &sources, &lineage, estimate, None)?;
                 let _ = (window, size, cause);
                 return Ok(super::refusal(TransformOutcome::Rewritten(input.body.clone()), Some(key), None)); /* NON-VACUITY BREAK */'''
@@ -9029,7 +9028,7 @@ test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
 runner = "cargo"
 package = "thalamus-module"
 target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::no_fitting_view_refuses_instead_of_raw_forwarding"]
+expect_red = ["cc_step_lane::tests::no_fitting_view_refuses_instead_of_raw_forwarding", "cc_step_lane::tests::upstream_overflow_is_observed_without_retry_and_attached_only_to_next_ceiling_ride"]
 select = "expected"
 timeout_s = 600
 build_timeout_s = 1800
@@ -12493,8 +12492,8 @@ select = "expected"
 id = "cc-step-setup-identity-mismatch-http-terminal"
 guards = "The explicit setup_identity_mismatch role refusal is HTTP 400, not a retryable overloaded response."
 file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-old = ".is_some_and(|code| code.is_setup_identity_mismatch())"
-new = ".is_some_and(|code| code.is_setup_identity_mismatch() && false) /* NON-VACUITY BREAK */"
+old = "Some(code) if code.is_setup_identity_mismatch() => {"
+new = "Some(code) if code.is_setup_identity_mismatch() && false => { /* NON-VACUITY BREAK */"
 test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
 runner = "cargo"
 package = "thalamus-module"
@@ -14457,7 +14456,7 @@ runner = "cargo"
 package = "thalamus-module"
 target = "--bin ck-thalamus"
 select = "expected"
-expect_red = ["cc_step_lane::tests::sidecar_restore_renumbers_above_the_bound_and_skips_notices_and_lineages"]
+expect_red = ["cc_step_lane::tests::gateway_restore_starts_at_sidecar_high_water", "cc_step_lane::tests::sidecar_restore_renumbers_above_the_bound_and_skips_notices_and_lineages"]
 timeout_s = 600
 build_timeout_s = 1800
 
@@ -14790,5 +14789,360 @@ package = "thalamus-harness-module"
 target = "--lib"
 select = "expected"
 expect_red = ["compaction::opencode::turn_tests::a_view_covering_the_carried_step_applies_where_a_strip_is_refused"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "gateway-tag-fork-bypass"
+guards = "A new Claude Code session whose first request carries a managed conversation's replies is refused fork_unsupported before anything of it is written."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = '''    if known || async_compaction::Session::is_bound(&lane.mids.shared_store(), reference)? {'''
+new = '''    if true || known || async_compaction::Session::is_bound(&lane.mids.shared_store(), reference)? { // NON-VACUITY BREAK: no fork check'''
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::gateway_fork_digest_refused_but_inflight_admitted"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "gateway-tag-fork-new-only"
+guards = "Only a conversation the gateway has not bound is checked for a fork: a conversation already being served is admitted even when another session's conversation holds every reply it carries."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = '''    if known || async_compaction::Session::is_bound(&lane.mids.shared_store(), reference)? {'''
+new = '''    if false && (known || async_compaction::Session::is_bound(&lane.mids.shared_store(), reference)?) { // NON-VACUITY BREAK: check served conversations too'''
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::gateway_fork_digest_refused_but_inflight_admitted"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "gateway-tag-fork-witness-recorded"
+guards = "Admitting a managed conversation's model reply records it as fork evidence in the admission's transaction."
+file = "crates/thalamus-module/src/async_compaction/admission.rs"
+old = '''if let Some((digest, conversation)) = &witness {'''
+new = '''if let Some((digest, conversation)) = witness.as_ref().filter(|_| false) { // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::gateway_fork_digest_refused_but_inflight_admitted"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "gateway-tag-fork-replies-not-prompts"
+guards = "Fork evidence is the model's replies, never the user's prompts: a new session starting with a managed conversation's first prompt is admitted."
+edits = [
+  { file = "crates/thalamus-module/src/async_compaction/admission.rs", old = '''Some(conversation) if role(&source)? == "assistant" => {''', new = '''Some(conversation) => { // NON-VACUITY BREAK: witness prompts too''' },
+  { file = "crates/thalamus-module/src/cc_step_lane/turn.rs", old = '''if role.role == "assistant" {''', new = '''if !role.role.is_empty() { // NON-VACUITY BREAK: match prompts too''' },
+]
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::gateway_new_session_with_an_identical_first_prompt_is_admitted"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "gateway-tag-fork-every-reply"
+guards = "A new session is a fork only when one managed conversation holds every reply it carries, not some of them."
+edits = [
+  { file = "crates/thalamus-module/src/async_compaction/admission.rs", old = '''if candidates.is_empty() {''', new = '''if false && candidates.is_empty() { // NON-VACUITY BREAK''' },
+  { file = "crates/thalamus-module/src/async_compaction/admission.rs", old = '''candidates.retain(|reference| next.contains(reference));''', new = '''candidates.extend(next); // NON-VACUITY BREAK: any reply''' },
+]
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::a_new_session_holding_one_managed_reply_among_others_is_admitted"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "gateway-tag-image-location"
+guards = "An image-only tool result's numbered label is a text block inside that tool_result, before its images, never a block beside the result."
+file = "crates/thalamus-module/src/cc_step_codec/raw.rs"
+old = '''let insertion = children.get().as_ptr() as usize - raw.as_ptr() as usize + 1;'''
+new = '''let insertion = block.get().as_ptr() as usize - raw.as_ptr() as usize; // NON-VACUITY BREAK: label beside the result'''
+test_file = "crates/thalamus-module/src/async_compaction/admission.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["async_compaction::admission::tests::gateway_image_label_precedes_image_in_tool_result", "cc_step_lane::tests::image_label_reaches_the_provider_inside_its_tool_result"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "gateway-tag-image-label-rendered"
+guards = "An image-only tool result renders its number as the contract's label, so a context manager can reach the screenshot."
+file = "crates/thalamus-module/src/async_compaction/admission.rs"
+old = '''labels.push((index, tags::image_label(number)));'''
+new = '''labels.extend(None::<(usize, String)>); let _ = number; // NON-VACUITY BREAK: no label'''
+test_file = "crates/thalamus-module/src/async_compaction/admission.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["async_compaction::admission::tests::gateway_image_label_precedes_image_in_tool_result", "cc_step_lane::tests::image_label_reaches_the_provider_inside_its_tool_result"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "gateway-tag-setup-checkpoint-honoured"
+guards = "A Setup answer's checkpoint anchors the conversation's numbers, on a fresh answer and on a replayed recorded one."
+file = "crates/thalamus-module/src/async_compaction/admission.rs"
+old = '''let Some(checkpoint) = checkpoint else {'''
+new = '''let Some(checkpoint) = checkpoint.filter(|_| false) else { // NON-VACUITY BREAK: checkpoint ignored'''
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::gateway_setup_checkpoint_anchors_numbering_at_its_cut", "cc_step_lane::tests::gateway_setup_checkpoint_cut_gone_numbers_from_the_lineage_start", "cc_step_lane::tests::gateway_setup_checkpoint_is_honoured_on_every_setup"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "gateway-tag-setup-checkpoint-fenced"
+guards = "The Setup checkpoint is anchored before any number of the conversation is frozen."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = '''    admission::honour_setup_checkpoint(
+        &lane.tags,
+        &runtime.reference,
+        setup.checkpoint(),
+        &sources,
+    )?;
+    admission::freeze_all(&held.actor(), &lane.tags, &runtime.reference, &sources)?;
+    if !side && !truncated {'''
+new = '''    admission::freeze_all(&held.actor(), &lane.tags, &runtime.reference, &sources)?; // NON-VACUITY BREAK: freeze first
+    admission::honour_setup_checkpoint(
+        &lane.tags,
+        &runtime.reference,
+        setup.checkpoint(),
+        &sources,
+    )?;
+    if !side && !truncated {'''
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::gateway_restore_starts_at_sidecar_high_water", "cc_step_lane::tests::gateway_setup_checkpoint_anchors_numbering_at_its_cut", "cc_step_lane::tests::gateway_setup_checkpoint_cut_gone_numbers_from_the_lineage_start", "cc_step_lane::tests::gateway_setup_checkpoint_is_honoured_on_every_setup"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "gateway-tag-setup-cut-gone-from-start"
+guards = "A lineage that no longer holds the Setup checkpoint's cut message numbers from its first message with that checkpoint."
+file = "crates/thalamus-module/src/async_compaction/admission.rs"
+old = '''} if !sources.iter().any(|source| source.mid == cut) => AnchorSource::Stored {'''
+new = '''} if false && !sources.iter().any(|source| source.mid == cut) => AnchorSource::Stored { // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::gateway_setup_checkpoint_cut_gone_numbers_from_the_lineage_start"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "gateway-tag-setup-cut-gone-no-descent"
+guards = "A lineage that loses the Setup checkpoint's cut claims no descent, so it inherits none of the earlier lineage's frozen bytes, which showed different numbers."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = '''let last = last.filter(|_| !cut_lost);'''
+new = '''let last = last.filter(|_| !cut_lost || true); // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::gateway_setup_checkpoint_cut_gone_numbers_from_the_lineage_start"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "gateway-setup-standalone-refusal-terminal"
+guards = "standalone_session_not_migrated ends the Claude Code request with a worded HTTP 400, never the retryable 503: there is no standalone Magic Context to hand the session to."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = '''code @ (RefuseCode::StandaloneSessionNotMigrated
+                | RefuseCode::TagCheckpointUnsupported),'''
+new = '''code @ RefuseCode::TagCheckpointUnsupported, // NON-VACUITY BREAK: standalone refusal retried'''
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::standalone_and_checkpoint_setup_refusals_are_http_terminal"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "gateway-ceiling-refusal-names-its-detail"
+guards = "The context ceiling refusal Claude Code receives names its cause, the request's size and the window."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = '''so this turn was not sent (cause: {cause}, size: {size} tokens, window: {window} tokens)."'''
+new = '''so this turn was not sent." // NON-VACUITY BREAK: {cause:.0}{size:.0}{window:.0}'''
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::no_fitting_view_refuses_instead_of_raw_forwarding", "cc_step_lane::tests::upstream_overflow_is_observed_without_retry_and_attached_only_to_next_ceiling_ride"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "gateway-ceiling-refusal-stays-retryable"
+guards = "The context ceiling refusal is the retryable 503, so Claude Code's retries wait at the ceiling again while Magic Context delivers a view."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = '''    Stop(TransformOutcome::UnavailableWithMessage(format!(
+        "context_ceiling: This conversation reached its context ceiling, so this turn was not sent (cause: {cause}, size: {size} tokens, window: {window} tokens)."
+    )))'''
+new = '''    Stop(TransformOutcome::PeerRefused { code: "context_ceiling".into(), message: format!( // NON-VACUITY BREAK: terminal 400
+        "context_ceiling: This conversation reached its context ceiling, so this turn was not sent (cause: {cause}, size: {size} tokens, window: {window} tokens)."
+    )})'''
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::no_fitting_view_refuses_instead_of_raw_forwarding", "cc_step_lane::tests::upstream_overflow_is_observed_without_retry_and_attached_only_to_next_ceiling_ride"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "gateway-describe-declares-tag-checkpoint"
+guards = "The gateway's runner describe declares compaction and tag_checkpoint, which Magic Context reads before sending a Setup checkpoint."
+file = "crates/thalamus-module/src/runner_read.rs"
+old = '''        "tag_checkpoint".into(),'''
+new = '''        // NON-VACUITY BREAK: tag_checkpoint undeclared'''
+test_file = "crates/thalamus-module/src/runner_read/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["runner_read::tests::describe_and_answers_are_wrapped_once_and_declare_only_served_runner_groups"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "runner-tags-setup-checkpoint-keeps-an-anchor"
+guards = "A Setup checkpoint never replaces an anchor the session already has, such as the one a restore wrote above every number it showed."
+file = "crates/thalamus-runner-core/src/tag_state.rs"
+old = '''            if anchored {
+                return Ok(false);
+            }'''
+new = '''            if anchored {
+                tx.execute("DELETE FROM runner_tag_anchor WHERE session_id = ?1", [session])?; // NON-VACUITY BREAK
+            }'''
+test_file = "crates/thalamus-runner-core/src/tag_state/tests.rs"
+runner = "cargo"
+package = "thalamus-runner-core"
+target = "--lib"
+select = "expected"
+expect_red = ["tag_state::tests::a_setup_checkpoint_anchors_once_and_never_after_numbers_were_shown"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "runner-tags-setup-checkpoint-after-numbers-refused"
+guards = "A Setup checkpoint for a session that already showed numbers without an anchor is refused rather than renumbering them."
+file = "crates/thalamus-runner-core/src/tag_state.rs"
+old = '''if exposed.is_some_and(|exposed| stored_number(exposed) > floor) {'''
+new = '''if exposed.is_some_and(|exposed| stored_number(exposed) > floor) && false { // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-runner-core/src/tag_state/tests.rs"
+runner = "cargo"
+package = "thalamus-runner-core"
+target = "--lib"
+select = "expected"
+expect_red = ["tag_state::tests::a_setup_checkpoint_anchors_once_and_never_after_numbers_were_shown"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "gateway-setup-full-array-unreadable-terminal"
+guards = "Magic Context's full_array_state_unreadable Setup refusal, unnamed in this contract version, is matched by exact name and ends the Claude Code request with HTTP 400."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = '''&["full_array_state_unreadable", "full_array_key_ambiguous"];'''
+new = '''&["full_array_key_ambiguous"]; // NON-VACUITY BREAK: unreadable state retried'''
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::full_array_state_unreadable_is_http_terminal"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "gateway-setup-full-array-ambiguous-terminal"
+guards = "Magic Context's full_array_key_ambiguous Setup refusal, unnamed in this contract version, is matched by exact name and ends the Claude Code request with HTTP 400."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = '''&["full_array_state_unreadable", "full_array_key_ambiguous"];'''
+new = '''&["full_array_state_unreadable"]; // NON-VACUITY BREAK: ambiguous key retried'''
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::full_array_key_ambiguous_is_http_terminal"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "gateway-tag-fork-witness-forgotten"
+guards = "Forgetting a conversation's fork evidence removes its witness rows, so an expired conversation leaves none."
+file = "crates/thalamus-module/src/async_compaction/session.rs"
+old = '''"DELETE FROM cc_async_compaction_fork_witness WHERE session_ref=?1",'''
+new = '''"DELETE FROM cc_async_compaction_fork_witness WHERE session_ref=?1 AND 0", // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::an_expired_conversation_leaves_no_fork_evidence"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "gateway-tag-fork-witness-needs-binding"
+guards = "A fork witness counts only while its conversation is still bound."
+file = "crates/thalamus-module/src/async_compaction/admission.rs"
+old = '''JOIN cc_async_compaction_binding b ON b.session_ref = w.session_ref \'''
+new = '''LEFT JOIN /* NON-VACUITY BREAK */ cc_async_compaction_binding b ON b.session_ref = w.session_ref \'''
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::a_fork_witness_counts_only_while_its_conversation_is_bound"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "core-unavailable-with-message-reaches-the-host"
+guards = "A degraded turn the transform explains is refused with the retryable 503 carrying the transform's message, not the generic outage text."
+file = "crates/thalamus-core/src/proxy.rs"
+old = '''Some(message) => overloaded_response(message.clone()),'''
+new = '''Some(_) => transform_unavailable(plan.outcome_label), // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-core/src/proxy.rs"
+runner = "cargo"
+package = "thalamus-core"
+target = "--lib"
+select = "expected"
+expect_red = ["proxy::tests::unavailable_with_message_is_a_retryable_503_carrying_it"]
 timeout_s = 600
 build_timeout_s = 1800

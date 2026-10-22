@@ -109,3 +109,42 @@ fn a_session_with_per_part_rows_from_an_earlier_build_is_refused() {
         "other sessions are unaffected"
     );
 }
+
+/// A Setup checkpoint anchors a session that has none, once: a later Setup with the
+/// same checkpoint, or an anchor a restore wrote, is kept. A session that already
+/// showed numbers without an anchor is refused rather than renumbered.
+#[test]
+fn a_setup_checkpoint_anchors_once_and_never_after_numbers_were_shown() {
+    let dir = scratch();
+    let tags = crate::test_support::tag_store(open(dir.path())).unwrap();
+    assert!(tags.setup_checkpoint(SESSION, 500, Some("m3")).unwrap());
+    assert_eq!(
+        tags.anchor(SESSION).unwrap(),
+        AnchorSource::Stored {
+            checkpoint: 500,
+            cut: Some("m3".into())
+        }
+    );
+    assert!(!tags.setup_checkpoint(SESSION, 500, Some("m3")).unwrap());
+    tags.restart("restored", 900).unwrap();
+    assert!(!tags.setup_checkpoint("restored", 500, None).unwrap());
+    assert_eq!(
+        tags.anchor("restored").unwrap(),
+        AnchorSource::Stored {
+            checkpoint: 900,
+            cut: None
+        }
+    );
+    tags.expose("shown", 2).unwrap();
+    assert!(matches!(
+        tags.setup_checkpoint("shown", 500, None),
+        Err(TagError::NumberedBeforeCheckpoint { session }) if session == "shown"
+    ));
+    assert_eq!(
+        tags.anchor("shown").unwrap(),
+        AnchorSource::Stored {
+            checkpoint: 0,
+            cut: None
+        }
+    );
+}

@@ -152,6 +152,11 @@ pub enum TagError {
         stored: u64,
         offered: u64,
     },
+    /// A Setup checkpoint arrived for a session that already showed numbers counted
+    /// without it.
+    NumberedBeforeCheckpoint {
+        session: String,
+    },
 }
 
 impl fmt::Display for TagError {
@@ -194,6 +199,10 @@ impl fmt::Display for TagError {
             } => write!(
                 f,
                 "session {session}'s tag checkpoint is {stored}; refusing to move it back to {offered}"
+            ),
+            Self::NumberedBeforeCheckpoint { session } => write!(
+                f,
+                "session {session} showed tag numbers before its Setup checkpoint arrived"
             ),
         }
     }
@@ -316,6 +325,71 @@ impl TagStore {
         self.set_anchor(session, checkpoint, None)?;
         self.raise_floor(session, checkpoint)?;
         Ok(())
+    }
+
+    /// Anchor a session that has no anchor yet at a compaction provider's Setup
+    /// checkpoint: numbering starts after `checkpoint` at `cut`, or at the session's
+    /// first message when `cut` is `None`. Answers whether it wrote the anchor.
+    ///
+    /// A session that already has an anchor keeps it: a provider sends the same
+    /// checkpoint on every Setup, and an anchor a restore wrote ([`Self::restart`])
+    /// already starts above every number the session may have shown, the provider's
+    /// checkpoint included. A session that exposed numbers without an anchor is
+    /// refused, since anchoring it now would change numbers the model saw. The
+    /// checkpoint is raised to the store's tag floor, which bounds every number shown
+    /// before a detected restore.
+    pub fn setup_checkpoint(
+        &self,
+        session: &str,
+        checkpoint: u64,
+        cut: Option<&str>,
+    ) -> Result<bool, TagError> {
+        require("session", session)?;
+        if let Some(cut) = cut {
+            require("cut", cut)?;
+        }
+        let floor = self.high_water.floor(crate::high_water::TAGS.name);
+        let checkpoint = checkpoint.max(floor);
+        let value = sql_number(session, checkpoint)?;
+        let mut refused = None;
+        let outcome = self.store.with_conn_fenced(|tx| {
+            if legacy_rows(tx, session)? {
+                refused = Some(TagError::LegacyTagRows {
+                    session: session.to_owned(),
+                });
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            let anchored: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM runner_tag_anchor WHERE session_id = ?1)",
+                [session],
+                |row| row.get(0),
+            )?;
+            if anchored {
+                return Ok(false);
+            }
+            let exposed: Option<i64> = tx
+                .query_row(
+                    "SELECT high_water FROM runner_tag_session WHERE session_id = ?1",
+                    [session],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if exposed.is_some_and(|exposed| stored_number(exposed) > floor) {
+                refused = Some(TagError::NumberedBeforeCheckpoint {
+                    session: session.to_owned(),
+                });
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            tx.execute(
+                "INSERT INTO runner_tag_anchor (session_id, checkpoint, cut_mid) VALUES (?1, ?2, ?3)",
+                params![session, value, cut],
+            )?;
+            Ok(true)
+        });
+        if let Some(error) = refused {
+            return Err(error);
+        }
+        Ok(outcome?)
     }
 
     fn set_anchor(

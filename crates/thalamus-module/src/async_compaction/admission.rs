@@ -15,7 +15,9 @@ use thalamus_core::mid::cc_step_state::{
     FrozenAnswer, LineageActor, MessageOutcome, SourceMessage, StepFence, StepRecord,
     SubjectOutcome, ViewGeneration,
 };
-use thalamus_runner_core::computed::{self, Basis, Content, Counted, Numbering, PartRef};
+use thalamus_runner_core::computed::{
+    self, AnchorSource, Basis, Content, Counted, Numbering, PartRef,
+};
 use thalamus_runner_core::{part_digest, TagError, TagStore};
 
 pub fn session_string(session: &str, agent: Option<&str>) -> String {
@@ -52,6 +54,39 @@ pub fn admit(
     source: SourceMessage,
     at_ms: i64,
 ) -> Result<thalamus_core::mid::cc_step_state::Admission, Error> {
+    admit_witnessed(actor, source, at_ms, None)
+}
+
+/// The managed conversation an admitted message belongs to: its runner session
+/// reference and Claude Code's own session id.
+pub struct Conversation<'a> {
+    pub reference: &'a str,
+    pub session_id: &'a str,
+}
+
+/// The digest a fork check matches a message by: SHA-256 over its admitted ingest
+/// bytes, which carry no cache markers and no ordinal, so the same message matches
+/// wherever another session's request places it.
+pub fn witness_digest(ingest: &[u8]) -> String {
+    format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(ingest))
+}
+
+/// [`admit`] for a message of a managed conversation. A newly admitted model reply is
+/// recorded, in the same transaction, as evidence that the conversation holds it, so
+/// a new session that later arrives carrying it is recognised as a copy of this one
+/// ([`fork_parent`]).
+pub fn admit_witnessed(
+    actor: &LineageActor<'_>,
+    source: SourceMessage,
+    at_ms: i64,
+    conversation: Option<&Conversation<'_>>,
+) -> Result<thalamus_core::mid::cc_step_state::Admission, Error> {
+    let witness = match conversation {
+        Some(conversation) if role(&source)? == "assistant" => {
+            Some((witness_digest(&source.ingest), conversation))
+        }
+        _ => None,
+    };
     actor
         .admit_atomic(source, at_ms, |conn, source, new| {
             // A descriptors read serves this record and never decodes the message again.
@@ -63,9 +98,68 @@ pub fn admit(
                     &source.provenance,
                 );
             }
+            if let Some((digest, conversation)) = &witness {
+                conn.execute(
+                    "INSERT OR IGNORE INTO cc_async_compaction_fork_witness VALUES (?1,?2,?3)",
+                    rusqlite::params![digest, conversation.reference, conversation.session_id],
+                )?;
+            }
             Ok(())
         })
         .map_err(|e| Error(e.to_string()))
+}
+
+/// The managed conversation a new conversation's first request was copied from, when
+/// it carries model replies and another Claude Code session's managed conversation,
+/// still bound, admitted every one of them byte for byte. `None` when it carries no model reply
+/// (a brand-new session never does) or when no single managed conversation holds
+/// them all. The answer's inner `Option` is the parent's session reference, absent
+/// when more than one conversation holds them all.
+///
+/// Matching every reply, not the first user message, keeps two sessions that start
+/// with the same prompt apart; replies carry the model's own text, tool call ids and
+/// signatures, which another session does not repeat.
+pub fn fork_parent(
+    store: &cortexkit_store::SqliteStore,
+    session_id: &str,
+    replies: &[String],
+) -> Result<Option<Option<String>>, Error> {
+    let mut digests: Vec<&String> = replies.iter().collect();
+    digests.sort();
+    digests.dedup();
+    let Some((first, rest)) = digests.split_first() else {
+        return Ok(None);
+    };
+    let candidates = store
+        .with_read(|conn| {
+            // A witness counts only while its conversation is still bound, so a
+            // conversation that is gone is never anyone's parent.
+            let mut query = conn.prepare(
+                "SELECT w.session_ref FROM cc_async_compaction_fork_witness w \
+                 JOIN cc_async_compaction_binding b ON b.session_ref = w.session_ref \
+                 WHERE w.digest=?1 AND w.session_id<>?2",
+            )?;
+            let mut held = |digest: &str| -> rusqlite::Result<std::collections::BTreeSet<String>> {
+                query
+                    .query_map(rusqlite::params![digest, session_id], |row| row.get(0))?
+                    .collect()
+            };
+            let mut candidates = held(first)?;
+            for digest in rest {
+                if candidates.is_empty() {
+                    break;
+                }
+                let next = held(digest)?;
+                candidates.retain(|reference| next.contains(reference));
+            }
+            Ok(candidates)
+        })
+        .map_err(|e| Error(e.to_string()))?;
+    Ok(match candidates.len() {
+        0 => None,
+        1 => Some(candidates.into_iter().next()),
+        _ => Some(None),
+    })
 }
 
 pub struct NativePart {
@@ -205,8 +299,69 @@ pub fn compute(
         }
         Err(error) => return Err(Error(error.to_string())),
     };
+    // A Setup checkpoint's cut message may be absent from this lineage (a rewind went
+    // past it): the lineage is then numbered from its first message with the same
+    // checkpoint. Only a Setup checkpoint stores a cut, and it is resolved against the
+    // lineage it arrived on, so a cut never appears later inside one lineage.
+    let anchor = match anchor {
+        AnchorSource::Stored {
+            checkpoint,
+            cut: Some(cut),
+        } if !sources.iter().any(|source| source.mid == cut) => AnchorSource::Stored {
+            checkpoint,
+            cut: None,
+        },
+        anchor => anchor,
+    };
     Numbering::compute(Basis::new(reference, lineage, anchor), &stream(sources)?)
         .map_err(|e| Error(e.to_string()))
+}
+
+/// The cut of the conversation's stored anchor, which only a Setup checkpoint sets.
+pub fn setup_cut(tags: &TagStore, reference: &str) -> Result<Option<String>, Error> {
+    match tags.anchor(reference) {
+        Ok(AnchorSource::Stored { cut, .. }) => Ok(cut),
+        // A conversation with per-part rows from an earlier build is refused by name
+        // before anything is numbered; it has no cut to keep.
+        Err(TagError::LegacyTagRows { .. }) => Ok(None),
+        Err(error) => Err(Error(error.to_string())),
+    }
+}
+
+/// The ordinal of the numbering's cut message among `sources`, or 0 when it numbers
+/// from the first message. Messages before it are summarized history the checkpoint
+/// already counts, so they render without a number.
+fn cut_ordinal(numbering: &Numbering, sources: &[SourceMessage]) -> Result<u64, Error> {
+    match numbering.basis().cut() {
+        None => Ok(0),
+        Some(cut) => sources
+            .iter()
+            .find(|source| source.mid == cut)
+            .map(|source| source.ordinal)
+            .ok_or_else(|| Error("tag cut is not in the lineage".into())),
+    }
+}
+
+/// Anchor the conversation at the Setup answer's checkpoint, if it carries one and
+/// the conversation has no anchor yet. The cut is kept only when it names a message
+/// of this lineage; otherwise numbering starts at the lineage's first message with
+/// that checkpoint. Called with every Setup answer before any number is frozen.
+pub fn honour_setup_checkpoint(
+    tags: &TagStore,
+    reference: &str,
+    checkpoint: Option<&tags::SetupCheckpoint>,
+    sources: &[SourceMessage],
+) -> Result<(), Error> {
+    let Some(checkpoint) = checkpoint else {
+        return Ok(());
+    };
+    let cut = sources
+        .iter()
+        .any(|source| source.mid == checkpoint.cut)
+        .then_some(checkpoint.cut.as_str());
+    tags.setup_checkpoint(reference, checkpoint.tag_checkpoint, cut)
+        .map(|_| ())
+        .map_err(|e| Error(format!("tag_checkpoint: {e}")))
 }
 
 pub fn freeze(
@@ -217,12 +372,13 @@ pub fn freeze(
 ) -> Result<(), Error> {
     let sources = actor.sources().map_err(|e| Error(e.to_string()))?;
     let numbering = numbering(tags, reference, &actor.lineage_id(), &sources)?;
+    let cut = cut_ordinal(&numbering, &sources)?;
     let existing = actor
         .steps()
         .map_err(|e| Error(e.to_string()))?
         .into_iter()
         .find(|r| r.fence.source_mid == source.mid);
-    freeze_record(actor, &numbering, source, existing)
+    freeze_record(actor, &numbering, cut, source, existing)
 }
 
 /// Freeze every source of the lineage not yet frozen, and prove every frozen one still
@@ -235,6 +391,7 @@ pub fn freeze_all(
     sources: &[SourceMessage],
 ) -> Result<(), Error> {
     let numbering = numbering(tags, reference, &actor.lineage_id(), sources)?;
+    let cut = cut_ordinal(&numbering, sources)?;
     let mut records: std::collections::HashMap<_, _> = actor
         .steps()
         .map_err(|e| Error(e.to_string()))?
@@ -242,7 +399,7 @@ pub fn freeze_all(
         .map(|r| (r.fence.source_mid.clone(), r))
         .collect();
     for source in sources {
-        freeze_record(actor, &numbering, source, records.remove(&source.mid))?;
+        freeze_record(actor, &numbering, cut, source, records.remove(&source.mid))?;
     }
     Ok(())
 }
@@ -287,13 +444,15 @@ pub fn legacy_tag_rows(
 fn freeze_record(
     actor: &LineageActor<'_>,
     numbering: &Numbering,
+    cut: u64,
     source: &SourceMessage,
     existing: Option<StepRecord>,
 ) -> Result<(), Error> {
+    let in_tail = source.ordinal >= cut;
     if let Some(record) = existing.as_ref().filter(|r| r.answer.is_some()) {
         match record.fence.declaration_generation.as_str() {
             RULES => {
-                let expected = render(source, numbering)?;
+                let expected = render(source, numbering, in_tail)?;
                 if record
                     .served
                     .as_ref()
@@ -316,7 +475,7 @@ fn freeze_record(
     if count == 0 {
         return Ok(());
     }
-    let (rendered, numbered) = render(source, numbering)?;
+    let (rendered, numbered) = render(source, numbering, in_tail)?;
     let number_of = |index: usize| {
         numbered
             .iter()
@@ -406,9 +565,11 @@ fn text_path(value: &Value, index: usize) -> Option<Vec<PathStep<'static>>> {
 /// (`render_counted_text`). Where that changes nothing but the prefix, the prefix is
 /// spliced into the original bytes, keeping their exact JSON spelling; any other
 /// change rewrites only that one string. Thinking, signatures and tool-call arguments
-/// are never touched. An image-only tool result is numbered but its label is not
-/// placed yet.
-fn render(source: &SourceMessage, numbering: &Numbering) -> Result<Rendered, Error> {
+/// are never touched. An image-only tool result shows its number as a label block
+/// placed first inside the `tool_result`, before its images (`tags::image_label`).
+/// A message before the numbering's cut (`in_tail` false) is history the checkpoint
+/// already counts: its text is cleaned but shows no number.
+fn render(source: &SourceMessage, numbering: &Numbering, in_tail: bool) -> Result<Rendered, Error> {
     let raw: &RawValue =
         serde_json::from_slice(&source.ingest).map_err(|e| Error(e.to_string()))?;
     let value: Value = serde_json::from_slice(&source.ingest).map_err(|e| Error(e.to_string()))?;
@@ -417,6 +578,7 @@ fn render(source: &SourceMessage, numbering: &Numbering) -> Result<Rendered, Err
     let mut rendered = raw.to_owned();
     let mut splices = Vec::new();
     let mut numbered = Vec::new();
+    let mut labels = Vec::new();
     for part in parts(source)? {
         let index = part.index as usize;
         let content = content(&role, &part.value);
@@ -427,14 +589,18 @@ fn render(source: &SourceMessage, numbering: &Numbering) -> Result<Rendered, Err
             _ => None,
         };
         let classified = computed::classify(content, writer);
-        let number = tags::counts(classified.kind)
+        let counted = in_tail && tags::counts(classified.kind);
+        let number = counted
             .then(|| numbering.number_of(&source.mid, &index.to_string()))
             .flatten();
-        if tags::counts(classified.kind) && number.is_none() {
+        if counted && number.is_none() {
             return Err(Error("tag_numbering_not_ready".into()));
         }
         if let Some(number) = number {
             numbered.push((index, number));
+            if classified.kind == PartKind::ToolResultImageOnly {
+                labels.push((index, tags::image_label(number)));
+            }
         }
         let (Some(stored), Some(exposed)) = (stored, classified.exposed) else {
             continue;
@@ -460,6 +626,10 @@ fn render(source: &SourceMessage, numbering: &Numbering) -> Result<Rendered, Err
     }
     rendered = cc_step_codec::splice_admission_tags(&rendered, &splices)
         .map_err(|e| Error(e.to_string()))?;
+    for (index, label) in labels {
+        rendered = cc_step_codec::splice_image_label(&rendered, index, &label)
+            .map_err(|e| Error(e.to_string()))?;
+    }
     Ok((rendered, numbered))
 }
 
@@ -660,6 +830,40 @@ mod tests {
             .kind,
             PartKind::EmptyText
         );
+    }
+
+    /// An image-only tool result renders its number as a text block placed first
+    /// inside the `tool_result`, before the image; every byte the message held keeps
+    /// its spelling, and the record replays the same bytes after a restart.
+    #[test]
+    fn gateway_image_label_precedes_image_in_tool_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = r#"{"role":"user","content":[{ "type":"tool_result", "tool_use_id":"t\u0031", "content": [ {"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA=="}} ] },{"type":"text","text":"after"}]}"#;
+        let expected = original.replacen(
+            "\"content\": [ ",
+            "\"content\": [{\"type\":\"text\",\"text\":\"§1§ [image]\"}, ",
+            1,
+        );
+        let expected = expected.replacen("\"text\":\"after\"", "\"text\":\"§2§ after\"", 1);
+        let source = source(0, original);
+        for _ in 0..2 {
+            let db = store(dir.path());
+            let tags = tag_store(&db);
+            let ledger = StepLedger::from_shared(db).unwrap();
+            ledger
+                .with_actor(&scope(), |actor| {
+                    actor.admit(source.clone())?;
+                    freeze(actor, &tags, "reference", &source).unwrap();
+                    assert_eq!(served(actor, &source).unwrap().get(), expected);
+                    let record = actor.step_record(&source.mid)?.unwrap();
+                    let MessageOutcome::Applied(subjects) = record.answer.unwrap().outcome else {
+                        panic!("no applied outcome")
+                    };
+                    assert_eq!(subjects[0].tags, ["§1§"]);
+                    Ok(())
+                })
+                .unwrap();
+        }
     }
 
     #[test]

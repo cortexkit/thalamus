@@ -297,6 +297,12 @@ pub enum TransformOutcome {
     /// The transform is unavailable (route down / errored). Carries a readable reason
     /// for diagnostics. The gateway refuses the turn with a retryable overload response.
     Unavailable(String),
+    /// Unavailable for this turn, for a reason the person should be able to read: the
+    /// gateway refuses with the same retryable overload response and counts the same
+    /// degrade, but the response's message is this text. Used when a turn stops at the
+    /// context ceiling, so Claude Code's retries can give the compaction provider time
+    /// to deliver a view and its final error says why the turn stopped.
+    UnavailableWithMessage(String),
     /// The transform service answered, but its response failed a structural, encoding,
     /// or response-integrity fence. The gateway refuses the turn rather than forwarding
     /// untrusted output or silently substituting the raw request.
@@ -317,7 +323,7 @@ impl TransformOutcome {
         match self {
             Self::Rewritten(_) => "rewritten",
             Self::Passthrough => "passthrough",
-            Self::Unavailable(_) => "unavailable",
+            Self::Unavailable(_) | Self::UnavailableWithMessage(_) => "unavailable",
             Self::RawOnlyFence(_) => "raw_only_fence",
             Self::PeerRefused { .. } => "peer_refused",
         }
@@ -329,7 +335,9 @@ impl TransformOutcome {
     pub fn reason(&self) -> Option<&str> {
         match self {
             Self::Rewritten(_) | Self::Passthrough => None,
-            Self::Unavailable(reason) | Self::RawOnlyFence(reason) => Some(reason),
+            Self::Unavailable(reason)
+            | Self::UnavailableWithMessage(reason)
+            | Self::RawOnlyFence(reason) => Some(reason),
             Self::PeerRefused { message, .. } => Some(message),
         }
     }

@@ -1638,7 +1638,10 @@ async fn forward(
                         if let Ok(mut sink) = state.failure.lock() {
                             sink.fail(format!("refused turn: {detail}"));
                         }
-                        return Ok(transform_unavailable(plan.outcome_label));
+                        return Ok(match &plan.unavailable_message {
+                            Some(message) => overloaded_response(message.clone()),
+                            None => transform_unavailable(plan.outcome_label),
+                        });
                     }
 
                     forward_bytes = Bytes::from(plan.bytes.clone());
@@ -7054,6 +7057,24 @@ mod tests {
         ).await;
     }
 
+    /// A degraded turn the transform explains is the same retryable refusal, counted
+    /// the same way, but the person reads the transform's message instead of the
+    /// generic outage text.
+    #[tokio::test]
+    async fn unavailable_with_message_is_a_retryable_503_carrying_it() {
+        let message = "context_ceiling: This conversation reached its context ceiling (cause: view_timeout, size: 9 tokens, window: 5 tokens).";
+        assert_transform_refusal(
+            crate::TransformOutcome::UnavailableWithMessage(message.into()),
+            503,
+            serde_json::json!({
+                "type": "error",
+                "error": { "type": "overloaded_error", "message": message },
+            }),
+            false,
+        )
+        .await;
+    }
+
     async fn assert_transform_refusal(
         outcome: crate::TransformOutcome,
         status: u16,
@@ -7079,7 +7100,11 @@ mod tests {
         let state = test_proxy_state(upstream_port);
         let failure = Arc::clone(&state.failure);
         let before = failure.lock().unwrap().state().clone();
-        let unavailable = matches!(outcome, crate::TransformOutcome::Unavailable(_));
+        let unavailable = matches!(
+            outcome,
+            crate::TransformOutcome::Unavailable(_)
+                | crate::TransformOutcome::UnavailableWithMessage(_)
+        );
         let pipeline = Arc::new(crate::TransformPipeline::new(Box::new(Refuse(outcome))));
         let stats = pipeline.stats();
         *state.pipeline.write().unwrap() = Some(pipeline);

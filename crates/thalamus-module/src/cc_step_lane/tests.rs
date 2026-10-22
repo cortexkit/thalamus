@@ -75,6 +75,9 @@ pub(crate) struct FakeMc {
     views: Mutex<BTreeMap<u64, CompactionView>>,
     ride: Mutex<Option<CompactionView>>,
     ceiling: Mutex<Option<Value>>,
+    /// A Setup checkpoint the ready answer carries, `{tag_checkpoint, cut}`. A cut of
+    /// `"$newest"` names the Setup request's newest message.
+    checkpoint: Mutex<Option<Value>>,
     /// The tools the last composed catalog answer admitted, which ck-mc's authority
     /// gate checks a `ctx_*` tool call against.
     admitted: Mutex<Option<BTreeSet<String>>>,
@@ -168,6 +171,12 @@ impl Transport for FakeMc {
                 let mut value = json!({"answer":"ready","request_id":p["request_id"],"serializer_profile":if self.bad_echo.load(Ordering::SeqCst){"wrong"}else{"anthropic-messages"},"initial":{"compaction_id":"head","version":1,"range":{"from":0,"to":0},"replacement":[]}});
                 if let Some(ceiling) = self.ceiling.lock().unwrap().clone() {
                     value["ceiling"] = ceiling;
+                }
+                if let Some(mut checkpoint) = self.checkpoint.lock().unwrap().clone() {
+                    if checkpoint["cut"] == "$newest" {
+                        checkpoint["cut"] = p["newest"]["mid"].clone();
+                    }
+                    value["checkpoint"] = checkpoint;
                 }
                 value
             }
@@ -345,14 +354,15 @@ async fn no_fitting_view_refuses_instead_of_raw_forwarding() {
     let mut input = completion_tests::input();
     input.geometry.usable_hard = 1;
     let result = super::turn::apply(&rig.inner, &input).await;
-    assert!(
-        matches!(
-            result.outcome,
-            thalamus_core::TransformOutcome::Unavailable(_)
-        ),
-        "{:?}",
-        result.outcome
-    );
+    // The refusal stays retryable, so Claude Code's retries wait at the ceiling again,
+    // and its message names the ceiling's cause, the request's size and the window.
+    let thalamus_core::TransformOutcome::UnavailableWithMessage(message) = &result.outcome else {
+        panic!("{:?}", result.outcome)
+    };
+    assert!(message.starts_with("context_ceiling: "), "{message}");
+    for field in ["cause: ", "size: ", "window: 1 tokens"] {
+        assert!(message.contains(field), "{message}");
+    }
     assert!(rig.forwarded().is_empty());
     assert!(rig
         .mc
@@ -453,7 +463,17 @@ async fn upstream_overflow_is_observed_without_retry_and_attached_only_to_next_c
         .unwrap()
         .iter()
         .all(|n| !n.to_headers().contains_key("overflow")));
-    assert!(rig.turn(HELLO).await.starts_with("HTTP/1.1 503"));
+    // The ride brings no view, so the turn stops at the ceiling: the retryable 503,
+    // whose message names the ceiling's cause, size and window.
+    let stopped = rig.turn(HELLO).await;
+    assert!(stopped.starts_with("HTTP/1.1 503"), "{stopped}");
+    let body = error_body(&stopped);
+    assert_eq!(body["error"]["type"], "overloaded_error");
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(message.starts_with("context_ceiling: "), "{message}");
+    for field in ["cause: ", "size: ", "window: "] {
+        assert!(message.contains(field), "{message}");
+    }
     let calls = rig.mc.calls.lock().unwrap();
     let ride = calls
         .iter()
@@ -1331,4 +1351,461 @@ fn split_tags(text: &str) -> (Vec<u64>, String) {
     }
     out.push_str(rest);
     (numbers, out)
+}
+
+/// The JSON error body of an HTTP response the proxy wrote, chunked or not.
+fn error_body(response: &str) -> Value {
+    let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+    if !headers
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
+        return serde_json::from_str(body).unwrap();
+    }
+    let mut payload = Vec::new();
+    let mut source = body.as_bytes();
+    loop {
+        let end = source
+            .windows(2)
+            .position(|bytes| bytes == b"\r\n")
+            .unwrap();
+        let length =
+            usize::from_str_radix(std::str::from_utf8(&source[..end]).unwrap(), 16).unwrap();
+        source = &source[end + 2..];
+        if length == 0 {
+            break;
+        }
+        payload.extend_from_slice(&source[..length]);
+        source = &source[length + 2..];
+    }
+    serde_json::from_slice(&payload).unwrap()
+}
+
+fn setup_calls(rig: &Rig) -> Vec<Value> {
+    rig.mc
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|request| request["method"] == "compaction.setup")
+        .cloned()
+        .collect()
+}
+
+fn reference_of(session: &str) -> String {
+    cortexkit_role_llm_runner::session_ref::session_ref(HARNESS_CLAUDE_CODE, project(), session)
+}
+
+/// The served conversation's reply after `HELLO_NEXT`, as the fake provider answers.
+const HELLO_MORE: &str = r#"[{"role":"user","content":"hello"},{"role":"assistant","content":"hi"},{"role":"user","content":"next"},{"role":"assistant","content":"ok"},{"role":"user","content":"more"}]"#;
+
+/// A new Claude Code session whose first request carries a managed conversation's
+/// replies byte for byte (a fork, or a resume into a new session id) is refused at
+/// once with a worded terminal error, before anything of it is written. The
+/// conversation it was copied from goes on being served.
+#[tokio::test]
+async fn gateway_fork_digest_refused_but_inflight_admitted() {
+    let rig = rig().await;
+    assert!(rig.turn(HELLO).await.starts_with("HTTP/1.1 200"));
+    assert!(rig.turn(HELLO_NEXT).await.starts_with("HTTP/1.1 200"));
+    let setups = setup_calls(&rig).len();
+    let forwarded = rig.forwarded().len();
+    let refused = rig.turn_in("forked-session", HELLO_NEXT).await;
+    assert!(refused.starts_with("HTTP/1.1 400"), "{refused}");
+    let body = error_body(&refused);
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+    assert_eq!(
+        body["error"]["message"],
+        "fork_unsupported: Forks aren't supported for Magic Context sessions; use undo instead."
+    );
+    assert_eq!(rig.forwarded().len(), forwarded, "nothing went upstream");
+    assert_eq!(setup_calls(&rig).len(), setups, "no Setup for the fork");
+    assert!(!crate::async_compaction::Session::is_bound(
+        &rig.mids.shared_store(),
+        &reference_of("forked-session")
+    )
+    .unwrap());
+    let key = rig
+        .mids
+        .current_conversation_key("forked-session", None)
+        .unwrap();
+    assert!(
+        rig.inner.ledger.head(&key).unwrap().is_none(),
+        "no message of the fork was admitted"
+    );
+    // The served conversation's next turn carries the same replies and is admitted.
+    assert!(rig.turn(HELLO_MORE).await.starts_with("HTTP/1.1 200"));
+    assert_eq!(rig.forwarded().len(), forwarded + 1);
+    // A conversation already being served is never checked, even when another
+    // session's conversation holds every reply it carries.
+    let other = r#"[{"role":"user","content":"hello"},{"role":"assistant","content":"elsewhere"},{"role":"user","content":"next"}]"#;
+    assert!(rig
+        .turn_in("served-session", other)
+        .await
+        .starts_with("HTTP/1.1 200"));
+    let reply = crate::async_compaction::admission::witness_digest(
+        br#"{"role":"assistant","content":"elsewhere"}"#,
+    );
+    rig.mids
+        .shared_store()
+        .with_conn_fenced(|conn| {
+            conn.execute(
+                "INSERT INTO cc_async_compaction_fork_witness VALUES (?1,?2,'step-session')",
+                rusqlite::params![reply, reference_of("step-session")],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let continued = r#"[{"role":"user","content":"hello"},{"role":"assistant","content":"elsewhere"},{"role":"user","content":"next"},{"role":"assistant","content":"ok"},{"role":"user","content":"more"}]"#;
+    let served = rig.turn_in("served-session", continued).await;
+    assert!(served.starts_with("HTTP/1.1 200"), "{served}");
+}
+
+/// A fork carries every reply of the conversation it copies. A new session holding
+/// one managed reply among replies no managed conversation holds is not a copy of
+/// one, and is admitted.
+#[tokio::test]
+async fn a_new_session_holding_one_managed_reply_among_others_is_admitted() {
+    let rig = rig().await;
+    assert!(rig.turn(HELLO).await.starts_with("HTTP/1.1 200"));
+    assert!(rig.turn(HELLO_NEXT).await.starts_with("HTTP/1.1 200"));
+    let mixed = r#"[{"role":"user","content":"hello"},{"role":"assistant","content":"hi"},{"role":"user","content":"next"},{"role":"assistant","content":"a reply no conversation holds"},{"role":"user","content":"more"}]"#;
+    let admitted = rig.turn_in("mixed-session", mixed).await;
+    assert!(admitted.starts_with("HTTP/1.1 200"), "{admitted}");
+}
+
+/// A Setup checkpoint's cut message missing from a later lineage (a rewind went
+/// past it) numbers that lineage from its first message with the same checkpoint.
+/// That lineage claims no descent, so none of the earlier lineage's frozen bytes,
+/// which showed the history before the cut without a number, carry over.
+#[tokio::test]
+async fn gateway_setup_checkpoint_cut_gone_numbers_from_the_lineage_start() {
+    let rig = rig().await;
+    *rig.mc.checkpoint.lock().unwrap() = Some(json!({"tag_checkpoint": 500, "cut": "$newest"}));
+    assert!(rig.turn(HELLO_NEXT).await.starts_with("HTTP/1.1 200"));
+    assert_eq!(split_tags(&rig.forwarded_raw()[0]).0, [501]);
+    assert!(rig.turn(HELLO_MORE).await.starts_with("HTTP/1.1 200"));
+    assert_eq!(split_tags(&rig.forwarded_raw()[1]).0, [501, 502, 503]);
+    let rewound = r#"[{"role":"user","content":"hello"},{"role":"assistant","content":"hi"},{"role":"user","content":"instead"}]"#;
+    let response = rig.turn(rewound).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert_eq!(split_tags(&rig.forwarded_raw()[2]).0, [501, 502, 503]);
+}
+
+/// A brand-new session never carries a reply, so a first prompt equal to a managed
+/// conversation's is admitted; so is a session resumed from before the gateway
+/// managed it, whose replies no managed conversation holds, numbered from its start.
+#[tokio::test]
+async fn gateway_new_session_with_an_identical_first_prompt_is_admitted() {
+    let rig = rig().await;
+    assert!(rig.turn(HELLO).await.starts_with("HTTP/1.1 200"));
+    assert!(rig.turn(HELLO_NEXT).await.starts_with("HTTP/1.1 200"));
+    assert!(rig
+        .turn_in("same-prompt-session", HELLO)
+        .await
+        .starts_with("HTTP/1.1 200"));
+    let resumed = r#"[{"role":"user","content":"hello"},{"role":"assistant","content":"an earlier reply"},{"role":"user","content":"next"}]"#;
+    assert!(rig
+        .turn_in("resumed-session", resumed)
+        .await
+        .starts_with("HTTP/1.1 200"));
+    let forwarded = rig.forwarded_raw();
+    let (numbers, _) = split_tags(forwarded.last().unwrap());
+    assert_eq!(numbers, [1, 2, 3], "numbered from its start");
+}
+
+/// A Setup checkpoint anchors the conversation's numbers: with its cut at a message
+/// the conversation holds, that message shows the checkpoint plus one and the earlier
+/// history no number; a cut the conversation does not hold numbers from its start.
+#[tokio::test]
+async fn gateway_setup_checkpoint_anchors_numbering_at_its_cut() {
+    for (cut, expected) in [
+        ("$newest", vec![501]),
+        ("ccm-elsewhere", vec![501, 502, 503]),
+    ] {
+        let rig = rig().await;
+        *rig.mc.checkpoint.lock().unwrap() = Some(json!({"tag_checkpoint": 500, "cut": cut}));
+        assert!(rig.turn(HELLO_NEXT).await.starts_with("HTTP/1.1 200"));
+        let (numbers, _) = split_tags(&rig.forwarded_raw()[0]);
+        assert_eq!(numbers, expected, "cut {cut}");
+        // Replies keep counting from there.
+        assert!(rig.turn(HELLO_MORE).await.starts_with("HTTP/1.1 200"));
+        let (numbers, _) = split_tags(&rig.forwarded_raw()[1]);
+        let last = *expected.last().unwrap();
+        assert_eq!(
+            &numbers[numbers.len() - 2..],
+            [last + 1, last + 2],
+            "cut {cut}"
+        );
+    }
+}
+
+/// Every Setup answer's checkpoint is honoured before a number is frozen: after a
+/// refused Setup, on the ready answer that follows, and on a recorded answer that is
+/// replayed without a call (as after a crash between recording and anchoring).
+#[tokio::test]
+async fn gateway_setup_checkpoint_is_honoured_on_every_setup() {
+    let rig = rig().await;
+    *rig.mc.checkpoint.lock().unwrap() = Some(json!({"tag_checkpoint": 70, "cut": "ccm-0"}));
+    *rig.mc.setup_refusal.lock().unwrap() = Some(("provider_busy".into(), None));
+    assert!(rig.turn(HELLO).await.starts_with("HTTP/1.1 503"));
+    *rig.mc.setup_refusal.lock().unwrap() = None;
+    assert!(rig.turn(HELLO).await.starts_with("HTTP/1.1 200"));
+    assert_eq!(split_tags(&rig.forwarded_raw()[0]).0, [71]);
+    assert!(rig.turn(HELLO_NEXT).await.starts_with("HTTP/1.1 200"));
+    assert_eq!(split_tags(&rig.forwarded_raw()[1]).0, [71, 72, 73]);
+    assert_eq!(setup_calls(&rig).len(), 2);
+
+    // A recorded answer the gateway replays without a call anchors the same way.
+    let rig = rig_with_recorded_setup(json!({"tag_checkpoint": 40, "cut": "ccm-0"})).await;
+    assert!(rig.turn(HELLO).await.starts_with("HTTP/1.1 200"));
+    assert!(
+        setup_calls(&rig).is_empty(),
+        "the recorded answer was replayed"
+    );
+    assert_eq!(split_tags(&rig.forwarded_raw()[0]).0, [41]);
+}
+
+/// A rig whose store already holds a ready Setup answer for the test conversation,
+/// carrying `checkpoint`, with no anchor and no number frozen yet.
+async fn rig_with_recorded_setup(checkpoint: Value) -> Rig {
+    let rig = rig().await;
+    let answer = json!({"answer":"ready","request_id":"recorded","serializer_profile":"anthropic-messages","initial":{"compaction_id":"head","version":1,"range":{"from":0,"to":0},"replacement":[]},"checkpoint":checkpoint});
+    rig.mids
+        .shared_store()
+        .with_conn_fenced(|conn| {
+            conn.execute(
+                "INSERT INTO cc_async_compaction_setup VALUES (?1,?2)",
+                rusqlite::params![
+                    reference_of("step-session"),
+                    serde_json::to_vec(&answer).unwrap()
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    rig
+}
+
+/// Claude Code has no standalone Magic Context to hand a session back to, and a
+/// runner that cannot take a checkpoint cannot number a moved session: both Setup
+/// refusals end the request with a worded terminal error, never the retryable 503.
+#[tokio::test]
+async fn standalone_and_checkpoint_setup_refusals_are_http_terminal() {
+    for code in [
+        "standalone_session_not_migrated",
+        "tag_checkpoint_unsupported",
+    ] {
+        assert_setup_refusal_is_http_terminal(code).await;
+    }
+}
+
+/// Magic Context cannot move a conversation whose state from its earlier full-array
+/// route it cannot read: the Setup refusal this contract version does not name is
+/// recognised by its exact code and ends the request with a worded terminal error.
+#[tokio::test]
+async fn full_array_state_unreadable_is_http_terminal() {
+    assert_setup_refusal_is_http_terminal("full_array_state_unreadable").await;
+}
+
+/// Magic Context cannot move a conversation whose full-array state matches more than
+/// one key: refused terminally by exact name, like the unreadable state.
+#[tokio::test]
+async fn full_array_key_ambiguous_is_http_terminal() {
+    assert_setup_refusal_is_http_terminal("full_array_key_ambiguous").await;
+}
+
+async fn assert_setup_refusal_is_http_terminal(code: &str) {
+    let rig = rig().await;
+    *rig.mc.setup_refusal.lock().unwrap() = Some((code.into(), None));
+    let refused = rig.turn(HELLO).await;
+    assert!(refused.starts_with("HTTP/1.1 400"), "{code}: {refused}");
+    assert_eq!(
+        error_body(&refused)["error"]["message"],
+        format!("{code}: refused by the fake provider")
+    );
+    assert!(rig.forwarded_raw().is_empty());
+}
+
+/// An image-only tool result shows its number as a text block placed first inside
+/// the `tool_result`, before the image, in the request the provider receives, with
+/// the cache-marker budget intact, and the same bytes on the next turn.
+#[tokio::test]
+async fn image_label_reaches_the_provider_inside_its_tool_result() {
+    let rig = rig().await;
+    let image = r#"{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}}"#;
+    let screenshot = format!(
+        r#"[{{"role":"user","content":"look"}},{{"role":"assistant","content":[{{"type":"tool_use","id":"toolu_1","name":"screenshot","input":{{}}}}]}},{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"toolu_1","content":[{image}]}}]}}]"#
+    );
+    let labelled = format!(
+        r#"{{"type":"tool_result","tool_use_id":"toolu_1","content":[{{"type":"text","text":"§2§ [image]"}},{image}"#
+    );
+    assert!(rig.turn(&screenshot).await.starts_with("HTTP/1.1 200"));
+    let next = format!(
+        r#"{}{{"role":"assistant","content":"ok"}},{{"role":"user","content":"again"}}]"#,
+        screenshot.strip_suffix(']').unwrap().to_owned() + ","
+    );
+    assert!(rig.turn(&next).await.starts_with("HTTP/1.1 200"));
+    for body in rig.forwarded_raw() {
+        assert!(body.contains(&labelled), "{body}");
+        assert_eq!(body.matches("[image]").count(), 1, "{body}");
+        assert!(body.matches("cache_control").count() <= 4, "{body}");
+    }
+}
+
+/// A restore of an older copy of the gateway's store starts the conversation's new
+/// lineage numbered right after the sidecar's tag high-water, whatever the Setup
+/// checkpoint says. The new lineage exists before the new Setup, which runs once
+/// for it: no lineage gets a second ready Setup answer, since later requests replay
+/// the recorded one.
+#[tokio::test]
+async fn gateway_restore_starts_at_sidecar_high_water() {
+    let rig = rig().await;
+    *rig.mc.checkpoint.lock().unwrap() = Some(json!({"tag_checkpoint": 3, "cut": "$newest"}));
+    assert!(rig.turn(HELLO).await.starts_with("HTTP/1.1 200"));
+    assert!(rig.turn(HELLO_NEXT).await.starts_with("HTTP/1.1 200"));
+    let runtime = rig.runtime().await;
+    let old_lineage = runtime.binding.lock().unwrap().scope.lineage_id();
+    let shared = rig.mids.shared_store();
+    let path: String = shared
+        .with_read(|c| {
+            c.query_row(
+                "SELECT file FROM pragma_database_list WHERE name='main'",
+                [],
+                |r| r.get(0),
+            )
+        })
+        .unwrap();
+    let backup = std::path::Path::new(&path).with_extension("restore-start.db");
+    shared
+        .with_read(|c| c.backup(rusqlite::DatabaseName::Main, &backup, None))
+        .unwrap();
+    // After the backup the conversation showed higher numbers, which the restored
+    // copy does not remember.
+    let lost = rig.inner.tags.exposed(&runtime.reference).unwrap() + 20;
+    rig.inner.tags.expose(&runtime.reference, lost).unwrap();
+    rig.inner.high_water.close().unwrap();
+    let source = rusqlite::Connection::open(&backup).unwrap();
+    let mut destination = rusqlite::Connection::open(&path).unwrap();
+    rusqlite::backup::Backup::new(&source, &mut destination)
+        .unwrap()
+        .run_to_completion(256, Duration::ZERO, None)
+        .unwrap();
+    drop(destination);
+    let handle = crate::high_water::open(shared, std::path::Path::new(&path)).unwrap();
+    assert!(handle.report().scrubbed);
+    let high_water = handle.floor(thalamus_runner_core::high_water::TAGS.name);
+    assert!(high_water >= lost, "the sidecar bounds every number shown");
+    let lane = StepLane::new(StepLaneConfig {
+        high_water: handle.clone(),
+        transport: rig.mc.clone(),
+        bus: Arc::new(FakeBus::default()),
+        module_id: "magic-context".into(),
+        mids: rig.mids.clone(),
+        usage_store: UsageStore::new(),
+        commands: CommandIntegration {
+            commands: rig.inner.commands.commands.clone(),
+            wake: Arc::new(Wake),
+            response_observations: ResponseObservationStore::new(),
+        },
+        budgets: Budgets::default(),
+    })
+    .unwrap();
+    lane.recover_startup().await.unwrap();
+    let recovered = lane
+        .inner
+        .stored_runtime(&runtime.reference)
+        .unwrap()
+        .unwrap();
+    let new_lineage = recovered.binding.lock().unwrap().scope.lineage_id();
+    assert_ne!(new_lineage, old_lineage);
+    let setups_before = setup_calls(&rig);
+    assert!(
+        setups_before
+            .iter()
+            .all(|setup| setup["params"]["lineage_id"] == old_lineage),
+        "the new lineage exists before any Setup for it"
+    );
+    let mut input = completion_tests::input();
+    input.body = body(HELLO_MORE);
+    input.wire_message_count = 5;
+    let result = lane.apply(&input).await;
+    let thalamus_core::TransformOutcome::Rewritten(bytes) = &result.outcome else {
+        panic!("{:?}", result.outcome)
+    };
+    let (numbers, _) = split_tags(&String::from_utf8_lossy(bytes));
+    assert_eq!(
+        numbers.first(),
+        Some(&(high_water + 1)),
+        "the new lineage starts right after the sidecar's high-water: {numbers:?}"
+    );
+    let setups = setup_calls(&rig);
+    assert_eq!(setups.len(), setups_before.len() + 1);
+    assert_eq!(setups.last().unwrap()["params"]["lineage_id"], new_lineage);
+    let mut lineages: Vec<_> = setups
+        .iter()
+        .map(|setup| setup["params"]["lineage_id"].as_str().unwrap().to_owned())
+        .collect();
+    let all = lineages.len();
+    lineages.sort();
+    lineages.dedup();
+    assert_eq!(lineages.len(), all, "no lineage ran Setup twice");
+}
+
+/// The rows of `reference` in the fork-evidence table.
+fn witness_rows(rig: &Rig, reference: &str) -> i64 {
+    rig.mids
+        .shared_store()
+        .with_read(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM cc_async_compaction_fork_witness WHERE session_ref=?1",
+                [reference],
+                |row| row.get(0),
+            )
+        })
+        .unwrap()
+}
+
+fn unbind(rig: &Rig, reference: &str) {
+    rig.mids
+        .shared_store()
+        .with_conn_fenced(|conn| {
+            conn.execute(
+                "DELETE FROM cc_async_compaction_binding WHERE session_ref=?1",
+                [reference],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// Fork evidence lives and dies with its conversation: once a conversation's binding
+/// is removed and its evidence forgotten, as an expiry must do, no witness row of it
+/// is left, and a new session carrying its replies is admitted as new.
+#[tokio::test]
+async fn an_expired_conversation_leaves_no_fork_evidence() {
+    let rig = rig().await;
+    assert!(rig.turn(HELLO).await.starts_with("HTTP/1.1 200"));
+    assert!(rig.turn(HELLO_NEXT).await.starts_with("HTTP/1.1 200"));
+    let reference = reference_of("step-session");
+    assert!(witness_rows(&rig, &reference) > 0);
+    unbind(&rig, &reference);
+    rig.runtime().await.session.forget_fork_witness().unwrap();
+    assert_eq!(witness_rows(&rig, &reference), 0);
+    let copied = rig.turn_in("copied-session", HELLO_NEXT).await;
+    assert!(copied.starts_with("HTTP/1.1 200"), "{copied}");
+}
+
+/// A witness counts only while its conversation is still bound, so even evidence
+/// left behind by a removal that did not forget it never marks a fork.
+#[tokio::test]
+async fn a_fork_witness_counts_only_while_its_conversation_is_bound() {
+    let rig = rig().await;
+    assert!(rig.turn(HELLO).await.starts_with("HTTP/1.1 200"));
+    assert!(rig.turn(HELLO_NEXT).await.starts_with("HTTP/1.1 200"));
+    let reference = reference_of("step-session");
+    unbind(&rig, &reference);
+    assert!(witness_rows(&rig, &reference) > 0);
+    let copied = rig.turn_in("copied-session", HELLO_NEXT).await;
+    assert!(copied.starts_with("HTTP/1.1 200"), "{copied}");
 }

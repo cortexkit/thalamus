@@ -173,7 +173,9 @@ fn describe_and_answers_are_wrapped_once_and_declare_only_served_runner_groups()
             "tags",
             "delivery_order",
             "send_status",
-            "steer"
+            "steer",
+            "compaction",
+            "tag_checkpoint"
         ]
     );
     assert_eq!(checked.delivery_order_modes, Some(vec!["steer".into()]));
@@ -1799,4 +1801,18 @@ fn a_single_message_that_fits_only_unwrapped_is_refused_by_name() {
     let detail = refusal.detail.unwrap();
     assert!(detail["bytes"].as_u64().unwrap() > FRAME_LIMIT as u64);
     assert_eq!(detail["subject"]["ordinal"], 0);
+}
+
+/// The gateway serves no run ops, run status or stream: Claude Code's turns are not
+/// runs it reports. So `session.head` never carries a `last_run_state`, the one place
+/// a ceiling wait or a ceiling stop would otherwise show; its ceiling refusal goes to
+/// Claude Code instead, naming window, size and cause.
+#[test]
+fn session_head_never_reports_a_run_state() {
+    let fixture = Fixture::new();
+    fixture.admit("hello");
+    fixture.admit("next");
+    let head = fixture.call(ops::SESSION_HEAD, json!({})).unwrap();
+    assert!(head.get("last_run_state").is_none(), "{head}");
+    assert!(head.get("lineage_id").is_some(), "{head}");
 }

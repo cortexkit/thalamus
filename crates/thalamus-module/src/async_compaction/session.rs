@@ -34,6 +34,10 @@ CREATE TABLE cc_async_compaction_context(session_ref TEXT PRIMARY KEY, model TEX
 CREATE TABLE cc_async_compaction_loss(session_ref TEXT PRIMARY KEY, original_scope TEXT NOT NULL, floors TEXT NOT NULL);
 CREATE TABLE cc_async_compaction_generation(session_ref TEXT PRIMARY KEY, generation_floor TEXT NOT NULL);
 CREATE TABLE cc_async_compaction_branch(session_ref TEXT PRIMARY KEY, original_scope TEXT NOT NULL, target_scope TEXT);
+" }, Migration { version: 3, statements: "
+-- One row per model reply a managed conversation admitted, by the digest of its ingest
+-- bytes: a new session's first request is matched against it to recognise a fork.
+CREATE TABLE cc_async_compaction_fork_witness(digest TEXT NOT NULL, session_ref TEXT NOT NULL, session_id TEXT NOT NULL, PRIMARY KEY(digest,session_ref)) WITHOUT ROWID;
 " }];
 
 #[derive(Debug)]
@@ -336,6 +340,35 @@ impl Session {
                 ))
             })
             .collect()
+    }
+
+    /// Forget this conversation's fork evidence, the digests of the model replies it
+    /// admitted. The gateway has no conversation expiry or deletion today; whatever
+    /// later removes a conversation's binding must call this with it, so the replies of
+    /// a conversation that is gone never mark a new session as its fork. A witness
+    /// whose binding is gone already stops counting (`admission::fork_parent`); this
+    /// removes the rows too.
+    pub fn forget_fork_witness(&self) -> Result<(), Error> {
+        self.store.with_conn_fenced(|conn| {
+            conn.execute(
+                "DELETE FROM cc_async_compaction_fork_witness WHERE session_ref=?1",
+                [&self.reference],
+            )?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// Whether the gateway has bound a conversation to `reference`, without loading
+    /// every binding.
+    pub fn is_bound(store: &SqliteStore, reference: &str) -> Result<bool, Error> {
+        Ok(store.with_read(|conn| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM cc_async_compaction_binding WHERE session_ref=?1)",
+                [reference],
+                |r| r.get(0),
+            )
+        })?)
     }
 
     pub fn bind(&self, binding: &Binding) -> Result<(), Error> {

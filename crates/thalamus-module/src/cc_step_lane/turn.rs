@@ -40,6 +40,22 @@ fn fence(reason: impl Into<String>) -> Stop {
 fn unavailable(reason: impl Into<String>) -> Stop {
     Stop(TransformOutcome::Unavailable(reason.into()))
 }
+/// The context ceiling's refusal. It is the retryable 503: each of Claude Code's
+/// retries waits at the ceiling again, which gives Magic Context time to deliver a
+/// view. The gateway serves no runs, so it reports the ceiling on the refused request
+/// itself: the message names the cause, the request's estimated size and the window,
+/// in tokens, and Claude Code shows it once its retries run out.
+fn ceiling(cause: &str, size: u64, window: u64) -> Stop {
+    Stop(TransformOutcome::UnavailableWithMessage(format!(
+        "context_ceiling: This conversation reached its context ceiling, so this turn was not sent (cause: {cause}, size: {size} tokens, window: {window} tokens)."
+    )))
+}
+/// Setup refusals Magic Context sends that this contract version does not name, and
+/// that retrying cannot change: the conversation's state from Magic Context's earlier
+/// full-array route cannot be read, or matches more than one key. Matched by exact
+/// name; every other unknown code stays retryable.
+const TERMINAL_UNNAMED_SETUP_REFUSALS: &[&str] =
+    &["full_array_state_unreadable", "full_array_key_ambiguous"];
 fn sha256(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
@@ -50,20 +66,37 @@ impl From<async_compaction::Error> for Stop {
 }
 impl From<async_compaction::SetupFailure> for Stop {
     fn from(error: async_compaction::SetupFailure) -> Self {
-        // Only this explicit structural role code is terminal at the HTTP
-        // boundary. Other refusals, including future codes, retain the 503 path.
-        if error
-            .code
-            .as_ref()
-            .is_some_and(|code| code.is_setup_identity_mismatch())
-        {
-            Stop(TransformOutcome::PeerRefused {
-                code: "setup_identity_mismatch".into(),
-                message: "setup_identity_mismatch: The session's route does not match its Setup."
-                    .into(),
-            })
-        } else {
-            unavailable(error.to_string())
+        // Only these explicit role codes are terminal at the HTTP boundary. Other
+        // refusals, including future codes, retain the 503 path.
+        use contract::errors::RefuseCode;
+        match error.code.as_ref() {
+            Some(code) if code.is_setup_identity_mismatch() => {
+                Stop(TransformOutcome::PeerRefused {
+                    code: "setup_identity_mismatch".into(),
+                    message:
+                        "setup_identity_mismatch: The session's route does not match its Setup."
+                            .into(),
+                })
+            }
+            // Claude Code has no standalone Magic Context to hand the session back to,
+            // and a runner that cannot take the provider's checkpoint cannot number the
+            // session, so both end the request by name; retrying cannot change them.
+            Some(
+                code @ (RefuseCode::StandaloneSessionNotMigrated
+                | RefuseCode::TagCheckpointUnsupported),
+            ) => Stop(TransformOutcome::PeerRefused {
+                code: code.as_str().into(),
+                message: error.to_string(),
+            }),
+            Some(code @ RefuseCode::Unknown(name))
+                if TERMINAL_UNNAMED_SETUP_REFUSALS.contains(&name.as_str()) =>
+            {
+                Stop(TransformOutcome::PeerRefused {
+                    code: code.as_str().into(),
+                    message: error.to_string(),
+                })
+            }
+            _ => unavailable(error.to_string()),
         }
     }
 }
@@ -430,6 +463,14 @@ async fn apply_inner(
             None,
         );
     };
+    // Before the lineage lookup below, which can create the session's step head.
+    if let Err(Stop(outcome)) = refuse_fork(
+        lane,
+        input,
+        &crate::runner_read::session_ref(project, &input.session_id, input.agent_id.as_deref()),
+    ) {
+        return refusal(outcome, None, None);
+    }
     let pre_key = match lane
         .mids
         .current_conversation_key(&input.session_id, input.agent_id.as_deref())
@@ -521,17 +562,95 @@ async fn apply_inner(
     result
 }
 
+/// Refuse a new Claude Code session that carries a managed conversation's history,
+/// such as a fork or a resume into a new session id, before anything of it is
+/// written: no binding, message id, admission, Setup or upstream request.
+///
+/// Only a conversation the gateway has not bound yet is checked, so a conversation
+/// already being served, its retries and its in-flight requests are never refused.
+/// A brand-new session's first request carries no model reply and is never a fork. A
+/// request that does carry replies is a fork when another session's managed
+/// conversation admitted every one of them byte for byte; a session resumed from
+/// before the gateway managed it is admitted as new unless one managed conversation
+/// holds every reply it carries.
+fn refuse_fork(lane: &LaneInner, input: &TransformInput, reference: &str) -> Result<(), Stop> {
+    let known = lane
+        .sessions
+        .lock()
+        .map_err(|_| unavailable("session registry poisoned"))?
+        .contains_key(reference);
+    if known || async_compaction::Session::is_bound(&lane.mids.shared_store(), reference)? {
+        return Ok(());
+    }
+    // A request that does not decode is refused by the admission that follows, with
+    // its own reason; only a decodable request can be recognised as a fork.
+    let Ok(messages) = cc_step_codec::request_messages(&input.body) else {
+        return Ok(());
+    };
+    let mut replies = Vec::new();
+    {
+        let mut cache = lane
+            .message_cache
+            .lock()
+            .map_err(|_| unavailable("message cache poisoned"))?;
+        for raw in messages {
+            #[derive(serde::Deserialize)]
+            struct Role<'a> {
+                #[serde(borrow)]
+                role: std::borrow::Cow<'a, str>,
+            }
+            let Ok(message) = cache.ingest(raw) else {
+                return Ok(());
+            };
+            let Ok(role) = serde_json::from_str::<Role<'_>>(message.raw().get()) else {
+                return Ok(());
+            };
+            if role.role == "assistant" {
+                replies.push(admission::witness_digest(message.raw().get().as_bytes()));
+            }
+        }
+    }
+    let Some(parent) =
+        admission::fork_parent(&lane.mids.shared_store(), &input.session_id, &replies)?
+    else {
+        return Ok(());
+    };
+    tracing::warn!(
+        reason = cortexkit_role_llm_runner::errors::FORK_UNSUPPORTED,
+        parent = parent.as_deref().unwrap_or(""),
+        "a new session carries a managed conversation's history"
+    );
+    Err(Stop(TransformOutcome::PeerRefused {
+        code: cortexkit_role_llm_runner::errors::FORK_UNSUPPORTED.into(),
+        message: format!(
+            "{}: Forks aren't supported for Magic Context sessions; use undo instead.",
+            cortexkit_role_llm_runner::errors::FORK_UNSUPPORTED
+        ),
+    }))
+}
+
+/// The provider context of a lineage that continues `held`'s history through the
+/// prefix `logical` shares with it. `cut` is the conversation's Setup checkpoint
+/// cut, if it has one. A lineage whose shared prefix ends before that cut numbers
+/// from its first message instead, which changes numbers the prefix showed, so it
+/// claims no descent: it inherits none of the old lineage's frozen bytes, and the
+/// provider reads it from scratch.
 fn provider_context(
     held: &HeldActor,
     known: &[SourceMessage],
     logical: &[Vec<u8>],
     session: &str,
+    cut: Option<&str>,
 ) -> thalamus_core::mid::provider_context::ProviderContext {
     let last = known
         .iter()
         .zip(logical)
         .take_while(|(source, bytes)| source.ingest == **bytes)
         .last();
+    let cut_lost = cut
+        .and_then(|cut| known.iter().find(|source| source.mid == cut))
+        .is_some_and(|cut| last.is_none_or(|(source, _)| source.ordinal < cut.ordinal));
+    let last = last.filter(|_| !cut_lost);
     thalamus_core::mid::provider_context::ProviderContext {
         session: session.into(),
         descends_from: last.map(
@@ -670,8 +789,9 @@ async fn run(
         .map_err(|_| unavailable("session binding poisoned"))?
         .session
         .clone();
+    let cut = admission::setup_cut(&lane.tags, &runtime.reference)?;
     if held.scope().conversation_key != key {
-        let context = provider_context(&held, &known, &logical, &session);
+        let context = provider_context(&held, &known, &logical, &session, cut.as_deref());
         let scope = lane
             .ledger
             .fork(held.scope(), &key, Some(context))
@@ -717,7 +837,7 @@ async fn run(
                 "installed hook view no longer matches source history",
             ));
         }
-        let context = provider_context(&held, &known, &logical, &session);
+        let context = provider_context(&held, &known, &logical, &session, cut.as_deref());
         let scope = lane
             .ledger
             .fork(held.scope(), &key, Some(context))
@@ -750,6 +870,10 @@ async fn run(
     if held.actor().next_ordinal().map_err(ledger_error)? != sources.len() as u64 {
         return Err(fence("source ordinals are not contiguous"));
     }
+    let conversation = admission::Conversation {
+        reference: &runtime.reference,
+        session_id: &input.session_id,
+    };
     for (index, bytes) in logical.iter().enumerate().skip(sources.len()) {
         let provenance = wire_raw
             .iter()
@@ -757,7 +881,7 @@ async fn run(
             .map(|(_, raw)| raw.get().as_bytes().to_vec())
             .unwrap_or_else(|| bytes.clone());
         let source = SourceMessage::native(index as u64, bytes.clone(), provenance);
-        let admitted = admission::admit(&held.actor(), source, at)?;
+        let admitted = admission::admit_witnessed(&held.actor(), source, at, Some(&conversation))?;
         sources.push(admitted.source);
     }
     let carried = logical.len();
@@ -774,7 +898,20 @@ async fn run(
     let isolated = side || truncated;
     let completion =
         completion::open(lane, &held, &sources[..carried], isolated).map_err(ledger_error)?;
-    admission::freeze_all(&held.actor(), &lane.tags, &runtime.reference, &sources)?;
+    // A side or truncated request replays the conversation's recorded Setup, so its
+    // checkpoint is already known. Every other request freezes numbers only after
+    // this turn's Setup answer has anchored them (below).
+    if isolated {
+        if let Some(setup) = runtime.session.recorded_setup()? {
+            admission::honour_setup_checkpoint(
+                &lane.tags,
+                &runtime.reference,
+                setup.checkpoint(),
+                &sources,
+            )?;
+        }
+        admission::freeze_all(&held.actor(), &lane.tags, &runtime.reference, &sources)?;
+    }
     let binding = Binding {
         project: project.into(),
         session: session.clone(),
@@ -907,7 +1044,17 @@ async fn run(
         .await;
     lane.step_stats
         .setup_refusal(runtime.session.last_setup_refusal());
-    setup_outcome?;
+    let setup = setup_outcome?;
+    // The Setup answer's checkpoint is where numbering starts, so it is anchored
+    // before any number of this conversation is frozen, on every answer (recorded or
+    // fresh): a conversation that already has an anchor keeps it.
+    admission::honour_setup_checkpoint(
+        &lane.tags,
+        &runtime.reference,
+        setup.checkpoint(),
+        &sources,
+    )?;
+    admission::freeze_all(&held.actor(), &lane.tags, &runtime.reference, &sources)?;
     if !side && !truncated {
         let envelope = thalamus_core::replace_messages_array(&input.body, &[])
             .map_err(|e| unavailable(e.to_string()))?;
@@ -1088,9 +1235,7 @@ async fn run(
         cause,
     } = initial
     {
-        return Err(unavailable(format!(
-            "context_ceiling: {cause}: size={size}, window={window}"
-        )));
+        return Err(ceiling(cause, size, window));
     }
     loop {
         if machine.waiting().is_some() {
@@ -1121,9 +1266,7 @@ async fn run(
                 cause,
             } => {
                 advance(lane, runtime, input, &sources, &lineage, estimate, None)?;
-                return Err(unavailable(format!(
-                    "context_ceiling: {cause}: size={size}, window={window}"
-                )));
+                return Err(ceiling(cause, size, window));
             }
             Action::Waiting(waiting) => {
                 advance(lane, runtime, input, &sources, &lineage, estimate, None)?;
@@ -1425,9 +1568,31 @@ async fn recover_branch_locked(lane: &LaneInner, runtime: &RuntimeSession) -> Re
         .session
         .reset_engine_for_branch()
         .map_err(|e| e.to_string())?;
+    let conversation = admission::Conversation {
+        reference: &runtime.reference,
+        session_id: &binding.session_id,
+    };
     for source in &sources {
-        admission::admit(&held.actor(), source.clone(), now_ms() as i64)
-            .map_err(|e| e.to_string())?;
+        admission::admit_witnessed(
+            &held.actor(),
+            source.clone(),
+            now_ms() as i64,
+            Some(&conversation),
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    if let Some(setup) = runtime
+        .session
+        .recorded_setup()
+        .map_err(|e| e.to_string())?
+    {
+        admission::honour_setup_checkpoint(
+            &lane.tags,
+            &runtime.reference,
+            setup.checkpoint(),
+            &sources,
+        )
+        .map_err(|e| e.to_string())?;
     }
     admission::freeze_all(&held.actor(), &lane.tags, &runtime.reference, &sources)
         .map_err(|e| e.to_string())?;
@@ -1526,8 +1691,13 @@ async fn recover_state_loss_locked(
         .restart(&runtime.reference, floors.tags)
         .map_err(|e| e.to_string())?;
     let at = now_ms() as i64;
+    let conversation = admission::Conversation {
+        reference: &runtime.reference,
+        session_id: &binding.session_id,
+    };
     for source in &sources {
-        admission::admit(&held.actor(), source.clone(), at).map_err(|e| e.to_string())?;
+        admission::admit_witnessed(&held.actor(), source.clone(), at, Some(&conversation))
+            .map_err(|e| e.to_string())?;
     }
     admission::freeze_all(&held.actor(), &lane.tags, &runtime.reference, &sources)
         .map_err(|e| e.to_string())?;

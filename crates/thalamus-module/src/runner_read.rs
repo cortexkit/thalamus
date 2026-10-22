@@ -434,12 +434,20 @@ pub(crate) fn describe() -> describe::RoleDescribe {
         )],
         env!("CARGO_PKG_VERSION"),
     )
+    // `compaction`: the gateway runs the runner half of compaction-provider itself
+    // (Setup, advance notices, views at a step boundary, rides, the ceiling, native
+    // markers). It serves no run ops, run status or stream, so it has no run state or
+    // ceiling wait to report; its ceiling refusal names window, size and cause.
+    // `tag_checkpoint`: a Setup checkpoint anchors the conversation's numbering
+    // (`admission::honour_setup_checkpoint`).
     .with_capabilities(vec![
         "transcript_reads".into(),
         "tags".into(),
         "delivery_order".into(),
         "send_status".into(),
         "steer".into(),
+        "compaction".into(),
+        "tag_checkpoint".into(),
     ])
     .with_delivery_order_modes(vec!["steer".into()])
     .with_session_capabilities_from("baseline")

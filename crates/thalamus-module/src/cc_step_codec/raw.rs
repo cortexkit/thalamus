@@ -301,3 +301,45 @@ pub(super) fn splice_admission_tag(
     output.insert_str(insertion, &tag);
     Ok(output)
 }
+
+/// Insert `label` as a text block at the start of the content array of the tool
+/// result at `part_index`, before its images, keeping every other byte. The block is
+/// new bytes; nothing the result already held is re-encoded or moved.
+pub(super) fn splice_image_label(
+    raw: &str,
+    part_index: usize,
+    label: &str,
+) -> Result<String, CodecError> {
+    let members = object(raw)?;
+    let content = field(&members, "content")?;
+    if !content.get().starts_with('[') {
+        return Err(CodecError("image label needs block content".into()));
+    }
+    let blocks: Vec<&RawValue> = serde_json::from_str(content.get())?;
+    let block = blocks
+        .get(part_index)
+        .ok_or_else(|| CodecError("image label part index out of range".into()))?;
+    let fields = object(block.get())?;
+    if kind(&fields)?.as_deref() != Some("tool_result") {
+        return Err(CodecError("image label target is not a tool result".into()));
+    }
+    let children = field(&fields, "content")?;
+    if !children.get().starts_with('[') {
+        return Err(CodecError("image label target holds no images".into()));
+    }
+    let items: Vec<&RawValue> = serde_json::from_str(children.get())?;
+    if items.is_empty() {
+        return Err(CodecError("image label target holds no images".into()));
+    }
+    // The array borrows the source, so its opening bracket's offset is in the
+    // original byte coordinates.
+    let insertion = children.get().as_ptr() as usize - raw.as_ptr() as usize + 1;
+    // Spelled by hand so `type` comes first, as Claude Code writes its own blocks.
+    let block = format!(
+        r#"{{"type":"text","text":{}}},"#,
+        serde_json::to_string(label)?
+    );
+    let mut output = raw.to_owned();
+    output.insert_str(insertion, &block);
+    Ok(output)
+}

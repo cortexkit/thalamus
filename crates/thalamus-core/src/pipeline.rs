@@ -38,6 +38,9 @@ pub struct ForwardPlan {
     pub outcome_reason: Option<String>,
     /// Terminal peer refusal code and verbatim user-facing message, never forwarded.
     pub peer_refusal: Option<(String, String)>,
+    /// The user-facing message a degraded turn's retryable refusal carries instead of
+    /// the generic outage text, when the transform gave one.
+    pub unavailable_message: Option<String>,
     /// Exact provider-visible tool name authorized by this request, if any.
     pub authorized_reduce_tool_name: Option<String>,
     /// Transform-reported request-local output state.
@@ -491,17 +494,24 @@ impl TransformPipeline {
 
         let degraded = matches!(
             outcome,
-            TransformOutcome::Unavailable(_) | TransformOutcome::RawOnlyFence(_)
+            TransformOutcome::Unavailable(_)
+                | TransformOutcome::UnavailableWithMessage(_)
+                | TransformOutcome::RawOnlyFence(_)
         );
         let outcome_label = outcome.label();
         let outcome_reason = outcome.reason().map(str::to_string);
         let mut peer_refusal = None;
+        let mut unavailable_message = None;
         let bytes = match outcome {
             TransformOutcome::PeerRefused { code, message } => {
                 peer_refusal = Some((code, message));
                 Vec::new()
             }
             TransformOutcome::Rewritten(bytes) => bytes,
+            TransformOutcome::UnavailableWithMessage(message) => {
+                unavailable_message = Some(message);
+                raw.to_vec()
+            }
             TransformOutcome::Passthrough
             | TransformOutcome::Unavailable(_)
             | TransformOutcome::RawOnlyFence(_) => raw.to_vec(),
@@ -522,6 +532,7 @@ impl TransformPipeline {
             outcome_label,
             outcome_reason,
             peer_refusal,
+            unavailable_message,
             authorized_reduce_tool_name: authorized_reduce_tool_name.map(str::to_string),
             surface_state,
             row_version,
@@ -566,6 +577,7 @@ mod tests {
             outcome_label: "rewritten",
             outcome_reason: None,
             peer_refusal: None,
+            unavailable_message: None,
             authorized_reduce_tool_name: None,
             surface_state: TransformSurfaceState::Inactive,
             row_version: None,
@@ -630,6 +642,7 @@ mod tests {
                 outcome_label: label,
                 outcome_reason: None,
                 peer_refusal: None,
+                unavailable_message: None,
                 authorized_reduce_tool_name: None,
                 surface_state: TransformSurfaceState::Inactive,
                 row_version: None,
