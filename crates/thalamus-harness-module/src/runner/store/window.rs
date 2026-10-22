@@ -211,6 +211,58 @@ impl Tx<'_> {
     }
 }
 
+impl Tx<'_> {
+    pub(crate) fn refuse_window(&mut self, reason: &str, now: u64) -> rusqlite::Result<()> {
+        let session: SessionRecord = self.session()?.ok_or(rusqlite::Error::InvalidQuery)?;
+        let mut runs = self.runs::<crate::runner::RunRecord>()?;
+        if let Some(run) = runs
+            .iter_mut()
+            .rev()
+            .find(|run| run.lineage == session.lineage && !run.terminal())
+        {
+            run.state = "interrupted".into();
+            run.reason = Some(reason.to_owned());
+            run.ended_at = Some(now);
+            self.put_run(&run.run_id, run)?;
+            self.event(
+                json!({"event":"run_ended","run_id":run.run_id,"state":run.state,"reason":reason}),
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn transport(&self) -> rusqlite::Result<(u64, Value)> {
+        Ok(self
+            .tx
+            .query_row(
+                "SELECT seq,record FROM harness_runner_window_transport WHERE session_ref=?1",
+                [self.session_ref],
+                |row| Ok((row.get(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?
+            .map(|(seq, raw)| {
+                serde_json::from_str(&raw)
+                    .map(|value| (seq, value))
+                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
+            })
+            .transpose()?
+            .unwrap_or((0, json!({}))))
+    }
+
+    pub(crate) fn put_transport(&self, value: &Value) -> rusqlite::Result<u64> {
+        let (seq, prior) = self.transport()?;
+        if prior == *value {
+            return Ok(seq);
+        }
+        let seq = seq.checked_add(1).ok_or(rusqlite::Error::InvalidQuery)?;
+        self.tx.execute(
+            "INSERT INTO harness_runner_window_transport(session_ref,seq,record) VALUES (?1,?2,?3) ON CONFLICT(session_ref) DO UPDATE SET seq=excluded.seq,record=excluded.record",
+            params![self.session_ref, seq, value.to_string()],
+        )?;
+        Ok(seq)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -880,57 +932,5 @@ mod tests {
             steps[0].counters
         );
         assert_eq!(steps[0].counters.store_rows_written, 2);
-    }
-}
-
-impl Tx<'_> {
-    pub(crate) fn refuse_window(&mut self, reason: &str, now: u64) -> rusqlite::Result<()> {
-        let session: SessionRecord = self.session()?.ok_or(rusqlite::Error::InvalidQuery)?;
-        let mut runs = self.runs::<crate::runner::RunRecord>()?;
-        if let Some(run) = runs
-            .iter_mut()
-            .rev()
-            .find(|run| run.lineage == session.lineage && !run.terminal())
-        {
-            run.state = "interrupted".into();
-            run.reason = Some(reason.to_owned());
-            run.ended_at = Some(now);
-            self.put_run(&run.run_id, run)?;
-            self.event(
-                json!({"event":"run_ended","run_id":run.run_id,"state":run.state,"reason":reason}),
-            );
-        }
-        Ok(())
-    }
-
-    pub(crate) fn transport(&self) -> rusqlite::Result<(u64, Value)> {
-        Ok(self
-            .tx
-            .query_row(
-                "SELECT seq,record FROM harness_runner_window_transport WHERE session_ref=?1",
-                [self.session_ref],
-                |row| Ok((row.get(0)?, row.get::<_, String>(1)?)),
-            )
-            .optional()?
-            .map(|(seq, raw)| {
-                serde_json::from_str(&raw)
-                    .map(|value| (seq, value))
-                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
-            })
-            .transpose()?
-            .unwrap_or((0, json!({}))))
-    }
-
-    pub(crate) fn put_transport(&self, value: &Value) -> rusqlite::Result<u64> {
-        let (seq, prior) = self.transport()?;
-        if prior == *value {
-            return Ok(seq);
-        }
-        let seq = seq.checked_add(1).ok_or(rusqlite::Error::InvalidQuery)?;
-        self.tx.execute(
-            "INSERT INTO harness_runner_window_transport(session_ref,seq,record) VALUES (?1,?2,?3) ON CONFLICT(session_ref) DO UPDATE SET seq=excluded.seq,record=excluded.record",
-            params![self.session_ref, seq, value.to_string()],
-        )?;
-        Ok(seq)
     }
 }

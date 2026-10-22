@@ -404,3 +404,32 @@ async fn window_cost_case(n: usize) -> crate::step_cost::Totals {
     assert_eq!(head["cut"]["mid"], "native-marker");
     counters
 }
+
+#[tokio::test]
+async fn committed_lineage_wakes_window_watch_without_polling() {
+    use crate::bridge::shim_v4::WindowIngest;
+    let f = fixture();
+    f.call(&owner(), "session.send", send("seed", "lineage-watch"))
+        .await
+        .unwrap();
+    let session_ref = owner().session_ref().unwrap();
+    let opened = f.runner.open(&session_ref).await.unwrap();
+    let before = f.runner.watch(&session_ref, 0).await.unwrap();
+    let (pushed, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::join!(f.runner.watch(&session_ref, before.seq), async {
+            let mut session = f.runner.session(&session_ref).unwrap().unwrap();
+            f.runner
+                .renumber_lineage(&session_ref, &mut session)
+                .unwrap();
+        })
+    })
+    .await
+    .expect("lineage commit must wake the long poll");
+    let pushed = pushed.unwrap();
+    assert!(pushed.seq > before.seq);
+    assert_ne!(pushed.fields["lineage"], opened.fields["lineage"]);
+    assert_eq!(
+        pushed.fields["first_ordinal"],
+        opened.fields["first_ordinal"]
+    );
+}

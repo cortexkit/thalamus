@@ -1082,7 +1082,10 @@ fn prepare_spawn_mode(
             command
                 .env("THALAMUS_BRIDGE_URL", &launch.url)
                 .env("THALAMUS_BRIDGE_TOKEN_FD", raw.to_string())
-                .env("THALAMUS_BRIDGE_STATE_DIRECTORY", state_dir.join("state/thalamus/shim"))
+                .env(
+                    "THALAMUS_BRIDGE_STATE_DIRECTORY",
+                    state_dir.join("state/thalamus/shim"),
+                )
                 .env("THALAMUS_OPENCODE_VERSION", &version);
             // The descriptor stays close-on-exec in this process, so no other child spawned
             // concurrently can inherit it; only this child clears the flag, after fork.
