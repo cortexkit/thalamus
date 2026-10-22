@@ -564,7 +564,10 @@ impl Store {
         f: impl FnOnce(&mut Tx<'_>) -> rusqlite::Result<T>,
     ) -> Result<T, Error> {
         #[cfg(test)]
-        self.write_transactions.fetch_add(1, Ordering::SeqCst);
+        {
+            self.write_transactions.fetch_add(1, Ordering::SeqCst);
+            crate::step_cost::add(|totals| totals.store_write_transactions += 1);
+        }
         let (value, appended) = self.db.with_conn_fenced(|tx| {
             let mut handle = Tx {
                 tx,
@@ -596,7 +599,10 @@ impl Store {
         f: impl FnOnce(&mut Tx<'_>) -> rusqlite::Result<T>,
     ) -> Result<T, Error> {
         #[cfg(test)]
-        self.write_transactions.fetch_add(1, Ordering::SeqCst);
+        {
+            self.write_transactions.fetch_add(1, Ordering::SeqCst);
+            crate::step_cost::add(|totals| totals.store_write_transactions += 1);
+        }
         // cortexkit-store's `remove` (from 0.4.1) is a fenced write: it checks the
         // writer's lease fence inside its own IMMEDIATE transaction before it appends
         // the record, and runs this erase in that same transaction. So a superseded

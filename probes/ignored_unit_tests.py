@@ -77,6 +77,11 @@ LOCAL_HOST_BINARY = {
     # 5,000-line, 300 KB result reaches the model whole, with no truncation hint and no file
     # saved under the host's private data folder.
     "thalamus-harness-module runner::real_system_tests::real_opencode1_large_module_tool_result_is_not_truncated",
+    # THALAMUS_OPENCODE_BIN (1.18.35), THALAMUS_SCALING_OUT and python3; started only by
+    # probes/opencode-scaling/drive.py. Times real OpenCode steps through the runner and the
+    # plugin on private hosts seeded with 1,000 and 150,000 messages, loopback model, no quota.
+    # It records evidence and asserts no timing, so a pass says only that the run finished.
+    "thalamus-harness-module runner::scaling_tests::real_opencode1_scaling_step_cost",
     # THALAMUS_OPENCODE_BIN (1.18.35): a private server stopped as a module restart does,
     # then deletion of its owned state; no prompts, operator database, provider
     # credentials, or model requests.

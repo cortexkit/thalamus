@@ -146,9 +146,23 @@ pub(crate) fn take_visited() -> Vec<u64> {
 #[cfg(test)]
 pub(super) fn visit(f: impl FnOnce(&mut Visits)) {
     VISITS.with(|cell| {
-        let mut value = cell.get();
+        let before = cell.get();
+        let mut value = before;
         f(&mut value);
         cell.set(value);
+        // The same work, added to the process-wide totals the scaling benchmark reads per
+        // model step; this thread-local copy only sees work done on the calling thread.
+        crate::step_cost::add(|totals| {
+            let moved = |after: usize, before: usize| after.saturating_sub(before) as u64;
+            totals.store_rows_read += moved(value.body_rows, before.body_rows);
+            totals.store_bytes_read += moved(value.body_bytes, before.body_bytes);
+            totals.store_rows_written += moved(value.written_rows, before.written_rows);
+            totals.store_bytes_written += moved(value.written_bytes, before.written_bytes);
+            totals.store_rebuild_rows += moved(value.rebuild_rows, before.rebuild_rows);
+            totals.store_projection_writes +=
+                moved(value.projection_writes, before.projection_writes);
+            totals.store_media_rows += moved(value.media_rows, before.media_rows);
+        });
     });
 }
 

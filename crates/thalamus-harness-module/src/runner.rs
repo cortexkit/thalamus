@@ -28,6 +28,8 @@ mod real_system_tests;
 mod recovery;
 mod retention;
 mod run_params;
+#[cfg(test)]
+mod scaling_tests;
 mod send;
 pub(crate) mod store;
 #[cfg(test)]

@@ -24,6 +24,8 @@ mod run_limits;
 mod send_status;
 #[path = "tests_steer.rs"]
 mod steer_races;
+#[path = "tests_step_cost.rs"]
+mod step_cost_wiring;
 #[path = "tests_tool_result.rs"]
 mod tool_result_sends;
 #[path = "tests_030.rs"]

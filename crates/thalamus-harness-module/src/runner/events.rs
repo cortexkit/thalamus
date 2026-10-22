@@ -717,7 +717,12 @@ impl Runner {
         // Even an ended host may expose its persisted history. A failed read is not
         // an empty history and cannot prove that an uncertain POST never landed.
         let native_rows = match self.host.rows(&session.key, &host.id).await {
-            Ok(rows) => Some(rows),
+            Ok(rows) => {
+                // Test builds count this whole-history read for the scaling benchmark.
+                #[cfg(test)]
+                crate::step_cost::history_read(&rows);
+                Some(rows)
+            }
             // Permanent relaunch refusal marks the session ended. Its durable transcript
             // remains readable, and its active runs must still be interrupted.
             Err(_) if session.ended_reason.is_some() => None,

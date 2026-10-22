@@ -1,0 +1,350 @@
+#!/usr/bin/env python3
+"""Unit tests for the scaling benchmark's model script and report. No OpenCode needed."""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.request
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import drive  # noqa: E402
+import fake_model  # noqa: E402
+import report  # noqa: E402
+
+
+def chat(port: int, user_text: str, system: str = "You are a coding agent.") -> dict:
+    body = {"model": "probe", "stream": False,
+            "messages": [{"role": "system", "content": system},
+                         {"role": "user", "content": [{"type": "text", "text": user_text}]}]}
+    request = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions",
+                                     data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"}, method="POST")
+    with urllib.request.urlopen(request, timeout=10) as response:
+        return json.loads(response.read())
+
+
+class FakeModel(unittest.TestCase):
+    def setUp(self):
+        fake_model.State.steps = 4
+        fake_model.State.seen = {}
+        fake_model.State.log = []
+        fake_model.State.pids = {}
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), fake_model.Handler)
+        self.port = self.server.server_port
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def test_a_turn_is_k_steps_of_which_k_minus_one_call_a_tool(self):
+        answers = [chat(self.port, "SCALING_TURN a-1 please")["choices"][0] for _ in range(4)]
+        self.assertEqual([a["finish_reason"] for a in answers], ["tool_calls"] * 3 + ["stop"])
+        self.assertEqual(answers[0]["message"]["tool_calls"][0]["function"]["name"], "scaling_probe")
+        self.assertEqual(answers[-1]["message"]["content"], "SCALING_DONE a-1")
+        # Another label is counted on its own.
+        self.assertEqual(chat(self.port, "SCALING_TURN b")["choices"][0]["finish_reason"], "tool_calls")
+        self.assertEqual(chat(self.port, "SCALING_WARMUP 0")["choices"][0]["message"]["content"], "SCALING_READY")
+        title = chat(self.port, "SCALING_TURN a-1", system="You are a title generator. You output ONLY")
+        self.assertEqual(title["choices"][0]["message"]["content"], "Scaling benchmark")
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/log", timeout=10) as response:
+            log = json.loads(response.read())["requests"]
+        self.assertEqual([(r["kind"], r["label"], r["index"]) for r in log],
+                         [("turn", "a-1", 0), ("turn", "a-1", 1), ("turn", "a-1", 2), ("turn", "a-1", 3),
+                          ("turn", "b", 0), ("other", None, 0), ("title", None, 0)])
+        for record in log:
+            self.assertLessEqual(record["arrive_ns"], record["done_ns"])
+            self.assertGreater(record["body_bytes"], 0)
+
+    def test_memory_is_sampled_for_named_processes(self):
+        import os
+        request = urllib.request.Request(f"http://127.0.0.1:{self.port}/control",
+                                         data=json.dumps({"pids": {"me": os.getpid()}}).encode(),
+                                         method="POST")
+        urllib.request.urlopen(request, timeout=10).read()
+        chat(self.port, "SCALING_TURN m")
+        sample = fake_model.State.log[-1]["rss_kb"]
+        self.assertIn("me", sample)
+        self.assertTrue(sample["me"] is None or sample["me"] > 0)
+
+
+def write_run(out: Path, mode: str, n: int, step_ms: float, hook_ms: float | None) -> None:
+    """A synthetic raw run: 2 turns of 3 steps, each step `step_ms` long."""
+    folder = out / f"{mode}-n{n}"
+    folder.mkdir(parents=True)
+    ms = 1_000_000
+    clock = 1_000_000 * ms
+    prompts, requests, hooks, shims = [], [], [], []
+    for turn in range(2):
+        label = f"{mode}-n{n}-t{turn}"
+        sent = clock
+        prompts.append({"label": label, "sent_ns": sent, "ended_ns": sent + 100 * ms,
+                        **({"state": "completed"} if mode == "runner" else {"status": 200})})
+        start = sent
+        for index in range(3):
+            arrive = start + int(step_ms * ms)
+            if hook_ms is not None:
+                hooks.append({"start_ms": (arrive - int(hook_ms * ms) - ms) / ms, "hook_ms": hook_ms,
+                              "ok": True, "messages": 10})
+                shims.append({"start_ns": arrive - int(hook_ms * ms), "elapsed_ns": int(hook_ms * ms) // 2,
+                              "final": True, "counters": {"host_rows_read": n, "store_rows_read": 2}})
+            requests.append({"kind": "turn", "label": label, "index": index,
+                             "answer": "stop" if index == 2 else "tool_calls",
+                             "arrive_ns": arrive, "done_ns": arrive + 5 * ms, "body_bytes": 100,
+                             "messages": 3, "rss_kb": {"opencode": 1000 + turn * 10 + index,
+                                                       **({"module": 500} if mode == "runner" else {})}})
+            start = arrive + 5 * ms
+        clock = start + 1000 * ms
+    # A request outside any measured turn must not become a step.
+    requests.append({"kind": "other", "label": None, "index": 0, "answer": "stop", "arrive_ns": 1,
+                     "done_ns": 2, "body_bytes": 1, "messages": 1, "rss_kb": {}})
+    (folder / "meta.json").write_text(json.dumps({"mode": mode, "n": n, "w": 20, "k": 3, "turns": 2,
+                                                  "prompts": prompts}))
+    (folder / "model.json").write_text(json.dumps({"requests": requests}))
+    if mode == "runner":
+        (folder / "hooks.jsonl").write_text("".join(json.dumps(h) + "\n" for h in hooks))
+        (folder / "module.json").write_text(json.dumps({"steps": shims}))
+
+
+class Report(unittest.TestCase):
+    def test_steps_ratios_and_checks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            write_run(out, "stock", 1000, 40.0, None)
+            write_run(out, "stock", 150000, 400.0, None)
+            write_run(out, "runner", 1000, 50.0, 4.0)
+            write_run(out, "runner", 150000, 520.0, 30.0)
+            result = report.build(out)
+            runs = {(r["mode"], r["n"]): r for r in result["runs"]}
+            small = runs[("runner", 1000)]
+            self.assertEqual((small["steps"], small["expected_steps"]), (6, 6))
+            self.assertAlmostEqual(small["wall_ms"]["p50"], 50.0)
+            self.assertAlmostEqual(small["hook_ms"]["p50"], 4.0)
+            self.assertEqual(small["module_per_step_p50"]["host_rows_read"], 1000)
+            self.assertEqual(small["opencode_rss"]["first_kb"], 1000)
+            self.assertEqual(small["opencode_rss"]["last_kb"], 1012)
+            self.assertAlmostEqual(runs[("runner", 150000)]["added_over_stock_p50_ms"], 120.0)
+            self.assertIsNone(runs[("stock", 1000)]["hook_ms"])
+            comparisons = {c["mode"]: c for c in result["comparisons"]}
+            self.assertAlmostEqual(comparisons["stock"]["median_step_ratio"], 10.0)
+            self.assertIn("OpenCode's own baseline", comparisons["stock"]["note"])
+            self.assertAlmostEqual(comparisons["runner"]["median_step_ratio"], 10.4)
+            self.assertAlmostEqual(comparisons["runner"]["hook_p50_ratio"], 7.5)
+            outcome = {c["check"]: c["result"] for c in result["checks"]}
+            self.assertEqual(outcome["hook p50 <= 10 ms at N=1000"], "pass")
+            self.assertEqual(outcome["hook p99 <= 10 ms at N=150000"], "fail")
+            self.assertEqual(outcome["transform hook median N=150000 / N=1000 <= 2"], "fail")
+            paths = report.write(out)
+            text = paths["markdown"].read_text()
+            self.assertIn("stock (OpenCode baseline)", text)
+            self.assertIn("message-v2.ts:482-503", text)
+            self.assertEqual(json.loads(paths["json"].read_text())["runs"][0]["mode"], "stock")
+
+    def test_a_failed_turn_and_missing_steps_fail_the_completion_check(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            write_run(out, "runner", 1000, 50.0, 4.0)
+            meta_path = out / "runner-n1000" / "meta.json"
+            meta = json.loads(meta_path.read_text())
+            meta["prompts"][1]["state"] = "failed"
+            meta_path.write_text(json.dumps(meta))
+            model_path = out / "runner-n1000" / "model.json"
+            model = json.loads(model_path.read_text())
+            model["requests"] = [r for r in model["requests"] if r["label"] != "runner-n1000-t1"]
+            model_path.write_text(json.dumps(model))
+            result = report.build(out)
+            check = next(c for c in result["checks"] if c["check"].startswith("every measured step"))
+            self.assertEqual(check["result"], "fail")
+            self.assertEqual(result["runs"][0]["steps"], 3)
+
+    def test_unconnected_counters_and_a_stopped_run_fail_their_checks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            write_run(out, "runner", 1000, 50.0, 4.0)
+            write_run(out, "runner", 10000, 60.0, 4.0)
+            # N=1000: every completed step recorded no runner work, as a recorder off the
+            # step path does.
+            module_path = out / "runner-n1000" / "module.json"
+            module = json.loads(module_path.read_text())
+            for step in module["steps"]:
+                step["status"] = 200
+                step["counters"] = {key: 0 for key in step["counters"]}
+            module_path.write_text(json.dumps(module))
+            # N=10000: stopped from outside while still running, as nextest's limit does.
+            meta_path = out / "runner-n10000" / "meta.json"
+            meta = json.loads(meta_path.read_text())
+            meta["outcome"] = "running"
+            meta_path.write_text(json.dumps(meta))
+            (out / "runner-n10000" / "nextest.json").write_text(json.dumps({"exit_code": 101}))
+            result = report.build(out)
+            outcome = {c["check"]: c for c in result["checks"]}
+            self.assertEqual(outcome["module counters connected to the step path at N=1000"]["result"], "fail")
+            self.assertEqual(outcome["module counters connected to the step path at N=10000"]["result"], "pass")
+            stopped = outcome["runner run at N=10000 ran to the end"]
+            self.assertEqual(stopped["result"], "fail")
+            self.assertIn("nextest exit 101", stopped["value"])
+            self.assertEqual(outcome["runner run at N=1000 ran to the end"]["result"], "pass")
+            text = report.markdown(result)
+            self.assertIn("## Runs that did not run to the end", text)
+            self.assertIn("runner N=10,000: **stopped**", text)
+
+    def test_a_recorded_failure_cause_reaches_the_report(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            write_run(out, "runner", 10000, 50.0, 4.0)
+            meta_path = out / "runner-n10000" / "meta.json"
+            meta = json.loads(meta_path.read_text())
+            meta.update(outcome="adoption_failed", cause="warm-up 1 after the seeded history was copied in ended timed_out", prompts=[])
+            meta_path.write_text(json.dumps(meta))
+            (out / "runner-n10000" / "model.json").write_text("")
+            row = report.build(out)["runs"][0]
+            self.assertEqual((row["outcome"], row["steps"]), ("adoption_failed", 0))
+            self.assertIn("timed_out", row["cause"])
+
+    def test_percentile(self):
+        self.assertIsNone(report.percentile([], 0.5))
+        self.assertEqual(report.percentile([7.0], 0.99), 7.0)
+        self.assertEqual(report.percentile([1.0, 2.0, 3.0], 0.5), 2.0)
+        self.assertAlmostEqual(report.percentile(list(map(float, range(101))), 0.99), 99.0)
+
+
+WATCH = Path(__file__).resolve().parent / "owner-watch.sh"
+# A stand-in OpenCode server that ignores SIGTERM, so only the launcher's SIGKILL of the
+# whole group can stop it.
+STUBBORN = [sys.executable, "-c",
+            "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            "print('up', flush=True); time.sleep(300)"]
+
+
+def running(pid: int) -> bool:
+    """The process exists and is not a zombie."""
+    state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout
+    return bool(state.strip()) and not state.strip().startswith("Z")
+
+
+def launch(owner: int, tag: str, command: list[str]) -> subprocess.Popen:
+    return subprocess.Popen(["sh", str(WATCH), str(owner), tag, *command], stdout=subprocess.PIPE,
+                            text=True, start_new_session=True)
+
+
+def wait_until(check, seconds: float) -> bool:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if check():
+            return True
+        time.sleep(0.1)
+    return check()
+
+
+class OwnerWatch(unittest.TestCase):
+    def tearDown(self):
+        for process in getattr(self, "started", []):
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            process.wait()
+
+    def track(self, process: subprocess.Popen) -> subprocess.Popen:
+        self.started = getattr(self, "started", []) + [process]
+        return process
+
+    def test_the_server_group_dies_with_its_owner(self):
+        owner = self.track(subprocess.Popen(["sleep", "300"], start_new_session=True))
+        launcher = self.track(launch(owner.pid, "tag", STUBBORN))
+        self.assertEqual(launcher.stdout.readline().strip(), "up")
+        server = [pid for pid, pgid, command in drive.process_table()
+                  if pgid == launcher.pid and "SIG_IGN" in command and "owner-watch.sh" not in command]
+        self.assertEqual(len(server), 1, "the stand-in server is not in the launcher's group")
+        time.sleep(1.5)
+        self.assertTrue(running(server[0]), "the server stopped while its owner was alive")
+        owner.kill()
+        owner.wait()
+        self.assertTrue(wait_until(lambda: launcher.poll() is not None, 10),
+                        "the launcher outlived its owner")
+        self.assertTrue(wait_until(lambda: not running(server[0]), 5),
+                        "the server outlived its owner")
+
+    def test_a_live_owner_passes_output_and_status_through(self):
+        started = time.monotonic()
+        launcher = self.track(launch(os.getpid(), "tag", ["sh", "-c", "echo hi; exit 3"]))
+        out, _ = launcher.communicate(timeout=10)
+        self.assertEqual((out.strip(), launcher.returncode), ("hi", 3))
+        self.assertLess(time.monotonic() - started, 3, "a short command waited on the watcher")
+
+    def test_the_group_stops_on_sigterm_as_the_module_stops_its_host(self):
+        launcher = self.track(launch(os.getpid(), "tag", ["sleep", "300"]))
+        time.sleep(0.5)
+        os.killpg(launcher.pid, signal.SIGTERM)
+        self.assertTrue(wait_until(lambda: launcher.poll() is not None, 5))
+        self.assertEqual(drive.survivors(Path("tag")), [])
+
+    def test_survivors_are_found_by_host_record_and_by_launcher_and_reaped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch = Path(tmp, "harness-real-opencode1-scaling-test")
+            (scratch / "hosts").mkdir(parents=True)
+            by_launcher = self.track(launch(os.getpid(), str(scratch), ["sleep", "300"]))
+            by_record = self.track(subprocess.Popen(["sleep", "300"], start_new_session=True))
+            (scratch / "hosts" / "opencode-host-1.json").write_text(
+                json.dumps({"process": {"pid": by_record.pid, "group": by_record.pid}}))
+            time.sleep(0.5)
+            found = {p["pgid"] for p in drive.survivors(scratch)}
+            self.assertEqual(found, {by_launcher.pid, by_record.pid})
+            self.assertIn(by_launcher.pid, {p["pgid"] for p in drive.survivors(None)},
+                          "the scan of every scaling run missed a tagged launcher")
+            left = drive.reap(scratch, wait_s=0.5)
+            self.assertEqual({p["pgid"] for p in left}, found)
+            for process in (by_launcher, by_record):
+                process.wait(timeout=5)
+            self.assertEqual(drive.survivors(scratch), [])
+
+
+class Driver(unittest.TestCase):
+    def test_release_builds_the_runner_test_in_release_mode(self):
+        release = drive.runner_command(True)
+        debug = drive.runner_command(False)
+        self.assertEqual(release[:4], ["cargo", "nextest", "run", "--release"])
+        self.assertNotIn("--release", debug)
+        self.assertEqual(release[4:], debug[3:])
+        self.assertIn(f"test(={drive.TEST})", debug)
+
+    def test_each_n_runs_on_its_own_and_a_failed_n_does_not_stop_the_next(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            args = drive.argparse.Namespace(out=Path(tmp), root=Path(tmp, "root"), w=20, k=3,
+                                            turns=2, seed=1, turn_timeout=150, budget=720,
+                                            release=False)
+            calls = []
+
+            def fake_run(command, cwd, env):
+                calls.append(env["THALAMUS_SCALING_N"])
+                return drive.subprocess.CompletedProcess(command, 101 if env["THALAMUS_SCALING_N"] == "10" else 0)
+
+            real_run, real_build, real_reap = drive.subprocess.run, drive.seed.build, drive.reap
+            reaped = []
+            drive.subprocess.run, drive.seed.build = fake_run, lambda *a, **k: {}
+            drive.reap = lambda scratch, wait_s=15: reaped.append(scratch) or []
+            try:
+                drive.run_runner(args, Path("/bin/true"), [10, 20])
+            finally:
+                drive.subprocess.run, drive.seed.build, drive.reap = real_run, real_build, real_reap
+            # Leftovers from earlier runs first, then after each N.
+            self.assertEqual(reaped, [None, None, None])
+            self.assertEqual(calls, ["10", "20"])
+            self.assertEqual(json.loads(Path(tmp, "runner-n10", "nextest.json").read_text())["exit_code"], 101)
+            self.assertEqual(json.loads(Path(tmp, "runner-n20", "nextest.json").read_text())["exit_code"], 0)
+            env = drive.runner_env(args, Path("/bin/true"), 20)
+            self.assertEqual((env["THALAMUS_SCALING_BUDGET"], env["THALAMUS_SCALING_TURN_TIMEOUT"]), ("720", "150"))
+
+
+if __name__ == "__main__":
+    unittest.main()

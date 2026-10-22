@@ -235,7 +235,12 @@ impl Runner {
             return Ok(());
         };
         let rows = match self.host.rows(&session.key, &host.id).await {
-            Ok(rows) => rows,
+            Ok(rows) => {
+                // Test builds count this whole-history read for the scaling benchmark.
+                #[cfg(test)]
+                crate::step_cost::history_read(&rows);
+                rows
+            }
             Err(_) if session.ended_reason.is_some() => return Ok(()),
             Err(
                 error @ (thalamus_harness::read_surface::ReadError::SessionGone
