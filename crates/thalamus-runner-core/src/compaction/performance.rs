@@ -1,17 +1,16 @@
-use super::tests::{open, scratch, Host, SESSION};
+use super::tests::{open, scratch, stream, Host, SESSION};
 use super::{
     contract::{
         lineage::MessageRef,
         notice::ViewReady,
         view::{CompactionView, PartEdit, ViewRange},
     },
-    plan::{Part, Transcript},
+    plan::{Part, TagRender, Transcript},
     store::{Boundary, Engine, Step},
     SignedPolicy,
 };
-use crate::{NewPart, PartKind, TagLedger};
+use crate::computed::{AnchorSource, Basis, Tagger};
 use cortexkit_store::SqliteStore;
-use rusqlite::params;
 use std::{sync::Arc, time::Instant};
 
 fn entry(ordinal: u64) -> Transcript {
@@ -20,6 +19,7 @@ fn entry(ordinal: u64) -> Transcript {
         mid: format!("{:x}", ordinal),
         role: "assistant".into(),
         completed_turn: true,
+        tag_rendered: false,
         parts: vec![
             Part {
                 key: "a".into(),
@@ -32,50 +32,18 @@ fn entry(ordinal: u64) -> Transcript {
         ],
     }
 }
-fn seed(db: &SqliteStore, count: usize) {
-    db.with_conn_fenced(|conn| {
-        conn.execute(
-            "INSERT INTO runner_tag_session(session_id,high_water,next_ordinal) VALUES (?1,?2,?3)",
-            params![SESSION, (count * 2) as i64, count as i64],
-        )?;
-        let mut messages = conn.prepare("INSERT INTO runner_tag_message VALUES (?1,?2,?3,?4)")?;
-        let mut parts =
-            conn.prepare("INSERT INTO runner_tag_part VALUES (?1,?2,?3,?4,?5,?6,?7)")?;
-        for n in 0..count {
-            let mid = format!("{n:x}");
-            messages.execute(params![SESSION, mid, n as i64, "lineage"])?;
-            for part in 0..2 {
-                parts.execute(params![
-                    SESSION,
-                    mid,
-                    part,
-                    (n * 2 + part + 1) as i64,
-                    "text",
-                    "fixture-digest",
-                    if part == 0 { "text a" } else { "text b" }
-                ])?;
-            }
-        }
-        Ok(())
-    })
-    .unwrap();
-}
-fn ingest(ledger: &TagLedger, entry: &Transcript) {
-    for (at, part) in entry.parts.iter().enumerate() {
-        ledger
-            .assign(
-                SESSION,
-                "lineage",
-                NewPart {
-                    mid: &entry.mid,
-                    part: at as u32,
-                    kind: &PartKind::new("text").unwrap(),
-                    digest: &crate::part_digest(&part.bytes),
-                    content: &part.bytes,
-                },
-            )
-            .unwrap();
-    }
+/// Bring the session's numbering up to date with `transcript`, as a runner does after
+/// it stores new entries.
+fn ingest(tagger: &mut Tagger, transcript: &[Transcript]) {
+    let basis = Basis::new(
+        SESSION,
+        "lineage",
+        AnchorSource::Stored {
+            checkpoint: 0,
+            cut: None,
+        },
+    );
+    tagger.observe(basis, &stream(transcript), true).unwrap();
 }
 fn view(count: usize, edits: usize) -> CompactionView {
     CompactionView::new(
@@ -98,15 +66,13 @@ fn view(count: usize, edits: usize) -> CompactionView {
         ],
     )
 }
-fn step(engine: &Engine, ledger: &TagLedger, transcript: &[Transcript]) -> Boundary {
+fn step(engine: &Engine, tagger: &Tagger, transcript: &[Transcript]) -> Boundary {
     engine
         .step(Step {
             lineage: "lineage",
             transcript,
-            ledger,
-            render_tags: true,
+            tags: TagRender::Render(&tagger.head().unwrap()),
             provider: "anthropic",
-            render_assistant_text_tags: true,
             harness: &Host::default(),
             signed_policy: SignedPolicy::StripCompletedOrDefer,
             revert_below: transcript.len() as u64,
@@ -161,10 +127,10 @@ fn step_write_bound_is_constant_for_one_new_message() {
     for count in [16, 4096] {
         let dir = scratch();
         let db = open(dir.path());
-        let ledger = crate::test_support::ledger(db.clone()).unwrap();
-        seed(&db, count);
+        let mut tagger = Tagger::new();
         let engine = crate::test_support::engine(db.clone(), SESSION).unwrap();
         let mut transcript: Vec<_> = (0..count as u64).map(entry).collect();
+        ingest(&mut tagger, &transcript);
         let view = view(count, count / 2);
         engine
             .intake(
@@ -175,32 +141,17 @@ fn step_write_bound_is_constant_for_one_new_message() {
                 count as u64,
             )
             .unwrap();
-        let before = step(&engine, &ledger, &transcript);
+        let before = step(&engine, &tagger, &transcript);
         observe_writes(&db);
-        ledger.take_read_queries();
         transcript.push(entry(count as u64));
-        ingest(&ledger, transcript.last().unwrap());
-        let after = step(&engine, &ledger, &transcript);
+        ingest(&mut tagger, &transcript);
+        let after = step(&engine, &tagger, &transcript);
         let writes = take_writes(&db);
         assert_eq!(
-            ledger.take_read_queries(),
-            1,
-            "one batched ledger query, never one query per old message"
+            writes.rows, 0,
+            "numbers are computed, so a new message writes nothing: {writes:?}"
         );
-        assert_eq!(
-            writes.rows, 2,
-            "only the two new assistant choices may be written: {writes:?}"
-        );
-        assert!(
-            writes.max_row <= 1024 && writes.bytes < 8192,
-            "new-message writes must be small: {writes:?}"
-        );
-        let _unchanged = step(&engine, &ledger, &transcript);
-        assert_eq!(
-            ledger.take_read_queries(),
-            0,
-            "an unchanged history needs no ledger read"
-        );
+        let _unchanged = step(&engine, &tagger, &transcript);
         assert_eq!(
             take_writes(&db).rows,
             0,
@@ -219,19 +170,18 @@ fn step_write_bound_is_constant_for_one_new_message() {
         );
         measured.push(writes.rows);
     }
-    assert_eq!(measured, [2, 2]);
+    assert_eq!(measured, [0, 0]);
 }
 
 #[test]
-fn reopened_plan_is_byte_identical_and_uses_one_full_batch() {
+fn reopened_plan_is_byte_identical() {
     let dir = scratch();
     let db = open(dir.path());
-    let ledger = crate::test_support::ledger(db.clone()).unwrap();
-    seed(&db, 128);
     let engine = crate::test_support::engine(db.clone(), SESSION).unwrap();
     let mut transcript: Vec<_> = (0..128).map(entry).collect();
     transcript[100].parts[1].bytes = "signed".into();
-    db.with_conn_fenced(|conn| {conn.execute("UPDATE runner_tag_part SET kind='reasoning',content='signed',digest=?1 WHERE session_id=?2 AND mid=?3 AND part=1",params![crate::part_digest("signed"),SESSION,format!("{:x}",100)])?;Ok(())}).unwrap();
+    let mut tagger = Tagger::new();
+    ingest(&mut tagger, &transcript);
     let view = view(128, 50);
     engine
         .intake(
@@ -242,21 +192,21 @@ fn reopened_plan_is_byte_identical_and_uses_one_full_batch() {
             128,
         )
         .unwrap();
-    let Boundary::View { plan: before, .. } = step(&engine, &ledger, &transcript) else {
+    let Boundary::View { plan: before, .. } = step(&engine, &tagger, &transcript) else {
         panic!()
     };
     let before = serde_json::to_vec(&before).unwrap();
     drop(engine);
-    drop(ledger);
+    drop(tagger);
     drop(db);
     let db = open(dir.path());
-    let ledger = crate::test_support::ledger(db.clone()).unwrap();
+    let mut tagger = Tagger::new();
+    ingest(&mut tagger, &transcript);
     let engine = crate::test_support::engine(db, SESSION).unwrap();
-    let Boundary::View { plan: after, .. } = step(&engine, &ledger, &transcript) else {
+    let Boundary::View { plan: after, .. } = step(&engine, &tagger, &transcript) else {
         panic!()
     };
     assert_eq!(serde_json::to_vec(&after).unwrap(), before);
-    assert_eq!(ledger.take_read_queries(), 1);
 }
 
 #[test]
@@ -270,26 +220,24 @@ fn long_session_boundary_benchmark() {
     assert_eq!(mode, "release", "run this benchmark with --release");
     let dir = scratch();
     let db: Arc<SqliteStore> = open(dir.path());
-    let ledger = crate::test_support::ledger(db.clone()).unwrap();
-    seed(&db, 175_000);
     let mut transcript: Vec<_> = (0..175_000).map(entry).collect();
+    let mut tagger = Tagger::new();
+    ingest(&mut tagger, &transcript);
     let engine = crate::test_support::engine(db.clone(), SESSION).unwrap();
     let view = view(175_000, 50_000);
     view.check().unwrap();
     let encoded = serde_json::to_vec(&view).unwrap();
     // A compaction view arrives after the history has already been rendered.
-    // Report the cold initial render separately rather than attributing all of its
-    // first-render decision inserts to the later view application.
+    // Report the cold initial render separately rather than attributing its cost to
+    // the later view application.
     let start = Instant::now();
     let initial_snapshot = engine
         .prepare_initial(
             Step {
                 lineage: "lineage",
                 transcript: &transcript,
-                ledger: &ledger,
-                render_tags: true,
+                tags: TagRender::Render(&tagger.head().unwrap()),
                 provider: "anthropic",
-                render_assistant_text_tags: true,
                 harness: &Host::default(),
                 signed_policy: SignedPolicy::StripCompletedOrDefer,
                 revert_below: 175_000,
@@ -310,22 +258,20 @@ fn long_session_boundary_benchmark() {
         .unwrap();
     let intake_ms = start.elapsed().as_secs_f64() * 1000.;
     let start = Instant::now();
-    let held_snapshot = step(&engine, &ledger, &transcript);
+    let held_snapshot = step(&engine, &tagger, &transcript);
     let apply_ms = start.elapsed().as_secs_f64() * 1000.;
     observe_writes(&db);
     let mut times = Vec::new();
     let mut bytes = Vec::new();
     for n in 175_000..175_100 {
         transcript.push(entry(n));
-        ingest(&ledger, transcript.last().unwrap());
-        ledger.take_read_queries();
+        ingest(&mut tagger, &transcript);
         let start = Instant::now();
-        let boundary = step(&engine, &ledger, &transcript);
+        let boundary = step(&engine, &tagger, &transcript);
         times.push(start.elapsed().as_secs_f64() * 1000.);
         drop(boundary);
         let writes = take_writes(&db);
         bytes.push(writes.bytes);
-        assert_eq!(ledger.take_read_queries(), 1);
         assert!(writes.max_row <= 1024);
     }
     times.sort_by(f64::total_cmp);
@@ -337,7 +283,7 @@ fn long_session_boundary_benchmark() {
     let engine = crate::test_support::engine(db.clone(), SESSION).unwrap();
     let open_ms = start.elapsed().as_secs_f64() * 1000.;
     let start = Instant::now();
-    let _first = step(&engine, &ledger, &transcript);
+    let _first = step(&engine, &tagger, &transcript);
     let restart_ms = start.elapsed().as_secs_f64() * 1000.;
     println!("BUILD MODE: {mode}; messages=175000; parts/message=2; view_part_edits=50000; view_bytes={}; steps=100",encoded.len());
     println!("cold_initial_render_ms={initial_ms:.3}; intake_ms={intake_ms:.3}; view_apply_ms={apply_ms:.3}; step_p50_ms={:.3}; step_p99_ms={:.3}; logical_bytes_p50={}; logical_bytes_p99={}; logical_bytes_max={}; open_ms={open_ms:.3}; first_step_after_restart_ms={restart_ms:.3}",times[49],times[98],bytes[49],bytes[98],bytes[99]);

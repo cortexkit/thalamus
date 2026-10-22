@@ -11,7 +11,7 @@ pub mod source;
 pub mod store;
 
 pub use cortexkit_role_compaction_provider as contract;
-pub use plan::{Edit, Harness, Part, Plan, PlanOutcome, SignedPolicy, Transcript};
+pub use plan::{Edit, Harness, Part, Plan, PlanOutcome, SignedPolicy, TagRender, Transcript};
 pub use source::Source;
 pub use store::{Boundary, Engine, Error, NoticeInput, SourceStep};
 
@@ -20,6 +20,6 @@ mod performance;
 #[cfg(test)]
 mod restore_tests;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 #[cfg(test)]
 mod vectors;

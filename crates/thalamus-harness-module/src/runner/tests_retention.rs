@@ -40,19 +40,20 @@ fn mirror(h: &Hosted) -> (crate::bridge::shim::Journal, String) {
     (journal, native)
 }
 
-fn tag(h: &Hosted) -> thalamus_runner_core::Tag {
-    h.compaction()
-        .ledger()
-        .message_rows(&h.session_ref(), parent(h).as_str().unwrap())
-        .unwrap()[0]
-        .tag
-}
-
-fn assert_tag_erased(h: &Hosted, tag: thalamus_runner_core::Tag) {
-    assert!(matches!(
-        h.compaction().ledger().resolve(&h.session_ref(), tag, None),
-        Err(thalamus_runner_core::TagError::UnknownTag { .. })
-    ));
+/// Whether the store still holds the session's compaction records: its engine state
+/// (notices and views hang off it) or its tag anchor. Tag numbers are computed, so no
+/// part's text is kept beside them; erasure removes these records with the content.
+fn compaction_held(h: &Hosted) -> bool {
+    h.f.store
+        .with_read(|conn| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM runner_compaction_state WHERE session=?1) \
+                 OR EXISTS(SELECT 1 FROM runner_tag_anchor WHERE session_id=?1)",
+                [h.session_ref()],
+                |r| r.get(0),
+            )
+        })
+        .unwrap()
 }
 
 fn view_bodies(h: &Hosted) -> Vec<String> {
@@ -71,31 +72,16 @@ async fn expiry_retries_failed_compaction_transaction_after_host_deleted() {
     let mut h = hosted();
     h.admit().await;
     h.read().await;
-    let tag = tag(&h);
-    assert_eq!(
-        h.compaction()
-            .ledger()
-            .resolve(&h.session_ref(), tag, None)
-            .unwrap()
-            .text,
-        "hello there"
-    );
-    sql(&h, "CREATE TRIGGER fail_cleanup BEFORE DELETE ON runner_tag_part BEGIN SELECT RAISE(ABORT,'busy ledger'); END;");
+    assert!(compaction_held(&h));
+    sql(&h, "CREATE TRIGGER fail_cleanup BEFORE DELETE ON runner_compaction_state BEGIN SELECT RAISE(ABORT,'busy compaction store'); END;");
     let session = h.f.runner.session(&h.session_ref()).unwrap().unwrap();
     h.f.runner.expire(&h.session_ref(), session).await.unwrap();
     assert!(h.f.host.session(|s| s.deleted && s.rows.is_empty()));
-    assert_eq!(
-        h.compaction()
-            .ledger()
-            .resolve(&h.session_ref(), tag, None)
-            .unwrap()
-            .text,
-        "hello there"
-    );
+    assert!(compaction_held(&h));
     sql(&h, "DROP TRIGGER fail_cleanup");
     h.restart();
     h.f.runner.sweep().await;
-    assert_tag_erased(&h, tag);
+    assert!(!compaction_held(&h));
     let session = h.f.runner.session(&h.session_ref()).unwrap().unwrap();
     assert!(h
         .f
@@ -130,7 +116,7 @@ async fn expiry_retries_native_deletion_from_tombstone() {
     let mut h = hosted();
     h.admit().await;
     h.read().await;
-    let tag = tag(&h);
+    assert!(compaction_held(&h));
     let (journal, native) = mirror(&h);
     *h.f.host.fail_next_delete.lock().unwrap() = true;
     let session = h.f.runner.session(&h.session_ref()).unwrap().unwrap();
@@ -139,7 +125,7 @@ async fn expiry_retries_native_deletion_from_tombstone() {
         .f
         .host
         .session(|s| !s.deleted && s.rows.iter().any(|r| r.contains("hello there"))));
-    assert_tag_erased(&h, tag);
+    assert!(!compaction_held(&h));
     assert!(journal.history(&native).unwrap().is_empty());
     h.restart();
     h.f.runner.sweep().await;
@@ -152,14 +138,14 @@ async fn cleanup_replays_each_component_after_receipt_commit_failure() {
         let mut h = hosted();
         h.admit().await;
         h.read().await;
-        let tag = tag(&h);
+        assert!(compaction_held(&h));
         let (journal, native) = mirror(&h);
         sql(&h, &format!("CREATE TRIGGER fail_receipt BEFORE UPDATE ON harness_runner_cleanup WHEN NEW.{component}=0 BEGIN SELECT RAISE(ABORT,'lost cleanup receipt'); END;"));
         let session = h.f.runner.session(&h.session_ref()).unwrap().unwrap();
         assert!(h.f.runner.expire(&h.session_ref(), session).await.is_err());
         // The component did erase its body; only its durable receipt was lost.
         match component {
-            "compaction" => assert_tag_erased(&h, tag),
+            "compaction" => assert!(!compaction_held(&h)),
             "shim" => assert!(journal.history(&native).unwrap().is_empty()),
             "host" => assert!(h.f.host.session(|s| s.rows.is_empty())),
             _ => unreachable!(),
@@ -173,7 +159,7 @@ async fn cleanup_replays_each_component_after_receipt_commit_failure() {
             .runner
             .cleanup_complete(&h.session_ref(), &session.lineage)
             .unwrap());
-        assert_tag_erased(&h, tag);
+        assert!(!compaction_held(&h));
         assert!(journal.history(&native).unwrap().is_empty());
         assert!(h.f.host.session(|s| s.rows.is_empty()));
     }
@@ -192,7 +178,7 @@ async fn retired_engine_cannot_resurrect_view_bodies_even_after_readmission() {
             .enumerate()
             .map(|(i, raw)| (i as u64, serde_json::from_str(raw).unwrap()))
             .collect();
-    let transcript = opencode::transcript(&entries);
+    let transcript = opencode::transcript(&entries, &[]);
     let engine = h.compaction().engine(&h.session_ref()).unwrap();
     h.f.runner
         .expire(&h.session_ref(), session.clone())
@@ -303,7 +289,7 @@ async fn harness_delete_erases_module_and_native_conversation_copies() {
     let h = hosted();
     h.admit().await;
     h.read().await;
-    let tag = tag(&h);
+    assert!(compaction_held(&h));
     let (journal, native) = mirror(&h);
     let descriptor_records = || {
         h.f.store
@@ -340,7 +326,7 @@ async fn harness_delete_erases_module_and_native_conversation_copies() {
     assert!(!serde_json::to_string(&session)
         .unwrap()
         .contains("memory head"));
-    assert_tag_erased(&h, tag);
+    assert!(!compaction_held(&h));
     assert_eq!(
         descriptor_records(),
         Vec::<String>::new(),
@@ -383,31 +369,16 @@ async fn expiry_retries_compaction_erasure_after_a_busy_engine() {
     h.read().await;
     let key = h.session_ref();
     let engine = h.compaction().engine(&key).unwrap();
-    let mid = parent(&h).as_str().unwrap().to_owned();
-    let before = h.compaction().ledger().message_rows(&key, &mid).unwrap();
-    assert!(!before.is_empty());
-    let tag = before[0].tag;
-    assert_eq!(
-        h.compaction()
-            .ledger()
-            .resolve(&key, tag, None)
-            .unwrap()
-            .text,
-        "hello there"
-    );
+    assert!(compaction_held(&h));
     let session = h.f.runner.session(&key).unwrap().unwrap();
     // Holding the engine makes expiry hit the real busy-engine erase failure path.
     h.f.runner.expire(&key, session).await.unwrap();
     drop(engine);
     h.restart();
     h.f.runner.sweep().await;
-    let content = h.compaction().ledger().resolve(&key, tag, None);
     assert!(
-        matches!(
-            content,
-            Err(thalamus_runner_core::TagError::UnknownTag { .. })
-        ),
-        "expired tag content survived restart and sweep: {content:?}"
+        !compaction_held(&h),
+        "expired compaction records survived restart and sweep"
     );
 }
 

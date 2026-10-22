@@ -37,6 +37,8 @@ pub(super) struct StoredLineage<'r> {
     bodies: Mutex<BTreeMap<u64, Value>>,
     /// Part shapes already looked up during this operation, by message id.
     shapes: Mutex<BTreeMap<String, Shapes>>,
+    /// Whether each entry read so far was written by a tag-rendering run, by ordinal.
+    writers: Mutex<BTreeMap<u64, bool>>,
 }
 
 fn source_error(error: impl std::fmt::Display) -> EngineError {
@@ -63,6 +65,7 @@ impl<'r> StoredLineage<'r> {
             facts,
             bodies: Mutex::new(BTreeMap::new()),
             shapes: Mutex::new(BTreeMap::new()),
+            writers: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -71,12 +74,24 @@ impl<'r> StoredLineage<'r> {
     }
 
     fn transcript(&self, ordinal: u64, message: &Value) -> Transcript {
-        opencode::transcript_entry(ordinal, message, self.completed_turn(ordinal))
+        let tag_rendered = self
+            .writers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&ordinal)
+            .copied()
+            .unwrap_or(false);
+        opencode::transcript_entry(ordinal, message, self.completed_turn(ordinal), tag_rendered)
     }
 
-    /// Check a stored body the way every compaction reader does.
-    fn checked(&self, ordinal: u64, raw: &str) -> Result<Value, Error> {
-        Ok(super::compaction::entry(ordinal, raw)?)
+    /// Check a stored body the way every compaction reader does, and remember whether
+    /// its writing run rendered tags.
+    fn checked(&self, entry: &super::store::entries::Entry) -> Result<Value, Error> {
+        self.writers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(entry.ordinal, entry.tag_rendered);
+        Ok(super::compaction::entry(entry.ordinal, &entry.raw)?)
     }
 
     fn body(&self, ordinal: u64) -> Result<Option<Value>, Error> {
@@ -97,7 +112,7 @@ impl<'r> StoredLineage<'r> {
         else {
             return Err("stored entry missing below the catalog count".into());
         };
-        let message = self.checked(ordinal, &entry.raw)?;
+        let message = self.checked(&entry)?;
         self.bodies
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -123,7 +138,7 @@ impl<'r> StoredLineage<'r> {
         })?;
         let mut out = Vec::with_capacity(entries.len());
         for entry in entries {
-            out.push((entry.ordinal, self.checked(entry.ordinal, &entry.raw)?));
+            out.push((entry.ordinal, self.checked(&entry)?));
         }
         let mut bodies = self.bodies.lock().unwrap_or_else(|p| p.into_inner());
         for (ordinal, message) in &out {
@@ -255,9 +270,7 @@ impl Source for StoredLineage<'_> {
             .map_err(source_error)?;
         let mut out = Vec::with_capacity(entries.len());
         for entry in entries {
-            let message = self
-                .checked(entry.ordinal, &entry.raw)
-                .map_err(source_error)?;
+            let message = self.checked(&entry).map_err(source_error)?;
             out.push(self.transcript(entry.ordinal, &message));
         }
         Ok(Cow::Owned(out))
@@ -270,6 +283,25 @@ impl EntrySource for StoredLineage<'_> {
     }
     fn message(&self, ordinal: u64) -> Result<Option<Value>, Error> {
         self.body(ordinal)
+    }
+    fn tag_rendered(&self, ordinal: u64) -> Result<bool, Error> {
+        if let Some(bit) = self
+            .writers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&ordinal)
+        {
+            return Ok(*bit);
+        }
+        // Reading the body records its writer bit.
+        self.body(ordinal)?;
+        Ok(self
+            .writers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&ordinal)
+            .copied()
+            .unwrap_or(false))
     }
     fn facts(&self, count: u64) -> Result<LineageFacts, Error> {
         if count >= self.count {

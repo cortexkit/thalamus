@@ -287,23 +287,6 @@ impl Tx<'_> {
             .optional()
     }
 
-    /// The message ids of ordinals `from..to`, in order; no body is read.
-    pub(crate) fn entry_mids(
-        &self,
-        lineage: &str,
-        from: u64,
-        to: u64,
-    ) -> rusqlite::Result<Vec<String>> {
-        let mut statement = self.tx.prepare(
-            "SELECT mid FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2
-             AND ordinal>=?3 AND ordinal<?4 ORDER BY ordinal",
-        )?;
-        let mids = statement
-            .query_map(params![self.session_ref, lineage, from, to], |r| r.get(0))?
-            .collect();
-        mids
-    }
-
     /// The entries at ordinals `from..to`, bodies included.
     pub(crate) fn entry_range(
         &self,

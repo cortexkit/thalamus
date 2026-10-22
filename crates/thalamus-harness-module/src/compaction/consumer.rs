@@ -125,8 +125,8 @@ mod tests {
         fn is_signed_reasoning(&self, _: &Part) -> bool {
             false
         }
-        fn is_text(&self, _: &Part) -> bool {
-            true
+        fn content(&self, _: &Transcript, part: &Part) -> thalamus_runner_core::computed::Content {
+            thalamus_runner_core::computed::Content::UserText(part.bytes.clone())
         }
         fn tool_pair_split(&self, _: &[Transcript], _: &Plan) -> bool {
             false
@@ -155,28 +155,13 @@ mod tests {
             &session,
         )
         .unwrap();
-        let ledger = thalamus_runner_core::TagLedger::from_shared(
-            store.clone(),
-            crate::high_water::test_handle(&store),
-        )
-        .unwrap();
-        let transcript = opencode::transcript(&[(
-            0,
-            json!({"info":{"id":"m0","role":"user"},"parts":[{"type":"text","text":"hello"}]}),
-        )]);
-        ledger
-            .assign(
-                &session,
-                "l1",
-                thalamus_runner_core::NewPart {
-                    mid: "m0",
-                    part: 0,
-                    kind: &thalamus_runner_core::PartKind::new("text").unwrap(),
-                    digest: &thalamus_runner_core::part_digest("hello"),
-                    content: "hello",
-                },
-            )
-            .unwrap();
+        let transcript = opencode::transcript(
+            &[(
+                0,
+                json!({"info":{"id":"m0","role":"user"},"parts":[{"type":"text","text":"hello"}]}),
+            )],
+            &[],
+        );
         for version in [2, 1] {
             let view = view(version);
             let fake = Arc::new(Fake {
@@ -198,10 +183,8 @@ mod tests {
                 .step(Step {
                     lineage: "l1",
                     transcript: &transcript,
-                    ledger: &ledger,
-                    render_tags: false,
+                    tags: thalamus_runner_core::compaction::TagRender::Off,
                     provider: "test",
-                    render_assistant_text_tags: false,
                     harness: &Host,
                     signed_policy: SignedPolicy::Refuse,
                     revert_below: 0,
@@ -219,10 +202,8 @@ mod tests {
             .step(Step {
                 lineage: "l1",
                 transcript: &transcript,
-                ledger: &ledger,
-                render_tags: false,
+                tags: thalamus_runner_core::compaction::TagRender::Off,
                 provider: "test",
-                render_assistant_text_tags: false,
                 harness: &Host,
                 signed_policy: SignedPolicy::Refuse,
                 revert_below: 0,

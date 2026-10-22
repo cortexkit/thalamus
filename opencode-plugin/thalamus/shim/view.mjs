@@ -89,6 +89,17 @@ function editParts(message, changes) {
       parts[change.part] = structuredClone(change.value);
     } else if (change.field === "text" && typeof current.text === "string") {
       parts[change.part] = { ...current, text: edited(current.text, change) };
+    } else if (change.field === "output" && current.state?.status === "error") {
+      // A failed call reaches the model as the output it produced before an
+      // interruption, when its metadata records one, else as its error text
+      // (OpenCode's toModelMessages): that string is the result's text.
+      const state = current.state;
+      const metadata = state.metadata;
+      if (metadata?.interrupted === true && typeof metadata.output === "string") {
+        parts[change.part] = { ...current, state: { ...state, metadata: { ...metadata, output: edited(metadata.output, change) } } };
+      } else if (typeof state.error === "string") {
+        parts[change.part] = { ...current, state: { ...state, error: edited(state.error, change) } };
+      }
     } else if (change.field === "output" && typeof current.state?.output === "string") {
       parts[change.part] = { ...current, state: { ...current.state, output: edited(current.state.output, change) } };
     }

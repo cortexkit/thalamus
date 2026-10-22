@@ -37,7 +37,7 @@ pub(crate) fn open_high_water(store: &Arc<SqliteStore>) -> Arc<HighWater> {
 /// An open store's address, the store, and its handle.
 type Registered = (usize, Weak<SqliteStore>, Weak<HighWater>);
 
-/// The handle for `store`, opened on first use. The tag ledger and the engines of one
+/// The handle for `store`, opened on first use. The tag store and the engines of one
 /// store must share a handle, as they do in a module: two handles would each write the
 /// sidecar from their own view of the reservations.
 pub(crate) fn high_water(store: &Arc<SqliteStore>) -> Arc<HighWater> {
@@ -57,10 +57,10 @@ pub(crate) fn high_water(store: &Arc<SqliteStore>) -> Arc<HighWater> {
     handle
 }
 
-/// The tag ledger over `store`, with the store's shared handle.
-pub(crate) fn ledger(store: Arc<SqliteStore>) -> Result<crate::TagLedger, crate::TagError> {
+/// The tag store over `store`, with the store's shared handle.
+pub(crate) fn tag_store(store: Arc<SqliteStore>) -> Result<crate::TagStore, crate::TagError> {
     let handle = high_water(&store);
-    crate::TagLedger::from_shared(store, handle)
+    crate::TagStore::from_shared(store, handle)
 }
 
 /// A compaction engine over `store`, with the store's shared handle.

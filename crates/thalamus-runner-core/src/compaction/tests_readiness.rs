@@ -1,70 +1,52 @@
-//! An incomplete tag batch fails before preparation returns model bytes or freezes
-//! whether an assistant text part will carry a prefix on future requests.
+//! A numbering that does not cover the transcript fails before preparation returns
+//! model bytes: the model never sees a counted part without its number.
 use super::*;
 
-struct AdmittedText;
-impl Harness for AdmittedText {
-    fn is_text(&self, _: &Part) -> bool {
-        true
+fn user_text(mid: &str, text: &str) -> Transcript {
+    Transcript {
+        ordinal: 0,
+        mid: mid.into(),
+        role: "user".into(),
+        completed_turn: true,
+        tag_rendered: false,
+        parts: vec![Part {
+            key: "0".into(),
+            bytes: text.into(),
+        }],
     }
-    fn is_signed_reasoning(&self, _: &Part) -> bool {
-        false
-    }
-    fn tool_pair_split(&self, _: &[Transcript], _: &Plan) -> bool {
-        false
-    }
+}
+
+fn render(
+    engine: &Engine,
+    transcript: &[Transcript],
+    tags: TagRender<'_>,
+) -> Result<Plan, store::Error> {
+    engine.prepare_initial(
+        Step {
+            lineage: "lineage",
+            transcript,
+            tags,
+            provider: "anthropic",
+            harness: &Host::default(),
+            signed_policy: SignedPolicy::StripCompletedOrDefer,
+            revert_below: 0,
+        },
+        Plan::default(),
+    )
 }
 
 #[test]
 fn catchup_does_not_rewrite_previously_sent_user_bytes() {
     let dir = scratch();
     let db = open(dir.path());
-    let ledger = crate::test_support::ledger(db.clone()).unwrap();
-    let transcript = vec![Transcript {
-        ordinal: 0,
-        mid: "user".into(),
-        role: "user".into(),
-        completed_turn: true,
-        parts: vec![Part {
-            key: "0".into(),
-            bytes: "text already sent".into(),
-        }],
-    }];
-    let host = AdmittedText;
-    let render = |engine: &Engine| {
-        engine.prepare_initial(
-            Step {
-                lineage: "lineage",
-                transcript: &transcript,
-                ledger: &ledger,
-                render_tags: true,
-                provider: "anthropic",
-                render_assistant_text_tags: true,
-                harness: &host,
-                signed_policy: SignedPolicy::StripCompletedOrDefer,
-                revert_below: 0,
-            },
-            Plan::default(),
-        )
-    };
+    let transcript = vec![user_text("user", "text already sent")];
+    let behind = numbering(&[], "lineage", 0);
     let engine = crate::test_support::engine(db.clone(), SESSION).unwrap();
     assert!(
-        matches!(render(&engine), Err(store::Error::Invalid(reason)) if reason == "tag_assignments_not_ready")
+        matches!(render(&engine, &transcript, TagRender::Render(&behind)), Err(store::Error::Invalid(reason)) if reason == "tag_numbering_not_ready")
     );
-    ledger
-        .assign(
-            SESSION,
-            "lineage",
-            NewPart {
-                mid: "user",
-                part: 0,
-                kind: &PartKind::new("text").unwrap(),
-                digest: &crate::part_digest("text already sent"),
-                content: "text already sent",
-            },
-        )
-        .unwrap();
-    let sent = render(&engine).unwrap();
+    let current = numbering(&transcript, "lineage", 0);
+    let sent = render(&engine, &transcript, TagRender::Render(&current)).unwrap();
     assert_eq!(
         sent.edits.iter().collect::<Vec<_>>(),
         vec![&Edit::PrependTag {
@@ -73,62 +55,37 @@ fn catchup_does_not_rewrite_previously_sent_user_bytes() {
             text: "§1§ ".into(),
         }]
     );
-    assert_eq!(render(&engine).unwrap(), sent);
+    assert_eq!(
+        render(&engine, &transcript, TagRender::Render(&current)).unwrap(),
+        sent
+    );
     drop(engine);
     let engine = crate::test_support::engine(db, SESSION).unwrap();
-    assert_eq!(render(&engine).unwrap(), sent);
+    let reopened = numbering(&transcript, "lineage", 0);
+    assert_eq!(
+        render(&engine, &transcript, TagRender::Render(&reopened)).unwrap(),
+        sent
+    );
 }
 
 #[test]
-fn non_rendering_request_cannot_freeze_a_missing_assignment() {
+fn a_non_rendering_boundary_does_not_excuse_a_later_missing_number() {
     let dir = scratch();
     let db = open(dir.path());
-    let ledger = crate::test_support::ledger(db.clone()).unwrap();
-    let transcript = vec![Transcript {
-        ordinal: 0,
-        mid: "assistant".into(),
-        role: "assistant".into(),
-        completed_turn: true,
-        parts: vec![Part {
-            key: "0".into(),
-            bytes: "text".into(),
-        }],
-    }];
-    let host = AdmittedText;
-    let render = |engine: &Engine, render_tags| {
-        engine.prepare_initial(
-            Step {
-                lineage: "lineage",
-                transcript: &transcript,
-                ledger: &ledger,
-                render_tags,
-                provider: "anthropic",
-                render_assistant_text_tags: true,
-                harness: &host,
-                signed_policy: SignedPolicy::StripCompletedOrDefer,
-                revert_below: 0,
-            },
-            Plan::default(),
-        )
-    };
+    let transcript = vec![user_text("user", "text")];
     let engine = crate::test_support::engine(db.clone(), SESSION).unwrap();
-    assert!(
-        matches!(render(&engine, false), Err(store::Error::Invalid(reason)) if reason == "tag_assignments_not_ready")
+    assert_eq!(
+        render(&engine, &transcript, TagRender::Off).unwrap(),
+        Plan::default()
     );
-    ledger
-        .assign(
-            SESSION,
-            "lineage",
-            NewPart {
-                mid: "assistant",
-                part: 0,
-                kind: &PartKind::new("text").unwrap(),
-                digest: &crate::part_digest("text"),
-                content: "text",
-            },
-        )
-        .unwrap();
-    drop(engine);
-    let engine = crate::test_support::engine(db, SESSION).unwrap();
-    assert!(render(&engine, true).unwrap().edits.iter().any(|edit| matches!(edit, Edit::PrependTag { mid, part, text } if mid == "assistant" && part == "0" && text == "§1§ ")));
+    let behind = numbering(&[], "lineage", 0);
+    assert!(
+        matches!(render(&engine, &transcript, TagRender::Render(&behind)), Err(store::Error::Invalid(reason)) if reason == "tag_numbering_not_ready")
+    );
+    let current = numbering(&transcript, "lineage", 0);
+    assert!(render(&engine, &transcript, TagRender::Render(&current))
+        .unwrap()
+        .edits
+        .iter()
+        .any(|edit| matches!(edit, Edit::PrependTag { mid, part, text } if mid == "user" && part == "0" && text == "§1§ ")));
 }

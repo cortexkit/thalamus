@@ -29,7 +29,9 @@ pub const SYSTEM: &str = "/bridge/v3/shim/system";
 pub const MAX_BODY_BYTES: usize = LIMIT;
 
 /// Which string of a part a text edit changes: a text or reasoning part's `text`, or a
-/// tool part's `state.output`.
+/// tool part's result text: `state.output`, or for a failed call the string OpenCode
+/// sends as its result (`state.metadata.output` after an interruption, else
+/// `state.error`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Field {

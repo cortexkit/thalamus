@@ -25,7 +25,7 @@ use thalamus_core::mid::{
     cc_step_state::{SourceMessage, StepLedger},
     MidStore,
 };
-use thalamus_runner_core::{part_digest, NewPart, PartKind, TagLedger};
+use thalamus_runner_core::{part_digest, TagStore};
 
 const TEST: &str = "gateway_provider_reads_session_over_real_daemon";
 
@@ -225,21 +225,47 @@ async fn gateway_provider_reads_session_over_real_daemon() {
         .unwrap()
         .finish(shared.clone(), thalamus_runner_core::high_water::repair)
         .unwrap();
-        let tags = TagLedger::from_shared(shared, high_water).unwrap();
+        let tags = TagStore::from_shared(shared, high_water).unwrap();
         let session =
             cortexkit_role_llm_runner::session_ref("claude-code", &seed_root, "daemon-session");
-        tags.assign(
-            &session,
-            &scope.lineage_id(),
-            NewPart {
-                mid: &source.mid,
-                part: 0,
-                kind: &PartKind::new(PartKind::TEXT).unwrap(),
-                digest: &part_digest("durably admitted"),
-                content: "durably admitted",
+        // Seed what the gateway's admission writes: the exposed bound, then the
+        // message frozen with its computed number under the computed rules.
+        tags.expose(&session, 1).unwrap();
+        use thalamus_core::mid::cc_step_state::{
+            FrozenAnswer, MessageOutcome, StepFence, SubjectOutcome, ViewGeneration,
+        };
+        let fence = StepFence {
+            request_id: format!("{}-tags-0", scope.lineage_id()),
+            source_mid: source.mid.clone(),
+            input_digest: part_digest(std::str::from_utf8(&source.ingest).unwrap()),
+            declaration_generation: cortexkit_role_llm_runner::tags::RULES_FEATURE.into(),
+            view: ViewGeneration {
+                compaction_id: "initial".into(),
+                version: 0,
             },
-        )
-        .unwrap();
+            parts: vec!["0".into()],
+        };
+        ledger
+            .with_actor(&scope, |actor| {
+                actor.begin_step(fence.clone())?;
+                actor.freeze_step_with_served(
+                    &fence,
+                    FrozenAnswer {
+                        wire: Vec::new(),
+                        outcome: MessageOutcome::Applied(vec![SubjectOutcome {
+                            part: "0".into(),
+                            operations: b"[]".to_vec(),
+                            tags: vec!["§1§".into()],
+                        }]),
+                    },
+                    Some(
+                        r#"{ "role": "user", "content": "§1§ durably admitted" }"#
+                            .as_bytes()
+                            .to_vec(),
+                    ),
+                )
+            })
+            .unwrap();
     })
     .await
     .unwrap();

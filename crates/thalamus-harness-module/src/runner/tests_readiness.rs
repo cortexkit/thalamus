@@ -1,4 +1,5 @@
-//! A committed entry cannot be exposed until all taggable parts have assignments.
+//! A committed entry cannot be exposed until its counted parts are numbered and the
+//! session's exposed bound covers those numbers.
 use super::compaction_tests::{hosted, Hosted};
 use super::*;
 use crate::bridge::shim::{Edit, Field};
@@ -26,8 +27,8 @@ fn assistant(h: &Hosted, mid: &str, parts: Value) {
 fn fail_review_tags(h: &Hosted) {
     sql(
         h,
-        "CREATE TRIGGER review_tag_failure BEFORE INSERT ON runner_tag_part
-        WHEN NEW.mid='msg_review' BEGIN SELECT RAISE(ABORT, 'review transient tag failure'); END;",
+        "CREATE TRIGGER review_tag_failure BEFORE UPDATE ON runner_tag_session
+        BEGIN SELECT RAISE(ABORT, 'review transient tag failure'); END;",
     );
 }
 
@@ -95,7 +96,7 @@ async fn catchup_does_not_freeze_an_assistant_untagged() {
     fail_review_tags(&h);
     assert!(matches!(
         h.step().await,
-        StepOutcome::Unavailable("tag_assignments_not_ready")
+        StepOutcome::Unavailable("tag_numbering_not_ready")
     ));
     sql(&h, "DROP TRIGGER review_tag_failure");
     let page = h.read().await;

@@ -1,39 +1,37 @@
 #![forbid(unsafe_code)]
 
-//! Runner-owned part tags, shared by every thalamus LLM runner.
+//! Runner-owned part tags and asynchronous compaction, shared by every thalamus LLM
+//! runner.
 //!
-//! A tag (`§N§`) is a stable, short, per-session address for one part of one message.
-//! The runner owns the transcript, so the runner owns the tags: Magic Context and any
-//! other consumer only read them. This crate is the one implementation every runner
-//! uses (the OpenCode and Pi harness module now, the Claude Code gateway later), so the
-//! numbering rules and the rendered bytes cannot drift between runners.
+//! A tag (`§N§`) is the short name a part shows the model. The runner renders the
+//! transcript, so the runner numbers its parts: Magic Context and any other consumer
+//! only read the numbers. This crate is the one implementation both runners use (the
+//! OpenCode and Pi harness module, and the Claude Code gateway), so the numbering
+//! rules and the rendered bytes cannot drift between them.
 //!
-//! - [`TagLedger`] assigns numbers durably, keyed by `(message id, part index)`, and
-//!   keeps each part's exact text so [`TagLedger::resolve`] can return it later. For a
-//!   host that stores messages itself, "write time" is the runner's first ingest of
-//!   the part: the number is assigned then, recorded here, and rendered into the
-//!   outgoing view, while the host's stored bytes stay untouched.
+//! - [`computed`] works a part's number out from the transcript: the checkpoint plus
+//!   the part's position among the counted parts in rendered order from the cut, by the
+//!   llm-runner contract's helpers. No number is stored per part; durable state is
+//!   keyed by the host's identity.
+//! - [`TagStore`] keeps what numbering needs durably: each session's anchor (checkpoint
+//!   and cut) and the highest number it exposed, a coarse bound for restores.
 //! - [`render`] produces the canonical `§N§ ` prefix: the same bytes the Claude Code
 //!   gateway inserts after a text field's opening quote when it tags a message.
-//!   [`strip_model_tags`] removes tags the model wrote itself, so a forged tag never
-//!   reaches a view.
-//! - [`TagRow`] is the ledger's record of one part, `{mid, part, tag, kind, digest}`.
-//!   A compaction notification's side table carries only [`WireTagRow`], `{part, tag}`,
-//!   one per part.
 //!
-//! - [`high_water`] keeps tag numbers and notice sequence numbers unused after the
-//!   store is restored from an older copy: both are counted on the store's high-water
-//!   clock as they are handed out, and the open check's scrub repairs a rewound store.
+//! - [`high_water`] keeps exposed tag numbers and notice sequence numbers bounded after
+//!   the store is restored from an older copy: both are counted on the store's
+//!   high-water clock, and the open check's scrub repairs a rewound store.
 //!
 //! The crate depends on neither subc nor Magic Context.
 
 pub mod compaction;
+pub mod computed;
 pub mod high_water;
 mod kind;
-mod ledger;
 pub mod media;
 pub mod retention;
 mod tag;
+mod tag_state;
 
 #[cfg(test)]
 pub(crate) mod test_support;
@@ -41,8 +39,5 @@ pub(crate) mod test_support;
 mod vector_tests;
 
 pub use kind::{InvalidPartKind, PartKind};
-pub use ledger::{
-    part_digest, ForkOutcome, NewPart, Resolved, TagError, TagLedger, TagRow, WireTagRow,
-    MIGRATIONS, NAMESPACE,
-};
-pub use tag::{render, render_for_run, strip_model_tags, InvalidTag, Tag};
+pub use tag::{render, InvalidTag, Tag};
+pub use tag_state::{part_digest, TagError, TagStore, MIGRATIONS, NAMESPACE};

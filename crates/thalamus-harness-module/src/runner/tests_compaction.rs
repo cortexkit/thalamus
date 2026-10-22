@@ -919,11 +919,7 @@ async fn simulated_rollback_continues_above_every_published_floor() {
     let before = h.read().await;
     let published = h.bus.notices.lock().unwrap().clone();
     let seq_floor = published.iter().map(|n| n.seq).max().unwrap();
-    let tag_floor = h
-        .compaction()
-        .ledger()
-        .high_water(&h.session_ref())
-        .unwrap();
+    let tag_floor = h.compaction().tags().exposed(&h.session_ref()).unwrap();
     let session: SessionRecord =
         h.f.runner
             .store
@@ -941,6 +937,7 @@ async fn simulated_rollback_continues_above_every_published_floor() {
                 "runner_tag_part",
                 "runner_tag_message",
                 "runner_tag_session",
+                "runner_tag_anchor",
                 "harness_compaction_state",
             ] {
                 conn.execute(&format!("DELETE FROM {table}"), [])?;
@@ -1001,15 +998,10 @@ async fn runner_detects_its_own_lost_tags_and_moves_lineage() {
     let h = hosted();
     h.admit().await;
     let before = h.read().await;
-    let floor = h
-        .compaction()
-        .ledger()
-        .high_water(&h.session_ref())
-        .unwrap();
+    let floor = h.compaction().tags().exposed(&h.session_ref()).unwrap();
     h.f.store
         .with_conn_fenced(|conn| {
-            conn.execute("DELETE FROM runner_tag_part", [])?;
-            conn.execute("DELETE FROM runner_tag_message", [])?;
+            conn.execute("DELETE FROM runner_tag_anchor", [])?;
             conn.execute("DELETE FROM runner_tag_session", [])?;
             Ok(())
         })
@@ -1021,7 +1013,7 @@ async fn runner_detects_its_own_lost_tags_and_moves_lineage() {
 }
 
 #[tokio::test]
-async fn host_edit_keeps_shared_prefix_tags_and_announces_descent() {
+async fn host_edit_recomputes_numbers_on_a_new_lineage_and_announces_descent() {
     let h = hosted();
     h.admit().await;
     let before = h.read().await;
@@ -1034,10 +1026,18 @@ async fn host_edit_keeps_shared_prefix_tags_and_announces_descent() {
     }
     let after = h.read().await;
     assert_ne!(after["lineage_id"], before["lineage_id"]);
+    // Numbers are computed from the new lineage's own transcript: the unchanged
+    // prefix shows the same numbers, and the edited message takes the number of the
+    // part it replaced. Reuse across lineages is allowed; the lineage change tells
+    // readers that the earlier number may now name other content.
     assert_eq!(after["messages"][0]["tags"], before["messages"][0]["tags"]);
-    assert_ne!(
+    assert_eq!(
         after["messages"][1]["tags"][0]["tag"],
         before["messages"][1]["tags"][0]["tag"]
+    );
+    assert_ne!(
+        after["messages"][1]["message"],
+        before["messages"][1]["message"]
     );
     let last = h.bus.notices.lock().unwrap().last().cloned().unwrap();
     let descent = last.descends_from.expect("a fork names its shared prefix");
@@ -1168,10 +1168,34 @@ async fn plain_turn(h: &Hosted, prompt: &str, send_id: &str, plan: Option<Value>
     reply
 }
 
+pub(super) fn rendering_plan() -> Value {
+    let mut plan = worker_plan();
+    plan["render_tags"] = json!(true);
+    plan
+}
+
+/// A session whose plan renders tags numbers its entries without a compaction
+/// provider; one whose plan does not keeps a row per part but numbers none, and
+/// resolves nothing.
 #[tokio::test]
-async fn a_session_without_a_compaction_provider_tags_every_entry_and_resolves_them() {
+async fn tags_only_on_tag_rendering_sessions_without_a_compaction_provider() {
+    let plain = hosted();
+    plain_turn(&plain, "no tags here", "first", None).await;
+    let page = plain.read().await;
+    for message in page["messages"].as_array().unwrap() {
+        let rows = message["tags"].as_array().unwrap();
+        assert!(!rows.is_empty(), "every part still has a row: {message}");
+        assert!(rows.iter().all(|row| row.get("tag").is_none()), "{message}");
+    }
+    let error = plain
+        .f
+        .call(&owner(), "session.resolve", json!({"tag": "§1§"}))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, errors::UNKNOWN_TAG);
+
     let h = hosted();
-    plain_turn(&h, "untagged plan héllo", "first", None).await;
+    plain_turn(&h, "untagged plan héllo", "first", Some(rendering_plan())).await;
     let page = h.read().await;
     let messages = page["messages"].as_array().unwrap();
     assert_eq!(messages.len(), 2, "{page}");
@@ -1193,8 +1217,8 @@ async fn a_session_without_a_compaction_provider_tags_every_entry_and_resolves_t
     assert_eq!(resolved["content"], "untagged plan héllo");
     assert_eq!(resolved["ordinal"], 0);
     assert_eq!(resolved["part"], messages[0]["tags"][0]["part"]);
-    // The next run's tags continue above the first run's.
-    plain_turn(&h, "second", "second", None).await;
+    // The next run's numbers continue above the first run's.
+    plain_turn(&h, "second", "second", Some(rendering_plan())).await;
     let later = h.read().await;
     assert_eq!(later["messages"][0]["tags"], messages[0]["tags"]);
     let number = |row: &Value| -> u64 {
@@ -1211,7 +1235,7 @@ async fn a_session_without_a_compaction_provider_tags_every_entry_and_resolves_t
 #[tokio::test]
 async fn resolve_refuses_unknown_and_malformed_tags_and_bad_ranges_by_name() {
     let h = hosted();
-    plain_turn(&h, "range héllo", "first", None).await;
+    plain_turn(&h, "range héllo", "first", Some(rendering_plan())).await;
     let page = h.read().await;
     let tag = page["messages"][0]["tags"][0]["tag"]
         .as_str()
@@ -1243,13 +1267,13 @@ async fn resolve_refuses_unknown_and_malformed_tags_and_bad_ranges_by_name() {
 }
 
 #[tokio::test]
-async fn render_tags_without_a_provider_prefixes_tagged_text_and_skips_provider_state() {
+async fn render_tags_without_a_provider_numbers_model_text_on_every_provider() {
     let h = hosted();
     let mut plan = worker_plan();
     plan["render_tags"] = json!(true);
     let reply = plain_turn(&h, "rendered prompt", "first", Some(plan)).await;
     assert_ne!(reply["state"], "error", "{reply}");
-    // A model text part that carries provider metadata renders as stored.
+    // A model text part that carries provider metadata counts like any other.
     let native = h.f.host.session(|s| s.native.clone());
     h.f.host.push_raw(
         &json!({"info": {"id": "msg_9100", "sessionID": native, "role": "assistant", "finish": "stop",
@@ -1276,7 +1300,7 @@ async fn render_tags_without_a_provider_prefixes_tagged_text_and_skips_provider_
             .unwrap()
             .to_owned()
     };
-    // User text and plain model text carry `§N§ `; the stateful text does not.
+    // User text, plain model text and the stateful text all carry `§N§ `.
     assert!(
         prefixed.contains(&(mid(0), format!("{} ", tag(0)))),
         "{prefixed:?}"
@@ -1286,31 +1310,21 @@ async fn render_tags_without_a_provider_prefixes_tagged_text_and_skips_provider_
         "{prefixed:?}"
     );
     assert!(
-        !prefixed.iter().any(|(m, _)| m == "msg_9100"),
+        prefixed.contains(&("msg_9100".to_owned(), format!("{} ", tag(2)))),
         "{prefixed:?}"
     );
-    // Its tag still exists and resolves.
-    assert!(page["messages"][2]["tags"][0]["tag"].is_string());
 }
 
 #[tokio::test]
-async fn sidecar_restore_preserves_tags_and_advances_every_counter_and_epoch() {
+async fn sidecar_restore_renumbers_above_the_bound_and_advances_every_counter_and_epoch() {
     use thalamus_harness::ledger::{HoldLimit, Ledger};
     use thalamus_harness::SessionId;
-    use thalamus_runner_core::{NewPart, PartKind};
     let mut h = hosted();
     let handle = crate::high_water::test_handle(&h.f.store);
     assert!(!handle.report().scrubbed, "fresh installs are not restores");
     h.admit().await;
     let before = h.read().await;
     let reference = h.session_ref();
-    let kept_mid = before["messages"][0]["mid"].as_str().unwrap();
-    let kept_tags = h
-        .compaction()
-        .ledger()
-        .message_rows(&reference, kept_mid)
-        .unwrap();
-    assert!(!kept_tags.is_empty());
     let mut checkpoints = Ledger::open(h.f.store.clone(), HoldLimit(60_000))
         .unwrap()
         .with_high_water(handle.clone());
@@ -1326,20 +1340,10 @@ async fn sidecar_restore_preserves_tags_and_advances_every_counter_and_epoch() {
     let old_cursor = h.f.runner.store.last_cursor(&reference).unwrap().unwrap();
     let lineage = before["lineage_id"].as_str().unwrap();
     let compaction = h.compaction();
-    let lost_tag = compaction
-        .ledger()
-        .assign(
-            &reference,
-            lineage,
-            NewPart {
-                mid: "lost",
-                part: 0,
-                kind: &PartKind::new("text").unwrap(),
-                digest: "lost",
-                content: "lost",
-            },
-        )
-        .unwrap();
+    // After the backup the session exposed higher numbers, which the restored copy
+    // does not remember.
+    let lost_tag = compaction.tags().exposed(&reference).unwrap() + 5;
+    compaction.tags().expose(&reference, lost_tag).unwrap();
     let engine = compaction.engine(&reference).unwrap();
     let lost_notice = engine
         .record_notice(thalamus_runner_core::compaction::NoticeInput {
@@ -1414,37 +1418,36 @@ async fn sidecar_restore_preserves_tags_and_advances_every_counter_and_epoch() {
             .all(|notice| notice.seq > lost_notice),
         "even the first recovery notice must not reuse an id"
     );
-    assert_eq!(
-        after["messages"], before["messages"],
-        "surviving entries and tags must replay exactly"
-    );
-    assert_eq!(
-        compaction
-            .ledger()
-            .message_rows(&reference, kept_mid)
-            .unwrap(),
-        kept_tags
-    );
+    // The surviving entries replay byte for byte, on a new lineage numbered from a
+    // checkpoint above every number the session may have shown before the restore.
+    let bodies = |page: &Value| -> Vec<Value> {
+        page["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["message"].clone())
+            .collect()
+    };
+    assert_eq!(bodies(&after), bodies(&before));
     let session = h.f.runner.session(&reference).unwrap().unwrap();
     assert!(session.lineage_generation > lost_generation);
     assert_ne!(session.lineage, lineage);
-    let new_tag = compaction
-        .ledger()
-        .assign(
-            &reference,
-            &session.lineage,
-            NewPart {
-                mid: "after",
-                part: 0,
-                kind: &PartKind::new("text").unwrap(),
-                digest: "after",
-                content: "after",
-            },
-        )
-        .unwrap();
+    assert_eq!(after["lineage_id"], session.lineage.as_str());
+    let numbers: Vec<u64> = after["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|m| m["tags"].as_array().unwrap().clone())
+        .filter_map(|row| {
+            row["tag"]
+                .as_str()
+                .map(|t| t.trim_matches('§').parse().unwrap())
+        })
+        .collect();
+    assert!(!numbers.is_empty());
     assert!(
-        new_tag > lost_tag,
-        "restored tags reused a handed-out number"
+        numbers.iter().all(|n| *n > lost_tag),
+        "restored numbers {numbers:?} reuse one at or below {lost_tag}"
     );
     let next_notice = compaction
         .engine(&reference)
@@ -1876,7 +1879,6 @@ async fn a_byte_identical_latest_copy_replacement_keeps_saved_heads_valid() {
 
 #[tokio::test(start_paused = true)]
 async fn restored_sessions_scrub_and_change_lineage_before_startup_relaunch() {
-    use thalamus_runner_core::{NewPart, PartKind};
     let h = hosted();
     h.admit().await;
     h.read().await;
@@ -1889,20 +1891,8 @@ async fn restored_sessions_scrub_and_change_lineage_before_startup_relaunch() {
         .unwrap();
     let (lost_tag, lost_notice) = {
         let compaction = h.compaction();
-        let tag = compaction
-            .ledger()
-            .assign(
-                &reference,
-                &original.lineage,
-                NewPart {
-                    mid: "future-only",
-                    part: 0,
-                    kind: &PartKind::new("text").unwrap(),
-                    digest: "future-only",
-                    content: "future-only",
-                },
-            )
-            .unwrap();
+        let tag = compaction.tags().exposed(&reference).unwrap() + 1;
+        compaction.tags().expose(&reference, tag).unwrap();
         let notice = compaction
             .engine(&reference)
             .unwrap()
@@ -1987,7 +1977,7 @@ async fn restored_sessions_scrub_and_change_lineage_before_startup_relaunch() {
         "restore settlement must precede host recovery"
     );
     assert!(restored.lineage_generation > original.lineage_generation);
-    assert!(compaction.ledger().high_water(&reference).unwrap() >= lost_tag.number());
+    assert!(compaction.tags().exposed(&reference).unwrap() >= lost_tag);
     assert!(compaction.engine(&reference).unwrap().seq() >= lost_notice);
     assert!(high_water
         .affected(thalamus_runner_core::high_water::OWNER)
@@ -2021,7 +2011,7 @@ async fn restored_sessions_scrub_and_change_lineage_before_startup_relaunch() {
         launching.lineage, restored.lineage,
         "the first host I/O must already use the repaired history line"
     );
-    assert!(compaction.ledger().high_water(&reference).unwrap() >= lost_tag.number());
+    assert!(compaction.tags().exposed(&reference).unwrap() >= lost_tag);
     assert!(compaction.engine(&reference).unwrap().seq() >= lost_notice);
     use subc_protocol::FrameType;
     let health_request = subc_protocol::Frame::build_with_version(

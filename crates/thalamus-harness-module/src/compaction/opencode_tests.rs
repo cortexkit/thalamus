@@ -19,15 +19,55 @@ fn entries() -> Vec<(u64, Value)> {
 }
 
 #[test]
-fn only_text_and_finished_tool_output_are_tagged_and_signed_reasoning_is_recognised() {
+fn only_text_and_finished_tool_output_count_and_signed_reasoning_is_recognised() {
+    use cortexkit_role_llm_runner::tags::PartKind as Kind;
     let parts = entries()[1].1["parts"].as_array().unwrap().clone();
-    assert!(taggable(&parts[0]).is_none());
-    assert_eq!(taggable(&parts[1]).unwrap().1, "reply");
-    assert_eq!(taggable(&parts[2]).unwrap().1, "out");
-    assert!(taggable(&json!({"type":"text","text":""})).is_none());
-    let transcript = transcript(&entries());
+    assert_eq!(
+        content("assistant", &parts[0]),
+        Content::Other(Kind::Reasoning)
+    );
+    assert_eq!(
+        content("assistant", &parts[1]),
+        Content::AssistantText("reply".into())
+    );
+    assert_eq!(
+        content("assistant", &parts[2]),
+        Content::ToolResultText("out".into())
+    );
+    assert_eq!(
+        content("user", &json!({"type":"text","text":"hi"})),
+        Content::UserText("hi".into())
+    );
+    assert_eq!(
+        content(
+            "assistant",
+            &json!({"type":"tool","state":{"status":"completed","output":"","attachments":[{"mime":"image/png","url":"data:"}]}})
+        ),
+        Content::ToolResultImageOnly
+    );
+    assert_eq!(
+        content(
+            "assistant",
+            &json!({"type":"tool","state":{"status":"running"}})
+        ),
+        Content::Other(Kind::ToolCall)
+    );
+    let transcript = transcript(&entries(), &[]);
     assert!(OpenCode.is_signed_reasoning(&transcript[1].parts[0]));
-    assert!(!OpenCode.is_text(&transcript[1].parts[0]));
+    // The empty user text counts nowhere; the reply and the tool output count.
+    let numbered: Vec<_> = stream(&entries(), &[])
+        .iter()
+        .filter(|part| cortexkit_role_llm_runner::tags::counts(part.kind))
+        .map(|part| (part.id.mid.clone(), part.id.part.clone()))
+        .collect();
+    assert_eq!(
+        numbered,
+        [
+            ("u1".to_owned(), "0".to_owned()),
+            ("a1".to_owned(), "1".to_owned()),
+            ("a1".to_owned(), "2".to_owned())
+        ]
+    );
     assert!(transcript[0].completed_turn && transcript[1].completed_turn);
     assert!(!transcript[2].completed_turn);
     assert_eq!(
@@ -84,7 +124,7 @@ fn overflow_limit_is_taken_only_from_the_providers_own_text() {
 
 #[test]
 fn render_maps_ranges_tags_and_marker_to_shim_edits() {
-    let transcript = transcript(&entries());
+    let transcript = transcript(&entries(), &[]);
     let head =
         json!([{"info":{"role":"user"},"parts":[{"type":"text","text":"summary"}]}]).to_string();
     let plan = Plan {
@@ -459,7 +499,7 @@ fn the_composed_estimate_equals_the_full_estimate_for_every_plan() {
 #[test]
 fn lookup_rendering_equals_the_full_renderer_for_every_plan_and_marker() {
     let entries = varied();
-    let transcript = transcript(&entries);
+    let transcript = transcript(&entries, &[]);
     let shapes: std::collections::BTreeMap<String, (u64, PartShapes)> = entries
         .iter()
         .map(|(ordinal, m)| {
@@ -551,7 +591,91 @@ fn single_message_facts_answer_as_the_slice_functions_do() {
             last_usage(&one)
         );
         assert_eq!(facts.overflow, overflow(message));
-        let alone = transcript(&one);
+        let alone = transcript(&one, &[]);
         assert_eq!(facts.settled, alone[0].completed_turn);
+    }
+}
+
+/// A send delivered with a tool result is stored after the host's rows but read by the
+/// model inside the tool result carrying it: it renders, and is numbered, right after
+/// that tool result and before the model's text that followed the result.
+#[test]
+fn a_delivered_send_is_numbered_where_it_renders_not_where_it_is_stored() {
+    let entries = vec![
+        (
+            0,
+            json!({"info":{"id":"u1","role":"user"},"parts":[{"type":"text","text":"go"}]}),
+        ),
+        (
+            1,
+            json!({"info":{"id":"a1","role":"assistant"},"parts":[{"type":"tool","id":"prt_call","callID":"call_1","state":{"status":"completed","output":"out"}},{"type":"text","text":"after the tool"}]}),
+        ),
+        (
+            2,
+            json!({"info":{"id":"send","role":"user","thalamus_delivery":{"send_id":"s","mode":"tool_result","call_key":"prt_call"}},"parts":[{"type":"text","text":"steer"}]}),
+        ),
+    ];
+    let numbering = thalamus_runner_core::computed::Numbering::compute(
+        thalamus_runner_core::computed::Basis::new(
+            "session",
+            "lineage",
+            thalamus_runner_core::computed::AnchorSource::Stored {
+                checkpoint: 0,
+                cut: None,
+            },
+        ),
+        &stream(&entries, &[]),
+    )
+    .unwrap();
+    assert_eq!(numbering.number_of("u1", "0"), Some(1));
+    assert_eq!(numbering.number_of("a1", "0"), Some(2));
+    assert_eq!(numbering.number_of("send", "0"), Some(3));
+    assert_eq!(numbering.number_of("a1", "1"), Some(4));
+}
+
+#[test]
+fn exposure_cleans_only_the_model_text_a_tag_rendering_run_wrote() {
+    let reply = json!({"info":{"id":"a","role":"assistant"},"parts":[{"type":"text","text":"§4§ answer"},{"type":"tool","state":{"status":"completed","input":{"q":"§2§"},"output":"§3§ raw"}}]});
+    let cleaned = exposed(&reply, true).unwrap();
+    assert_eq!(cleaned["parts"][0]["text"], "answer");
+    assert_eq!(
+        cleaned["parts"][1], reply["parts"][1],
+        "tool output and arguments stay"
+    );
+    assert!(
+        exposed(&reply, false).is_none(),
+        "an untagged run's text stays as written"
+    );
+    let user = json!({"info":{"id":"u","role":"user"},"parts":[{"type":"text","text":"§4§ mine"}]});
+    assert!(exposed(&user, true).is_none(), "user text is never cleaned");
+}
+
+/// A failed call's result text is what OpenCode sends the model for it: the output it
+/// produced before an interruption when its metadata records one, else its error. A
+/// call still pending or running counts nowhere.
+#[test]
+fn a_failed_call_counts_by_the_text_opencode_sends_for_it() {
+    use cortexkit_role_llm_runner::tags::PartKind as Kind;
+    let failed =
+        json!({"type":"tool","state":{"status":"error","input":{},"error":"no such file"}});
+    assert_eq!(
+        content("assistant", &failed),
+        Content::ToolResultText("no such file".into())
+    );
+    let interrupted = json!({"type":"tool","state":{"status":"error","input":{},"error":"aborted",
+        "metadata":{"interrupted":true,"output":"partial"}}});
+    assert_eq!(
+        content("assistant", &interrupted),
+        Content::ToolResultText("partial".into())
+    );
+    for status in ["pending", "running"] {
+        assert_eq!(
+            content(
+                "assistant",
+                &json!({"type":"tool","state":{"status":status,"input":{}}})
+            ),
+            Content::Other(Kind::ToolCall),
+            "{status}"
+        );
     }
 }

@@ -1,54 +1,59 @@
-//! Assign tags from immutable ingest, then freeze the model-facing bytes once.
-//! Views never reassign these numbers or reconstruct previously served messages.
+//! Admit immutable ingest, then freeze the model-facing bytes once per lineage.
+//!
+//! Tag numbers are computed, never stored per part: a counted part's number is the
+//! session's checkpoint plus its position among the counted parts of the lineage's
+//! admitted sources, which the gateway renders in their stored order. Admission
+//! freezes each message's model-facing bytes with the numbers computed then; within a
+//! lineage sources only ever append, so a later computation gives the same numbers,
+//! and every replay re-renders the record to prove it.
 
 use super::Error;
 use crate::cc_step_codec::{self, PathStep};
+use cortexkit_role_llm_runner::tags::{self, PartKind, TextWriter};
 use serde_json::{value::RawValue, Value};
 use thalamus_core::mid::cc_step_state::{
-    FrozenAnswer, LineageActor, MessageOutcome, SourceMessage, StepFence, SubjectOutcome,
-    ViewGeneration,
+    FrozenAnswer, LineageActor, MessageOutcome, SourceMessage, StepFence, StepRecord,
+    SubjectOutcome, ViewGeneration,
 };
-use thalamus_runner_core::{part_digest, NewPart, PartKind, TagLedger};
+use thalamus_runner_core::computed::{self, Basis, Content, Counted, Numbering, PartRef};
+use thalamus_runner_core::{part_digest, TagError, TagStore};
 
 pub fn session_string(session: &str, agent: Option<&str>) -> String {
     agent.map_or_else(|| session.to_string(), |agent| format!("{session}/{agent}"))
 }
 
-/// Source and tag metadata become visible in the same SQLite commit. Recovered
-/// served records require their original addresses; missing metadata needs the
-/// explicit state-loss transition instead of silently allocating new numbers.
+/// The frozen rules a gateway admission record renders tags under.
+pub const RULES: &str = tags::RULES_FEATURE;
+/// The rules of the per-part ledger earlier builds froze records under.
+const LEGACY_RULES: &str = "runner-tags/v1";
+
+/// Whether the request that produced an admitted message rendered tags, which decides
+/// whether the model's text in it is cleaned on every exposure.
+///
+/// The gateway always declares Magic Context as the conversation's compaction
+/// provider and every admission renders tags, so a message admitted under these rules
+/// was written under tag rendering. A conversation admitted without tag rendering must
+/// record a per-request bit instead of relying on this rule: a message with no record
+/// frozen under [`RULES`] is refused here rather than guessed.
+pub fn gateway_tag_rendered(record: Option<&StepRecord>) -> Result<TextWriter, Error> {
+    match record {
+        Some(record) if record.fence.declaration_generation == RULES => {
+            Ok(TextWriter::TagRenderingRun)
+        }
+        _ => Err(Error(
+            "producing_request_unknown: no tag-rendering admission record".into(),
+        )),
+    }
+}
+
+/// Source admission commits the message alone: no number is stored for any part.
 pub fn admit(
     actor: &LineageActor<'_>,
-    ledger: &TagLedger,
-    reference: &str,
     source: SourceMessage,
     at_ms: i64,
 ) -> Result<thalamus_core::mid::cc_step_state::Admission, Error> {
-    let parts = parts(&source)?;
-    let frozen = actor
-        .step_record(&source.mid)
-        .map_err(|e| Error(e.to_string()))?
-        .is_some_and(|r| r.answer.is_some());
     actor
         .admit_atomic(source, at_ms, |conn, source, new| {
-            for part in &parts {
-                let digest = part_digest(&part.content);
-                ledger
-                    .assign_in_transaction(
-                        conn,
-                        reference,
-                        &actor.lineage_id(),
-                        NewPart {
-                            mid: &source.mid,
-                            part: part.index,
-                            kind: &part.kind,
-                            digest: &digest,
-                            content: &part.content,
-                        },
-                        !new || frozen,
-                    )
-                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-            }
             // A descriptors read serves this record and never decodes the message again.
             if new {
                 crate::runner_read::media::admit(
@@ -66,8 +71,7 @@ pub fn admit(
 pub struct NativePart {
     pub index: u32,
     pub bytes: String,
-    pub content: String,
-    pub kind: PartKind,
+    pub value: Value,
 }
 
 pub fn parts(source: &SourceMessage) -> Result<Vec<NativePart>, Error> {
@@ -86,95 +90,151 @@ pub fn parts(source: &SourceMessage) -> Result<Vec<NativePart>, Error> {
     raw.into_iter()
         .enumerate()
         .map(|(at, raw)| {
-            let value: Value = serde_json::from_str(raw.get()).map_err(|e| Error(e.to_string()))?;
-            let kind = if value.is_string() {
-                PartKind::TEXT
-            } else {
-                match value["type"].as_str() {
-                    Some("text") => PartKind::TEXT,
-                    Some("tool_use") => PartKind::TOOL_CALL,
-                    Some("tool_result") => PartKind::TOOL_RESULT,
-                    Some("thinking" | "redacted_thinking") => PartKind::REASONING,
-                    Some("image" | "document") => PartKind::MEDIA,
-                    Some(kind) => kind,
-                    None => "unknown",
-                }
-            };
-            let content = if kind == PartKind::TEXT {
-                value
-                    .as_str()
-                    .or_else(|| value["text"].as_str())
-                    .ok_or_else(|| Error("text part has no text".into()))?
-                    .to_string()
-            } else {
-                raw.get().to_string()
-            };
             Ok(NativePart {
                 index: u32::try_from(at).map_err(|_| Error("too many message parts".into()))?,
                 bytes: raw.get().to_string(),
-                content,
-                kind: PartKind::new(kind).map_err(|e| Error(e.to_string()))?,
+                value: serde_json::from_str(raw.get()).map_err(|e| Error(e.to_string()))?,
             })
         })
         .collect()
 }
 
-pub fn assign(
-    ledger: &TagLedger,
+/// What one Anthropic content block (or a scalar `content` string) holds in the tag
+/// contract's terms, for a message of `role`. A tool result counts by its text (its
+/// scalar content or its first text child, error text included) or, holding only
+/// images, as an image-only result.
+pub fn content(role: &str, block: &Value) -> Content {
+    let text = |text: &str| {
+        if role == "assistant" {
+            Content::AssistantText(text.to_owned())
+        } else {
+            Content::UserText(text.to_owned())
+        }
+    };
+    if let Some(scalar) = block.as_str() {
+        return text(scalar);
+    }
+    match block["type"].as_str() {
+        Some("text") => text(block["text"].as_str().unwrap_or_default()),
+        Some("tool_use") => Content::Other(PartKind::ToolCall),
+        Some("thinking" | "redacted_thinking") => Content::Other(PartKind::Reasoning),
+        Some("image" | "document") => Content::Other(PartKind::UserAttachment),
+        Some("tool_result") => match &block["content"] {
+            Value::String(text) => Content::ToolResultText(text.clone()),
+            Value::Array(children) => {
+                match children
+                    .iter()
+                    .find(|child| child["type"] == "text")
+                    .and_then(|child| child["text"].as_str())
+                {
+                    Some(text) => Content::ToolResultText(text.to_owned()),
+                    None if !children.is_empty()
+                        && children.iter().all(|child| child["type"] == "image") =>
+                    {
+                        Content::ToolResultImageOnly
+                    }
+                    None => Content::ToolResultText(String::new()),
+                }
+            }
+            _ => Content::ToolResultText(String::new()),
+        },
+        _ => Content::Other(PartKind::EmptyText),
+    }
+}
+
+fn role(source: &SourceMessage) -> Result<String, Error> {
+    #[derive(serde::Deserialize)]
+    struct Role {
+        role: String,
+    }
+    let role: Role = serde_json::from_slice(&source.ingest).map_err(|e| Error(e.to_string()))?;
+    Ok(role.role)
+}
+
+/// Every part of a lineage's sources as numbering sees them, keyed `(mid, content
+/// index)`. The gateway renders sources in their stored order, so the rendering
+/// position is the storage position.
+pub fn stream(sources: &[SourceMessage]) -> Result<Vec<Counted>, Error> {
+    let writer = TextWriter::TagRenderingRun;
+    let mut stream = Vec::new();
+    for source in sources {
+        let role = role(source)?;
+        for part in parts(source)? {
+            let at = stream.len() as u64;
+            stream.push(Counted {
+                id: PartRef::new(&source.mid, part.index.to_string()),
+                digest: part_digest(&part.bytes),
+                kind: computed::classify(content(&role, &part.value), writer).kind,
+                rendered_at: at,
+            });
+        }
+    }
+    Ok(stream)
+}
+
+/// The lineage's numbering over `sources`, every admitted source in ordinal order,
+/// from the conversation's stored anchor. Before any number can be exposed, the
+/// conversation's exposed bound is raised to cover it.
+pub fn numbering(
+    tags: &TagStore,
     reference: &str,
     lineage: &str,
-    source: &SourceMessage,
-) -> Result<Vec<thalamus_runner_core::TagRow>, Error> {
-    let rows = ledger
-        .message_rows(reference, &source.mid)
+    sources: &[SourceMessage],
+) -> Result<Numbering, Error> {
+    let numbering = compute(tags, reference, lineage, sources)?;
+    tags.expose(reference, numbering.highest())
         .map_err(|e| Error(e.to_string()))?;
-    for part in parts(source)? {
-        let digest = part_digest(&part.content);
-        if let Some(row) = rows.iter().find(|r| r.part == part.index) {
-            if row.digest != digest || row.kind != part.kind {
-                return Err(Error("retained tag part changed".into()));
-            }
-            continue;
+    Ok(numbering)
+}
+
+/// [`numbering`] without raising the exposed bound, for an exposure of numbers the
+/// bound already covers.
+pub fn compute(
+    tags: &TagStore,
+    reference: &str,
+    lineage: &str,
+    sources: &[SourceMessage],
+) -> Result<Numbering, Error> {
+    let anchor = match tags.anchor(reference) {
+        Ok(anchor) => anchor,
+        Err(TagError::LegacyTagRows { .. }) => {
+            return Err(Error(
+                "legacy_tag_rows: this conversation holds per-part tags from an earlier build"
+                    .into(),
+            ))
         }
-        ledger
-            .assign(
-                reference,
-                lineage,
-                NewPart {
-                    mid: &source.mid,
-                    part: part.index,
-                    kind: &part.kind,
-                    digest: &digest,
-                    content: &part.content,
-                },
-            )
-            .map_err(|e| Error(e.to_string()))?;
-    }
-    ledger
-        .message_rows(reference, &source.mid)
+        Err(error) => return Err(Error(error.to_string())),
+    };
+    Numbering::compute(Basis::new(reference, lineage, anchor), &stream(sources)?)
         .map_err(|e| Error(e.to_string()))
 }
 
 pub fn freeze(
     actor: &LineageActor<'_>,
-    ledger: &TagLedger,
+    tags: &TagStore,
     reference: &str,
     source: &SourceMessage,
 ) -> Result<(), Error> {
+    let sources = actor.sources().map_err(|e| Error(e.to_string()))?;
+    let numbering = numbering(tags, reference, &actor.lineage_id(), &sources)?;
     let existing = actor
         .steps()
         .map_err(|e| Error(e.to_string()))?
         .into_iter()
         .find(|r| r.fence.source_mid == source.mid);
-    freeze_record(actor, ledger, reference, source, existing)
+    freeze_record(actor, &numbering, source, existing)
 }
 
+/// Freeze every source of the lineage not yet frozen, and prove every frozen one still
+/// renders the numbers computed now. `sources` is the lineage's whole admitted history
+/// in ordinal order.
 pub fn freeze_all(
     actor: &LineageActor<'_>,
-    ledger: &TagLedger,
+    tags: &TagStore,
     reference: &str,
     sources: &[SourceMessage],
 ) -> Result<(), Error> {
+    let numbering = numbering(tags, reference, &actor.lineage_id(), sources)?;
     let mut records: std::collections::HashMap<_, _> = actor
         .steps()
         .map_err(|e| Error(e.to_string()))?
@@ -182,78 +242,98 @@ pub fn freeze_all(
         .map(|r| (r.fence.source_mid.clone(), r))
         .collect();
     for source in sources {
-        freeze_record(
-            actor,
-            ledger,
-            reference,
-            source,
-            records.remove(&source.mid),
-        )?;
+        freeze_record(actor, &numbering, source, records.remove(&source.mid))?;
     }
     Ok(())
 }
 
-/// No deployed store contains synchronous step tags. Refuse test/replay stores
-/// with those numbers rather than allocating a second, conflicting tag ledger.
-pub fn legacy_sync_tags(
-    actor: &LineageActor<'_>,
-    ledger: &TagLedger,
-    reference: &str,
-) -> Result<bool, Error> {
+/// Whether a step record already carries tag numbers but was not frozen by either
+/// admission rule set (the earlier synchronous step lane wrote such records). Such a
+/// store is refused: admission could otherwise give those parts a second, different
+/// set of numbers.
+pub fn legacy_sync_tags(actor: &LineageActor<'_>) -> Result<bool, Error> {
     for record in actor.steps().map_err(|e| Error(e.to_string()))? {
         let tagged = record.answer.as_ref().is_some_and(|answer| {
             matches!(&answer.outcome, MessageOutcome::Applied(subjects) if subjects.iter().any(|subject| !subject.tags.is_empty()))
         });
-        if tagged
-            && ledger
-                .message_rows(reference, &record.fence.source_mid)
-                .map_err(|e| Error(e.to_string()))?
-                .is_empty()
-        {
+        let admission =
+            [RULES, LEGACY_RULES].contains(&record.fence.declaration_generation.as_str());
+        if tagged && !admission {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
+/// The gateway has never served a production conversation with its earlier per-part
+/// tag ledger, so a store that still holds one (per-part tag rows, or records frozen
+/// under those rules) is a development store. Such a conversation is refused by name
+/// rather than risk changing a number the model saw on the same lineage.
+pub fn legacy_tag_rows(
+    actor: &LineageActor<'_>,
+    tags: &TagStore,
+    reference: &str,
+) -> Result<bool, Error> {
+    if matches!(tags.anchor(reference), Err(TagError::LegacyTagRows { .. })) {
+        return Ok(true);
+    }
+    Ok(actor
+        .steps()
+        .map_err(|e| Error(e.to_string()))?
+        .iter()
+        .any(|record| record.fence.declaration_generation == LEGACY_RULES))
+}
+
 fn freeze_record(
     actor: &LineageActor<'_>,
-    ledger: &TagLedger,
-    reference: &str,
+    numbering: &Numbering,
     source: &SourceMessage,
-    existing: Option<thalamus_core::mid::cc_step_state::StepRecord>,
+    existing: Option<StepRecord>,
 ) -> Result<(), Error> {
     if let Some(record) = existing.as_ref().filter(|r| r.answer.is_some()) {
-        if record.fence.declaration_generation == "runner-tags/v1" {
-            let rows = ledger
-                .message_rows(reference, &source.mid)
-                .map_err(|e| Error(e.to_string()))?;
-            let expected = render_tags(source, &rows)?;
-            if record
-                .served
-                .as_ref()
-                .is_none_or(|served| served.bytes.as_bytes() != expected.get().as_bytes())
-            {
-                return Err(Error("stored admission tag bytes changed".into()));
+        match record.fence.declaration_generation.as_str() {
+            RULES => {
+                let expected = render(source, numbering)?;
+                if record
+                    .served
+                    .as_ref()
+                    .is_none_or(|served| served.bytes.as_bytes() != expected.0.get().as_bytes())
+                {
+                    return Err(Error("stored admission tag bytes changed".into()));
+                }
             }
+            LEGACY_RULES => {
+                return Err(Error(
+                    "legacy_tag_rows: an admission record was frozen under the per-part ledger"
+                        .into(),
+                ))
+            }
+            _ => {}
         }
         return Ok(());
     }
-    let rows = assign(ledger, reference, &actor.lineage_id(), source)?;
-    if rows.is_empty() {
+    let count = parts(source)?.len();
+    if count == 0 {
         return Ok(());
     }
-    let rendered = render_tags(source, &rows)?;
+    let (rendered, numbered) = render(source, numbering)?;
+    let number_of = |index: usize| {
+        numbered
+            .iter()
+            .find(|(part, _)| *part == index)
+            .map(|(_, number)| *number)
+    };
     let fence = existing.map(|r| r.fence).unwrap_or_else(|| StepFence {
         request_id: format!("{}-tags-{}", actor.lineage_id(), source.ordinal),
         source_mid: source.mid.clone(),
         input_digest: part_digest(std::str::from_utf8(&source.ingest).unwrap_or_default()),
-        declaration_generation: "runner-tags/v1".into(),
+        declaration_generation: RULES.into(),
         view: ViewGeneration {
             compaction_id: "initial".into(),
             version: 0,
         },
-        parts: rows.iter().map(|r| r.part.to_string()).collect(),
+        // Every part has a subject; only a counted part's carries its number.
+        parts: (0..count).map(|part| part.to_string()).collect(),
     });
     actor
         .begin_step(fence.clone())
@@ -264,11 +344,14 @@ fn freeze_record(
             FrozenAnswer {
                 wire: Vec::new(),
                 outcome: MessageOutcome::Applied(
-                    rows.iter()
-                        .map(|r| SubjectOutcome {
-                            part: r.part.to_string(),
+                    (0..count)
+                        .map(|part| SubjectOutcome {
+                            part: part.to_string(),
                             operations: b"[]".to_vec(),
-                            tags: vec![r.tag.to_string()],
+                            tags: number_of(part)
+                                .and_then(tags::format_tag)
+                                .into_iter()
+                                .collect(),
                         })
                         .collect(),
                 ),
@@ -279,66 +362,105 @@ fn freeze_record(
     Ok(())
 }
 
-/// Reconstruct only to verify a frozen record against immutable ingest and tag
-/// assignments. Forwarding still uses the stored bytes, never this render copy.
-fn render_tags(
-    source: &SourceMessage,
-    rows: &[thalamus_runner_core::TagRow],
-) -> Result<Box<RawValue>, Error> {
+/// A message's model-facing bytes, and each counted part's content index and number.
+type Rendered = (Box<RawValue>, Vec<(usize, u64)>);
+
+/// The path to the text a part's number goes in front of: the scalar content, a text
+/// block's `text`, or a tool result's scalar content or first text child.
+fn text_path(value: &Value, index: usize) -> Option<Vec<PathStep<'static>>> {
+    if value["content"].is_string() {
+        return Some(vec![PathStep::Member("content")]);
+    }
+    let block = &value["content"][index];
+    match block["type"].as_str()? {
+        "text" => Some(vec![
+            PathStep::Member("content"),
+            PathStep::Index(index),
+            PathStep::Member("text"),
+        ]),
+        "tool_result" if block["content"].is_string() => Some(vec![
+            PathStep::Member("content"),
+            PathStep::Index(index),
+            PathStep::Member("content"),
+        ]),
+        "tool_result" => {
+            let child = block["content"]
+                .as_array()?
+                .iter()
+                .position(|child| child["type"] == "text")?;
+            Some(vec![
+                PathStep::Member("content"),
+                PathStep::Index(index),
+                PathStep::Member("content"),
+                PathStep::Index(child),
+                PathStep::Member("text"),
+            ])
+        }
+        _ => None,
+    }
+}
+
+/// The message's model-facing bytes under `numbering`, and the number of each counted
+/// part. The model's text is cleaned of the tag notation it wrote, and every counted
+/// text shows `§N§ ` before its text with any leading tag notation stripped
+/// (`render_counted_text`). Where that changes nothing but the prefix, the prefix is
+/// spliced into the original bytes, keeping their exact JSON spelling; any other
+/// change rewrites only that one string. Thinking, signatures and tool-call arguments
+/// are never touched. An image-only tool result is numbered but its label is not
+/// placed yet.
+fn render(source: &SourceMessage, numbering: &Numbering) -> Result<Rendered, Error> {
     let raw: &RawValue =
         serde_json::from_slice(&source.ingest).map_err(|e| Error(e.to_string()))?;
     let value: Value = serde_json::from_slice(&source.ingest).map_err(|e| Error(e.to_string()))?;
-    let scalar = value["content"].is_string();
+    let role = value["role"].as_str().unwrap_or_default().to_owned();
+    let writer = TextWriter::TagRenderingRun;
     let mut rendered = raw.to_owned();
-    let mut visible = Vec::new();
-    for row in rows {
-        let part = if scalar {
-            &value["content"]
-        } else {
-            &value["content"][row.part as usize]
+    let mut splices = Vec::new();
+    let mut numbered = Vec::new();
+    for part in parts(source)? {
+        let index = part.index as usize;
+        let content = content(&role, &part.value);
+        let stored = match &content {
+            Content::UserText(text)
+            | Content::AssistantText(text)
+            | Content::ToolResultText(text) => Some(text.clone()),
+            _ => None,
         };
-        let text = part.as_str().or_else(|| part["text"].as_str());
-        let plain_assistant = value["role"] == "assistant"
-            && row.kind.as_str() == PartKind::TEXT
-            && !cc_step_codec::carries_provider_state(part);
-        let mut nonempty = text.is_some_and(|s| !s.is_empty());
-        if plain_assistant {
-            let text = text.ok_or_else(|| Error("assistant text part missing text".into()))?;
-            let stripped = thalamus_runner_core::strip_model_tags(text);
-            nonempty = !stripped.is_empty();
-            if stripped != text {
-                let path = if scalar {
-                    vec![PathStep::Member("content")]
-                } else {
-                    vec![
-                        PathStep::Member("content"),
-                        PathStep::Index(row.part as usize),
-                        PathStep::Member("text"),
-                    ]
-                };
-                rendered = cc_step_codec::edit_text(&rendered, &path, &stripped)
+        let classified = computed::classify(content, writer);
+        let number = tags::counts(classified.kind)
+            .then(|| numbering.number_of(&source.mid, &index.to_string()))
+            .flatten();
+        if tags::counts(classified.kind) && number.is_none() {
+            return Err(Error("tag_numbering_not_ready".into()));
+        }
+        if let Some(number) = number {
+            numbered.push((index, number));
+        }
+        let (Some(stored), Some(exposed)) = (stored, classified.exposed) else {
+            continue;
+        };
+        let target = match number {
+            Some(number) => tags::render_counted_text(number, &exposed),
+            None => exposed.clone(),
+        };
+        match number {
+            Some(number)
+                if exposed == stored && tags::strip_leading_tag_notation(&stored) == stored =>
+            {
+                splices.push((index, number));
+            }
+            _ if target != stored => {
+                let path = text_path(&value, index)
+                    .ok_or_else(|| Error("counted part has no text carrier".into()))?;
+                rendered = cc_step_codec::edit_text(&rendered, &path, &target)
                     .map_err(|e| Error(e.to_string()))?;
             }
-        }
-        let eligible = if row.kind.as_str() == PartKind::TOOL_RESULT {
-            part["content"].as_str().is_some_and(|s| !s.is_empty())
-                || part["content"]
-                    .as_array()
-                    .and_then(|a| a.iter().find(|p| p["type"] == "text"))
-                    .and_then(|p| p["text"].as_str())
-                    .is_some_and(|s| !s.is_empty())
-        } else {
-            row.kind.as_str() == PartKind::TEXT
-                && nonempty
-                && (value["role"] == "user" || plain_assistant)
-        };
-        if eligible {
-            visible.push((row.part as usize, row.tag.number()));
+            _ => {}
         }
     }
-    rendered = cc_step_codec::splice_admission_tags(&rendered, &visible)
+    rendered = cc_step_codec::splice_admission_tags(&rendered, &splices)
         .map_err(|e| Error(e.to_string()))?;
-    Ok(rendered)
+    Ok((rendered, numbered))
 }
 
 /// A digest alone is mutable store data, not evidence that a cached payload is
@@ -410,6 +532,9 @@ mod tests {
             .unwrap(),
         )
     }
+    fn tag_store(db: &Arc<SqliteStore>) -> TagStore {
+        TagStore::from_shared(db.clone(), crate::high_water::test_handle(&db.clone())).unwrap()
+    }
     fn scope() -> Scope {
         Scope {
             project: "/project".into(),
@@ -429,9 +554,7 @@ mod tests {
         let source = source(0, original);
         {
             let db = store(dir.path());
-            let tags =
-                TagLedger::from_shared(db.clone(), crate::high_water::test_handle(&db.clone()))
-                    .unwrap();
+            let tags = tag_store(&db);
             let ledger = StepLedger::from_shared(db).unwrap();
             ledger
                 .with_actor(&scope(), |actor| {
@@ -443,29 +566,29 @@ mod tests {
                 .unwrap();
         }
         let db = store(dir.path());
-        let tags = TagLedger::from_shared(db.clone(), crate::high_water::test_handle(&db.clone()))
-            .unwrap();
+        let tags = tag_store(&db);
         let ledger = StepLedger::from_shared(db).unwrap();
         ledger
             .with_actor(&scope(), |actor| {
                 freeze(actor, &tags, "reference", &source).unwrap();
                 assert_eq!(served(actor, &source).unwrap().get(), expected);
-                assert_eq!(tags.high_water("reference").unwrap(), 2);
+                assert_eq!(tags.exposed("reference").unwrap(), 2);
                 Ok(())
             })
             .unwrap();
     }
 
+    /// The model's own tag notation is cleaned and its text numbered; thinking and a
+    /// tool call's arguments stay byte for byte and carry no number.
     #[test]
     fn reply_tags_are_frozen_and_signed_parts_stay_exact() {
         let dir = tempfile::tempdir().unwrap();
         let db = store(dir.path());
-        let tags = TagLedger::from_shared(db.clone(), crate::high_water::test_handle(&db.clone()))
-            .unwrap();
+        let tags = tag_store(&db);
         let ledger = StepLedger::from_shared(db).unwrap();
         let source = source(
             0,
-            r#"{"role":"assistant","content":[{ "type":"thinking", "thinking":"verbatim", "signature":"sig" },{"type":"text","text":"§999§ reply"},{"type":"tool_use","id":"id","name":"tool","input":{"x":"§9§"}}]}"#,
+            r#"{"role":"assistant","content":[{ "type":"thinking", "thinking":"verbatim §3§", "signature":"sig" },{"type":"text","text":"§999§ reply"},{"type":"tool_use","id":"id","name":"tool","input":{"x":"§9§"}}]}"#,
         );
         ledger
             .with_actor(&scope(), |actor| {
@@ -473,20 +596,22 @@ mod tests {
                 freeze(actor, &tags, "reference", &source).unwrap();
                 let out = served(actor, &source).unwrap();
                 assert!(out.get().contains(
-                    r#"{ "type":"thinking", "thinking":"verbatim", "signature":"sig" }"#
+                    r#"{ "type":"thinking", "thinking":"verbatim §3§", "signature":"sig" }"#
                 ));
                 let value: Value = serde_json::from_str(out.get()).unwrap();
-                assert_eq!(value["content"][1]["text"], "§2§ reply");
+                assert_eq!(value["content"][1]["text"], "§1§ reply");
                 assert_eq!(value["content"][2]["input"]["x"], "§9§");
-                assert_eq!(
-                    tags.resolve(
-                        "reference",
-                        thalamus_runner_core::Tag::parse("§2§").unwrap(),
-                        None
-                    )
-                    .unwrap()
-                    .text,
-                    "§999§ reply"
+                let numbering = compute(
+                    &tags,
+                    "reference",
+                    &actor.lineage_id(),
+                    std::slice::from_ref(&source),
+                )
+                .unwrap();
+                assert_eq!(numbering.part_of(1), Some(&PartRef::new(&source.mid, "1")));
+                assert!(
+                    numbering.part_of(2).is_none(),
+                    "thinking and the call count nowhere"
                 );
                 Ok(())
             })
@@ -494,20 +619,15 @@ mod tests {
     }
 
     #[test]
-    fn tool_result_uses_first_text_carrier_and_retained_mid_keeps_tag() {
+    fn tool_result_uses_first_text_carrier_and_counts_once() {
         let dir = tempfile::tempdir().unwrap();
         let db = store(dir.path());
-        let tags = TagLedger::from_shared(db.clone(), crate::high_water::test_handle(&db.clone()))
-            .unwrap();
+        let tags = tag_store(&db);
         let ledger = StepLedger::from_shared(db).unwrap();
         let source = source(
             0,
             r#"{"role":"user","content":[{"type":"tool_result","tool_use_id":"id","content":[{"type":"image","source":{}},{"type":"text","text":"result"},{"type":"text","text":"later"}]}]}"#,
         );
-        let first = assign(&tags, "reference", "old", &source).unwrap();
-        assert_eq!(assign(&tags, "reference", "new", &source).unwrap(), first);
-        assert_eq!(first[0].part, 0);
-        assert_eq!(first[0].kind.as_str(), PartKind::TOOL_RESULT);
         ledger
             .with_actor(&scope(), |actor| {
                 actor.admit(source.clone())?;
@@ -516,17 +636,37 @@ mod tests {
                     serde_json::from_str(served(actor, &source).unwrap().get()).unwrap();
                 assert_eq!(value["content"][0]["content"][1]["text"], "§1§ result");
                 assert_eq!(value["content"][0]["content"][2]["text"], "later");
+                assert_eq!(value["content"][0]["tool_use_id"], "id");
                 Ok(())
             })
             .unwrap();
+        // An image-only result counts once, a result holding no text and no image
+        // shows no number.
+        assert_eq!(
+            content(
+                "user",
+                &serde_json::json!({"type":"tool_result","tool_use_id":"i","content":[{"type":"image","source":{}}]})
+            ),
+            Content::ToolResultImageOnly
+        );
+        assert_eq!(
+            computed::classify(
+                content(
+                    "user",
+                    &serde_json::json!({"type":"tool_result","tool_use_id":"i","content":[]})
+                ),
+                TextWriter::TagRenderingRun
+            )
+            .kind,
+            PartKind::EmptyText
+        );
     }
 
     #[test]
     fn changed_stored_tag_bytes_are_refused_before_replay() {
         let dir = tempfile::tempdir().unwrap();
         let db = store(dir.path());
-        let tags = TagLedger::from_shared(db.clone(), crate::high_water::test_handle(&db.clone()))
-            .unwrap();
+        let tags = tag_store(&db);
         let ledger = StepLedger::from_shared(db.clone()).unwrap();
         let source = source(0, r#"{"role":"user","content":"hello"}"#);
         ledger
@@ -547,12 +687,13 @@ mod tests {
             .unwrap();
     }
 
+    /// Text carrying provider state (citations, here) is the model's text like any
+    /// other: it counts, so it shows its number on every provider.
     #[test]
-    fn cited_assistant_text_keeps_provider_state_and_plain_text_gets_its_tag() {
+    fn cited_assistant_text_is_numbered_like_plain_text() {
         let dir = tempfile::tempdir().unwrap();
         let db = store(dir.path());
-        let tags = TagLedger::from_shared(db.clone(), crate::high_water::test_handle(&db.clone()))
-            .unwrap();
+        let tags = tag_store(&db);
         let ledger = StepLedger::from_shared(db).unwrap();
         let original = r#"{"role":"assistant","content":[{"type":"text","text":"cited \u0078","citations":[{"type":"char_location","start_char_index":0,"end_char_index":5}]},{"type":"text","text":"plain"}]}"#;
         let source = source(0, original);
@@ -563,8 +704,66 @@ mod tests {
                 let bytes = served(actor, &source).unwrap();
                 assert_eq!(
                     bytes.get(),
-                    original.replace("\"text\":\"plain\"", "\"text\":\"§2§ plain\"")
+                    original
+                        .replace("\"text\":\"cited", "\"text\":\"§1§ cited")
+                        .replace("\"text\":\"plain\"", "\"text\":\"§2§ plain\"")
                 );
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// A conversation is only known to have rendered tags through its admission
+    /// record. One admitted without such a record has no producing-request bit, so
+    /// cleaning refuses rather than assuming either way.
+    #[test]
+    fn a_message_without_a_tag_rendering_record_has_no_assumed_writer() {
+        assert!(gateway_tag_rendered(None).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let db = store(dir.path());
+        let tags = tag_store(&db);
+        let ledger = StepLedger::from_shared(db).unwrap();
+        let source = source(0, r#"{"role":"assistant","content":"hi"}"#);
+        ledger
+            .with_actor(&scope(), |actor| {
+                actor.admit(source.clone())?;
+                freeze(actor, &tags, "reference", &source).unwrap();
+                let record = actor.step_record(&source.mid)?.unwrap();
+                assert_eq!(
+                    gateway_tag_rendered(Some(&record)).unwrap(),
+                    TextWriter::TagRenderingRun
+                );
+                let mut other = record.clone();
+                other.fence.declaration_generation = "untagged".into();
+                assert!(gateway_tag_rendered(Some(&other)).is_err());
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// A development store holding per-part tag rows from an earlier build is
+    /// refused by name, never numbered again.
+    #[test]
+    fn per_part_tag_rows_from_an_earlier_build_are_refused_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = store(dir.path());
+        let tags = tag_store(&db);
+        db.with_conn_fenced(|tx| {
+            tx.execute_batch(
+                "INSERT INTO runner_tag_session VALUES ('reference', 1, 2, NULL, NULL);
+                 INSERT INTO runner_tag_message VALUES ('reference', 'm0', 1, 'lineage');
+                 INSERT INTO runner_tag_part VALUES ('reference', 'm0', 0, 1, 'text', 'd', 'hello');",
+            )
+        })
+        .unwrap();
+        let ledger = StepLedger::from_shared(db).unwrap();
+        let source = source(0, r#"{"role":"user","content":"hello"}"#);
+        ledger
+            .with_actor(&scope(), |actor| {
+                actor.admit(source.clone())?;
+                assert!(legacy_tag_rows(actor, &tags, "reference").unwrap());
+                let error = freeze(actor, &tags, "reference", &source).unwrap_err();
+                assert!(error.to_string().contains("legacy_tag_rows"), "{error}");
                 Ok(())
             })
             .unwrap();
@@ -592,8 +791,8 @@ mod replay_integrity_tests {
         let ledger = Arc::new(
             thalamus_core::mid::cc_step_state::StepLedger::from_shared(db.clone()).unwrap(),
         );
-        let tags = TagLedger::from_shared(db.clone(), crate::high_water::test_handle(&db.clone()))
-            .unwrap();
+        let tags =
+            TagStore::from_shared(db.clone(), crate::high_water::test_handle(&db.clone())).unwrap();
         let scope = thalamus_core::mid::cc_step_state::Scope {
             project: "/tmp".into(),
             conversation_key: "s".into(),

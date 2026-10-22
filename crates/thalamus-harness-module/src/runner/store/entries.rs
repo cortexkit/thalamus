@@ -295,7 +295,7 @@ impl Tx<'_> {
                 v.written_rows += 1;
                 v.written_bytes += input.raw.len();
             });
-            self.describe_entry(lineage, ordinal, input.raw);
+            self.describe_entry(lineage, ordinal, input.raw, input.tag_rendered);
             host_count += u64::from(input.origin == "host");
             if input.role == "assistant" {
                 assistant = Some(ordinal);
@@ -333,10 +333,17 @@ impl Tx<'_> {
     /// time they are decoded and hashed for descriptor reads. A record that cannot be
     /// computed is logged and left out rather than refusing the entry: a descriptors
     /// read computes a missing record from the stored body once, the same way.
-    pub(crate) fn describe_entry(&self, lineage: &str, ordinal: u64, raw: &str) {
+    /// `tag_rendered` is the entry's producing-run bit, which decides cleaning.
+    pub(crate) fn describe_entry(
+        &self,
+        lineage: &str,
+        ordinal: u64,
+        raw: &str,
+        tag_rendered: bool,
+    ) {
         let described = serde_json::from_str::<serde_json::Value>(raw)
             .map_err(|e| e.to_string())
-            .and_then(|message| crate::runner::media::describe(&message));
+            .and_then(|message| crate::runner::media::describe(&message, tag_rendered));
         let outcome = match described {
             Ok((described, parts)) => self
                 .put_entry_media(lineage, ordinal, &described, &parts)

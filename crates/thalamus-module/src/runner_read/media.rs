@@ -173,8 +173,18 @@ pub(crate) fn part_pointer(message: &Value, part: u32) -> String {
     }
 }
 
-/// The descriptor record of `message`, as an inline read serves it.
+/// The descriptor record of `message`, as an inline read serves it: the model's text
+/// cleaned of the tag notation it wrote. Every message a read serves was admitted under
+/// the gateway's tag-rendering rules ([`crate::async_compaction::admission::RULES`]), so
+/// its text is cleaned for a tag-rendering run; a message without such a record is
+/// refused before its descriptors are used.
 pub(crate) fn describe(message: &Value) -> Result<Described, String> {
+    let cleaned = codec::exposed_value(
+        message,
+        cortexkit_role_llm_runner::tags::TextWriter::TagRenderingRun,
+    )
+    .map_err(|error| format!("{error:?}"))?;
+    let message = cleaned.as_ref().unwrap_or(message);
     Described::intake(message, &parts(message), payloads(message))
 }
 

@@ -37,20 +37,6 @@ pub enum ContentForm {
     Blocks,
 }
 
-/// True for a model-written text block whose provider-owned fields are bound to
-/// its exact text: a signature, a phase, encrypted content, or citations (whose
-/// character offsets Anthropic ties to the block as written). Any admission tag
-/// would change that text, so such a block is left exactly as the model wrote it
-/// and its tag stays metadata only. Admission and the compaction engine's harness
-/// both ask this one function, so the two can never disagree about a block.
-/// Only Anthropic block fields are listed; an unknown field is not guessed at.
-pub(crate) fn carries_provider_state(block: &Value) -> bool {
-    block["type"] == "text"
-        && ["citations", "signature", "phase", "encrypted_content"]
-            .iter()
-            .any(|name| block.get(*name).is_some())
-}
-
 /// Immutable source message after transport cache directives are stripped.
 /// Cache breakpoints added during rendering never enter its bytes or digest.
 #[derive(Debug, Clone)]

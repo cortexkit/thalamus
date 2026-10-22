@@ -48,6 +48,9 @@ pub trait EntrySource: Source + Send + Sync {
     fn messages(&self, from: u64) -> Result<Vec<(u64, Value)>, crate::Error>;
     /// One parsed message.
     fn message(&self, ordinal: u64) -> Result<Option<Value>, crate::Error>;
+    /// Whether the run that wrote the entry at `ordinal` rendered tags: the bit that
+    /// decides whether the model's text in it is cleaned on every exposure.
+    fn tag_rendered(&self, ordinal: u64) -> Result<bool, crate::Error>;
     /// Facts about the first `count` entries.
     fn facts(&self, count: u64) -> Result<LineageFacts, crate::Error>;
     /// The message id of the first entry after `ordinal` that the host wrote, rather
@@ -75,14 +78,22 @@ pub trait EntrySource: Source + Send + Sync {
 /// question with the slice functions in [`opencode`].
 pub struct FullSlice {
     entries: Vec<(u64, Value)>,
+    tag_rendered: Vec<bool>,
     transcript: Vec<Transcript>,
 }
 
 impl FullSlice {
+    /// Entries none of whose writing runs rendered tags.
     pub fn new(entries: Vec<(u64, Value)>) -> Self {
-        let transcript = opencode::transcript(&entries);
+        Self::with_tag_rendered(entries, Vec::new())
+    }
+
+    /// Entries with whether each one's writing run rendered tags, by position.
+    pub fn with_tag_rendered(entries: Vec<(u64, Value)>, tag_rendered: Vec<bool>) -> Self {
+        let transcript = opencode::transcript(&entries, &tag_rendered);
         Self {
             entries,
+            tag_rendered,
             transcript,
         }
     }
@@ -129,6 +140,13 @@ impl EntrySource for FullSlice {
             .entries
             .get(usize::try_from(ordinal)?)
             .map(|(_, message)| message.clone()))
+    }
+    fn tag_rendered(&self, ordinal: u64) -> Result<bool, crate::Error> {
+        Ok(self
+            .tag_rendered
+            .get(usize::try_from(ordinal)?)
+            .copied()
+            .unwrap_or(false))
     }
     fn facts(&self, count: u64) -> Result<LineageFacts, crate::Error> {
         let entries = &self.entries[..usize::try_from(count)?.min(self.entries.len())];

@@ -56,6 +56,7 @@ fn entry(n: u64) -> Transcript {
         mid: format!("m{n}"),
         role: "user".into(),
         completed_turn: true,
+        tag_rendered: false,
         parts: vec![Part {
             key: format!("p{n}"),
             bytes: format!("text{n}"),
@@ -63,18 +64,12 @@ fn entry(n: u64) -> Transcript {
     }
 }
 
-fn source_step<'a>(
-    source: &'a Counting,
-    ledger: &'a TagLedger,
-    host: &'a Host,
-) -> store::SourceStep<'a, Host, Counting> {
+fn source_step<'a>(source: &'a Counting, host: &'a Host) -> store::SourceStep<'a, Host, Counting> {
     store::SourceStep {
         lineage: "lineage",
         source,
-        ledger,
-        render_tags: true,
+        tags: TagRender::Off,
         provider: "test",
-        render_assistant_text_tags: false,
         harness: host,
         signed_policy: SignedPolicy::StripCompletedOrDefer,
         revert_below: 2,
@@ -85,7 +80,6 @@ fn source_step<'a>(
 fn a_warm_boundary_reads_only_the_suffix_and_intake_only_witnesses() {
     let dir = scratch();
     let db = open(dir.path());
-    let ledger = crate::test_support::ledger(db.clone()).unwrap();
     let engine = crate::test_support::engine(db, SESSION).unwrap();
     let host = Host::default();
     let mut source = Counting {
@@ -95,43 +89,36 @@ fn a_warm_boundary_reads_only_the_suffix_and_intake_only_witnesses() {
     let base = Plan::default();
     // The first boundary after open rebuilds once.
     assert_eq!(
-        engine
-            .step_from(source_step(&source, &ledger, &host))
-            .unwrap(),
+        engine.step_from(source_step(&source, &host)).unwrap(),
         Boundary::Initial
     );
     engine
-        .prepare_initial_from(source_step(&source, &ledger, &host), base.clone())
+        .prepare_initial_from(source_step(&source, &host), base.clone())
         .unwrap();
     assert_eq!(source.take().0, 1);
     // One appended entry: no rebuild, one suffix entry.
     source.entries.push(entry(3));
     assert_eq!(
-        engine
-            .step_from(source_step(&source, &ledger, &host))
-            .unwrap(),
+        engine.step_from(source_step(&source, &host)).unwrap(),
         Boundary::Initial
     );
     let warm = engine
-        .prepare_initial_from(source_step(&source, &ledger, &host), base.clone())
+        .prepare_initial_from(source_step(&source, &host), base.clone())
         .unwrap();
     let (rebuilds, suffix, _) = source.take();
     assert_eq!((rebuilds, suffix), (0, 1));
     // The same plan as a fresh engine builds from the complete slice.
     let fresh_dir = scratch();
     let fresh_db = open(fresh_dir.path());
-    let fresh_ledger = crate::test_support::ledger(fresh_db.clone()).unwrap();
     let fresh = crate::test_support::engine(fresh_db, SESSION).unwrap();
-    let complete = |engine: &Engine, ledger: &TagLedger| {
+    let complete = |engine: &Engine| {
         engine
             .prepare_initial(
                 Step {
                     lineage: "lineage",
                     transcript: &source.entries,
-                    ledger,
-                    render_tags: true,
+                    tags: TagRender::Off,
                     provider: "test",
-                    render_assistant_text_tags: false,
                     harness: &host,
                     signed_policy: SignedPolicy::StripCompletedOrDefer,
                     revert_below: 2,
@@ -140,7 +127,7 @@ fn a_warm_boundary_reads_only_the_suffix_and_intake_only_witnesses() {
             )
             .unwrap()
     };
-    assert_eq!(warm, complete(&fresh, &fresh_ledger));
+    assert_eq!(warm, complete(&fresh));
     // Intake reads the coverage end and each edited message, nothing else.
     let view = CompactionView::new(
         SESSION,
@@ -164,18 +151,14 @@ fn a_warm_boundary_reads_only_the_suffix_and_intake_only_witnesses() {
     witnesses.dedup();
     assert_eq!((rebuilds, suffix, witnesses), (0, 0, vec![2, 3]));
     // Applying it rebuilds deliberately; the next append is warm again.
-    let Boundary::View { plan: applied, .. } = engine
-        .step_from(source_step(&source, &ledger, &host))
-        .unwrap()
+    let Boundary::View { plan: applied, .. } =
+        engine.step_from(source_step(&source, &host)).unwrap()
     else {
         panic!("the view did not apply")
     };
     assert_eq!(source.take().0, 1);
     source.entries.push(entry(4));
-    let Boundary::View { plan, .. } = engine
-        .step_from(source_step(&source, &ledger, &host))
-        .unwrap()
-    else {
+    let Boundary::View { plan, .. } = engine.step_from(source_step(&source, &host)).unwrap() else {
         panic!("the view stopped applying")
     };
     let (rebuilds, suffix, _) = source.take();

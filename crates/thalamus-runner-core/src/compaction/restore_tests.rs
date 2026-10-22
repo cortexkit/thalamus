@@ -1,4 +1,4 @@
-//! Restoring an older copy of a runner's store, end to end: the tag ledger and the
+//! Restoring an older copy of a runner's store, end to end: the tag store and the
 //! compaction engine on a real leased store, copied mid-run with SQLite's online backup
 //! API the way Engram captures `store.db`, and installed by renaming it over the store.
 
@@ -10,7 +10,7 @@ use super::{
 };
 use crate::high_water::{settle_lost_sessions, LostSession, RunnerStateLost, NOTICES, TAGS};
 use crate::test_support::open_high_water;
-use crate::{part_digest, NewPart, PartKind, TagError, TagLedger};
+use crate::{TagError, TagStore};
 use cortexkit_store::SqliteStore;
 use std::path::Path;
 use std::sync::Arc;
@@ -22,7 +22,7 @@ const FRESH: &str = "0123456789abcdef0123456789abcdef";
 struct Run {
     db: Arc<SqliteStore>,
     high_water: Arc<HighWater>,
-    ledger: TagLedger,
+    tags: TagStore,
     engine: Engine,
     fresh: Engine,
 }
@@ -31,7 +31,7 @@ fn start(dir: &Path) -> Run {
     let db = open(dir);
     let high_water = open_high_water(&db);
     Run {
-        ledger: TagLedger::from_shared(db.clone(), high_water.clone()).unwrap(),
+        tags: TagStore::from_shared(db.clone(), high_water.clone()).unwrap(),
         engine: Engine::open(db.clone(), high_water.clone(), SESSION).unwrap(),
         fresh: Engine::open(db.clone(), high_water.clone(), FRESH).unwrap(),
         high_water,
@@ -39,23 +39,11 @@ fn start(dir: &Path) -> Run {
     }
 }
 
-/// Tag part 0 of message `mid`.
-fn tag(ledger: &TagLedger, session: &str, mid: &str) -> Result<u64, TagError> {
-    let kind = PartKind::new(PartKind::TEXT).unwrap();
-    let content = format!("text of {mid}");
-    ledger
-        .assign(
-            session,
-            "lineage",
-            NewPart {
-                mid,
-                part: 0,
-                kind: &kind,
-                digest: &part_digest(&content),
-                content: &content,
-            },
-        )
-        .map(|tag| tag.number())
+/// Expose one more number in `session`, as a step that renders a new counted part
+/// does before the model sees it, and answer it. `_mid` names the part for the reader.
+fn tag(tags: &TagStore, session: &str, _mid: &str) -> Result<u64, TagError> {
+    let next = tags.exposed(session)? + 1;
+    tags.expose(session, next)
 }
 
 fn backup(dir: &Path, to: &Path) {
@@ -125,7 +113,7 @@ struct HandedOut {
 fn first_run(dir: &Path, copy: &Path, under_running: bool) -> HandedOut {
     let run = start(dir);
     for n in 0..3 {
-        assert_eq!(tag(&run.ledger, SESSION, &format!("m{n}")).unwrap(), n + 1);
+        assert_eq!(tag(&run.tags, SESSION, &format!("m{n}")).unwrap(), n + 1);
     }
     let view = kept(1);
     assert_eq!(
@@ -142,7 +130,6 @@ fn first_run(dir: &Path, copy: &Path, under_running: bool) -> HandedOut {
     );
     let applied = step(
         &run.engine,
-        &run.ledger,
         &transcript(),
         &Host::default(),
         SignedPolicy::StripCompletedOrDefer,
@@ -153,7 +140,7 @@ fn first_run(dir: &Path, copy: &Path, under_running: bool) -> HandedOut {
 
     let mut tags = 0;
     for n in 3..7 {
-        tags = tag(&run.ledger, SESSION, &format!("m{n}")).unwrap();
+        tags = tag(&run.tags, SESSION, &format!("m{n}")).unwrap();
     }
     if under_running {
         // A rename over the path: the running process keeps its open file, and its
@@ -161,11 +148,11 @@ fn first_run(dir: &Path, copy: &Path, under_running: bool) -> HandedOut {
         install(dir, copy);
     }
     for n in 7..10 {
-        tags = tag(&run.ledger, SESSION, &format!("m{n}")).unwrap();
+        tags = tag(&run.tags, SESSION, &format!("m{n}")).unwrap();
     }
     let mut fresh_tags = 0;
     for n in 0..3 {
-        fresh_tags = tag(&run.ledger, FRESH, &format!("f{n}")).unwrap();
+        fresh_tags = tag(&run.tags, FRESH, &format!("f{n}")).unwrap();
     }
     let mut seq = 0;
     for _ in 0..3 {
@@ -196,13 +183,15 @@ fn assert_restore_repaired(dir: &Path, handed: HandedOut) {
     assert_eq!(deficit(&run.high_water, TAGS.name), Deficit::Exact(10));
     assert_eq!(deficit(&run.high_water, NOTICES.name), Deficit::Exact(5));
 
-    // Tags: parts the restored store holds keep their numbers; new parts and a session
-    // the store never saw are numbered above every tag handed out.
-    assert_eq!(tag(&run.ledger, SESSION, "m0").unwrap(), 1);
-    let next = tag(&run.ledger, SESSION, "m3").unwrap();
+    // Tags: the session's exposed bound is raised past every number handed out, and a
+    // session the store never saw starts its numbering above them too.
+    assert_eq!(run.tags.exposed(SESSION).unwrap(), 3 + 10);
+    let next = tag(&run.tags, SESSION, "m3").unwrap();
     assert_eq!(next, 3 + 10 + 1);
     assert!(next > handed.tags);
-    let fresh = tag(&run.ledger, FRESH, "f0").unwrap();
+    let crate::computed::AnchorSource::Stored { checkpoint, .. } = run.tags.anchor(FRESH).unwrap();
+    assert!(checkpoint >= handed.tags, "{checkpoint}");
+    let fresh = tag(&run.tags, FRESH, "f0").unwrap();
     assert!(fresh > handed.fresh_tags && fresh > handed.tags, "{fresh}");
 
     // Notices: the restored unpublished notice is dropped, and every new one carries a
@@ -217,7 +206,6 @@ fn assert_restore_repaired(dir: &Path, handed: HandedOut) {
     assert_eq!(
         step(
             &run.engine,
-            &run.ledger,
             &transcript(),
             &Host::default(),
             SignedPolicy::StripCompletedOrDefer,
@@ -237,7 +225,7 @@ fn assert_restore_repaired(dir: &Path, handed: HandedOut) {
     );
     assert_eq!(transition.lost.len(), 1);
     assert_eq!(transition.lost[0].session, SESSION);
-    // Tags: the repaired 13 plus the one new part tagged above it. Notices: the
+    // Tags: the repaired 13 plus the one new number exposed above it. Notices: the
     // repaired 6 plus the one notice recorded since.
     assert_eq!(transition.lost[0].tag_floor, 14);
     assert_eq!(transition.lost[0].notice_seq_floor, 7);
@@ -274,14 +262,14 @@ fn a_restart_after_a_clean_stop_repairs_nothing() {
     let dir = scratch();
     {
         let run = start(dir.path());
-        tag(&run.ledger, SESSION, "m0").unwrap();
+        tag(&run.tags, SESSION, "m0").unwrap();
         notice(&run.engine);
         run.high_water.close().unwrap();
     }
     let run = start(dir.path());
     assert_eq!(run.high_water.report().case, Case::CleanRestart);
     assert!(!run.high_water.report().scrubbed);
-    assert_eq!(tag(&run.ledger, SESSION, "m1").unwrap(), 2);
+    assert_eq!(tag(&run.tags, SESSION, "m1").unwrap(), 2);
     assert_eq!(notice(&run.engine).seq, 2);
     assert_eq!(
         settle_lost_sessions(&run.db, &run.high_water, &mut Transition::default()).unwrap(),
@@ -295,7 +283,7 @@ fn an_unbounded_scrub_jumps_tags_by_a_million_and_notices_to_the_wall_clock() {
     {
         let run = start(dir.path());
         for n in 0..3 {
-            tag(&run.ledger, SESSION, &format!("m{n}")).unwrap();
+            tag(&run.tags, SESSION, &format!("m{n}")).unwrap();
         }
         notice(&run.engine);
         run.high_water.close().unwrap();
@@ -316,8 +304,8 @@ fn an_unbounded_scrub_jumps_tags_by_a_million_and_notices_to_the_wall_clock() {
     };
     assert_eq!(raise(TAGS.name), Raise::By(1_000_000));
     assert!(matches!(raise(NOTICES.name), Raise::AtLeast(at) if at >= before));
-    assert_eq!(tag(&run.ledger, SESSION, "m3").unwrap(), 1_000_004);
-    assert_eq!(tag(&run.ledger, FRESH, "f0").unwrap(), 1_000_004);
+    assert_eq!(tag(&run.tags, SESSION, "m3").unwrap(), 1_000_004);
+    assert_eq!(tag(&run.tags, FRESH, "f0").unwrap(), 1_000_004);
     assert!(notice(&run.engine).seq > before);
     assert!(notice(&run.fresh).seq > before);
 }
@@ -348,11 +336,10 @@ fn a_failing_sidecar_write_refuses_the_tag_and_the_notice_and_commits_nothing() 
     std::fs::write(sidecar.join("occupied"), b"x").unwrap();
 
     assert!(matches!(
-        tag(&run.ledger, SESSION, "m0"),
+        tag(&run.tags, SESSION, "m0"),
         Err(TagError::Store(_))
     ));
-    assert_eq!(run.ledger.high_water(SESSION).unwrap(), 0);
-    assert!(run.ledger.message_rows(SESSION, "m0").unwrap().is_empty());
+    assert_eq!(run.tags.exposed(SESSION).unwrap(), 0);
     assert!(matches!(
         run.engine.record_notice(super::NoticeInput {
             lineage: "lineage",
@@ -378,12 +365,12 @@ fn a_failing_sidecar_write_refuses_the_tag_and_the_notice_and_commits_nothing() 
     assert_eq!(clocks, [NOTICES.block as i64, TAGS.block as i64]);
 
     std::fs::remove_dir_all(&sidecar).unwrap();
-    assert_eq!(tag(&run.ledger, SESSION, "m0").unwrap(), 1);
+    assert_eq!(tag(&run.tags, SESSION, "m0").unwrap(), 1);
     assert_eq!(notice(&run.engine).seq, 1);
 }
 
 #[test]
-fn a_ledger_or_engine_on_a_handle_without_their_family_is_refused() {
+fn a_tag_store_or_engine_on_a_handle_without_their_family_is_refused() {
     let dir = scratch();
     let db = open(dir.path());
     let path = crate::test_support::store_path(&db);
@@ -393,7 +380,7 @@ fn a_ledger_or_engine_on_a_handle_without_their_family_is_refused() {
         .finish(db.clone(), |_, _| Ok(()))
         .unwrap();
     assert!(matches!(
-        TagLedger::from_shared(db.clone(), empty.clone()),
+        TagStore::from_shared(db.clone(), empty.clone()),
         Err(TagError::TagsNotCounted)
     ));
     assert!(Engine::open(db, empty, SESSION).is_err());

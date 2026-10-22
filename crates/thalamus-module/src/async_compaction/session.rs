@@ -14,9 +14,10 @@ use rusqlite::{params, OptionalExtension};
 use std::{sync::Arc, time::Duration};
 use thalamus_runner_core::{
     compaction::{
-        store::Step, Boundary, Engine, Harness, NoticeInput, Plan, SignedPolicy, Transcript,
+        store::Step, Boundary, Engine, Harness, NoticeInput, Plan, SignedPolicy, TagRender,
+        Transcript,
     },
-    TagLedger,
+    TagStore,
 };
 
 pub const NAMESPACE: &str = "cc_async_compaction";
@@ -98,7 +99,7 @@ pub struct Session {
     store: Arc<SqliteStore>,
     reference: String,
     engine: Engine,
-    tags: TagLedger,
+    tags: TagStore,
     setup_lock: tokio::sync::Mutex<()>,
     last_setup_refusal: std::sync::Mutex<Option<SetupRefusal>>,
 }
@@ -507,7 +508,7 @@ impl Session {
             return Err(Error("async gateway schema is ahead of this binary".into()));
         }
         let tags =
-            TagLedger::from_shared(store.clone(), high_water).map_err(|e| Error(e.to_string()))?;
+            TagStore::from_shared(store.clone(), high_water).map_err(|e| Error(e.to_string()))?;
         Ok(Self {
             store,
             reference: reference.into(),
@@ -623,9 +624,14 @@ impl Session {
             .transpose()
     }
 
+    /// One step boundary over the lineage's admitted `sources`, which `transcript`
+    /// presents to the engine. Admission already froze each message's numbers into
+    /// the bytes the gateway forwards, so the engine renders only the placeholders of
+    /// dropped counted parts, from the same numbering.
     pub fn boundary(
         &self,
         lineage: &str,
+        sources: &[thalamus_core::mid::cc_step_state::SourceMessage],
         transcript: &[Transcript],
         harness: &impl Harness,
         policy: SignedPolicy,
@@ -633,13 +639,12 @@ impl Session {
         if self.recorded_setup()?.is_none() {
             return Err(Error("compaction_unavailable: setup not recorded".into()));
         }
+        let numbering = super::admission::compute(&self.tags, &self.reference, lineage, sources)?;
         Ok(self.engine.step(Step {
             lineage,
             transcript,
-            ledger: &self.tags,
-            render_tags: false,
+            tags: TagRender::Frozen(&numbering),
             provider: "anthropic",
-            render_assistant_text_tags: false,
             harness,
             signed_policy: policy,
             revert_below: transcript.len() as u64,

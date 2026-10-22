@@ -64,7 +64,7 @@ pub(super) fn replace(
             return Err(rusqlite::Error::InvalidQuery);
         }
         for (next, part) in new_parts.iter().enumerate() {
-            // The ledger stores part indexes. Transfer state between old and new
+            // Strips are keyed by part index. Transfer them between old and new
             // positions only for a unique native ID and identical full part content.
             // An entirely unchanged legacy message can keep its original positions.
             let original = if let Some(id) = part["id"].as_str().filter(|id| !id.is_empty()) {
@@ -92,25 +92,13 @@ pub(super) fn replace(
             }
         }
     }
-    let keep = before
-        .iter()
-        .zip(&after)
-        .take_while(|(a, b)| a == b)
-        .filter_map(|(a, _)| a["info"]["id"].as_str().map(str::to_owned))
-        .collect::<Vec<_>>();
     let old_lineage = old["lineage"]
         .as_str()
         .ok_or(rusqlite::Error::InvalidQuery)?;
     let new_lineage = new["lineage"]
         .as_str()
         .ok_or(rusqlite::Error::InvalidQuery)?;
+    // Tag numbers need nothing carried: the new lineage computes its own.
     transfer_part_state(conn, session, old_lineage, new_lineage, &retained)?;
-    thalamus_runner_core::TagLedger::reset_lineage_in(
-        conn,
-        session,
-        old_lineage,
-        new_lineage,
-        &keep,
-    )?;
     Ok(())
 }

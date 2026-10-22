@@ -3,10 +3,9 @@ use super::{
         notice::{AdvanceNotice, Event, LastUsage, MarkerOutcome, NoticeDescent, ViewReady},
         view::{dispose_fetched, CompactionView, ViewCut, ViewDisposition},
     },
-    plan::{self, Decisions, Harness, Index, Plan, PlanOutcome, SignedPolicy, Tags, Transcript},
+    plan::{self, Harness, Index, Plan, PlanOutcome, SignedPolicy, TagRender, Transcript},
     source::Source,
 };
-use crate::TagLedger;
 use cortexkit_store::{Migration, SqliteStore, StoreError};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
@@ -19,9 +18,9 @@ use std::{
 use thalamus_high_water::HighWater;
 
 pub const NAMESPACE: &str = "runner_compaction";
-// runner_compaction_view owns immutable view bytes; state records scalar progress
-// and decision records each assistant part's first-render choice. An unchanged
-// model-step boundary writes only choices for newly ingested parts.
+// runner_compaction_view owns immutable view bytes; state records scalar progress.
+// Version 4 drops the table of first-render tag choices: numbers are computed from the
+// transcript, so there is no per-part choice left to remember.
 pub const MIGRATIONS:&[Migration]=&[Migration {version:1,statements:"
 CREATE TABLE runner_compaction_state(session TEXT PRIMARY KEY, high_water TEXT NOT NULL, seq TEXT NOT NULL, provider TEXT, applied_version TEXT, pending_version TEXT, marker_done INTEGER NOT NULL);
 CREATE TABLE runner_compaction_view(session TEXT NOT NULL, version TEXT NOT NULL, view TEXT NOT NULL, PRIMARY KEY(session,version)) WITHOUT ROWID;
@@ -37,6 +36,8 @@ CREATE TABLE runner_compaction_notice(session TEXT NOT NULL, seq TEXT NOT NULL, 
 CREATE TABLE runner_compaction_part_map(session TEXT PRIMARY KEY, old_lineage TEXT NOT NULL, lineage TEXT NOT NULL, mapping TEXT NOT NULL);
 "}, Migration {version:3, statements:"
 CREATE TABLE runner_compaction_notice_batch(session TEXT NOT NULL, batch TEXT NOT NULL, headers TEXT NOT NULL, PRIMARY KEY(session,batch));
+"}, Migration {version:4, statements:"
+DROP TABLE runner_compaction_decision;
 "}];
 
 /// A retained part's old and replacement addresses. The harness verifies the
@@ -48,9 +49,9 @@ pub struct RetainedPart {
     pub new_part: String,
 }
 
-/// Transfer only retained choices and strips inside the runner's replacement
-/// transaction. Read the old rows before deleting them so shifted indexes cannot
-/// overwrite each other. The mapping is durable with the replacement history.
+/// Transfer only retained strips inside the runner's replacement transaction. Read
+/// the old rows before deleting them so shifted indexes cannot overwrite each other.
+/// The mapping is durable with the replacement history.
 pub fn transfer_part_state(
     conn: &Connection,
     session: &str,
@@ -59,42 +60,28 @@ pub fn transfer_part_state(
     retained: &[RetainedPart],
 ) -> rusqlite::Result<()> {
     let mapping = serde_json::to_string(retained).map_err(sql_json)?;
-    for (table, extra) in [
-        ("runner_compaction_decision", ",tagged"),
-        ("runner_compaction_strip", ""),
-    ] {
-        let mut query = conn.prepare(&format!(
-            "SELECT mid,part{extra} FROM {table} WHERE session=?1"
-        ))?;
-        let mut rows = query.query([session])?;
-        let mut moved = Vec::new();
-        while let Some(row) = rows.next()? {
-            let mid: String = row.get(0)?;
-            let part: String = row.get(1)?;
-            if let Some(target) = retained.iter().find(|p| p.mid == mid && p.old_part == part) {
-                moved.push((
-                    mid,
-                    target.new_part.clone(),
-                    if extra.is_empty() { false } else { row.get(2)? },
-                ));
-            }
+    let mut query =
+        conn.prepare("SELECT mid,part FROM runner_compaction_strip WHERE session=?1")?;
+    let mut rows = query.query([session])?;
+    let mut moved = Vec::new();
+    while let Some(row) = rows.next()? {
+        let mid: String = row.get(0)?;
+        let part: String = row.get(1)?;
+        if let Some(target) = retained.iter().find(|p| p.mid == mid && p.old_part == part) {
+            moved.push((mid, target.new_part.clone()));
         }
-        drop(rows);
-        drop(query);
-        conn.execute(&format!("DELETE FROM {table} WHERE session=?1"), [session])?;
-        for (mid, part, tagged) in moved {
-            if extra.is_empty() {
-                conn.execute(
-                    &format!("INSERT INTO {table} VALUES (?1,?2,?3)"),
-                    params![session, mid, part],
-                )?;
-            } else {
-                conn.execute(
-                    &format!("INSERT INTO {table} VALUES (?1,?2,?3,?4)"),
-                    params![session, mid, part, tagged],
-                )?;
-            }
-        }
+    }
+    drop(rows);
+    drop(query);
+    conn.execute(
+        "DELETE FROM runner_compaction_strip WHERE session=?1",
+        [session],
+    )?;
+    for (mid, part) in moved {
+        conn.execute(
+            "INSERT INTO runner_compaction_strip VALUES (?1,?2,?3)",
+            params![session, mid, part],
+        )?;
     }
     conn.execute("INSERT INTO runner_compaction_part_map VALUES (?1,?2,?3,?4) ON CONFLICT(session) DO UPDATE SET old_lineage=excluded.old_lineage,lineage=excluded.lineage,mapping=excluded.mapping", params![session,old_lineage,lineage,mapping])?;
     Ok(())
@@ -211,79 +198,32 @@ fn load_view(
     json.map(|json| serde_json::from_str(&json).map(Arc::new).map_err(sql_json))
         .transpose()
 }
-fn write_decisions(
-    conn: &Connection,
-    session: &str,
-    decisions: &[(String, String, bool)],
-) -> rusqlite::Result<()> {
-    if decisions.is_empty() {
-        return Ok(());
-    }
-    // One prepared multi-row statement amortizes binding/VM resets on the initial
-    // render; the incremental path still writes only the new part decisions.
-    let mut ordered: Vec<_> = decisions.iter().collect();
-    ordered.sort_unstable_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
-    let sql = |count: usize| {
-        let rows = (0..count)
-            .map(|n| format!("(?1,?{},?{},?{})", n * 3 + 2, n * 3 + 3, n * 3 + 4))
-            .collect::<Vec<_>>()
-            .join(",");
-        format!("INSERT OR IGNORE INTO runner_compaction_decision VALUES {rows}")
-    };
-    let batch_sql = if decisions.len() >= 256 {
-        sql(256)
-    } else {
-        String::new()
-    };
-    for chunk in ordered.chunks(256) {
-        let tail_sql = if chunk.len() != 256 {
-            sql(chunk.len())
-        } else {
-            String::new()
-        };
-        let mut stmt = conn.prepare_cached(if chunk.len() == 256 {
-            &batch_sql
-        } else {
-            &tail_sql
-        })?;
-        let mut values: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() * 3 + 1);
-        values.push(&session);
-        for (mid, part, tagged) in chunk {
-            values.push(mid);
-            values.push(part);
-            values.push(tagged);
-        }
-        stmt.execute(rusqlite::params_from_iter(values))?;
-    }
-    Ok(())
-}
-fn remember(cache: &mut Cache, decisions: Vec<(String, String, bool)>) {
-    for (mid, part, tagged) in decisions {
-        cache
-            .decisions
-            .entry(mid)
-            .or_default()
-            .entry(part)
-            .or_insert(tagged);
-    }
-}
 struct Cache {
-    tags: Tags,
     tag_edits: plan::TagEdits,
-    tags_loaded: bool,
     scalar: Scalar,
     applied: Option<Arc<CompactionView>>,
     pending: Option<Arc<CompactionView>>,
     plan: Option<Plan>,
     index: Index,
-    decisions: Decisions,
     strips: HashSet<(String, String)>,
     lineage: Option<String>,
     first: Option<u64>,
     seen: usize,
     last_mid: Option<String>,
-    render_tags: bool,
+    /// How the cached plan rendered tags: which numbering (by its generation), and
+    /// whether the runner rendered the numbers or only the drop placeholders.
+    tags: TagsKey,
     deferred: Vec<u64>,
+}
+/// What a cached plan's tag rendering depended on. A different key rebuilds the plan,
+/// since an earlier part's number may differ.
+type TagsKey = Option<(bool, u64)>;
+fn tags_key(tags: TagRender<'_>) -> TagsKey {
+    match tags {
+        TagRender::Off => None,
+        TagRender::Render(numbering) => Some((true, numbering.generation())),
+        TagRender::Frozen(numbering) => Some((false, numbering.generation())),
+    }
 }
 impl Cache {
     /// Whether the entries this cache was built from are still the source's first
@@ -316,7 +256,7 @@ impl Cache {
         self.first = input.source.first();
         self.seen = input.source.len();
         self.last_mid = last_mid;
-        self.render_tags = input.render_tags;
+        self.tags = tags_key(input.tags);
     }
 }
 /// One engine owns a session's boundary cache. Entries within a lineage are
@@ -350,12 +290,12 @@ pub struct NoticeInput<'a> {
 pub struct Step<'a, H> {
     pub lineage: &'a str,
     pub transcript: &'a [Transcript],
-    pub ledger: &'a TagLedger,
-    pub render_tags: bool,
-    /// A provider change rebuilds request history and permits new assistant choices.
+    /// How this step shows tag numbers, from the numbering the runner brought up to
+    /// date with `transcript`.
+    pub tags: TagRender<'a>,
+    /// A provider change rebuilds request history, since signed reasoning is bound to
+    /// the provider that produced it.
     pub provider: &'a str,
-    /// Enabled only for Anthropic calls; an existing same-provider choice is frozen.
-    pub render_assistant_text_tags: bool,
     pub harness: &'a H,
     pub signed_policy: SignedPolicy,
     pub revert_below: u64,
@@ -365,10 +305,8 @@ pub struct Step<'a, H> {
 pub struct SourceStep<'a, H, S: ?Sized> {
     pub lineage: &'a str,
     pub source: &'a S,
-    pub ledger: &'a TagLedger,
-    pub render_tags: bool,
+    pub tags: TagRender<'a>,
     pub provider: &'a str,
-    pub render_assistant_text_tags: bool,
     pub harness: &'a H,
     pub signed_policy: SignedPolicy,
     pub revert_below: u64,
@@ -378,10 +316,8 @@ impl<'a, H> From<Step<'a, H>> for SourceStep<'a, H, [Transcript]> {
         Self {
             lineage: step.lineage,
             source: step.transcript,
-            ledger: step.ledger,
-            render_tags: step.render_tags,
+            tags: step.tags,
             provider: step.provider,
-            render_assistant_text_tags: step.render_assistant_text_tags,
             harness: step.harness,
             signed_policy: step.signed_policy,
             revert_below: step.revert_below,
@@ -459,61 +395,12 @@ fn prefix<S: Source + ?Sized>(
         |mid_at| view.check_prefix(input.lineage, mid_at).is_ok(),
     )
 }
-fn policy<'a, S: ?Sized>(
-    input: &SourceStep<'_, impl Harness, S>,
-    decisions: &'a Decisions,
-) -> plan::TagPolicy<'a> {
-    plan::TagPolicy {
-        render_tags: input.render_tags,
-        render_assistant_text_tags: input.render_assistant_text_tags,
-        frozen: decisions,
-    }
-}
-fn fetch_tags<S: ?Sized>(
-    session: &str,
-    input: &SourceStep<'_, impl Harness, S>,
-    entries: &[Transcript],
-    full: bool,
-) -> Result<Tags, Error> {
-    let mids = (!full).then(|| {
-        entries
-            .iter()
-            .map(|entry| entry.mid.clone())
-            .collect::<Vec<_>>()
-    });
-    let tags = input
-        .ledger
-        .lineage_tags(session, input.lineage, mids.as_deref())?;
-    for entry in entries {
-        for (index, part) in entry.parts.iter().enumerate() {
-            if input.harness.requires_tag(part)
-                && !tags
-                    .get(&entry.mid)
-                    .is_some_and(|rows| rows.iter().any(|(at, _)| *at as usize == index))
-            {
-                return Err(Error::Invalid("tag_assignments_not_ready".into()));
-            }
-        }
-    }
-    Ok(tags)
-}
 impl Engine {
     fn refresh_part_state(&self, cache: &mut Cache, lineage: &str) -> Result<(), Error> {
         if cache.lineage.as_deref() == Some(lineage) {
             return Ok(());
         }
-        let (decisions, strips) = self.store.with_read(|conn| {
-            let mut decisions = Decisions::default();
-            let mut query = conn.prepare(
-                "SELECT mid,part,tagged FROM runner_compaction_decision WHERE session=?1",
-            )?;
-            let mut rows = query.query([&self.session])?;
-            while let Some(row) = rows.next()? {
-                decisions
-                    .entry(row.get(0)?)
-                    .or_default()
-                    .insert(row.get(1)?, row.get(2)?);
-            }
+        let strips = self.store.with_read(|conn| {
             let mut strips = HashSet::new();
             let mut query =
                 conn.prepare("SELECT mid,part FROM runner_compaction_strip WHERE session=?1")?;
@@ -521,11 +408,10 @@ impl Engine {
             while let Some(row) = rows.next()? {
                 strips.insert((row.get(0)?, row.get(1)?));
             }
-            Ok((decisions, strips))
+            Ok(strips)
         })?;
         // Replacement committed before this lineage can be read. Only now discard
         // cached positional identities and load the transferred durable state.
-        cache.decisions = decisions;
         cache.strips = strips;
         cache.tag_edits.clear();
         Ok(())
@@ -577,7 +463,6 @@ impl Engine {
             for table in [
                 "runner_compaction_applied",
                 "runner_compaction_pending",
-                "runner_compaction_decision",
                 "runner_compaction_strip",
                 "runner_compaction_event",
                 "runner_compaction_notice",
@@ -594,12 +479,9 @@ impl Engine {
         cache.applied = None;
         cache.pending = None;
         cache.plan = None;
-        cache.decisions.clear();
         cache.strips.clear();
         cache.deferred.clear();
         cache.lineage = None;
-        cache.tags_loaded = false;
-        cache.tags.clear();
         cache.tag_edits.clear();
         cache.index = Index::default();
         cache.seen = 0;
@@ -640,17 +522,6 @@ impl Engine {
             });
             let applied = load_view(conn, session, "runner_compaction_applied")?;
             let pending = load_view(conn, session, "runner_compaction_pending")?;
-            let mut decisions = Decisions::default();
-            let mut query = conn.prepare(
-                "SELECT mid,part,tagged FROM runner_compaction_decision WHERE session=?1",
-            )?;
-            let mut rows = query.query([session])?;
-            while let Some(row) = rows.next()? {
-                decisions
-                    .entry(row.get(0)?)
-                    .or_default()
-                    .insert(row.get(1)?, row.get(2)?);
-            }
             let mut strips = HashSet::new();
             let mut query =
                 conn.prepare("SELECT mid,part FROM runner_compaction_strip WHERE session=?1")?;
@@ -659,21 +530,18 @@ impl Engine {
                 strips.insert((row.get(0)?, row.get(1)?));
             }
             Ok(Cache {
-                tags: Tags::default(),
                 tag_edits: plan::TagEdits::default(),
-                tags_loaded: false,
                 scalar,
                 applied,
                 pending,
                 plan: None,
                 index: Index::default(),
-                decisions,
                 strips,
                 lineage: None,
                 first: None,
                 seen: 0,
                 last_mid: None,
-                render_tags: false,
+                tags: None,
                 deferred: Vec::new(),
             })
         })?;
@@ -765,12 +633,9 @@ impl Engine {
         let tip = input.source.last_mid()?;
         let same = cache.prefix_unchanged(&input)?;
         let provider_change = cache.scalar.provider.as_deref() != Some(input.provider);
-        let full = cache.plan.is_none()
-            || !same
-            || provider_change
-            || cache.render_tags != input.render_tags;
+        let retag = cache.tags != tags_key(input.tags);
+        let full = cache.plan.is_none() || !same || provider_change || retag;
         let mut reads = Reads::new(input.source);
-        refresh_tags(&self.session, &input, &mut cache, true, same, &mut reads)?;
         let entries = if full {
             reads.all()?
         } else {
@@ -785,50 +650,36 @@ impl Engine {
             plan.edits
                 .retain(|e| !matches!(e, plan::Edit::PrependTag { .. }));
         }
+        if retag {
+            cache.tag_edits.clear();
+        }
         let index = full.then(|| Index::new(&plan));
         let Cache {
             index: cached_index,
-            tags,
-            decisions: frozen_choices,
             tag_edits: reusable,
             ..
         } = &mut *cache;
         let index = index.as_ref().unwrap_or(cached_index);
-        let empty = Decisions::default();
-        let frozen = if provider_change {
-            &empty
-        } else {
-            frozen_choices
-        };
-        let decisions = plan::append_tags(
-            &mut plan,
-            index,
-            entries,
-            tags,
-            policy(&input, frozen),
-            input.harness,
-            reusable,
-        );
+        if let TagRender::Render(_) | TagRender::Off = input.tags {
+            plan::append_tags(
+                &mut plan,
+                index,
+                entries,
+                input.tags.numbering(),
+                input.harness,
+                reusable,
+            )
+            .map_err(|reason| Error::Invalid(reason.into()))?;
+        }
         let mut scalar = cache.scalar.clone();
         scalar.provider = Some(input.provider.into());
         self.store.with_conn_fenced(|conn| {
             check_part_lineage(conn, &self.session, input.lineage)?;
-            if provider_change {
-                conn.execute(
-                    "DELETE FROM runner_compaction_decision WHERE session=?1",
-                    [&self.session],
-                )?;
-            }
-            write_decisions(conn, &self.session, &decisions)?;
             if scalar != cache.scalar {
                 write_scalar(conn, &self.session, &scalar)?;
             }
             Ok(())
         })?;
-        if provider_change {
-            cache.decisions.clear();
-        }
-        remember(&mut cache, decisions);
         cache.scalar = scalar;
         if full {
             cache.index = Index::new(&plan);
@@ -839,14 +690,14 @@ impl Engine {
     }
 
     /// The cache is published only after the fenced transaction commits. A failed
-    /// write cannot expose a plan or first-render decision that a restart would lose.
+    /// write cannot expose a plan that a restart would lose.
     pub fn step(&self, input: Step<'_, impl Harness>) -> Result<Boundary, Error> {
         self.step_from(input.into())
     }
 
     /// [`Self::step`] over a [`Source`]. An unchanged prefix under an unchanged view
     /// reads the appended suffix and single witness entries only; a rebuild (a newly
-    /// applied view, a changed lineage, provider or tag mode, or the first boundary
+    /// applied view, a changed lineage, provider or numbering, or the first boundary
     /// after open) reads every entry through the source's full snapshot.
     pub fn step_from<S: Source + ?Sized>(
         &self,
@@ -979,12 +830,9 @@ impl Engine {
                 }
             }
         }
-        let full = applied.is_some()
-            && (applying
-                || invalid
-                || !unchanged
-                || provider_change
-                || cache.render_tags != input.render_tags);
+        let retag = cache.tags != tags_key(input.tags);
+        let full =
+            applied.is_some() && (applying || invalid || !unchanged || provider_change || retag);
         let mut plan = if full {
             new_plan.unwrap_or_else(|| plan::preferred_plan(applied.as_ref().unwrap()))
         } else {
@@ -1022,18 +870,16 @@ impl Engine {
         }
         if full {
             plan::apply_strips(&mut plan, strips.as_ref().unwrap_or(&cache.strips));
+            if let Some(numbering) = input.tags.numbering() {
+                plan::render_drops(&mut plan, reads.all()?, numbering, input.harness);
+            }
+        }
+        if retag {
+            cache.tag_edits.clear();
         }
         let index = full.then(|| Index::new(&plan));
         #[cfg(test)]
         let build_ms = start.elapsed().as_secs_f64() * 1000.;
-        refresh_tags(
-            &self.session,
-            &input,
-            &mut cache,
-            applied.is_some(),
-            same,
-            &mut reads,
-        )?;
         #[cfg(test)]
         let tags_ms = start.elapsed().as_secs_f64() * 1000.;
         let entries = if full {
@@ -1045,26 +891,20 @@ impl Engine {
         };
         let Cache {
             index: cached_index,
-            tags,
-            decisions: frozen_choices,
             tag_edits: reusable,
             ..
         } = &mut *cache;
-        let empty = Decisions::default();
-        let frozen = if provider_change {
-            &empty
-        } else {
-            frozen_choices
-        };
-        let decisions = plan::append_tags(
-            &mut plan,
-            index.as_ref().unwrap_or(cached_index),
-            entries,
-            tags,
-            policy(&input, frozen),
-            input.harness,
-            reusable,
-        );
+        if let TagRender::Render(_) | TagRender::Off = input.tags {
+            plan::append_tags(
+                &mut plan,
+                index.as_ref().unwrap_or(cached_index),
+                entries,
+                input.tags.numbering(),
+                input.harness,
+                reusable,
+            )
+            .map_err(|reason| Error::Invalid(reason.into()))?;
+        }
         if applying {
             let version = applied.as_ref().unwrap().view_version;
             scalar.high_water = version;
@@ -1097,18 +937,12 @@ impl Engine {
             if let Some(version)=pending_discard {discard(conn,&self.session,&mut scalar,version,input.revert_below)?;}
             if applying {conn.execute("INSERT INTO runner_compaction_applied SELECT session,version FROM runner_compaction_pending WHERE session=?1 ON CONFLICT(session) DO UPDATE SET version=excluded.version",[&self.session])?;}
             if scalar.pending!=cache.scalar.pending {conn.execute("DELETE FROM runner_compaction_pending WHERE session=?1",[&self.session])?;}
-            if provider_change {conn.execute("DELETE FROM runner_compaction_decision WHERE session=?1",[&self.session])?;}
-            write_decisions(conn,&self.session,&decisions)?;
             let mut stmt=conn.prepare_cached("INSERT OR IGNORE INTO runner_compaction_strip VALUES (?1,?2,?3)")?;
             for (mid,part) in &new_strips {stmt.execute(params![self.session,mid,part])?;}
             for event_value in events {event(conn,&self.session,vec![event_value])?;}
             if scalar!=cache.scalar {write_scalar(conn,&self.session,&scalar)?;}
             Ok(Ok(()))
         })??;
-        if provider_change {
-            cache.decisions.clear();
-        }
-        remember(&mut cache, decisions);
         cache.scalar = scalar;
         #[cfg(test)]
         if input.source.len() >= 175_000 && full {
@@ -1148,7 +982,7 @@ impl Engine {
 }
 
 impl Engine {
-    /// Erase every record of the session's views, decisions, events and notices, for a
+    /// Erase every record of the session's views, strips, events and notices, for a
     /// session whose content is deleted. Consumes the engine: its cache describes them.
     pub fn erase(self) -> Result<(), Error> {
         self.store.erase(|conn| {
@@ -1157,7 +991,6 @@ impl Engine {
                 "runner_compaction_view",
                 "runner_compaction_applied",
                 "runner_compaction_pending",
-                "runner_compaction_decision",
                 "runner_compaction_strip",
                 "runner_compaction_part_map",
                 "runner_compaction_lineage",
@@ -1412,53 +1245,4 @@ impl Engine {
         })?;
         Ok(())
     }
-}
-
-/// Ledger assignments are immutable. Retain their projection across view/provider
-/// rebuilds; only a changed lineage cursor requires another full read.
-fn refresh_tags<S: Source + ?Sized>(
-    session: &str,
-    input: &SourceStep<'_, impl Harness, S>,
-    cache: &mut Cache,
-    rendering_plan: bool,
-    prefix_unchanged: bool,
-    reads: &mut Reads<'_, S>,
-) -> Result<(), Error> {
-    if !input.render_tags {
-        let full = !prefix_unchanged;
-        let entries = if full {
-            reads.all()?
-        } else {
-            reads.from(cache.seen)?
-        };
-        if entries.iter().any(|entry| {
-            entry
-                .parts
-                .iter()
-                .any(|part| input.harness.requires_tag(part))
-        }) {
-            fetch_tags(session, input, entries, full)?;
-        }
-        cache.tags.clear();
-        cache.tag_edits.clear();
-        cache.tags_loaded = false;
-        return Ok(());
-    }
-    if !rendering_plan {
-        return Ok(());
-    }
-    let full = !cache.tags_loaded || !prefix_unchanged;
-    let entries = if full {
-        reads.all()?
-    } else {
-        reads.from(cache.seen)?
-    };
-    let tags = fetch_tags(session, input, entries, full)?;
-    if full {
-        cache.tags = tags;
-        cache.tags_loaded = true;
-    } else {
-        cache.tags.extend(tags);
-    }
-    Ok(())
 }

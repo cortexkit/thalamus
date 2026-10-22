@@ -863,23 +863,51 @@ async fn native_compact_lifts_only_signed_loop_deferral_and_keeps_signed_bytes()
 async fn legacy_sync_tags_refuse_by_name_before_any_new_assignment() {
     let rig = rig().await;
     assert!(rig.turn(HELLO_NEXT).await.starts_with("HTTP/1.1 200"));
-    rig.mids.shared_store().with_conn_fenced(|conn|conn.execute_batch("DELETE FROM runner_tag_part; DELETE FROM runner_tag_message; DELETE FROM runner_tag_session;")).unwrap();
-    let response = rig.turn(HELLO_NEXT).await;
-    assert!(response.starts_with("HTTP/1.1 400"), "{response}");
-    assert!(response.contains("legacy_sync_tags"));
     let reference = cortexkit_role_llm_runner::session_ref::session_ref(
         HARNESS_CLAUDE_CODE,
         project(),
         "step-session",
     );
-    assert_eq!(rig.inner.tags.high_water(&reference).unwrap(), 0);
+    let exposed = rig.inner.tags.exposed(&reference).unwrap();
+    // A record frozen by the synchronous step lane, carrying tags admission never
+    // numbered.
+    rig.mids.shared_store().with_conn_fenced(|conn|conn.execute_batch("UPDATE cc_step_record SET record_json=json_set(record_json,'$.fence.declaration_generation','synchronous-step')")).unwrap();
+    let response = rig.turn(HELLO_NEXT).await;
+    assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+    assert!(response.contains("legacy_sync_tags"));
+    assert_eq!(rig.inner.tags.exposed(&reference).unwrap(), exposed);
     assert_eq!(rig.forwarded().len(), 1);
-    let count: i64 = rig
-        .mids
+}
+
+/// A development store still holding per-part tag rows from an earlier build is
+/// refused by name before anything is forwarded or numbered.
+#[tokio::test]
+async fn legacy_tag_rows_refuse_by_name_before_any_numbering() {
+    let rig = rig().await;
+    assert!(rig.turn(HELLO_NEXT).await.starts_with("HTTP/1.1 200"));
+    let reference = cortexkit_role_llm_runner::session_ref::session_ref(
+        HARNESS_CLAUDE_CODE,
+        project(),
+        "step-session",
+    );
+    rig.mids
         .shared_store()
-        .with_read(|conn| conn.query_row("SELECT COUNT(*) FROM runner_tag_part", [], |r| r.get(0)))
+        .with_conn_fenced(|conn| {
+            conn.execute(
+                "INSERT INTO runner_tag_message VALUES (?1, 'old', 1, 'old-lineage')",
+                [&reference],
+            )?;
+            conn.execute(
+                "INSERT INTO runner_tag_part VALUES (?1, 'old', 0, 1, 'text', 'd', 'old')",
+                [&reference],
+            )?;
+            Ok(())
+        })
         .unwrap();
-    assert_eq!(count, 0);
+    let response = rig.turn(HELLO_NEXT).await;
+    assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+    assert!(response.contains("legacy_tag_rows"));
+    assert_eq!(rig.forwarded().len(), 1);
 }
 
 #[tokio::test]
@@ -1151,8 +1179,7 @@ async fn advance_notice_is_published_while_view_intake_waits() {
 }
 
 #[tokio::test]
-async fn sidecar_restore_preserves_served_bytes_and_skips_tags_notices_and_lineages() {
-    use thalamus_runner_core::{NewPart, PartKind};
+async fn sidecar_restore_renumbers_above_the_bound_and_skips_notices_and_lineages() {
     let rig = rig().await;
     assert!(
         !rig.inner.high_water.report().scrubbed,
@@ -1162,14 +1189,6 @@ async fn sidecar_restore_preserves_served_bytes_and_skips_tags_notices_and_linea
     let before = rig.forwarded_raw()[0].clone();
     let runtime = rig.runtime().await;
     let binding = runtime.binding.lock().unwrap().clone();
-    let sources = rig.inner.ledger.snapshot_sources(&binding.scope).unwrap();
-    let kept_mid = &sources[0].mid;
-    let kept = rig
-        .inner
-        .tags
-        .message_rows(&runtime.reference, kept_mid)
-        .unwrap();
-    assert!(!kept.is_empty());
     let shared = rig.mids.shared_store();
     let path: String = shared
         .with_read(|c| {
@@ -1184,21 +1203,10 @@ async fn sidecar_restore_preserves_served_bytes_and_skips_tags_notices_and_linea
     shared
         .with_read(|c| c.backup(rusqlite::DatabaseName::Main, &backup, None))
         .unwrap();
-    let lost_tag = rig
-        .inner
-        .tags
-        .assign(
-            &runtime.reference,
-            &binding.scope.lineage_id(),
-            NewPart {
-                mid: "lost",
-                part: 0,
-                kind: &PartKind::new("text").unwrap(),
-                digest: "lost",
-                content: "lost",
-            },
-        )
-        .unwrap();
+    // After the backup the conversation exposed a higher number, which the restored
+    // copy does not remember.
+    let lost_tag = rig.inner.tags.exposed(&runtime.reference).unwrap() + 1;
+    rig.inner.tags.expose(&runtime.reference, lost_tag).unwrap();
     let lost_notice = runtime
         .session
         .advanced(thalamus_runner_core::compaction::NoticeInput {
@@ -1270,14 +1278,6 @@ async fn sidecar_restore_preserves_served_bytes_and_skips_tags_notices_and_linea
         "restored lineage generation was reused"
     );
     assert_ne!(scope.lineage_id(), binding.scope.lineage_id());
-    assert_eq!(
-        lane.inner
-            .tags
-            .message_rows(&runtime.reference, kept_mid)
-            .unwrap(),
-        kept,
-        "surviving tag addresses changed"
-    );
     let mut input = completion_tests::input();
     input.body = body(HELLO_NEXT);
     input.wire_message_count = 3;
@@ -1285,30 +1285,16 @@ async fn sidecar_restore_preserves_served_bytes_and_skips_tags_notices_and_linea
     let thalamus_core::TransformOutcome::Rewritten(bytes) = &result.outcome else {
         panic!("{:?}", result.outcome)
     };
-    assert_eq!(
-        String::from_utf8_lossy(bytes),
-        before,
-        "a restored surviving request must replay its served bytes exactly"
-    );
-    let next_tag = lane
-        .inner
-        .tags
-        .assign(
-            &runtime.reference,
-            &scope.lineage_id(),
-            NewPart {
-                mid: "after",
-                part: 0,
-                kind: &PartKind::new("text").unwrap(),
-                digest: "after",
-                content: "after",
-            },
-        )
-        .unwrap();
+    // The surviving messages go out again on the new lineage with the same bytes
+    // under new numbers, every one above any number the model may have seen.
+    let replayed = String::from_utf8_lossy(bytes).into_owned();
+    let (numbers, unnumbered) = split_tags(&replayed);
+    assert!(!numbers.is_empty());
     assert!(
-        next_tag > lost_tag,
-        "restored tag reused a handed-out number"
+        numbers.iter().all(|n| *n > lost_tag),
+        "restored numbers {numbers:?} reuse one at or below {lost_tag}"
     );
+    assert_eq!(unnumbered, split_tags(&before).1);
     let next = recovered
         .session
         .advanced(thalamus_runner_core::compaction::NoticeInput {
@@ -1324,4 +1310,25 @@ async fn sidecar_restore_preserves_served_bytes_and_skips_tags_notices_and_linea
         .unwrap();
     assert!(next.seq > lost_notice, "restored notice id was reused");
     assert!(!next.to_headers().contains_key("descends_from"));
+}
+
+/// The `§N§ ` prefixes in `text`, and the text without them.
+fn split_tags(text: &str) -> (Vec<u64>, String) {
+    let mut numbers = Vec::new();
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find('§') {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + '§'.len_utf8()..];
+        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0 && after[digits..].starts_with("§ ") {
+            numbers.push(after[..digits].parse().unwrap());
+            rest = &after[digits + "§ ".len()..];
+        } else {
+            out.push('§');
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    (numbers, out)
 }

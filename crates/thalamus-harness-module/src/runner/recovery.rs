@@ -465,7 +465,10 @@ impl Runner {
             tx.event(json!({"event":"lineage_changed", "lineage_id":session.lineage}));
             Ok(())
         })?;
-        self.compaction_observed(session_ref).await?;
+        // The host is not asked here; the next observation releases a held renumbering
+        // once it finds the host idle.
+        self.compaction_observed(session_ref, super::compaction::StepState::MayBeRunning)
+            .await?;
         Ok(())
     }
 }

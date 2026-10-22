@@ -19,7 +19,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 use subc_protocol::{BindIdentity, Principal};
 use thalamus_core::mid::MidStore;
-use thalamus_runner_core::{Tag, TagError, TagLedger};
+use thalamus_runner_core::TagStore;
 
 pub(crate) use wire::{bind, handle, unbind, Bindings};
 
@@ -161,7 +161,7 @@ impl Refusal {
 
 pub(crate) struct RunnerRead {
     store: Arc<cortexkit_store::SqliteStore>,
-    tags: TagLedger,
+    tags: TagStore,
     reminders: crate::reminders::Reminders,
     #[cfg(feature = "replay-harness")]
     replay_reads: std::sync::Mutex<std::collections::HashMap<String, (u64, Option<u64>)>>,
@@ -191,7 +191,7 @@ impl RunnerRead {
         thalamus_core::mid::cc_step_state::StepLedger::from_shared(Arc::clone(&store))
             .map_err(|e| e.to_string())?;
         let tags =
-            TagLedger::from_shared(Arc::clone(&store), high_water).map_err(|e| e.to_string())?;
+            TagStore::from_shared(Arc::clone(&store), high_water).map_err(|e| e.to_string())?;
         media::enable(&store)?;
         Ok(Self {
             reminders: crate::reminders::Reminders::open(store.clone())?,
@@ -275,7 +275,7 @@ impl RunnerRead {
                 let reply = self
                     .reminders
                     .submit(&reference, session, agent, params, |slot| {
-                        self.ledger_tag(&reference, slot)
+                        self.slot_number(binding, slot)
                     })?;
                 encode(&reply)
             }
@@ -298,55 +298,82 @@ impl RunnerRead {
         }
     }
 
-    /// The number the tag ledger holds for a template slot's `{mid, part}`, or `None`
-    /// when no part with that identity has one. Part keys on this wire are the
-    /// part's canonical decimal content index, so any other spelling names no part.
-    fn ledger_tag(&self, reference: &str, slot: &order::PartRef) -> Option<u64> {
+    /// The number a template slot's `{mid, part}` shows in the current lineage, as
+    /// that message's admission record froze it, or `None` when no such part is
+    /// numbered. Part keys on this wire are the part's canonical decimal content
+    /// index, so any other spelling names no part.
+    fn slot_number(&self, binding: &Binding, slot: &order::PartRef) -> Option<u64> {
         let part: u32 = slot.part.parse().ok()?;
         if part.to_string() != slot.part {
             return None;
         }
-        self.tags
-            .message_rows(reference, &slot.mid)
+        let lineage = self.snapshot(binding).ok()??.lineage().to_owned();
+        let record = self.admission_record(&lineage, &slot.mid).ok()??;
+        codec::frozen_numbers(&record)
             .ok()?
-            .into_iter()
-            .find(|row| row.part == part)
-            .map(|row| row.tag.number())
+            .get(&(part as usize))
+            .copied()
     }
 
+    /// `session.resolve`: the part that shows the number in the current lineage,
+    /// with its exposed content. The numbering is computed over the lineage's
+    /// admitted sources only: a part is never looked up through an earlier lineage.
     fn resolve(
         &self,
         binding: &Binding,
         request: tags::ResolveRequest,
     ) -> Result<tags::ResolveReply, Refusal> {
         let number = tags::parse_tag(&request.tag).ok_or_else(|| Refusal::invalid("tag"))?;
-        let tag = Tag::new(number).map_err(Refusal::unavailable)?;
         let (root, session, agent) = binding.coordinates()?;
-        let resolved = self
-            .tags
-            .resolve(&session_ref(root, session, agent), tag, None)
-            .map_err(|e| match e {
-                TagError::UnknownTag { .. } => Refusal::new(errors::UNKNOWN_TAG),
-                other => Refusal::unavailable(other),
-            })?;
-        // A tag may outlive a fork. It resolves only if its message is admitted in
-        // the current lineage, including any retained prefix re-admitted there.
-        let source = self
-            .find_mid(binding, &resolved.row.mid)?
+        let reference = session_ref(root, session, agent);
+        let (lineage, sources) = self
+            .lineage_sources(binding)?
             .ok_or_else(|| Refusal::new(errors::UNKNOWN_TAG))?;
-        let content =
-            tags::slice(&resolved.text, request.range.as_ref()).map_err(Refusal::invalid)?;
-        let part = resolved.row.part;
+        let numbering =
+            crate::async_compaction::admission::compute(&self.tags, &reference, &lineage, &sources)
+                .map_err(Refusal::unavailable)?;
+        let shown = numbering
+            .part_of(number)
+            .ok_or_else(|| Refusal::new(errors::UNKNOWN_TAG))?;
+        let source = sources
+            .iter()
+            .find(|source| source.mid == shown.mid)
+            .ok_or_else(|| Refusal::new(errors::UNKNOWN_TAG))?;
+        let record = self.admission_record(&lineage, &source.mid)?;
+        let writer = crate::async_compaction::admission::gateway_tag_rendered(record.as_ref())
+            .map_err(Refusal::unavailable)?;
+        let index: usize = shown.part.parse().map_err(Refusal::unavailable)?;
+        let value: Value = serde_json::from_slice(&source.ingest).map_err(Refusal::unavailable)?;
+        let role = value["role"].as_str().unwrap_or_default();
+        let block = if value["content"].is_string() {
+            &value["content"]
+        } else {
+            &value["content"][index]
+        };
+        // The exposed content: the part's text, cleaned when it is the model's, or an
+        // image-only tool result's stored content. A range applies to that text.
+        let classified = thalamus_runner_core::computed::classify(
+            crate::async_compaction::admission::content(role, block),
+            writer,
+        );
+        let text = matches!(
+            classified.kind,
+            tags::PartKind::UserText | tags::PartKind::AssistantText
+        );
+        let exposed = classified
+            .exposed
+            .unwrap_or_else(|| block["content"].to_string());
+        let content = tags::slice(&exposed, request.range.as_ref()).map_err(Refusal::invalid)?;
         let mut reply = tags::ResolveReply::new(
             request.tag,
-            source,
-            resolved.row.mid,
-            part.to_string(),
+            source.ordinal,
+            source.mid.clone(),
+            shown.part.clone(),
             content,
         );
         reply.range = request.range;
         if request.media == Some(read::MediaMode::Descriptors) {
-            self.describe_resolved(&mut reply, &resolved.row.kind, source, part, binding)?;
+            self.describe_resolved(&mut reply, text, source.ordinal, index as u32, binding)?;
         }
         Ok(reply)
     }
@@ -361,13 +388,13 @@ impl RunnerRead {
     fn describe_resolved(
         &self,
         reply: &mut tags::ResolveReply,
-        kind: &thalamus_runner_core::PartKind,
+        text: bool,
         ordinal: u64,
         part: u32,
         binding: &Binding,
     ) -> Result<(), Refusal> {
         use thalamus_runner_core::media::{Reference, PART_INLINE_MAX};
-        if kind.as_str() != thalamus_runner_core::PartKind::TEXT && reply.range.is_none() {
+        if !text && reply.range.is_none() {
             let snapshot = self
                 .snapshot(binding)?
                 .ok_or_else(|| Refusal::new(errors::UNKNOWN_TAG))?;

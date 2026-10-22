@@ -35,9 +35,10 @@ use thalamus_runner_core::compaction::{
     contract::notice::NoticeDescent,
     notice::message_digest,
     rides::{Action, Clock as RideClock, Machine, RideCall, Waiting},
-    Boundary, Edit, Engine, NoticeInput, Plan, SignedPolicy, SourceStep,
+    Boundary, Edit, Engine, NoticeInput, Plan, SignedPolicy, SourceStep, TagRender,
 };
-use thalamus_runner_core::{NewPart, PartKind, TagLedger};
+use thalamus_runner_core::computed::{Basis, Numbering, Tagger};
+use thalamus_runner_core::TagStore;
 
 pub const NAMESPACE: &str = "harness_compaction";
 pub const MIGRATION_VERSION: u32 = 1;
@@ -55,9 +56,9 @@ pub const VIEW_GET_BUDGET: Duration = Duration::from_secs(10);
 pub const STEP_BASE_MS: u64 = 30_000;
 /// A ceiling hold re-checks for a newly delivered view this often.
 const HOLD_POLL: Duration = Duration::from_millis(250);
-/// When the runner itself finds its tag records behind its session record, new
-/// numbers start this far above the recorded floor: one ingest can hand out numbers
-/// before the floor is next recorded.
+/// When the runner itself finds its tag records behind its session record, numbering
+/// restarts this far above the recorded floor: a read or a step can expose higher
+/// numbers before the floor is next recorded.
 pub const LOST_TAG_JUMP: u64 = 1 << 16;
 
 /// The plan's compaction item and the plan members Setup passes verbatim.
@@ -83,14 +84,14 @@ pub struct Setup {
 }
 
 /// What the runner's own session record keeps about compaction. It lives beside the
-/// transcript, outside this service's tables, so a lost or scrubbed tag ledger or
-/// view store is detectable against it.
+/// transcript, outside this service's tables, so a lost or scrubbed tag store or view
+/// store is detectable against it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SessionCompaction {
     pub item: Item,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup: Option<Setup>,
-    /// The highest tag number this session is known to have handed out.
+    /// The highest tag number this session is known to have exposed.
     #[serde(default)]
     pub tag_floor: u64,
     /// The highest view version this session is known to have applied.
@@ -248,6 +249,8 @@ pub struct Lineage<'a> {
     pub session_ref: &'a str,
     pub lineage: &'a str,
     pub source: &'a dyn EntrySource,
+    /// Whether the session's frozen plan renders tags: only then are parts numbered.
+    pub render_tags: bool,
     /// The model the host runs the session's prompts with, as `(provider, model)`,
     /// when the host named one. It stands for the step's model until a user message
     /// records its own.
@@ -285,13 +288,30 @@ impl Lineage<'_> {
 pub struct Compaction {
     high_water: Arc<thalamus_high_water::HighWater>,
     store: Arc<SqliteStore>,
-    ledger: TagLedger,
+    tags: TagStore,
+    /// Each session's numbering, kept between steps so an append numbers only the
+    /// new entries' parts.
+    taggers: Mutex<HashMap<String, SessionTags>>,
     engines: Mutex<HashMap<String, Arc<Engine>>>,
     routes: Arc<dyn Routes>,
     bus: Arc<dyn publisher::Bus>,
     holds: Mutex<HashMap<String, Waiting>>,
     described: Mutex<std::collections::HashSet<String>>,
     clock: crate::runner::Clock,
+}
+
+/// One session's numbering state kept in memory: the parts of the entries read so far
+/// on one lineage and anchor, and the numbering over them.
+#[derive(Default)]
+struct SessionTags {
+    basis: Option<Basis>,
+    /// How many entries `stream` holds.
+    entries: u64,
+    stream: opencode::NumberingStream,
+    tagger: Tagger,
+    /// How many entries the tagger's head numbers: behind `entries` only while a
+    /// renumbering waits for the next step boundary.
+    covered: u64,
 }
 
 fn store_error(error: impl std::fmt::Display) -> crate::Error {
@@ -372,7 +392,8 @@ impl Compaction {
             return Err("runner_compaction_schema_ahead".into());
         }
         Ok(Arc::new(Self {
-            ledger: TagLedger::from_shared(store.clone(), high_water.clone())?,
+            tags: TagStore::from_shared(store.clone(), high_water.clone())?,
+            taggers: Mutex::new(HashMap::new()),
             high_water,
             store,
             engines: Mutex::new(HashMap::new()),
@@ -384,8 +405,82 @@ impl Compaction {
         }))
     }
 
-    pub fn ledger(&self) -> &TagLedger {
-        &self.ledger
+    pub fn tags(&self) -> &TagStore {
+        &self.tags
+    }
+
+    /// The session's numbering, brought up to date with `lin`, or `None` when the
+    /// session's plan renders no tags. Only the entries appended since the last call on
+    /// the same lineage and anchor are read: entries never change within a lineage.
+    /// Before the numbers can reach anyone, the session's exposed bound is raised to the
+    /// highest of them, so a later restore of an older store knows how high they went.
+    /// `at_step_boundary` is false while the session's step may still be running its
+    /// tool calls: a renumbering then waits and the numbers the model saw stay.
+    pub fn numbering(
+        &self,
+        lin: &Lineage<'_>,
+        at_step_boundary: bool,
+    ) -> Result<Option<Arc<Numbering>>, crate::Error> {
+        if !lin.render_tags {
+            return Ok(None);
+        }
+        let basis = Basis::new(
+            lin.session_ref,
+            lin.lineage,
+            self.tags.anchor(lin.session_ref)?,
+        );
+        let count = lin.count();
+        let head = {
+            let mut taggers = self.taggers.lock().map_err(|_| "taggers poisoned")?;
+            let tags = taggers.entry(lin.session_ref.to_owned()).or_default();
+            if tags.basis.as_ref() != Some(&basis) || tags.entries > count {
+                tags.basis = Some(basis.clone());
+                tags.entries = 0;
+                tags.stream = opencode::NumberingStream::default();
+            }
+            for (ordinal, message) in lin.source.messages(tags.entries)? {
+                tags.stream
+                    .push(&message, lin.source.tag_rendered(ordinal)?);
+            }
+            tags.entries = count;
+            match tags
+                .tagger
+                .observe(basis, &tags.stream.parts, at_step_boundary)?
+            {
+                thalamus_runner_core::computed::Observed::Staged => {}
+                _ => tags.covered = count,
+            }
+            tags.tagger.head()
+        };
+        if let Some(head) = &head {
+            if let Err(error) = self.tags.expose(lin.session_ref, head.highest()) {
+                // Numbers the bound does not cover must not be served from memory.
+                self.forget_numbering(lin.session_ref)?;
+                return Err(error.into());
+            }
+        }
+        Ok(head)
+    }
+
+    /// The numbering a read of `lineage` can use without bringing it up to date: the
+    /// session's current one, when it numbers that lineage and the exposed bound
+    /// covers it.
+    pub fn current_numbering(&self, session_ref: &str, lineage: &str) -> Option<Arc<Numbering>> {
+        let head = self.taggers.lock().ok()?.get(session_ref)?.tagger.head()?;
+        let covered = self
+            .tags
+            .exposed(session_ref)
+            .is_ok_and(|bound| bound >= head.highest());
+        (head.basis().lineage == lineage && covered).then_some(head)
+    }
+
+    /// Forget the session's in-memory numbering, after its anchor changed.
+    fn forget_numbering(&self, session_ref: &str) -> Result<(), crate::Error> {
+        self.taggers
+            .lock()
+            .map_err(|_| "taggers poisoned")?
+            .remove(session_ref);
+        Ok(())
     }
 
     pub fn engine(&self, session_ref: &str) -> Result<Arc<Engine>, crate::Error> {
@@ -580,16 +675,18 @@ impl Compaction {
 }
 
 impl Compaction {
-    /// Tag every entry not yet tagged and announce the newest entry, after the runner
-    /// made the entries durable. Both are idempotent, so a crash between the
+    /// Bring the session's numbering up to date and announce the newest entry, after
+    /// the runner made the entries durable. Both are idempotent, so a crash between the
     /// transcript write and either step is finished by the next call. `transition`
     /// names the lineage this one replaced, when the runner moved lineage because the
-    /// host's history changed: the entries the two share already carry their tags.
+    /// host's history changed. `at_step_boundary` is false while a model step may still
+    /// be running its tool calls: a renumbering then waits for that step's boundary.
     pub async fn ingest(
         &self,
         lin: Lineage<'_>,
         record: &mut SessionCompaction,
         transition: Option<&Transition<'_>>,
+        at_step_boundary: bool,
     ) -> Result<(), crate::Error> {
         let mut state = self.state(lin.session_ref)?;
         let count = lin.count();
@@ -597,9 +694,7 @@ impl Compaction {
         // lineage, including the shared prefix of a replaced lineage.
         let scan_from = self.start_lineage(&mut state, &lin, transition, true);
         let engine = self.engine(lin.session_ref)?;
-        for (_, message) in lin.source.messages(state.tagged)? {
-            self.tag(lin.session_ref, lin.lineage, &message)?;
-        }
+        self.numbering(&lin, at_step_boundary)?;
         let facts = lin.source.facts(count)?;
         if let Some((ordinal, overflow)) = facts
             .overflow
@@ -613,9 +708,7 @@ impl Compaction {
             });
         }
         state.tagged = count;
-        record.tag_floor = record
-            .tag_floor
-            .max(self.ledger.high_water(lin.session_ref)?);
+        record.tag_floor = record.tag_floor.max(self.tags.exposed(lin.session_ref)?);
         state.learn_overhead(&facts);
         let fresh = state.noticed < count || engine.notice_due().map_err(store_error)?;
         if state.notice_batch.is_none() && fresh && count > 0 {
@@ -646,9 +739,9 @@ impl Compaction {
         Ok(())
     }
 
-    /// Point the tag cursor at `lin`'s lineage. On a new lineage tagging restarts after
-    /// the entries a replaced lineage shared with it, which kept their tags when the
-    /// lineage changed; returns the position tagging started from before that.
+    /// Point the ingest cursor at `lin`'s lineage. On a new lineage it restarts after
+    /// the entries a replaced lineage shared with it, which were ingested already;
+    /// returns the position scanning starts from before that.
     fn start_lineage(
         &self,
         state: &mut State,
@@ -674,33 +767,12 @@ impl Compaction {
         0
     }
 
-    /// Tag every entry not yet tagged in a session without a compaction provider: the
-    /// same ledger and the same tagging as [`Self::ingest`], without notices or views,
-    /// since every runner session's parts carry tags whether or not anything compacts
-    /// it.
-    pub fn tag_session(
-        &self,
-        lin: &Lineage<'_>,
-        transition: Option<&Transition<'_>>,
-    ) -> Result<(), crate::Error> {
-        let mut state = self.state(lin.session_ref)?;
-        let count = lin.count();
-        self.start_lineage(&mut state, lin, transition, false);
-        if state.tagged >= count {
-            return Ok(());
-        }
-        for (_, message) in lin.source.messages(state.tagged)? {
-            self.tag(lin.session_ref, lin.lineage, &message)?;
-        }
-        state.tagged = count;
-        self.put_state(lin.session_ref, &state)
-    }
-
     /// The shim edits that render the tags of a session without a compaction
     /// provider whose plan sets `render_tags`: the views engine's own tag rendering
-    /// over an empty plan, so the prefixes and the first-render choices for model text
-    /// are exactly those of a compacted session.
+    /// over an empty plan, so the prefixes and the cleaning of model text are exactly
+    /// those of a compacted session.
     pub fn render_tags_only(&self, lin: &Lineage<'_>) -> Result<Rendered, crate::Error> {
+        let numbering = self.numbering(lin, true)?;
         self.ready(lin)?;
         let engine = self.engine(lin.session_ref)?;
         let facts = lin.source.facts(lin.count())?;
@@ -710,10 +782,10 @@ impl Compaction {
                 SourceStep {
                     lineage: lin.lineage,
                     source: lin.source,
-                    ledger: &self.ledger,
-                    render_tags: true,
+                    tags: numbering
+                        .as_deref()
+                        .map_or(TagRender::Off, TagRender::Render),
                     provider: &provider,
-                    render_assistant_text_tags: true,
                     harness: &OpenCode,
                     signed_policy: SignedPolicy::StripCompletedOrDefer,
                     revert_below: 0,
@@ -730,109 +802,91 @@ impl Compaction {
         })
     }
 
-    /// Tags every taggable part of one entry through the session's tag ledger, and
-    /// answers each tagged part's index with its tag. Idempotent: a part offered again
-    /// unchanged keeps the tag it was first given.
-    pub(crate) fn tag(
-        &self,
-        session_ref: &str,
-        lineage: &str,
+    /// The `{part, tag}` rows of one read entry: every part, numbered when it counts
+    /// and the session renders tags. `tag_rendered` is whether the run that wrote the
+    /// entry rendered tags, which decides whether the model's text in it is cleaned and
+    /// so whether a text part left empty counts. A counted part the numbering does not
+    /// hold refuses the read as not ready, never shows the part unnumbered.
+    pub fn part_tags(
+        numbering: Option<&Numbering>,
+        tag_rendered: bool,
         message: &Value,
-    ) -> Result<Vec<(u32, thalamus_runner_core::Tag)>, crate::Error> {
+    ) -> Result<Vec<cortexkit_role_llm_runner::tags::PartTag>, crate::Error> {
         let mid = message["info"]["id"].as_str().ok_or("message_id_missing")?;
-        let mut tags = Vec::new();
-        for (index, part) in message["parts"]
+        let kinds = Self::counted_kinds(tag_rendered, message)?;
+        Self::stored_part_tags(numbering, mid, kinds.iter().map(Option::is_some))
+    }
+
+    /// Each part's kind in the tag contract's terms when it counts, `None` when it
+    /// does not, in part order. A descriptor record stores these at intake, so a read
+    /// that does not load the message body decides counting exactly as one that does.
+    pub fn counted_kinds(
+        tag_rendered: bool,
+        message: &Value,
+    ) -> Result<Vec<Option<cortexkit_role_llm_runner::tags::PartKind>>, crate::Error> {
+        use cortexkit_role_llm_runner::tags;
+        let role = message["info"]["role"].as_str().unwrap_or_default();
+        let writer = thalamus_runner_core::computed::writer(tag_rendered);
+        Ok(message["parts"]
             .as_array()
             .ok_or("message_parts_missing")?
             .iter()
-            .enumerate()
-        {
-            let Some((kind, text)) = opencode::taggable(part) else {
-                continue;
-            };
-            let digest = super::contract::digest::content_digest(part);
-            let index = u32::try_from(index)?;
-            let tag = self.ledger.assign(
-                session_ref,
-                lineage,
-                NewPart {
-                    mid,
-                    part: index,
-                    kind: &kind,
-                    digest: &digest,
-                    content: text,
-                },
-            )?;
-            tags.push((index, tag));
-        }
-        Ok(tags)
+            .map(|part| {
+                let kind =
+                    thalamus_runner_core::computed::classify(opencode::content(role, part), writer)
+                        .kind;
+                tags::counts(kind).then_some(kind)
+            })
+            .collect())
     }
 
-    /// The `{part, tag}` rows of one read entry: every part, tagged or not.
-    pub fn part_tags(
-        &self,
-        session_ref: &str,
-        lineage: &str,
-        message: &Value,
-    ) -> Result<Vec<cortexkit_role_llm_runner::tags::PartTag>, crate::Error> {
-        let mid = message["info"]["id"].as_str().ok_or("message_id_missing")?;
-        let parts = message["parts"].as_array().ok_or("message_parts_missing")?;
-        self.stored_part_tags(
-            session_ref,
-            lineage,
-            mid,
-            parts.iter().map(|part| {
-                opencode::taggable(part)
-                    .map(|(kind, _)| (kind, super::contract::digest::content_digest(part)))
-            }),
-        )
-    }
-
-    /// [`Self::part_tags`] from each part's tag kind and content digest, as an entry's
-    /// descriptor record stores them, for a read that does not load the message body.
-    /// `parts` yields one item per part in order: `None` for a part that carries no tag.
+    /// [`Self::part_tags`] from whether each part counts, one item per part in order,
+    /// as an entry's descriptor record stores it. The rows are the same for both read
+    /// modes because both take the number from the same numbering.
     pub fn stored_part_tags(
-        &self,
-        session_ref: &str,
-        lineage: &str,
+        numbering: Option<&Numbering>,
         mid: &str,
-        parts: impl Iterator<Item = Option<(PartKind, String)>>,
+        counts: impl Iterator<Item = bool>,
     ) -> Result<Vec<cortexkit_role_llm_runner::tags::PartTag>, crate::Error> {
-        use cortexkit_role_llm_runner::tags::PartTag;
-        let rows = self.ledger.lineage_rows(session_ref, lineage, mid)?;
-        parts
+        use cortexkit_role_llm_runner::tags::{self, PartTag};
+        counts
             .enumerate()
-            .map(|(index, part)| {
-                let Some((kind, digest)) = part else {
-                    return Ok(PartTag::untagged(index.to_string()));
+            .map(|(index, counts)| {
+                let key = index.to_string();
+                let Some(numbering) = numbering.filter(|_| counts) else {
+                    return Ok(PartTag::untagged(key));
                 };
-                let row = rows
-                    .iter()
-                    .find(|row| {
-                        row.part as usize == index && row.kind == kind && row.digest == digest
-                    })
-                    .ok_or("tag_assignments_not_ready")?;
-                Ok(PartTag::tagged(index.to_string(), row.tag.to_string()))
+                let number = numbering
+                    .number_of(mid, &key)
+                    .ok_or("tag_numbering_not_ready")?;
+                Ok(PartTag::tagged(
+                    key,
+                    tags::format_tag(number).ok_or("tag_numbering_not_ready")?,
+                ))
             })
             .collect()
     }
 
-    /// Missing assignments mean ingestion must be retried. Do not freeze an
-    /// assistant's choice to omit a prefix merely because its tag is not ready yet,
-    /// even when this request does not render prefixes. Entries the lineage's tag
-    /// cursor covers were tagged before it advanced; only the entries after it are
-    /// checked against the ledger.
+    /// Every entry's counted parts must carry a number before anything is exposed: a
+    /// numbering that does not cover the lineage's entries (one that waits for a step
+    /// boundary, or was never brought up to date) is not ready.
     pub fn ready(&self, lin: &Lineage<'_>) -> Result<(), crate::Error> {
-        let state = self.state(lin.session_ref)?;
-        let start = if state.lineage.as_deref() == Some(lin.lineage) {
-            state.tagged.min(lin.count())
-        } else {
-            0
-        };
-        for (_, message) in lin.source.messages(start)? {
-            self.part_tags(lin.session_ref, lin.lineage, &message)?;
+        if !lin.render_tags {
+            return Ok(());
         }
-        Ok(())
+        let taggers = self.taggers.lock().map_err(|_| "taggers poisoned")?;
+        let ready = taggers.get(lin.session_ref).is_some_and(|tags| {
+            tags.covered == lin.count()
+                && tags
+                    .tagger
+                    .head()
+                    .is_some_and(|head| head.basis().lineage == lin.lineage)
+        });
+        if ready {
+            Ok(())
+        } else {
+            Err("tag_numbering_not_ready".into())
+        }
     }
 
     /// Record a notice for the newest of the first `count` entries. The digest is over
@@ -851,7 +905,13 @@ impl Compaction {
         let Some(through) = count.checked_sub(1) else {
             return Ok(());
         };
-        let message = lin.source.message(through)?.ok_or("notice_entry_missing")?;
+        // Digests cover each entry exactly as session.read serves it: cleaned where its
+        // writing run rendered tags.
+        let exposed = |ordinal: u64| -> Result<Value, crate::Error> {
+            let message = lin.source.message(ordinal)?.ok_or("notice_entry_missing")?;
+            Ok(opencode::exposed(&message, lin.source.tag_rendered(ordinal)?).unwrap_or(message))
+        };
+        let message = exposed(through)?;
         let facts = lin.source.facts(count)?;
         let (_, model) = lin.step_model(&facts)?;
         let usage = facts
@@ -873,7 +933,7 @@ impl Compaction {
                 let shared = transition.kept.min(count);
                 let descends_from = match shared.checked_sub(1) {
                     Some(last) => {
-                        let message = lin.source.message(last)?.ok_or("notice_entry_missing")?;
+                        let message = exposed(last)?;
                         Some(NoticeDescent::new(
                             transition.from,
                             last,
@@ -906,7 +966,7 @@ impl Compaction {
     }
 
     /// Whether the session's tag, notice or view records are behind what its own record
-    /// says it used: they were lost or scrubbed, and the session must continue on a
+    /// says it exposed: they were lost or scrubbed, and the session must continue on a
     /// new lineage.
     pub fn state_lost(
         &self,
@@ -914,14 +974,15 @@ impl Compaction {
         record: &SessionCompaction,
     ) -> Result<bool, crate::Error> {
         let engine = self.engine(session_ref)?;
-        Ok(self.ledger.high_water(session_ref)? < record.tag_floor
+        Ok(self.tags.exposed(session_ref)? < record.tag_floor
             || engine.seq() < record.notice_floor
             || engine.high_water() < record.applied_floor)
     }
 
     /// Drop every remaining tag, view and notice record of a session whose records were
-    /// lost, and continue numbering strictly above the proven floors: the next tag is
-    /// above `floors.tag` and the next notice above `floors.notice_seq`. The session then
+    /// lost, and continue strictly above the proven floors: numbering restarts from a
+    /// checkpoint at `floors.tag`, so every number it shows is above any number exposed
+    /// before, and the next notice is above `floors.notice_seq`. The session then
     /// renders Setup's initial message until a newer view applies.
     pub fn continue_after_loss(
         &self,
@@ -931,7 +992,8 @@ impl Compaction {
     ) -> Result<(), crate::Error> {
         self.erase(session_ref)?;
         let tag = floors.tag.max(record.tag_floor);
-        record.tag_floor = self.ledger.raise_floor(session_ref, tag)?;
+        self.tags.restart(session_ref, tag)?;
+        record.tag_floor = self.tags.exposed(session_ref)?;
         let seq = floors.notice_seq.max(record.notice_floor);
         self.engine(session_ref)?
             .raise_seq(seq)
@@ -941,16 +1003,13 @@ impl Compaction {
         Ok(())
     }
 
-    /// The host's history changed: keep the tags of the byte-identical prefix.
-    pub fn lineage_changed(
-        &self,
-        session_ref: &str,
-        old: &str,
-        new: &str,
-        keep: &[String],
-    ) -> Result<(), crate::Error> {
-        self.ledger.reset_lineage(session_ref, old, new, keep)?;
-        Ok(())
+    /// A restore of an older store lost the session's records: number it again from a
+    /// checkpoint at `bound`, which bounds every number it may have exposed, on the new
+    /// lineage the caller moves it to.
+    pub fn restart_numbering(&self, session_ref: &str, bound: u64) -> Result<u64, crate::Error> {
+        self.forget_numbering(session_ref)?;
+        self.tags.restart(session_ref, bound)?;
+        Ok(self.tags.exposed(session_ref)?)
     }
 
     /// Erase the session's tags, views, notices and compaction state.
@@ -971,7 +1030,8 @@ impl Compaction {
         let engine = Engine::open(self.store.clone(), self.high_water.clone(), session_ref)
             .map_err(store_error)?;
         engine.erase().map_err(store_error)?;
-        self.ledger.erase_session(session_ref)?;
+        self.tags.erase_session(session_ref)?;
+        self.forget_numbering(session_ref)?;
         self.store.with_conn_fenced(|conn| {
             conn.execute(
                 "DELETE FROM harness_compaction_state WHERE session_ref=?1",
@@ -1030,11 +1090,7 @@ impl Compaction {
                 }
             }
         }
-        // Model text is prefixed only where its text part carries no provider state;
-        // the OpenCode harness decides that per part (`carries_provider_state`).
-        let render_assistant = true;
-        let (mut plan, mut version) =
-            self.boundary(&engine, &lin, &setup, record, &provider, render_assistant)?;
+        let (mut plan, mut version) = self.boundary(&engine, &lin, &setup, &provider)?;
         let window = state
             .window
             .or_else(|| state.overflow.as_ref().and_then(|o| o.overflow.limit));
@@ -1061,8 +1117,7 @@ impl Compaction {
                     self.intake_ride(&engine, &view, &lin)?;
                 }
                 loop {
-                    (plan, version) =
-                        self.boundary(&engine, &lin, &setup, record, &provider, render_assistant)?;
+                    (plan, version) = self.boundary(&engine, &lin, &setup, &provider)?;
                     let size = state.request_size(lin.source.estimate(&plan)?);
                     action = machine.poll(&clock, size, window, version);
                     match &action {
@@ -1143,18 +1198,17 @@ impl Compaction {
         engine: &Engine,
         lin: &Lineage<'_>,
         setup: &Setup,
-        record: &SessionCompaction,
         provider: &str,
-        render_assistant: bool,
     ) -> Result<(Plan, Option<u64>), crate::Error> {
+        let numbering = self.numbering(lin, true)?;
         self.ready(lin)?;
         let step = || SourceStep {
             lineage: lin.lineage,
             source: lin.source,
-            ledger: &self.ledger,
-            render_tags: record.item.render_tags,
+            tags: numbering
+                .as_deref()
+                .map_or(TagRender::Off, TagRender::Render),
             provider,
-            render_assistant_text_tags: render_assistant,
             harness: &OpenCode,
             signed_policy: SignedPolicy::StripCompletedOrDefer,
             revert_below: 0,

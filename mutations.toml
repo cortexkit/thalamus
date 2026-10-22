@@ -6907,58 +6907,6 @@ select = "expected"
 expect_red = ["opencode::tests::core_open::a_crash_before_admission_replays_a_lost_host_not_success"]
 
 [[control]]
-id = "runner-tags-high-water-persisted"
-guards = "A session's highest tag number is stored with every assignment, so a reopened ledger never hands a number out again."
-file = "crates/thalamus-runner-core/src/ledger.rs"
-old = '"UPDATE runner_tag_session SET high_water = ?2 WHERE session_id = ?1",'
-new = '"UPDATE runner_tag_session SET high_water = high_water WHERE session_id = ?1 AND ?2 IS NOT NULL", // NON-VACUITY BREAK: the highest number is not persisted'
-test_file = "crates/thalamus-runner-core/src/ledger/tests.rs"
-runner = "cargo"
-package = "thalamus-runner-core"
-target = "--lib"
-select = "expected"
-expect_red = ["ledger::tests::numbers_stay_monotonic_across_reopen"]
-
-[[control]]
-id = "runner-tags-fork-continues-parent-numbering"
-guards = "A forked session continues from its parent's highest tag number instead of restarting at 1."
-file = "crates/thalamus-runner-core/src/ledger.rs"
-old = "params![child, parent_high, through + 1, parent, through_mid],"
-new = "params![child, 0_i64, through + 1, parent, through_mid], // NON-VACUITY BREAK: the fork restarts at 1"
-test_file = "crates/thalamus-runner-core/src/ledger/tests.rs"
-runner = "cargo"
-package = "thalamus-runner-core"
-target = "--lib"
-select = "expected"
-expect_red = ["ledger::tests::fork_continues_from_parent_high_water"]
-
-[[control]]
-id = "runner-tags-changed-digest-refused"
-guards = "An assigned part offered with a changed digest is refused rather than silently accepted under its old tag."
-file = "crates/thalamus-runner-core/src/ledger.rs"
-old = "if recorded.digest != part.digest {"
-new = "if false { // NON-VACUITY BREAK: a changed digest is accepted"
-test_file = "crates/thalamus-runner-core/src/ledger/tests.rs"
-runner = "cargo"
-package = "thalamus-runner-core"
-target = "--lib"
-select = "expected"
-expect_red = ["ledger::tests::changed_digest_is_refused_not_retagged"]
-
-[[control]]
-id = "runner-tags-model-tags-stripped"
-guards = "A tag the model wrote itself is removed before its text reaches a view."
-file = "crates/thalamus-runner-core/src/tag.rs"
-old = "if digits > 0 && after[digits..].starts_with(MARK) {"
-new = "if false { // NON-VACUITY BREAK: model-written tags pass through"
-test_file = "crates/thalamus-runner-core/src/tag.rs"
-runner = "cargo"
-package = "thalamus-runner-core"
-target = "--lib"
-select = "expected"
-expect_red = ["tag::tests::model_written_tags_are_stripped"]
-
-[[control]]
 id = "opencode-shim-delta-after-valid-cursor"
 guards = "With a valid cursor in the array, the thin shim sends only the messages after it, never the whole history"
 file = "opencode-plugin/thalamus/shim/index.mjs"
@@ -7223,8 +7171,8 @@ expect_red = ["compaction::tests::wal_before_render_and_reopen_repeats_acknowled
 id = "runner-async-replacement-bytes-final"
 guards = "Provider replacement bytes never receive runner tag edits"
 file = "crates/thalamus-runner-core/src/compaction/plan.rs"
-old = "if !replaced && harness.is_text(part) && assistant_allowed {"
-new = "if harness.is_text(part) && assistant_allowed { // NON-VACUITY BREAK"
+old = "            if index.edited(&entry.mid, &part.key) {"
+new = "            if false && index.edited(&entry.mid, &part.key) { // NON-VACUITY BREAK"
 test_file = "crates/thalamus-runner-core/src/compaction/tests.rs"
 runner = "cargo"
 package = "thalamus-runner-core"
@@ -7259,19 +7207,6 @@ select = "expected"
 expect_red = ["compaction::tests::without_ceiling_never_sends_over_window"]
 
 [[control]]
-id = "runner-async-assistant-tags-provider-gated"
-guards = "Non-Anthropic assistant text tags remain metadata only"
-file = "crates/thalamus-runner-core/src/compaction/plan.rs"
-old = "if !replaced && harness.is_text(part) && assistant_allowed {"
-new = "if !replaced && harness.is_text(part) && (assistant_allowed || entry.role == \"assistant\") { // NON-VACUITY BREAK"
-test_file = "crates/thalamus-runner-core/src/compaction/tests.rs"
-runner = "cargo"
-package = "thalamus-runner-core"
-target = "--lib"
-select = "expected"
-expect_red = ["compaction::tests::assistant_tags_are_provider_specific_and_frozen_at_first_render"]
-
-[[control]]
 id = "opencode-shim-replace-part-replay"
 guards = "Arbitrary part replacements never share nested objects between steps"
 file = "opencode-plugin/thalamus/shim/view.mjs"
@@ -7296,26 +7231,6 @@ runner = "command"
 command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/shim.test.mjs"]
 test_count_pattern = "# tests {count}\n# suites"
 expect_red = ["insert replays byte-identically without sharing messages across steps"]
-
-[[control]]
-id = "runner-async-one-ledger-query-per-suffix"
-guards = "An unchanged view reads tag rows once for the new suffix, never once per historical message"
-file = "crates/thalamus-runner-core/src/compaction/store.rs"
-old = '''            &mut reads,
-        )?;
-        #[cfg(test)]
-        let tags_ms'''
-new = '''            &mut reads,
-        )?;
-        for entry in input.source.rebuild_snapshot()?.iter() { let _ = input.ledger.message_rows(&self.session, &entry.mid)?; } // NON-VACUITY BREAK
-        #[cfg(test)]
-        let tags_ms'''
-test_file = "crates/thalamus-runner-core/src/compaction/performance.rs"
-runner = "cargo"
-package = "thalamus-runner-core"
-target = "--lib"
-select = "expected"
-expect_red = ["compaction::performance::step_write_bound_is_constant_for_one_new_message", "compaction::performance::reopened_plan_is_byte_identical_and_uses_one_full_batch", "compaction::tests::source_reads::a_warm_boundary_reads_only_the_suffix_and_intake_only_witnesses"]
 
 [[control]]
 id = "runner-system-placement-separator"
@@ -8420,33 +8335,15 @@ build_timeout_s = 1800
 
 [[control]]
 id = "llm-runner-tags-unknown-tag-refused-by-code"
-guards = "session.resolve refuses a well-formed tag the session never assigned with unknown_tag, not invalid_params."
+guards = "session.resolve refuses a well-formed tag no part of the current lineage shows with unknown_tag, not invalid_params."
 file = "crates/thalamus-harness-module/src/runner/compaction.rs"
-old = """            Err(thalamus_runner_core::TagError::UnknownTag { .. }) => return Err(unknown()),"""
-new = """            Err(thalamus_runner_core::TagError::UnknownTag { .. }) => return Err(Refusal::invalid(TAG_FIELD)), // NON-VACUITY BREAK"""
+old = """        let shown = numbering.resolve(number).map_err(|_| unknown())?;"""
+new = """        let shown = numbering.resolve(number).map_err(|_| Refusal::invalid(TAG_FIELD))?; // NON-VACUITY BREAK"""
 test_file = "crates/thalamus-harness-module/src/runner/tests_compaction.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
 target = "--lib"
 expect_red = ["runner::tests::compaction_tests::resolve_refuses_unknown_and_malformed_tags_and_bad_ranges_by_name"]
-select = "expected"
-timeout_s = 600
-build_timeout_s = 1800
-
-[[control]]
-id = "llm-runner-tags-on-sessions-without-a-compaction-item"
-guards = "A session without a compaction provider still tags every entry: a runner that declares tags tags every session."
-file = "crates/thalamus-harness-module/src/runner/compaction.rs"
-old = """            compaction.tag_session(
-                &lineage_of(session_ref, &session, source.as_ref()),
-                transition.as_ref(),
-            )?;"""
-new = """            return Ok(()); // NON-VACUITY BREAK"""
-test_file = "crates/thalamus-harness-module/src/runner/tests_compaction.rs"
-runner = "cargo"
-package = "thalamus-harness-module"
-target = "--lib"
-expect_red = ["runner::tests::compaction_tests::a_session_without_a_compaction_provider_tags_every_entry_and_resolves_them", "runner::tests::compaction_source::store_reads_match_the_complete_list_for_tag_only_and_untagged_sessions"]
 select = "expected"
 timeout_s = 600
 build_timeout_s = 1800
@@ -8547,10 +8444,10 @@ build_timeout_s = 1800
 
 [[control]]
 id = "llm-runner-tool-result-append-drops-tag"
-guards = "A send delivered with a tool result carries its entry's tag in the append whenever the plan renders tags, so a read never shows a tag the model did not receive."
+guards = "A send delivered with a tool result carries its entry's computed number in the append whenever the plan renders tags, so a read never shows a tag the model did not receive."
 file = "crates/thalamus-harness-module/src/runner/tool_result.rs"
-old = 'Some(tag) => thalamus_runner_core::render_for_run(text, tag, tag_rendered).into_owned(),'
-new = 'Some(tag) => thalamus_runner_core::render_for_run(text, tag, false).into_owned(), // NON-VACUITY BREAK'
+old = 'Some(number) => cortexkit_role_llm_runner::tags::render_counted_text(number, text),'
+new = 'Some(_) => text.to_owned(), // NON-VACUITY BREAK'
 test_file = "crates/thalamus-harness-module/src/runner/tests_tool_result.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
@@ -9010,62 +8907,13 @@ build_timeout_s = 1800
 id = "cc-async-frozen-bytes-not-just-a-rehashed-digest"
 guards = "A self-consistent swapped payload cannot change an admitted tag."
 file = "crates/thalamus-module/src/async_compaction/admission.rs"
-old = 'served.bytes.as_bytes() != expected.get().as_bytes()'
-new = 'served.bytes.as_bytes() == expected.get().as_bytes() /* NON-VACUITY BREAK */'
+old = 'served.bytes.as_bytes() != expected.0.get().as_bytes()'
+new = 'served.bytes.as_bytes() == expected.0.get().as_bytes() /* NON-VACUITY BREAK */'
 test_file = "crates/thalamus-module/src/async_compaction/admission.rs"
 runner = "cargo"
 package = "thalamus-module"
 target = "--bin ck-thalamus"
 expect_red = ["async_compaction::admission::replay_integrity_tests::rehashed_tag_bytes_cannot_replace_a_frozen_admission"]
-select = "expected"
-timeout_s = 600
-build_timeout_s = 1800
-
-[[control]]
-id = "cc-async-cited-assistant-text-is-never-tagged"
-guards = "An assistant text block carrying citations keeps its exact text: admission and the engine harness both leave it untagged."
-file = "crates/thalamus-module/src/cc_step_codec.rs"
-old = '["citations", "signature", "phase", "encrypted_content"]'
-new = '["signature", "phase", "encrypted_content"] /* NON-VACUITY BREAK */'
-test_file = "crates/thalamus-module/src/async_compaction/admission.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["async_compaction::admission::tests::cited_assistant_text_keeps_provider_state_and_plain_text_gets_its_tag", "async_compaction::model::provider_state_tests::native_harness_classifies_provider_state_from_each_text_block"]
-select = "expected"
-timeout_s = 600
-build_timeout_s = 1800
-
-[[control]]
-id = "gateway-runner-read-tags-only-from-admission-ledger"
-guards = "Admission tags are visible before any frozen SubjectOutcome exists; reads cannot take tags from legacy served rows."
-file = "crates/thalamus-module/src/runner_read/codec.rs"
-old = '''let rows = self
-            .tags
-            .message_rows(session, &source.mid)
-            .map_err(Refusal::unavailable)?;
-        let numbered: BTreeMap<_, _> = rows
-            .into_iter()
-            .map(|row| (row.part as usize, row.tag.to_string()))
-            .collect();'''
-new = '''let _ = session; /* NON-VACUITY BREAK: use frozen SubjectOutcome tags instead of the admission ledger */
-        let legacy = self.store.with_read(|conn| conn.query_row(
-            "SELECT record_json FROM cc_step_record WHERE lineage_id=?1 AND source_mid=?2 LIMIT 1",
-            rusqlite::params![lineage, source.mid], |row| row.get::<_, String>(0),
-        ).optional()).map_err(Refusal::unavailable)?;
-        let numbered: BTreeMap<usize, String> = match legacy {
-            Some(raw) => serde_json::from_str::<Value>(&raw).map_err(Refusal::unavailable)?["answer"]["outcome"]["Applied"]
-                .as_array().into_iter().flatten().filter_map(|subject| Some((
-                    subject["part"].as_str()?.parse().ok()?,
-                    subject["tags"].get(0)?.as_str()?.to_owned(),
-                ))).collect(),
-            None => BTreeMap::new(),
-        };'''
-test_file = "crates/thalamus-module/src/runner_read/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["runner_read::tests::admission_tags_are_read_and_resolved_from_the_same_ledger"]
 select = "expected"
 timeout_s = 600
 build_timeout_s = 1800
@@ -10408,11 +10256,11 @@ guards = "Store reopen tests use the fixed test boot identity, so a host with no
 file = "crates/thalamus-high-water/src/boot.rs"
 old = 'Some(format!("{TEST_BOOT_IDENTITY_OVERRIDE}{TEST_BOOT_IDENTITY}"))'
 new = '''None // NON-VACUITY BREAK: reopen tests see what a host with no boot identity reports'''
-test_file = "crates/thalamus-runner-core/src/ledger/tests.rs"
+test_file = "crates/thalamus-runner-core/src/compaction/tests.rs"
 runner = "cargo"
 package = "thalamus-runner-core"
 target = "--lib"
-expect_red = ["ledger::tests::numbers_stay_monotonic_across_reopen"]
+expect_red = ["compaction::tests::wal_before_render_and_reopen_repeats_acknowledgement"]
 select = "expected"
 
 [[control]]
@@ -10509,27 +10357,23 @@ expect_red = ["tests::a_torn_or_edited_sidecar_is_not_trusted"]
 
 [[control]]
 id = "runner-tags-start-at-floor"
-guards = "A tag session the restored store does not know starts above every number it could have handed out."
-file = "crates/thalamus-runner-core/src/ledger.rs"
-old = '''            params![session, self.high_water.floor(crate::high_water::TAGS.name)],
-        )?;
-        let (high_water, next_ordinal)'''
-new = '''            params![session, 0_u64], // NON-VACUITY BREAK
-        )?;
-        let (high_water, next_ordinal)'''
+guards = "A session the restored store does not know starts its numbering above every number it could have exposed."
+file = "crates/thalamus-runner-core/src/tag_state.rs"
+old = '                checkpoint: floor,'
+new = '                checkpoint: 0, // NON-VACUITY BREAK'
 test_file = "crates/thalamus-runner-core/src/compaction/restore_tests.rs"
 runner = "cargo"
 package = "thalamus-runner-core"
 target = "--lib"
 select = "expected"
-expect_red = ["compaction::restore_tests::a_backup_renamed_over_a_running_store_keeps_every_number_unused", "compaction::restore_tests::a_backup_restored_over_a_stopped_store_keeps_every_number_unused", "compaction::restore_tests::an_unbounded_scrub_jumps_tags_by_a_million_and_notices_to_the_wall_clock"]
+expect_red = ["compaction::restore_tests::a_backup_renamed_over_a_running_store_keeps_every_number_unused", "compaction::restore_tests::a_backup_restored_over_a_stopped_store_keeps_every_number_unused"]
 
 [[control]]
 id = "runner-tags-counted"
-guards = "Every tag handed out is counted on the store's high-water clock in its own transaction."
-file = "crates/thalamus-runner-core/src/ledger.rs"
-old = '''.admit(tx, crate::high_water::TAGS.name, 1)'''
-new = '''.admit(tx, crate::high_water::TAGS.name, 0) /* NON-VACUITY BREAK */'''
+guards = "Every rise of a session's exposed tag bound is counted on the store's high-water clock in its own transaction."
+file = "crates/thalamus-runner-core/src/tag_state.rs"
+old = 'stored_number(value) - stored_number(stored),'
+new = '0, /* NON-VACUITY BREAK */'
 test_file = "crates/thalamus-runner-core/src/compaction/restore_tests.rs"
 runner = "cargo"
 package = "thalamus-runner-core"
@@ -10633,15 +10477,15 @@ expect_red = ["compaction::restore_tests::a_backup_renamed_over_a_running_store_
 
 [[control]]
 id = "gateway-high-water-restored-tag-clock"
-guards = "Gateway admission tags never reuse a number after an older-store restore."
-file = "crates/thalamus-runner-core/src/ledger.rs"
-old = '.admit(tx, crate::high_water::TAGS.name, 1)'
-new = '.admit(tx, crate::high_water::TAGS.name, 0) /* NON-VACUITY BREAK */'
+guards = "A gateway conversation's exposed tag numbers are counted on the clock, so a restore of an older store numbers the next lineage above them."
+file = "crates/thalamus-runner-core/src/tag_state.rs"
+old = 'stored_number(value) - stored_number(stored),'
+new = '0, /* NON-VACUITY BREAK: a rise is not counted on the clock */'
 test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
 runner = "cargo"
 package = "thalamus-module"
 target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::sidecar_restore_preserves_served_bytes_and_skips_tags_notices_and_lineages"]
+expect_red = ["cc_step_lane::tests::sidecar_restore_renumbers_above_the_bound_and_skips_notices_and_lineages"]
 select = "expected"
 
 [[control]]
@@ -10654,7 +10498,7 @@ test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
 runner = "cargo"
 package = "thalamus-module"
 target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::sidecar_restore_preserves_served_bytes_and_skips_tags_notices_and_lineages"]
+expect_red = ["cc_step_lane::tests::sidecar_restore_renumbers_above_the_bound_and_skips_notices_and_lineages"]
 select = "expected"
 
 [[control]]
@@ -10667,33 +10511,20 @@ test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
 runner = "cargo"
 package = "thalamus-module"
 target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::sidecar_restore_preserves_served_bytes_and_skips_tags_notices_and_lineages"]
-select = "expected"
-
-[[control]]
-id = "gateway-high-water-preserves-surviving-tags"
-guards = "A whole-store restore preserves surviving tag addresses and the exact bytes already served to Claude Code."
-file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
-old = '    if preserve {'
-new = '    if false && preserve { // NON-VACUITY BREAK'
-test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
-runner = "cargo"
-package = "thalamus-module"
-target = "--bin ck-thalamus"
-expect_red = ["cc_step_lane::tests::sidecar_restore_preserves_served_bytes_and_skips_tags_notices_and_lineages"]
+expect_red = ["cc_step_lane::tests::sidecar_restore_renumbers_above_the_bound_and_skips_notices_and_lineages"]
 select = "expected"
 
 [[control]]
 id = "harness-high-water-restored-tag-clock"
-guards = "Harness tags allocated after the backup are never reassigned after restoring it."
-file = "crates/thalamus-runner-core/src/ledger.rs"
-old = '.admit(tx, crate::high_water::TAGS.name, 1)'
-new = '.admit(tx, crate::high_water::TAGS.name, 0) /* NON-VACUITY BREAK */'
+guards = "Harness tag numbers exposed after the backup are counted on the clock, so the restored session's next lineage numbers above them."
+file = "crates/thalamus-runner-core/src/tag_state.rs"
+old = 'stored_number(value) - stored_number(stored),'
+new = '0, /* NON-VACUITY BREAK: a rise is not counted on the clock */'
 test_file = "crates/thalamus-harness-module/src/runner/tests_compaction.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
 target = "--lib"
-expect_red = ["runner::tests::compaction_tests::sidecar_restore_preserves_tags_and_advances_every_counter_and_epoch"]
+expect_red = ["runner::tests::compaction_tests::sidecar_restore_renumbers_above_the_bound_and_advances_every_counter_and_epoch"]
 select = "expected"
 
 [[control]]
@@ -10706,7 +10537,7 @@ test_file = "crates/thalamus-harness-module/src/runner/tests_compaction.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
 target = "--lib"
-expect_red = ["runner::tests::compaction_tests::sidecar_restore_preserves_tags_and_advances_every_counter_and_epoch"]
+expect_red = ["runner::tests::compaction_tests::sidecar_restore_renumbers_above_the_bound_and_advances_every_counter_and_epoch"]
 select = "expected"
 
 [[control]]
@@ -10719,7 +10550,7 @@ test_file = "crates/thalamus-harness-module/src/runner/tests_compaction.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
 target = "--lib"
-expect_red = ["runner::tests::compaction_tests::sidecar_restore_preserves_tags_and_advances_every_counter_and_epoch"]
+expect_red = ["runner::tests::compaction_tests::sidecar_restore_renumbers_above_the_bound_and_advances_every_counter_and_epoch"]
 select = "expected"
 
 [[control]]
@@ -10732,20 +10563,7 @@ test_file = "crates/thalamus-harness-module/src/runner/tests_compaction.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
 target = "--lib"
-expect_red = ["runner::tests::compaction_tests::sidecar_restore_preserves_tags_and_advances_every_counter_and_epoch"]
-select = "expected"
-
-[[control]]
-id = "harness-high-water-preserves-surviving-tags"
-guards = "After a restore, message parts whose tags survived keep them; only a session whose tag state is genuinely missing is reset in full."
-file = "crates/thalamus-harness-module/src/runner/compaction.rs"
-old = '.retain_after_restore(&lost.session, &lineage, lost.tag_floor)?;'
-new = '.reset_after_state_loss(&lost.session, lost.tag_floor)?; // NON-VACUITY BREAK'
-test_file = "crates/thalamus-harness-module/src/runner/tests_compaction.rs"
-runner = "cargo"
-package = "thalamus-harness-module"
-target = "--lib"
-expect_red = ["runner::tests::compaction_tests::sidecar_restore_preserves_tags_and_advances_every_counter_and_epoch"]
+expect_red = ["runner::tests::compaction_tests::sidecar_restore_renumbers_above_the_bound_and_advances_every_counter_and_epoch"]
 select = "expected"
 
 [[control]]
@@ -10758,7 +10576,7 @@ test_file = "crates/thalamus-harness-module/src/runner/tests_compaction.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
 target = "--lib"
-expect_red = ["runner::tests::compaction_tests::sidecar_restore_preserves_tags_and_advances_every_counter_and_epoch"]
+expect_red = ["runner::tests::compaction_tests::sidecar_restore_renumbers_above_the_bound_and_advances_every_counter_and_epoch"]
 select = "expected"
 
 [[control]]
@@ -12712,10 +12530,10 @@ build_timeout_s = 1800
 
 [[control]]
 id = "opencode-tag-readiness-before-plan"
-guards = "A missing required assignment refuses preparation before model bytes or frozen prefix choices escape."
-file = "crates/thalamus-runner-core/src/compaction/store.rs"
-old = "if input.harness.requires_tag(part)"
-new = "if false && input.harness.requires_tag(part) /* NON-VACUITY BREAK */"
+guards = "A counted part the numbering does not hold refuses preparation before model bytes escape."
+file = "crates/thalamus-runner-core/src/compaction/plan.rs"
+old = ".ok_or(NUMBERING_NOT_READY)?,"
+new = ".unwrap_or(u64::MAX), /* NON-VACUITY BREAK */"
 test_file = "crates/thalamus-runner-core/src/compaction/tests_readiness.rs"
 runner = "cargo"
 package = "thalamus-runner-core"
@@ -12725,7 +12543,7 @@ expect_red = ["compaction::tests::readiness::catchup_does_not_rewrite_previously
 
 [[control]]
 id = "opencode-part-state-transfer-required"
-guards = "A retained text part keeps its own prefix decision after a pending sibling is removed."
+guards = "Signed reasoning an applied view stripped stays stripped across a crash cut: the strip record, carried to the new lineage's part keys, is the only thing that keeps it removed under a later view."
 file = "crates/thalamus-harness-module/src/runner/part_identity.rs"
 old = "transfer_part_state(conn, session, old_lineage, new_lineage, &retained)?;"
 new = "if false { transfer_part_state(conn, session, old_lineage, new_lineage, &retained)?; } // NON-VACUITY BREAK"
@@ -12734,20 +12552,9 @@ runner = "cargo"
 package = "thalamus-harness-module"
 target = "--lib"
 select = "expected"
-expect_red = ["runner::tests::part_identity::crash_cut_preserves_the_retained_texts_first_render_choice"]
-
-[[control]]
-id = "opencode-changed-part-cannot-inherit"
-guards = "A same-message part with changed content starts a fresh prefix choice, even when its native ID is unchanged."
-file = "crates/thalamus-harness-module/src/runner/part_identity.rs"
-old = "if original == part {"
-new = "if true || original == part { // NON-VACUITY BREAK"
-test_file = "crates/thalamus-harness-module/src/runner/tests_part_identity.rs"
-runner = "cargo"
-package = "thalamus-harness-module"
-target = "--lib"
-select = "expected"
-expect_red = ["runner::tests::part_identity::same_message_changed_content_starts_a_fresh_render_choice"]
+expect_red = ["runner::tests::part_identity::a_retained_signed_strip_survives_a_crash_cut_under_the_next_view"]
+timeout_s = 600
+build_timeout_s = 1800
 
 [[control]]
 id = "opencode-notice-checkpoint-must-deduplicate"
@@ -13090,6 +12897,7 @@ package = "thalamus-high-water"
 target = "--lib"
 select = "expected"
 expect_red = ["restore_install_tests::a_corrupt_live_store_with_a_matching_sidecar_is_placed"]
+
 [[control]]
 id = "harness-runner-admission-projects-metadata"
 guards = "Admission decodes only grants, not unrelated typed session metadata."
@@ -13631,10 +13439,11 @@ select = "expected"
 
 [[control]]
 id = "harness-runner-ready-trusts-tag-cursor"
-guards = "Tag readiness checks only the entries after the lineage's tag cursor against the ledger, not every stored entry on every step."
+guards = "Numbering reads only the entries appended since the last step on the same lineage, not every stored entry on every step."
 file = "crates/thalamus-harness-module/src/compaction/service.rs"
-old = "            state.tagged.min(lin.count())"
-new = "            0 // NON-VACUITY BREAK"
+old = '''            for (ordinal, message) in lin.source.messages(tags.entries)? {'''
+new = '''            tags.stream = opencode::NumberingStream::default(); // NON-VACUITY BREAK: read every entry again
+            for (ordinal, message) in lin.source.messages(0)? {'''
 test_file = "crates/thalamus-harness-module/src/runner/tests_compaction_cost.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
@@ -13710,6 +13519,8 @@ package = "thalamus-harness-module"
 target = "--lib"
 expect_red = ["runner::tests::user_commands::removals::a_copy_from_before_a_deletion_does_not_bring_the_command_records_back", "runner::tests::user_commands::removals::the_first_open_backfills_a_deletion_made_before_the_journal"]
 select = "expected"
+
+# Computed tag numbers: numbering, cleaning and restore bounds shared by both runners.
 
 [[control]]
 id = "opencode-descriptors-explicit-inline-is-accepted"
@@ -13789,16 +13600,15 @@ filter = "runner::tests::media_reads"
 
 [[control]]
 id = "opencode-descriptors-tag-rows-use-stored-tag-kinds"
-guards = "A descriptors page names the same part tags as the inline page, from each part tag kind stored with the entry."
+guards = "A descriptors page names the same part tags as the inline page, from each part's counted kind stored with the entry."
 file = "crates/thalamus-harness-module/src/runner/media.rs"
-old = '''            tag_kind: crate::compaction::opencode::taggable(part)
-                .map(|(kind, _)| kind.as_str().to_owned()),'''
-new = '''            tag_kind: None, // NON-VACUITY BREAK: tag kinds not stored'''
+old = '''            tag_kind: kind.map(|kind| {'''
+new = '''            tag_kind: kind.filter(|_| false).map(|kind| { // NON-VACUITY BREAK: counted kinds not stored'''
 test_file = "crates/thalamus-harness-module/src/runner/tests_media.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
 target = "--lib"
-expect_red = ["runner::tests::media_reads::descriptors_pages_describe_media_in_place_with_full_inline_digests"]
+expect_red = ["runner::tests::media_reads::descriptors_and_inline_pages_carry_the_same_computed_numbers"]
 only = true
 timeout_s = 900
 build_timeout_s = 1800
@@ -14089,15 +13899,15 @@ filter = "runner_read::tests"
 
 [[control]]
 id = "gateway-resolve-descriptors-describes-a-non-text-part"
-guards = "A gateway descriptors resolve of an image part answers its media_ref, as the published resolve vector does, not the block JSON string."
+guards = "A gateway descriptors resolve of a non-text part answers it as a descriptors read describes it (an image as its media_ref), not the block JSON string."
 file = "crates/thalamus-module/src/runner_read.rs"
-old = '''        if kind.as_str() != thalamus_runner_core::PartKind::TEXT && reply.range.is_none() {'''
-new = '''        if false && kind.as_str() != thalamus_runner_core::PartKind::TEXT && reply.range.is_none() { // NON-VACUITY BREAK'''
+old = '''        if !text && reply.range.is_none() {'''
+new = '''        if false && !text && reply.range.is_none() { // NON-VACUITY BREAK'''
 test_file = "crates/thalamus-module/src/runner_read/tests.rs"
 runner = "cargo"
 package = "thalamus-module"
 target = "--bin ck-thalamus"
-expect_red = ["runner_read::tests::descriptors_resolve_answers_the_published_vector"]
+expect_red = ["runner_read::tests::descriptors_resolve_answers_a_counted_image_with_the_published_reference"]
 only = true
 timeout_s = 900
 build_timeout_s = 1800
@@ -14258,5 +14068,332 @@ command = ["cargo", "test", "--locked", "--manifest-path", "probes/harness-llm-r
 list_command = ["python3", "-c", "import json,subprocess,sys; result=subprocess.run(['cargo','test','--locked','--manifest-path','probes/harness-llm-runner-conformance/Cargo.toml','--bin','conformance-provider',sys.argv[1],'--','--list','--exact'],text=True,stdout=subprocess.PIPE); result.check_returncode(); print(json.dumps([line.removesuffix(': test') for line in result.stdout.splitlines() if line.endswith(': test')]))", "{test}"]
 test_count_pattern = "running {count} test"
 expect_red = ["tests::a_chunked_response_body_is_joined_before_it_is_parsed"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "computed-tags-render-order"
+guards = "Numbers follow the order parts render in, never the order they are stored in."
+file = "crates/thalamus-runner-core/src/computed.rs"
+old = '''RenderedPart::new(parts[index].kind, parts[index].rendered_at)'''
+new = '''RenderedPart::new(parts[index].kind, index as u64) /* NON-VACUITY BREAK: storage order */'''
+test_file = "crates/thalamus-runner-core/src/computed/tests.rs"
+runner = "cargo"
+package = "thalamus-runner-core"
+target = "--lib"
+select = "expected"
+expect_red = ["computed::tests::computed_tags_follow_render_order_not_storage"]
+
+[[control]]
+id = "computed-tags-revert"
+guards = "A revert to a new lineage computes the numbers again from the cut; it never keeps counting up from the lineage it left."
+file = "crates/thalamus-runner-core/src/computed.rs"
+old = '''        let candidate = Numbering::compute(basis, stream)?;'''
+new = '''        let candidate = match &self.head { Some(head) if head.basis.lineage != basis.lineage => Numbering::compute(Basis { anchor: AnchorSource::Stored { checkpoint: head.highest(), cut: None }, ..basis }, stream)?, _ => Numbering::compute(basis, stream)? }; // NON-VACUITY BREAK: count on from the left lineage'''
+test_file = "crates/thalamus-runner-core/src/computed/tests.rs"
+runner = "cargo"
+package = "thalamus-runner-core"
+target = "--lib"
+select = "expected"
+expect_red = ["computed::tests::computed_revert_recomputes_from_cut"]
+
+[[control]]
+id = "computed-tags-drop-gap"
+guards = "A dropped counted part keeps its number behind its placeholder instead of being removed."
+file = "crates/thalamus-runner-core/src/compaction/plan.rs"
+old = '''.then(|| numbering.number_of(mid, part))'''
+new = '''.then(|| None::<u64>) /* NON-VACUITY BREAK: the dropped part is removed */'''
+test_file = "crates/thalamus-runner-core/src/compaction/tests_computed.rs"
+runner = "cargo"
+package = "thalamus-runner-core"
+target = "--lib"
+select = "expected"
+expect_red = ["compaction::tests::computed_tags::computed_drop_keeps_placeholder_number"]
+
+[[control]]
+id = "computed-tags-clean-all-forms"
+guards = "The model's text a tag-rendering run wrote is cleaned by the contract's rules on every exposure."
+file = "crates/thalamus-runner-core/src/computed.rs"
+old = '''let exposed = tags::exposed_model_text(writer, &raw).into_owned();'''
+new = '''let exposed = { let _ = writer; raw }; // NON-VACUITY BREAK: the model's text is exposed uncleaned'''
+test_file = "crates/thalamus-runner-core/src/computed/tests.rs"
+runner = "cargo"
+package = "thalamus-runner-core"
+target = "--lib"
+select = "expected"
+expect_red = ["computed::tests::computed_cleaning_matches_standalone_exclusions"]
+
+[[control]]
+id = "computed-tags-overflow-refused"
+guards = "A checkpoint plus counted parts beyond a number's range is refused by name instead of saturating into repeated numbers."
+file = "crates/thalamus-runner-core/src/computed.rs"
+old = '''            .checked_add(counted)'''
+new = '''            .checked_add(0) /* NON-VACUITY BREAK: let the helper saturate */'''
+test_file = "crates/thalamus-runner-core/src/computed/tests.rs"
+runner = "cargo"
+package = "thalamus-runner-core"
+target = "--lib"
+select = "expected"
+expect_red = ["computed::tests::an_overflowing_checkpoint_is_refused_by_name_not_saturated"]
+
+[[control]]
+id = "computed-tags-step-boundary"
+guards = "A renumbering found while a step's tool calls run waits for the next step boundary; the head stays the numbering the model saw."
+file = "crates/thalamus-runner-core/src/computed.rs"
+old = '''if renumbered && !at_step_boundary {'''
+new = '''if false && renumbered && !at_step_boundary { // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-runner-core/src/computed/tests.rs"
+runner = "cargo"
+package = "thalamus-runner-core"
+target = "--lib"
+select = "expected"
+expect_red = ["computed::tests::a_renumbering_found_mid_step_waits_for_the_step_boundary"]
+
+[[control]]
+id = "computed-tags-tail-witness-digest"
+guards = "An append extends the numbering only while its last numbered part keeps the same content."
+file = "crates/thalamus-runner-core/src/computed.rs"
+old = '''.is_some_and(|part| part.id == *id && part.digest == *digest),'''
+new = '''.is_some_and(|part| part.id == *id), // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-runner-core/src/computed/tests.rs"
+runner = "cargo"
+package = "thalamus-runner-core"
+target = "--lib"
+select = "expected"
+expect_red = ["computed::tests::a_changed_tail_part_is_numbered_again_not_extended"]
+
+[[control]]
+id = "computed-tags-legacy-rows-refused"
+guards = "A session holding per-part tag rows from an earlier build is refused by name, never numbered again."
+file = "crates/thalamus-runner-core/src/tag_state.rs"
+old = '''if legacy_rows(conn, session)? {'''
+new = '''if false && legacy_rows(conn, session)? { // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-runner-core/src/tag_state/tests.rs"
+runner = "cargo"
+package = "thalamus-runner-core"
+target = "--lib"
+select = "expected"
+expect_red = ["tag_state::tests::a_session_with_per_part_rows_from_an_earlier_build_is_refused"]
+
+[[control]]
+id = "computed-tags-exposed-bound-persisted"
+guards = "A session's exposed tag bound is stored, so a restore can number above it."
+file = "crates/thalamus-runner-core/src/tag_state.rs"
+old = '''"UPDATE runner_tag_session SET high_water = ?2 WHERE session_id = ?1",'''
+new = '''"UPDATE runner_tag_session SET high_water = high_water WHERE session_id = ?1 AND ?2 IS NOT NULL", // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-runner-core/src/tag_state/tests.rs"
+runner = "cargo"
+package = "thalamus-runner-core"
+target = "--lib"
+select = "expected"
+expect_red = ["tag_state::tests::the_exposed_bound_only_rises_and_counts_the_rise_on_the_clock"]
+
+[[control]]
+id = "computed-tags-assistant-text-counted"
+guards = "The model's own text is numbered on every provider."
+file = "crates/thalamus-runner-core/src/compaction/plan.rs"
+old = '''let counted = tags::counts(classified.kind);'''
+new = '''let counted = tags::counts(classified.kind) && classified.kind != PartKind::AssistantText; // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-runner-core/src/compaction/tests_computed.rs"
+runner = "cargo"
+package = "thalamus-runner-core"
+target = "--lib"
+select = "expected"
+expect_red = ["compaction::tests::computed_tags::assistant_text_is_numbered_on_every_provider_and_cleaned_by_its_writer"]
+
+[[control]]
+id = "computed-tags-delivered-send-render-order"
+guards = "A send delivered with a tool result is numbered where the model reads it, inside the carrying tool result, not where it is stored."
+file = "crates/thalamus-harness-module/src/compaction/opencode.rs"
+old = '''let rendered_at = carried.unwrap_or(at);'''
+new = '''let rendered_at = { let _ = carried; at }; // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-module/src/compaction/opencode_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["compaction::opencode::tests::a_delivered_send_is_numbered_where_it_renders_not_where_it_is_stored"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "llm-runner-tags-only-on-tag-rendering-sessions"
+guards = "Only a session whose plan renders tags numbers its parts; another keeps a row per part and resolves nothing."
+edits = [
+  { file = "crates/thalamus-harness-module/src/runner/compaction.rs", old = "render_tags: session.render_tags", new = "render_tags: true || session.render_tags /* NON-VACUITY BREAK */" },
+  { file = "crates/thalamus-harness-module/src/runner/read.rs", old = "match (&compaction, session.render_tags) {", new = "match (&compaction, true) { // NON-VACUITY BREAK" },
+  { file = "crates/thalamus-harness-module/src/runner/read.rs", old = "if session.render_tags && numbering.borrow().is_none() {", new = "if numbering.borrow().is_none() { // NON-VACUITY BREAK" },
+]
+test_file = "crates/thalamus-harness-module/src/runner/tests_compaction.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::compaction_tests::tags_only_on_tag_rendering_sessions_without_a_compaction_provider"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "computed-tags-opencode-restore-bound"
+guards = "A restore of an older store numbers the session's next lineage above the restore's tag bound, not only above its own record."
+file = "crates/thalamus-harness-module/src/runner/compaction.rs"
+old = '''            .max(lost.tag_floor);
+        let exposed'''
+new = '''            .max(0); // NON-VACUITY BREAK: the restore's bound is ignored
+        let exposed'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_compaction.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::compaction_tests::sidecar_restore_renumbers_above_the_bound_and_advances_every_counter_and_epoch"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "gateway-tag-restore-sidecar"
+guards = "A restore of the gateway's store starts the conversation's next lineage at the sidecar's tag bound, so no number it shows was seen before."
+file = "crates/thalamus-module/src/cc_step_lane/turn.rs"
+old = '''        .restart(&runtime.reference, floors.tags)'''
+new = '''        .restart(&runtime.reference, 0u64.max(floors.tags.min(1))) // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-module/src/cc_step_lane/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["cc_step_lane::tests::sidecar_restore_renumbers_above_the_bound_and_skips_notices_and_lineages"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "gateway-runner-read-tags-from-frozen-admission"
+guards = "A read shows each message's numbers from its admission record in the current lineage."
+file = "crates/thalamus-module/src/runner_read/codec.rs"
+old = '''Some(record) => frozen_numbers(record)?,'''
+new = '''Some(_) => BTreeMap::<usize, u64>::new(), // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-module/src/runner_read/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["runner_read::tests::admission_tags_are_read_and_resolved_from_the_same_numbering"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "gateway-tag-text-numbered-on-every-provider"
+guards = "The model's text carrying provider state (citations, signature, phase, encrypted content) is numbered like any other."
+file = "crates/thalamus-module/src/async_compaction/admission.rs"
+old = '''Some("text") => text(block["text"].as_str().unwrap_or_default()),'''
+new = '''Some("text") if block.get("citations").is_some() => Content::Other(PartKind::EmptyText), // NON-VACUITY BREAK
+        Some("text") => text(block["text"].as_str().unwrap_or_default()),'''
+test_file = "crates/thalamus-module/src/async_compaction/admission.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["async_compaction::admission::tests::cited_assistant_text_is_numbered_like_plain_text"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "gateway-tag-writer-bit-recorded"
+guards = "Cleaning trusts only a tag-rendering admission record as the producing request's bit; a message without one is refused, never assumed."
+file = "crates/thalamus-module/src/async_compaction/admission.rs"
+old = '''Some(record) if record.fence.declaration_generation == RULES => {'''
+new = '''_ => { // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-module/src/async_compaction/admission.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["async_compaction::admission::tests::a_message_without_a_tag_rendering_record_has_no_assumed_writer"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "gateway-tag-drop-keeps-pairing"
+guards = "A dropped tool result keeps its block and tool_use_id; only its content becomes the placeholder."
+file = "crates/thalamus-module/src/async_compaction/model.rs"
+old = '''replace_content(&raw, &encoded).map(|edited| edited.get().to_owned())'''
+new = '''Ok(encoded.clone()) /* NON-VACUITY BREAK: the block is replaced by a string */'''
+test_file = "crates/thalamus-module/src/async_compaction/model.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+select = "expected"
+expect_red = ["async_compaction::model::provider_state_tests::a_dropped_tool_result_keeps_its_block_and_call_pairing"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "computed-tags-landing-renumber-moves-lineage"
+guards = "A send landing inside numbered history moves the session to a new lineage before the step renders, so no number the model saw changes on one lineage."
+file = "crates/thalamus-harness-module/src/runner/tool_result.rs"
+old = "if self.landing_renumbers(session_ref, &session, &pending)? {"
+new = "if false && self.landing_renumbers(session_ref, &session, &pending)? { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-module/src/runner/tests_tool_result.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::tool_result_sends::a_landing_that_renumbers_shown_parts_moves_the_session_to_a_new_lineage"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "computed-tags-failed-tool-result-counts"
+guards = "A failed tool call's result text is counted, rendered with its number and resolvable: OpenCode sends its error to the model as the call's result."
+file = "crates/thalamus-harness-module/src/compaction/opencode.rs"
+old = '''Some("tool") if part["state"]["status"] == "error" => {'''
+new = '''Some("tool") if false && part["state"]["status"] == "error" => { // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_tool_result.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::tool_result_sends::a_failed_tool_result_is_numbered_rendered_and_resolved"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "computed-tags-interrupted-call-result-is-its-output"
+guards = "An interrupted call whose metadata records the output it produced is sent to the model as that output, so that string is the result text the runner counts and edits."
+file = "crates/thalamus-harness-module/src/compaction/opencode.rs"
+old = '''if state["metadata"]["interrupted"] == true {'''
+new = '''if false && state["metadata"]["interrupted"] == true { // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-module/src/compaction/opencode_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["compaction::opencode::tests::a_failed_call_counts_by_the_text_opencode_sends_for_it"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "opencode-shim-failed-call-edits-its-result-text"
+guards = "A tag or append edit to a failed call changes the string OpenCode sends the model as its result: the interrupted output, else the error text."
+file = "opencode-plugin/thalamus/shim/view.mjs"
+old = '''} else if (change.field === "output" && current.state?.status === "error") {'''
+new = '''} else if (false && change.field === "output" && current.state?.status === "error") { // NON-VACUITY BREAK'''
+test_file = "opencode-plugin/thalamus/test/shim.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/shim.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["an output edit of a failed call changes the string OpenCode sends the model as its result"]
+
+[[control]]
+id = "computed-tags-idle-host-is-a-step-boundary"
+guards = "With no step running (an idle host), a renumbering applies at once on its new lineage; only a running step holds it until that step's boundary, so an idle session never refuses reads until its next turn."
+file = "crates/thalamus-harness-module/src/runner/compaction.rs"
+old = '''host::HostState::Idle | host::HostState::Ended => Self::NoneRunning,'''
+new = '''host::HostState::Ended => Self::NoneRunning, host::HostState::Idle => Self::MayBeRunning, // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_tool_result.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::tool_result_sends::a_revert_while_idle_is_read_at_once_with_new_numbers_on_a_new_lineage"]
 timeout_s = 600
 build_timeout_s = 1800

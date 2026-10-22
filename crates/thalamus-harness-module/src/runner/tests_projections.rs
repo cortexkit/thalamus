@@ -99,18 +99,34 @@ fn full_page(f: &Fixture, mode: ReadMode<'_>, limit: usize, cap: usize) -> Resul
                 .map(|i| (r.run_id.clone(), i as u64))
         })
         .collect();
-    let compaction = f.runner.compaction();
+    // The numbering over the whole lineage and each entry's writer, as the bounded
+    // reader must reproduce them.
+    let source = f.runner.compaction_source(&session_ref, &session).unwrap();
+    let tag_rendered: Vec<bool> = source
+        .messages(0)
+        .unwrap()
+        .iter()
+        .map(|(ordinal, _)| source.tag_rendered(*ordinal).unwrap())
+        .collect();
+    let numbering = f.runner.compaction().and_then(|compaction| {
+        compaction
+            .numbering(
+                &super::super::compaction::lineage_of(&session_ref, &session, source.as_ref()),
+                false,
+            )
+            .unwrap()
+    });
     let encode = |index: usize| -> String {
         let row = &rows[index];
         let message: Value = serde_json::from_str(row.raw.get()).unwrap();
-        let tags = match &compaction {
-            Some(compaction) => compaction
-                .part_tags(&session_ref, &session.lineage, &message)
-                .unwrap(),
-            None => (0..message["parts"].as_array().map_or(0, Vec::len))
-                .map(|i| cortexkit_role_llm_runner::tags::PartTag::untagged(i.to_string()))
-                .collect(),
-        };
+        let exposed = crate::compaction::opencode::exposed(&message, tag_rendered[index])
+            .map(|cleaned| RawValue::from_string(cleaned.to_string()).unwrap());
+        let tags = crate::compaction::service::Compaction::part_tags(
+            numbering.as_deref(),
+            tag_rendered[index],
+            &message,
+        )
+        .unwrap();
         serde_json::to_string(&Entry {
             ordinal: index as u64,
             mid: &row.id,
@@ -129,7 +145,7 @@ fn full_page(f: &Fixture, mode: ReadMode<'_>, limit: usize, cap: usize) -> Resul
                 is_final: finals.get(run_id) == Some(&(index as u64)),
             }),
             tags,
-            message: &row.raw,
+            message: exposed.as_deref().unwrap_or(&row.raw),
             digest: None,
             part_digests: None,
         })
@@ -1382,7 +1398,8 @@ async fn tool_result_landing_reads_only_carrier_and_new_entries() {
             },
         )
         .await
-        .unwrap();
+        .unwrap()
+        .expect("the landing kept the lineage");
     let visits = take_visits();
     assert_eq!(
         replay.edits,

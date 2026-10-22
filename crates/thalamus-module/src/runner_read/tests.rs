@@ -4,7 +4,6 @@ use cortexkit_role_llm_runner::content_digest::content_digest;
 use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
 use serde_json::value::RawValue;
 use thalamus_core::mid::cc_step_state::{Scope, SourceMessage, StepLedger};
-use thalamus_runner_core::{part_digest, NewPart, PartKind};
 
 struct Fixture {
     runner: RunnerRead,
@@ -65,7 +64,17 @@ impl Fixture {
                     ingest.raw().get().as_bytes().to_vec(),
                     raw.as_bytes().to_vec(),
                 );
-                actor.admit(source).map(|admission| admission.source)
+                let admitted = actor.admit(source)?.source;
+                // The gateway freezes each admitted message with its computed
+                // numbers before any read can expose it.
+                crate::async_compaction::admission::freeze(
+                    actor,
+                    &self.runner.tags,
+                    &session_ref("/project", "session", None),
+                    &admitted,
+                )
+                .unwrap();
+                Ok(admitted)
             })
             .unwrap()
     }
@@ -84,23 +93,6 @@ impl Fixture {
 
     fn page(&self, params: Value) -> Value {
         self.call(ops::SESSION_READ, params).unwrap()
-    }
-
-    fn tag(&self, mid: &str, part: u32, content: &str) -> Tag {
-        self.runner
-            .tags
-            .assign(
-                &session_ref("/project", "session", None),
-                &self.scope.lineage_id(),
-                NewPart {
-                    mid,
-                    part,
-                    kind: &PartKind::new(PartKind::TEXT).unwrap(),
-                    digest: &part_digest(content),
-                    content,
-                },
-            )
-            .unwrap()
     }
 }
 
@@ -295,6 +287,38 @@ fn pages_load_only_an_indexed_bounded_range_not_the_conversation() {
         }
         Ok(())
     }).unwrap();
+    // Each message's admission record, as the gateway freezes it: the first one
+    // frozen for real, the rest copied from it under their own ids and numbers.
+    fixture
+        .ledger
+        .with_actor(&fixture.scope, |actor| {
+            let first = actor.sources()?.remove(0);
+            crate::async_compaction::admission::freeze(
+                actor,
+                &fixture.runner.tags,
+                &session_ref("/project", "session", None),
+                &first,
+            )
+            .unwrap();
+            Ok(())
+        })
+        .unwrap();
+    fixture
+        .runner
+        .store
+        .with_conn_fenced(|conn| {
+            conn.execute(
+                "INSERT INTO cc_step_record (lineage_id, source_mid, request_id, record_json) \
+             SELECT s.lineage_id, s.mid, 'tags-' || s.ordinal, json_set(r.record_json, \
+               '$.fence.source_mid', s.mid, '$.fence.request_id', 'tags-' || s.ordinal, \
+               '$.answer.outcome.Applied[0].tags[0]', '§' || (s.ordinal + 1) || '§') \
+             FROM cc_step_source s JOIN cc_step_record r ON r.lineage_id = s.lineage_id \
+             AND r.source_mid = 'mid-0' WHERE s.lineage_id = ?1 AND s.ordinal > 0",
+                [fixture.scope.lineage_id()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
     for params in [json!({"limit":3}), json!({"from_ordinal":90_000,"limit":3})] {
         fixture
             .runner
@@ -451,7 +475,6 @@ fn raw_message_spelling_and_envelope_metadata_are_preserved() {
     let fixture = Fixture::new();
     let raw = r#"{ "role" : "assistant", "content" : [{"type":"thinking","thinking":"plan","signature":"sig\\u00a7"}, {"type":"text", "text":"\\u00e9 §999§"}, {"type":"tool_use","id":"call-1","name":"read","input":{"number":1.00}}] }"#;
     let source = fixture.admit_raw(raw);
-    fixture.tag(&source.mid, 1, "\\u00e9 §999§");
     let page = fixture.page(json!({}));
     let entry = &page["messages"][0];
     assert_eq!(entry["role"], "assistant");
@@ -477,7 +500,12 @@ fn raw_message_spelling_and_envelope_metadata_are_preserved() {
         .dispatch(&provider(), br#"{"method":"session.read"}"#)
         .unwrap();
     let parsed: RawPage = serde_json::from_slice(&wire).unwrap();
-    assert_eq!(parsed.messages[0].message.get(), raw);
+    // Only the model's text changes, cleaned of the tag it wrote itself; every other
+    // byte keeps its stored spelling.
+    assert_eq!(
+        parsed.messages[0].message.get(),
+        raw.replace(r#""\\u00e9 §999§""#, r#""\\u00e9""#)
+    );
     let head: read::HeadMeta =
         serde_json::from_value(fixture.call(ops::SESSION_HEAD, json!({})).unwrap()).unwrap();
     assert!(head.lineage_consistent());
@@ -503,7 +531,6 @@ fn raw_message_spelling_and_envelope_metadata_are_preserved() {
 fn tags_resolve_stored_content_unicode_ranges_and_only_current_admissions() {
     let fixture = Fixture::new();
     let source = fixture.admit("a😀éz §987§");
-    fixture.tag(&source.mid, 0, "a😀éz §987§");
     let page = fixture.page(json!({}));
     assert_eq!(
         page["messages"][0]["tags"],
@@ -551,7 +578,6 @@ fn tags_resolve_stored_content_unicode_ranges_and_only_current_admissions() {
             .code,
         errors::UNKNOWN_TAG
     );
-    fixture.tag("not-admitted", 0, "hidden");
     assert_eq!(
         fixture
             .call(ops::SESSION_RESOLVE, json!({"tag":"§2§"}))
@@ -562,36 +588,32 @@ fn tags_resolve_stored_content_unicode_ranges_and_only_current_admissions() {
 }
 
 fn admitted_by_async_gateway(fixture: &Fixture) -> SourceMessage {
-    let writer = thalamus_runner_core::TagLedger::from_shared(
-        fixture.runner.store.clone(),
-        crate::high_water::test_handle(&fixture.runner.store),
-    )
-    .unwrap();
     let raw = br#"{ "role":"user", "content":[{"type":"text","text":"stored \ud83d\ude00 text","cache_control":{"type":"ephemeral"}}], "extra":1e-7 }"#;
     let ingest = IngestMessage::from_raw(serde_json::from_slice(raw).unwrap()).unwrap();
     let source = SourceMessage::native(0, ingest.raw().get().as_bytes().to_vec(), raw.to_vec());
     fixture
         .ledger
         .with_actor(&fixture.scope, |actor| {
-            let admission = crate::async_compaction::admission::admit(
-                actor,
-                &writer,
-                &session_ref("/project", "session", None),
-                source.clone(),
-                17,
-            )
-            .unwrap();
+            let admission =
+                crate::async_compaction::admission::admit(actor, source.clone(), 17).unwrap();
             assert!(
                 actor.steps()?.is_empty(),
-                "admission tags exist before any frozen SubjectOutcome"
+                "admission stores no number before the frozen SubjectOutcome"
             );
+            crate::async_compaction::admission::freeze(
+                actor,
+                &fixture.runner.tags,
+                &session_ref("/project", "session", None),
+                &admission.source,
+            )
+            .unwrap();
             Ok(admission.source)
         })
         .unwrap()
 }
 
 #[test]
-fn admission_tags_are_read_and_resolved_from_the_same_ledger() {
+fn admission_tags_are_read_and_resolved_from_the_same_numbering() {
     let fixture = Fixture::new();
     let source = admitted_by_async_gateway(&fixture);
     let page = fixture.page(json!({}));
@@ -655,7 +677,6 @@ fn admission_notice_digest_matches_the_read_entry_message_only() {
 fn forks_refuse_old_lineage_and_never_read_unadmitted_parent_messages() {
     let mut fixture = Fixture::new();
     let retained = fixture.admit("retained");
-    fixture.tag(&retained.mid, 0, "retained");
     fixture.admit("removed");
     let old = fixture.scope.lineage_id();
     fixture.scope = fixture
@@ -680,7 +701,15 @@ fn forks_refuse_old_lineage_and_never_read_unadmitted_parent_messages() {
     fixture
         .ledger
         .with_actor(&fixture.scope, |actor| {
-            actor.admit(retained.clone()).map(|_| ())
+            actor.admit(retained.clone())?;
+            crate::async_compaction::admission::freeze(
+                actor,
+                &fixture.runner.tags,
+                &session_ref("/project", "session", None),
+                &retained,
+            )
+            .unwrap();
+            Ok(())
         })
         .unwrap();
     let child = fixture.page(json!({"from_ordinal":0}));
@@ -731,9 +760,17 @@ fn empty_sessions_identity_roots_and_subagents_are_separate() {
         .ledger
         .with_actor(&sub, |actor| {
             let raw = br#"{"role":"user","content":"subagent"}"#.to_vec();
-            actor
-                .admit(SourceMessage::native(0, raw.clone(), raw))
-                .map(|_| ())
+            let source = actor
+                .admit(SourceMessage::native(0, raw.clone(), raw))?
+                .source;
+            crate::async_compaction::admission::freeze(
+                actor,
+                &fixture.runner.tags,
+                &session_ref("/project", "session", Some("agent")),
+                &source,
+            )
+            .unwrap();
+            Ok(())
         })
         .unwrap();
     let sub_binding = binding("session/agent", provider().principal);
@@ -782,8 +819,7 @@ fn oversized_message_is_complete_or_refused_with_safe_frame_details() {
 async fn role_route_and_legacy_management_resolve_are_distinct() {
     let fixture = tokio::task::spawn_blocking(|| {
         let fixture = Fixture::new();
-        let source = fixture.admit("tag content");
-        fixture.tag(&source.mid, 0, "tag content");
+        fixture.admit("tag content");
         fixture
     })
     .await
@@ -1137,9 +1173,17 @@ fn symlinked_project_root_names_one_session_for_admission_and_provider_reads() {
     ledger
         .with_actor(&scope, |actor| {
             let raw = br#"{"role":"user","content":"through the link"}"#.to_vec();
-            actor
-                .admit(SourceMessage::native(0, raw.clone(), raw))
-                .map(|_| ())
+            let source = actor
+                .admit(SourceMessage::native(0, raw.clone(), raw))?
+                .source;
+            crate::async_compaction::admission::freeze(
+                actor,
+                &runner.tags,
+                &session_ref(&admitted_root, "linked-session", None),
+                &source,
+            )
+            .unwrap();
+            Ok(())
         })
         .unwrap();
 
@@ -1270,14 +1314,7 @@ fn plugin_native_reminder_is_read_byte_exact_after_restart_and_fork() {
     fixture
         .ledger
         .with_actor(&fork, |actor| {
-            crate::async_compaction::admission::admit(
-                actor,
-                &fixture.runner.tags,
-                &reference,
-                source.clone(),
-                0,
-            )
-            .unwrap();
+            crate::async_compaction::admission::admit(actor, source.clone(), 0).unwrap();
             crate::async_compaction::admission::freeze(
                 actor,
                 &fixture.runner.tags,
@@ -1302,8 +1339,9 @@ fn plugin_native_reminder_is_read_byte_exact_after_restart_and_fork() {
 const PNG: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8ioAAAAASUVORK5CYII=";
 
-/// Admit `raw` the way the gateway admits a turn's message: tags and the descriptor
-/// record are written in the admission's own transaction.
+/// Admit `raw` the way the gateway admits a turn's message: the descriptor record is
+/// written in the admission's own transaction, and the message is frozen with its
+/// computed numbers before any read can expose it.
 fn admit_through_gateway(fixture: &Fixture, raw: &str) -> SourceMessage {
     let ingest = IngestMessage::from_raw(serde_json::from_slice(raw.as_bytes()).unwrap()).unwrap();
     fixture
@@ -1314,15 +1352,17 @@ fn admit_through_gateway(fixture: &Fixture, raw: &str) -> SourceMessage {
                 ingest.raw().get().as_bytes().to_vec(),
                 raw.as_bytes().to_vec(),
             );
-            Ok(crate::async_compaction::admission::admit(
+            let admitted = crate::async_compaction::admission::admit(actor, source, 17)
+                .unwrap()
+                .source;
+            crate::async_compaction::admission::freeze(
                 actor,
                 &fixture.runner.tags,
                 &session_ref("/project", "session", None),
-                source,
-                17,
+                &admitted,
             )
-            .unwrap()
-            .source)
+            .unwrap();
+            Ok(admitted)
         })
         .unwrap()
 }
@@ -1388,8 +1428,7 @@ fn refs(value: &Value, out: &mut Vec<Value>) {
 #[test]
 fn media_values_are_accepted_or_refused_by_name_on_read_and_resolve() {
     let fixture = Fixture::new();
-    let source = fixture.admit("tag content");
-    fixture.tag(&source.mid, 0, "tag content");
+    fixture.admit("tag content");
     let default = fixture
         .runner
         .dispatch(
@@ -1467,9 +1506,24 @@ fn descriptors_pages_serve_stored_records_with_inline_digests() {
         &fixture,
         &json!({"role":"user","content":"plain"}).to_string(),
     );
+    admit_through_gateway(
+        &fixture,
+        &json!({"role":"assistant","content":[{"type":"text","text":"§9§ done"}]}).to_string(),
+    );
     let inline = all_pages(&fixture, None);
     let described = all_pages(&fixture, Some("descriptors"));
     assert_eq!(described.len(), inline.len());
+    // Both modes carry the same computed numbers: the user's text, the tool's result
+    // text, the plain prompt and the model's text count; the image, the thinking and
+    // the call do not.
+    let shown: Vec<String> = inline
+        .iter()
+        .flat_map(|m| m.tags.iter().filter_map(|t| t.tag.clone()))
+        .collect();
+    assert_eq!(shown, ["§1§", "§2§", "§3§", "§4§"]);
+    // The model's text is served cleaned of the notation it wrote in both modes.
+    assert_eq!(inline[4].message["content"][0]["text"], "done");
+    assert_eq!(described[4].message["content"][0]["text"], "done");
     for (old, new) in inline.iter().zip(&described) {
         assert_eq!((new.ordinal, &new.mid), (old.ordinal, &old.mid));
         assert_eq!(new.tags, old.tags);
@@ -1629,23 +1683,46 @@ fn an_over_frame_message_is_refused_inline_and_served_described() {
     assert_eq!(block["input"]["name"], "write");
 }
 
+/// The published descriptors vector resolves `§1§` to an image in a user message, which
+/// the tag contract does not count: such an image never carries a number, so that tag
+/// is unknown here. The descriptors answer is checked on the counted image case
+/// instead, a tool result holding only the vector's image: it resolves to the result
+/// as a descriptors read describes it, the image a nested `media_ref` with the
+/// vector's digest.
 #[test]
-fn descriptors_resolve_answers_the_published_vector() {
+fn descriptors_resolve_answers_a_counted_image_with_the_published_reference() {
     let file: Value = serde_json::from_str(
         cortexkit_role_llm_runner::vectors::file("read-descriptors.json").unwrap(),
     )
     .unwrap();
     let case = &file["cases"][0];
     assert_eq!(case["name"], "top-level image");
-    let fixture = Fixture::new();
-    let source = admit_through_gateway(&fixture, &case["inline"].to_string());
     let request = &file["resolve"]["request"];
+    let expected = &file["resolve"]["reply"]["content"];
+    let fixture = Fixture::new();
+    admit_through_gateway(&fixture, &case["inline"].to_string());
+    let refusal = fixture
+        .call(ops::SESSION_RESOLVE, request.clone())
+        .unwrap_err();
+    assert_eq!(refusal.code, errors::UNKNOWN_TAG, "a user image counted");
+    let image = &case["inline"]["content"][0];
+    let source = admit_through_gateway(
+        &fixture,
+        &json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1",
+            "content":[image]}]})
+        .to_string(),
+    );
     let reply = fixture.call(ops::SESSION_RESOLVE, request.clone()).unwrap();
-    let expected = &file["resolve"]["reply"];
-    assert_eq!(reply["tag"], expected["tag"]);
-    assert_eq!(reply["part"], expected["part"]);
-    assert_eq!(reply["content"], expected["content"]);
+    assert_eq!(reply["tag"], request["tag"]);
     assert_eq!(reply["mid"], source.mid);
+    assert_eq!(reply["part"], "0");
+    assert_eq!(reply["content"]["type"], "tool_result");
+    let nested = &reply["content"]["content"][0];
+    assert_eq!(nested["type"], "media_ref");
+    assert!(nested.get("part").is_none(), "nested media has no part key");
+    for key in ["kind", "mime", "byte_size", "sha256"] {
+        assert_eq!(nested[key], expected[key], "{key}");
+    }
     let inline = fixture
         .call(ops::SESSION_RESOLVE, json!({"tag": request["tag"]}))
         .unwrap();

@@ -4,8 +4,9 @@
 //! (the model reads them, and Magic Context addresses parts by them) and compaction
 //! notice sequence numbers (the event bus deduplicates on them, and the provider treats
 //! one at or below the highest it processed as a duplicate). Both are counted on a
-//! [`thalamus_high_water`] clock inside the transaction that hands them out:
-//! [`crate::TagLedger::assign`] and [`crate::compaction::Engine::record_notice`].
+//! [`thalamus_high_water`] clock inside the transaction that exposes or hands them out:
+//! [`crate::TagStore::expose`] counts the rise of a session's highest exposed tag
+//! number, and [`crate::compaction::Engine::record_notice`] each notice.
 //!
 //! When the open check finds the store rewound, the module passes [`repair`] to
 //! [`thalamus_high_water::Opening::finish`], which runs it inside the scrub's
@@ -26,9 +27,10 @@ use cortexkit_store::SqliteStore;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use thalamus_high_water::{Affected, Family, HighWater, Scrub, Unbounded};
 
-/// Tag numbers. A block bounds how far tags can jump after a crash followed by a
-/// restore, and tags cost tokens, so it stays at four digits. With no evidence of the
-/// loss, tags jump by a million: about a month of heavy use, still seven digits.
+/// Tag numbers, counted as each session's highest exposed number rises. The 1,024-number
+/// block bounds how far tags jump after a crash followed by a restore, and tags cost
+/// tokens, so that jump stays at four digits. Without evidence of the loss, tags jump
+/// by a million: about a month of heavy use, still seven digits.
 pub const TAGS: Family = Family {
     name: "runner_tags",
     block: 1_024,
@@ -164,16 +166,14 @@ pub fn repair(tx: &Transaction<'_>, scrub: &Scrub) -> rusqlite::Result<()> {
             sessions.insert(session);
         }
         // The views go: the model may have seen a newer one than the store remembers,
-        // and the new lineage starts from Setup's initial message. First-render tag
-        // choices go with them, as on a provider change, because the prefix is rebuilt.
-        // Restored notices and queued events are dropped rather than re-sent.
+        // and the new lineage starts from Setup's initial message. Restored notices and
+        // queued events are dropped rather than re-sent.
         for table in [
             "runner_compaction_notice",
             "runner_compaction_event",
             "runner_compaction_applied",
             "runner_compaction_pending",
             "runner_compaction_view",
-            "runner_compaction_decision",
         ] {
             tx.execute(&format!("DELETE FROM {table}"), [])?;
         }
@@ -196,12 +196,13 @@ pub fn repair(tx: &Transaction<'_>, scrub: &Scrub) -> rusqlite::Result<()> {
 /// floors, such as its lineage generation, from its own families.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LostSession {
-    /// The session id as the tag ledger and the compaction engine record it.
+    /// The session id as the tag store and the compaction engine record it.
     pub session: String,
     /// The generation of the open whose scrub repaired this session: the scrub that
     /// raised its counters past every number it could have handed out before the restore.
     pub generation: u64,
-    /// Every part ingested from now on is tagged above this.
+    /// Bounds every tag number the session may have exposed before the loss: its next
+    /// lineage numbers from a checkpoint at least this high.
     pub tag_floor: u64,
     /// Every notice published from now on carries a sequence number above this.
     pub notice_seq_floor: u64,

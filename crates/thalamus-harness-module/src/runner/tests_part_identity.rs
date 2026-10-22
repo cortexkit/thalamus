@@ -1,4 +1,4 @@
-//! Prefix choices and removal markers for signed reasoning follow retained native
+//! Number prefixes and removal markers for signed reasoning follow retained native
 //! part IDs across replacement.
 use super::compaction_tests::{hosted, Hosted};
 use super::*;
@@ -128,17 +128,17 @@ async fn computed_identity_survives_filtered_sibling_and_reopen() {
 }
 
 #[tokio::test]
-async fn crash_cut_preserves_the_retained_texts_first_render_choice() {
+async fn crash_cut_keeps_the_retained_texts_number_prefix() {
     let mut h = hosted();
     h.admit().await;
     assistant(&h, "msg_identity", siblings(false));
     let first = sent(h.step().await);
-    assert!(first
-        .iter()
-        .any(|e| matches!(e, Edit::Prepend { mid, part: 2, .. } if mid == "msg_identity")));
-    assert!(!first
-        .iter()
-        .any(|e| matches!(e, Edit::Prepend { mid, part: 1, .. } if mid == "msg_identity")));
+    // The model's text is numbered whether or not it carries provider state.
+    for part in [1, 2] {
+        assert!(first.iter().any(
+            |e| matches!(e, Edit::Prepend { mid, part: p, .. } if mid == "msg_identity" && *p == part)
+        ));
+    }
     forget_hosts(&h.f.host);
     h.restart();
     h.f.runner.recover().await.unwrap();
@@ -161,7 +161,7 @@ async fn crash_cut_preserves_the_retained_texts_first_render_choice() {
             .iter()
             .any(|e| matches!(e, Edit::Prepend { mid, part: 2, text, .. }
         if mid == "msg_identity" && text == &format!("{tag} "))),
-        "ordinary text inherited provider-text's false decision after cut: {after:?}"
+        "the retained ordinary text lost its number after the cut: {after:?}"
     );
 }
 
@@ -228,17 +228,14 @@ fn render_mode(h: &Hosted, enabled: bool) {
         .unwrap();
 }
 
-async fn edit_same_part(provider_state: bool) {
+/// A part rendered while tags were off, then changed in place: once tags render, it
+/// shows its number like any other part.
+#[tokio::test]
+async fn same_message_changed_content_is_numbered_once_tags_render() {
     let mut h = hosted();
     h.admit().await;
-    if !provider_state {
-        render_mode(&h, false);
-    }
-    let original = if provider_state {
-        json!({"id":"same-part","type":"text","text":"original bytes","metadata":{"anthropic":{"signature":"signature"}}})
-    } else {
-        json!({"id":"same-part","type":"text","text":"original bytes"})
-    };
+    render_mode(&h, false);
+    let original = json!({"id":"same-part","type":"text","text":"original bytes"});
     assistant(&h, "msg_edit", json!([original]));
     let first = sent(h.step().await);
     assert!(!first
@@ -254,14 +251,7 @@ async fn edit_same_part(provider_state: bool) {
             .find(|raw| raw.contains("msg_edit"))
             .unwrap();
         let mut value: Value = serde_json::from_str(row).unwrap();
-        if provider_state {
-            value["parts"][0]
-                .as_object_mut()
-                .unwrap()
-                .remove("metadata");
-        } else {
-            value["parts"][0]["text"] = json!("changed bytes");
-        }
+        value["parts"][0]["text"] = json!("changed bytes");
         *row = value.to_string();
     }
     h.read().await;
@@ -280,47 +270,11 @@ async fn edit_same_part(provider_state: bool) {
     let after = sent(h.step().await);
     assert!(
         prefixes(&after, "msg_edit", 0, tag),
-        "changed part inherited its previous false choice: {after:?}"
+        "the changed part is not numbered: {after:?}"
     );
     assert!(!after
         .iter()
         .any(|e| matches!(e, Edit::RemovePart {mid,part:0} if mid == "msg_edit")));
-}
-
-#[tokio::test]
-async fn same_message_changed_content_starts_a_fresh_render_choice() {
-    edit_same_part(false).await;
-}
-
-#[tokio::test]
-async fn same_message_changed_provider_state_starts_a_fresh_render_choice() {
-    edit_same_part(true).await;
-}
-
-#[tokio::test]
-async fn crash_cut_preserves_a_retained_texts_omitted_prefix() {
-    let mut h = hosted();
-    h.admit().await;
-    render_mode(&h, false);
-    assistant(&h, "msg_identity", siblings(false));
-    let first = sent(h.step().await);
-    assert!(!first
-        .iter()
-        .any(|e| matches!(e, Edit::Prepend { mid, part: 2, .. } if mid == "msg_identity")));
-    render_mode(&h, true);
-    forget_hosts(&h.f.host);
-    h.restart();
-    h.f.runner.recover().await.unwrap();
-    h.restart();
-    let view = h.summary_view(3, 1, false).await;
-    assert_eq!(h.deliver(&view).await, 1);
-    let after = sent(h.step().await);
-    assert!(
-        !after
-            .iter()
-            .any(|e| matches!(e, Edit::Prepend { mid, part: 2, .. } if mid == "msg_identity")),
-        "retained false choice was erased: {after:?}"
-    );
 }
 
 #[tokio::test]
@@ -358,29 +312,60 @@ async fn a_failed_identity_transfer_rolls_back_the_replacement_history() {
     );
 }
 
+/// A view of the whole current lineage that changes nothing: its plan has no edit, so
+/// it gives no reason to strip anything itself.
+async fn keep_view(h: &Hosted, version: u64) -> crate::compaction::contract::view::CompactionView {
+    use crate::compaction::contract::{
+        lineage::MessageRef,
+        view::{CompactionView, ViewRange},
+    };
+    let page = h.read().await;
+    let messages = page["messages"].as_array().unwrap();
+    let last = messages.len() as u64 - 1;
+    CompactionView::new(
+        h.session_ref(),
+        version,
+        page["lineage_id"].as_str().unwrap(),
+        MessageRef {
+            ordinal: last,
+            mid: messages[last as usize]["mid"].as_str().unwrap().into(),
+        },
+        vec![ViewRange::keep(0, last + 1)],
+    )
+}
+
+/// Signed reasoning an applied view stripped stays stripped after a crash cut moves
+/// the session to a new lineage, even under a later view that changes nothing before
+/// it. The provider already saw that block removed after history that had changed
+/// before it; sending it back would show it a signature over a prefix it was not made
+/// for. Only the strip record carried across the cut keeps it removed: nothing in the
+/// later view derives it again.
 #[tokio::test]
-async fn crash_cut_without_native_ids_preserves_a_retained_omitted_prefix() {
+async fn a_retained_signed_strip_survives_a_crash_cut_under_the_next_view() {
     let mut h = hosted();
     h.admit().await;
-    render_mode(&h, false);
-    let mut parts = siblings(false);
-    for part in parts.as_array_mut().unwrap() {
-        part.as_object_mut().unwrap().remove("id");
-    }
-    assistant(&h, "msg_identity", parts);
-    sent(h.step().await);
-    render_mode(&h, true);
+    assistant(&h, "msg_identity", siblings(true));
+    h.f.host.answer(&h.f.host.only(), "turn settled", None);
+    let view = h.summary_view(2, 1, false).await;
+    assert_eq!(h.deliver(&view).await, 1);
+    let first = sent(h.step().await);
+    assert!(
+        first
+            .iter()
+            .any(|e| matches!(e, Edit::RemovePart { mid, part: 1 } if mid == "msg_identity")),
+        "signed reasoning was not stripped: {first:?}"
+    );
     forget_hosts(&h.f.host);
     h.restart();
     h.f.runner.recover().await.unwrap();
     h.restart();
-    let view = h.summary_view(3, 1, false).await;
+    let view = keep_view(&h, 3).await;
     assert_eq!(h.deliver(&view).await, 1);
     let after = sent(h.step().await);
     assert!(
-        !after
+        after
             .iter()
-            .any(|e| matches!(e, Edit::Prepend {mid,part:2,..} if mid == "msg_identity")),
-        "an exact retained part lost its omitted-prefix choice: {after:?}"
+            .any(|e| matches!(e, Edit::RemovePart { mid, part: 1 } if mid == "msg_identity")),
+        "the retained signed reasoning came back under the next view: {after:?}"
     );
 }

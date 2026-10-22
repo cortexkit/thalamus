@@ -9,9 +9,11 @@ use super::{
     store::{Step, MIGRATIONS, NAMESPACE},
     *,
 };
-use crate::{NewPart, PartKind, TagLedger};
+use crate::computed::{self, AnchorSource, Basis, Content, Counted, Numbering, PartRef};
 use cortexkit_role_compaction_provider::lineage::MessageRef;
+use cortexkit_role_llm_runner::tags::PartKind;
 use cortexkit_store::{Isolation, SqliteStore, StorageBackend, StorageDescriptor};
+use plan::TagRender;
 use serde_json::json;
 use std::{
     cell::Cell,
@@ -21,7 +23,7 @@ use std::{
 };
 
 pub(super) const SESSION: &str = "357f07b24fd03982c83220c3c73f52fd";
-pub(super) fn open(dir: &std::path::Path) -> Arc<SqliteStore> {
+pub(crate) fn open(dir: &std::path::Path) -> Arc<SqliteStore> {
     Arc::new(
         cortexkit_store::open_sqlite(&StorageDescriptor {
             module_id: "runner-async-tests".into(),
@@ -34,7 +36,7 @@ pub(super) fn open(dir: &std::path::Path) -> Arc<SqliteStore> {
         .unwrap(),
     )
 }
-pub(super) fn scratch() -> tempfile::TempDir {
+pub(crate) fn scratch() -> tempfile::TempDir {
     tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap()
 }
 pub(super) fn transcript() -> Vec<Transcript> {
@@ -44,6 +46,7 @@ pub(super) fn transcript() -> Vec<Transcript> {
             mid: format!("m{n}"),
             role: "user".into(),
             completed_turn: true,
+            tag_rendered: false,
             parts: vec![Part {
                 key: format!("p{n}"),
                 bytes: format!("text{n}"),
@@ -75,13 +78,11 @@ impl Harness for Host {
     fn is_signed_reasoning(&self, part: &Part) -> bool {
         part.bytes == "signed"
     }
-    fn is_text(&self, part: &Part) -> bool {
-        part.bytes.starts_with("text")
-    }
-    fn requires_tag(&self, _: &Part) -> bool {
-        // These plan-validation fixtures deliberately omit ledger admission. The
-        // readiness tests use a strict harness with the production default.
-        false
+    /// Parts whose bytes start with `text` are text (the model's in an assistant
+    /// entry), `image` is an image-only tool result, `signed` is signed reasoning and
+    /// anything else a user attachment.
+    fn content(&self, entry: &Transcript, part: &Part) -> Content {
+        host_content(entry, part)
     }
     fn tool_pair_split(&self, _: &[Transcript], _: &Plan) -> bool {
         self.split
@@ -90,9 +91,67 @@ impl Harness for Host {
         self.role_order
     }
 }
+/// The test hosts' classification, shared with the numbering stream they build.
+pub(super) fn host_content(entry: &Transcript, part: &Part) -> Content {
+    let bytes = part.bytes.clone();
+    if bytes.starts_with("text") {
+        if entry.role == "assistant" {
+            Content::AssistantText(bytes)
+        } else if entry.role == "tool" {
+            Content::ToolResultText(bytes)
+        } else {
+            Content::UserText(bytes)
+        }
+    } else if bytes == "image" {
+        Content::ToolResultImageOnly
+    } else if bytes == "signed" {
+        Content::Other(PartKind::Reasoning)
+    } else {
+        Content::Other(PartKind::UserAttachment)
+    }
+}
+
+/// The numbering stream of `transcript` as the test hosts classify it, rendered in
+/// storage order.
+pub(super) fn stream(transcript: &[Transcript]) -> Vec<Counted> {
+    let mut at = 0;
+    let mut stream = Vec::new();
+    for entry in transcript {
+        for part in &entry.parts {
+            let classified = computed::classify(
+                host_content(entry, part),
+                computed::writer(entry.tag_rendered),
+            );
+            stream.push(Counted {
+                id: PartRef::new(&entry.mid, &part.key),
+                digest: crate::part_digest(&part.bytes),
+                kind: classified.kind,
+                rendered_at: at,
+            });
+            at += 1;
+        }
+    }
+    stream
+}
+
+/// `transcript` numbered from `checkpoint` on lineage `lineage`.
+pub(super) fn numbering(transcript: &[Transcript], lineage: &str, checkpoint: u64) -> Numbering {
+    Numbering::compute(
+        Basis::new(
+            SESSION,
+            lineage,
+            AnchorSource::Stored {
+                checkpoint,
+                cut: None,
+            },
+        ),
+        &stream(transcript),
+    )
+    .unwrap()
+}
+
 pub(super) fn step(
     engine: &Engine,
-    ledger: &TagLedger,
     transcript: &[Transcript],
     host: &Host,
     policy: SignedPolicy,
@@ -101,12 +160,28 @@ pub(super) fn step(
         .step(Step {
             lineage: "lineage",
             transcript,
-            ledger,
-            render_tags: true,
+            tags: TagRender::Off,
             provider: "test",
-            render_assistant_text_tags: false,
             harness: host,
             signed_policy: policy,
+            revert_below: 2,
+        })
+        .unwrap()
+}
+/// One boundary that renders `numbering` on lineage `lineage`.
+pub(super) fn tagged(
+    engine: &Engine,
+    transcript: &[Transcript],
+    numbering: &Numbering,
+) -> Boundary {
+    engine
+        .step(Step {
+            lineage: "lineage",
+            transcript,
+            tags: TagRender::Render(numbering),
+            provider: "test",
+            harness: &Host::default(),
+            signed_policy: SignedPolicy::StripCompletedOrDefer,
             revert_below: 2,
         })
         .unwrap()
@@ -158,22 +233,10 @@ fn notice_floor_survives_reopen_and_never_reuses_pre_restore_message_ids() {
 fn state_loss_resets_view_without_false_revert_and_reserves_tag_floor() {
     let dir = scratch();
     let db = open(dir.path());
-    let ledger = crate::test_support::ledger(db.clone()).unwrap();
+    let tags = crate::test_support::tag_store(db.clone()).unwrap();
     let engine = crate::test_support::engine(db.clone(), SESSION).unwrap();
-    let kind = PartKind::new(PartKind::TEXT).unwrap();
-    let tag = ledger
-        .assign(
-            SESSION,
-            "lineage",
-            NewPart {
-                mid: "old",
-                part: 0,
-                kind: &kind,
-                digest: "old-digest",
-                content: "old",
-            },
-        )
-        .unwrap();
+    let before = numbering(&transcript(), "lineage", 0);
+    tags.expose(SESSION, before.highest()).unwrap();
     let v = kept(1);
     engine
         .intake(&ViewReady::for_view(&v), &v, "lineage", &transcript(), 2)
@@ -181,14 +244,13 @@ fn state_loss_resets_view_without_false_revert_and_reserves_tag_floor() {
     assert!(matches!(
         step(
             &engine,
-            &ledger,
             &transcript(),
             &Host::default(),
             SignedPolicy::Refuse
         ),
         Boundary::View { version: 1, .. }
     ));
-    ledger.reset_after_state_loss(SESSION, 1000).unwrap();
+    tags.restart(SESSION, 1000).unwrap();
     engine.reset_after_state_loss().unwrap();
     let late = kept(2);
     assert_eq!(
@@ -203,28 +265,19 @@ fn state_loss_resets_view_without_false_revert_and_reserves_tag_floor() {
             .unwrap(),
         ViewDisposition::Discard
     );
-    assert!(ledger.resolve(SESSION, tag, None).is_err());
-    let next = ledger
-        .assign(
-            SESSION,
-            "recovered",
-            NewPart {
-                mid: "new",
-                part: 0,
-                kind: &kind,
-                digest: "new-digest",
-                content: "new",
-            },
-        )
-        .unwrap();
-    assert_eq!(next.number(), 1001);
+    // The recovered lineage numbers its parts above the bound, so no number the model
+    // saw before the loss names a part again.
+    let AnchorSource::Stored { checkpoint, cut } = tags.anchor(SESSION).unwrap();
+    assert_eq!((checkpoint, cut), (1000, None));
+    let recovered = numbering(&transcript(), "recovered", checkpoint);
+    assert!(recovered.resolve(1).is_err());
+    assert_eq!(recovered.number_of("m0", "p0"), Some(1001));
+    tags.expose(SESSION, recovered.highest()).unwrap();
     let input = Step {
         lineage: "recovered",
         transcript: &transcript(),
-        ledger: &ledger,
-        render_tags: false,
+        tags: TagRender::Off,
         provider: "test",
-        render_assistant_text_tags: false,
         harness: &Host::default(),
         signed_policy: SignedPolicy::Refuse,
         revert_below: 0,
@@ -246,7 +299,7 @@ fn state_loss_resets_view_without_false_revert_and_reserves_tag_floor() {
     assert!(notice.applied_view_version.is_none());
     assert!(notice.events.is_empty());
     drop(engine);
-    assert_eq!(ledger.high_water(SESSION).unwrap(), 1001);
+    assert_eq!(tags.exposed(SESSION).unwrap(), 1003);
     let engine = crate::test_support::engine(db, SESSION).unwrap();
     assert!(engine
         .unpublished()
@@ -260,7 +313,6 @@ fn prefix_mismatch_is_discarded_before_persistence() {
     let dir = scratch();
     let db = open(dir.path());
     let engine = crate::test_support::engine(db.clone(), SESSION).unwrap();
-    let ledger = crate::test_support::ledger(db).unwrap();
     let view = kept(1);
     let mut messages = transcript();
     messages.pop();
@@ -273,7 +325,6 @@ fn prefix_mismatch_is_discarded_before_persistence() {
     assert_eq!(
         step(
             &engine,
-            &ledger,
             &messages,
             &Host::default(),
             SignedPolicy::StripCompletedOrDefer
@@ -305,7 +356,6 @@ fn prefix_mismatch_is_discarded_before_persistence() {
 fn wal_before_render_and_reopen_repeats_acknowledgement() {
     let dir = scratch();
     let db = open(dir.path());
-    let ledger = crate::test_support::ledger(db.clone()).unwrap();
     let engine = crate::test_support::engine(db.clone(), SESSION).unwrap();
     let view = kept(1);
     engine
@@ -324,7 +374,6 @@ fn wal_before_render_and_reopen_repeats_acknowledgement() {
     );
     let first = step(
         &engine,
-        &ledger,
         &transcript(),
         &Host::default(),
         SignedPolicy::StripCompletedOrDefer,
@@ -350,15 +399,12 @@ fn wal_before_render_and_reopen_repeats_acknowledgement() {
         "render escaped before its durable acknowledgement"
     );
     drop(engine);
-    drop(ledger);
     drop(db);
     let db = open(dir.path());
-    let ledger = crate::test_support::ledger(db.clone()).unwrap();
     let engine = crate::test_support::engine(db, SESSION).unwrap();
     assert_eq!(
         step(
             &engine,
-            &ledger,
             &transcript(),
             &Host::default(),
             SignedPolicy::StripCompletedOrDefer
@@ -378,7 +424,6 @@ fn wal_before_render_and_reopen_repeats_acknowledgement() {
 fn failed_persistence_never_returns_a_renderable_plan() {
     let dir = scratch();
     let db = open(dir.path());
-    let ledger = crate::test_support::ledger(db.clone()).unwrap();
     let engine = crate::test_support::engine(db.clone(), SESSION).unwrap();
     let view = kept(1);
     engine
@@ -395,10 +440,8 @@ fn failed_persistence_never_returns_a_renderable_plan() {
         .step(Step {
             lineage: "lineage",
             transcript: &transcript(),
-            ledger: &ledger,
-            render_tags: false,
+            tags: TagRender::Off,
             provider: "test",
-            render_assistant_text_tags: false,
             harness: &Host::default(),
             signed_policy: SignedPolicy::StripCompletedOrDefer,
             revert_below: 2
@@ -410,7 +453,6 @@ fn failed_persistence_never_returns_a_renderable_plan() {
 fn discarded_applied_view_falls_back_to_initial_until_a_newer_view() {
     let dir = scratch();
     let db = open(dir.path());
-    let ledger = crate::test_support::ledger(db.clone()).unwrap();
     let engine = crate::test_support::engine(db, SESSION).unwrap();
     let view = kept(3);
     engine
@@ -424,7 +466,6 @@ fn discarded_applied_view_falls_back_to_initial_until_a_newer_view() {
         .unwrap();
     step(
         &engine,
-        &ledger,
         &transcript(),
         &Host::default(),
         SignedPolicy::StripCompletedOrDefer,
@@ -433,7 +474,6 @@ fn discarded_applied_view_falls_back_to_initial_until_a_newer_view() {
     assert_eq!(
         step(
             &engine,
-            &ledger,
             truncated,
             &Host::default(),
             SignedPolicy::StripCompletedOrDefer
@@ -464,24 +504,9 @@ fn discarded_applied_view_falls_back_to_initial_until_a_newer_view() {
 fn replacement_bytes_are_final_and_only_kept_text_gets_tags() {
     let dir = scratch();
     let db = open(dir.path());
-    let ledger = crate::test_support::ledger(db.clone()).unwrap();
     let engine = crate::test_support::engine(db, SESSION).unwrap();
     let transcript = transcript();
-    for entry in &transcript {
-        ledger
-            .assign(
-                SESSION,
-                "lineage",
-                NewPart {
-                    mid: &entry.mid,
-                    part: 0,
-                    kind: &PartKind::new("text").unwrap(),
-                    digest: &crate::part_digest(&entry.parts[0].bytes),
-                    content: &entry.parts[0].bytes,
-                },
-            )
-            .unwrap();
-    }
+    let numbers = numbering(&transcript, "lineage", 0);
     let bytes = "[ {\"text\": \"unaltered\"} ]";
     let part_bytes = "{ \"type\":\"tool\", \"state\":{\"output\":\"short\"} }";
     let view = view(
@@ -500,13 +525,7 @@ fn replacement_bytes_are_final_and_only_kept_text_gets_tags() {
             2,
         )
         .unwrap();
-    let Boundary::View { plan, .. } = step(
-        &engine,
-        &ledger,
-        &transcript,
-        &Host::default(),
-        SignedPolicy::StripCompletedOrDefer,
-    ) else {
+    let Boundary::View { plan, .. } = tagged(&engine, &transcript, &numbers) else {
         panic!()
     };
     assert_eq!(
@@ -535,7 +554,6 @@ fn replacement_bytes_are_final_and_only_kept_text_gets_tags() {
 fn drop_unknown_part_tool_pair_and_role_order_are_distinct() {
     let dir = scratch();
     let db = open(dir.path());
-    let ledger = crate::test_support::ledger(db.clone()).unwrap();
     let engine = crate::test_support::engine(db, SESSION).unwrap();
     let bad = view(
         1,
@@ -582,7 +600,6 @@ fn drop_unknown_part_tool_pair_and_role_order_are_distinct() {
         assert_eq!(
             step(
                 &engine,
-                &ledger,
                 &transcript(),
                 &host,
                 SignedPolicy::StripCompletedOrDefer
@@ -607,7 +624,6 @@ fn drop_unknown_part_tool_pair_and_role_order_are_distinct() {
         .unwrap();
     let Boundary::View { plan, .. } = step(
         &engine,
-        &ledger,
         &transcript(),
         &Host::default(),
         SignedPolicy::StripCompletedOrDefer,
@@ -644,7 +660,6 @@ fn signed_reasoning_strips_completed_defers_live_and_can_refuse() {
     ] {
         let dir = scratch();
         let db = open(dir.path());
-        let ledger = crate::test_support::ledger(db.clone()).unwrap();
         let engine = crate::test_support::engine(db, SESSION).unwrap();
         let mut transcript = transcript();
         transcript[2].parts[0].bytes = "signed".into();
@@ -656,7 +671,7 @@ fn signed_reasoning_strips_completed_defers_live_and_can_refuse() {
         engine
             .intake(&ViewReady::for_view(&v), &v, "lineage", &transcript, 2)
             .unwrap();
-        let result = step(&engine, &ledger, &transcript, &Host::default(), policy);
+        let result = step(&engine, &transcript, &Host::default(), policy);
         assert!(notice(&engine).events.iter().any(|e| e.token() == expected));
         if completed && policy != SignedPolicy::Refuse {
             let Boundary::View { plan, .. } = result else {
@@ -672,7 +687,7 @@ fn signed_reasoning_strips_completed_defers_live_and_can_refuse() {
         if !completed {
             transcript[2].completed_turn = true;
             assert!(matches!(
-                step(&engine, &ledger, &transcript, &Host::default(), policy),
+                step(&engine, &transcript, &Host::default(), policy),
                 Boundary::View { version: 1, .. }
             ));
         }
@@ -683,7 +698,6 @@ fn signed_reasoning_strips_completed_defers_live_and_can_refuse() {
 fn server_binding_keeps_completed_signed_bytes_across_reopen() {
     let dir = scratch();
     let db = open(dir.path());
-    let ledger = crate::test_support::ledger(db.clone()).unwrap();
     let engine = crate::test_support::engine(db.clone(), SESSION).unwrap();
     let mut transcript = transcript();
     transcript[2].parts[0].bytes = "signed".into();
@@ -695,7 +709,7 @@ fn server_binding_keeps_completed_signed_bytes_across_reopen() {
         .intake(&ViewReady::for_view(&v), &v, "lineage", &transcript, 2)
         .unwrap();
     let policy = SignedPolicy::KeepCompletedDeferCurrent { at_ceiling: false };
-    let first = step(&engine, &ledger, &transcript, &Host::default(), policy);
+    let first = step(&engine, &transcript, &Host::default(), policy);
     let Boundary::View { plan, .. } = &first else {
         panic!("completed signed reasoning must not block the view")
     };
@@ -710,10 +724,7 @@ fn server_binding_keeps_completed_signed_bytes_across_reopen() {
         .any(|e| e.token().contains("strip_signed_reasoning")));
     drop(engine);
     let engine = crate::test_support::engine(db, SESSION).unwrap();
-    assert_eq!(
-        step(&engine, &ledger, &transcript, &Host::default(), policy),
-        first
-    );
+    assert_eq!(step(&engine, &transcript, &Host::default(), policy), first);
     assert_eq!(transcript[2].parts[0].bytes, "signed");
 }
 
@@ -721,7 +732,6 @@ fn server_binding_keeps_completed_signed_bytes_across_reopen() {
 fn server_binding_defers_current_signed_loop_until_user_boundary() {
     let dir = scratch();
     let db = open(dir.path());
-    let ledger = crate::test_support::ledger(db.clone()).unwrap();
     let engine = crate::test_support::engine(db, SESSION).unwrap();
     let mut transcript = transcript();
     transcript[2].parts[0].bytes = "signed".into();
@@ -735,7 +745,7 @@ fn server_binding_defers_current_signed_loop_until_user_boundary() {
         .unwrap();
     let policy = SignedPolicy::KeepCompletedDeferCurrent { at_ceiling: false };
     assert_eq!(
-        step(&engine, &ledger, &transcript, &Host::default(), policy),
+        step(&engine, &transcript, &Host::default(), policy),
         Boundary::Initial
     );
     assert!(notice(&engine)
@@ -745,7 +755,7 @@ fn server_binding_defers_current_signed_loop_until_user_boundary() {
     transcript[2].completed_turn = true;
     let Boundary::View {
         version: 1, plan, ..
-    } = step(&engine, &ledger, &transcript, &Host::default(), policy)
+    } = step(&engine, &transcript, &Host::default(), policy)
     else {
         panic!("user boundary must release the deferred view")
     };
@@ -756,7 +766,6 @@ fn server_binding_defers_current_signed_loop_until_user_boundary() {
 fn server_binding_ceiling_overrides_current_signed_loop_deferral() {
     let dir = scratch();
     let db = open(dir.path());
-    let ledger = crate::test_support::ledger(db.clone()).unwrap();
     let engine = crate::test_support::engine(db, SESSION).unwrap();
     let mut transcript = transcript();
     transcript[2].parts[0].bytes = "signed".into();
@@ -771,7 +780,6 @@ fn server_binding_ceiling_overrides_current_signed_loop_deferral() {
     assert_eq!(
         step(
             &engine,
-            &ledger,
             &transcript,
             &Host::default(),
             SignedPolicy::KeepCompletedDeferCurrent { at_ceiling: false }
@@ -782,7 +790,6 @@ fn server_binding_ceiling_overrides_current_signed_loop_deferral() {
         version: 1, plan, ..
     } = step(
         &engine,
-        &ledger,
         &transcript,
         &Host::default(),
         SignedPolicy::KeepCompletedDeferCurrent { at_ceiling: true },
@@ -801,7 +808,6 @@ fn server_binding_ceiling_overrides_current_signed_loop_deferral() {
 fn durable_events_split_without_loss_and_marker_outcomes_follow_the_cut() {
     let dir = scratch();
     let db = open(dir.path());
-    let ledger = crate::test_support::ledger(db.clone()).unwrap();
     let engine = crate::test_support::engine(db, SESSION).unwrap();
     for n in 0..40 {
         engine
@@ -834,7 +840,6 @@ fn durable_events_split_without_loss_and_marker_outcomes_follow_the_cut() {
     assert!(matches!(
         step(
             &engine,
-            &ledger,
             &transcript(),
             &Host::default(),
             SignedPolicy::StripCompletedOrDefer
@@ -860,7 +865,6 @@ fn durable_events_split_without_loss_and_marker_outcomes_follow_the_cut() {
     assert!(matches!(
         step(
             &engine,
-            &ledger,
             &transcript(),
             &Host::default(),
             SignedPolicy::StripCompletedOrDefer
@@ -1026,74 +1030,12 @@ fn ceiling_waits_uses_absolute_deadline_and_chooses_terminal_causes() {
     assert!(Machine::new(SESSION, Some(CeilingPolicy::new(0.9, 300_001)), None).is_err());
 }
 
-#[test]
-fn an_applied_view_tags_new_tail_parts_without_changing_its_version() {
-    let dir = scratch();
-    let db = open(dir.path());
-    let ledger = crate::test_support::ledger(db.clone()).unwrap();
-    let engine = crate::test_support::engine(db, SESSION).unwrap();
-    let v = kept(1);
-    let mut transcript = transcript();
-    engine
-        .intake(&ViewReady::for_view(&v), &v, "lineage", &transcript, 2)
-        .unwrap();
-    step(
-        &engine,
-        &ledger,
-        &transcript,
-        &Host::default(),
-        SignedPolicy::StripCompletedOrDefer,
-    );
-    transcript.push(Transcript {
-        ordinal: 3,
-        mid: "m3".into(),
-        role: "user".into(),
-        parts: vec![Part {
-            key: "p3".into(),
-            bytes: "text3".into(),
-        }],
-        completed_turn: false,
-    });
-    ledger
-        .assign(
-            SESSION,
-            "lineage",
-            NewPart {
-                mid: "m3",
-                part: 0,
-                kind: &PartKind::new("text").unwrap(),
-                digest: &crate::part_digest("text3"),
-                content: "text3",
-            },
-        )
-        .unwrap();
-    let Boundary::View { version, plan, .. } = step(
-        &engine,
-        &ledger,
-        &transcript,
-        &Host::default(),
-        SignedPolicy::StripCompletedOrDefer,
-    ) else {
-        panic!()
-    };
-    assert_eq!(version, 1);
-    assert_eq!(
-        plan.edits,
-        vec![Edit::PrependTag {
-            mid: "m3".into(),
-            part: "p3".into(),
-            text: "§1§ ".into()
-        }]
-    );
-}
-
 pub(super) fn replay_plan(
     view: &CompactionView,
     rows: &[contract::view::TranscriptMessage],
 ) -> Vec<serde_json::Value> {
     let dir = scratch();
     let db = open(dir.path());
-    let ledger = crate::test_support::ledger(db.clone()).unwrap();
     let engine = crate::test_support::engine(db, SESSION).unwrap();
     let transcript: Vec<_> = rows
         .iter()
@@ -1111,6 +1053,7 @@ pub(super) fn replay_plan(
                 })
                 .collect(),
             completed_turn: true,
+            tag_rendered: false,
         })
         .collect();
     assert_eq!(
@@ -1129,10 +1072,8 @@ pub(super) fn replay_plan(
         .step(Step {
             lineage: &view.lineage_id,
             transcript: &transcript,
-            ledger: &ledger,
-            render_tags: false,
+            tags: TagRender::Off,
             provider: "test",
-            render_assistant_text_tags: false,
             harness: &Host::default(),
             signed_policy: SignedPolicy::Refuse,
             revert_below: 0,
@@ -1192,111 +1133,6 @@ pub(super) fn replay_plan(
             .map(|m| m.message.clone()),
     );
     out
-}
-
-#[test]
-fn assistant_tags_are_provider_specific_and_frozen_at_first_render() {
-    let dir = scratch();
-    let db = open(dir.path());
-    let ledger = crate::test_support::ledger(db.clone()).unwrap();
-    let engine = crate::test_support::engine(db.clone(), SESSION).unwrap();
-    let mut transcript = transcript();
-    transcript[1].role = "assistant".into();
-    transcript[1].parts.extend([
-        Part {
-            key: "thinking".into(),
-            bytes: "thinking".into(),
-        },
-        Part {
-            key: "args".into(),
-            bytes: "{\"prompt\":\"arguments\"}".into(),
-        },
-    ]);
-    for entry in &transcript {
-        for (index, part) in entry.parts.iter().enumerate() {
-            ledger
-                .assign(
-                    SESSION,
-                    "lineage",
-                    NewPart {
-                        mid: &entry.mid,
-                        part: index as u32,
-                        kind: &PartKind::new("text").unwrap(),
-                        digest: &crate::part_digest(&part.bytes),
-                        content: &part.bytes,
-                    },
-                )
-                .unwrap();
-        }
-    }
-    let v = kept(1);
-    engine
-        .intake(&ViewReady::for_view(&v), &v, "lineage", &transcript, 2)
-        .unwrap();
-    let call = |provider, allowed| {
-        engine
-            .step(Step {
-                lineage: "lineage",
-                transcript: &transcript,
-                ledger: &ledger,
-                render_tags: true,
-                provider,
-                render_assistant_text_tags: allowed,
-                harness: &Host::default(),
-                signed_policy: SignedPolicy::StripCompletedOrDefer,
-                revert_below: 2,
-            })
-            .unwrap()
-    };
-    let tags = |boundary: Boundary| {
-        let Boundary::View { plan, .. } = boundary else {
-            panic!()
-        };
-        plan.edits
-            .into_iter()
-            .filter_map(|e| {
-                if let Edit::PrependTag { mid, part, .. } = e {
-                    Some((mid, part))
-                } else {
-                    None
-                }
-            })
-            .collect::<Vec<_>>()
-    };
-    let anthropic = tags(call("anthropic", true));
-    assert_eq!(
-        anthropic,
-        vec![
-            ("m0".into(), "p0".into()),
-            ("m1".into(), "p1".into()),
-            ("m2".into(), "p2".into())
-        ]
-    );
-    assert_eq!(
-        tags(call("anthropic", false)),
-        anthropic,
-        "same-provider flag changes must not rewrite the prefix"
-    );
-    let openai = tags(call("openai", false));
-    assert_eq!(
-        openai,
-        vec![("m0".into(), "p0".into()), ("m2".into(), "p2".into())]
-    );
-    assert_eq!(
-        tags(call("openai", true)),
-        openai,
-        "an untagged assistant stays untagged on the same provider"
-    );
-    assert_eq!(
-        tags(call("anthropic", true)),
-        anthropic,
-        "a provider change permits a fresh decision"
-    );
-    assert_eq!(
-        ledger.message_rows(SESSION, "m1").unwrap().len(),
-        3,
-        "ineligible parts still carry metadata tags"
-    );
 }
 
 #[test]
@@ -1362,66 +1198,9 @@ fn descent_is_emitted_only_on_the_lineages_first_durable_notice() {
 }
 
 #[test]
-fn initial_render_freezes_assistant_choices_before_the_first_view() {
-    let dir = scratch();
-    let db = open(dir.path());
-    let ledger = crate::test_support::ledger(db.clone()).unwrap();
-    let engine = crate::test_support::engine(db, SESSION).unwrap();
-    let mut transcript = transcript();
-    transcript[1].role = "assistant".into();
-    ledger
-        .assign(
-            SESSION,
-            "lineage",
-            NewPart {
-                mid: "m1",
-                part: 0,
-                kind: &PartKind::new("text").unwrap(),
-                digest: &crate::part_digest("text1"),
-                content: "text1",
-            },
-        )
-        .unwrap();
-    let host = Host::default();
-    let input = |allowed| Step {
-        lineage: "lineage",
-        transcript: &transcript,
-        ledger: &ledger,
-        render_tags: true,
-        provider: "anthropic",
-        render_assistant_text_tags: allowed,
-        harness: &host,
-        signed_policy: SignedPolicy::StripCompletedOrDefer,
-        revert_below: 2,
-    };
-    assert_eq!(
-        engine
-            .prepare_initial(input(false), Plan::default())
-            .unwrap(),
-        Plan::default()
-    );
-    let v = kept(1);
-    engine
-        .intake(&ViewReady::for_view(&v), &v, "lineage", &transcript, 2)
-        .unwrap();
-    let Boundary::View { plan, .. } = engine.step(input(true)).unwrap() else {
-        panic!()
-    };
-    assert_eq!(
-        plan,
-        Plan::default(),
-        "first render choices survive the transition from initial to async view"
-    );
-    assert!(engine
-        .prepare_initial(input(true), Plan::default())
-        .is_err());
-}
-
-#[test]
 fn marker_notice_is_recorded_before_discard_removes_its_acknowledgement() {
     let dir = scratch();
     let db = open(dir.path());
-    let ledger = crate::test_support::ledger(db.clone()).unwrap();
     let engine = crate::test_support::engine(db, SESSION).unwrap();
     let v = view(
         1,
@@ -1434,7 +1213,6 @@ fn marker_notice_is_recorded_before_discard_removes_its_acknowledgement() {
         .unwrap();
     step(
         &engine,
-        &ledger,
         &transcript,
         &Host::default(),
         SignedPolicy::StripCompletedOrDefer,
@@ -1446,10 +1224,8 @@ fn marker_notice_is_recorded_before_discard_removes_its_acknowledgement() {
     let input = || Step {
         lineage: "lineage",
         transcript: &transcript[..2],
-        ledger: &ledger,
-        render_tags: true,
+        tags: TagRender::Off,
         provider: "test",
-        render_assistant_text_tags: false,
         harness: &host,
         signed_policy: SignedPolicy::StripCompletedOrDefer,
         revert_below: 2,
@@ -1464,77 +1240,11 @@ fn marker_notice_is_recorded_before_discard_removes_its_acknowledgement() {
     assert_eq!(discarded.events[1].token(), "view_discarded:1");
 }
 
-#[test]
-fn initial_boundaries_do_not_read_tags_until_render_and_provider_changes_rebuild() {
-    let dir = scratch();
-    let db = open(dir.path());
-    let ledger = crate::test_support::ledger(db.clone()).unwrap();
-    let engine = crate::test_support::engine(db, SESSION).unwrap();
-    let mut transcript = transcript();
-    transcript[1].role = "assistant".into();
-    for entry in &transcript {
-        ledger
-            .assign(
-                SESSION,
-                "lineage",
-                NewPart {
-                    mid: &entry.mid,
-                    part: 0,
-                    kind: &PartKind::new("text").unwrap(),
-                    digest: &crate::part_digest(&entry.parts[0].bytes),
-                    content: &entry.parts[0].bytes,
-                },
-            )
-            .unwrap();
-    }
-    let host = Host::default();
-    let input = |provider, allowed| Step {
-        lineage: "lineage",
-        transcript: &transcript,
-        ledger: &ledger,
-        render_tags: true,
-        provider,
-        render_assistant_text_tags: allowed,
-        harness: &host,
-        signed_policy: SignedPolicy::StripCompletedOrDefer,
-        revert_below: 2,
-    };
-    assert_eq!(
-        engine.step(input("anthropic", true)).unwrap(),
-        Boundary::Initial
-    );
-    assert_eq!(ledger.take_read_queries(), 0);
-    let anthropic = engine
-        .prepare_initial(input("anthropic", true), Plan::default())
-        .unwrap();
-    assert_eq!(anthropic.edits.len(), 3);
-    assert_eq!(ledger.take_read_queries(), 1);
-    assert_eq!(
-        engine.step(input("openai", false)).unwrap(),
-        Boundary::Initial
-    );
-    assert_eq!(ledger.take_read_queries(), 0);
-    let openai = engine
-        .prepare_initial(input("openai", false), Plan::default())
-        .unwrap();
-    assert_eq!(openai.edits.len(), 2);
-    assert_eq!(ledger.take_read_queries(), 1);
-    assert_eq!(
-        engine.step(input("openai", false)).unwrap(),
-        Boundary::Initial
-    );
-    assert_eq!(ledger.take_read_queries(), 0);
-    assert_eq!(
-        engine
-            .prepare_initial(input("openai", false), Plan::default())
-            .unwrap(),
-        openai
-    );
-    assert_eq!(ledger.take_read_queries(), 0);
-}
-
 #[path = "tests_readiness.rs"]
 mod readiness;
+
+#[path = "tests_computed.rs"]
+mod computed_tags;
 
 #[path = "tests_notices.rs"]
 mod notices;

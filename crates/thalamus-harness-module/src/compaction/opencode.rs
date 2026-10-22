@@ -6,10 +6,11 @@
 //! The engine in runner-core never decodes host bytes; everything OpenCode-shaped
 //! lives here.
 use crate::bridge::shim::{Edit as ShimEdit, Field, InsertPosition};
+use cortexkit_role_llm_runner::tags::PartKind;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use thalamus_runner_core::compaction::{Edit, Harness, Part, Plan, Transcript};
-use thalamus_runner_core::PartKind;
+use thalamus_runner_core::computed::{self, Content, Counted, PartRef};
 
 /// A message OpenCode will not change in a way the model sees: a user message, or an
 /// assistant message whose step has finished.
@@ -41,20 +42,161 @@ pub fn delivered_send(message: &Value) -> bool {
     message["info"][DELIVERED_SEND].is_object()
 }
 
-/// The tagged text of a part and its ledger kind: a text part's text, or a finished
-/// tool call's output. Empty text renders unchanged, so it carries no tag.
-pub fn taggable(part: &Value) -> Option<(PartKind, &str)> {
-    let (kind, text) = match part["type"].as_str()? {
-        "text" => (PartKind::TEXT, part["text"].as_str()?),
-        "tool" if part["state"]["status"] == "completed" => {
-            (PartKind::TOOL_RESULT, part["state"]["output"].as_str()?)
+/// What a stored OpenCode part holds in the tag contract's terms, for a message of
+/// `role`. Text is a text part's text (the model's own in an assistant message); a
+/// finished tool call's output is its result text, or an image-only result when the
+/// output is empty and the call returned images; a failed call's result text is its
+/// error ([`failed_result`]), which is what OpenCode sends the model for it. A call
+/// still pending or running has no result yet and does not count; OpenCode sends a
+/// fixed "interrupted" error in its place, which carries no number. Reasoning and
+/// user files never count, and OpenCode's bookkeeping parts (step markers, snapshots,
+/// patches) render no text.
+pub fn content(role: &str, part: &Value) -> Content {
+    match part["type"].as_str() {
+        Some("text") => {
+            let text = part["text"].as_str().unwrap_or_default().to_owned();
+            if role == "assistant" {
+                Content::AssistantText(text)
+            } else {
+                Content::UserText(text)
+            }
         }
-        _ => return None,
-    };
-    (!text.is_empty()).then(|| (PartKind::new(kind).expect("nonempty kind"), text))
+        Some("tool") if part["state"]["status"] == "completed" => {
+            let output = part["state"]["output"].as_str().unwrap_or_default();
+            let images = part["state"]["attachments"]
+                .as_array()
+                .is_some_and(|files| {
+                    !files.is_empty()
+                        && files.iter().all(|file| {
+                            file["mime"]
+                                .as_str()
+                                .is_some_and(|m| m.starts_with("image/"))
+                        })
+                });
+            if output.is_empty() && images {
+                Content::ToolResultImageOnly
+            } else {
+                Content::ToolResultText(output.to_owned())
+            }
+        }
+        Some("tool") if part["state"]["status"] == "error" => {
+            Content::ToolResultText(failed_result(part).unwrap_or_default().to_owned())
+        }
+        Some("tool") => Content::Other(PartKind::ToolCall),
+        Some("reasoning") => Content::Other(PartKind::Reasoning),
+        Some("file") => Content::Other(PartKind::UserAttachment),
+        Some("compaction") => Content::Other(PartKind::CompactionMarker),
+        _ => Content::Other(PartKind::EmptyText),
+    }
 }
 
-/// The field of a part a tag or text edit changes: a tool's output, else `text`.
+/// The parts of a lineage's entries as numbering sees them, in storage order, each
+/// keyed `(message id, part index)` as the engine's transcript keys them.
+/// `tag_rendered[i]` is whether the run that wrote entry `i` rendered tags.
+pub fn stream(entries: &[(u64, Value)], tag_rendered: &[bool]) -> Vec<Counted> {
+    let mut stream = NumberingStream::default();
+    for (index, (_, message)) in entries.iter().enumerate() {
+        stream.push(message, tag_rendered.get(index).copied().unwrap_or(false));
+    }
+    stream.parts
+}
+
+/// A lineage's numbering parts, built one entry at a time so a later step adds only
+/// the entries appended since.
+///
+/// Every part renders where it is stored except a send delivered with a tool result:
+/// its entry is stored after the host's rows, but the model reads its text inside the
+/// tool result that carried it, so it takes that tool part's rendering position and
+/// follows it.
+#[derive(Clone, Debug, Default)]
+pub struct NumberingStream {
+    pub parts: Vec<Counted>,
+    /// Each tool part's rendering position, by its part id and its call id.
+    carriers: std::collections::HashMap<String, u64>,
+}
+
+impl NumberingStream {
+    /// Add the next stored entry. `tag_rendered` is whether the run that wrote it
+    /// rendered tags.
+    pub fn push(&mut self, message: &Value, tag_rendered: bool) {
+        let mid = message["info"]["id"].as_str().unwrap_or_default();
+        let role = message["info"]["role"].as_str().unwrap_or_default();
+        let writer = computed::writer(tag_rendered);
+        let carried = delivered_send(message)
+            .then(|| message["info"][DELIVERED_SEND]["call_key"].as_str())
+            .flatten()
+            .and_then(|key| self.carriers.get(key).copied());
+        for (key, part) in message["parts"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+            .iter()
+            .enumerate()
+        {
+            let classified = computed::classify(content(role, part), writer);
+            let at = self.parts.len() as u64;
+            let rendered_at = carried.unwrap_or(at);
+            if part["type"] == "tool" {
+                for id in [part["id"].as_str(), part["callID"].as_str()]
+                    .into_iter()
+                    .flatten()
+                {
+                    self.carriers.insert(id.to_owned(), rendered_at);
+                }
+            }
+            self.parts.push(Counted {
+                id: PartRef::new(mid, key.to_string()),
+                digest: super::contract::digest::content_digest(part),
+                kind: classified.kind,
+                rendered_at,
+            });
+        }
+    }
+}
+
+/// The message as every exposure shows it (a read, a notice's digest, the provider's
+/// feed): the model's text in an assistant message cleaned of tag notation when the
+/// run that wrote it rendered tags, everything else as stored. `None` when nothing
+/// changes, so the stored bytes are served as they are.
+pub fn exposed(message: &Value, tag_rendered: bool) -> Option<Value> {
+    if !tag_rendered || message["info"]["role"] != "assistant" {
+        return None;
+    }
+    let mut changed = message.clone();
+    let mut any = false;
+    for part in changed["parts"].as_array_mut()? {
+        if part["type"] != "text" {
+            continue;
+        }
+        let Some(text) = part["text"].as_str() else {
+            continue;
+        };
+        let cleaned =
+            cortexkit_role_llm_runner::tags::exposed_model_text(computed::writer(true), text);
+        if cleaned != text {
+            part["text"] = Value::String(cleaned.into_owned());
+            any = true;
+        }
+    }
+    any.then_some(changed)
+}
+
+/// The text OpenCode 1.18.35 sends the model as a failed call's result
+/// (`session/message-v2.ts`, `toModelMessages`): the output the call produced before it
+/// was interrupted, when its metadata records one, else its error text. The shim edits
+/// that same string.
+fn failed_result(part: &Value) -> Option<&str> {
+    let state = &part["state"];
+    if state["metadata"]["interrupted"] == true {
+        if let Some(output) = state["metadata"]["output"].as_str() {
+            return Some(output);
+        }
+    }
+    state["error"].as_str()
+}
+
+/// The field of a part a tag or text edit changes: a tool's result (the shim edits its
+/// output, or its error text for a failed call), else `text`.
 fn field(part: &Value) -> Field {
     if part["type"] == "tool" {
         Field::Output
@@ -78,34 +220,23 @@ impl Harness for OpenCode {
                 .as_object()
                 .is_some_and(|metadata| !metadata.is_empty())
     }
-    fn is_text(&self, part: &Part) -> bool {
-        serde_json::from_str::<Value>(&part.bytes)
-            .ok()
-            .is_some_and(|value| taggable(&value).is_some())
+    fn content(&self, entry: &Transcript, part: &Part) -> Content {
+        match serde_json::from_str::<Value>(&part.bytes) {
+            Ok(value) => content(&entry.role, &value),
+            Err(_) => Content::Other(PartKind::EmptyText),
+        }
     }
     /// A tool call and its result are one OpenCode part, so no edit can separate them.
     fn tool_pair_split(&self, _: &[Transcript], _: &Plan) -> bool {
         false
     }
-    /// OpenCode 1.18.35 keeps the provider's metadata for a text part in the part's
-    /// `metadata` (`TextPart`, `packages/schema/src/v1/session.ts:102-115`, filled from
-    /// the stream's `providerMetadata` in `session/processor.ts:500-544`) and sends it
-    /// back with the text as `providerMetadata` (`session/message-v2.ts:288-294`). A
-    /// text part with any metadata therefore carries provider state.
-    fn carries_provider_state(&self, part: &Part) -> bool {
-        serde_json::from_str::<Value>(&part.bytes).is_ok_and(|value| {
-            value["type"] == "text"
-                && value["metadata"]
-                    .as_object()
-                    .is_some_and(|metadata| !metadata.is_empty())
-        })
-    }
 }
 
 /// The engine's view of the stored entries, in ordinal order. `entries` holds each
-/// entry's first-seen host message. A turn is complete once a later user message
-/// exists or the last assistant message ended without asking for tools.
-pub fn transcript(entries: &[(u64, Value)]) -> Vec<Transcript> {
+/// entry's first-seen host message, and `tag_rendered[i]` whether the run that wrote
+/// entry `i` rendered tags. A turn is complete once a later user message exists or the
+/// last assistant message ended without asking for tools.
+pub fn transcript(entries: &[(u64, Value)], tag_rendered: &[bool]) -> Vec<Transcript> {
     // A send delivered with a tool result is a user entry inside a running turn; it
     // does not complete the turn before it the way a new user message does.
     let last_user = entries.iter().rposition(|(_, message)| turn_user(message));
@@ -120,6 +251,7 @@ pub fn transcript(entries: &[(u64, Value)]) -> Vec<Transcript> {
                 *ordinal,
                 message,
                 settled || last_user.is_some_and(|user| index < user),
+                tag_rendered.get(index).copied().unwrap_or(false),
             )
         })
         .collect()
@@ -144,7 +276,12 @@ fn settles_turn(message: &Value) -> bool {
 
 /// One entry as the engine sees it. `completed_turn` depends on later entries, so the
 /// caller decides it (see [`transcript`]).
-pub fn transcript_entry(ordinal: u64, message: &Value, completed_turn: bool) -> Transcript {
+pub fn transcript_entry(
+    ordinal: u64,
+    message: &Value,
+    completed_turn: bool,
+    tag_rendered: bool,
+) -> Transcript {
     Transcript {
         ordinal,
         mid: message["info"]["id"]
@@ -167,6 +304,7 @@ pub fn transcript_entry(ordinal: u64, message: &Value, completed_turn: bool) -> 
             })
             .collect(),
         completed_turn,
+        tag_rendered,
     }
 }
 

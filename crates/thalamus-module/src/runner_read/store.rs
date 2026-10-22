@@ -17,6 +17,12 @@ pub(super) struct Snapshot {
     updated_at_ms: Option<u64>,
 }
 
+impl Snapshot {
+    pub(super) fn lineage(&self) -> &str {
+        &self.lineage
+    }
+}
+
 pub(super) struct Source {
     pub ordinal: u64,
     pub mid: String,
@@ -108,18 +114,61 @@ impl RunnerRead {
         Ok(head)
     }
 
-    pub(super) fn find_mid(&self, binding: &Binding, mid: &str) -> Result<Option<u64>, Refusal> {
+    /// The admission record frozen for `mid` in `lineage`: the bytes and numbers the
+    /// model was shown for that message in that lineage.
+    pub(super) fn admission_record(
+        &self,
+        lineage: &str,
+        mid: &str,
+    ) -> Result<Option<thalamus_core::mid::cc_step_state::StepRecord>, Refusal> {
+        let encoded: Option<String> = self
+            .store
+            .with_read(|conn| {
+                conn.query_row(
+                    "SELECT record_json FROM cc_step_record WHERE lineage_id = ?1 AND source_mid = ?2",
+                    params![lineage, mid],
+                    |row| row.get(0),
+                )
+                .optional()
+            })
+            .map_err(Refusal::unavailable)?;
+        encoded
+            .map(|encoded| serde_json::from_str(&encoded).map_err(Refusal::unavailable))
+            .transpose()
+    }
+
+    /// Every admitted source of the binding's current lineage, in ordinal order, with
+    /// that lineage's id; `None` before anything was admitted.
+    pub(super) fn lineage_sources(
+        &self,
+        binding: &Binding,
+    ) -> Result<
+        Option<(
+            String,
+            Vec<thalamus_core::mid::cc_step_state::SourceMessage>,
+        )>,
+        Refusal,
+    > {
         self.store
             .with_read(|conn| {
                 let Some(snapshot) = snapshot(conn, binding)? else {
                     return Ok(None);
                 };
-                conn.query_row(
-                    "SELECT ordinal FROM cc_step_source WHERE lineage_id = ?1 AND mid = ?2",
-                    params![snapshot.lineage, mid],
-                    |row| row.get(0),
-                )
-                .optional()
+                let mut statement = conn.prepare(
+                    "SELECT ordinal, mid, ingest, provenance FROM cc_step_source \
+                     WHERE lineage_id = ?1 ORDER BY ordinal",
+                )?;
+                let sources = statement
+                    .query_map([&snapshot.lineage], |row| {
+                        Ok(thalamus_core::mid::cc_step_state::SourceMessage {
+                            ordinal: row.get(0)?,
+                            mid: row.get(1)?,
+                            ingest: row.get(2)?,
+                            provenance: row.get(3)?,
+                        })
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(Some((snapshot.lineage, sources)))
             })
             .map_err(Refusal::unavailable)
     }

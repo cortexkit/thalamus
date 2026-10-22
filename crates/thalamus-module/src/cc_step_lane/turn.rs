@@ -644,7 +644,17 @@ async fn run(
         bound: _,
         isolated: probe,
     } = prepared;
-    if admission::legacy_sync_tags(&held.actor(), &lane.tags, &runtime.reference)? {
+    if admission::legacy_tag_rows(&held.actor(), &lane.tags, &runtime.reference)? {
+        tracing::warn!(
+            reason = "legacy_tag_rows",
+            "per-part tags from an earlier build cannot be numbered under computed tags"
+        );
+        return Err(Stop(TransformOutcome::PeerRefused {
+            code: "legacy_tag_rows".into(),
+            message: "legacy_tag_rows: start a new native session; this store holds per-part tags from an earlier build".into(),
+        }));
+    }
+    if admission::legacy_sync_tags(&held.actor())? {
         tracing::warn!(
             reason = "legacy_sync_tags",
             "synchronous tag state cannot be reused by the async runner"
@@ -747,7 +757,7 @@ async fn run(
             .map(|(_, raw)| raw.get().as_bytes().to_vec())
             .unwrap_or_else(|| bytes.clone());
         let source = SourceMessage::native(index as u64, bytes.clone(), provenance);
-        let admitted = admission::admit(&held.actor(), &lane.tags, &runtime.reference, source, at)?;
+        let admitted = admission::admit(&held.actor(), source, at)?;
         sources.push(admitted.source);
     }
     let carried = logical.len();
@@ -1180,6 +1190,7 @@ pub(super) fn boundary(
     let _profile = super::profile::phase(super::profile::VIEWS);
     let state = runtime.session.boundary(
         lineage,
+        harness.sources,
         transcript,
         harness,
         model::signed_policy(body, cause.lifts_signed_deferral()),
@@ -1415,14 +1426,8 @@ async fn recover_branch_locked(lane: &LaneInner, runtime: &RuntimeSession) -> Re
         .reset_engine_for_branch()
         .map_err(|e| e.to_string())?;
     for source in &sources {
-        admission::admit(
-            &held.actor(),
-            &lane.tags,
-            &runtime.reference,
-            source.clone(),
-            now_ms() as i64,
-        )
-        .map_err(|e| e.to_string())?;
+        admission::admit(&held.actor(), source.clone(), now_ms() as i64)
+            .map_err(|e| e.to_string())?;
     }
     admission::freeze_all(&held.actor(), &lane.tags, &runtime.reference, &sources)
         .map_err(|e| e.to_string())?;
@@ -1513,33 +1518,16 @@ async fn recover_state_loss_locked(
         .session
         .reset_engine_after_loss(floors.notice_seq)
         .map_err(|e| e.to_string())?;
-    let preserve = lane
-        .high_water
-        .affected(crate::high_water::PRESERVE)
-        .map_err(|e| e.to_string())?
-        .iter()
-        .any(|a| a.subject == runtime.reference);
-    if preserve {
-        // A whole-store restore retained these exact part bytes and their addresses.
-        // Reissuing their tags would change prompts already sent to the provider.
-        lane.tags
-            .retain_after_restore(&runtime.reference, &next.lineage_id(), floors.tags)
-            .map_err(|e| e.to_string())?;
-    } else {
-        lane.tags
-            .reset_after_state_loss(&runtime.reference, floors.tags)
-            .map_err(|e| e.to_string())?;
-    }
+    // Restored or lost, the conversation continues on the new lineage numbered from a
+    // checkpoint at the restore bound: every number it shows is above any number the
+    // model may have seen before. A whole-store restore keeps the exact source bytes,
+    // and the new lineage freezes them again under the new numbers.
+    lane.tags
+        .restart(&runtime.reference, floors.tags)
+        .map_err(|e| e.to_string())?;
     let at = now_ms() as i64;
     for source in &sources {
-        admission::admit(
-            &held.actor(),
-            &lane.tags,
-            &runtime.reference,
-            source.clone(),
-            at,
-        )
-        .map_err(|e| e.to_string())?;
+        admission::admit(&held.actor(), source.clone(), at).map_err(|e| e.to_string())?;
     }
     admission::freeze_all(&held.actor(), &lane.tags, &runtime.reference, &sources)
         .map_err(|e| e.to_string())?;

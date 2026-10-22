@@ -288,14 +288,15 @@ impl Runner {
     /// Bring `session_ref`'s records up to date. Callers hold its lock.
     pub(super) async fn observe_locked(&self, session_ref: &str) {
         match self.observe_inner(session_ref, false).await {
-            Ok(()) => {
+            Ok(host_state) => {
                 self.observation_errors
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .remove(session_ref);
                 // Tags and notices follow every durable transcript write, and also catch
                 // up after a crash between the write and them.
-                if let Err(error) = self.compaction_observed(session_ref).await {
+                let step = super::compaction::StepState::of_host(host_state);
+                if let Err(error) = self.compaction_observed(session_ref, step).await {
                     tracing::warn!(target: "runner", reason = "compaction_observe_failed", error = %error, "tags or notices were not brought up to date");
                 }
             }
@@ -586,21 +587,30 @@ impl Runner {
         self.store
             .write(session_ref, |tx| tx.put_session(&session, self.now()))?;
         self.seal_cut(session_ref, &mut session).await?;
-        self.observe_inner(session_ref, true).await?;
-        self.compaction_observed(session_ref).await?;
+        let host_state = self.observe_inner(session_ref, true).await?;
+        self.compaction_observed(
+            session_ref,
+            super::compaction::StepState::of_host(host_state),
+        )
+        .await?;
         Ok(())
     }
 
     /// Reconcile host history and commit any replacement with its durable transition.
-    async fn observe_inner(&self, session_ref: &str, recovering: bool) -> Result<(), Error> {
+    /// Answers the host state the observation found, or `Unknown` when it did not ask.
+    async fn observe_inner(
+        &self,
+        session_ref: &str,
+        recovering: bool,
+    ) -> Result<host::HostState, Error> {
         let Some(mut session) = self
             .store
             .read(session_ref, |tx| tx.session::<SessionRecord>())?
         else {
-            return Ok(());
+            return Ok(host::HostState::Unknown);
         };
         if session.expired_at.is_some() {
-            return Ok(());
+            return Ok(host::HostState::Unknown);
         }
         // Compare OpenCode's whole history with the stored entries on every observation:
         // nothing yet proves that OpenCode left the earlier messages unchanged. Reading
@@ -611,7 +621,7 @@ impl Runner {
         })?;
         let mut crash_edits = self.store.read(session_ref, |tx| tx.crash_edits())?;
         let Some(host) = session.host.clone() else {
-            return Ok(());
+            return Ok(host::HostState::Unknown);
         };
         let mut state = self.host.state(&session.key, &host.id).await;
         if matches!(
@@ -1337,7 +1347,7 @@ impl Runner {
                     && u.launches == session.launches
                     && u.ended_reason == session.ended_reason
             }) {
-                return Ok(());
+                return Ok(state);
             }
         }
         #[cfg(feature = "runner-crash-hooks")]
@@ -1380,7 +1390,7 @@ impl Runner {
                 super::crash_hook::reached(cortexkit_role_llm_runner::points::TERMINAL);
             }
         }
-        Ok(())
+        Ok(state)
     }
 
     /// When the lineage expires: wall-clock last activity plus its retention, and never

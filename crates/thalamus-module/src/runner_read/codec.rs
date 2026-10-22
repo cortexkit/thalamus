@@ -113,10 +113,100 @@ pub(super) struct Message {
     pub part_digests: Option<Vec<read::descriptors::PartDigest>>,
 }
 
+/// The numbers an admission record froze for its message, by content index. Only a
+/// record frozen under the computed rules carries numbers a read may expose.
+pub(super) fn frozen_numbers(
+    record: &thalamus_core::mid::cc_step_state::StepRecord,
+) -> Result<BTreeMap<usize, u64>, Refusal> {
+    use thalamus_core::mid::cc_step_state::MessageOutcome;
+    if record.fence.declaration_generation != crate::async_compaction::admission::RULES {
+        return Err(Refusal::new(errors::TRANSIENT));
+    }
+    let Some(MessageOutcome::Applied(subjects)) = record.answer.as_ref().map(|a| &a.outcome) else {
+        return Err(Refusal::new(errors::TRANSIENT));
+    };
+    subjects
+        .iter()
+        .filter(|subject| !subject.tags.is_empty())
+        .map(|subject| {
+            let part = subject.part.parse().map_err(Refusal::unavailable)?;
+            let number = subject
+                .tags
+                .first()
+                .and_then(|tag| tags::parse_tag(tag))
+                .ok_or_else(|| Refusal::new(errors::TRANSIENT))?;
+            Ok((part, number))
+        })
+        .collect()
+}
+
+/// [`exposed_body`] over a decoded message: `None` when nothing changes.
+pub(super) fn exposed_value(
+    value: &Value,
+    writer: tags::TextWriter,
+) -> Result<Option<Value>, Refusal> {
+    let raw = serde_json::value::to_raw_value(value).map_err(Refusal::unavailable)?;
+    exposed_body(&raw, value, writer)?
+        .map(|raw| serde_json::from_str(raw.get()).map_err(Refusal::unavailable))
+        .transpose()
+}
+
+/// The message as every read shows it: the model's text cleaned of the tag notation
+/// it wrote, each string rewritten in place so every other byte stays as stored.
+fn exposed_body(
+    message: &RawValue,
+    value: &Value,
+    writer: tags::TextWriter,
+) -> Result<Option<Box<RawValue>>, Refusal> {
+    if value["role"] != "assistant" {
+        return Ok(None);
+    }
+    use crate::cc_step_codec::{edit_text, PathStep};
+    let mut edits: Vec<(Vec<PathStep<'static>>, String)> = Vec::new();
+    match &value["content"] {
+        Value::String(text) => {
+            let cleaned = tags::exposed_model_text(writer, text);
+            if cleaned != *text {
+                edits.push((vec![PathStep::Member("content")], cleaned.into_owned()));
+            }
+        }
+        Value::Array(blocks) => {
+            for (index, block) in blocks.iter().enumerate() {
+                if block["type"] != "text" {
+                    continue;
+                }
+                let Some(text) = block["text"].as_str() else {
+                    continue;
+                };
+                let cleaned = tags::exposed_model_text(writer, text);
+                if cleaned != text {
+                    edits.push((
+                        vec![
+                            PathStep::Member("content"),
+                            PathStep::Index(index),
+                            PathStep::Member("text"),
+                        ],
+                        cleaned.into_owned(),
+                    ));
+                }
+            }
+        }
+        _ => {}
+    }
+    if edits.is_empty() {
+        return Ok(None);
+    }
+    let mut out = message.to_owned();
+    for (path, text) in edits {
+        out = edit_text(&out, &path, &text).map_err(Refusal::unavailable)?;
+    }
+    Ok(Some(out))
+}
+
 impl RunnerRead {
     pub(super) fn message(
         &self,
-        session: &str,
+        _session: &str,
         lineage: &str,
         source: store::Source,
     ) -> Result<Message, Refusal> {
@@ -127,14 +217,8 @@ impl RunnerRead {
             body: &message,
         };
         let value = message_value(&loaded, lineage, source.ordinal)?;
-        let rows = self
-            .tags
-            .message_rows(session, &source.mid)
-            .map_err(Refusal::unavailable)?;
-        let numbered: BTreeMap<_, _> = rows
-            .into_iter()
-            .map(|row| (row.part as usize, row.tag.to_string()))
-            .collect();
+        let (numbered, writer) = self.frozen_tags(lineage, &source.mid, &value)?;
+        let message = exposed_body(&message, &value, writer)?.unwrap_or(message);
         Ok(envelope(
             source.ordinal,
             source.mid,
@@ -145,24 +229,48 @@ impl RunnerRead {
         ))
     }
 
+    /// The tags the model was shown for one message in this lineage, as its admission
+    /// froze them, and the writer its model text is cleaned for. A message with content
+    /// but no record is not admitted completely yet: the read is refused as retryable,
+    /// never served unnumbered. Both read modes take their tag rows from here.
+    fn frozen_tags(
+        &self,
+        lineage: &str,
+        mid: &str,
+        value: &Value,
+    ) -> Result<(BTreeMap<usize, String>, tags::TextWriter), Refusal> {
+        let empty = value["content"].as_array().is_some_and(Vec::is_empty);
+        let record = self.admission_record(lineage, mid)?;
+        let numbered = match &record {
+            Some(record) => frozen_numbers(record)?
+                .into_iter()
+                .map(|(index, number)| {
+                    tags::format_tag(number)
+                        .map(|tag| (index, tag))
+                        .ok_or_else(|| Refusal::new(errors::TRANSIENT))
+                })
+                .collect::<Result<_, _>>()?,
+            None if empty => BTreeMap::new(),
+            None => return Err(Refusal::new(errors::TRANSIENT)),
+        };
+        let writer = crate::async_compaction::admission::gateway_tag_rendered(record.as_ref())
+            .unwrap_or(tags::TextWriter::UntaggedRun);
+        Ok((numbered, writer))
+    }
+
     /// A descriptors-mode read entry, from the message's descriptor record (computed from
     /// the message's provenance and stored first, when the message has none): the
     /// described message with the fixed-budget fallback applied, and the stored content
     /// digests. The only refusal is structure over the budget, naming `ordinal`.
     pub(super) fn described_message(
         &self,
-        session: &str,
+        _session: &str,
         lineage: &str,
         source: store::Source,
     ) -> Result<Message, Refusal> {
         let described = self.described(lineage, source.ordinal)?;
-        let numbered: BTreeMap<_, _> = self
-            .tags
-            .message_rows(session, &source.mid)
-            .map_err(Refusal::unavailable)?
-            .into_iter()
-            .map(|row| (row.part as usize, row.tag.to_string()))
-            .collect();
+        // The record holds the message as an inline read exposes it, already cleaned.
+        let (numbered, _) = self.frozen_tags(lineage, &source.mid, &described.base)?;
         let placeholder = RawValue::from_string("null".into()).map_err(Refusal::unavailable)?;
         let mut entry = envelope(
             source.ordinal,

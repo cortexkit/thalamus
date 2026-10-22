@@ -50,9 +50,10 @@ fn edited(raw: &RawValue, edits: &[&Edit]) -> Result<Box<RawValue>, Error> {
     };
     let mut out: Vec<Option<String>> = parts.iter().map(|p| Some(p.get().to_string())).collect();
     for edit in edits {
-        let (key, bytes) = match edit {
-            Edit::ReplacePart { part, bytes, .. } => (part, Some(bytes.clone())),
-            Edit::RemovePart { part, .. } => (part, None),
+        let key = match edit {
+            Edit::ReplacePart { part, .. }
+            | Edit::RemovePart { part, .. }
+            | Edit::ReplaceText { part, .. } => part,
             _ => {
                 return Err(Error(
                     "unexpected tag/text edit from an untagged engine".into(),
@@ -65,8 +66,17 @@ fn edited(raw: &RawValue, edits: &[&Edit]) -> Result<Box<RawValue>, Error> {
         if at.to_string() != *key {
             return Err(Error("unknown_part".into()));
         }
-        *out.get_mut(at)
-            .ok_or_else(|| Error("unknown_part".into()))? = bytes;
+        let slot = out
+            .get_mut(at)
+            .ok_or_else(|| Error("unknown_part".into()))?;
+        *slot = match edit {
+            Edit::ReplacePart { bytes, .. } => Some(bytes.clone()),
+            Edit::ReplaceText { text, .. } => match slot {
+                Some(part) => Some(replace_part_text(part, text)?),
+                None => return Err(Error("unknown_part".into())),
+            },
+            _ => None,
+        };
     }
     let out: Vec<_> = out.into_iter().flatten().collect();
     let content = if scalar && out.len() == 1 && out[0].starts_with('"') {
@@ -75,6 +85,33 @@ fn edited(raw: &RawValue, edits: &[&Edit]) -> Result<Box<RawValue>, Error> {
         format!("[{}]", out.join(","))
     };
     replace_content(raw, &content)
+}
+
+/// A dropped counted part's placeholder in place of its text, keeping the block: a
+/// text block keeps its type, a tool result keeps its `tool_use_id` and every other
+/// field, and only its content becomes the placeholder text. A scalar string part
+/// becomes the placeholder string.
+fn replace_part_text(part: &str, text: &str) -> Result<String, Error> {
+    let encoded = serde_json::to_string(text).map_err(|e| Error(e.to_string()))?;
+    if part.starts_with('"') {
+        return Ok(encoded);
+    }
+    let raw: Box<RawValue> =
+        RawValue::from_string(part.to_owned()).map_err(|e| Error(e.to_string()))?;
+    let value: Value = serde_json::from_str(part).map_err(|e| Error(e.to_string()))?;
+    match value["type"].as_str() {
+        Some("text") => crate::cc_step_codec::edit_text(
+            &raw,
+            &[crate::cc_step_codec::PathStep::Member("text")],
+            text,
+        )
+        .map(|edited| edited.get().to_owned())
+        .map_err(|e| Error(e.to_string())),
+        Some("tool_result") => {
+            replace_content(&raw, &encoded).map(|edited| edited.get().to_owned())
+        }
+        _ => Err(Error("dropped part has no text to replace".into())),
+    }
 }
 
 pub fn assemble(
@@ -90,9 +127,9 @@ pub fn assemble(
     for edit in &plan.edits {
         match edit {
             Edit::ReplaceRange { from, to, bytes } => ranges.push((*from, *to, bytes)),
-            Edit::ReplacePart { mid, .. } | Edit::RemovePart { mid, .. } => {
-                part_edits.entry(mid).or_default().push(edit)
-            }
+            Edit::ReplacePart { mid, .. }
+            | Edit::RemovePart { mid, .. }
+            | Edit::ReplaceText { mid, .. } => part_edits.entry(mid).or_default().push(edit),
             _ => {
                 return Err(Error(
                     "unexpected tag/text edit from an untagged engine".into(),
@@ -219,6 +256,9 @@ pub fn transcript(sources: &[SourceMessage]) -> Result<Vec<Transcript>, Error> {
                     })
                     .collect(),
                 completed_turn: !live || at < user,
+                // Every gateway message was admitted under tag rendering
+                // (`admission::gateway_tag_rendered`).
+                tag_rendered: true,
             })
         })
         .collect()
@@ -271,14 +311,15 @@ impl NativeHarness<'_> {
     }
 }
 impl Harness for NativeHarness<'_> {
-    /// Admission is the gateway's only tag source and the engine is stepped with
-    /// tag rendering off, so the engine does not reach this today. It still answers
-    /// with admission's own rule, so a future engine render cannot tag a block that
-    /// admission left exactly as the model wrote it.
-    fn carries_provider_state(&self, part: &Part) -> bool {
-        serde_json::from_str::<Value>(&part.bytes)
-            .map(|block| crate::cc_step_codec::carries_provider_state(&block))
-            .unwrap_or(false)
+    /// Admission's own classification, so the engine's drop placeholders number the
+    /// same parts admission numbered.
+    fn content(&self, entry: &Transcript, part: &Part) -> thalamus_runner_core::computed::Content {
+        match serde_json::from_str::<Value>(&part.bytes) {
+            Ok(block) => admission::content(&entry.role, &block),
+            Err(_) => thalamus_runner_core::computed::Content::Other(
+                cortexkit_role_llm_runner::tags::PartKind::EmptyText,
+            ),
+        }
     }
     fn unwritten_prefix_binding(&self) -> bool {
         self.unwritten_prefix_binding
@@ -300,9 +341,6 @@ impl Harness for NativeHarness<'_> {
     }
     fn is_signed_reasoning(&self, part: &Part) -> bool {
         signed(part)
-    }
-    fn is_text(&self, _part: &Part) -> bool {
-        false
     }
     fn tool_pair_split(&self, _: &[Transcript], plan: &Plan) -> bool {
         self.validation(plan).is_err_and(|e| e.contains("tool"))
@@ -404,8 +442,10 @@ pub fn append_guidance(body: &[u8], text: &str) -> Result<Vec<u8>, Error> {
 mod provider_state_tests {
     use super::*;
 
+    /// The model's text counts on every provider: a text block carrying a signature,
+    /// a phase, encrypted content or citations is numbered like any other.
     #[test]
-    fn native_harness_classifies_provider_state_from_each_text_block() {
+    fn native_harness_numbers_text_blocks_whatever_provider_state_they_carry() {
         let cache = std::sync::Mutex::default();
         let harness = NativeHarness {
             cache: &cache,
@@ -415,6 +455,14 @@ mod provider_state_tests {
             extended_ttl: false,
             unwritten_prefix_binding: false,
         };
+        let entry = Transcript {
+            ordinal: 0,
+            mid: "m".into(),
+            role: "assistant".into(),
+            parts: vec![],
+            completed_turn: true,
+            tag_rendered: true,
+        };
         for field in ["citations", "signature", "phase", "encrypted_content"] {
             let mut block = serde_json::json!({"type":"text","text":"bound text"});
             block[field] = serde_json::json!([]);
@@ -422,16 +470,53 @@ mod provider_state_tests {
                 key: "0".into(),
                 bytes: block.to_string(),
             };
-            assert!(harness.carries_provider_state(&part), "{field}");
+            assert_eq!(
+                harness.content(&entry, &part),
+                thalamus_runner_core::computed::Content::AssistantText("bound text".into()),
+                "{field}"
+            );
         }
-        assert!(!harness.carries_provider_state(&Part {
-            key: "0".into(),
-            bytes: r#"{"type":"text","text":"plain"}"#.into()
-        }));
-        // Not an Anthropic block field, so it does not mark the block as bound.
-        assert!(!harness.carries_provider_state(&Part {
-            key: "0".into(),
-            bytes: r#"{"type":"text","text":"plain","provider_state":{}}"#.into()
-        }));
+    }
+
+    /// A dropped tool result keeps its block and the call it answers: only its
+    /// content becomes the placeholder, and the request still passes the outbound
+    /// validator.
+    #[test]
+    fn a_dropped_tool_result_keeps_its_block_and_call_pairing() {
+        let call = SourceMessage::native(
+            0,
+            br#"{"role":"assistant","content":[{"type":"text","text":"reading"},{"type":"tool_use","id":"toolu_1","name":"read","input":{"path":"/x"}}]}"#.to_vec(),
+            vec![],
+        );
+        let result = SourceMessage::native(
+            1,
+            br#"{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","is_error":false,"content":[{"type":"text","text":"a very long output"}]}]}"#.to_vec(),
+            vec![],
+        );
+        let sources = vec![call.clone(), result.clone()];
+        let frozen: Vec<Box<RawValue>> = sources
+            .iter()
+            .map(|s| serde_json::from_slice(&s.ingest).unwrap())
+            .collect();
+        let mut plan = Plan::default();
+        plan.edits.push(Edit::ReplaceText {
+            mid: result.mid.clone(),
+            part: "0".into(),
+            text: "[dropped §2§]".into(),
+        });
+        let messages = assemble(&sources, &frozen, &plan).unwrap();
+        let value: Value = serde_json::from_str(messages[1].raw.get()).unwrap();
+        assert_eq!(
+            value["content"][0],
+            serde_json::json!({"type":"tool_result","tool_use_id":"toolu_1","is_error":false,"content":"[dropped §2§]"})
+        );
+        assert_eq!(
+            messages[0].raw.get(),
+            frozen[0].get(),
+            "the call is untouched"
+        );
+        let cache = std::sync::Mutex::default();
+        let body = br#"{"model":"claude-sonnet-4-5","max_tokens":16,"messages":[]}"#;
+        render(body, &messages, false, &cache).expect("the outbound validator accepts it");
     }
 }

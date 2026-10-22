@@ -81,46 +81,31 @@ fn transcript() -> Vec<Transcript> {
         mid: "m0".into(),
         role: "user".into(),
         completed_turn: true,
+        tag_rendered: true,
         parts: vec![Part {
             key: "0".into(),
             bytes: r#"{"type":"text","text":"hello"}"#.into(),
         }],
     }]
 }
-/// Gives every part of the fixture transcript its tag, as the gateway's admission does in
-/// the same commit that admits a message. A step refuses to reach a view boundary while any
-/// part that needs a tag has none.
-fn admit(session: &Session) {
-    let kind = thalamus_runner_core::PartKind::new(thalamus_runner_core::PartKind::TEXT).unwrap();
-    for entry in transcript() {
-        for (index, part) in entry.parts.iter().enumerate() {
-            let value: serde_json::Value = serde_json::from_str(&part.bytes).unwrap();
-            let text = value["text"].as_str().unwrap();
-            let digest = thalamus_runner_core::part_digest(text);
-            session
-                .tags
-                .assign(
-                    REFERENCE,
-                    "lineage",
-                    thalamus_runner_core::NewPart {
-                        mid: &entry.mid,
-                        part: u32::try_from(index).unwrap(),
-                        kind: &kind,
-                        digest: &digest,
-                        content: text,
-                    },
-                )
-                .unwrap();
-        }
-    }
+/// The admitted sources `transcript` presents: one user message.
+fn sources() -> Vec<thalamus_core::mid::cc_step_state::SourceMessage> {
+    let ingest = br#"{"role":"user","content":[{"type":"text","text":"hello"}]}"#.to_vec();
+    vec![thalamus_core::mid::cc_step_state::SourceMessage {
+        mid: "m0".into(),
+        ordinal: 0,
+        provenance: ingest.clone(),
+        ingest,
+    }]
 }
 struct Host;
 impl Harness for Host {
     fn is_signed_reasoning(&self, _: &Part) -> bool {
         false
     }
-    fn is_text(&self, _: &Part) -> bool {
-        true
+    fn content(&self, entry: &Transcript, part: &Part) -> thalamus_runner_core::computed::Content {
+        let block: serde_json::Value = serde_json::from_str(&part.bytes).unwrap();
+        super::super::admission::content(&entry.role, &block)
     }
     fn tool_pair_split(&self, _: &[Transcript], _: &Plan) -> bool {
         false
@@ -240,7 +225,13 @@ async fn setup_profile_echo_mismatch_refuses_without_recording() {
         .is_err());
     assert!(session.recorded_setup().unwrap().is_none());
     assert!(session
-        .boundary("lineage", &transcript(), &Host, SignedPolicy::Refuse)
+        .boundary(
+            "lineage",
+            &sources(),
+            &transcript(),
+            &Host,
+            SignedPolicy::Refuse
+        )
         .is_err());
 }
 #[tokio::test]
@@ -274,7 +265,6 @@ async fn view_ready_is_durable_before_ack_and_applies_only_at_a_boundary() {
         .setup(&fake, &request(), Duration::from_secs(1))
         .await
         .unwrap();
-    admit(&session);
     let ready = ViewReady::for_view(&fake.view.lock().unwrap());
     let delivery = Delivery {
         receipt: "stream-sequence-1".into(),
@@ -287,7 +277,13 @@ async fn view_ready_is_durable_before_ack_and_applies_only_at_a_boundary() {
     assert!(advanced(&session).applied_view_version.is_none());
     assert!(matches!(
         session
-            .boundary("lineage", &transcript(), &Host, SignedPolicy::Refuse)
+            .boundary(
+                "lineage",
+                &sources(),
+                &transcript(),
+                &Host,
+                SignedPolicy::Refuse
+            )
             .unwrap(),
         Boundary::View { version: 1, .. }
     ));
@@ -305,7 +301,6 @@ async fn mismatched_view_never_reaches_the_applied_boundary() {
         .setup(&fake, &request(), Duration::from_secs(1))
         .await
         .unwrap();
-    admit(&session);
     let ready = ViewReady::for_view(&fake.view.lock().unwrap());
     *fake.view.lock().unwrap() = CompactionView::new(
         REFERENCE,
@@ -332,7 +327,13 @@ async fn mismatched_view_never_reaches_the_applied_boundary() {
         .unwrap();
     assert_eq!(
         session
-            .boundary("lineage", &transcript(), &Host, SignedPolicy::Refuse)
+            .boundary(
+                "lineage",
+                &sources(),
+                &transcript(),
+                &Host,
+                SignedPolicy::Refuse
+            )
             .unwrap(),
         Boundary::Initial
     );

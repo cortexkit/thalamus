@@ -171,10 +171,10 @@ async fn a_tool_result_send_rides_the_first_tool_result_and_replays_byte_identic
 async fn tool_result_intent_retries_tag_entry_and_delivery_cuts_without_acknowledging() {
     for cut in ["tag", "entry", "delivery"] {
         let mut h = hosted();
-        let first =
-            h.f.call(&owner(), "session.send", send("hello", "first"))
-                .await
-                .unwrap();
+        // The plan renders tags, so the landing numbers the send's entry.
+        let mut hello = send("hello", "first");
+        hello["plan"] = super::compaction_tests::rendering_plan();
+        let first = h.f.call(&owner(), "session.send", hello).await.unwrap();
         let parent = first_user(&h);
         h.f.host
             .push_raw(&tool_step("a1", &parent, "c1", false).to_string());
@@ -189,7 +189,7 @@ async fn tool_result_intent_retries_tag_entry_and_delivery_cuts_without_acknowle
         h.f.host.push_raw(&next_step("a2", &parent).to_string());
         h.f.runner.observe(&h.session_ref()).await;
         let sql = match cut {
-            "tag" => "CREATE TRIGGER fail_landing BEFORE INSERT ON runner_tag_part WHEN NEW.mid LIKE 'thalamus-send-%' BEGIN SELECT RAISE(ABORT,'tag cut'); END;",
+            "tag" => "CREATE TRIGGER fail_landing BEFORE UPDATE ON runner_tag_session BEGIN SELECT RAISE(ABORT,'tag cut'); END;",
             "entry" => "CREATE TRIGGER fail_landing BEFORE INSERT ON harness_runner_entry WHEN NEW.origin='runner' BEGIN SELECT RAISE(ABORT,'entry cut'); END;",
             _ => "CREATE TRIGGER fail_landing BEFORE UPDATE ON harness_runner_send WHEN json_extract(NEW.record,'$.delivery')='tool_result' BEGIN SELECT RAISE(ABORT,'delivery cut'); END;",
         };
@@ -237,7 +237,9 @@ async fn tool_result_intent_retries_tag_entry_and_delivery_cuts_without_acknowle
             vec![Edit::Append {
                 mid: "a1".into(),
                 part: 1,
-                text: "\n\nreminder rides".into(),
+                // The send renders right after the tool result carrying it: the
+                // prompt is 1, the step's text 2, the tool result 3.
+                text: "\n\n§4§ reminder rides".into(),
                 field: Field::Output
             }]
         );
@@ -481,4 +483,238 @@ async fn pending_tool_result_send_is_retractable_before_its_boundary() {
         .host
         .session(|s| s.rows.join(""))
         .contains("reminder withdrawn"));
+}
+
+/// One assistant step whose tool call `c1` is followed by text the model wrote after
+/// it, as a provider that interleaves text and calls stores it.
+fn call_then_text(parent: &Value, finished: bool) -> Value {
+    let status = if finished { "completed" } else { "running" };
+    let mut info =
+        json!({"id": "a1", "role": "assistant", "parentID": parent, "time": {"created": 5}});
+    if finished {
+        info["finish"] = json!("tool-calls");
+        info["time"]["completed"] = json!(6);
+    }
+    json!({"info": info, "parts": [
+        tool("c1", status),
+        {"id": "a1-after", "type": "text", "text": "text after the call"}]})
+}
+
+/// The tag a read page shows for `mid`'s part `part`.
+fn tag_of(page: &Value, mid: &str, part: usize) -> Option<String> {
+    page["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["mid"] == mid)?["tags"][part]["tag"]
+        .as_str()
+        .map(str::to_owned)
+}
+
+/// A send delivered with a tool result renders inside that result, so the model's text
+/// written after the result in the same step moves one number on. A number the model
+/// or a reader saw never changes on one lineage: the landing moves the session to a
+/// new lineage, and the step renders the new numbers there, never the old ones beside
+/// the send's.
+#[tokio::test]
+async fn a_landing_that_renumbers_shown_parts_moves_the_session_to_a_new_lineage() {
+    let h = hosted();
+    let mut hello = send("hello", "first");
+    hello["plan"] = super::compaction_tests::rendering_plan();
+    h.f.call(&owner(), "session.send", hello).await.unwrap();
+    let parent = first_user(&h);
+    h.f.host
+        .push_raw(&call_then_text(&parent, false).to_string());
+    h.f.call(
+        &owner(),
+        "session.send",
+        ordered("rides", json!(["tool_result", "steer", "idle_start"])),
+    )
+    .await
+    .unwrap();
+    set_row(&h, 1, &call_then_text(&parent, true));
+    h.f.host.push_raw(&next_step("a2", &parent).to_string());
+    h.f.runner.observe(&h.session_ref()).await;
+    let before = h.read().await;
+    assert_eq!(tag_of(&before, "a1", 0).as_deref(), Some("§2§"));
+    assert_eq!(tag_of(&before, "a1", 1).as_deref(), Some("§3§"));
+    let outcome = h.step().await;
+    let StepOutcome::Send(rendered) = &outcome else {
+        panic!("the step was not sent: {outcome:?}");
+    };
+    // The send follows the tool result carrying it, and the text after the call is
+    // rendered with its new number in the same request.
+    assert_eq!(
+        appends(&outcome),
+        vec![Edit::Append {
+            mid: "a1".into(),
+            part: 0,
+            text: "\n\n§3§ reminder rides".into(),
+            field: Field::Output
+        }]
+    );
+    assert!(
+        rendered.edits.iter().any(|e| matches!(e,
+            Edit::Prepend { mid, part: 1, text, .. } if mid == "a1" && text == "§4§ ")),
+        "{:?}",
+        rendered.edits
+    );
+    let after = h.read().await;
+    assert_ne!(
+        after["lineage_id"], before["lineage_id"],
+        "a shown number changed on the same lineage"
+    );
+    assert_eq!(tag_of(&after, "a1", 1).as_deref(), Some("§4§"));
+}
+
+/// One finished assistant step holding call `c1` in `state`, then text after it.
+fn step_with_call(parent: &Value, state: Value) -> Value {
+    json!({"info": {"id": "a1", "role": "assistant", "parentID": parent, "finish": "tool-calls",
+        "time": {"created": 5, "completed": 6}},
+        "parts": [
+            {"id": "p-c1", "type": "tool", "callID": "c1", "tool": "read", "state": state},
+            {"id": "a1-after", "type": "text", "text": "text after the call"}]})
+}
+
+/// A failed call's error text is its result's text (OpenCode sends it to the model as
+/// the call's result): it counts, the step renders its number on that string, and a
+/// resolve answers it as stored, uncleaned like any tool output.
+#[tokio::test]
+async fn a_failed_tool_result_is_numbered_rendered_and_resolved() {
+    let h = hosted();
+    let mut hello = send("hello", "first");
+    hello["plan"] = super::compaction_tests::rendering_plan();
+    h.f.call(&owner(), "session.send", hello).await.unwrap();
+    let parent = first_user(&h);
+    let failed = json!({"status": "error", "input": {}, "error": "no such file §4§",
+        "time": {"start": 5, "end": 6}});
+    h.f.host
+        .push_raw(&step_with_call(&parent, failed).to_string());
+    h.f.host.push_raw(&next_step("a2", &parent).to_string());
+    h.f.runner.observe(&h.session_ref()).await;
+    let page = h.read().await;
+    assert_eq!(tag_of(&page, "a1", 0).as_deref(), Some("§2§"));
+    assert_eq!(tag_of(&page, "a1", 1).as_deref(), Some("§3§"));
+    let StepOutcome::Send(rendered) = h.step().await else {
+        panic!("the step was not sent");
+    };
+    assert!(
+        rendered.edits.iter().any(|e| matches!(e,
+            Edit::Prepend { mid, part: 0, text, field: Field::Output } if mid == "a1" && text == "§2§ ")),
+        "{:?}",
+        rendered.edits
+    );
+    let resolved =
+        h.f.call(&owner(), "session.resolve", json!({"tag": "§2§"}))
+            .await
+            .unwrap();
+    assert_eq!(resolved["content"], "no such file §4§");
+    assert_eq!(resolved["part"], "0");
+}
+
+/// A call still running counts nowhere. When the host later records its result, the
+/// stored message changed, so the session moves to a new lineage: the parts after the
+/// call take new numbers only there, never on the lineage a reader already saw. The
+/// renumbering waits for the next step boundary (the runner cannot tell from the
+/// stored rows alone whether a step is still running tools that were given the old
+/// numbers), so until then a read refuses as retryable rather than serve a part
+/// without its number.
+///
+/// The host stays busy throughout: the run that the first send started is still
+/// active. An idle host applies the renumbering at once instead
+/// (`a_revert_while_idle_is_read_at_once_with_new_numbers_on_a_new_lineage`).
+#[tokio::test]
+async fn a_call_finishing_later_renumbers_only_on_a_new_lineage() {
+    let h = hosted();
+    let mut hello = send("hello", "first");
+    hello["plan"] = super::compaction_tests::rendering_plan();
+    h.f.call(&owner(), "session.send", hello).await.unwrap();
+    let parent = first_user(&h);
+    let running = json!({"status": "running", "input": {}, "time": {"start": 5}});
+    h.f.host
+        .push_raw(&step_with_call(&parent, running).to_string());
+    h.f.runner.observe(&h.session_ref()).await;
+    let before = h.read().await;
+    assert_eq!(
+        tag_of(&before, "a1", 0),
+        None,
+        "a running call counts nowhere"
+    );
+    assert_eq!(tag_of(&before, "a1", 1).as_deref(), Some("§2§"));
+    let done = json!({"status": "completed", "input": {}, "output": "contents",
+        "title": "read", "metadata": {}, "time": {"start": 5, "end": 6}});
+    set_row(&h, 1, &step_with_call(&parent, done));
+    h.f.runner.observe(&h.session_ref()).await;
+    let waiting =
+        h.f.call(&owner(), "session.read", json!({}))
+            .await
+            .expect_err("a read served numbers the step boundary has not adopted");
+    assert_eq!(waiting.code, "transient", "{waiting:?}");
+    h.f.host.push_raw(&next_step("a2", &parent).to_string());
+    let StepOutcome::Send(rendered) = h.step().await else {
+        panic!("the step was not sent");
+    };
+    assert!(
+        rendered.edits.iter().any(|e| matches!(e,
+            Edit::Prepend { mid, part: 0, text, field: Field::Output } if mid == "a1" && text == "§2§ ")),
+        "{:?}",
+        rendered.edits
+    );
+    let after = h.read().await;
+    assert_ne!(
+        after["lineage_id"], before["lineage_id"],
+        "a shown number changed on the same lineage"
+    );
+    assert_eq!(tag_of(&after, "a1", 0).as_deref(), Some("§2§"));
+    assert_eq!(tag_of(&after, "a1", 1).as_deref(), Some("§3§"));
+}
+
+/// The host's history changes while no run is active: an earlier message is gone, as
+/// after a revert, so the message after it moves one number down. No step is running
+/// whose tools could hold the old numbers, so the new numbering applies at once, on a
+/// new lineage: a read straight after shows the new numbers and does not refuse.
+#[tokio::test]
+async fn a_revert_while_idle_is_read_at_once_with_new_numbers_on_a_new_lineage() {
+    let h = hosted();
+    let mut hello = send("hello", "first");
+    hello["plan"] = super::compaction_tests::rendering_plan();
+    h.f.call(&owner(), "session.send", hello).await.unwrap();
+    let parent = first_user(&h);
+    // The run ends with an answer, and the host is idle from here on.
+    h.f.host.answer(&h.f.host.only(), "general kenobi", None);
+    let later = json!({"info": {"id": "a2", "role": "assistant", "parentID": parent,
+        "finish": "stop", "time": {"created": 8, "completed": 9}},
+        "parts": [{"id": "a2-text", "type": "text", "text": "later"}]});
+    h.f.host.push_raw(&later.to_string());
+    h.f.runner.observe(&h.session_ref()).await;
+    let before = h.read().await;
+    let answer = h.f.host.session(|s| {
+        serde_json::from_str::<Value>(&s.rows[1]).unwrap()["info"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    });
+    assert_eq!(tag_of(&before, &answer, 0).as_deref(), Some("§2§"));
+    assert_eq!(tag_of(&before, "a2", 0).as_deref(), Some("§3§"));
+    let id = h.f.host.only();
+    h.f.host
+        .sessions
+        .lock()
+        .unwrap()
+        .get_mut(&id)
+        .unwrap()
+        .rows
+        .remove(1);
+    h.f.runner.observe(&h.session_ref()).await;
+    let after = h.read().await;
+    assert_ne!(
+        after["lineage_id"], before["lineage_id"],
+        "a shown number changed on the same lineage"
+    );
+    assert_eq!(
+        tag_of(&after, &answer, 0),
+        None,
+        "the reverted answer is gone"
+    );
+    assert_eq!(tag_of(&after, "a2", 0).as_deref(), Some("§2§"));
 }

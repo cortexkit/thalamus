@@ -32,7 +32,7 @@ fn aft_tool_row() -> Value {
 #[test]
 fn a_tool_results_output_and_each_large_metadata_string_are_described_separately_in_place() {
     let row = aft_tool_row();
-    let (described, parts) = describe(&row).unwrap();
+    let (described, parts) = describe(&row, false).unwrap();
     let served = described.serve(0).unwrap();
     let tool = &served["parts"][1];
     // The pairing and identity of the call stay as stored.
@@ -77,15 +77,40 @@ fn a_tool_results_output_and_each_large_metadata_string_are_described_separately
             StoredPart {
                 part: "0".into(),
                 digest: content_digest(&row["parts"][0]),
-                tag_kind: Some("text".into()),
+                tag_kind: Some("assistant_text".into()),
             },
             StoredPart {
                 part: "1".into(),
                 digest: content_digest(&row["parts"][1]),
-                tag_kind: Some("tool_result".into()),
+                tag_kind: Some("tool_result_text".into()),
             },
         ]
     );
+}
+
+/// A descriptor record describes the message as a read exposes it: the model's text is
+/// cleaned of the tag notation it wrote when the run that wrote it rendered tags, and
+/// left as stored otherwise. A part that cleans to nothing does not count.
+#[test]
+fn descriptors_describe_the_cleaned_model_text_of_a_tag_rendering_run() {
+    let row = json!({
+        "info": {"id": "msg_a", "role": "assistant", "time": {"created": 1, "completed": 2}},
+        "parts": [
+            {"id": "prt_a", "type": "text", "text": "§4§ mine"},
+            {"id": "prt_b", "type": "text", "text": "§5§"}
+        ]
+    });
+    let (described, parts) = describe(&row, true).unwrap();
+    let served = described.serve(0).unwrap();
+    assert_eq!(served["parts"][0]["text"], "mine");
+    assert_eq!(parts[0].tag_kind.as_deref(), Some("assistant_text"));
+    assert_eq!(
+        parts[1].tag_kind, None,
+        "a part cleaned to nothing does not count"
+    );
+    let (described, parts) = describe(&row, false).unwrap();
+    assert_eq!(described.serve(0).unwrap()["parts"][0]["text"], "§4§ mine");
+    assert_eq!(parts[1].tag_kind.as_deref(), Some("assistant_text"));
 }
 
 #[test]
@@ -98,7 +123,7 @@ fn byte_backed_file_parts_become_top_level_media_refs_and_url_files_stay_inline(
             {"id": "prt_url", "type": "file", "mime": "image/png", "url": "https://example.org/x.png"}
         ]
     });
-    let (described, parts) = describe(&row).unwrap();
+    let (described, parts) = describe(&row, false).unwrap();
     let served = described.serve(0).unwrap();
     assert_eq!(served["parts"][0]["type"], "media_ref");
     assert_eq!(served["parts"][0]["part"], "0");
@@ -117,7 +142,7 @@ fn reasoning_text_is_described_and_its_provider_metadata_kept() {
         "parts": [{"id": "prt_r", "type": "reasoning", "text": big('r', PART_INLINE_MAX + 1),
                    "metadata": {"anthropic": {"signature": signature, "redacted": big('e', PART_INLINE_MAX + 1)}}}]
     });
-    let served = describe(&row).unwrap().0.serve(0).unwrap();
+    let served = describe(&row, false).unwrap().0.serve(0).unwrap();
     let part = &served["parts"][0];
     assert_eq!(part["text"]["type"], "reasoning_ref");
     assert_eq!(part["metadata"], row["parts"][0]["metadata"]);
@@ -132,7 +157,7 @@ fn large_tool_arguments_become_an_args_ref_named_for_the_tool() {
         "parts": [{"id": "prt_t", "type": "tool", "callID": "call_9", "tool": "write",
                    "state": {"status": "error", "input": input, "error": "denied", "time": {"start": 1, "end": 2}}}]
     });
-    let served = describe(&row).unwrap().0.serve(0).unwrap();
+    let served = describe(&row, false).unwrap().0.serve(0).unwrap();
     let state = &served["parts"][0]["state"];
     assert_eq!(state["input"]["type"], "args_ref");
     assert_eq!(state["input"]["name"], "write");
@@ -154,7 +179,7 @@ fn many_inline_sized_metadata_strings_fall_back_largest_first_within_the_budget(
         "parts": [{"id": "prt_t", "type": "tool", "callID": "call_m", "tool": "aft",
                    "state": {"status": "completed", "input": {}, "output": "", "metadata": {"aft": texts}}}]
     });
-    let described = describe(&row).unwrap().0;
+    let described = describe(&row, false).unwrap().0;
     let served = described.serve(0).unwrap();
     let files = served["parts"][0]["state"]["metadata"]["aft"]
         .as_array()

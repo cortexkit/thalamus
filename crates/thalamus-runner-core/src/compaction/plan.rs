@@ -2,7 +2,8 @@ use serde::{Deserialize, Serialize};
 
 use super::contract::view::{CompactionView, TranscriptMessage, ViewRange};
 pub use super::edits::Edits;
-use crate::Tag;
+use crate::computed::{self, Content, Numbering};
+use cortexkit_role_llm_runner::tags::{self, PartKind};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -21,6 +22,10 @@ pub struct Transcript {
     pub parts: Vec<Part>,
     /// False for any entry whose reasoning belongs to the current user turn.
     pub completed_turn: bool,
+    /// Whether the run that wrote this entry rendered tags. Decides whether the
+    /// model's text in it is cleaned of tag notation on every exposure, whatever the
+    /// current run renders.
+    pub tag_rendered: bool,
 }
 
 impl Transcript {
@@ -90,21 +95,12 @@ pub trait Harness {
         Ok(())
     }
     fn is_signed_reasoning(&self, part: &Part) -> bool;
-    /// True only for plain text or tool-result text, never thinking, reasoning,
-    /// or tool-call arguments. Host schemas decide which field carries that text.
-    fn is_text(&self, part: &Part) -> bool;
-    /// Whether admission must assign a ledger tag before exposing this part. A
-    /// harness may carry renderable text that its ledger deliberately does not tag.
-    fn requires_tag(&self, part: &Part) -> bool {
-        self.is_text(part)
-    }
+    /// What the part holds in the contract's terms: its text for user text, the
+    /// model's text and a tool result's text, and otherwise the contract kind it maps
+    /// to. Host schemas decide which field carries the text. The same answer feeds the
+    /// numbering, so a runner builds its numbering stream from this very function.
+    fn content(&self, entry: &Transcript, part: &Part) -> Content;
     fn tool_pair_split(&self, transcript: &[Transcript], plan: &Plan) -> bool;
-    /// True for a model-written text part that carries provider state (a signature,
-    /// an item id, a phase) which travels back to the provider with its text. Such text
-    /// renders exactly as stored: its tag is metadata only.
-    fn carries_provider_state(&self, _part: &Part) -> bool {
-        false
-    }
     fn role_order_broken(&self, _transcript: &[Transcript], _plan: &Plan) -> bool {
         false
     }
@@ -205,8 +201,6 @@ impl Index {
 }
 
 pub(crate) type TagEdits = HashMap<u64, Arc<Edit>>;
-pub type Tags = HashMap<String, Vec<(u32, Tag)>>;
-pub type Decisions = HashMap<String, HashMap<String, bool>>;
 
 /// Tags are added only to untouched transcript text, never to provider replacements.
 pub struct PlanInput<'a, H> {
@@ -217,11 +211,26 @@ pub struct PlanInput<'a, H> {
     pub signed_policy: SignedPolicy,
 }
 
-#[derive(Clone, Copy)]
-pub struct TagPolicy<'a> {
-    pub render_tags: bool,
-    pub render_assistant_text_tags: bool,
-    pub frozen: &'a Decisions,
+/// How a step shows tag numbers.
+#[derive(Clone, Copy, Debug)]
+pub enum TagRender<'a> {
+    /// The session's plan renders no tags: no part shows a number. The model's text a
+    /// tag-rendering run wrote is still shown cleaned.
+    Off,
+    /// The runner renders every counted part with its number from this numbering.
+    Render(&'a Numbering),
+    /// The runner's own admission already put these numbers into the bytes it
+    /// forwards; the step only renders the placeholders of dropped counted parts.
+    Frozen(&'a Numbering),
+}
+
+impl<'a> TagRender<'a> {
+    pub fn numbering(self) -> Option<&'a Numbering> {
+        match self {
+            Self::Off => None,
+            Self::Render(numbering) | Self::Frozen(numbering) => Some(numbering),
+        }
+    }
 }
 
 pub fn build(input: PlanInput<'_, impl Harness>) -> PlanOutcome {
@@ -379,66 +388,144 @@ pub fn preferred_plan(view: &CompactionView) -> Plan {
     plan
 }
 
-/// Append tags for the supplied transcript suffix. Engine commits the returned
-/// assistant first-render choices before exposing the updated plan to its caller.
+/// The text a part's [`Content`] carries as stored, before cleaning.
+fn raw_text(content: &Content) -> Option<&str> {
+    match content {
+        Content::UserText(text) | Content::AssistantText(text) | Content::ToolResultText(text) => {
+            Some(text)
+        }
+        Content::ToolResultImageOnly | Content::Other(_) => None,
+    }
+}
+
+/// A counted part the numbering does not hold: the runner has not brought the
+/// numbering up to date with this transcript, and rendering now would show the model a
+/// part without its number.
+pub(crate) const NUMBERING_NOT_READY: &str = "tag_numbering_not_ready";
+
+/// Render the supplied transcript suffix's parts: each counted part with its number,
+/// and the model's text cleaned when a tag-rendering run wrote it. Parts a view
+/// replaced or edited are left to the view. A counted part renders
+/// `render_counted_text`: a bare prefix edit when the stored text needs no change, so
+/// the host's bytes stay untouched, else the whole cleaned and prefixed text. An
+/// image-only tool result renders its label.
 pub(crate) fn append_tags(
     plan: &mut Plan,
     index: &Index,
     entries: &[Transcript],
-    tags: &Tags,
-    policy: TagPolicy<'_>,
+    numbering: Option<&Numbering>,
     harness: &impl Harness,
     reusable: &mut TagEdits,
-) -> Vec<(String, String, bool)> {
+) -> Result<(), &'static str> {
     let mut edits = Vec::new();
-    let mut decisions = Vec::new();
     for entry in entries {
         if index.covered(entry.ordinal) {
             continue;
         }
-        let rows = tags.get(&entry.mid).map(Vec::as_slice).unwrap_or_default();
-        let mut row_at = 0;
-        for (at, part) in entry.parts.iter().enumerate() {
-            let replaced = index.edited(&entry.mid, &part.key);
-            let frozen = policy
-                .frozen
-                .get(&entry.mid)
-                .and_then(|parts| parts.get(&part.key))
-                .copied();
-            let assistant_allowed = entry.role != "assistant"
-                || frozen.unwrap_or(
-                    policy.render_assistant_text_tags && !harness.carries_provider_state(part),
-                );
-            while row_at < rows.len() && (rows[row_at].0 as usize) < at {
-                row_at += 1;
+        let writer = computed::writer(entry.tag_rendered);
+        for part in &entry.parts {
+            if index.edited(&entry.mid, &part.key) {
+                continue;
             }
-            let tag = rows
-                .get(row_at)
-                .filter(|row| row.0 as usize == at)
-                .map(|row| row.1);
-            let mut tagged = false;
-            if !replaced && harness.is_text(part) && assistant_allowed {
-                if let Some(tag) = tag.filter(|_| policy.render_tags) {
+            let content = harness.content(entry, part);
+            let raw = raw_text(&content).map(str::to_owned);
+            let classified = computed::classify(content, writer);
+            let counted = tags::counts(classified.kind);
+            let number = match numbering {
+                Some(numbering) if counted => Some(
+                    numbering
+                        .number_of(&entry.mid, &part.key)
+                        .ok_or(NUMBERING_NOT_READY)?,
+                ),
+                _ => None,
+            };
+            let edit = |text: String| {
+                Arc::new(Edit::ReplaceText {
+                    mid: entry.mid.clone(),
+                    part: part.key.clone(),
+                    text,
+                })
+            };
+            match (number, classified.exposed) {
+                (Some(number), _) if classified.kind == PartKind::ToolResultImageOnly => {
                     edits.push(
                         reusable
-                            .entry(tag.number())
+                            .entry(number)
+                            .or_insert_with(|| edit(tags::image_label(number)))
+                            .clone(),
+                    );
+                }
+                (Some(number), Some(exposed)) => {
+                    let unchanged = raw.as_deref() == Some(exposed.as_str())
+                        && tags::strip_leading_tag_notation(&exposed) == exposed;
+                    edits.push(
+                        reusable
+                            .entry(number)
                             .or_insert_with(|| {
-                                Arc::new(Edit::PrependTag {
-                                    mid: entry.mid.clone(),
-                                    part: part.key.clone(),
-                                    text: format!("{tag} "),
-                                })
+                                if unchanged {
+                                    Arc::new(Edit::PrependTag {
+                                        mid: entry.mid.clone(),
+                                        part: part.key.clone(),
+                                        text: tags::render_counted_text(number, ""),
+                                    })
+                                } else {
+                                    edit(tags::render_counted_text(number, &exposed))
+                                }
                             })
                             .clone(),
                     );
-                    tagged = true;
                 }
-            }
-            if entry.role == "assistant" && !replaced && harness.is_text(part) && frozen.is_none() {
-                decisions.push((entry.mid.clone(), part.key.clone(), tagged));
+                (None, Some(exposed)) if raw.as_deref() != Some(exposed.as_str()) => {
+                    edits.push(edit(exposed));
+                }
+                _ => {}
             }
         }
     }
     plan.edits.append_shared(edits);
-    decisions
+    Ok(())
+}
+
+/// Render a dropped counted part as its placeholder, `[dropped §N§]`, in place of
+/// removing it: the part keeps its number and its place, and a dropped tool result
+/// keeps its call pairing, since only its text is replaced. Removals of parts that do
+/// not count (signed reasoning a strip removed, an attachment) stay removals.
+pub(crate) fn render_drops(
+    plan: &mut Plan,
+    transcript: &[Transcript],
+    numbering: &Numbering,
+    harness: &impl Harness,
+) {
+    let entries: HashMap<&str, &Transcript> = transcript
+        .iter()
+        .map(|entry| (entry.mid.as_str(), entry))
+        .collect();
+    let rendered: Vec<Edit> = plan
+        .edits
+        .iter()
+        .map(|edit| {
+            let Edit::RemovePart { mid, part } = edit else {
+                return edit.clone();
+            };
+            let number = entries.get(mid.as_str()).and_then(|entry| {
+                let stored = entry.parts.iter().find(|p| p.key == *part)?;
+                let classified = computed::classify(
+                    harness.content(entry, stored),
+                    computed::writer(entry.tag_rendered),
+                );
+                tags::counts(classified.kind)
+                    .then(|| numbering.number_of(mid, part))
+                    .flatten()
+            });
+            match number {
+                Some(number) => Edit::ReplaceText {
+                    mid: mid.clone(),
+                    part: part.clone(),
+                    text: tags::dropped_placeholder(number),
+                },
+                None => edit.clone(),
+            }
+        })
+        .collect();
+    plan.edits = rendered.into();
 }

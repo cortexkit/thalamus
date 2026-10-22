@@ -899,3 +899,27 @@ test("a shim exchange turns off the runtime's own fetch timeout and keeps its de
     globalThis.fetch = original;
   }
 });
+
+test("an output edit of a failed call changes the string OpenCode sends the model as its result", () => {
+  const failed = (state) => ({
+    info: { id: "mf", role: "assistant", time: { created: 1, completed: 2 } },
+    parts: [{ type: "tool", tool: "bash", callID: "c1", state: { input: {}, time: { start: 1, end: 2 }, ...state } }],
+  });
+  const view = compile(1, [
+    { op: "prepend", mid: "mf", part: 0, text: "§7§ ", field: "output" },
+    { op: "append", mid: "mf", part: 0, text: "\n\nreminder", field: "output" },
+  ]);
+  // A plain failure is sent as its error text.
+  const plain = [failed({ status: "error", error: "command not found" })];
+  apply(plain, view);
+  assert.equal(plain[0].parts[0].state.error, "§7§ command not found\n\nreminder");
+  // An interrupted call that produced output is sent as that output instead.
+  const interrupted = [failed({ status: "error", error: "aborted", metadata: { interrupted: true, output: "partial" } })];
+  apply(interrupted, view);
+  assert.equal(interrupted[0].parts[0].state.metadata.output, "§7§ partial\n\nreminder");
+  assert.equal(interrupted[0].parts[0].state.error, "aborted");
+  // A completed call keeps editing its output.
+  const done = [failed({ status: "completed", output: "listing" })];
+  apply(done, view);
+  assert.equal(done[0].parts[0].state.output, "§7§ listing\n\nreminder");
+});

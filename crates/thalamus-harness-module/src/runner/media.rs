@@ -29,7 +29,8 @@ use serde_json::Value;
 use thalamus_runner_core::media::{self, Described, Payload};
 
 /// One top-level part as a descriptors read needs it without the inline part: its key,
-/// its content digest and, when it can carry a tag, the tag kind the ledger matches.
+/// its content digest and, when it counts for a tag number, its kind in the tag
+/// contract's terms (`assistant_text`, `tool_result_text`, ...).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct StoredPart {
     pub part: String,
@@ -118,25 +119,40 @@ fn part_payloads(part: &Value, index: usize, out: &mut Vec<Payload>) {
     }
 }
 
-/// The descriptors of `message`, and its parts' stored facts.
-pub(crate) fn describe(message: &Value) -> Result<(Described, Vec<StoredPart>), String> {
-    let parts: Vec<(String, &Value)> = message["parts"]
+/// The descriptors of `message`, and its parts' stored facts. `tag_rendered` is
+/// whether the run that wrote the message rendered tags: the descriptors are of the
+/// message as a read exposes it, with the model's text cleaned where that run rendered
+/// tags, and each part's counted kind is the one an inline read decides from the
+/// stored bytes.
+pub(crate) fn describe(
+    message: &Value,
+    tag_rendered: bool,
+) -> Result<(Described, Vec<StoredPart>), String> {
+    let kinds = crate::compaction::service::Compaction::counted_kinds(tag_rendered, message)
+        .map_err(|error| error.to_string())?;
+    let cleaned = crate::compaction::opencode::exposed(message, tag_rendered);
+    let exposed = cleaned.as_ref().unwrap_or(message);
+    let parts: Vec<(String, &Value)> = exposed["parts"]
         .as_array()
         .into_iter()
         .flatten()
         .enumerate()
         .map(|(index, part)| (index.to_string(), part))
         .collect();
-    let described = Described::intake(message, &parts, payloads(message))?;
+    let described = Described::intake(exposed, &parts, payloads(exposed))?;
     let stored = described
         .part_digests
         .iter()
-        .zip(&parts)
-        .map(|(digest, (_, part))| StoredPart {
+        .zip(kinds)
+        .map(|(digest, kind)| StoredPart {
             part: digest.part.clone(),
             digest: digest.digest.clone(),
-            tag_kind: crate::compaction::opencode::taggable(part)
-                .map(|(kind, _)| kind.as_str().to_owned()),
+            tag_kind: kind.map(|kind| {
+                serde_json::to_value(kind)
+                    .ok()
+                    .and_then(|kind| kind.as_str().map(str::to_owned))
+                    .unwrap_or_default()
+            }),
         })
         .collect();
     Ok((described, stored))

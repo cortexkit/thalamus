@@ -345,19 +345,24 @@ async fn entry_cost_snapshot_residuals_at_20000() {
 
 #[tokio::test]
 async fn lineage_transition_reopens_with_prefix_tags_and_reclaims_old_bodies() {
+    // The new lineage's numbers cannot be exposed, so the transition stays pending.
     let mut h = super::compaction_tests::hosted();
     h.admit().await;
     let before = h.read().await;
     let old_lineage = before["lineage_id"].as_str().unwrap().to_owned();
-    let mid = before["messages"][1]["mid"].as_str().unwrap();
     {
         let mut hosts = h.f.host.sessions.lock().unwrap();
         let host = hosts.values_mut().next().unwrap();
         let mut row: Value = serde_json::from_str(&host.rows[1]).unwrap();
         row["parts"][0]["text"] = json!("replacement assistant text");
+        // One more counted part, so the new lineage exposes a higher number.
+        row["parts"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":"prt_extra","type":"text","text":"added"}));
         host.rows[1] = row.to_string();
     }
-    h.f.store.with_conn(|conn|conn.execute_batch(&format!("CREATE TRIGGER fail_transition_tags BEFORE INSERT ON runner_tag_part WHEN NEW.mid='{mid}' BEGIN SELECT RAISE(ABORT,'tag catchup cut'); END;"))).unwrap();
+    h.f.store.with_conn(|conn|conn.execute_batch("CREATE TRIGGER fail_transition_tags BEFORE UPDATE ON runner_tag_session BEGIN SELECT RAISE(ABORT,'tag catchup cut'); END;")).unwrap();
     assert_eq!(
         h.f.call(&owner(), "session.read", json!({}))
             .await

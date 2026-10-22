@@ -27,7 +27,7 @@ use thalamus_core::{
     CommandWakeSink, DeferredCommandStore, MidStore, ResponseObservationStore, Transform,
     TransformInput, TransformOutcome, TransformResult, TransformSurfaceState, UsageStore,
 };
-use thalamus_runner_core::TagLedger;
+use thalamus_runner_core::TagStore;
 mod cut;
 mod delivery;
 pub mod message_cache;
@@ -98,7 +98,7 @@ pub(crate) struct LaneInner {
     bus: Arc<dyn Bus>,
     mids: Arc<MidStore>,
     ledger: Arc<StepLedger>,
-    tags: TagLedger,
+    tags: TagStore,
     provider_contexts: ProviderContexts,
     journal: CutJournal,
     usage_store: UsageStore,
@@ -239,7 +239,7 @@ impl StepLane {
         let high_water =
             self.inner
                 .tags
-                .high_water(&reference)
+                .exposed(&reference)
                 .map_err(|error| crate::ManagementError {
                     code: "store_unavailable",
                     message: error.to_string(),
@@ -312,7 +312,7 @@ impl StepLane {
                     .map_err(|e| e.to_string())?
                     .with_high_water(config.high_water.clone()),
             ),
-            tags: TagLedger::from_shared(shared.clone(), config.high_water)
+            tags: TagStore::from_shared(shared.clone(), config.high_water)
                 .map_err(|e| e.to_string())?,
             provider_contexts: ProviderContexts::from_shared(shared.clone())
                 .map_err(|e| e.to_string())?,

@@ -187,7 +187,8 @@ async fn projection_reader_costs_at_20000() {
                 },
             )
             .await
-            .unwrap();
+            .unwrap()
+            .expect("the landing kept the lineage");
     let landing = take_visits();
     assert_eq!(count(&h), before + 1, "the send's entry was not appended");
     assert!(rendered.edits.iter().any(|e| matches!(e, crate::bridge::shim::Edit::Append { mid, text, .. } if mid == "t1" && text.ends_with("reminder rides"))), "{:?}", rendered.edits);
@@ -206,7 +207,8 @@ async fn projection_reader_costs_at_20000() {
                 },
             )
             .await
-            .unwrap();
+            .unwrap()
+            .expect("the landing kept the lineage");
     let replay_visits = take_visits();
     assert_eq!(replay.edits, rendered.edits);
     report("tool_result_replay", &replay_visits);

@@ -20,6 +20,35 @@ pub(super) fn lineage_id(session_ref: &str, generation: u64) -> String {
     let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
     format!("lin_g{generation}_{hex}")
 }
+
+/// Whether a model step may be running while the numbering is brought up to date.
+/// A renumbering found while a step runs its tool calls waits for that step's
+/// boundary, so a tool resolving a number it was given finds the part the model
+/// meant. With no step running there is nothing to wait for, and the new numbering
+/// applies at once: otherwise a session left idle after its history changed would
+/// refuse every read until its next turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StepState {
+    /// A step may be running, or the host's state is not known.
+    MayBeRunning,
+    /// The host is idle or gone: no step is running.
+    NoneRunning,
+}
+
+impl StepState {
+    /// What the host's reported state says about a running step. A state that could
+    /// not be read counts as possibly running, so it never releases a held renumbering.
+    pub(super) fn of_host(state: host::HostState) -> Self {
+        match state {
+            host::HostState::Idle | host::HostState::Ended => Self::NoneRunning,
+            host::HostState::Busy | host::HostState::Unknown => Self::MayBeRunning,
+        }
+    }
+
+    pub(super) fn at_step_boundary(self) -> bool {
+        self == Self::NoneRunning
+    }
+}
 use cortexkit_role_llm_runner::tags::{ResolveReply, ResolveRequest};
 
 /// The `role_versions` entry every provider's read route must declare for this role.
@@ -92,6 +121,13 @@ pub(super) fn lineage_of<'a>(
         session_ref,
         lineage: &session.lineage,
         source,
+        // A compaction item carries its own copy of the plan's flag; both must agree
+        // that tags render.
+        render_tags: session.render_tags
+            && session
+                .compaction
+                .as_ref()
+                .is_none_or(|record| record.item.render_tags),
         model: running_model(session).map(|m| (m.provider.as_str(), m.id.as_str())),
     }
 }
@@ -113,10 +149,14 @@ impl Runner {
                 .store
                 .snapshot(session_ref, |tx| tx.full_entry_snapshot(&session.lineage))?;
             let mut entries = Vec::with_capacity(page.entries.len());
+            let mut tag_rendered = Vec::with_capacity(page.entries.len());
             for stored in page.entries {
                 entries.push((stored.ordinal, entry(stored.ordinal, &stored.raw)?));
+                tag_rendered.push(stored.tag_rendered);
             }
-            return Ok(Box::new(crate::compaction::source::FullSlice::new(entries)));
+            return Ok(Box::new(
+                crate::compaction::source::FullSlice::with_tag_rendered(entries, tag_rendered),
+            ));
         }
         Ok(Box::new(super::compaction_source::StoredLineage::open(
             &self.store,
@@ -267,10 +307,16 @@ impl Runner {
         Ok(())
     }
 
-    /// After the transcript moved: carry tags across a lineage change, detect lost
-    /// runner state, tag and announce new entries, and write a due native marker.
+    /// After the transcript moved: detect lost runner state, bring the numbering up to
+    /// date and announce new entries, and write a due native marker. `step` says
+    /// whether a model step may be running, which decides whether a renumbering
+    /// applies now or waits for that step's boundary.
     /// Callers hold the session's lock.
-    pub(super) async fn compaction_observed(&self, session_ref: &str) -> Result<(), Error> {
+    pub(super) async fn compaction_observed(
+        &self,
+        session_ref: &str,
+        step: StepState,
+    ) -> Result<(), Error> {
         let Some(compaction) = self.compaction() else {
             return Ok(());
         };
@@ -281,28 +327,22 @@ impl Runner {
             return Ok(());
         }
         let mut source = self.compaction_source(session_ref, &session)?;
-        // After the host's history changed, the replaced lineage's leading entries that
-        // stayed identical keep their tags. The transition row recorded how many there
-        // are when the new lineage was written, so neither lineage is read again here.
+        // After the host's history changed, the transition row records how many leading
+        // entries the replaced lineage shares with this one, for the notice's descent.
+        // Tag numbers need nothing carried: the new lineage computes its own.
         let changed = self.store.snapshot(session_ref, |tx| {
             tx.pending_transition_prefix(&session.lineage)
         })?;
-        if let Some((old_lineage, kept)) = &changed {
-            let kept = (*kept).min(source.len() as u64);
-            let keep = self
-                .store
-                .snapshot(session_ref, |tx| tx.entry_mids(&session.lineage, 0, kept))?;
-            compaction.lineage_changed(session_ref, old_lineage, &session.lineage, &keep)?;
-        }
         let transition = changed.as_ref().map(|(from, kept)| Transition {
             from: from.as_str(),
             kept: *kept,
         });
         let Some(mut record) = session.compaction.clone() else {
-            // Every session's parts carry tags, compacted or not.
-            compaction.tag_session(
+            // A session without a provider still numbers its parts when its plan
+            // renders tags, so reads show the numbers its steps render.
+            compaction.numbering(
                 &lineage_of(session_ref, &session, source.as_ref()),
-                transition.as_ref(),
+                step.at_step_boundary(),
             )?;
             self.store
                 .write(session_ref, |tx| tx.complete_transition(&session.lineage))?;
@@ -329,6 +369,7 @@ impl Runner {
                 lineage_of(session_ref, &session, source.as_ref()),
                 &mut record,
                 transition.as_ref(),
+                step.at_step_boundary(),
             )
             .await?;
         if let Some(host) = &session.host {
@@ -373,7 +414,10 @@ impl Runner {
         let now = self.now();
         self.store
             .write(session_ref, |tx| tx.put_session(&session, now))?;
-        self.compaction_observed(session_ref).await
+        // The host is not asked here; the next observation releases a held renumbering
+        // once it finds the host idle.
+        self.compaction_observed(session_ref, StepState::MayBeRunning)
+            .await
     }
 
     fn lost(
@@ -393,8 +437,9 @@ impl Runner {
         self.move_lineage(session_ref, session, lineage_id(session_ref, generation))
     }
 
-    /// Restore repair differs from missing/corrupt tag state: surviving parts still
-    /// have the exact addresses already rendered, and must not be re-tagged.
+    /// A restore of an older store: the session moves to a new lineage numbered from a
+    /// checkpoint at the restore's tag bound, so no number the model may have seen
+    /// before the restore names another part.
     pub(crate) fn continue_after_restore(
         &self,
         lost: &thalamus_runner_core::high_water::LostSession,
@@ -410,12 +455,15 @@ impl Runner {
         let compaction = self
             .compaction()
             .ok_or("compaction service missing at restore barrier")?;
-        compaction
-            .ledger()
-            .retain_after_restore(&lost.session, &lineage, lost.tag_floor)?;
+        let bound = session
+            .compaction
+            .as_ref()
+            .map_or(0, |record| record.tag_floor)
+            .max(lost.tag_floor);
+        let exposed = compaction.restart_numbering(&lost.session, bound)?;
         if let Some(record) = &mut session.compaction {
             record.setup = None;
-            record.tag_floor = record.tag_floor.max(lost.tag_floor);
+            record.tag_floor = record.tag_floor.max(exposed);
             record.notice_floor = record.notice_floor.max(lost.notice_seq_floor);
             record.applied_floor = 0;
         }
@@ -424,8 +472,25 @@ impl Runner {
         Ok(())
     }
 
+    /// Move the session to a new lineage, keeping its stored entries, because a number
+    /// a part already showed is about to change: within one lineage a number names one
+    /// part, so a renumbering is only ever exposed on a new lineage.
+    pub(super) fn renumber_lineage(
+        &self,
+        session_ref: &str,
+        session: &mut SessionRecord,
+    ) -> Result<(), Error> {
+        let generation = session
+            .lineage_generation
+            .max(self.store.lineage_floor())
+            .saturating_add(1);
+        session.lineage_generation = generation;
+        self.move_lineage(session_ref, session, lineage_id(session_ref, generation))
+    }
+
     /// Move the session to a new lineage id, keeping its stored entries: the host's
-    /// history did not change, only the runner's records of it were lost.
+    /// history did not change, only the runner's records of it, or the numbers its
+    /// parts show.
     fn move_lineage(
         &self,
         session_ref: &str,
@@ -457,7 +522,8 @@ impl Runner {
     }
 
     /// Write OpenCode's native compaction marker once the view naming the cut applied,
-    /// and record its outcome for the next notice.
+    /// and record its outcome for the next notice. Called only while the host is idle,
+    /// so no step is running and a renumbering need not wait.
     async fn write_marker(
         &self,
         session_ref: &str,
@@ -516,7 +582,12 @@ impl Runner {
         };
         compaction.marker_written(session_ref, version, &cut_id, written)?;
         compaction
-            .ingest(lineage_of(session_ref, session, source), &mut record, None)
+            .ingest(
+                lineage_of(session_ref, session, source),
+                &mut record,
+                None,
+                StepState::NoneRunning.at_step_boundary(),
+            )
             .await
     }
 
@@ -535,7 +606,20 @@ impl Runner {
         if let StepOutcome::Send(rendered) = outcome {
             // Sends riding this step's tool results, and every earlier one replayed.
             outcome = match self.tool_result_step(session_ref, rendered).await {
-                Ok(rendered) => StepOutcome::Send(rendered),
+                Ok(Some(rendered)) => StepOutcome::Send(rendered),
+                // The landing moved the session to a new lineage, because a send landed
+                // inside numbered history: the view rendered before it shows the old
+                // numbers, so the step is rendered again on the new lineage.
+                Ok(None) => match self.compaction_step_inner(session_ref, &mut run_id).await {
+                    StepOutcome::Send(rendered) => {
+                        match self.tool_result_step(session_ref, rendered).await {
+                            Ok(Some(rendered)) => StepOutcome::Send(rendered),
+                            Ok(None) => StepOutcome::Unavailable("tag_renumbering_repeated"),
+                            Err(reason) => StepOutcome::Unavailable(reason),
+                        }
+                    }
+                    other => other,
+                },
                 Err(reason) => StepOutcome::Unavailable(reason),
             };
         }
@@ -623,11 +707,13 @@ impl Runner {
             Ok(source) => source,
             Err(_) => return StepOutcome::Unavailable("transcript_unreadable"),
         };
+        let lin = lineage_of(session_ref, &session, source.as_ref());
         if compaction
-            .ready(&lineage_of(session_ref, &session, source.as_ref()))
+            .numbering(&lin, true)
+            .and_then(|_| compaction.ready(&lin))
             .is_err()
         {
-            return StepOutcome::Unavailable("tag_assignments_not_ready");
+            return StepOutcome::Unavailable("tag_numbering_not_ready");
         }
         if let Some(run_id) = run_id.clone() {
             compaction.set_step_refusal(
@@ -727,63 +813,79 @@ impl Runner {
     ) -> Result<Value, Refusal> {
         use cortexkit_role_llm_runner::tags::{RANGE_FIELD, TAG_FIELD};
         let request: ResolveRequest = decode_strict(params, &["tag", "range", "media"])?;
-        // A malformed tag is refused by field; a well-formed one the session never
-        // assigned is `unknown_tag`, terminal, since tags are never reused.
-        let tag = request
-            .number()
-            .ok()
-            .and_then(|number| thalamus_runner_core::Tag::new(number).ok())
-            .ok_or_else(|| Refusal::invalid(TAG_FIELD))?;
+        // A malformed tag is refused by field; a well-formed one no part of the
+        // current lineage shows is `unknown_tag`, terminal: resolve never answers with
+        // a part a number named in an earlier lineage.
+        let number = request.number().map_err(|_| Refusal::invalid(TAG_FIELD))?;
         let unknown = || {
             Refusal::new(
                 errors::UNKNOWN_TAG,
-                "the session never assigned this tag",
+                "no part of the session's current lineage shows this tag",
                 None,
             )
         };
         let Some(session) = self.readable(binding).await? else {
             return Err(unknown());
         };
+        if !session.render_tags {
+            return Err(unknown());
+        }
         let compaction = self
             .compaction()
             .ok_or_else(|| Refusal::transient("tags are unavailable"))?;
-        let range = request
-            .range
-            .as_ref()
-            .map(|r| r.start as usize..r.end as usize);
-        let resolved = match compaction
-            .ledger()
-            .resolve(&binding.session_ref()?, tag, range)
-        {
-            Ok(resolved) => resolved,
-            Err(thalamus_runner_core::TagError::UnknownTag { .. }) => return Err(unknown()),
-            Err(thalamus_runner_core::TagError::RangeOutOfBounds { .. }) => {
-                return Err(Refusal::invalid(RANGE_FIELD))
-            }
-            Err(error) => {
-                tracing::warn!(target: "runner", reason = "tag_ledger_unreadable", error = %error, "session.resolve refused");
-                return Err(Refusal::transient(
-                    "the tag ledger cannot be read right now",
-                ));
-            }
+        let session_ref = binding.session_ref()?;
+        let unavailable = |error: &dyn std::fmt::Display| {
+            tracing::warn!(target: "runner", reason = "tag_numbering_unavailable", error = %error, "session.resolve refused");
+            Refusal::transient("the session's tag numbers cannot be computed right now")
         };
-        // A tag of a replaced lineage names no part of the transcript the session now
-        // reads, so there is no ordinal to answer with.
-        if resolved.lineage != session.lineage {
-            return Err(unknown());
-        }
+        let source = self
+            .compaction_source(&session_ref, &session)
+            .map_err(|error| unavailable(&error))?;
+        let numbering = compaction
+            .numbering(&lineage_of(&session_ref, &session, source.as_ref()), false)
+            .map_err(|error| unavailable(&error))?
+            .ok_or_else(unknown)?;
+        let shown = numbering.resolve(number).map_err(|_| unknown())?;
         let ordinal = self
             .store
-            .read(&binding.session_ref()?, |tx| {
-                tx.entry_ordinal(&session.lineage, &resolved.row.mid)
+            .read(&session_ref, |tx| {
+                tx.entry_ordinal(&session.lineage, &shown.mid)
             })?
             .ok_or_else(unknown)?;
+        let message = source
+            .message(ordinal)
+            .map_err(|error| unavailable(&error))?
+            .ok_or_else(unknown)?;
+        let part = shown
+            .part
+            .parse::<usize>()
+            .ok()
+            .and_then(|at| message["parts"].get(at))
+            .ok_or_else(unknown)?;
+        let role = message["info"]["role"].as_str().unwrap_or_default();
+        let writer = thalamus_runner_core::computed::writer(
+            source
+                .tag_rendered(ordinal)
+                .map_err(|error| unavailable(&error))?,
+        );
+        // The part's exposed content: its text, cleaned when it is the model's and a
+        // tag-rendering run wrote it, or for an image-only result the attachments as
+        // stored. A range applies to that exposed text, in Unicode scalar values.
+        let classified = thalamus_runner_core::computed::classify(
+            crate::compaction::opencode::content(role, part),
+            writer,
+        );
+        let content = classified
+            .exposed
+            .unwrap_or_else(|| part["state"]["attachments"].to_string());
+        let content = cortexkit_role_llm_runner::tags::slice(&content, request.range.as_ref())
+            .map_err(|_| Refusal::invalid(RANGE_FIELD))?;
         let mut reply = ResolveReply::new(
             request.tag.clone(),
             ordinal,
-            resolved.row.mid.clone(),
-            resolved.row.part.to_string(),
-            resolved.text,
+            shown.mid.clone(),
+            shown.part.clone(),
+            content,
         );
         if request.media == Some(cortexkit_role_llm_runner::read::MediaMode::Descriptors) {
             // Every part this runner tags is text (a text part or a tool's output), so a
