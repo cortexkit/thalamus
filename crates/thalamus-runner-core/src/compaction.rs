@@ -7,11 +7,13 @@ mod edits;
 pub mod notice;
 pub mod plan;
 pub mod rides;
+pub mod source;
 pub mod store;
 
 pub use cortexkit_role_compaction_provider as contract;
 pub use plan::{Edit, Harness, Part, Plan, PlanOutcome, SignedPolicy, Transcript};
-pub use store::{Boundary, Engine, Error, NoticeInput};
+pub use source::Source;
+pub use store::{Boundary, Engine, Error, NoticeInput, SourceStep};
 
 #[cfg(test)]
 mod performance;

@@ -11,6 +11,7 @@ pub(crate) mod model_capture;
 pub mod opencode;
 pub mod publisher;
 pub mod service;
+pub mod source;
 
 pub use thalamus_runner_core::compaction::contract;
 

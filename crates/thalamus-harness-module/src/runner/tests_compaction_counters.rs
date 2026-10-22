@@ -1,0 +1,114 @@
+//! Transcript-body counters of compaction over 20,000 stored entries, printed for the
+//! storage report: a warm model step, a step after one appended entry, the first step
+//! after a restart, and recovery with and without a crash cut. The bounds these
+//! numbers must keep are asserted on smaller lineages in `tests_compaction_cost.rs`;
+//! this test asserts only each operation's real result, so the same file also runs
+//! against an older runner for the before column.
+use super::super::store::entries::{take_visits, EntryInput, SourceCheckpoint};
+use super::compaction_tests::hosted;
+use super::*;
+use crate::compaction::service::StepOutcome;
+
+const ROWS: usize = 20_000;
+
+fn seed(f: &Fixture, count: usize) {
+    let key = owner().session_ref().unwrap();
+    let session = f.runner.session(&key).unwrap().unwrap();
+    f.runner
+        .store
+        .write(&key, |tx| {
+            let start = tx.entry_catalog(&session.lineage)?.entry_count as usize;
+            for ordinal in start..count {
+                let mid = format!("seed-{ordinal}");
+                let text = "x".repeat(match ordinal % 100 {
+                    0..=59 => 512,
+                    60..=89 => 4096,
+                    90..=98 => 32768,
+                    _ => 600_000,
+                });
+                let raw = json!({"info":{"id":mid,"role":"assistant","time":{"created":ordinal,"completed":ordinal},"finish":"stop","providerID":"anthropic","modelID":"claude-opus-5","tokens":{"input":ordinal % 7,"output":1,"reasoning":0,"cache":{"read":0,"write":0}}},"parts":[{"id":format!("part-{ordinal}"),"type":"text","text":text}]}).to_string();
+                tx.append_entries(
+                    &session.lineage,
+                    &[EntryInput {
+                        mid: &mid,
+                        raw: &raw,
+                        written_at: ordinal as u64,
+                        role: "assistant",
+                        parent_mid: None,
+                        origin: "host",
+                        host_semantic_digest: "seed",
+                        entry_digest: "seed",
+                        run_id: None,
+                        delivered_as: None,
+                        anchor_mid: None,
+                        tag_rendered: false,
+                    }],
+                    SourceCheckpoint::default(),
+                )?;
+                f.host.push_raw(&raw);
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+fn sent(outcome: StepOutcome) -> usize {
+    let StepOutcome::Send(rendered) = outcome else {
+        panic!("step refused: {outcome:?}")
+    };
+    rendered.edits.len()
+}
+
+#[tokio::test]
+async fn compaction_costs_at_20000() {
+    let mut h = hosted();
+    h.admit().await;
+    h.read().await;
+    seed(&h.f, ROWS);
+    let key = h.session_ref();
+    h.f.runner.observe(&key).await;
+    h.compaction().limits(&key, Some(1_000_000_000), Some(4096));
+    take_visits();
+    h.f.runner.observe(&key).await;
+    eprintln!("COMPACTION_COST observe_noop {:?}", take_visits());
+    assert!(sent(h.step().await) > ROWS);
+    eprintln!("COMPACTION_COST step_first {:?}", take_visits());
+    assert!(sent(h.step().await) > ROWS);
+    eprintln!("COMPACTION_COST step_warm {:?}", take_visits());
+    h.f.host.push_raw(&json!({"info":{"id":"cost-new","role":"assistant","time":{"created":30001,"completed":30001},"finish":"stop"},"parts":[{"id":"cost-new-part","type":"text","text":"new entry"}]}).to_string());
+    h.f.runner.observe(&key).await;
+    eprintln!("COMPACTION_COST observe_append {:?}", take_visits());
+    assert!(sent(h.step().await) > ROWS);
+    eprintln!("COMPACTION_COST step_after_append {:?}", take_visits());
+    forget_hosts(&h.f.host);
+    h.restart();
+    take_visits();
+    h.f.runner.recover().await.unwrap();
+    eprintln!("COMPACTION_COST recover_without_cut {:?}", take_visits());
+    assert!(sent(h.step().await) > ROWS);
+    eprintln!("COMPACTION_COST step_after_restart {:?}", take_visits());
+    let parent =
+        h.f.host
+            .session(|s| serde_json::from_str::<Value>(&s.rows[0]).unwrap()["info"]["id"].clone());
+    h.f.host.push_raw(&json!({"info":{"id":"msg_cut","role":"assistant","parentID":parent,"finish":"tool-calls","time":{"created":12,"completed":13}},"parts":[{"id":"prt_cut","type":"tool","callID":"never_dispatched","tool":"read","state":{"status":"pending","input":{}}}]}).to_string());
+    let before = h.read().await["lineage_id"].clone();
+    forget_hosts(&h.f.host);
+    h.restart();
+    take_visits();
+    h.f.runner.recover().await.unwrap();
+    eprintln!("COMPACTION_COST recover_with_cut {:?}", take_visits());
+    let after = h.read().await;
+    assert_ne!(after["lineage_id"], before);
+    let session = h.f.runner.session(&key).unwrap().unwrap();
+    let catalog =
+        h.f.runner
+            .store
+            .read(&key, |tx| tx.entry_catalog(&session.lineage))
+            .unwrap();
+    assert_eq!(
+        catalog.entry_count as usize,
+        ROWS + 1,
+        "the cut kept every other entry"
+    );
+    assert_ne!(catalog.last_mid.as_deref(), Some("msg_cut"));
+}

@@ -793,3 +793,111 @@ fn an_append_after_lost_summaries_rebuilds_them_first() {
         (3, Some(12))
     );
 }
+
+/// Entries with each compaction fact: a user naming its model, an assistant with a
+/// measured request, a provider overflow refusal and plain text.
+fn fact_rows() -> Vec<(String, String)> {
+    let rows = [
+        serde_json::json!({"info": {"id": "u", "role": "user", "agent": "build", "model": {"providerID": "p", "modelID": "m"}}, "parts": [{"type": "text", "text": "héllo"}]}),
+        serde_json::json!({"info": {"id": "a", "role": "assistant", "finish": "stop", "path": {"cwd": "/"}, "tokens": {"input": 9, "output": 2, "reasoning": 0, "cache": {"read": 1, "write": 0}}}, "parts": [{"type": "text", "text": "abc"}]}),
+        serde_json::json!({"info": {"id": "o", "role": "assistant", "error": {"name": "ContextOverflowError", "data": {"message": "300 tokens > 200 maximum"}}}, "parts": []}),
+        serde_json::json!({"info": {"id": "t", "role": "assistant", "finish": "tool-calls"}, "parts": [{"type": "text", "text": "z"}]}),
+    ];
+    rows.iter()
+        .map(|row| {
+            (
+                row["info"]["id"].as_str().unwrap().to_owned(),
+                row.to_string(),
+            )
+        })
+        .collect()
+}
+
+fn append_fact_rows(store: &Store) {
+    let rows = fact_rows();
+    store
+        .write("session", |tx| {
+            for (mid, raw) in &rows {
+                tx.append_entries("lineage", &[input(mid, raw)], SourceCheckpoint::default())?;
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// The facts the complete-list functions give for the first `count` rows.
+fn expected_facts(count: usize) -> crate::compaction::source::LineageFacts {
+    use crate::compaction::source::{EntrySource, FullSlice};
+    let entries = fact_rows()
+        .into_iter()
+        .take(count)
+        .enumerate()
+        .map(|(n, (_, raw))| (n as u64, serde_json::from_str(&raw).unwrap()))
+        .collect();
+    FullSlice::new(entries).facts(count as u64).unwrap()
+}
+
+#[test]
+fn appended_entries_answer_compaction_facts_for_every_prefix() {
+    let (_, store) = fixture();
+    append_fact_rows(&store);
+    for count in 0..=4u64 {
+        let stored = store
+            .snapshot("session", |tx| tx.compaction_facts("lineage", count))
+            .unwrap();
+        assert_eq!(stored.facts, expected_facts(count as usize), "{count}");
+    }
+    assert_eq!(stored_shapes(&store), expected_shapes());
+    // Only messages below the count asked for are found.
+    let below = store
+        .snapshot("session", |tx| tx.part_shapes_of("lineage", &["u", "t"], 2))
+        .unwrap();
+    assert_eq!(below.len(), 1);
+    assert_eq!(below[0].0, "u");
+}
+
+#[test]
+fn entries_stored_without_compaction_facts_get_them_when_the_store_opens() {
+    let (path, db) = database("entry-compaction-facts-open");
+    let store = Store::open(db.clone()).unwrap();
+    store
+        .write("session", |tx| tx.create_lineage("lineage"))
+        .unwrap();
+    append_fact_rows(&store);
+    db.with_conn(|c| c.execute_batch("DELETE FROM harness_runner_entry_fact"))
+        .unwrap();
+    drop(store);
+    drop(db);
+    let reopened = Store::open(open_db(&path)).unwrap();
+    let stored = reopened
+        .snapshot("session", |tx| tx.compaction_facts("lineage", 4))
+        .unwrap();
+    assert_eq!(stored.facts, expected_facts(4));
+    assert_eq!(stored_shapes(&reopened), expected_shapes());
+}
+
+/// Every fact row's part shapes, found by message id.
+fn stored_shapes(store: &Store) -> Vec<(String, u64, crate::compaction::opencode::PartShapes)> {
+    let rows = fact_rows();
+    let mids: Vec<&str> = rows.iter().map(|(mid, _)| mid.as_str()).collect();
+    let mut found = store
+        .snapshot("session", |tx| tx.part_shapes_of("lineage", &mids, 4))
+        .unwrap();
+    found.sort_by_key(|(_, ordinal, _)| *ordinal);
+    found
+}
+
+fn expected_shapes() -> Vec<(String, u64, crate::compaction::opencode::PartShapes)> {
+    fact_rows()
+        .into_iter()
+        .enumerate()
+        .map(|(n, (mid, raw))| {
+            let message = serde_json::from_str(&raw).unwrap();
+            (
+                mid,
+                n as u64,
+                crate::compaction::opencode::part_shapes(&message),
+            )
+        })
+        .collect()
+}

@@ -23,6 +23,7 @@ use tokio::sync::watch;
 
 mod retention;
 // Entry storage is installed but does not replace the legacy session record yet.
+pub(crate) mod compaction_facts;
 #[allow(dead_code)]
 pub(crate) mod entries;
 pub(crate) mod projections;
@@ -481,6 +482,25 @@ impl Store {
                     high_water: None,
                 }
                 .rebuild_projections(&lineage, count)
+            })?;
+        }
+        // Likewise, lineages whose entries were stored before the compaction facts
+        // existed get their fact rows once here, so a model step never meets an entry
+        // without one.
+        let unfolded: Vec<(String, String, u64)> = store.with_conn(|conn| {
+            let mut query = conn.prepare("SELECT session_ref, lineage, entry_count FROM harness_runner_lineage l WHERE entry_count>0 AND NOT EXISTS(SELECT 1 FROM harness_runner_entry_fact f WHERE f.session_ref=l.session_ref AND f.lineage=l.lineage AND f.ordinal=l.entry_count-1)")?;
+            let unfolded = query.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect();
+            unfolded
+        })?;
+        for (session_ref, lineage, count) in unfolded {
+            store.with_conn_fenced(|tx| {
+                Tx {
+                    tx,
+                    session_ref: &session_ref,
+                    events: Vec::new(),
+                    high_water: None,
+                }
+                .rebuild_compaction_facts(&lineage, count)
             })?;
         }
         retention::enable(&store)?;

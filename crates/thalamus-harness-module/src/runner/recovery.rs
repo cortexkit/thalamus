@@ -263,9 +263,6 @@ impl Runner {
             Err(_) => return Err(Failure::transient("recovery_history_unavailable").into()),
         };
         let crash_edits = self.store.read(session_ref, |tx| tx.crash_edits())?;
-        let mut snapshot = self.store.snapshot(session_ref, |tx| {
-            tx.temporary_full_snapshot(&session.lineage)
-        })?;
         let dropped: Vec<super::store::transcript::CrashEdit> = rows
             .iter()
             .filter_map(|row| {
@@ -322,6 +319,12 @@ impl Runner {
         if dropped.is_empty() {
             return Ok(());
         }
+        // A cut rewrites the lineage: every kept entry moves to a new lineage and the
+        // stored tool-call positions are remapped against both. That exceptional rewrite
+        // reads the whole lineage once; recovery without a cut never reads it.
+        let mut snapshot = self.store.snapshot(session_ref, |tx| {
+            tx.temporary_full_snapshot(&session.lineage)
+        })?;
         let pending_mids: std::collections::BTreeSet<_> =
             dropped.iter().map(|edit| edit.mid.as_str()).collect();
         let sends: Vec<SendRecord> = self.store.read(session_ref, |tx| tx.sends())?;

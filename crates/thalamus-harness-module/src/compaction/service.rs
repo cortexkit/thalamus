@@ -18,6 +18,7 @@ use super::{
     },
     opencode::{self, OpenCode, Overflow, WrittenMarker},
     publisher,
+    source::{EntrySource, LineageFacts},
 };
 use crate::bridge::shim::Edit as ShimEdit;
 use cortexkit_role_llm_runner::errors::ContextCeilingDetail;
@@ -31,10 +32,10 @@ use std::{
     time::Duration,
 };
 use thalamus_runner_core::compaction::{
-    notice::{Descent, ReadEntry},
+    contract::notice::NoticeDescent,
+    notice::message_digest,
     rides::{Action, Clock as RideClock, Machine, RideCall, Waiting},
-    store::Step,
-    Boundary, Edit, Engine, NoticeInput, Plan, SignedPolicy, Transcript,
+    Boundary, Edit, Engine, NoticeInput, Plan, SignedPolicy, SourceStep,
 };
 use thalamus_runner_core::{NewPart, TagLedger};
 
@@ -189,11 +190,11 @@ impl State {
     /// sent: the whole request the provider measured minus the text estimate that
     /// request went out under. A response without a real reading changes nothing; the
     /// overhead learned before stands.
-    fn learn_overhead(&mut self, entries: &[(u64, Value)]) {
+    fn learn_overhead(&mut self, facts: &LineageFacts) {
         let Some(sent) = self.sent else {
             return;
         };
-        if let Some((_, measured)) = opencode::measured_input(entries, sent.entries) {
+        if let Some((_, measured)) = facts.measured_input(sent.entries) {
             self.overhead = Some(measured.saturating_sub(sent.text_tokens));
         }
     }
@@ -241,24 +242,38 @@ pub enum StepOutcome {
     Unavailable(&'static str),
 }
 
-/// One session's transcript as the runner stores it: its lineage and each entry's
-/// first-seen host message, in ordinal order.
+/// One session's transcript as the runner stores it: its lineage and a source for each
+/// entry's first-seen host message, in ordinal order.
 pub struct Lineage<'a> {
     pub session_ref: &'a str,
     pub lineage: &'a str,
-    pub entries: &'a [(u64, Value)],
+    pub source: &'a dyn EntrySource,
     /// The model the host runs the session's prompts with, as `(provider, model)`,
     /// when the host named one. It stands for the step's model until a user message
     /// records its own.
     pub model: Option<(&'a str, &'a str)>,
 }
 
+/// The lineage a session left when the host's history changed, and how many leading
+/// entries it shares, unchanged, with the lineage that replaced it.
+pub struct Transition<'a> {
+    pub from: &'a str,
+    pub kept: u64,
+}
+
 impl Lineage<'_> {
-    /// The next step's `(provider, provider/model)`: the newest user message's model,
-    /// else the session's. A session with neither has no model a provider could be
-    /// told about, so the caller refuses instead of naming a placeholder.
-    fn step_model(&self) -> Result<(String, String), crate::Error> {
-        opencode::model_of(self.entries)
+    fn count(&self) -> u64 {
+        self.source.len() as u64
+    }
+
+    /// The next step's `(provider, provider/model)` given the facts of the entries it
+    /// covers: the newest user message's model, else the session's. A session with
+    /// neither has no model a provider could be told about, so the caller refuses
+    /// instead of naming a placeholder.
+    fn step_model(&self, facts: &LineageFacts) -> Result<(String, String), crate::Error> {
+        facts
+            .model
+            .clone()
             .or_else(|| {
                 self.model
                     .map(|(provider, model)| (provider.to_owned(), format!("{provider}/{model}")))
@@ -448,6 +463,15 @@ impl Compaction {
         }
     }
 
+    /// The session's compaction progress as tests compare it: everything recorded
+    /// except the random id of a notice batch in flight.
+    #[cfg(test)]
+    pub(crate) fn state_for_test(&self, session_ref: &str) -> Value {
+        let mut state = serde_json::to_value(self.state(session_ref).unwrap()).unwrap();
+        state.as_object_mut().unwrap().remove("notice_batch");
+        state
+    }
+
     /// The reason the last model step was refused, while it stands.
     pub fn step_refusal(&self, session_ref: &str) -> Option<StepRefusal> {
         self.state(session_ref).ok()?.refused_step
@@ -558,56 +582,61 @@ impl Compaction {
 impl Compaction {
     /// Tag every entry not yet tagged and announce the newest entry, after the runner
     /// made the entries durable. Both are idempotent, so a crash between the
-    /// transcript write and either step is finished by the next call. `descent` names
-    /// the lineage this one replaced and its entries, when the runner moved lineage
-    /// because the host's history changed.
+    /// transcript write and either step is finished by the next call. `transition`
+    /// names the lineage this one replaced, when the runner moved lineage because the
+    /// host's history changed: the entries the two share already carry their tags.
     pub async fn ingest(
         &self,
         lin: Lineage<'_>,
         record: &mut SessionCompaction,
-        descent: Option<(&str, &[(u64, Value)])>,
+        transition: Option<&Transition<'_>>,
     ) -> Result<(), crate::Error> {
         let mut state = self.state(lin.session_ref)?;
-        if state.lineage.as_deref() != Some(lin.lineage) {
-            state.lineage = Some(lin.lineage.to_owned());
-            state.tagged = 0;
-            state.noticed = 0;
-            state.notice_batch = None;
-        }
+        let count = lin.count();
+        // A provider overflow is looked for among every entry tagging covers on this
+        // lineage, including the shared prefix of a replaced lineage.
+        let scan_from = self.start_lineage(&mut state, &lin, transition, true);
         let engine = self.engine(lin.session_ref)?;
-        for (ordinal, message) in lin.entries.iter().skip(state.tagged as usize) {
-            self.tag(lin.session_ref, lin.lineage, message)?;
-            if let Some(overflow) = opencode::overflow(message) {
-                state.overflow = Some(OverflowHold {
-                    overflow,
-                    version: engine.applied().map(|(version, _)| version),
-                    ordinal: *ordinal,
-                });
-            }
+        for (_, message) in lin.source.messages(state.tagged)? {
+            self.tag(lin.session_ref, lin.lineage, &message)?;
         }
-        state.tagged = lin.entries.len() as u64;
+        let facts = lin.source.facts(count)?;
+        if let Some((ordinal, overflow)) = facts
+            .overflow
+            .clone()
+            .filter(|(ordinal, _)| *ordinal >= scan_from && *ordinal < count)
+        {
+            state.overflow = Some(OverflowHold {
+                overflow,
+                version: engine.applied().map(|(version, _)| version),
+                ordinal,
+            });
+        }
+        state.tagged = count;
         record.tag_floor = record
             .tag_floor
             .max(self.ledger.high_water(lin.session_ref)?);
-        state.learn_overhead(lin.entries);
-        let fresh =
-            state.noticed < lin.entries.len() as u64 || engine.notice_due().map_err(store_error)?;
-        if state.notice_batch.is_none() && fresh && !lin.entries.is_empty() {
+        state.learn_overhead(&facts);
+        let fresh = state.noticed < count || engine.notice_due().map_err(store_error)?;
+        if state.notice_batch.is_none() && fresh && count > 0 {
             state.notice_batch = Some(NoticeBatch {
                 id: uuid::Uuid::new_v4().to_string(),
-                entries: lin.entries.len(),
+                entries: count as usize,
             });
         }
         self.put_state(lin.session_ref, &state)?;
         if let Some(batch) = state.notice_batch.clone() {
-            let batch_lin = Lineage {
-                entries: lin
-                    .entries
-                    .get(..batch.entries)
-                    .ok_or("notice_batch_transcript_changed")?,
-                ..lin
-            };
-            self.notice(&engine, &batch_lin, &state, descent, &batch.id)?;
+            if batch.entries as u64 > count {
+                return Err("notice_batch_transcript_changed".into());
+            }
+            self.notice(
+                &engine,
+                &lin,
+                batch.entries as u64,
+                &state,
+                transition,
+                &batch.id,
+            )?;
             record.notice_floor = record.notice_floor.max(engine.seq());
             state.noticed = batch.entries as u64;
             state.notice_batch = None;
@@ -617,24 +646,53 @@ impl Compaction {
         Ok(())
     }
 
+    /// Point the tag cursor at `lin`'s lineage. On a new lineage tagging restarts after
+    /// the entries a replaced lineage shared with it, which kept their tags when the
+    /// lineage changed; returns the position tagging started from before that.
+    fn start_lineage(
+        &self,
+        state: &mut State,
+        lin: &Lineage<'_>,
+        transition: Option<&Transition<'_>>,
+        noticing: bool,
+    ) -> u64 {
+        if state.lineage.as_deref() == Some(lin.lineage) {
+            return state.tagged;
+        }
+        let carried = match transition {
+            Some(transition) if state.lineage.as_deref() == Some(transition.from) => {
+                transition.kept.min(state.tagged)
+            }
+            _ => 0,
+        };
+        state.lineage = Some(lin.lineage.to_owned());
+        state.tagged = carried;
+        state.noticed = 0;
+        if noticing {
+            state.notice_batch = None;
+        }
+        0
+    }
+
     /// Tag every entry not yet tagged in a session without a compaction provider: the
     /// same ledger and the same tagging as [`Self::ingest`], without notices or views,
     /// since every runner session's parts carry tags whether or not anything compacts
     /// it.
-    pub fn tag_session(&self, lin: &Lineage<'_>) -> Result<(), crate::Error> {
+    pub fn tag_session(
+        &self,
+        lin: &Lineage<'_>,
+        transition: Option<&Transition<'_>>,
+    ) -> Result<(), crate::Error> {
         let mut state = self.state(lin.session_ref)?;
-        if state.lineage.as_deref() != Some(lin.lineage) {
-            state.lineage = Some(lin.lineage.to_owned());
-            state.tagged = 0;
-            state.noticed = 0;
-        }
-        if state.tagged >= lin.entries.len() as u64 {
+        let count = lin.count();
+        self.start_lineage(&mut state, lin, transition, false);
+        if state.tagged >= count {
             return Ok(());
         }
-        for (_, message) in lin.entries.iter().skip(state.tagged as usize) {
-            self.tag(lin.session_ref, lin.lineage, message)?;
+        for (_, message) in lin.source.messages(state.tagged)? {
+            self.tag(lin.session_ref, lin.lineage, &message)?;
         }
-        state.tagged = lin.entries.len() as u64;
+        state.tagged = count;
         self.put_state(lin.session_ref, &state)
     }
 
@@ -645,13 +703,13 @@ impl Compaction {
     pub fn render_tags_only(&self, lin: &Lineage<'_>) -> Result<Rendered, crate::Error> {
         self.ready(lin)?;
         let engine = self.engine(lin.session_ref)?;
-        let transcript = opencode::transcript(lin.entries);
-        let (provider, _) = lin.step_model()?;
+        let facts = lin.source.facts(lin.count())?;
+        let (provider, _) = lin.step_model(&facts)?;
         let plan = engine
-            .prepare_initial(
-                Step {
+            .prepare_initial_from(
+                SourceStep {
                     lineage: lin.lineage,
-                    transcript: &transcript,
+                    source: lin.source,
                     ledger: &self.ledger,
                     render_tags: true,
                     provider: &provider,
@@ -663,9 +721,9 @@ impl Compaction {
                 Plan::default(),
             )
             .map_err(store_error)?;
-        let edits = opencode::render(&plan, &transcript, None)?;
+        let edits = lin.source.render(&plan, None)??;
         #[cfg(feature = "runner-crash-hooks")]
-        super::model_capture::record_step(lin.session_ref, lin.entries, &plan, None);
+        super::model_capture::record_step(lin.session_ref, &lin.source.messages(0)?, &plan, None);
         Ok(Rendered {
             version: rendered_version(&edits),
             edits,
@@ -744,63 +802,74 @@ impl Compaction {
 
     /// Missing assignments mean ingestion must be retried. Do not freeze an
     /// assistant's choice to omit a prefix merely because its tag is not ready yet,
-    /// even when this request does not render prefixes.
+    /// even when this request does not render prefixes. Entries the lineage's tag
+    /// cursor covers were tagged before it advanced; only the entries after it are
+    /// checked against the ledger.
     pub fn ready(&self, lin: &Lineage<'_>) -> Result<(), crate::Error> {
-        for (_, message) in lin.entries {
-            self.part_tags(lin.session_ref, lin.lineage, message)?;
+        let state = self.state(lin.session_ref)?;
+        let start = if state.lineage.as_deref() == Some(lin.lineage) {
+            state.tagged.min(lin.count())
+        } else {
+            0
+        };
+        for (_, message) in lin.source.messages(start)? {
+            self.part_tags(lin.session_ref, lin.lineage, &message)?;
         }
         Ok(())
     }
 
-    /// Record a notice for the newest entry. The digest is over the entry's `message`
-    /// exactly as `session.read` serves it.
+    /// Record a notice for the newest of the first `count` entries. The digest is over
+    /// the entry's `message` exactly as `session.read` serves it. A lineage that
+    /// replaced another names the shared prefix: the shared entries are identical in
+    /// both lineages, so the last one's digest is read from this lineage.
     fn notice(
         &self,
         engine: &Engine,
         lin: &Lineage<'_>,
+        count: u64,
         state: &State,
-        descent: Option<(&str, &[(u64, Value)])>,
+        transition: Option<&Transition<'_>>,
         batch: &str,
     ) -> Result<(), crate::Error> {
-        let Some((through, message)) = lin.entries.last() else {
+        let Some(through) = count.checked_sub(1) else {
             return Ok(());
         };
-        let (_, model) = lin.step_model()?;
-        let usage = opencode::last_usage(lin.entries)
+        let message = lin.source.message(through)?.ok_or("notice_entry_missing")?;
+        let facts = lin.source.facts(count)?;
+        let (_, model) = lin.step_model(&facts)?;
+        let usage = facts
+            .usage
             .map(|(input, read, write, output)| LastUsage::new(input, read, write, output));
-        let est = state.request_size(opencode::estimate(lin.entries, &Plan::default()));
-        let read = |entries: &[(u64, Value)]| -> Vec<ReadEntry> {
-            entries
-                .iter()
-                .map(|(ordinal, message)| ReadEntry {
-                    ordinal: *ordinal,
-                    message: message.clone(),
-                })
-                .collect()
+        let est = state.request_size(facts.chars.div_ceil(4));
+        let input = NoticeInput {
+            lineage: lin.lineage,
+            descent: None,
+            through_ordinal: through,
+            message: &message,
+            est_tokens: est,
+            model: &model,
+            window: state.window,
+            last_usage: usage,
         };
-        let (old, new) = match descent {
-            Some((_, old)) => (read(old), read(lin.entries)),
-            None => (Vec::new(), Vec::new()),
-        };
-        engine
-            .record_notice_once(
-                batch,
-                NoticeInput {
-                    lineage: lin.lineage,
-                    descent: descent.map(|(lineage_id, _)| Descent {
-                        lineage_id,
-                        old: &old,
-                        new: &new,
-                    }),
-                    through_ordinal: *through,
-                    message,
-                    est_tokens: est,
-                    model: &model,
-                    window: state.window,
-                    last_usage: usage,
-                },
-            )
-            .map_err(store_error)?;
+        match transition {
+            Some(transition) => {
+                let shared = transition.kept.min(count);
+                let descends_from = match shared.checked_sub(1) {
+                    Some(last) => {
+                        let message = lin.source.message(last)?.ok_or("notice_entry_missing")?;
+                        Some(NoticeDescent::new(
+                            transition.from,
+                            last,
+                            message_digest(&message),
+                        ))
+                    }
+                    None => None,
+                };
+                engine.record_notice_once_descended(batch, input, descends_from)
+            }
+            None => engine.record_notice_once(batch, input),
+        }
+        .map_err(store_error)?;
         Ok(())
     }
 
@@ -927,11 +996,11 @@ impl Compaction {
             return Ok(StepOutcome::Unavailable("compaction_setup_missing"));
         };
         let engine = self.engine(lin.session_ref)?;
-        let transcript = opencode::transcript(lin.entries);
-        let (provider, model) = lin.step_model()?;
+        let facts = lin.source.facts(lin.count())?;
+        let (provider, model) = lin.step_model(&facts)?;
         let client = self.routes.client(&record.item.provider, project_root);
         let mut state = self.state(lin.session_ref)?;
-        state.learn_overhead(lin.entries);
+        state.learn_overhead(&facts);
         // A changed model rewrites the cached prefix anyway: give the provider a short
         // chance to compact it now.
         if state.step_model.as_deref().is_some_and(|m| m != model) {
@@ -940,22 +1009,15 @@ impl Compaction {
             let clock = Monotonic(tokio::time::Instant::now());
             if let Ok(Action::Ride(request)) = machine.rewrite(&clock, RideCause::ModelChange) {
                 if let Some(view) = machine.ride(&clock, &Ride(&client), request).await {
-                    self.intake_ride(&engine, &view, &lin, &transcript)?;
+                    self.intake_ride(&engine, &view, &lin)?;
                 }
             }
         }
         // Model text is prefixed only where its text part carries no provider state;
         // the OpenCode harness decides that per part (`carries_provider_state`).
         let render_assistant = true;
-        let (mut plan, mut version) = self.boundary(
-            &engine,
-            &lin,
-            &transcript,
-            &setup,
-            record,
-            &provider,
-            render_assistant,
-        )?;
+        let (mut plan, mut version) =
+            self.boundary(&engine, &lin, &setup, record, &provider, render_assistant)?;
         let window = state
             .window
             .or_else(|| state.overflow.as_ref().and_then(|o| o.overflow.limit));
@@ -966,7 +1028,7 @@ impl Compaction {
                 .is_some_and(|o| o.version == version || version.is_none());
             let clock = Monotonic(tokio::time::Instant::now());
             let mut machine = Machine::new(lin.session_ref, setup.ceiling.clone(), None)?;
-            let size = state.request_size(opencode::estimate(lin.entries, &plan));
+            let size = state.request_size(lin.source.estimate(&plan)?);
             let mut action = machine.begin(&clock, size, window, overflowed, version);
             if let Action::Ride(mut request) = action.clone() {
                 if overflowed {
@@ -979,19 +1041,12 @@ impl Compaction {
                 }
                 self.hold(lin.session_ref, &machine, &clock);
                 if let Some(view) = machine.ride(&clock, &Ride(&client), request).await {
-                    self.intake_ride(&engine, &view, &lin, &transcript)?;
+                    self.intake_ride(&engine, &view, &lin)?;
                 }
                 loop {
-                    (plan, version) = self.boundary(
-                        &engine,
-                        &lin,
-                        &transcript,
-                        &setup,
-                        record,
-                        &provider,
-                        render_assistant,
-                    )?;
-                    let size = state.request_size(opencode::estimate(lin.entries, &plan));
+                    (plan, version) =
+                        self.boundary(&engine, &lin, &setup, record, &provider, render_assistant)?;
+                    let size = state.request_size(lin.source.estimate(&plan)?);
                     action = machine.poll(&clock, size, window, version);
                     match &action {
                         Action::Waiting(_) => {
@@ -1024,21 +1079,21 @@ impl Compaction {
         state.refused_step = None;
         state.step_model = Some(model);
         state.sent = Some(Sent {
-            text_tokens: opencode::estimate(lin.entries, &plan),
-            entries: lin.entries.len() as u64,
+            text_tokens: lin.source.estimate(&plan)?,
+            entries: lin.count(),
         });
         if let Some(version) = version {
             record.applied_floor = record.applied_floor.max(version);
         }
         let marker = state.marker.as_ref().map(|m| &m.written);
-        let edits = opencode::render(&plan, &transcript, marker)?;
+        let edits = lin.source.render(&plan, marker)??;
         // Test builds record the model input this step renders, for the conformance
         // kit; a step under a view has no nameable replacement source and is skipped.
         #[cfg(feature = "runner-crash-hooks")]
         if version.is_none() {
             super::model_capture::record_step(
                 lin.session_ref,
-                lin.entries,
+                &lin.source.messages(0)?,
                 &plan,
                 Some(&setup.initial),
             );
@@ -1070,16 +1125,15 @@ impl Compaction {
         &self,
         engine: &Engine,
         lin: &Lineage<'_>,
-        transcript: &[Transcript],
         setup: &Setup,
         record: &SessionCompaction,
         provider: &str,
         render_assistant: bool,
     ) -> Result<(Plan, Option<u64>), crate::Error> {
         self.ready(lin)?;
-        let step = || Step {
+        let step = || SourceStep {
             lineage: lin.lineage,
-            transcript,
+            source: lin.source,
             ledger: &self.ledger,
             render_tags: record.item.render_tags,
             provider,
@@ -1088,11 +1142,11 @@ impl Compaction {
             signed_policy: SignedPolicy::StripCompletedOrDefer,
             revert_below: 0,
         };
-        Ok(match engine.step(step()).map_err(store_error)? {
+        Ok(match engine.step_from(step()).map_err(store_error)? {
             Boundary::View { version, plan, .. } => (plan, Some(version)),
             Boundary::Initial => (
                 engine
-                    .prepare_initial(step(), initial_plan(&setup.initial))
+                    .prepare_initial_from(step(), initial_plan(&setup.initial))
                     .map_err(store_error)?,
                 None,
             ),
@@ -1106,10 +1160,9 @@ impl Compaction {
         engine: &Engine,
         view: &CompactionView,
         lin: &Lineage<'_>,
-        transcript: &[Transcript],
     ) -> Result<(), crate::Error> {
         engine
-            .intake(&ViewReady::for_view(view), view, lin.lineage, transcript, 0)
+            .intake_from(&ViewReady::for_view(view), view, lin.lineage, lin.source, 0)
             .map_err(store_error)?;
         Ok(())
     }
@@ -1125,12 +1178,11 @@ impl Compaction {
         match lin {
             Some((lin, provider, project_root)) if provider == delivery.provider() => {
                 let engine = self.engine(lin.session_ref)?;
-                let transcript = opencode::transcript(lin.entries);
                 let client = self.routes.client(provider, project_root);
-                super::consumer::receive(
+                super::consumer::receive_from(
                     delivery,
                     &client,
-                    Some((&engine, lin.lineage, &transcript, 0)),
+                    Some((&engine, lin.lineage, lin.source, 0)),
                 )
                 .await?;
                 let mut state = self.state(lin.session_ref)?;

@@ -1538,3 +1538,6 @@ mod readiness;
 
 #[path = "tests_notices.rs"]
 mod notices;
+
+#[path = "tests_source.rs"]
+mod source_reads;

@@ -7234,11 +7234,13 @@ expect_red = ["insert replays byte-identically without sharing messages across s
 id = "runner-async-one-ledger-query-per-suffix"
 guards = "An unchanged view reads tag rows once for the new suffix, never once per historical message"
 file = "crates/thalamus-runner-core/src/compaction/store.rs"
-old = '''        refresh_tags(&self.session, &input, &mut cache, applied.is_some())?;
+old = '''            &mut reads,
+        )?;
         #[cfg(test)]
         let tags_ms'''
-new = '''        for entry in input.transcript { let _ = input.ledger.message_rows(&self.session, &entry.mid)?; } // NON-VACUITY BREAK
-        refresh_tags(&self.session, &input, &mut cache, applied.is_some())?;
+new = '''            &mut reads,
+        )?;
+        for entry in input.source.rebuild_snapshot()?.iter() { let _ = input.ledger.message_rows(&self.session, &entry.mid)?; } // NON-VACUITY BREAK
         #[cfg(test)]
         let tags_ms'''
 test_file = "crates/thalamus-runner-core/src/compaction/performance.rs"
@@ -7246,7 +7248,7 @@ runner = "cargo"
 package = "thalamus-runner-core"
 target = "--lib"
 select = "expected"
-expect_red = ["compaction::performance::step_write_bound_is_constant_for_one_new_message"]
+expect_red = ["compaction::performance::step_write_bound_is_constant_for_one_new_message", "compaction::performance::reopened_plan_is_byte_identical_and_uses_one_full_batch", "compaction::tests::source_reads::a_warm_boundary_reads_only_the_suffix_and_intake_only_witnesses"]
 
 [[control]]
 id = "runner-system-placement-separator"
@@ -8216,9 +8218,9 @@ id = "opencode-async-compaction-ceiling-hold-bounded"
 guards = "A ceiling hold never outlasts the Setup policy's wait_ms."
 file = "crates/thalamus-harness-module/src/compaction/service.rs"
 old = """            let mut machine = Machine::new(lin.session_ref, setup.ceiling.clone(), None)?;
-            let size = state.request_size(opencode::estimate(lin.entries, &plan));"""
+            let size = state.request_size(lin.source.estimate(&plan)?);"""
 new = """            let mut machine = Machine::new(lin.session_ref, setup.ceiling.clone().map(|mut c| { c.wait_ms *= 2; c }), None)?; /* NON-VACUITY BREAK */
-            let size = state.request_size(opencode::estimate(lin.entries, &plan));"""
+            let size = state.request_size(lin.source.estimate(&plan)?);"""
 test_file = "crates/thalamus-harness-module/src/runner/tests_compaction.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
@@ -8368,13 +8370,16 @@ build_timeout_s = 1800
 id = "llm-runner-tags-on-sessions-without-a-compaction-item"
 guards = "A session without a compaction provider still tags every entry: a runner that declares tags tags every session."
 file = "crates/thalamus-harness-module/src/runner/compaction.rs"
-old = """            compaction.tag_session(&lineage_of(session_ref, &session, &current))?;"""
+old = """            compaction.tag_session(
+                &lineage_of(session_ref, &session, source.as_ref()),
+                transition.as_ref(),
+            )?;"""
 new = """            return Ok(()); // NON-VACUITY BREAK"""
 test_file = "crates/thalamus-harness-module/src/runner/tests_compaction.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
 target = "--lib"
-expect_red = ["runner::tests::compaction_tests::a_session_without_a_compaction_provider_tags_every_entry_and_resolves_them"]
+expect_red = ["runner::tests::compaction_tests::a_session_without_a_compaction_provider_tags_every_entry_and_resolves_them", "runner::tests::compaction_source::store_reads_match_the_complete_list_for_tag_only_and_untagged_sessions"]
 select = "expected"
 timeout_s = 600
 build_timeout_s = 1800
@@ -12681,8 +12686,8 @@ expect_red = ["runner::tests::part_identity::same_message_changed_content_starts
 id = "opencode-notice-checkpoint-must-deduplicate"
 guards = "When service progress commits separately, a retry must recover the same durable notice batch and sequence."
 file = "crates/thalamus-runner-core/src/compaction/store.rs"
-old = "self.record_notice_inner(input, Some(batch))"
-new = "let _ = batch; self.record_notice_inner(input, None) /* NON-VACUITY BREAK */"
+old = "self.record_notice_inner(input, Some(batch), None)"
+new = "let _ = batch; self.record_notice_inner(input, None, None) /* NON-VACUITY BREAK */"
 test_file = "crates/thalamus-harness-module/src/runner/tests_notices.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
@@ -13471,4 +13476,170 @@ runner = "cargo"
 package = "thalamus-harness-module"
 target = "--lib"
 expect_red = ["runner::tests::user_commands::removals::a_copy_from_before_a_deletion_does_not_bring_the_command_records_back"]
+select = "expected"
+
+[[control]]
+id = "harness-runner-step-skips-history-rebuild"
+guards = "A warm model step reads only the entries appended since the last step from the store-backed compaction source, never the whole lineage."
+file = "crates/thalamus-harness-module/src/runner/compaction_source.rs"
+old = "    fn suffix(&self, from: usize) -> Result<Cow<'_, [Transcript]>, EngineError> {"
+new = '''    fn suffix(&self, from: usize) -> Result<Cow<'_, [Transcript]>, EngineError> {
+        #[allow(unreachable_code)]
+        return Ok(Cow::Owned(self.rebuild_snapshot()?[from..].to_vec())); // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_compaction_cost.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::compaction_cost::warm_step_reads_only_suffix_and_view_witnesses", "runner::tests::compaction_cost::cold_paths_rebuild_every_entry_deliberately"]
+select = "expected"
+
+[[control]]
+id = "harness-runner-view-intake-reads-witnesses"
+guards = "Taking in a fetched view reads only the entries the view names as witnesses: its coverage end and each part edit's message."
+file = "crates/thalamus-harness-module/src/compaction/service.rs"
+old = "                let client = self.routes.client(provider, project_root);"
+new = '''                let _ = thalamus_runner_core::compaction::Source::rebuild_snapshot(lin.source); // NON-VACUITY BREAK
+                let client = self.routes.client(provider, project_root);'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_compaction_cost.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::compaction_cost::warm_step_reads_only_suffix_and_view_witnesses"]
+select = "expected"
+
+[[control]]
+id = "harness-runner-render-part-index"
+guards = "Rendering and estimating a plan find the part shapes of the messages its edits name in their stored fact rows by message id, reading no message body, before and after a restart."
+file = "crates/thalamus-harness-module/src/runner/compaction_source.rs"
+old = "        let mids: Vec<&str> = missing.into_iter().collect();"
+new = '''        let mids: Vec<&str> = missing.into_iter().collect();
+        for mid in &mids {
+            let _ = self.store.snapshot(&self.session_ref, |tx| tx.entry_by_mid(&self.lineage, mid))?; // NON-VACUITY BREAK
+        }'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_compaction_cost.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::compaction_cost::rendering_and_estimating_edits_of_old_messages_read_no_bodies_across_restart", "runner::tests::compaction_cost::warm_step_reads_only_suffix_and_view_witnesses", "runner::tests::compaction_cost::cold_paths_rebuild_every_entry_deliberately"]
+select = "expected"
+
+[[control]]
+id = "harness-runner-source-remembers-read-bodies"
+guards = "One compaction operation reads each entry body at most once: the notice for newly tagged entries reuses the bodies tagging read."
+file = "crates/thalamus-harness-module/src/runner/compaction_source.rs"
+old = "            bodies.insert(*ordinal, message.clone());"
+new = "            bodies.remove(ordinal); // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-module/src/runner/tests_compaction_cost.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::compaction_cost::observation_tags_and_announces_only_new_entries"]
+select = "expected"
+
+[[control]]
+id = "harness-runner-compaction-facts-fold"
+guards = "Each stored entry's fact row folds its character count into the lineage's running total, which notice and request estimates read instead of the transcript."
+file = "crates/thalamus-harness-module/src/compaction/source.rs"
+old = "            chars_through: base.chars_through + own.chars,"
+new = "            chars_through: base.chars_through, // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-module/src/runner/store/entries/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::store::entries::tests::appended_entries_answer_compaction_facts_for_every_prefix", "runner::store::entries::tests::entries_stored_without_compaction_facts_get_them_when_the_store_opens", "runner::tests::compaction_source::store_reads_match_the_complete_list_across_a_host_edit_a_crash_cut_and_a_native_cut", "runner::tests::compaction_source::store_reads_match_the_complete_list_across_appends_views_and_restart", "runner::tests::compaction_source::store_reads_match_the_complete_list_for_a_view_deferred_by_signed_reasoning", "runner::tests::compaction_source::store_reads_match_the_complete_list_for_overflow_holds_and_measured_overhead", "runner::tests::compaction_cost::warm_step_reads_only_suffix_and_view_witnesses", "runner::tests::compaction_tests::ceiling_hold_waits_for_a_view_and_never_outlasts_wait_ms"]
+select = "expected"
+
+[[control]]
+id = "harness-runner-open-rebuilds-compaction-facts"
+guards = "Entries stored without compaction fact rows get them from one explicit pass when the store opens."
+file = "crates/thalamus-harness-module/src/runner/store.rs"
+old = "                .rebuild_compaction_facts(&lineage, count)"
+new = "                .rebuild_compaction_facts(&lineage, 0) // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-module/src/runner/store/entries/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::store::entries::tests::entries_stored_without_compaction_facts_get_them_when_the_store_opens"]
+select = "expected"
+
+[[control]]
+id = "harness-runner-ready-trusts-tag-cursor"
+guards = "Tag readiness checks only the entries after the lineage's tag cursor against the ledger, not every stored entry on every step."
+file = "crates/thalamus-harness-module/src/compaction/service.rs"
+old = "            state.tagged.min(lin.count())"
+new = "            0 // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-module/src/runner/tests_compaction_cost.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::compaction_cost::warm_step_reads_only_suffix_and_view_witnesses", "runner::tests::compaction_cost::cold_paths_rebuild_every_entry_deliberately"]
+select = "expected"
+
+[[control]]
+id = "harness-runner-transition-keeps-prefix-tags"
+guards = "After a lineage change, tagging resumes after the prefix the replaced lineage shared unchanged instead of re-reading the whole new lineage."
+file = "crates/thalamus-harness-module/src/compaction/service.rs"
+old = "                transition.kept.min(state.tagged)"
+new = "                0 // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-module/src/runner/tests_compaction_cost.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::compaction_cost::crash_cut_recovery_reads_no_compaction_history"]
+select = "expected"
+
+[[control]]
+id = "harness-runner-recovery-skips-cut-snapshot"
+guards = "Recovery reads the whole stored lineage for a crash cut only when there is a never-dispatched call to cut."
+file = "crates/thalamus-harness-module/src/runner/recovery.rs"
+old = "        let crash_edits = self.store.read(session_ref, |tx| tx.crash_edits())?;"
+new = '''        let crash_edits = self.store.read(session_ref, |tx| tx.crash_edits())?;
+        let _ = self.store.snapshot(session_ref, |tx| tx.temporary_full_snapshot(&session.lineage))?; // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_compaction_cost.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::compaction_cost::crash_cut_recovery_reads_no_compaction_history"]
+select = "expected"
+
+[[control]]
+id = "harness-runner-observation-skips-compaction-catch-up"
+guards = "Tag and notice catch-up after an observation reads only new entries, not a snapshot of the whole lineage."
+file = "crates/thalamus-harness-module/src/runner/compaction.rs"
+old = "        let mut source = self.compaction_source(session_ref, &session)?;"
+new = '''        let mut source = self.compaction_source(session_ref, &session)?;
+        let _ = thalamus_runner_core::compaction::Source::rebuild_snapshot(source.as_ref()); // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_compaction_cost.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::compaction_cost::observation_tags_and_announces_only_new_entries", "runner::tests::compaction_cost::crash_cut_recovery_reads_no_compaction_history"]
+select = "expected"
+
+[[control]]
+id = "runner-core-boundary-reads-suffix"
+guards = "A views-engine boundary over a transcript source reads only the appended suffix while its cached plan's prefix holds; only a rebuild asks for every entry."
+file = "crates/thalamus-runner-core/src/compaction/store.rs"
+old = "        if self.all.is_none() && self.suffix.as_ref().is_none_or(|(at, _)| *at != seen) {"
+new = '''        self.all()?; // NON-VACUITY BREAK
+        if self.all.is_none() && self.suffix.as_ref().is_none_or(|(at, _)| *at != seen) {'''
+test_file = "crates/thalamus-runner-core/src/compaction/tests_source.rs"
+runner = "cargo"
+package = "thalamus-runner-core"
+target = "--lib"
+expect_red = ["compaction::tests::source_reads::a_warm_boundary_reads_only_the_suffix_and_intake_only_witnesses"]
+select = "expected"
+
+[[control]]
+id = "harness-runner-retention-erases-compaction-facts"
+guards = "Expiry and its journal replay erase the per-entry compaction fact rows with the transcript, so no projection of a retired session survives in the live store or an older copy."
+file = "crates/thalamus-harness-module/src/runner/store/retention.rs"
+old = '''    "harness_runner_entry_fact",
+    "harness_runner_lineage",'''
+new = '''    "harness_runner_lineage", // NON-VACUITY BREAK: compaction fact rows are no longer erased'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_user_command_removals.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::user_commands::removals::a_copy_from_before_a_deletion_does_not_bring_the_command_records_back", "runner::tests::user_commands::removals::the_first_open_backfills_a_deletion_made_before_the_journal"]
 select = "expected"

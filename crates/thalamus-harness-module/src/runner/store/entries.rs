@@ -292,6 +292,7 @@ impl Tx<'_> {
         }
         let count = start + inputs.len() as u64;
         self.project_appended(lineage, start, inputs)?;
+        self.fold_compaction_facts(lineage, start, inputs)?;
         self.tx.execute(
             "UPDATE harness_runner_lineage SET entry_count=?3, host_count=?4,
                 last_mid=?5, last_assistant_ordinal=?6, latest_attributed_run=?7,

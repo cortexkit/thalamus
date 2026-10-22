@@ -1601,3 +1601,12 @@ mod projection_cost;
 
 #[path = "tests_notices.rs"]
 mod notices;
+
+#[path = "tests_compaction_source.rs"]
+mod compaction_source;
+
+#[path = "tests_compaction_cost.rs"]
+mod compaction_cost;
+
+#[path = "tests_compaction_counters.rs"]
+mod compaction_counters;

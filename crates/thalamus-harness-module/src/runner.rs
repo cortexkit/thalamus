@@ -11,6 +11,7 @@
 //! What it declares is exactly what [`describe`] lists. A request for anything else is
 //! refused with the contract's own code, and a refusal writes nothing.
 pub(crate) mod compaction;
+mod compaction_source;
 mod part_identity;
 // Test-only crash points for the conformance kit; see the module's doc.
 #[cfg(feature = "runner-crash-hooks")]
@@ -530,6 +531,11 @@ pub struct Runner {
     recovery_priority: tokio::sync::Notify,
     relaunch_slots: tokio::sync::Semaphore,
     command_tasks: user_commands::Tasks,
+    /// Test builds can make compaction read every entry and answer from the complete
+    /// list, the way it did before it read through a store-backed source, so tests
+    /// can compare the two.
+    #[cfg(test)]
+    full_slice_compaction: std::sync::atomic::AtomicBool,
 }
 
 impl Runner {
@@ -587,6 +593,8 @@ impl Runner {
             recovery_priority: tokio::sync::Notify::new(),
             relaunch_slots: tokio::sync::Semaphore::new(events::RECOVERY_CONCURRENCY),
             command_tasks: user_commands::Tasks::new(weak.clone(), commands_started),
+            #[cfg(test)]
+            full_slice_compaction: std::sync::atomic::AtomicBool::new(false),
         }))
     }
     /// Host a compaction provider for sessions whose plan names one.

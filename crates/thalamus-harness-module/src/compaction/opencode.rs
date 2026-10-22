@@ -108,44 +108,119 @@ impl Harness for OpenCode {
 pub fn transcript(entries: &[(u64, Value)]) -> Vec<Transcript> {
     // A send delivered with a tool result is a user entry inside a running turn; it
     // does not complete the turn before it the way a new user message does.
-    let last_user = entries
-        .iter()
-        .rposition(|(_, message)| message["info"]["role"] == "user" && !delivered_send(message));
-    let settled = entries.last().is_some_and(|(_, message)| {
-        let info = &message["info"];
-        info["role"] == "assistant"
-            && info["error"].is_null()
-            && info["finish"]
-                .as_str()
-                .is_some_and(|finish| !matches!(finish, "tool-calls" | "unknown"))
-    });
+    let last_user = entries.iter().rposition(|(_, message)| turn_user(message));
+    let settled = entries
+        .last()
+        .is_some_and(|(_, message)| settles_turn(message));
     entries
         .iter()
         .enumerate()
-        .map(|(index, (ordinal, message))| Transcript {
-            ordinal: *ordinal,
-            mid: message["info"]["id"]
-                .as_str()
-                .unwrap_or_default()
-                .to_owned(),
-            role: message["info"]["role"]
-                .as_str()
-                .unwrap_or_default()
-                .to_owned(),
-            parts: message["parts"]
-                .as_array()
-                .map(Vec::as_slice)
-                .unwrap_or_default()
-                .iter()
-                .enumerate()
-                .map(|(i, part)| Part {
-                    key: i.to_string(),
-                    bytes: part.to_string(),
-                })
-                .collect(),
-            completed_turn: settled || last_user.is_some_and(|user| index < user),
+        .map(|(index, (ordinal, message))| {
+            transcript_entry(
+                *ordinal,
+                message,
+                settled || last_user.is_some_and(|user| index < user),
+            )
         })
         .collect()
+}
+
+/// A user message that completes the turns before it: any user message except a send
+/// the runner delivered with a tool result.
+fn turn_user(message: &Value) -> bool {
+    message["info"]["role"] == "user" && !delivered_send(message)
+}
+
+/// An assistant message that ended without asking for tools: as the newest entry, it
+/// completes the turn it belongs to.
+fn settles_turn(message: &Value) -> bool {
+    let info = &message["info"];
+    info["role"] == "assistant"
+        && info["error"].is_null()
+        && info["finish"]
+            .as_str()
+            .is_some_and(|finish| !matches!(finish, "tool-calls" | "unknown"))
+}
+
+/// One entry as the engine sees it. `completed_turn` depends on later entries, so the
+/// caller decides it (see [`transcript`]).
+pub fn transcript_entry(ordinal: u64, message: &Value, completed_turn: bool) -> Transcript {
+    Transcript {
+        ordinal,
+        mid: message["info"]["id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+        role: message["info"]["role"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+        parts: message["parts"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+            .iter()
+            .enumerate()
+            .map(|(i, part)| Part {
+                key: i.to_string(),
+                bytes: part.to_string(),
+            })
+            .collect(),
+        completed_turn,
+    }
+}
+
+/// What the compaction service needs to know about one message, computed once when
+/// the message is stored so a model step never parses it again for these answers.
+/// Each field is the single-message case of the slice function named on it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MessageFacts {
+    /// The characters [`estimate`] counts for the message under an empty plan.
+    #[serde(default)]
+    pub chars: u64,
+    /// `(provider, provider/model)` of a user message that names its model
+    /// ([`model_of`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<(String, String)>,
+    /// A user message with a `model` object: what [`marker_pair`] attributes a
+    /// native marker to.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub marker_user: bool,
+    /// The message records a working path ([`marker_pair`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub path: bool,
+    /// The whole request this assistant message measured ([`measured_input`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reading: Option<u64>,
+    /// With a reading, its four counts when all four are recorded ([`last_usage`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<(u64, u64, u64, u64)>,
+    /// A provider's context-overflow refusal ([`overflow`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overflow: Option<Overflow>,
+    /// A user message that completes the turns before it ([`transcript`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub turn_user: bool,
+    /// As the newest entry, the message completes its own turn ([`transcript`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub settled: bool,
+}
+
+/// The [`MessageFacts`] of one message.
+pub fn message_facts(message: &Value) -> MessageFacts {
+    let one = [(0, message.clone())];
+    let reading = request_tokens(message);
+    MessageFacts {
+        chars: message_chars(message) as u64,
+        model: model_of(&one),
+        marker_user: message["info"]["role"] == "user" && message["info"]["model"].is_object(),
+        path: message["info"]["path"].is_object(),
+        reading,
+        usage: reading.and_then(|_| last_usage(&one)),
+        overflow: overflow(message),
+        turn_user: turn_user(message),
+        settled: settles_turn(message),
+    }
 }
 
 /// The `provider/model` name of the step: the newest user message's model.
@@ -345,6 +420,100 @@ pub fn estimate(entries: &[(u64, Value)], plan: &Plan) -> u64 {
     (chars as u64).div_ceil(4)
 }
 
+/// [`estimate`] without the entries: `count` entries whose characters total
+/// `total_chars`, with `range_chars(from, to)` the characters of ordinals `from..to`
+/// and `part(mid, key)` the ordinal of message `mid` and the characters of its part
+/// `key` (`None` when the lineage has no such message or part). Covered ranges are
+/// subtracted once each, however they overlap, and a part edit counts only outside
+/// them, with a removal winning over a replacement of the same part, exactly as
+/// [`estimate`] counts them.
+pub fn estimate_with<E>(
+    plan: &Plan,
+    count: u64,
+    total_chars: u64,
+    range_chars: impl Fn(u64, u64) -> Result<u64, E>,
+    part: impl Fn(&str, &str) -> Result<Option<(u64, u64)>, E>,
+) -> Result<u64, E> {
+    let mut added = 0u64;
+    let mut covered = Vec::new();
+    let mut removed = std::collections::BTreeSet::new();
+    let mut replaced = std::collections::BTreeMap::new();
+    for edit in &plan.edits {
+        match edit {
+            Edit::ReplaceRange { from, to, bytes } => {
+                covered.push((*from, (*to).min(count)));
+                if let Ok(Value::Array(messages)) = serde_json::from_str::<Value>(bytes) {
+                    added += messages.iter().map(message_chars).sum::<usize>() as u64;
+                }
+            }
+            Edit::RemovePart { mid, part } => {
+                removed.insert((mid.as_str(), part.as_str()));
+            }
+            Edit::ReplacePart { mid, part, bytes } => {
+                let value: Value = serde_json::from_str(bytes).unwrap_or(Value::Null);
+                replaced.insert((mid.as_str(), part.as_str()), part_chars(&value) as u64);
+            }
+            Edit::ReplaceText { mid, part, text } => {
+                replaced.insert((mid.as_str(), part.as_str()), text.len() as u64);
+            }
+            Edit::PrependTag { text, .. } => added += text.len() as u64,
+        }
+    }
+    covered.retain(|(from, to)| from < to);
+    covered.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::new();
+    for (from, to) in covered {
+        match merged.last_mut() {
+            Some(last) if from <= last.1 => last.1 = last.1.max(to),
+            _ => merged.push((from, to)),
+        }
+    }
+    let inside = |ordinal: u64| {
+        merged
+            .iter()
+            .any(|(from, to)| *from <= ordinal && ordinal < *to)
+    };
+    // Every subtraction removes characters `total_chars` counted: covered entries, and
+    // edited parts of entries outside every covered range.
+    let mut chars = total_chars;
+    for (from, to) in &merged {
+        chars = chars.saturating_sub(range_chars(*from, *to)?);
+    }
+    let keys: std::collections::BTreeSet<_> = removed
+        .iter()
+        .copied()
+        .chain(replaced.keys().copied())
+        .collect();
+    for (mid, key) in keys {
+        let Some((ordinal, original)) = part(mid, key)? else {
+            continue;
+        };
+        if ordinal >= count || inside(ordinal) {
+            continue;
+        }
+        chars = chars.saturating_sub(original);
+        if !removed.contains(&(mid, key)) {
+            chars += replaced[&(mid, key)];
+        }
+    }
+    Ok((chars + added).div_ceil(4))
+}
+
+/// For each part of a message, in order: whether a text edit changes its tool output
+/// (rather than its text), and the characters [`estimate`] counts for it.
+pub type PartShapes = Vec<(bool, u64)>;
+
+/// The [`PartShapes`] of `message`.
+pub fn part_shapes(message: &Value) -> PartShapes {
+    message["parts"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .map(|part| (field(part) == Field::Output, part_chars(part) as u64))
+        .collect()
+}
+
 /// Where OpenCode's native compaction marker for an applied cut sits. Once written,
 /// OpenCode itself leaves every message through the cut out of the array it hands
 /// the shim, puts the marker pair first, and keeps the tail from `tail_mid` on.
@@ -410,13 +579,62 @@ pub fn render(
     entries: &[Transcript],
     marker: Option<&WrittenMarker>,
 ) -> Result<Vec<ShimEdit>, &'static str> {
-    let at = |ordinal: u64| thalamus_runner_core::compaction::plan::entry_at(entries, ordinal);
-    let part_of = |mid: &str, key: &str| -> Option<(u32, Value)> {
-        let entry = entries.iter().rev().find(|e| e.mid == mid)?;
-        let index: u32 = key.parse().ok()?;
-        let part = entry.parts.get(index as usize)?;
-        Some((index, serde_json::from_str(&part.bytes).ok()?))
-    };
+    let lookup = Entries(entries);
+    match render_with(plan, &lookup, marker) {
+        Ok(rendered) => rendered,
+        Err(never) => match never {},
+    }
+}
+
+/// What [`render_with`] needs to know about the lineage a plan applies to.
+pub trait RenderLookup {
+    type Error;
+    /// The message id at `ordinal`, addressed as [`thalamus_runner_core::compaction::plan::entry_at`]
+    /// addresses it.
+    fn mid_at(&self, ordinal: u64) -> Result<Option<String>, Self::Error>;
+    /// The newest entry's ordinal and message id.
+    fn last(&self) -> Result<Option<(u64, String)>, Self::Error>;
+    /// Part `key` of message `mid`, read as a part index: its index and whether it is a
+    /// tool part. `None` when the message, the index or valid part JSON is missing.
+    fn part(&self, mid: &str, key: &str) -> Result<Option<(u32, bool)>, Self::Error>;
+}
+
+/// A complete slice of entries as a [`RenderLookup`].
+struct Entries<'a>(&'a [Transcript]);
+impl RenderLookup for Entries<'_> {
+    type Error = std::convert::Infallible;
+    fn mid_at(&self, ordinal: u64) -> Result<Option<String>, Self::Error> {
+        Ok(
+            thalamus_runner_core::compaction::plan::entry_at(self.0, ordinal)
+                .map(|e| e.mid.clone()),
+        )
+    }
+    fn last(&self) -> Result<Option<(u64, String)>, Self::Error> {
+        Ok(self.0.last().map(|e| (e.ordinal, e.mid.clone())))
+    }
+    fn part(&self, mid: &str, key: &str) -> Result<Option<(u32, bool)>, Self::Error> {
+        let Some(entry) = self.0.iter().rev().find(|e| e.mid == mid) else {
+            return Ok(None);
+        };
+        let Ok(index) = key.parse::<u32>() else {
+            return Ok(None);
+        };
+        Ok(entry
+            .parts
+            .get(index as usize)
+            .and_then(|part| serde_json::from_str::<Value>(&part.bytes).ok())
+            .map(|value| (index, field(&value) == Field::Output)))
+    }
+}
+
+/// [`render`] over a [`RenderLookup`]: the same edits, reading only the entries the
+/// plan's edits name.
+pub fn render_with<L: RenderLookup>(
+    plan: &Plan,
+    lookup: &L,
+    marker: Option<&WrittenMarker>,
+) -> Result<Result<Vec<ShimEdit>, &'static str>, L::Error> {
+    let field_of = |tool: bool| if tool { Field::Output } else { Field::Text };
     let hidden = |ordinal: u64| marker.is_some_and(|m| ordinal <= m.through_ordinal);
     let front = || -> Option<(String, InsertPosition)> {
         let marker = marker?;
@@ -429,7 +647,10 @@ pub fn render(
     for edit in &plan.edits {
         match edit {
             Edit::ReplaceRange { from, to, bytes } => {
-                let messages = authored(*from, *to, bytes)?;
+                let messages = match authored(*from, *to, bytes) {
+                    Ok(messages) => messages,
+                    Err(problem) => return Ok(Err(problem)),
+                };
                 let insert = |anchor: String, position| ShimEdit::Insert {
                     anchor_mid: anchor,
                     position,
@@ -437,59 +658,81 @@ pub fn render(
                 };
                 if from < to {
                     if hidden(to - 1) {
-                        let (anchor, position) = front().ok_or("marker_anchor")?;
+                        let Some((anchor, position)) = front() else {
+                            return Ok(Err("marker_anchor"));
+                        };
                         out.push(insert(anchor, position));
                     } else {
-                        let first = at(*from).ok_or("range_start")?;
-                        let last = at(to - 1).ok_or("range_end")?;
+                        let Some(first) = lookup.mid_at(*from)? else {
+                            return Ok(Err("range_start"));
+                        };
+                        let Some(last) = lookup.mid_at(to - 1)? else {
+                            return Ok(Err("range_end"));
+                        };
                         out.push(ShimEdit::Replace {
-                            from_mid: first.mid.clone(),
-                            through_mid: last.mid.clone(),
+                            from_mid: first,
+                            through_mid: last,
                             messages,
                         });
                     }
                 } else if messages.is_empty() {
                     continue;
-                } else if let Some(entry) = at(*to).filter(|_| !hidden(*to)) {
-                    out.push(insert(entry.mid.clone(), InsertPosition::Before));
+                } else if let Some(mid) = if hidden(*to) {
+                    None
+                } else {
+                    lookup.mid_at(*to)?
+                } {
+                    out.push(insert(mid, InsertPosition::Before));
                 } else if let Some((anchor, position)) = front().filter(|_| hidden(*to)) {
                     out.push(insert(anchor, position));
-                } else if let Some(last) = entries.last().filter(|e| e.ordinal + 1 == *to) {
-                    out.push(insert(last.mid.clone(), InsertPosition::After));
+                } else if let Some((_, mid)) =
+                    lookup.last()?.filter(|(ordinal, _)| ordinal + 1 == *to)
+                {
+                    out.push(insert(mid, InsertPosition::After));
                 } else {
-                    return Err("insert_anchor");
+                    return Ok(Err("insert_anchor"));
                 }
             }
             Edit::PrependTag { mid, part, text } => {
-                let (index, value) = part_of(mid, part).ok_or("tag_part")?;
+                let Some((index, tool)) = lookup.part(mid, part)? else {
+                    return Ok(Err("tag_part"));
+                };
                 out.push(ShimEdit::Prepend {
                     mid: mid.clone(),
                     part: index,
                     text: text.clone(),
-                    field: field(&value),
+                    field: field_of(tool),
                 });
             }
             Edit::RemovePart { mid, part } => {
-                let (index, _) = part_of(mid, part).ok_or("remove_part")?;
+                let Some((index, _)) = lookup.part(mid, part)? else {
+                    return Ok(Err("remove_part"));
+                };
                 out.push(ShimEdit::RemovePart {
                     mid: mid.clone(),
                     part: index,
                 });
             }
             Edit::ReplaceText { mid, part, text } => {
-                let (index, value) = part_of(mid, part).ok_or("replace_text")?;
+                let Some((index, tool)) = lookup.part(mid, part)? else {
+                    return Ok(Err("replace_text"));
+                };
                 out.push(ShimEdit::ReplaceText {
                     mid: mid.clone(),
                     part: index,
                     text: text.clone(),
-                    field: field(&value),
+                    field: field_of(tool),
                 });
             }
             Edit::ReplacePart { mid, part, bytes } => {
-                let (index, _) = part_of(mid, part).ok_or("replace_part")?;
-                let value: Value = serde_json::from_str(bytes).map_err(|_| "replace_part_json")?;
+                let Some((index, _)) = lookup.part(mid, part)? else {
+                    return Ok(Err("replace_part"));
+                };
+                let Ok(value) = serde_json::from_str::<Value>(bytes) else {
+                    return Ok(Err("replace_part_json"));
+                };
                 if !value.is_object() {
-                    return Err("replace_part_json");
+                    return Ok(Err("replace_part_json"));
                 }
                 out.push(ShimEdit::ReplacePart {
                     mid: mid.clone(),
@@ -505,7 +748,7 @@ pub fn render(
             through_mid: marker.summary_mid.clone(),
         });
     }
-    Ok(out)
+    Ok(Ok(out))
 }
 
 #[cfg(test)]
@@ -544,17 +787,29 @@ pub fn marker_pair(
         .iter()
         .rev()
         .find(|(_, m)| m["info"]["role"] == "user" && m["info"]["model"].is_object());
+    let path = entries
+        .iter()
+        .rev()
+        .find(|(_, m)| m["info"]["path"].is_object());
+    marker_pair_of(&user?.1, &path?.1, native_session, tail, now_ms)
+}
+
+/// [`marker_pair`] from the two messages it is attributed to: `user`, the newest user
+/// message with a `model` object, and `pathed`, the newest message recording a
+/// working path.
+pub fn marker_pair_of(
+    user: &Value,
+    pathed: &Value,
+    native_session: &str,
+    tail: Option<&str>,
+    now_ms: u64,
+) -> Option<(Value, Value)> {
     // OpenCode records the agent on every user message and the working path on every
     // assistant message. A transcript without them gets no marker rather than an
     // invented agent or path.
-    let (_, user) = user?;
     let agent = user["info"]["agent"].as_str()?;
     let model = &user["info"]["model"];
-    let path = entries.iter().rev().find_map(|(_, m)| {
-        m["info"]["path"]
-            .is_object()
-            .then(|| m["info"]["path"].clone())
-    })?;
+    let path = pathed["info"]["path"].clone();
     let compaction_id = ascending("msg", now_ms, 1);
     let summary_id = ascending("msg", now_ms, 2);
     let mut part = json!({

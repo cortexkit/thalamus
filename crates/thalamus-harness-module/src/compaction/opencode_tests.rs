@@ -178,3 +178,380 @@ fn a_reading_counts_cached_tokens_and_an_all_zero_row_is_no_reading() {
     assert_eq!(measured_input(&entries, 4), None);
     assert_eq!(measured_input(&entries, 3), Some((3, 1000)));
 }
+
+/// The renderer as it was before it read through [`RenderLookup`], kept verbatim to
+/// check that every lookup-based rendering produces exactly its edits.
+fn reference_render(
+    plan: &Plan,
+    entries: &[Transcript],
+    marker: Option<&WrittenMarker>,
+) -> Result<Vec<ShimEdit>, &'static str> {
+    let at = |ordinal: u64| thalamus_runner_core::compaction::plan::entry_at(entries, ordinal);
+    let part_of = |mid: &str, key: &str| -> Option<(u32, Value)> {
+        let entry = entries.iter().rev().find(|e| e.mid == mid)?;
+        let index: u32 = key.parse().ok()?;
+        let part = entry.parts.get(index as usize)?;
+        Some((index, serde_json::from_str(&part.bytes).ok()?))
+    };
+    let hidden = |ordinal: u64| marker.is_some_and(|m| ordinal <= m.through_ordinal);
+    let front = || -> Option<(String, InsertPosition)> {
+        let marker = marker?;
+        Some(match &marker.tail_mid {
+            Some(tail) => (tail.clone(), InsertPosition::Before),
+            None => (marker.summary_mid.clone(), InsertPosition::After),
+        })
+    };
+    let mut out = Vec::new();
+    for edit in &plan.edits {
+        match edit {
+            Edit::ReplaceRange { from, to, bytes } => {
+                let messages = authored(*from, *to, bytes)?;
+                let insert = |anchor: String, position| ShimEdit::Insert {
+                    anchor_mid: anchor,
+                    position,
+                    messages: messages.clone(),
+                };
+                if from < to {
+                    if hidden(to - 1) {
+                        let (anchor, position) = front().ok_or("marker_anchor")?;
+                        out.push(insert(anchor, position));
+                    } else {
+                        let first = at(*from).ok_or("range_start")?;
+                        let last = at(to - 1).ok_or("range_end")?;
+                        out.push(ShimEdit::Replace {
+                            from_mid: first.mid.clone(),
+                            through_mid: last.mid.clone(),
+                            messages,
+                        });
+                    }
+                } else if messages.is_empty() {
+                    continue;
+                } else if let Some(entry) = at(*to).filter(|_| !hidden(*to)) {
+                    out.push(insert(entry.mid.clone(), InsertPosition::Before));
+                } else if let Some((anchor, position)) = front().filter(|_| hidden(*to)) {
+                    out.push(insert(anchor, position));
+                } else if let Some(last) = entries.last().filter(|e| e.ordinal + 1 == *to) {
+                    out.push(insert(last.mid.clone(), InsertPosition::After));
+                } else {
+                    return Err("insert_anchor");
+                }
+            }
+            Edit::PrependTag { mid, part, text } => {
+                let (index, value) = part_of(mid, part).ok_or("tag_part")?;
+                out.push(ShimEdit::Prepend {
+                    mid: mid.clone(),
+                    part: index,
+                    text: text.clone(),
+                    field: field(&value),
+                });
+            }
+            Edit::RemovePart { mid, part } => {
+                let (index, _) = part_of(mid, part).ok_or("remove_part")?;
+                out.push(ShimEdit::RemovePart {
+                    mid: mid.clone(),
+                    part: index,
+                });
+            }
+            Edit::ReplaceText { mid, part, text } => {
+                let (index, value) = part_of(mid, part).ok_or("replace_text")?;
+                out.push(ShimEdit::ReplaceText {
+                    mid: mid.clone(),
+                    part: index,
+                    text: text.clone(),
+                    field: field(&value),
+                });
+            }
+            Edit::ReplacePart { mid, part, bytes } => {
+                let (index, _) = part_of(mid, part).ok_or("replace_part")?;
+                let value: Value = serde_json::from_str(bytes).map_err(|_| "replace_part_json")?;
+                if !value.is_object() {
+                    return Err("replace_part_json");
+                }
+                out.push(ShimEdit::ReplacePart {
+                    mid: mid.clone(),
+                    part: index,
+                    value,
+                });
+            }
+        }
+    }
+    if let Some(marker) = marker {
+        out.push(ShimEdit::Drop {
+            from_mid: marker.compaction_mid.clone(),
+            through_mid: marker.summary_mid.clone(),
+        });
+    }
+    Ok(out)
+}
+
+/// Messages that exercise every estimator and renderer branch: multibyte text,
+/// one-byte texts whose separately rounded sizes would differ from the rounded sum,
+/// serialized tool input, reasoning, a file URL, an unknown part type, and a send the
+/// runner delivered with a tool result.
+fn varied() -> Vec<(u64, Value)> {
+    let messages = vec![
+        json!({"info": {"id": "u0", "role": "user"}, "parts": [{"type": "text", "text": "héllo wörld"}]}),
+        json!({"info": {"id": "a1", "role": "assistant", "finish": "tool-calls"}, "parts": [
+            {"type": "text", "text": "a"},
+            {"type": "tool", "state": {"status": "completed", "input": {"filePath": "/ä", "n": 1}, "output": "out"}},
+            {"type": "reasoning", "text": "think", "metadata": {"anthropic": {"signature": "s"}}}]}),
+        json!({"info": {"id": "a2", "role": "assistant"}, "parts": [{"type": "text", "text": "b"}, {"type": "text", "text": "c"}]}),
+        json!({"info": {"id": "u3", "role": "user", "thalamus_delivery": {"mode": "tool_result"}}, "parts": [{"type": "text", "text": "ride"}]}),
+        json!({"info": {"id": "a4", "role": "assistant", "finish": "stop"}, "parts": [
+            {"type": "file", "url": "file:///x.png"}, {"type": "step-start"},
+            {"type": "tool", "state": {"status": "running", "input": {"q": "日本"}}}]}),
+        json!({"info": {"id": "u5", "role": "user"}, "parts": [{"type": "text", "text": "d"}]}),
+    ];
+    messages
+        .into_iter()
+        .enumerate()
+        .map(|(n, m)| (n as u64, m))
+        .collect()
+}
+
+/// Every kind of plan edit, valid or not, aimed at present, missing, covered and
+/// non-canonical parts.
+fn edit_pool() -> Vec<Edit> {
+    let replacement = |text: &str| {
+        json!([{"info": {"role": "user"}, "parts": [{"type": "text", "text": text}]}]).to_string()
+    };
+    let mut pool = vec![
+        Edit::ReplaceRange {
+            from: 0,
+            to: 1,
+            bytes: replacement("sümmary"),
+        },
+        Edit::ReplaceRange {
+            from: 1,
+            to: 3,
+            bytes: replacement("x"),
+        },
+        Edit::ReplaceRange {
+            from: 2,
+            to: 4,
+            bytes: "[]".into(),
+        },
+        Edit::ReplaceRange {
+            from: 3,
+            to: 3,
+            bytes: replacement("inserted"),
+        },
+        Edit::ReplaceRange {
+            from: 5,
+            to: 9,
+            bytes: replacement("past the end"),
+        },
+        Edit::ReplaceRange {
+            from: 4,
+            to: 2,
+            bytes: "not json".into(),
+        },
+        Edit::ReplaceRange {
+            from: 6,
+            to: 6,
+            bytes: replacement("after the last"),
+        },
+    ];
+    for (mid, parts) in [
+        ("u0", 1),
+        ("a1", 3),
+        ("a2", 2),
+        ("u3", 1),
+        ("a4", 3),
+        ("u5", 1),
+        ("gone", 1),
+    ] {
+        for part in 0..=parts {
+            let key = part.to_string();
+            pool.push(Edit::PrependTag {
+                mid: mid.into(),
+                part: key.clone(),
+                text: format!("§{part}§ "),
+            });
+            pool.push(Edit::RemovePart {
+                mid: mid.into(),
+                part: key.clone(),
+            });
+            pool.push(Edit::ReplaceText {
+                mid: mid.into(),
+                part: key.clone(),
+                text: "ü".repeat(part + 1),
+            });
+            pool.push(Edit::ReplacePart {
+                mid: mid.into(),
+                part: key.clone(),
+                bytes: json!({"type": "text", "text": "rp"}).to_string(),
+            });
+        }
+        pool.push(Edit::ReplacePart {
+            mid: mid.into(),
+            part: "0".into(),
+            bytes: "not json".into(),
+        });
+        pool.push(Edit::RemovePart {
+            mid: mid.into(),
+            part: "00".into(),
+        });
+        pool.push(Edit::ReplaceText {
+            mid: mid.into(),
+            part: "+1".into(),
+            text: "plus".into(),
+        });
+    }
+    pool
+}
+
+/// Deterministic plans drawn from [`edit_pool`]: varied sizes, orders and repeats.
+fn plans() -> Vec<Plan> {
+    let pool = edit_pool();
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut plans = vec![Plan::default()];
+    for _ in 0..600 {
+        let mut plan = Plan::default();
+        for _ in 0..(next() % 9) {
+            plan.edits
+                .push(pool[(next() % pool.len() as u64) as usize].clone());
+        }
+        plans.push(plan);
+    }
+    plans
+}
+
+#[test]
+fn the_composed_estimate_equals_the_full_estimate_for_every_plan() {
+    let entries = varied();
+    let chars: Vec<u64> = entries
+        .iter()
+        .map(|(_, m)| message_facts(m).chars)
+        .collect();
+    let total: u64 = chars.iter().sum();
+    let count = entries.len() as u64;
+    for plan in plans() {
+        let composed = estimate_with::<std::convert::Infallible>(
+            &plan,
+            count,
+            total,
+            |from, to| Ok(chars[from as usize..to as usize].iter().sum()),
+            |mid, key| {
+                Ok(entries
+                    .iter()
+                    .find(|(_, m)| m["info"]["id"] == mid)
+                    .and_then(|(ordinal, m)| {
+                        let index: usize = key.parse().ok()?;
+                        (index.to_string() == key).then_some(())?;
+                        part_shapes(m)
+                            .get(index)
+                            .map(|(_, chars)| (*ordinal, *chars))
+                    }))
+            },
+        )
+        .unwrap();
+        assert_eq!(composed, estimate(&entries, &plan), "{plan:?}");
+    }
+}
+
+#[test]
+fn lookup_rendering_equals_the_full_renderer_for_every_plan_and_marker() {
+    let entries = varied();
+    let transcript = transcript(&entries);
+    let shapes: std::collections::BTreeMap<String, (u64, PartShapes)> = entries
+        .iter()
+        .map(|(ordinal, m)| {
+            (
+                m["info"]["id"].as_str().unwrap().to_owned(),
+                (*ordinal, part_shapes(m)),
+            )
+        })
+        .collect();
+    struct Shapes<'a> {
+        mids: Vec<String>,
+        shapes: &'a std::collections::BTreeMap<String, (u64, PartShapes)>,
+    }
+    impl RenderLookup for Shapes<'_> {
+        type Error = ();
+        fn mid_at(&self, ordinal: u64) -> Result<Option<String>, ()> {
+            Ok(self.mids.get(ordinal as usize).cloned())
+        }
+        fn last(&self) -> Result<Option<(u64, String)>, ()> {
+            Ok(self
+                .mids
+                .last()
+                .map(|mid| (self.mids.len() as u64 - 1, mid.clone())))
+        }
+        fn part(&self, mid: &str, key: &str) -> Result<Option<(u32, bool)>, ()> {
+            let Ok(index) = key.parse::<u32>() else {
+                return Ok(None);
+            };
+            Ok(self
+                .shapes
+                .get(mid)
+                .and_then(|(_, parts)| parts.get(index as usize).map(|(tool, _)| (index, *tool))))
+        }
+    }
+    let lookup = Shapes {
+        mids: transcript.iter().map(|e| e.mid.clone()).collect(),
+        shapes: &shapes,
+    };
+    let markers = [
+        None,
+        Some(WrittenMarker {
+            through_ordinal: 1,
+            compaction_mid: "c".into(),
+            summary_mid: "s".into(),
+            tail_mid: Some("a2".into()),
+        }),
+        Some(WrittenMarker {
+            through_ordinal: 5,
+            compaction_mid: "c".into(),
+            summary_mid: "s".into(),
+            tail_mid: None,
+        }),
+    ];
+    for plan in plans() {
+        for marker in &markers {
+            let expected = reference_render(&plan, &transcript, marker.as_ref());
+            assert_eq!(
+                render(&plan, &transcript, marker.as_ref()),
+                expected,
+                "{plan:?}"
+            );
+            assert_eq!(
+                render_with(&plan, &lookup, marker.as_ref()).unwrap(),
+                expected,
+                "{plan:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn single_message_facts_answer_as_the_slice_functions_do() {
+    let mut entries = varied();
+    entries.push((6, json!({"info": {"id": "a6", "role": "assistant", "error": {"name": "ContextOverflowError", "data": {"message": "context window of 1,000 tokens"}},
+        "tokens": {"input": 7, "output": 1, "reasoning": 0, "cache": {"read": 2, "write": 0}}}, "parts": []})));
+    entries.push((7, json!({"info": {"id": "u7", "role": "user", "agent": "build", "model": {"providerID": "p", "modelID": "m"}, "path": {"cwd": "/"}}, "parts": []})));
+    entries.push((8, json!({"info": {"id": "a8", "role": "assistant", "finish": "stop", "tokens": {"input": 5, "cache": {"read": 0, "write": 0}}}, "parts": []})));
+    for (ordinal, message) in &entries {
+        let one = [(*ordinal, message.clone())];
+        let facts = message_facts(message);
+        assert_eq!(facts.chars.div_ceil(4), estimate(&one, &Plan::default()));
+        assert_eq!(facts.model, model_of(&one));
+        assert_eq!(
+            facts.reading,
+            measured_input(&one, 0).map(|(_, tokens)| tokens)
+        );
+        assert_eq!(
+            facts.usage.filter(|_| facts.reading.is_some()),
+            last_usage(&one)
+        );
+        assert_eq!(facts.overflow, overflow(message));
+        let alone = transcript(&one);
+        assert_eq!(facts.settled, alone[0].completed_turn);
+    }
+}

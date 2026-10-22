@@ -1,0 +1,369 @@
+//! The compaction service's source for a session's stored lineage.
+//!
+//! A source is opened once per compaction operation and pins the lineage's entry count
+//! and newest facts from one store snapshot; every later read is limited to those
+//! entries, which never change within a lineage, so the operation sees one consistent
+//! transcript even if the host appends meanwhile. Bodies are read only when a question
+//! is about a specific message: the entries appended since the last step, a view's
+//! witnesses, the newest entry for a notice, the parts a plan edits. A rebuild reads
+//! every body through [`Tx::rebuild_entries`], which the cost tests count apart.
+//!
+//! Rendering and estimating a plan need the part shapes (tool output or text, and the
+//! estimator's character count) of the messages its edits name. Those are stored with
+//! each entry's fact row and found by message id, so naming an old message never reads
+//! its body; within one operation each message's shapes are looked up once.
+use super::store::compaction_facts::StoredFacts;
+use super::*;
+use crate::compaction::{
+    opencode::{self, WrittenMarker},
+    source::{EntrySource, LineageFacts, Lookup},
+};
+use std::borrow::Cow;
+use thalamus_runner_core::compaction::{
+    source::Source, store::Error as EngineError, Plan, Transcript,
+};
+
+/// A message's ordinal and part shapes, or `None` when the lineage has no such message.
+type Shapes = Option<(u64, opencode::PartShapes)>;
+
+pub(super) struct StoredLineage<'r> {
+    store: &'r super::store::Store,
+    session_ref: String,
+    lineage: String,
+    count: u64,
+    last_mid: Option<String>,
+    facts: StoredFacts,
+    /// Bodies already read during this operation.
+    bodies: Mutex<BTreeMap<u64, Value>>,
+    /// Part shapes already looked up during this operation, by message id.
+    shapes: Mutex<BTreeMap<String, Shapes>>,
+}
+
+fn source_error(error: impl std::fmt::Display) -> EngineError {
+    EngineError::Source(error.to_string())
+}
+
+impl<'r> StoredLineage<'r> {
+    pub(super) fn open(
+        store: &'r super::store::Store,
+        session_ref: &str,
+        lineage: &str,
+    ) -> Result<Self, Error> {
+        let (count, last_mid, facts) = store.snapshot(session_ref, |tx| {
+            let catalog = tx.entry_catalog(lineage)?;
+            let facts = tx.compaction_facts(lineage, catalog.entry_count)?;
+            Ok((catalog.entry_count, catalog.last_mid, facts))
+        })?;
+        Ok(Self {
+            store,
+            session_ref: session_ref.to_owned(),
+            lineage: lineage.to_owned(),
+            count,
+            last_mid,
+            facts,
+            bodies: Mutex::new(BTreeMap::new()),
+            shapes: Mutex::new(BTreeMap::new()),
+        })
+    }
+
+    fn completed_turn(&self, ordinal: u64) -> bool {
+        self.facts.settled || self.facts.turn_user.is_some_and(|user| ordinal < user)
+    }
+
+    fn transcript(&self, ordinal: u64, message: &Value) -> Transcript {
+        opencode::transcript_entry(ordinal, message, self.completed_turn(ordinal))
+    }
+
+    /// Check a stored body the way every compaction reader does.
+    fn checked(&self, ordinal: u64, raw: &str) -> Result<Value, Error> {
+        Ok(super::compaction::entry(ordinal, raw)?)
+    }
+
+    fn body(&self, ordinal: u64) -> Result<Option<Value>, Error> {
+        if ordinal >= self.count {
+            return Ok(None);
+        }
+        if let Some(message) = self
+            .bodies
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&ordinal)
+        {
+            return Ok(Some(message.clone()));
+        }
+        let Some(entry) = self
+            .store
+            .snapshot(&self.session_ref, |tx| tx.entry_at(&self.lineage, ordinal))?
+        else {
+            return Err("stored entry missing below the catalog count".into());
+        };
+        let message = self.checked(ordinal, &entry.raw)?;
+        self.bodies
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(ordinal, message.clone());
+        Ok(Some(message))
+    }
+
+    fn bodies_from(&self, from: u64) -> Result<Vec<(u64, Value)>, Error> {
+        if from >= self.count {
+            return Ok(Vec::new());
+        }
+        {
+            let bodies = self.bodies.lock().unwrap_or_else(|p| p.into_inner());
+            if (from..self.count).all(|ordinal| bodies.contains_key(&ordinal)) {
+                return Ok(bodies
+                    .range(from..self.count)
+                    .map(|(ordinal, message)| (*ordinal, message.clone()))
+                    .collect());
+            }
+        }
+        let entries = self.store.snapshot(&self.session_ref, |tx| {
+            tx.entry_range(&self.lineage, from, self.count)
+        })?;
+        let mut out = Vec::with_capacity(entries.len());
+        for entry in entries {
+            out.push((entry.ordinal, self.checked(entry.ordinal, &entry.raw)?));
+        }
+        let mut bodies = self.bodies.lock().unwrap_or_else(|p| p.into_inner());
+        for (ordinal, message) in &out {
+            bodies.insert(*ordinal, message.clone());
+        }
+        Ok(out)
+    }
+
+    /// Look up the part shapes of every message `plan` edits that this operation has not
+    /// looked up yet, through the fact rows' message-id index: one read per 256 messages.
+    fn look_up_shapes(&self, plan: &Plan) -> Result<(), Error> {
+        use thalamus_runner_core::compaction::Edit;
+        let missing: std::collections::BTreeSet<&str> = {
+            let known = self.shapes.lock().unwrap_or_else(|p| p.into_inner());
+            plan.edits
+                .iter()
+                .filter_map(|edit| match edit {
+                    Edit::PrependTag { mid, .. }
+                    | Edit::RemovePart { mid, .. }
+                    | Edit::ReplaceText { mid, .. }
+                    | Edit::ReplacePart { mid, .. } => Some(mid.as_str()),
+                    Edit::ReplaceRange { .. } => None,
+                })
+                .filter(|mid| !known.contains_key(*mid))
+                .collect()
+        };
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let mids: Vec<&str> = missing.into_iter().collect();
+        let found = self.store.snapshot(&self.session_ref, |tx| {
+            tx.part_shapes_of(&self.lineage, &mids, self.count)
+        })?;
+        let mut known = self.shapes.lock().unwrap_or_else(|p| p.into_inner());
+        for mid in &mids {
+            known.entry((*mid).to_owned()).or_insert(None);
+        }
+        for (mid, ordinal, shapes) in found {
+            known.insert(mid, Some((ordinal, shapes)));
+        }
+        Ok(())
+    }
+
+    /// The ordinal and part shapes of message `mid`, `None` when this lineage's first
+    /// `count` entries hold no such message. Reads no body.
+    fn shapes(&self, mid: &str) -> Result<Shapes, Error> {
+        if let Some(known) = self
+            .shapes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(mid)
+        {
+            return Ok(known.clone());
+        }
+        let found = self
+            .store
+            .snapshot(&self.session_ref, |tx| {
+                tx.part_shapes_of(&self.lineage, &[mid], self.count)
+            })?
+            .into_iter()
+            .next()
+            .map(|(_, ordinal, shapes)| (ordinal, shapes));
+        self.shapes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(mid.to_owned(), found.clone());
+        Ok(found)
+    }
+
+    fn chars_through(&self, ordinal: u64) -> Result<u64, Error> {
+        self.store
+            .snapshot(&self.session_ref, |tx| {
+                tx.chars_through(&self.lineage, ordinal)
+            })?
+            .ok_or_else(|| "compaction facts missing below the catalog count".into())
+    }
+}
+
+impl Source for StoredLineage<'_> {
+    fn first(&self) -> Option<u64> {
+        (self.count > 0).then_some(0)
+    }
+    fn len(&self) -> usize {
+        self.count as usize
+    }
+    fn mid_at_index(&self, index: usize) -> Result<Option<String>, EngineError> {
+        self.mid_at(index as u64)
+    }
+    fn last_mid(&self) -> Result<Option<String>, EngineError> {
+        Ok(self.last_mid.clone())
+    }
+    fn mid_at(&self, ordinal: u64) -> Result<Option<String>, EngineError> {
+        if ordinal >= self.count {
+            return Ok(None);
+        }
+        if let Some(message) = self
+            .bodies
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&ordinal)
+        {
+            return Ok(message["info"]["id"].as_str().map(str::to_owned));
+        }
+        self.store
+            .snapshot(&self.session_ref, |tx| tx.entry_mid(&self.lineage, ordinal))
+            .map_err(source_error)
+    }
+    fn entry_at(&self, ordinal: u64) -> Result<Option<Cow<'_, Transcript>>, EngineError> {
+        Ok(self
+            .body(ordinal)
+            .map_err(source_error)?
+            .map(|message| Cow::Owned(self.transcript(ordinal, &message))))
+    }
+    fn suffix(&self, from: usize) -> Result<Cow<'_, [Transcript]>, EngineError> {
+        Ok(Cow::Owned(
+            self.bodies_from(from as u64)
+                .map_err(source_error)?
+                .iter()
+                .map(|(ordinal, message)| self.transcript(*ordinal, message))
+                .collect(),
+        ))
+    }
+    fn rebuild_snapshot(&self) -> Result<Cow<'_, [Transcript]>, EngineError> {
+        let entries = self
+            .store
+            .snapshot(&self.session_ref, |tx| {
+                tx.rebuild_entries(&self.lineage, self.count)
+            })
+            .map_err(source_error)?;
+        let mut out = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let message = self
+                .checked(entry.ordinal, &entry.raw)
+                .map_err(source_error)?;
+            out.push(self.transcript(entry.ordinal, &message));
+        }
+        Ok(Cow::Owned(out))
+    }
+}
+
+impl EntrySource for StoredLineage<'_> {
+    fn messages(&self, from: u64) -> Result<Vec<(u64, Value)>, Error> {
+        self.bodies_from(from)
+    }
+    fn message(&self, ordinal: u64) -> Result<Option<Value>, Error> {
+        self.body(ordinal)
+    }
+    fn facts(&self, count: u64) -> Result<LineageFacts, Error> {
+        if count >= self.count {
+            return Ok(self.facts.facts.clone());
+        }
+        Ok(self
+            .store
+            .snapshot(&self.session_ref, |tx| {
+                tx.compaction_facts(&self.lineage, count)
+            })?
+            .facts)
+    }
+    fn host_after(&self, ordinal: u64) -> Result<Option<String>, Error> {
+        let Some(last) = self.count.checked_sub(1) else {
+            return Ok(None);
+        };
+        self.store.snapshot(&self.session_ref, |tx| {
+            tx.host_entry_in(&self.lineage, ordinal.saturating_add(1), last, true)
+        })
+    }
+    fn estimate(&self, plan: &Plan) -> Result<u64, Error> {
+        self.look_up_shapes(plan)?;
+        opencode::estimate_with(
+            plan,
+            self.count,
+            self.facts.facts.chars,
+            |from, to| {
+                let before = match from.checked_sub(1) {
+                    Some(at) => self.chars_through(at)?,
+                    None => 0,
+                };
+                Ok::<_, Error>(self.chars_through(to - 1)?.saturating_sub(before))
+            },
+            |mid, key| {
+                let Ok(index) = key.parse::<usize>() else {
+                    return Ok(None);
+                };
+                if index.to_string() != key {
+                    return Ok(None);
+                }
+                Ok(self.shapes(mid)?.and_then(|(ordinal, shapes)| {
+                    shapes.get(index).map(|(_, chars)| (ordinal, *chars))
+                }))
+            },
+        )
+    }
+    fn render(
+        &self,
+        plan: &Plan,
+        marker: Option<&WrittenMarker>,
+    ) -> Result<Result<Vec<crate::bridge::shim::Edit>, &'static str>, Error> {
+        self.look_up_shapes(plan)?;
+        let mid_at = |ordinal: u64| -> Result<Option<String>, Error> {
+            Source::mid_at(self, ordinal).map_err(|e| e.to_string().into())
+        };
+        let last = || -> Result<Option<(u64, String)>, Error> {
+            Ok(self.count.checked_sub(1).zip(self.last_mid.clone()))
+        };
+        let part = |mid: &str, key: &str| -> Result<Option<(u32, bool)>, Error> {
+            let Ok(index) = key.parse::<u32>() else {
+                return Ok(None);
+            };
+            Ok(self
+                .shapes(mid)?
+                .and_then(|(_, shapes)| shapes.get(index as usize).map(|(tool, _)| (index, *tool))))
+        };
+        opencode::render_with(
+            plan,
+            &Lookup {
+                mid_at: &mid_at,
+                last: &last,
+                part: &part,
+            },
+            marker,
+        )
+    }
+    fn marker_pair(
+        &self,
+        native_session: &str,
+        tail: Option<&str>,
+        now_ms: u64,
+    ) -> Result<Option<(Value, Value)>, Error> {
+        let (Some(user), Some(pathed)) = (self.facts.marker_user, self.facts.path) else {
+            return Ok(None);
+        };
+        let (Some(user), Some(pathed)) = (self.body(user)?, self.body(pathed)?) else {
+            return Ok(None);
+        };
+        Ok(opencode::marker_pair_of(
+            &user,
+            &pathed,
+            native_session,
+            tail,
+            now_ms,
+        ))
+    }
+}

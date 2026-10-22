@@ -1,14 +1,16 @@
 use super::{
     contract::{
-        notice::{AdvanceNotice, Event, LastUsage, MarkerOutcome, ViewReady},
+        notice::{AdvanceNotice, Event, LastUsage, MarkerOutcome, NoticeDescent, ViewReady},
         view::{dispose_fetched, CompactionView, ViewCut, ViewDisposition},
     },
     plan::{self, Decisions, Harness, Index, Plan, PlanOutcome, SignedPolicy, Tags, Transcript},
+    source::Source,
 };
 use crate::TagLedger;
 use cortexkit_store::{Migration, SqliteStore, StoreError};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
+use std::{borrow::Cow, cell::RefCell, collections::HashMap};
 use std::{
     collections::{BTreeMap, HashSet},
     fmt,
@@ -121,6 +123,9 @@ pub enum Error {
     /// recorded: a sequence number from an unreserved block could be reused after a
     /// restore.
     HighWater(thalamus_high_water::Error),
+    /// The transcript source could not supply an entry the boundary needs, for example a
+    /// store read that failed. Nothing was decided or recorded; a later boundary retries.
+    Source(String),
 }
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -281,22 +286,36 @@ struct Cache {
     deferred: Vec<u64>,
 }
 impl Cache {
-    fn prefix_unchanged(&self, input: &Step<'_, impl Harness>) -> bool {
-        self.lineage.as_deref() == Some(input.lineage)
-            && self.first == input.transcript.first().map(|e| e.ordinal)
-            && input.transcript.len() >= self.seen
-            && self
-                .seen
-                .checked_sub(1)
-                .and_then(|at| input.transcript.get(at))
-                .map(|e| e.mid.as_str())
-                == self.last_mid.as_deref()
+    /// Whether the entries this cache was built from are still the source's first
+    /// `seen` entries: same lineage and first ordinal, at least as many entries, and
+    /// the same message id at the last position seen. Reads one message id.
+    fn prefix_unchanged<S: Source + ?Sized>(
+        &self,
+        input: &SourceStep<'_, impl Harness, S>,
+    ) -> Result<bool, Error> {
+        if self.lineage.as_deref() != Some(input.lineage)
+            || self.first != input.source.first()
+            || input.source.len() < self.seen
+        {
+            return Ok(false);
+        }
+        let at = match self.seen.checked_sub(1) {
+            Some(at) => input.source.mid_at_index(at)?,
+            None => None,
+        };
+        Ok(at.as_deref() == self.last_mid.as_deref())
     }
-    fn cursor(&mut self, input: &Step<'_, impl Harness>) {
+    /// Record what this boundary saw. `last_mid` is read before the boundary commits,
+    /// so a failed read can never leave a new plan behind an old cursor.
+    fn cursor<S: Source + ?Sized>(
+        &mut self,
+        input: &SourceStep<'_, impl Harness, S>,
+        last_mid: Option<String>,
+    ) {
         self.lineage = Some(input.lineage.into());
-        self.first = input.transcript.first().map(|e| e.ordinal);
-        self.seen = input.transcript.len();
-        self.last_mid = input.transcript.last().map(|e| e.mid.clone());
+        self.first = input.source.first();
+        self.seen = input.source.len();
+        self.last_mid = last_mid;
         self.render_tags = input.render_tags;
     }
 }
@@ -341,22 +360,118 @@ pub struct Step<'a, H> {
     pub signed_policy: SignedPolicy,
     pub revert_below: u64,
 }
-fn prefix(view: &CompactionView, input: &Step<'_, impl Harness>) -> bool {
-    view.check_prefix(input.lineage, |n| {
-        plan::entry_at(input.transcript, n).map(|entry| entry.mid.clone())
-    })
-    .is_ok()
+/// The same boundary inputs as [`Step`], with the lineage's entries read from a
+/// [`Source`] instead of a complete slice.
+pub struct SourceStep<'a, H, S: ?Sized> {
+    pub lineage: &'a str,
+    pub source: &'a S,
+    pub ledger: &'a TagLedger,
+    pub render_tags: bool,
+    pub provider: &'a str,
+    pub render_assistant_text_tags: bool,
+    pub harness: &'a H,
+    pub signed_policy: SignedPolicy,
+    pub revert_below: u64,
 }
-fn policy<'a>(input: &Step<'_, impl Harness>, decisions: &'a Decisions) -> plan::TagPolicy<'a> {
+impl<'a, H> From<Step<'a, H>> for SourceStep<'a, H, [Transcript]> {
+    fn from(step: Step<'a, H>) -> Self {
+        Self {
+            lineage: step.lineage,
+            source: step.transcript,
+            ledger: step.ledger,
+            render_tags: step.render_tags,
+            provider: step.provider,
+            render_assistant_text_tags: step.render_assistant_text_tags,
+            harness: step.harness,
+            signed_policy: step.signed_policy,
+            revert_below: step.revert_below,
+        }
+    }
+}
+/// The entries a boundary reads: the appended suffix, or every entry for a rebuild.
+/// Each is read from the source at most once per boundary.
+struct Reads<'s, S: ?Sized> {
+    source: &'s S,
+    all: Option<Cow<'s, [Transcript]>>,
+    suffix: Option<(usize, Cow<'s, [Transcript]>)>,
+}
+impl<'s, S: Source + ?Sized> Reads<'s, S> {
+    fn new(source: &'s S) -> Self {
+        Self {
+            source,
+            all: None,
+            suffix: None,
+        }
+    }
+    fn all(&mut self) -> Result<&[Transcript], Error> {
+        if self.all.is_none() {
+            self.all = Some(self.source.rebuild_snapshot()?);
+        }
+        Ok(self.all.as_deref().expect("read above"))
+    }
+    fn from(&mut self, seen: usize) -> Result<&[Transcript], Error> {
+        if self.all.is_none() && self.suffix.as_ref().is_none_or(|(at, _)| *at != seen) {
+            self.suffix = Some((seen, self.source.suffix(seen)?));
+        }
+        Ok(match &self.all {
+            Some(all) => &all[seen..],
+            None => &self.suffix.as_ref().expect("read above").1,
+        })
+    }
+}
+/// Run a check whose callback cannot fail over a source that can: the first source
+/// error is returned instead of the check's answer, and each ordinal is read once.
+fn checked<S: Source + ?Sized, T: Clone, R>(
+    source: &S,
+    read: impl Fn(&S, u64) -> Result<Option<T>, Error>,
+    check: impl FnOnce(&dyn Fn(u64) -> Option<T>) -> R,
+) -> Result<R, Error> {
+    let failed = RefCell::new(None);
+    let memo = RefCell::new(HashMap::new());
+    let lookup = |n: u64| -> Option<T> {
+        if let Some(known) = memo.borrow().get(&n) {
+            return Clone::clone(known);
+        }
+        match read(source, n) {
+            Ok(found) => {
+                memo.borrow_mut().insert(n, found.clone());
+                found
+            }
+            Err(error) => {
+                failed.borrow_mut().get_or_insert(error);
+                None
+            }
+        }
+    };
+    let answer = check(&lookup);
+    match failed.into_inner() {
+        Some(error) => Err(error),
+        None => Ok(answer),
+    }
+}
+fn prefix<S: Source + ?Sized>(
+    view: &CompactionView,
+    input: &SourceStep<'_, impl Harness, S>,
+) -> Result<bool, Error> {
+    checked(
+        input.source,
+        |source, n| source.mid_at(n),
+        |mid_at| view.check_prefix(input.lineage, mid_at).is_ok(),
+    )
+}
+fn policy<'a, S: ?Sized>(
+    input: &SourceStep<'_, impl Harness, S>,
+    decisions: &'a Decisions,
+) -> plan::TagPolicy<'a> {
     plan::TagPolicy {
         render_tags: input.render_tags,
         render_assistant_text_tags: input.render_assistant_text_tags,
         frozen: decisions,
     }
 }
-fn fetch_tags(
+fn fetch_tags<S: ?Sized>(
     session: &str,
-    input: &Step<'_, impl Harness>,
+    input: &SourceStep<'_, impl Harness, S>,
     entries: &[Transcript],
     full: bool,
 ) -> Result<Tags, Error> {
@@ -577,6 +692,18 @@ impl Engine {
         transcript: &[Transcript],
         revert_below: u64,
     ) -> Result<ViewDisposition, Error> {
+        self.intake_from(ready, view, lineage, transcript, revert_below)
+    }
+    /// [`Self::intake`] over a [`Source`]: reads only the entries the view names as
+    /// witnesses (its coverage end and each part edit's message).
+    pub fn intake_from<S: Source + ?Sized>(
+        &self,
+        ready: &ViewReady,
+        view: &CompactionView,
+        lineage: &str,
+        source: &S,
+        revert_below: u64,
+    ) -> Result<ViewDisposition, Error> {
         if ready.session_ref != self.session {
             return Ok(ViewDisposition::Rejected(
                 super::contract::view::ViewProblem::NotRequested,
@@ -584,13 +711,12 @@ impl Engine {
         }
         let mut cache = self.cache.lock().unwrap();
         let mut scalar = cache.scalar.clone();
-        let outcome = dispose_fetched(
-            view,
-            ready,
-            (scalar.high_water > 0).then_some(scalar.high_water),
-            lineage,
-            |n| plan::entry_at(transcript, n).map(Transcript::contract_message),
-        );
+        let current = (scalar.high_water > 0).then_some(scalar.high_water);
+        let outcome = checked(
+            source,
+            |source, n| Ok(source.entry_at(n)?.map(|e| e.contract_message())),
+            |message_at| dispose_fetched(view, ready, current, lineage, message_at),
+        )?;
         let stage = outcome == ViewDisposition::Apply
             && scalar.pending.is_none_or(|v| v < view.view_version);
         let json = stage.then(|| serde_json::to_string(view).expect("view is JSON"));
@@ -619,6 +745,16 @@ impl Engine {
         input: Step<'_, impl Harness>,
         base: Plan,
     ) -> Result<Plan, Error> {
+        self.prepare_initial_from(input.into(), base)
+    }
+
+    /// [`Self::prepare_initial`] over a [`Source`]: an unchanged prefix reads only the
+    /// appended suffix; a rebuild reads every entry through the source's full snapshot.
+    pub fn prepare_initial_from<S: Source + ?Sized>(
+        &self,
+        input: SourceStep<'_, impl Harness, S>,
+        base: Plan,
+    ) -> Result<Plan, Error> {
         let mut cache = self.cache.lock().unwrap();
         self.refresh_part_state(&mut cache, input.lineage)?;
         if cache.scalar.applied.is_some() {
@@ -626,17 +762,20 @@ impl Engine {
                 "use the applied view at this boundary".into(),
             ));
         }
+        let tip = input.source.last_mid()?;
+        let same = cache.prefix_unchanged(&input)?;
         let provider_change = cache.scalar.provider.as_deref() != Some(input.provider);
         let full = cache.plan.is_none()
-            || !cache.prefix_unchanged(&input)
+            || !same
             || provider_change
             || cache.render_tags != input.render_tags;
+        let mut reads = Reads::new(input.source);
+        refresh_tags(&self.session, &input, &mut cache, true, same, &mut reads)?;
         let entries = if full {
-            input.transcript
+            reads.all()?
         } else {
-            &input.transcript[cache.seen..]
+            reads.from(cache.seen)?
         };
-        refresh_tags(&self.session, &input, &mut cache, true)?;
         let mut plan = if full {
             base
         } else {
@@ -695,36 +834,62 @@ impl Engine {
             cache.index = Index::new(&plan);
         }
         cache.plan = Some(plan.clone());
-        cache.cursor(&input);
+        cache.cursor(&input, tip);
         Ok(plan)
     }
 
     /// The cache is published only after the fenced transaction commits. A failed
     /// write cannot expose a plan or first-render decision that a restart would lose.
     pub fn step(&self, input: Step<'_, impl Harness>) -> Result<Boundary, Error> {
+        self.step_from(input.into())
+    }
+
+    /// [`Self::step`] over a [`Source`]. An unchanged prefix under an unchanged view
+    /// reads the appended suffix and single witness entries only; a rebuild (a newly
+    /// applied view, a changed lineage, provider or tag mode, or the first boundary
+    /// after open) reads every entry through the source's full snapshot.
+    pub fn step_from<S: Source + ?Sized>(
+        &self,
+        input: SourceStep<'_, impl Harness, S>,
+    ) -> Result<Boundary, Error> {
         let mut cache = self.cache.lock().unwrap();
         self.refresh_part_state(&mut cache, input.lineage)?;
         let mut scalar = cache.scalar.clone();
         #[cfg(test)]
         let start = std::time::Instant::now();
-        let unchanged = cache.plan.is_some() && cache.prefix_unchanged(&input);
-        let invalid = cache
-            .applied
-            .as_ref()
-            .is_some_and(|view| !unchanged && !prefix(view, &input));
+        let tip = input.source.last_mid()?;
+        let same = cache.prefix_unchanged(&input)?;
+        let unchanged = cache.plan.is_some() && same;
+        let invalid = match cache.applied.as_ref() {
+            Some(view) if !unchanged => !prefix(view, &input)?,
+            _ => false,
+        };
         let provider_change = scalar.provider.as_deref() != Some(input.provider);
         let mut applied = if invalid { None } else { cache.applied.clone() };
         let mut pending = cache.pending.clone();
         let mut deferred = cache.deferred.clone();
+        let mut reads = Reads::new(input.source);
         let retry = provider_change
             || input.signed_policy == SignedPolicy::RefuseKept
             || matches!(
                 input.signed_policy,
                 SignedPolicy::KeepCompletedDeferCurrent { at_ceiling: true }
             )
-            || deferred
-                .iter()
-                .all(|n| plan::entry_at(input.transcript, *n).is_none_or(|e| e.completed_turn));
+            || {
+                // A deferred view retries once every turn it waited for has completed.
+                let mut settled = true;
+                for ordinal in &deferred {
+                    if !input
+                        .source
+                        .entry_at(*ordinal)?
+                        .is_none_or(|e| e.completed_turn)
+                    {
+                        settled = false;
+                        break;
+                    }
+                }
+                settled
+            };
         let mut new_plan = None;
         let mut applying = false;
         let mut companion = false;
@@ -737,7 +902,7 @@ impl Engine {
                 // have changed; do not rehash and reserialize a multi-MiB view.
                 let disposition = if view.view_version <= scalar.high_water {
                     ViewDisposition::Stale
-                } else if !prefix(view, &input) {
+                } else if !prefix(view, &input)? {
                     ViewDisposition::Discard
                 } else {
                     ViewDisposition::Apply
@@ -748,8 +913,9 @@ impl Engine {
                             .as_ref()
                             .map(|a| plan::preferred_plan(a))
                             .unwrap_or_default();
+                        let transcript = reads.all()?;
                         match plan::build(plan::PlanInput {
-                            transcript: input.transcript,
+                            transcript,
                             view,
                             previous: &previous,
                             harness: input.harness,
@@ -770,8 +936,7 @@ impl Engine {
                                     view_version: view.view_version,
                                     reason: "signed_reasoning".into(),
                                 });
-                                deferred = input
-                                    .transcript
+                                deferred = transcript
                                     .iter()
                                     .filter(|e| {
                                         !e.completed_turn
@@ -827,13 +992,11 @@ impl Engine {
         };
         let mut strips = None;
         if applying {
+            let transcript = reads.all()?;
             let mut retained = cache.strips.clone();
             if companion {
-                let positions: std::collections::HashMap<_, _> = input
-                    .transcript
-                    .iter()
-                    .map(|e| (e.mid.as_str(), e))
-                    .collect();
+                let positions: std::collections::HashMap<_, _> =
+                    transcript.iter().map(|e| (e.mid.as_str(), e)).collect();
                 for edit in &plan.edits {
                     if let plan::Edit::RemovePart { mid, part } = edit {
                         if positions
@@ -847,7 +1010,7 @@ impl Engine {
                 }
             }
             for edit in applied.as_ref().unwrap().edits().filter(|edit| edit.drop) {
-                if plan::entry_at(input.transcript, edit.ordinal)
+                if plan::entry_at(transcript, edit.ordinal)
                     .and_then(|entry| entry.parts.iter().find(|part| part.key == edit.part))
                     .is_some_and(|part| input.harness.is_signed_reasoning(part))
                 {
@@ -861,18 +1024,25 @@ impl Engine {
             plan::apply_strips(&mut plan, strips.as_ref().unwrap_or(&cache.strips));
         }
         let index = full.then(|| Index::new(&plan));
+        #[cfg(test)]
+        let build_ms = start.elapsed().as_secs_f64() * 1000.;
+        refresh_tags(
+            &self.session,
+            &input,
+            &mut cache,
+            applied.is_some(),
+            same,
+            &mut reads,
+        )?;
+        #[cfg(test)]
+        let tags_ms = start.elapsed().as_secs_f64() * 1000.;
         let entries = if full {
-            input.transcript
+            reads.all()?
         } else if applied.is_some() {
-            &input.transcript[cache.seen..]
+            reads.from(cache.seen)?
         } else {
             &[]
         };
-        #[cfg(test)]
-        let build_ms = start.elapsed().as_secs_f64() * 1000.;
-        refresh_tags(&self.session, &input, &mut cache, applied.is_some())?;
-        #[cfg(test)]
-        let tags_ms = start.elapsed().as_secs_f64() * 1000.;
         let Cache {
             index: cached_index,
             tags,
@@ -941,7 +1111,7 @@ impl Engine {
         remember(&mut cache, decisions);
         cache.scalar = scalar;
         #[cfg(test)]
-        if input.transcript.len() >= 175_000 && full {
+        if input.source.len() >= 175_000 && full {
             eprintln!("full step phases ms: build={build_ms:.3}, tag_query={:.3}, render={:.3}, commit={:.3}",tags_ms-build_ms,render_ms-tags_ms,start.elapsed().as_secs_f64()*1000.-render_ms);
         }
         cache.applied = applied;
@@ -955,7 +1125,7 @@ impl Engine {
                 cache.index = index;
             }
             cache.plan = Some(plan.clone());
-            cache.cursor(&input);
+            cache.cursor(&input, tip);
             let view = cache.applied.as_ref().unwrap();
             Ok(Boundary::View {
                 version: view.view_version,
@@ -1094,7 +1264,7 @@ impl Engine {
     /// Headers, sequence and event consumption are committed together before the
     /// notice escapes. An unpublished notice retains identical bytes after reopen.
     pub fn record_notice(&self, input: NoticeInput<'_>) -> Result<AdvanceNotice, Error> {
-        self.record_notice_inner(input, None)
+        self.record_notice_inner(input, None, None)
     }
 
     /// The caller durably stages a batch ID before calling. A retry returns the
@@ -1104,7 +1274,25 @@ impl Engine {
         batch: &str,
         input: NoticeInput<'_>,
     ) -> Result<AdvanceNotice, Error> {
-        self.record_notice_inner(input, Some(batch))
+        self.record_notice_inner(input, Some(batch), None)
+    }
+
+    /// [`Self::record_notice_once`] for a caller that already compared the replaced
+    /// lineage with this one and names their shared prefix itself, instead of handing
+    /// over both complete lineages in `input.descent`. The descent is still announced
+    /// only on the lineage's first notice.
+    pub fn record_notice_once_descended(
+        &self,
+        batch: &str,
+        input: NoticeInput<'_>,
+        descends_from: Option<NoticeDescent>,
+    ) -> Result<AdvanceNotice, Error> {
+        if input.descent.is_some() {
+            return Err(Error::Invalid(
+                "name the descent either by lineages or by prefix, not both".into(),
+            ));
+        }
+        self.record_notice_inner(input, Some(batch), descends_from)
     }
 
     /// Pending events can require an announcement without any new transcript entry.
@@ -1122,6 +1310,7 @@ impl Engine {
         &self,
         input: NoticeInput<'_>,
         batch: Option<&str>,
+        descended: Option<NoticeDescent>,
     ) -> Result<AdvanceNotice, Error> {
         let mut cache = self.cache.lock().unwrap();
         let mut scalar = cache.scalar.clone();
@@ -1162,7 +1351,7 @@ impl Engine {
                 input.model,
             );
             let noticed:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM runner_compaction_lineage WHERE session=?1 AND lineage=?2)",params![self.session,input.lineage],|r|r.get(0))?;
-            if !noticed {if let Some(descent)=input.descent {notice.descends_from=super::notice::shared_prefix(descent.lineage_id,descent.old,descent.new);}}
+            if !noticed {if let Some(descent)=input.descent {notice.descends_from=super::notice::shared_prefix(descent.lineage_id,descent.old,descent.new);} else if descended.is_some() {notice.descends_from=descended.clone();}}
             notice.window=input.window;notice.last_usage=input.last_usage;notice.applied_view_version=scalar.applied;
             if let Err(error)=AdvanceNotice::from_headers(&notice.to_headers()) {return Ok(Err(Error::Invalid(error.name())));}
             let mut query=conn.prepare("SELECT id,tokens FROM runner_compaction_event WHERE session=?1 ORDER BY id")?;
@@ -1227,18 +1416,20 @@ impl Engine {
 
 /// Ledger assignments are immutable. Retain their projection across view/provider
 /// rebuilds; only a changed lineage cursor requires another full read.
-fn refresh_tags(
+fn refresh_tags<S: Source + ?Sized>(
     session: &str,
-    input: &Step<'_, impl Harness>,
+    input: &SourceStep<'_, impl Harness, S>,
     cache: &mut Cache,
     rendering_plan: bool,
+    prefix_unchanged: bool,
+    reads: &mut Reads<'_, S>,
 ) -> Result<(), Error> {
     if !input.render_tags {
-        let full = !cache.prefix_unchanged(input);
+        let full = !prefix_unchanged;
         let entries = if full {
-            input.transcript
+            reads.all()?
         } else {
-            &input.transcript[cache.seen..]
+            reads.from(cache.seen)?
         };
         if entries.iter().any(|entry| {
             entry
@@ -1256,11 +1447,11 @@ fn refresh_tags(
     if !rendering_plan {
         return Ok(());
     }
-    let full = !cache.tags_loaded || !cache.prefix_unchanged(input);
+    let full = !cache.tags_loaded || !prefix_unchanged;
     let entries = if full {
-        input.transcript
+        reads.all()?
     } else {
-        &input.transcript[cache.seen..]
+        reads.from(cache.seen)?
     };
     let tags = fetch_tags(session, input, entries, full)?;
     if full {

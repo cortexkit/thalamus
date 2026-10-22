@@ -7,7 +7,7 @@ use super::{
 };
 use async_trait::async_trait;
 use std::time::Duration;
-use thalamus_runner_core::compaction::{Engine, Transcript};
+use thalamus_runner_core::compaction::{Engine, Source, Transcript};
 
 /// The broker's existing module durable owns discovery. There is deliberately no
 /// fabricated `view.get latest`: an unknown version leaves the current view intact.
@@ -32,14 +32,23 @@ pub async fn receive(
     client: &Client,
     session: Option<(&Engine, &str, &[Transcript], u64)>,
 ) -> Result<(), crate::Error> {
-    if let Some((engine, lineage, transcript, revert_below)) = session {
+    receive_from(delivery, client, session).await
+}
+
+/// [`receive`] over a [`Source`]: intake reads only the entries the view names.
+pub async fn receive_from<S: Source + Sync + ?Sized>(
+    delivery: &dyn Delivery,
+    client: &Client,
+    session: Option<(&Engine, &str, &S, u64)>,
+) -> Result<(), crate::Error> {
+    if let Some((engine, lineage, source, revert_below)) = session {
         let ready = delivery.ready();
         match client
             .view(&ViewGetRequest::for_ready(ready), Duration::from_secs(5))
             .await
         {
             Ok(ViewGetAnswer::View { view, .. }) => {
-                engine.intake(ready, &view, lineage, transcript, revert_below)?;
+                engine.intake_from(ready, &view, lineage, source, revert_below)?;
             }
             Ok(ViewGetAnswer::Refuse { .. }) => {}
             Ok(_) | Err(Error::Malformed) | Err(Error::Invalid(_)) | Err(Error::Describe(_)) => {}

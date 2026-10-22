@@ -4,8 +4,12 @@
 //! native marker, lost runner state, and provider reads.
 use super::*;
 use crate::compaction::{
-    opencode::{self, WrittenMarker},
-    service::{Lineage, LostFloors, SetupFailure, SetupInput, StepInput, StepOutcome, StepRefusal},
+    opencode::WrittenMarker,
+    service::{
+        Lineage, LostFloors, SetupFailure, SetupInput, StepInput, StepOutcome, StepRefusal,
+        Transition,
+    },
+    source::EntrySource,
 };
 
 /// A lineage id that names its generation, so a session continued above a proven
@@ -68,15 +72,6 @@ pub(super) fn entry(ordinal: u64, text: &str) -> Result<Value, UnreadableEntry> 
     Ok(message)
 }
 
-/// Every stored entry of a lineage, in ordinal order, or the first that cannot be read.
-pub(super) fn entries(history: &[String]) -> Result<Vec<(u64, Value)>, UnreadableEntry> {
-    history
-        .iter()
-        .enumerate()
-        .map(|(ordinal, text)| Ok((ordinal as u64, entry(ordinal as u64, text)?)))
-        .collect()
-}
-
 /// The model the session's host runs its prompts with: the model the send named,
 /// else the one the host reported at launch.
 fn running_model(session: &SessionRecord) -> Option<&crate::management::OpenModel> {
@@ -91,27 +86,43 @@ fn running_model(session: &SessionRecord) -> Option<&crate::management::OpenMode
 pub(super) fn lineage_of<'a>(
     session_ref: &'a str,
     session: &'a SessionRecord,
-    entries: &'a [(u64, Value)],
+    source: &'a dyn EntrySource,
 ) -> Lineage<'a> {
     Lineage {
         session_ref,
         lineage: &session.lineage,
-        entries,
+        source,
         model: running_model(session).map(|m| (m.provider.as_str(), m.id.as_str())),
     }
 }
 
 impl Runner {
-    /// Temporary full codec input until compaction can consume entries incrementally.
-    fn temporary_compaction_snapshot(
+    /// The session's current lineage as compaction reads it: pinned at its present
+    /// entry count, reading bodies only where a question needs them.
+    pub(super) fn compaction_source(
         &self,
         session_ref: &str,
         session: &SessionRecord,
-    ) -> Result<Vec<(u64, Value)>, Error> {
-        let snapshot = self.store.snapshot(session_ref, |tx| {
-            tx.temporary_full_snapshot(&session.lineage)
-        })?;
-        Ok(entries(&snapshot.history)?)
+    ) -> Result<Box<dyn EntrySource + '_>, Error> {
+        #[cfg(test)]
+        if self
+            .full_slice_compaction
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            let page = self
+                .store
+                .snapshot(session_ref, |tx| tx.full_entry_snapshot(&session.lineage))?;
+            let mut entries = Vec::with_capacity(page.entries.len());
+            for stored in page.entries {
+                entries.push((stored.ordinal, entry(stored.ordinal, &stored.raw)?));
+            }
+            return Ok(Box::new(crate::compaction::source::FullSlice::new(entries)));
+        }
+        Ok(Box::new(super::compaction_source::StoredLineage::open(
+            &self.store,
+            session_ref,
+            &session.lineage,
+        )?))
     }
     /// Admit the caller before recovery, observation, or operation-specific store reads.
     /// Provider authority comes from the recorded principal, never the bind harness.
@@ -269,34 +280,30 @@ impl Runner {
         if session.expired_at.is_some() {
             return Ok(());
         }
-        let current = self.temporary_compaction_snapshot(session_ref, &session)?;
+        let mut source = self.compaction_source(session_ref, &session)?;
+        // After the host's history changed, the replaced lineage's leading entries that
+        // stayed identical keep their tags. The transition row recorded how many there
+        // are when the new lineage was written, so neither lineage is read again here.
         let changed = self.store.snapshot(session_ref, |tx| {
-            tx.pending_transition(&session.lineage)?
-                .map(|old| {
-                    let history = tx.temporary_full_snapshot(&old)?.history;
-                    Ok((old, history))
-                })
-                .transpose()
+            tx.pending_transition_prefix(&session.lineage)
         })?;
-        let old = changed
-            .as_ref()
-            .map(|(_, history)| entries(history))
-            .transpose()?;
-        if let Some((old_lineage, _)) = &changed {
-            // The byte-identical prefix keeps its tags in the new lineage.
-            let keep: Vec<String> = old
-                .as_deref()
-                .unwrap_or_default()
-                .iter()
-                .zip(&current)
-                .take_while(|(a, b)| a.1 == b.1)
-                .filter_map(|(a, _)| a.1["info"]["id"].as_str().map(str::to_owned))
-                .collect();
+        if let Some((old_lineage, kept)) = &changed {
+            let kept = (*kept).min(source.len() as u64);
+            let keep = self
+                .store
+                .snapshot(session_ref, |tx| tx.entry_mids(&session.lineage, 0, kept))?;
             compaction.lineage_changed(session_ref, old_lineage, &session.lineage, &keep)?;
         }
+        let transition = changed.as_ref().map(|(from, kept)| Transition {
+            from: from.as_str(),
+            kept: *kept,
+        });
         let Some(mut record) = session.compaction.clone() else {
             // Every session's parts carry tags, compacted or not.
-            compaction.tag_session(&lineage_of(session_ref, &session, &current))?;
+            compaction.tag_session(
+                &lineage_of(session_ref, &session, source.as_ref()),
+                transition.as_ref(),
+            )?;
             self.store
                 .write(session_ref, |tx| tx.complete_transition(&session.lineage))?;
             return Ok(());
@@ -314,16 +321,14 @@ impl Runner {
             };
             self.lost(session_ref, &mut session, &mut record, &floors)?;
             lineage_moved = true;
+            // The same entries, under the new lineage id.
+            source = self.compaction_source(session_ref, &session)?;
         }
-        let descent = changed
-            .as_ref()
-            .zip(old.as_deref())
-            .map(|((lineage, _), old)| (lineage.as_str(), old));
         compaction
             .ingest(
-                lineage_of(session_ref, &session, &current),
+                lineage_of(session_ref, &session, source.as_ref()),
                 &mut record,
-                descent,
+                transition.as_ref(),
             )
             .await?;
         if let Some(host) = &session.host {
@@ -331,7 +336,8 @@ impl Runner {
                 self.host.state(&session.key, &host.id).await,
                 Ok((host::HostState::Idle, _))
             ) {
-                self.write_marker(session_ref, &session, &current).await?;
+                self.write_marker(session_ref, &session, source.as_ref())
+                    .await?;
             }
         }
         if lineage_moved || session.compaction.as_ref() != Some(&record) {
@@ -456,7 +462,7 @@ impl Runner {
         &self,
         session_ref: &str,
         session: &SessionRecord,
-        current: &[(u64, Value)],
+        source: &dyn EntrySource,
     ) -> Result<(), Error> {
         let Some(compaction) = self.compaction() else {
             return Ok(());
@@ -470,16 +476,11 @@ impl Runner {
         // The tail is the first host message after the cut. A send delivered with a
         // tool result is the runner's own entry, which OpenCode does not store, so it
         // can never be OpenCode's tail.
-        let tail = current
-            .iter()
-            .skip(through as usize + 1)
-            .find(|(_, m)| !opencode::delivered_send(m))
-            .and_then(|(_, m)| m["info"]["id"].as_str())
-            .map(str::to_owned);
+        let tail = source.host_after(through)?;
         let Some(mut record) = session.compaction.clone() else {
             return Ok(());
         };
-        let pair = opencode::marker_pair(current, &host.native_id.0, tail.as_deref(), self.now());
+        let pair = source.marker_pair(&host.native_id.0, tail.as_deref(), self.now())?;
         // A marker that could not be built or stored is reported as not written; the
         // provider's view still applies through the shim either way.
         let written = match pair {
@@ -515,7 +516,7 @@ impl Runner {
         };
         compaction.marker_written(session_ref, version, &cut_id, written)?;
         compaction
-            .ingest(lineage_of(session_ref, session, current), &mut record, None)
+            .ingest(lineage_of(session_ref, session, source), &mut record, None)
             .await
     }
 
@@ -618,12 +619,12 @@ impl Runner {
             return StepOutcome::Unavailable("session_ended");
         }
         *run_id = self.stepping_run(session_ref, &session);
-        let current = match self.temporary_compaction_snapshot(session_ref, &session) {
-            Ok(current) => current,
+        let source = match self.compaction_source(session_ref, &session) {
+            Ok(source) => source,
             Err(_) => return StepOutcome::Unavailable("transcript_unreadable"),
         };
         if compaction
-            .ready(&lineage_of(session_ref, &session, &current))
+            .ready(&lineage_of(session_ref, &session, source.as_ref()))
             .is_err()
         {
             return StepOutcome::Unavailable("tag_assignments_not_ready");
@@ -640,12 +641,14 @@ impl Runner {
         if session.compaction.is_none() && !session.render_tags {
             // No provider and no rendered tags: the history goes out as written.
             #[cfg(feature = "runner-crash-hooks")]
-            crate::compaction::model_capture::record_step(
-                session_ref,
-                &current,
-                &thalamus_runner_core::compaction::Plan::default(),
-                None,
-            );
+            if let Ok(entries) = source.messages(0) {
+                crate::compaction::model_capture::record_step(
+                    session_ref,
+                    &entries,
+                    &thalamus_runner_core::compaction::Plan::default(),
+                    None,
+                );
+            }
             return StepOutcome::Send(crate::compaction::service::Rendered {
                 version: 0,
                 edits: vec![],
@@ -654,7 +657,7 @@ impl Runner {
         let Some(mut record) = session.compaction.clone() else {
             // No provider, but the plan renders tags: the views engine renders them
             // over an empty plan, as it would under a view.
-            let lin = lineage_of(session_ref, &session, &current);
+            let lin = lineage_of(session_ref, &session, source.as_ref());
             return match compaction.render_tags_only(&lin) {
                 Ok(rendered) => StepOutcome::Send(rendered),
                 Err(error) => {
@@ -670,7 +673,7 @@ impl Runner {
         let outcome = compaction
             .step(
                 StepInput {
-                    lin: lineage_of(session_ref, &session, &current),
+                    lin: lineage_of(session_ref, &session, source.as_ref()),
                     project_root: &project_root,
                 },
                 &mut record,
@@ -824,8 +827,8 @@ impl Runner {
                     .expect("filtered on a compaction record")
                     .item
                     .provider;
-                let current = match self.temporary_compaction_snapshot(&session_ref, session) {
-                    Ok(current) => current,
+                let source = match self.compaction_source(&session_ref, session) {
+                    Ok(source) => source,
                     Err(error) => {
                         tracing::warn!(target: "compaction", reason = "view_ready_transcript_unreadable", error = %error, "view_ready left for redelivery");
                         return;
@@ -840,7 +843,7 @@ impl Runner {
                     .receive(
                         delivery,
                         Some((
-                            lineage_of(&session_ref, session, &current),
+                            lineage_of(&session_ref, session, source.as_ref()),
                             provider.as_str(),
                             &project_root,
                         )),
