@@ -901,3 +901,49 @@ fn expected_shapes() -> Vec<(String, u64, crate::compaction::opencode::PartShape
         })
         .collect()
 }
+
+/// The stored descriptor record of `lineage`'s entry at `ordinal`, as JSON for comparison.
+fn record(store: &Store, lineage: &str, ordinal: u64) -> Option<serde_json::Value> {
+    store
+        .snapshot("session", |tx| tx.described_entry(lineage, ordinal))
+        .unwrap()
+        .map(|found| {
+            serde_json::json!({"digest": found.digest, "parts": found.parts,
+                "base": found.described.base, "optional": found.described.optional})
+        })
+}
+
+#[test]
+fn an_appended_entry_stores_its_descriptor_record_and_reading_it_loads_no_body() {
+    let (_, store) = fixture();
+    append_steps(&store, "lineage", &[("a", 3)]);
+    take_visits();
+    let found = record(&store, "lineage", 0).expect("intake stores the record");
+    let visits = take_visits();
+    let inline: serde_json::Value = serde_json::from_str(&step_raw("a", 3)).unwrap();
+    assert_eq!(
+        found["digest"],
+        cortexkit_role_llm_runner::content_digest::content_digest(&inline)
+    );
+    assert_eq!(found["base"], inline);
+    assert_eq!((visits.body_rows, visits.media_rows), (0, 1));
+}
+
+#[test]
+fn copied_lineage_keeps_its_descriptor_records() {
+    let (_, store) = fixture();
+    append_steps(&store, "lineage", &[("a", 3), ("b", 4)]);
+    store
+        .write("session", |tx| tx.copy_lineage("lineage", "moved"))
+        .unwrap();
+    for ordinal in 0..2 {
+        assert!(
+            record(&store, "moved", ordinal).is_some(),
+            "entry {ordinal}"
+        );
+        assert_eq!(
+            record(&store, "moved", ordinal),
+            record(&store, "lineage", ordinal)
+        );
+    }
+}

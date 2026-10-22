@@ -3,6 +3,24 @@ import { exchange, failure, PROTOCOL_VERSION } from "./transport.mjs";
 
 const DISCOVERY_MS = 30_000;
 
+// A native tool call's arguments go from the module through the daemon to the tool
+// provider, and its result comes back the same way. The daemon delivers frames of at
+// most 4,194,304 bytes, header included, so a call is sized to that rather than to the
+// bridge's 1 MiB default. The request cap matches the module's
+// (bridge.rs NATIVE_CALL_LIMIT, the frame less a 64 KiB envelope reserve); a reply may
+// carry a full frame's result plus the bridge's own envelope.
+const DELIVERED_FRAME_BYTES = 4_194_304;
+const ENVELOPE_RESERVE_BYTES = 64 * 1024;
+export const NATIVE_CALL_MAX_BYTES = DELIVERED_FRAME_BYTES - ENVELOPE_RESERVE_BYTES;
+export const NATIVE_REPLY_MAX_BYTES = DELIVERED_FRAME_BYTES + ENVELOPE_RESERVE_BYTES;
+
+// A refusal the model reads as the tool's error, naming the size and the limit.
+function argumentsTooLarge(bytes) {
+  const error = new Error(`tool call is ${bytes} bytes with its arguments; a native tool call carries at most ${NATIVE_CALL_MAX_BYTES} bytes`);
+  error.code = "arguments_too_large";
+  return error;
+}
+
 function deadlineMs(tool, args, fallback) {
   if (!tool.reply) return fallback;
   const reply = tool.reply;
@@ -55,11 +73,20 @@ export async function nativeTools({ settings, env, admit, now = () => performanc
           }, now() + 1_000, now).catch(() => {});
         };
         if (context.abort?.aborted) throw failure("cancelled");
+        // Refused here, before the module sees the call, so nothing runs and nothing
+        // needs cancelling.
+        const request = { ...envelope(), session_id: sessionID, tool: name, call_id: callID, args };
+        let bytes;
+        try {
+          bytes = Buffer.byteLength(JSON.stringify(request), "utf8");
+        } catch {
+          throw failure("invalid_payload");
+        }
+        if (bytes > NATIVE_CALL_MAX_BYTES) throw argumentsTooLarge(bytes);
         context.abort?.addEventListener("abort", cancel, { once: true });
         try {
-          const response = await exchange(settings, "/bridge/v2/native-tools/execute", {
-            ...envelope(), session_id: sessionID, tool: name, call_id: callID, args,
-          }, now() + budget + catalog.relay_margin_ms, now);
+          const response = await exchange(settings, "/bridge/v2/native-tools/execute", request,
+            now() + budget + catalog.relay_margin_ms, now, { maxBytes: NATIVE_REPLY_MAX_BYTES });
           const outcome = response.result;
            if (outcome?.outcome === "provider_unavailable") return `provider_unavailable: ${moduleID}`;
           if (outcome?.outcome !== "completed") {

@@ -20,6 +20,7 @@ mod delivery;
 mod directives;
 mod events;
 pub mod host;
+pub(crate) mod media;
 pub mod plan;
 mod read;
 #[cfg(test)]

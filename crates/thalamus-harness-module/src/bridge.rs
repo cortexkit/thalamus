@@ -18,6 +18,33 @@ use tokio::sync::{mpsc, oneshot};
 type ResponseBody = http_body_util::combinators::BoxBody<Bytes, std::convert::Infallible>;
 
 const LIMIT: usize = 1024 * 1024;
+
+/// The bridge path of a native tool call, whose body carries the call's arguments.
+const NATIVE_EXECUTE: &str = "/bridge/v2/native-tools/execute";
+/// Room kept for everything in a native tool call but its arguments: the bridge
+/// envelope here, and the module's call envelope (name, call ids, schema pin, preset)
+/// when it forwards the arguments to the tool provider.
+const NATIVE_CALL_ENVELOPE_RESERVE: usize = 64 * 1024;
+/// The largest frame the daemon delivers between modules, 4,194,304 bytes including the
+/// frame header: a tool provider's reply larger than this ends the call with
+/// `frame_too_large`. The daemon will export it as `subc_protocol::MAX_DELIVERED_FRAME_LEN`;
+/// until a subc-protocol release carries that constant, this is its value.
+const DELIVERED_FRAME_LIMIT: usize = 4_194_304;
+/// The largest native tool call body the bridge reads. The arguments go on to the tool
+/// provider through the daemon, and its result comes back the same way, so a call is
+/// sized to what the daemon delivers. Every other bridge path keeps [`LIMIT`].
+pub(crate) const NATIVE_CALL_LIMIT: usize = DELIVERED_FRAME_LIMIT - NATIVE_CALL_ENVELOPE_RESERVE;
+
+/// The request-body cap for bridge `path`.
+fn body_limit(path: &str) -> usize {
+    if path.starts_with("/bridge/v2/ui/") {
+        crate::mc_ui::MAX_BYTES
+    } else if path == NATIVE_EXECUTE {
+        NATIVE_CALL_LIMIT
+    } else {
+        LIMIT
+    }
+}
 #[derive(Default)]
 struct LaunchState {
     active: bool,
@@ -445,7 +472,7 @@ async fn dispatch(
     let path = request.uri().path().to_owned();
     let body = tokio::time::timeout(
         Duration::from_secs(1),
-        Limited::new(request.into_body().take(), LIMIT).collect(),
+        Limited::new(request.into_body().take(), body_limit(&path)).collect(),
     )
     .await;
     let value: Value = match body {

@@ -7,8 +7,12 @@ use thalamus_core::{
     mid::cc_step_state::{Head, Scope},
 };
 
+/// Room a descriptors page keeps for its own members (`lineage_id`,
+/// `next_from_ordinal`) beside its messages.
+const PAGE_ENVELOPE_ROOM: usize = 64 * 1024;
+
 pub(super) struct Snapshot {
-    lineage: String,
+    pub(super) lineage: String,
     pub(super) last: Option<u64>,
     updated_at_ms: Option<u64>,
 }
@@ -125,7 +129,9 @@ impl RunnerRead {
         binding: &Binding,
         request: &read::ReadRequest,
     ) -> Result<Vec<u8>, Refusal> {
+        // Refuses `view: "model"` with descriptors by naming `media`, before any read.
         let mode = request.mode().map_err(Refusal::invalid)?;
+        let descriptors = request.media == Some(read::MediaMode::Descriptors);
         if request.view == Some(read::ReadView::Model) {
             return Err(Refusal::invalid("view"));
         }
@@ -156,7 +162,11 @@ impl RunnerRead {
             };
             let reverse = matches!(mode, read::ReadMode::Tail);
             let order = if reverse { "DESC" } else { "ASC" };
-            let mut statement = conn.prepare(&format!("SELECT ordinal, mid, provenance, admitted_at_ms FROM cc_step_source WHERE lineage_id = ?1 AND ordinal >= ?2 ORDER BY ordinal {order} LIMIT ?3"))?;
+            // A descriptors page serves each message from its descriptor record, so this
+            // query does not load the messages' provenance (a message without a record
+            // has its provenance read once, to compute and store one).
+            let body = if descriptors { "x''" } else { "provenance" };
+            let mut statement = conn.prepare(&format!("SELECT ordinal, mid, {body}, admitted_at_ms FROM cc_step_source WHERE lineage_id = ?1 AND ordinal >= ?2 ORDER BY ordinal {order} LIMIT ?3"))?;
             let bound = limit + 1;
             // SQLite compares a value above i64::MAX as a real; it must not wrap
             // into a negative cursor and accidentally return the entire history.
@@ -164,7 +174,10 @@ impl RunnerRead {
             let sources = statement.query_map(params![state.lineage, from, bound], |row| {
                 #[cfg(test)]
                 self.loaded.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                Ok(Source { ordinal: row.get(0)?, mid: row.get(1)?, provenance: row.get(2)?, admitted_at_ms: row.get(3)? })
+                let provenance: Vec<u8> = row.get(2)?;
+                #[cfg(test)]
+                self.provenance_bytes.fetch_add(provenance.len(), std::sync::atomic::Ordering::Relaxed);
+                Ok(Source { ordinal: row.get(0)?, mid: row.get(1)?, provenance, admitted_at_ms: row.get(3)? })
             })?.collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(Ok((Some(state), sources)))
         }).map_err(Refusal::unavailable)??;
@@ -183,9 +196,41 @@ impl RunnerRead {
                 .as_ref()
                 .ok_or_else(|| Refusal::new(errors::TRANSIENT))?
                 .lineage;
-            let message = self.message(&session, lineage, source)?;
+            let message = if descriptors {
+                match self.described_message(&session, lineage, source) {
+                    Ok(message) => message,
+                    // An over-budget message is refused on the page it would start, so
+                    // the messages before it are still served.
+                    Err(refusal)
+                        if refusal.code == errors::REPLY_TOO_LARGE && !page.messages.is_empty() =>
+                    {
+                        break
+                    }
+                    Err(mut refusal) => {
+                        if let Some(subject) = refusal
+                            .detail
+                            .as_mut()
+                            .and_then(|detail| detail.get_mut("subject"))
+                        {
+                            subject["session"] = json!(binding.identity.session);
+                        }
+                        return Err(refusal);
+                    }
+                }
+            } else {
+                self.message(&session, lineage, source)?
+            };
             let size = encode(&message)?.len();
             if !page.messages.is_empty() && bytes + size > cap {
+                break;
+            }
+            // Each described message fits its fixed budget, so a descriptors page stops
+            // before a message that would take the complete page past the frame instead
+            // of refusing the page.
+            if descriptors
+                && !page.messages.is_empty()
+                && bytes + size + PAGE_ENVELOPE_ROOM + subc_protocol::HEADER_LEN > FRAME_LIMIT
+            {
                 break;
             }
             bytes += size;

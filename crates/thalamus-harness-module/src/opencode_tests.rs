@@ -667,7 +667,18 @@ async fn native_fixture(
     (root, manager, owner, session, ledger)
 }
 
-async fn native_http(manager: &Manager, path: &str, mut body: Value) -> Value {
+async fn native_http(manager: &Manager, path: &str, body: Value) -> Value {
+    let (status, reply) = native_http_status(manager, path, body).await;
+    assert_eq!(status, 200);
+    reply
+}
+
+/// A bridge request on the open session's launch, answered with its status and body.
+async fn native_http_status(
+    manager: &Manager,
+    path: &str,
+    mut body: Value,
+) -> (hyper::StatusCode, Value) {
     use bytes::Bytes;
     use http_body_util::{BodyExt, Full};
     use hyper_util::rt::TokioIo;
@@ -700,11 +711,68 @@ async fn native_http(manager: &Manager, path: &str, mut body: Value) -> Value {
         )
         .await
         .unwrap();
-    assert_eq!(response.status(), 200);
+    let status = response.status();
     let reply =
         serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
     task.abort();
-    reply
+    (status, reply)
+}
+
+#[tokio::test]
+async fn native_call_arguments_sized_to_a_delivered_frame_reach_the_provider() {
+    let (_root, manager, owner, _session, _) = native_fixture(1000).await;
+    // Larger than every other bridge path's 1 MiB cap, and the size of each of two
+    // sibling calls a single model step can make while their message exceeds 4 MiB.
+    let path = "p".repeat(2_200_000);
+    let reply = native_http(
+        &manager,
+        "/bridge/v2/native-tools/execute",
+        json!({"tool":"read","call_id":"call_large","args":{"filePath":path}}),
+    )
+    .await;
+    assert_eq!(reply["result"]["outcome"], "completed");
+    let requests = owner.requests.lock().unwrap();
+    let (_, call) = requests
+        .iter()
+        .find(|(_, body)| body["tool_call_id"] == "call_large")
+        .expect("the large call did not reach the provider");
+    assert_eq!(
+        call["arguments"]["filePath"].as_str().map(str::len),
+        Some(2_200_000)
+    );
+}
+
+#[tokio::test]
+async fn a_native_call_over_the_cap_is_refused_before_the_provider() {
+    let (_root, manager, owner, _session, _) = native_fixture(1000).await;
+    // Over the 4,128,768-byte cap, which a call this size cannot fit even before its
+    // envelope.
+    let path = "p".repeat(4_200_000);
+    let (status, reply) = native_http_status(
+        &manager,
+        "/bridge/v2/native-tools/execute",
+        json!({"tool":"read","call_id":"call_over","args":{"filePath":path}}),
+    )
+    .await;
+    assert_eq!(status, hyper::StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(reply, json!({"error":"body_limit"}));
+    assert!(
+        !owner
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, body)| body["tool_call_id"] == "call_over"),
+        "an over-cap call reached the provider"
+    );
+    // Every other bridge path keeps its 1 MiB cap.
+    let (status, _) = native_http_status(
+        &manager,
+        "/bridge/v2/native-tools/catalog",
+        json!({"padding":"p".repeat(1_100_000)}),
+    )
+    .await;
+    assert_eq!(status, hyper::StatusCode::PAYLOAD_TOO_LARGE);
 }
 
 #[tokio::test]

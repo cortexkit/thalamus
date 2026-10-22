@@ -1,5 +1,6 @@
 use super::*;
 use crate::cc_step_codec::IngestMessage;
+use cortexkit_role_llm_runner::content_digest::content_digest;
 use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
 use serde_json::value::RawValue;
 use thalamus_core::mid::cc_step_state::{Scope, SourceMessage, StepLedger};
@@ -1296,4 +1297,360 @@ fn plugin_native_reminder_is_read_byte_exact_after_restart_and_fork() {
             Ok(())
         })
         .unwrap();
+}
+
+const PNG: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8ioAAAAASUVORK5CYII=";
+
+/// Admit `raw` the way the gateway admits a turn's message: tags and the descriptor
+/// record are written in the admission's own transaction.
+fn admit_through_gateway(fixture: &Fixture, raw: &str) -> SourceMessage {
+    let ingest = IngestMessage::from_raw(serde_json::from_slice(raw.as_bytes()).unwrap()).unwrap();
+    fixture
+        .ledger
+        .with_actor(&fixture.scope, |actor| {
+            let source = SourceMessage::native(
+                actor.next_ordinal()?,
+                ingest.raw().get().as_bytes().to_vec(),
+                raw.as_bytes().to_vec(),
+            );
+            Ok(crate::async_compaction::admission::admit(
+                actor,
+                &fixture.runner.tags,
+                &session_ref("/project", "session", None),
+                source,
+                17,
+            )
+            .unwrap()
+            .source)
+        })
+        .unwrap()
+}
+
+fn records(fixture: &Fixture) -> i64 {
+    fixture
+        .runner
+        .store
+        .with_read(|conn| conn.query_row("SELECT count(*) FROM cc_runner_media", [], |r| r.get(0)))
+        .unwrap()
+}
+
+fn backfills(fixture: &Fixture) -> usize {
+    fixture
+        .runner
+        .backfills
+        .swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+
+fn provenance_read(fixture: &Fixture) -> usize {
+    fixture
+        .runner
+        .provenance_bytes
+        .swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Every page from ordinal 0, followed as a provider follows them: in `media`, or with
+/// no `media` member (the default, inline) for `None`.
+fn all_pages(fixture: &Fixture, media: Option<&str>) -> Vec<read::ReadMessage> {
+    let mut all = Vec::new();
+    let mut from = 0;
+    loop {
+        let mut params = json!({"from_ordinal": from});
+        if let Some(media) = media {
+            params["media"] = json!(media);
+        }
+        let page: read::ReadPage = serde_json::from_value(fixture.page(params)).unwrap();
+        all.extend(page.messages);
+        match page.next_from_ordinal {
+            Some(next) => from = next,
+            None => return all,
+        }
+    }
+}
+
+fn top_level_keys(message: &Value) -> Vec<String> {
+    match &message["content"] {
+        Value::Array(blocks) => (0..blocks.len()).map(|i| i.to_string()).collect(),
+        _ => vec!["0".into()],
+    }
+}
+
+fn refs(value: &Value, out: &mut Vec<Value>) {
+    if value["type"].as_str().is_some_and(|t| t.ends_with("_ref")) {
+        out.push(value.clone());
+    } else if let Some(map) = value.as_object() {
+        map.values().for_each(|v| refs(v, out));
+    } else if let Some(items) = value.as_array() {
+        items.iter().for_each(|v| refs(v, out));
+    }
+}
+
+#[test]
+fn media_values_are_accepted_or_refused_by_name_on_read_and_resolve() {
+    let fixture = Fixture::new();
+    let source = fixture.admit("tag content");
+    fixture.tag(&source.mid, 0, "tag content");
+    let default = fixture
+        .runner
+        .dispatch(
+            &provider(),
+            br#"{"method":"session.read","params":{"from_ordinal":0}}"#,
+        )
+        .unwrap();
+    let inline = fixture
+        .runner
+        .dispatch(
+            &provider(),
+            br#"{"method":"session.read","params":{"from_ordinal":0,"media":"inline"}}"#,
+        )
+        .unwrap();
+    assert_eq!(
+        inline, default,
+        "explicit inline must be today's default bytes"
+    );
+    for media in [json!("bogus"), json!(null), json!(3)] {
+        for (method, params) in [
+            (ops::SESSION_READ, json!({"media": media})),
+            (ops::SESSION_RESOLVE, json!({"tag":"§1§","media": media})),
+        ] {
+            let refusal = fixture.call(method, params).unwrap_err();
+            assert_eq!(refusal.code, errors::INVALID_PARAMS, "{method} {media}");
+            assert_eq!(
+                refusal.detail.unwrap()["field"],
+                "media",
+                "{method} {media}"
+            );
+        }
+    }
+    let refusal = fixture
+        .call(
+            ops::SESSION_READ,
+            json!({"view":"model","media":"descriptors"}),
+        )
+        .unwrap_err();
+    assert_eq!(refusal.detail.unwrap()["field"], "media");
+    let refusal = fixture
+        .call(ops::SESSION_READ, json!({"view":"model","media":"inline"}))
+        .unwrap_err();
+    assert_eq!(refusal.detail.unwrap()["field"], "view");
+    for media in ["inline", "descriptors"] {
+        assert_eq!(
+            fixture
+                .call(ops::SESSION_RESOLVE, json!({"tag":"§1§","media":media}))
+                .unwrap()["content"],
+            "tag content"
+        );
+    }
+}
+
+#[test]
+fn descriptors_pages_serve_stored_records_with_inline_digests() {
+    let fixture = Fixture::new();
+    let bytes = thalamus_runner_core::media::base64_bytes(PNG).unwrap();
+    let image =
+        json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":PNG}});
+    admit_through_gateway(
+        &fixture,
+        &json!({"role":"user","content":[image, {"type":"text","text":"look","cache_control":{"type":"ephemeral"}}]}).to_string(),
+    );
+    admit_through_gateway(
+        &fixture,
+        &json!({"role":"assistant","content":[{"type":"thinking","thinking":"r".repeat(300_000),"signature":"signed"},
+            {"type":"tool_use","id":"toolu_1","name":"read","input":{"path":"/x"}}]}).to_string(),
+    );
+    admit_through_gateway(
+        &fixture,
+        &json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","is_error":false,
+            "content":[{"type":"text","text":"t".repeat(300_000)}, image]}]}).to_string(),
+    );
+    admit_through_gateway(
+        &fixture,
+        &json!({"role":"user","content":"plain"}).to_string(),
+    );
+    let inline = all_pages(&fixture, None);
+    let described = all_pages(&fixture, Some("descriptors"));
+    assert_eq!(described.len(), inline.len());
+    for (old, new) in inline.iter().zip(&described) {
+        assert_eq!((new.ordinal, &new.mid), (old.ordinal, &old.mid));
+        assert_eq!(new.tags, old.tags);
+        assert_eq!(new.tool_calls, old.tool_calls);
+        assert_eq!((&new.role, new.written_at), (&old.role, old.written_at));
+        assert!(old.digest.is_none() && old.part_digests.is_none());
+        assert_eq!(
+            new.digest.as_deref(),
+            Some(content_digest(&old.message).as_str())
+        );
+        let keys = top_level_keys(&old.message);
+        let expected: Vec<_> = media::parts(&old.message)
+            .into_iter()
+            .map(|(key, part)| read::descriptors::PartDigest::new(key, part))
+            .collect();
+        assert_eq!(new.part_digests.as_ref(), Some(&expected));
+        new.check_descriptors(&keys).unwrap();
+    }
+    let top = &described[0].message["content"][0];
+    assert_eq!(top["type"], "media_ref");
+    assert_eq!(top["part"], "0");
+    assert_eq!(
+        top["sha256"],
+        cortexkit_role_llm_runner::content_digest::sha256_hex(&bytes)
+    );
+    assert_eq!((&top["width"], &top["height"]), (&json!(1), &json!(1)));
+    let assistant = &described[1].message["content"];
+    assert_eq!(assistant[0]["thinking"]["type"], "reasoning_ref");
+    assert_eq!(assistant[0]["signature"], "signed");
+    assert_eq!(
+        assistant[1],
+        json!({"type":"tool_use","id":"toolu_1","name":"read","input":{"path":"/x"}})
+    );
+    let result = &described[2].message["content"][0];
+    assert_eq!(
+        (&result["tool_use_id"], &result["is_error"]),
+        (&json!("toolu_1"), &json!(false))
+    );
+    assert_eq!(result["content"][0]["type"], "text_ref");
+    assert_eq!(result["content"][1]["type"], "media_ref");
+    assert!(
+        result["content"][1].get("part").is_none(),
+        "nested media has no part key"
+    );
+    assert_eq!(described[3].message, inline[3].message);
+}
+
+#[test]
+fn a_source_admitted_without_a_record_gets_one_computed_once() {
+    let fixture = Fixture::new();
+    // The plain actor admission (an import, or an admission before records existed)
+    // writes no descriptor record.
+    fixture.admit("before records");
+    assert_eq!(records(&fixture), 0);
+    let first = all_pages(&fixture, Some("descriptors"));
+    assert_eq!(records(&fixture), 1, "the computed record is stored");
+    assert_eq!(backfills(&fixture), 1);
+    let again = all_pages(&fixture, Some("descriptors"));
+    assert_eq!(again, first);
+    assert_eq!(
+        backfills(&fixture),
+        0,
+        "a stored record is never recomputed"
+    );
+}
+
+#[test]
+fn a_descriptors_page_of_a_long_image_session_loads_no_message_bytes() {
+    const IMAGES: usize = 40;
+    let fixture = Fixture::new();
+    let mut digests = Vec::new();
+    for n in 0..IMAGES {
+        // Each image is a distinct 512 KiB payload, so nothing could be shared or cached.
+        let mut bytes = thalamus_runner_core::media::base64_bytes(PNG).unwrap();
+        bytes.resize(512 * 1024, n as u8);
+        digests.push(cortexkit_role_llm_runner::content_digest::sha256_hex(
+            &bytes,
+        ));
+        let data = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes);
+        admit_through_gateway(
+            &fixture,
+            &json!({"role":"user","content":[{"type":"tool_result","tool_use_id":format!("toolu_{n}"),
+                "content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":data}}]}]})
+            .to_string(),
+        );
+    }
+    provenance_read(&fixture);
+    media::LOADED_BYTES.with(|n| n.set(0));
+    let page = fixture.page(json!({"from_ordinal":0,"limit":IMAGES,"media":"descriptors"}));
+    let messages = page["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), IMAGES);
+    for (n, message) in messages.iter().enumerate() {
+        let image = &message["message"]["content"][0]["content"][0];
+        assert_eq!(image["type"], "media_ref");
+        assert_eq!(image["sha256"], digests[n], "image {n}");
+        assert_eq!(image["byte_size"], 512 * 1024);
+    }
+    // Admission stored every record, so the page computed none from message bytes.
+    assert_eq!(
+        provenance_read(&fixture),
+        0,
+        "a descriptors page loaded message bytes"
+    );
+    let loaded = media::LOADED_BYTES.with(|n| n.get());
+    // A few hundred bytes of described message per image, never the payload itself.
+    assert!(
+        loaded > 0 && loaded < IMAGES * 4096,
+        "descriptor records loaded {loaded} bytes"
+    );
+}
+
+#[test]
+fn descriptor_selection_is_independent_of_page_position_and_byte_cap() {
+    let fixture = Fixture::new();
+    admit_through_gateway(&fixture, r#"{"role":"user","content":"first"}"#);
+    let blocks: Vec<Value> = (0..20)
+        .map(|i| json!({"type":"text","text":format!("{i:02}{}", "x".repeat(250 * 1024 - 2))}))
+        .collect();
+    admit_through_gateway(
+        &fixture,
+        &json!({"role":"user","content":blocks}).to_string(),
+    );
+    admit_through_gateway(&fixture, r#"{"role":"user","content":"last"}"#);
+    let all = all_pages(&fixture, Some("descriptors"));
+    assert_eq!(all.len(), 3);
+    let mut found = Vec::new();
+    all.iter().for_each(|m| refs(&m.message, &mut found));
+    assert_eq!(found.iter().filter(|r| r["type"] == "text_ref").count(), 8);
+    let mut again = Vec::new();
+    for message in &all {
+        let page: read::ReadPage = serde_json::from_value(fixture.page(
+            json!({"media":"descriptors","from_ordinal":message.ordinal,"limit":1,"max_bytes":1024}),
+        ))
+        .unwrap();
+        again.extend(page.messages);
+    }
+    assert_eq!(again, all);
+}
+
+#[test]
+fn an_over_frame_message_is_refused_inline_and_served_described() {
+    let fixture = Fixture::new();
+    admit_through_gateway(
+        &fixture,
+        &json!({"role":"assistant","content":[{"type":"tool_use","id":"toolu_big","name":"write",
+            "input":{"oversize":"x".repeat(FRAME_LIMIT)}}]})
+        .to_string(),
+    );
+    let refusal = fixture
+        .call(ops::SESSION_READ, json!({"from_ordinal":0}))
+        .unwrap_err();
+    assert_eq!(refusal.code, errors::REPLY_TOO_LARGE);
+    let page = fixture.page(json!({"from_ordinal":0,"media":"descriptors"}));
+    let block = &page["messages"][0]["message"]["content"][0];
+    assert_eq!(block["id"], "toolu_big");
+    assert_eq!(block["input"]["type"], "args_ref");
+    assert_eq!(block["input"]["name"], "write");
+}
+
+#[test]
+fn descriptors_resolve_answers_the_published_vector() {
+    let file: Value = serde_json::from_str(
+        cortexkit_role_llm_runner::vectors::file("read-descriptors.json").unwrap(),
+    )
+    .unwrap();
+    let case = &file["cases"][0];
+    assert_eq!(case["name"], "top-level image");
+    let fixture = Fixture::new();
+    let source = admit_through_gateway(&fixture, &case["inline"].to_string());
+    let request = &file["resolve"]["request"];
+    let reply = fixture.call(ops::SESSION_RESOLVE, request.clone()).unwrap();
+    let expected = &file["resolve"]["reply"];
+    assert_eq!(reply["tag"], expected["tag"]);
+    assert_eq!(reply["part"], expected["part"]);
+    assert_eq!(reply["content"], expected["content"]);
+    assert_eq!(reply["mid"], source.mid);
+    let inline = fixture
+        .call(ops::SESSION_RESOLVE, json!({"tag": request["tag"]}))
+        .unwrap();
+    assert!(
+        inline["content"].is_string(),
+        "inline resolve keeps its string content"
+    );
 }

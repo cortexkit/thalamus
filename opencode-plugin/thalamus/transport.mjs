@@ -82,14 +82,14 @@ export function settingsFromEnv(env, { readToken = readInheritedToken } = {}) {
   return { origin: new URL(origin).origin, token, version };
 }
 
-export function encode(value) {
+export function encode(value, maxBytes = MAX_BYTES) {
   let text;
   try {
     text = JSON.stringify(value);
   } catch {
     throw failure("invalid_payload");
   }
-  if (typeof text !== "string" || Buffer.byteLength(text, "utf8") > MAX_BYTES) {
+  if (typeof text !== "string" || Buffer.byteLength(text, "utf8") > maxBytes) {
     throw failure("invalid_payload");
   }
   return text;
@@ -114,8 +114,9 @@ export async function within(promise, deadline, now = () => performance.now()) {
 
 // `envelope: false` is for the user-mode admission reply, which the module
 // sends as a bare JSON object without protocol_version or request_id.
-export async function exchange(settings, path, request, deadline, now = () => performance.now(), { envelope = true } = {}) {
-  const body = encode(request);
+// `maxBytes` bounds both the request and the reply; it defaults to MAX_BYTES.
+export async function exchange(settings, path, request, deadline, now = () => performance.now(), { envelope = true, maxBytes = MAX_BYTES } = {}) {
+  const body = encode(request, maxBytes);
   const controller = new AbortController();
   const remaining = deadline - now();
   if (remaining <= 0) throw failure("deadline");
@@ -146,7 +147,7 @@ export async function exchange(settings, path, request, deadline, now = () => pe
           const { done, value } = await reader.read();
           if (done) break;
           size += value.byteLength;
-          if (size > MAX_BYTES) throw failure("invalid_reply");
+          if (size > maxBytes) throw failure("invalid_reply");
           chunks.push(value);
         }
       } finally {

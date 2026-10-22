@@ -726,7 +726,7 @@ impl Runner {
         params: &Value,
     ) -> Result<Value, Refusal> {
         use cortexkit_role_llm_runner::tags::{RANGE_FIELD, TAG_FIELD};
-        let request: ResolveRequest = decode_strict(params, &["tag", "range"])?;
+        let request: ResolveRequest = decode_strict(params, &["tag", "range", "media"])?;
         // A malformed tag is refused by field; a well-formed one the session never
         // assigned is `unknown_tag`, terminal, since tags are never reused.
         let tag = request
@@ -785,6 +785,22 @@ impl Runner {
             resolved.row.part.to_string(),
             resolved.text,
         );
+        if request.media == Some(cortexkit_role_llm_runner::read::MediaMode::Descriptors) {
+            // Every part this runner tags is text (a text part or a tool's output), so a
+            // descriptors answer is the same string unless it is over the inline
+            // threshold, when it is a text reference carrying the part's key. The range
+            // was applied to the text first, so the reference describes that slice.
+            let reference = reply
+                .content
+                .as_str()
+                .filter(|text| text.len() > thalamus_runner_core::media::PART_INLINE_MAX)
+                .map(|text| {
+                    thalamus_runner_core::media::Reference::text(Some(reply.part.clone()), text)
+                });
+            if let Some(reference) = reference {
+                reply.content = serde_json::to_value(reference).expect("a reference is JSON");
+            }
+        }
         if let Some(range) = request.range {
             reply = reply.with_range(range);
         }

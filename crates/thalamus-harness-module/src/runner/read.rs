@@ -8,7 +8,8 @@
 use super::*;
 use cortexkit_role_llm_runner::{
     read::{
-        HeadMeta, LastRunState, ReadMode, ReadRequest, ReadView, RunAttribution,
+        descriptors::{PartDigest, DESCRIPTOR_MESSAGE_MAX},
+        HeadMeta, LastRunState, MediaMode, ReadMode, ReadRequest, ReadView, RunAttribution,
         ToolCallAttribution,
     },
     run::{
@@ -23,6 +24,9 @@ pub(super) const FRAME_LIMIT: u64 = 4_194_304;
 pub(super) const FRAME_HEADER: u64 = 21;
 pub(super) const DEFAULT_LIMIT: u64 = 50;
 pub(super) const MAX_LIMIT: u64 = 500;
+/// Room a descriptors page keeps for its own members (`lineage_id`, `head`,
+/// `next_from_ordinal`) beside its entries.
+const PAGE_ENVELOPE_ROOM: usize = 64 * 1024;
 
 /// What the runner reads from one host row; the row's bytes are kept beside it.
 #[derive(Clone)]
@@ -152,6 +156,12 @@ pub(super) struct Entry<'a> {
     /// One `{part, tag}` row per part, tagged or not. A part's tag never changes.
     pub tags: Vec<cortexkit_role_llm_runner::tags::PartTag>,
     pub message: &'a RawValue,
+    /// Content digests of the inline message and its parts: sent on descriptors reads,
+    /// absent on inline ones, which therefore stay exactly as before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub digest: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub part_digests: Option<Vec<PartDigest>>,
 }
 
 /// The run fields status, result, head and page readers need: the run record as
@@ -250,8 +260,10 @@ impl Runner {
                 "max_bytes",
                 "include_originals",
                 "view",
+                "media",
             ],
         )?;
+        // Refuses `view: "model"` with descriptors by naming `media`, before any read.
         let mode = request.mode().map_err(Refusal::invalid)?;
         if request.view == Some(ReadView::Model) {
             // The model view belongs to the `model_view` group, which this runner does not
@@ -280,13 +292,23 @@ impl Runner {
             .max_bytes
             .unwrap_or(MAX_BYTES_DEFAULT)
             .min(MAX_BYTES_MAXIMUM) as usize;
-        self.page(&session_ref, &session, mode, limit, cap)
+        self.page(
+            &session_ref,
+            &session,
+            mode,
+            limit,
+            cap,
+            request.media.unwrap_or_default(),
+        )
     }
 
     /// One `session.read` page of the current lineage, after observation. It reads the
     /// served entries' bodies (and at most one more, to learn that the next one does not
     /// fit), each entry's stored run and delivery, and for each run on the page its
     /// state and newest ordinal: never the lineage's other entries, sends or runs.
+    /// In descriptors mode it reads each served entry's envelope columns and descriptor
+    /// record instead; the body only for an entry with no record yet, to compute and
+    /// store it (see [`Self::described`]).
     pub(super) fn page(
         &self,
         session_ref: &str,
@@ -294,6 +316,7 @@ impl Runner {
         mode: ReadMode<'_>,
         limit: usize,
         cap: usize,
+        media: MediaMode,
     ) -> Result<String, Refusal> {
         let head = self.store.last_cursor(session_ref)?;
         let catalog = self
@@ -374,6 +397,8 @@ impl Runner {
                 run,
                 tags,
                 message: &row.raw,
+                digest: None,
+                part_digests: None,
             })
             .map_err(|_| unreadable(index, "entry_not_json"))
         };
@@ -434,17 +459,33 @@ impl Runner {
             Some(start) => Box::new(start..catalog.entry_count as usize),
             None => Box::new((0..catalog.entry_count as usize).rev()),
         };
+        let produce = |index: usize| -> Result<String, Refusal> {
+            match media {
+                MediaMode::Descriptors => {
+                    self.described(session_ref, session, index as u64, &compaction, &final_of)
+                }
+                _ => encode(&fetch(index)?),
+            }
+        };
         for index in ordinals {
             if picked.len() == limit {
                 break;
             }
-            let stored = match fetch(index) {
-                Ok(stored) => stored,
+            let entry = match produce(index) {
+                Ok(entry) => entry,
                 Err(error) if error.code == errors::REPLY_TOO_LARGE && !picked.is_empty() => break,
                 Err(error) => return Err(error),
             };
-            let entry = encode(&stored)?;
             if !fits(bytes, &entry, picked.len()) {
+                break;
+            }
+            // Each described entry fits its fixed budget, so a descriptors page stops
+            // before an entry that would take the complete page past the frame instead
+            // of refusing the page.
+            if media == MediaMode::Descriptors
+                && !picked.is_empty()
+                && (bytes + entry.len() + PAGE_ENVELOPE_ROOM) as u64 + FRAME_HEADER > FRAME_LIMIT
+            {
                 break;
             }
             bytes += entry.len() + 1;
@@ -486,6 +527,131 @@ impl Runner {
             ));
         }
         Ok(page)
+    }
+
+    /// One descriptors-mode page entry, from the entry's envelope columns and its
+    /// descriptor record: the message with media and large payloads already replaced at
+    /// intake, the fixed-budget fallback applied with references hashed at intake, and
+    /// the stored content digests. The entry's body is read only when it has no record
+    /// yet, to compute and store that record once.
+    fn described(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        ordinal: u64,
+        compaction: &Option<std::sync::Arc<crate::compaction::service::Compaction>>,
+        final_of: &dyn Fn(&str) -> Result<Option<u64>, Refusal>,
+    ) -> Result<String, Refusal> {
+        let unreadable = |problem: &str| {
+            tracing::warn!(target: "runner", reason = "read_entry_unreadable", ordinal, problem, "session.read page refused");
+            Refusal::transient("a transcript entry cannot be read right now")
+        };
+        let lineage = &session.lineage;
+        let found = match self
+            .store
+            .snapshot(session_ref, |tx| tx.described_entry(lineage, ordinal))?
+        {
+            Some(found) => found,
+            None => self
+                .store
+                .write(session_ref, |tx| {
+                    if let Some(entry) = tx.entry_at(lineage, ordinal)? {
+                        tracing::info!(target: "runner", reason = "entry_descriptors_backfilled", ordinal, "descriptor record computed for an older entry");
+                        tx.describe_entry(lineage, ordinal, &entry.raw);
+                    }
+                    tx.described_entry(lineage, ordinal)
+                })?
+                .ok_or_else(|| unreadable("entry_descriptors_missing"))?,
+        };
+        let base = &found.described.base;
+        let mid = base["info"]["id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| unreadable("message_id_missing"))?;
+        let tags = match compaction {
+            Some(compaction) => {
+                let mut parts = Vec::with_capacity(found.parts.len());
+                for part in &found.parts {
+                    parts.push(match &part.tag_kind {
+                        Some(kind) => Some((
+                            thalamus_runner_core::PartKind::new(kind.clone())
+                                .map_err(|_| unreadable("tag_kind_invalid"))?,
+                            part.digest.clone(),
+                        )),
+                        None => None,
+                    });
+                }
+                compaction
+                    .stored_part_tags(session_ref, lineage, mid, parts.into_iter())
+                    .map_err(|error| unreadable(&error.to_string()))?
+            }
+            None => found
+                .parts
+                .iter()
+                .map(|part| cortexkit_role_llm_runner::tags::PartTag::untagged(&part.part))
+                .collect(),
+        };
+        let run = match &found.run_id {
+            Some(run_id) => Some(RunAttribution {
+                run_id: run_id.clone(),
+                episode: "1".into(),
+                is_final: final_of(run_id)? == Some(found.ordinal),
+            }),
+            None => None,
+        };
+        let delivered_as = found
+            .delivered_as
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|_| unreadable("delivery_not_json"))?;
+        let placeholder = RawValue::from_string("null".into()).expect("null is JSON");
+        let mut entry = Entry {
+            ordinal: found.ordinal,
+            mid,
+            role: base["info"]["role"].as_str().unwrap_or_default(),
+            time: &base["info"]["time"],
+            written_at: found.written_at,
+            delivered_as,
+            tool_calls: base["parts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|p| p["type"] == "tool")
+                .filter_map(|p| p["callID"].as_str())
+                .map(ToolCallAttribution::new)
+                .collect(),
+            run,
+            tags,
+            message: &placeholder,
+            digest: Some(&found.digest),
+            part_digests: Some(
+                found
+                    .parts
+                    .iter()
+                    .map(|part| PartDigest {
+                        part: part.part.clone(),
+                        digest: part.digest.clone(),
+                    })
+                    .collect(),
+            ),
+        };
+        let encoded = |entry: &Entry<'_>| {
+            serde_json::to_string(entry).map_err(|_| unreadable("entry_not_json"))
+        };
+        // Everything in the entry but the message counts against the message's budget.
+        let envelope = encoded(&entry)?.len() - "null".len();
+        let served = found.described.serve(envelope).map_err(|_| {
+            Refusal::new(
+                errors::REPLY_TOO_LARGE,
+                "the message's structure does not fit the descriptor budget",
+                Some(json!({"limit": DESCRIPTOR_MESSAGE_MAX, "subject": {"kind": "message", "session": session_ref, "ordinal": ordinal}})),
+            )
+        })?;
+        let message =
+            serde_json::value::to_raw_value(&served).map_err(|_| unreadable("entry_not_json"))?;
+        entry.message = &message;
+        encoded(&entry)
     }
 
     pub(super) async fn head(&self, binding: &Binding, params: &Value) -> Result<Value, Refusal> {

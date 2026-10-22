@@ -45,3 +45,5 @@ async-nats = "=0.50.0"
 nkeys = "=0.4.5"
 futures-util = "0.3"
 sha2 = "0.10"
+# The media fixtures send image bytes base64-encoded, as MCP tool results carry them.
+base64 = "0.22"

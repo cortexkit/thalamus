@@ -194,6 +194,10 @@ export async function run(args) {
     fs.writeFileSync(path.join(fixture, 'reminder-read-trigger'), '')
     await until(() => fs.existsSync(path.join(fixture, 'reminder-read.json')), 'runner history read')
     const read = JSON.parse(fs.readFileSync(path.join(fixture, 'reminder-read.json'), 'utf8'))
+    // The fixture then reads the same history with media descriptors through the daemon
+    // and checks every digest against the inline page.
+    await until(() => fs.existsSync(path.join(fixture, 'reminder-read-descriptors.json')), 'runner descriptors read')
+    report.descriptorsRead = JSON.parse(fs.readFileSync(path.join(fixture, 'reminder-read-descriptors.json'), 'utf8'))
     const native = observations.filter((item) => item.path?.split('?')[0] === '/v1/messages').map((item) => JSON.parse(item.body))
     const model = fake.messageRequests().map((item) => item.body)
     const handoffs = observations.filter((item) => item.path === '/thalamus/v1/steers/take' && item.response)
@@ -212,6 +216,7 @@ export async function run(args) {
     fs.writeFileSync(path.join(root, 'session-read.json'), JSON.stringify(read, null, 2))
     report.passed = report.claudeExit === 0 && report.handoffExact && report.nativeBlocks.some((item) => item.exact)
       && report.readBlocks.some((item) => item.exact) && report.modelFacingBlocks.length > 0 && report.noPluginRoutesForwarded
+      && report.descriptorsRead.checked > 0 && report.descriptorsRead.problems.length === 0
   } catch (error) { report.error = String(error); report.passed = false }
   finally {
     for (const child of children.reverse()) {

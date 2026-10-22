@@ -75,7 +75,7 @@ fn projections(conn: &rusqlite::Connection, key: &str) -> i64 {
 /// its command records, its transcript entries, its run projections, and whether the
 /// session is still live (`expired_at` is null; expiry sets it when it strips the
 /// launch configuration).
-fn held(path: &Path, key: &str) -> (i64, i64, i64, bool) {
+fn held(path: &Path, key: &str) -> (i64, i64, i64, i64, bool) {
     let conn = rusqlite::Connection::open(path).unwrap();
     let record: String = conn
         .query_row(
@@ -89,6 +89,8 @@ fn held(path: &Path, key: &str) -> (i64, i64, i64, bool) {
         count(&conn, "harness_runner_user_command", key),
         count(&conn, "harness_runner_entry", key),
         projections(&conn, key),
+        // Each entry's descriptor record, which holds a described copy of its message.
+        count(&conn, "harness_runner_entry_media", key),
         record["expired_at"].is_null(),
     )
 }
@@ -126,9 +128,14 @@ async fn a_copy_from_before_a_deletion_does_not_bring_the_command_records_back()
         journal.contains(crate::removals::RUNNER_SESSION) && journal.contains(&key),
         "the deletion must be journaled: {journal}"
     );
-    let (copied_commands, copied_entries, copied_projections, copied_live) = held(&copy, &key);
+    let (copied_commands, copied_entries, copied_projections, copied_media, copied_live) =
+        held(&copy, &key);
     assert!(
-        copied_commands > 0 && copied_entries > 0 && copied_projections > 0 && copied_live,
+        copied_commands > 0
+            && copied_entries > 0
+            && copied_projections > 0
+            && copied_media > 0
+            && copied_live,
         "the copy predates the deletion"
     );
 
@@ -139,7 +146,7 @@ async fn a_copy_from_before_a_deletion_does_not_bring_the_command_records_back()
     drop(crate::tests::open(&opened.join("store.db")));
     assert_eq!(
         held(&opened.join("store.db"), &key),
-        (0, 0, 0, false),
+        (0, 0, 0, 0, false),
         "the normal open must replay the deletion onto the copy"
     );
 
@@ -157,7 +164,7 @@ async fn a_copy_from_before_a_deletion_does_not_bring_the_command_records_back()
     .unwrap();
     assert_eq!(
         held(&installed.store, &key),
-        (0, 0, 0, false),
+        (0, 0, 0, 0, false),
         "restore-install must replay the deletion before placing the copy"
     );
 }
@@ -208,7 +215,7 @@ async fn the_first_open_backfills_a_deletion_made_before_the_journal() {
         .unwrap();
     restore_journal(&adopting, &older);
     drop(crate::tests::open(&older.join("store.db")));
-    assert_eq!(held(&older.join("store.db"), &key), (0, 0, 0, false));
+    assert_eq!(held(&older.join("store.db"), &key), (0, 0, 0, 0, false));
 }
 
 /// A superseded writer is refused before its removal reaches the journal. A newer

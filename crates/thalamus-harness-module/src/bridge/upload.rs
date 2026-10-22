@@ -9,11 +9,7 @@ pub(super) struct Upload {
 
 impl Upload {
     pub(super) fn new(parts: &hyper::http::request::Parts, body: Incoming) -> Self {
-        let limit = if parts.uri.path().starts_with("/bridge/v2/ui/") {
-            crate::mc_ui::MAX_BYTES
-        } else {
-            LIMIT
-        };
+        let limit = body_limit(parts.uri.path());
         let now = tokio::time::Instant::now();
         let deadline = now + Duration::from_secs(1);
         Self {

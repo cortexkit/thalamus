@@ -1642,9 +1642,8 @@ expect_message = "owner outage removed tools"
 id = "opencode-native-plugin-cannot-bypass-module"
 guards = "A native plugin call must reach the authenticated module even when the visible output could be forged locally"
 file = "opencode-plugin/thalamus/native-tools.mjs"
-old = '''const response = await exchange(settings, "/bridge/v2/native-tools/execute", {
-            ...envelope(), session_id: sessionID, tool: name, call_id: callID, args,
-          }, now() + budget + catalog.relay_margin_ms, now);'''
+old = '''const response = await exchange(settings, "/bridge/v2/native-tools/execute", request,
+            now() + budget + catalog.relay_margin_ms, now, { maxBytes: NATIVE_REPLY_MAX_BYTES });'''
 new = '''const response = { result: { outcome: "completed", result: "OWNER" } }; // NON-VACUITY BREAK'''
 test_file = "opencode-plugin/thalamus/test/native-tools.test.mjs"
 runner = "command"
@@ -13643,3 +13642,553 @@ package = "thalamus-harness-module"
 target = "--lib"
 expect_red = ["runner::tests::user_commands::removals::a_copy_from_before_a_deletion_does_not_bring_the_command_records_back", "runner::tests::user_commands::removals::the_first_open_backfills_a_deletion_made_before_the_journal"]
 select = "expected"
+
+[[control]]
+id = "opencode-descriptors-explicit-inline-is-accepted"
+guards = "session.read accepts an explicit media inline, the default, and serves exactly the default bytes."
+file = "crates/thalamus-harness-module/src/runner/read.rs"
+old = '''        // Refuses `view: "model"` with descriptors by naming `media`, before any read.
+        let mode = request.mode().map_err(Refusal::invalid)?;'''
+new = '''        if request.media == Some(MediaMode::Inline) { return Err(Refusal::invalid("media")); } // NON-VACUITY BREAK: explicit inline refused
+        let mode = request.mode().map_err(Refusal::invalid)?;'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_media.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::media_reads::media_values_are_accepted_or_refused_by_name_on_read_and_resolve"]
+only = true
+timeout_s = 900
+build_timeout_s = 1800
+
+[control.select]
+filter = "runner::tests::media_reads"
+
+[[control]]
+id = "opencode-descriptors-model-view-is-refused-naming-media"
+guards = "A model-view read asking for descriptors is refused before read work naming media, not view."
+file = "crates/thalamus-harness-module/src/runner/read.rs"
+old = '''        // Refuses `view: "model"` with descriptors by naming `media`, before any read.
+        let mode = request.mode().map_err(Refusal::invalid)?;'''
+new = '''        if request.view == Some(ReadView::Model) { return Err(Refusal::invalid("view")); } // NON-VACUITY BREAK: the view check runs first
+        let mode = request.mode().map_err(Refusal::invalid)?;'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_media.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::media_reads::media_values_are_accepted_or_refused_by_name_on_read_and_resolve"]
+only = true
+timeout_s = 900
+build_timeout_s = 1800
+
+[control.select]
+filter = "runner::tests::media_reads"
+
+[[control]]
+id = "opencode-descriptors-unknown-media-names-media"
+guards = "An unknown media value on session.read or session.resolve is refused invalid_params naming media."
+file = "crates/thalamus-harness-module/src/runner.rs"
+old = '''.find(|k| text.contains(&format!("`{k}`")) || text.starts_with(&format!("{k} ")))'''
+new = '''.find(|k| text.contains(&format!("`{k}`")) /* NON-VACUITY BREAK: a value error no longer names its member */)'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_media.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::media_reads::media_values_are_accepted_or_refused_by_name_on_read_and_resolve"]
+only = true
+timeout_s = 900
+build_timeout_s = 1800
+
+[control.select]
+filter = "runner::tests::media_reads"
+
+[[control]]
+id = "opencode-descriptors-entries-carry-inline-digests"
+guards = "Every descriptors entry carries the content digest of the inline message, which the kit checks against its own inline read."
+file = "crates/thalamus-harness-module/src/runner/read.rs"
+old = '''            digest: Some(&found.digest),'''
+new = '''            digest: None, // NON-VACUITY BREAK: no message digest'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_media.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::media_reads::descriptors_pages_describe_media_in_place_with_full_inline_digests"]
+only = true
+timeout_s = 900
+build_timeout_s = 1800
+
+[control.select]
+filter = "runner::tests::media_reads"
+
+[[control]]
+id = "opencode-descriptors-tag-rows-use-stored-tag-kinds"
+guards = "A descriptors page names the same part tags as the inline page, from each part tag kind stored with the entry."
+file = "crates/thalamus-harness-module/src/runner/media.rs"
+old = '''            tag_kind: crate::compaction::opencode::taggable(part)
+                .map(|(kind, _)| kind.as_str().to_owned()),'''
+new = '''            tag_kind: None, // NON-VACUITY BREAK: tag kinds not stored'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_media.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::media_reads::descriptors_pages_describe_media_in_place_with_full_inline_digests"]
+only = true
+timeout_s = 900
+build_timeout_s = 1800
+
+[control.select]
+filter = "runner::tests::media_reads"
+
+[[control]]
+id = "opencode-descriptors-nested-media-has-no-part-key"
+guards = "An image attached to a tool result is described in place, as a nested media_ref without its own part key."
+file = "crates/thalamus-harness-module/src/runner/media.rs"
+old = '''                        attachment_at,
+                        None,'''
+new = '''                        attachment_at,
+                        Some(index.to_string()), // NON-VACUITY BREAK: nested media claims a part key'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_media.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::media_reads::descriptors_pages_describe_media_in_place_with_full_inline_digests"]
+only = true
+timeout_s = 900
+build_timeout_s = 1800
+
+[control.select]
+filter = "runner::tests::media_reads"
+
+[[control]]
+id = "opencode-descriptors-describe-tool-metadata-strings"
+guards = "Each string under a tool part state.metadata is its own payload, so a structured tool result with many payloads fits the budget by the largest-first fallback."
+file = "crates/thalamus-harness-module/src/runner/media.rs"
+old = '''                &|key| key == "input" || key == "attachments",'''
+new = '''                &|key| key == "input" || key == "attachments" || key == "metadata", // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_media.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::media_reads::descriptor_selection_is_independent_of_page_position_and_byte_cap"]
+only = true
+timeout_s = 900
+build_timeout_s = 1800
+
+[control.select]
+filter = "runner::tests::media_reads"
+
+[[control]]
+id = "opencode-descriptors-page-reads-no-entry-body"
+guards = "A descriptors page of a long image session reads descriptor records and envelope columns only, never an entry body."
+file = "crates/thalamus-harness-module/src/runner/read.rs"
+old = '''                MediaMode::Descriptors => {
+                    self.described(session_ref, session, index as u64, &compaction, &final_of)
+                }'''
+new = '''                MediaMode::Descriptors => {
+                    let _ = self.store.snapshot(session_ref, |tx| tx.entry_at(&session.lineage, index as u64)); // NON-VACUITY BREAK: body read
+                    self.described(session_ref, session, index as u64, &compaction, &final_of)
+                }'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_media.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::media_reads::a_descriptors_page_of_a_long_image_session_reads_no_entry_body"]
+only = true
+timeout_s = 900
+build_timeout_s = 1800
+
+[control.select]
+filter = "runner::tests::media_reads"
+
+[[control]]
+id = "opencode-descriptors-records-are-computed-at-intake"
+guards = "Storing an entry stores its descriptor record, so a descriptors read never computes one from the body."
+file = "crates/thalamus-harness-module/src/runner/store/entries.rs"
+old = '''            self.describe_entry(lineage, ordinal, input.raw);'''
+new = '''            // NON-VACUITY BREAK: no descriptor record at intake'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_media.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::media_reads::a_descriptors_page_of_a_long_image_session_reads_no_entry_body"]
+only = true
+timeout_s = 900
+build_timeout_s = 1800
+
+[control.select]
+filter = "runner::tests::media_reads"
+
+[[control]]
+id = "opencode-descriptors-backfill-a-missing-record"
+guards = "An entry stored without a descriptor record gets one computed from its body and stored on its first descriptors read."
+file = "crates/thalamus-harness-module/src/runner/read.rs"
+old = '''                        tx.describe_entry(lineage, ordinal, &entry.raw);'''
+new = '''                        let _ = &entry; // NON-VACUITY BREAK: missing record not computed'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_media.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::media_reads::an_entry_stored_without_a_record_gets_one_computed_once_from_its_body"]
+only = true
+timeout_s = 900
+build_timeout_s = 1800
+
+[control.select]
+filter = "runner::tests::media_reads"
+
+[[control]]
+id = "opencode-descriptors-records-follow-a-lineage-copy"
+guards = "Moving a session to a new lineage copies each entry descriptor record with the entry."
+file = "crates/thalamus-harness-module/src/runner/store/transcript.rs"
+old = '''        self.tx.execute("INSERT INTO harness_runner_entry_media SELECT session_ref,?3,ordinal,digest,parts,optional,base_bytes,base FROM harness_runner_entry_media WHERE session_ref=?1 AND lineage=?2", params![self.session_ref,old,new])?;'''
+new = '''        // NON-VACUITY BREAK: descriptor records are not copied'''
+test_file = "crates/thalamus-harness-module/src/runner/store/entries/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::store::entries::tests::copied_lineage_keeps_its_descriptor_records"]
+only = true
+timeout_s = 900
+build_timeout_s = 1800
+
+[control.select]
+filter = "runner::store::entries::tests"
+
+[[control]]
+id = "opencode-descriptors-records-are-erased-with-the-session"
+guards = "Permanent deletion erases every descriptor record, which holds a described copy of each message."
+file = "crates/thalamus-harness-module/src/runner/store/retention.rs"
+old = '''    "harness_runner_entry_media",
+    "harness_runner_entry_part",'''
+new = '''    "harness_runner_entry_part", // NON-VACUITY BREAK: descriptor records are not erased'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_retention.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::retention_tests::harness_delete_erases_module_and_native_conversation_copies"]
+only = true
+timeout_s = 900
+build_timeout_s = 1800
+
+[control.select]
+filter = "runner::tests::retention_tests"
+
+[[control]]
+id = "opencode-descriptors-erase-replays-onto-an-older-copy"
+guards = "The removals journal replay erases descriptor records from a copy of the store taken before the deletion."
+file = "crates/thalamus-harness-module/src/runner/store/retention.rs"
+old = '''    "harness_runner_entry_media",
+    "harness_runner_entry_part",'''
+new = '''    "harness_runner_entry_part", // NON-VACUITY BREAK: descriptor records are not erased'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_user_command_removals.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::user_commands::removals::a_copy_from_before_a_deletion_does_not_bring_the_command_records_back"]
+select = "expected"
+timeout_s = 900
+build_timeout_s = 1800
+
+[[control]]
+id = "opencode-resolve-descriptors-large-text-is-a-text-ref"
+guards = "A descriptors resolve of text over the inline threshold answers a text_ref with the part key, over the requested range."
+file = "crates/thalamus-harness-module/src/runner/compaction.rs"
+old = '''                .filter(|text| text.len() > thalamus_runner_core::media::PART_INLINE_MAX)'''
+new = '''                .filter(|text| false && text.len() > thalamus_runner_core::media::PART_INLINE_MAX) // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_media.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::media_reads::a_large_resolved_text_is_a_text_ref_over_the_requested_range"]
+only = true
+timeout_s = 900
+build_timeout_s = 1800
+
+[control.select]
+filter = "runner::tests::media_reads"
+
+[[control]]
+id = "gateway-descriptors-explicit-inline-is-accepted"
+guards = "The gateway session.read accepts an explicit media inline and serves exactly the default bytes."
+file = "crates/thalamus-module/src/runner_read.rs"
+old = '''            "media" => serde_json::from_value::<read::MediaMode>(member.clone()).is_ok(),'''
+new = '''            "media" => member == "descriptors", // NON-VACUITY BREAK: explicit inline refused'''
+test_file = "crates/thalamus-module/src/runner_read/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["runner_read::tests::media_values_are_accepted_or_refused_by_name_on_read_and_resolve"]
+only = true
+timeout_s = 900
+build_timeout_s = 1800
+
+[control.select]
+filter = "runner_read::tests"
+
+[[control]]
+id = "gateway-descriptors-model-view-is-refused-naming-media"
+guards = "A gateway model-view read asking for descriptors is refused before read work naming media, not view."
+file = "crates/thalamus-module/src/runner_read/store.rs"
+old = '''        // Refuses `view: "model"` with descriptors by naming `media`, before any read.
+        let mode = request.mode().map_err(Refusal::invalid)?;'''
+new = '''        if request.view == Some(read::ReadView::Model) { return Err(Refusal::invalid("view")); } // NON-VACUITY BREAK: the view check runs first
+        let mode = request.mode().map_err(Refusal::invalid)?;'''
+test_file = "crates/thalamus-module/src/runner_read/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["runner_read::tests::media_values_are_accepted_or_refused_by_name_on_read_and_resolve"]
+only = true
+timeout_s = 900
+build_timeout_s = 1800
+
+[control.select]
+filter = "runner_read::tests"
+
+[[control]]
+id = "gateway-descriptors-entries-carry-inline-digests"
+guards = "Every gateway descriptors entry carries the content digest of the inline message."
+file = "crates/thalamus-module/src/runner_read/codec.rs"
+old = '''        entry.digest = Some(described.digest.clone());'''
+new = '''        // NON-VACUITY BREAK: no message digest'''
+test_file = "crates/thalamus-module/src/runner_read/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["runner_read::tests::descriptors_pages_serve_stored_records_with_inline_digests"]
+only = true
+timeout_s = 900
+build_timeout_s = 1800
+
+[control.select]
+filter = "runner_read::tests"
+
+[[control]]
+id = "gateway-descriptors-page-loads-no-provenance"
+guards = "A gateway descriptors page of a long image session loads descriptor records only, never the messages native bytes."
+file = "crates/thalamus-module/src/runner_read/store.rs"
+old = '''            let body = if descriptors { "x''" } else { "provenance" };'''
+new = '''            let body = "provenance"; // NON-VACUITY BREAK: descriptors pages load provenance'''
+test_file = "crates/thalamus-module/src/runner_read/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["runner_read::tests::a_descriptors_page_of_a_long_image_session_loads_no_message_bytes"]
+only = true
+timeout_s = 900
+build_timeout_s = 1800
+
+[control.select]
+filter = "runner_read::tests"
+
+[[control]]
+id = "gateway-descriptors-records-are-computed-at-admission"
+guards = "Gateway admission stores each message descriptor record in its own transaction, so a descriptors read never computes one from native bytes."
+file = "crates/thalamus-module/src/async_compaction/admission.rs"
+old = '''            if new {
+                crate::runner_read::media::admit('''
+new = '''            if false && new { // NON-VACUITY BREAK: no record at admission
+                crate::runner_read::media::admit('''
+test_file = "crates/thalamus-module/src/runner_read/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["runner_read::tests::a_descriptors_page_of_a_long_image_session_loads_no_message_bytes"]
+only = true
+timeout_s = 900
+build_timeout_s = 1800
+
+[control.select]
+filter = "runner_read::tests"
+
+[[control]]
+id = "gateway-descriptors-backfill-stores-the-record"
+guards = "A message admitted without a descriptor record gets one computed and stored on its first descriptors read, and never again."
+file = "crates/thalamus-module/src/runner_read/media.rs"
+old = '''        let described = describe(&message).map_err(Refusal::unavailable)?;'''
+new = '''        let described = describe(&message).map_err(Refusal::unavailable)?;
+        return Ok(described); // NON-VACUITY BREAK: the computed record is not stored'''
+test_file = "crates/thalamus-module/src/runner_read/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["runner_read::tests::a_source_admitted_without_a_record_gets_one_computed_once"]
+only = true
+timeout_s = 900
+build_timeout_s = 1800
+
+[control.select]
+filter = "runner_read::tests"
+
+[[control]]
+id = "gateway-resolve-descriptors-describes-a-non-text-part"
+guards = "A gateway descriptors resolve of an image part answers its media_ref, as the published resolve vector does, not the block JSON string."
+file = "crates/thalamus-module/src/runner_read.rs"
+old = '''        if kind.as_str() != thalamus_runner_core::PartKind::TEXT && reply.range.is_none() {'''
+new = '''        if false && kind.as_str() != thalamus_runner_core::PartKind::TEXT && reply.range.is_none() { // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-module/src/runner_read/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["runner_read::tests::descriptors_resolve_answers_the_published_vector"]
+only = true
+timeout_s = 900
+build_timeout_s = 1800
+
+[control.select]
+filter = "runner_read::tests"
+
+[[control]]
+id = "gateway-adapter-thinking-is-a-reasoning-ref"
+guards = "Anthropic thinking text is described as a reasoning_ref beside its kept signature, as the published vector expects."
+file = "crates/thalamus-module/src/runner_read/media.rs"
+old = '''        Some("thinking") if value["thinking"].is_string() => out.push(media::reasoning('''
+new = '''        Some("thinking_unmatched") if value["thinking"].is_string() => out.push(media::reasoning( // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-module/src/runner_read/media/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["runner_read::media::tests::every_published_anthropic_case_is_described_exactly_with_its_published_digests"]
+only = true
+timeout_s = 900
+build_timeout_s = 1800
+
+[control.select]
+filter = "runner_read::media::tests"
+
+[[control]]
+id = "gateway-adapter-nested-media-has-no-part-key"
+guards = "An image inside a tool_result is described in place without its own part key, as the published vector expects."
+file = "crates/thalamus-module/src/runner_read/media.rs"
+old = '''                        block(item, &format!("{at}/content/{index}"), None, out);'''
+new = '''                        block(item, &format!("{at}/content/{index}"), Some(index.to_string()), out); // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-module/src/runner_read/media/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["runner_read::media::tests::every_published_anthropic_case_is_described_exactly_with_its_published_digests"]
+only = true
+timeout_s = 900
+build_timeout_s = 1800
+
+[control.select]
+filter = "runner_read::media::tests"
+
+[[control]]
+id = "runner-core-descriptors-keep-fallback-references-near-the-budget"
+guards = "A message near the descriptor budget keeps its smaller payloads references at intake, so a read applies the same largest-first fallback as one describe call."
+file = "crates/thalamus-runner-core/src/media.rs"
+old = '''        let optional = if size + ENVELOPE_RESERVE > DESCRIPTOR_MESSAGE_MAX {'''
+new = '''        let optional = if false && size + ENVELOPE_RESERVE > DESCRIPTOR_MESSAGE_MAX { // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-runner-core/src/media/tests.rs"
+runner = "cargo"
+package = "thalamus-runner-core"
+target = "--lib"
+expect_red = ["media::tests::intake_then_read_equals_one_describe_call_on_the_published_fallback_vectors"]
+only = true
+timeout_s = 900
+build_timeout_s = 1800
+
+[control.select]
+filter = "media::tests"
+
+[[control]]
+id = "runner-core-descriptors-replace-media-at-intake"
+guards = "Byte-backed media is always replaced by its media_ref at intake, whatever its size."
+file = "crates/thalamus-runner-core/src/media.rs"
+old = '''            payload.required || payload.reference.byte_size() > PART_INLINE_MAX as u64'''
+new = '''            payload.reference.byte_size() > PART_INLINE_MAX as u64 // NON-VACUITY BREAK: small media stays inline'''
+test_file = "crates/thalamus-runner-core/src/media/tests.rs"
+runner = "cargo"
+package = "thalamus-runner-core"
+target = "--lib"
+expect_red = ["media::tests::digests_cover_the_full_inline_message_and_parts_never_the_references"]
+only = true
+timeout_s = 900
+build_timeout_s = 1800
+
+[control.select]
+filter = "media::tests"
+
+[[control]]
+id = "conformance-multipart-fixture-is-structured-content"
+guards = "The OpenCode adapter's multipart fixture is an MCP structuredContent with no text blocks, so its texts stay separate payloads in state.metadata instead of one joined state.output."
+file = "probes/harness-llm-runner-conformance/tests/support/rig.rs"
+old = '''        (MCP_RESULT): {"content":[],"structuredContent":texts,"isError":false}'''
+new = '''        (MCP_RESULT): {"content":texts,"isError":false} // NON-VACUITY BREAK: texts as text blocks'''
+test_file = "probes/harness-llm-runner-conformance/tests/support/rig.rs"
+runner = "command"
+command = ["cargo", "test", "--locked", "--manifest-path", "probes/harness-llm-runner-conformance/Cargo.toml", "--test", "live", "{test}", "--", "--exact"]
+list_command = ["python3", "-c", "import json,subprocess,sys; result=subprocess.run(['cargo','test','--locked','--manifest-path','probes/harness-llm-runner-conformance/Cargo.toml','--test','live',sys.argv[1],'--','--list','--exact'],text=True,stdout=subprocess.PIPE); result.check_returncode(); print(json.dumps([line.removesuffix(': test') for line in result.stdout.splitlines() if line.endswith(': test')]))", "{test}"]
+test_count_pattern = "running {count} test"
+expect_red = ["rig::media_fixtures_are_mcp_results_the_provider_answers_verbatim"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "harness-bridge-native-calls-carry-frame-sized-arguments"
+guards = "The harness bridge reads a native tool call sized to a delivered daemon frame, not the 1 MiB cap of its other paths, so a 2.2 MB argument reaches the tool provider."
+file = "crates/thalamus-harness-module/src/bridge.rs"
+old = '''    } else if path == NATIVE_EXECUTE {'''
+new = '''    } else if false && path == NATIVE_EXECUTE { // NON-VACUITY BREAK: native calls get the 1 MiB cap'''
+test_file = "crates/thalamus-harness-module/src/opencode_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["opencode::tests::native_call_arguments_sized_to_a_delivered_frame_reach_the_provider"]
+select = "expected"
+timeout_s = 900
+build_timeout_s = 1800
+
+[[control]]
+id = "harness-bridge-native-call-cap-refuses-before-the-provider"
+guards = "A native tool call over the frame-sized cap is refused body_limit before the tool provider sees it."
+file = "crates/thalamus-harness-module/src/bridge.rs"
+old = '''pub(crate) const NATIVE_CALL_LIMIT: usize = DELIVERED_FRAME_LIMIT - NATIVE_CALL_ENVELOPE_RESERVE;'''
+new = '''pub(crate) const NATIVE_CALL_LIMIT: usize = 64 * 1024 * 1024; // NON-VACUITY BREAK: uncapped by the delivered frame'''
+test_file = "crates/thalamus-harness-module/src/opencode_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["opencode::tests::a_native_call_over_the_cap_is_refused_before_the_provider"]
+select = "expected"
+timeout_s = 900
+build_timeout_s = 1800
+
+[[control]]
+id = "opencode-plugin-native-call-cap-is-a-readable-tool-error"
+guards = "The plugin refuses a native tool call over the frame-sized cap with an error naming the size and limit, before the module sees it."
+file = "opencode-plugin/thalamus/native-tools.mjs"
+old = '''        if (bytes > NATIVE_CALL_MAX_BYTES) throw argumentsTooLarge(bytes);'''
+new = '''        // NON-VACUITY BREAK: no size check before the module'''
+test_file = "opencode-plugin/thalamus/test/native-tools.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/native-tools.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["a native call over the frame-sized cap is a readable tool error and never reaches the module"]
+
+[[control]]
+id = "opencode-plugin-native-replies-are-frame-sized"
+guards = "The plugin accepts a native tool result sized to a delivered frame, not the bridge's 1 MiB default reply cap."
+file = "opencode-plugin/thalamus/native-tools.mjs"
+old = '''            now() + budget + catalog.relay_margin_ms, now, { maxBytes: NATIVE_REPLY_MAX_BYTES });'''
+new = '''            now() + budget + catalog.relay_margin_ms, now); // NON-VACUITY BREAK: default 1 MiB reply cap'''
+test_file = "opencode-plugin/thalamus/test/native-tools.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/native-tools.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["native calls carry arguments and results sized to a delivered frame, not the 1 MiB default"]
+
+[[control]]
+id = "conformance-provider-joins-chunked-result-bodies"
+guards = "The conformance provider joins a chunked HTTP body from the test server before parsing a scripted tool result, so a result of 32 KiB or more is not answered as a parse error."
+file = "probes/harness-llm-runner-conformance/src/provider.rs"
+old = '''    if !chunked {'''
+new = '''    if true || !chunked { // NON-VACUITY BREAK: chunk framing parsed as JSON'''
+test_file = "probes/harness-llm-runner-conformance/src/provider.rs"
+runner = "command"
+command = ["cargo", "test", "--locked", "--manifest-path", "probes/harness-llm-runner-conformance/Cargo.toml", "--bin", "conformance-provider", "{test}", "--", "--exact"]
+list_command = ["python3", "-c", "import json,subprocess,sys; result=subprocess.run(['cargo','test','--locked','--manifest-path','probes/harness-llm-runner-conformance/Cargo.toml','--bin','conformance-provider',sys.argv[1],'--','--list','--exact'],text=True,stdout=subprocess.PIPE); result.check_returncode(); print(json.dumps([line.removesuffix(': test') for line in result.stdout.splitlines() if line.endswith(': test')]))", "{test}"]
+test_count_pattern = "running {count} test"
+expect_red = ["tests::a_chunked_response_body_is_joined_before_it_is_parsed"]
+timeout_s = 600
+build_timeout_s = 1800

@@ -1,6 +1,7 @@
 //! Provider-only, immutable transcript reads for Claude Code's gateway sessions.
 
 mod codec;
+pub(crate) mod media;
 mod store;
 mod wire;
 
@@ -166,6 +167,12 @@ pub(crate) struct RunnerRead {
     replay_reads: std::sync::Mutex<std::collections::HashMap<String, (u64, Option<u64>)>>,
     #[cfg(test)]
     loaded: std::sync::atomic::AtomicUsize,
+    /// Provenance bytes a read loaded, for the cost tests.
+    #[cfg(test)]
+    provenance_bytes: std::sync::atomic::AtomicUsize,
+    /// Descriptor records computed at read time, for messages admitted without one.
+    #[cfg(test)]
+    backfills: std::sync::atomic::AtomicUsize,
 }
 
 impl RunnerRead {
@@ -185,6 +192,7 @@ impl RunnerRead {
             .map_err(|e| e.to_string())?;
         let tags =
             TagLedger::from_shared(Arc::clone(&store), high_water).map_err(|e| e.to_string())?;
+        media::enable(&store)?;
         Ok(Self {
             reminders: crate::reminders::Reminders::open(store.clone())?,
             store,
@@ -193,6 +201,10 @@ impl RunnerRead {
             replay_reads: Default::default(),
             #[cfg(test)]
             loaded: Default::default(),
+            #[cfg(test)]
+            provenance_bytes: Default::default(),
+            #[cfg(test)]
+            backfills: Default::default(),
         })
     }
 
@@ -241,6 +253,7 @@ impl RunnerRead {
                         "max_bytes",
                         "include_originals",
                         "view",
+                        "media",
                     ],
                 )?;
                 self.read(binding, &request)
@@ -278,7 +291,7 @@ impl RunnerRead {
                 )?)
             }
             ops::SESSION_RESOLVE => {
-                let request: tags::ResolveRequest = decode(params, &["tag", "range"])?;
+                let request: tags::ResolveRequest = decode(params, &["tag", "range", "media"])?;
                 encode(&self.resolve(binding, request)?)
             }
             _ => Err(Refusal::invalid("method")),
@@ -323,15 +336,65 @@ impl RunnerRead {
             .ok_or_else(|| Refusal::new(errors::UNKNOWN_TAG))?;
         let content =
             tags::slice(&resolved.text, request.range.as_ref()).map_err(Refusal::invalid)?;
+        let part = resolved.row.part;
         let mut reply = tags::ResolveReply::new(
             request.tag,
             source,
             resolved.row.mid,
-            resolved.row.part.to_string(),
+            part.to_string(),
             content,
         );
         reply.range = request.range;
+        if request.media == Some(read::MediaMode::Descriptors) {
+            self.describe_resolved(&mut reply, &resolved.row.kind, source, part, binding)?;
+        }
         Ok(reply)
+    }
+}
+
+impl RunnerRead {
+    /// A descriptors-mode resolve answer. A non-text part's stored content is its block's
+    /// native JSON, so the whole part is answered as a descriptors read describes it: a
+    /// `media_ref` for an image, a `tool_result` with its payloads described in place.
+    /// Text, and any content a range was applied to, is the exposed string, or a
+    /// `text_ref` with the part's key when it is over the inline threshold.
+    fn describe_resolved(
+        &self,
+        reply: &mut tags::ResolveReply,
+        kind: &thalamus_runner_core::PartKind,
+        ordinal: u64,
+        part: u32,
+        binding: &Binding,
+    ) -> Result<(), Refusal> {
+        use thalamus_runner_core::media::{Reference, PART_INLINE_MAX};
+        if kind.as_str() != thalamus_runner_core::PartKind::TEXT && reply.range.is_none() {
+            let snapshot = self
+                .snapshot(binding)?
+                .ok_or_else(|| Refusal::new(errors::UNKNOWN_TAG))?;
+            let described = self.described(&snapshot.lineage, ordinal)?;
+            let pointer = media::part_pointer(&described.base, part);
+            let mut sized = reply.clone();
+            sized.content = Value::Null;
+            let envelope = encode(&sized)?.len() - "null".len();
+            reply.content = described.serve_part(&pointer, envelope).map_err(|_| {
+                let mut refusal = Refusal::new(errors::REPLY_TOO_LARGE);
+                refusal.detail = Some(json!({
+                    "limit": thalamus_runner_core::media::DESCRIPTOR_MESSAGE_MAX,
+                    "subject": {"kind": "message", "session": binding.identity.session, "ordinal": ordinal},
+                }));
+                refusal
+            })?;
+            return Ok(());
+        }
+        let reference = reply
+            .content
+            .as_str()
+            .filter(|text| text.len() > PART_INLINE_MAX)
+            .map(|text| Reference::text(Some(reply.part.clone()), text));
+        if let Some(reference) = reference {
+            reply.content = serde_json::to_value(reference).map_err(Refusal::unavailable)?;
+        }
+        Ok(())
     }
 }
 
@@ -387,6 +450,8 @@ fn decode<T: for<'de> Deserialize<'de>>(value: &Value, known: &[&str]) -> Result
             "view" => serde_json::from_value::<Option<read::ReadView>>(member.clone()).is_ok(),
             "tag" => member.is_string(),
             "range" => serde_json::from_value::<Option<tags::CharRange>>(member.clone()).is_ok(),
+            // Only `inline` and `descriptors`; null and every other value name `media`.
+            "media" => serde_json::from_value::<read::MediaMode>(member.clone()).is_ok(),
             _ => false,
         };
         if !valid {

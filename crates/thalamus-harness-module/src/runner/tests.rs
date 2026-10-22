@@ -1610,3 +1610,6 @@ mod compaction_cost;
 
 #[path = "tests_compaction_counters.rs"]
 mod compaction_counters;
+
+#[path = "tests_media.rs"]
+mod media_reads;

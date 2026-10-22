@@ -289,6 +289,7 @@ Every refusal is an ERROR body `{code, message, detail?}` and writes nothing.
 | `invalid_params` | A plan on a route with no scope stamp | `field: "plan", problem: "scope_required"` |
 | `invalid_params` | A bind `harness` other than `opencode` at admission | `field: "harness"` |
 | `invalid_params` | `session.read` with `view: "model"` (no `model_view` group) | `field: "view"` |
+| `invalid_params` | `session.read` or `session.resolve` with a `media` other than `inline` or `descriptors`, or `view: "model"` with `media: "descriptors"` | `field: "media"` |
 | `send_id_reuse` | A `send_id` reused with another payload or delivery mode, or a `session.adopt` `send_id` reused with another plan | `field` |
 | `send_retracted` | A re-send of a retracted send | — |
 | `scope_owner_mismatch` | An owner-only op from anyone but an owner, or an admission or adoption from an unattested caller | `owner` |
@@ -326,6 +327,38 @@ defers origins and attestation.
 
 A page also carries `lineage_id`, `next_from_ordinal` when more rows follow, and
 `head`, the last durable stream event.
+
+### Descriptor reads (`media`)
+
+`session.read` and `session.resolve` accept `media: "inline"` (the default, served
+exactly as above) and `media: "descriptors"`; any other value is refused
+`invalid_params {field: "media"}`, and `view: "model"` with descriptors is refused
+naming `media` before any read work. A descriptors entry adds `digest` and
+`part_digests` (one row per part, keyed by index), the content digests of the inline
+row and parts, and replaces large payloads in place with the contract's references:
+
+- a `file` part with a `data:` URL becomes a top-level `media_ref` with its part key;
+- a tool part's `state.input` is an `args_ref` named for the tool, and each data-URL
+  entry in `state.attachments` a nested `media_ref`;
+- a `reasoning` part's `text` is a `reasoning_ref`; its provider `metadata` stays;
+- every other string is text, and becomes a nested `text_ref` when it is over 256 KiB
+  or the 3 MiB per-message budget's largest-first fallback picks it. That includes a
+  tool's `state.output` and every string under `state.metadata`, at any depth.
+  OpenCode 1 keeps a tool's text as the single `state.output` string, so a tool result
+  with several payloads (a tool's MCP `structuredContent`, for example from the AFT
+  code-tools module, which the plugin stores as `state.metadata.aft`) has each large string described separately.
+  Identity and pairing members (`id`, `callID`, `tool`, `type`, `status`, `mime`,
+  `url`, signatures and the like) are never described.
+
+Everything a descriptors read serves is computed once, when the entry is stored, and
+kept in `harness_runner_entry_media` (namespace version 7): the digests, the row with
+media and over-threshold payloads already replaced, and, for a row near the budget, the
+smaller payloads' references for the fallback. A descriptors page reads those records
+and the entries' envelope columns, never an entry's body; an entry stored before
+version 7 gets its record computed from its body the first time it is read this way.
+The records are erased with the session's other content. `session.resolve` with
+descriptors answers the tagged text, or a `text_ref` carrying the part key when it is
+over 256 KiB, with any `range` applied first.
 
 ## Tags
 

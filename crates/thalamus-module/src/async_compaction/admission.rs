@@ -49,6 +49,15 @@ pub fn admit(
                     )
                     .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
             }
+            // A descriptors read serves this record and never decodes the message again.
+            if new {
+                crate::runner_read::media::admit(
+                    conn,
+                    &actor.lineage_id(),
+                    source.ordinal,
+                    &source.provenance,
+                );
+            }
             Ok(())
         })
         .map_err(|e| Error(e.to_string()))

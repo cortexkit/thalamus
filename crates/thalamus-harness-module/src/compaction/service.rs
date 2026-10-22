@@ -37,7 +37,7 @@ use thalamus_runner_core::compaction::{
     rides::{Action, Clock as RideClock, Machine, RideCall, Waiting},
     Boundary, Edit, Engine, NoticeInput, Plan, SignedPolicy, SourceStep,
 };
-use thalamus_runner_core::{NewPart, TagLedger};
+use thalamus_runner_core::{NewPart, PartKind, TagLedger};
 
 pub const NAMESPACE: &str = "harness_compaction";
 pub const MIGRATION_VERSION: u32 = 1;
@@ -775,24 +775,41 @@ impl Compaction {
         lineage: &str,
         message: &Value,
     ) -> Result<Vec<cortexkit_role_llm_runner::tags::PartTag>, crate::Error> {
-        use cortexkit_role_llm_runner::tags::PartTag;
         let mid = message["info"]["id"].as_str().ok_or("message_id_missing")?;
+        let parts = message["parts"].as_array().ok_or("message_parts_missing")?;
+        self.stored_part_tags(
+            session_ref,
+            lineage,
+            mid,
+            parts.iter().map(|part| {
+                opencode::taggable(part)
+                    .map(|(kind, _)| (kind, super::contract::digest::content_digest(part)))
+            }),
+        )
+    }
+
+    /// [`Self::part_tags`] from each part's tag kind and content digest, as an entry's
+    /// descriptor record stores them, for a read that does not load the message body.
+    /// `parts` yields one item per part in order: `None` for a part that carries no tag.
+    pub fn stored_part_tags(
+        &self,
+        session_ref: &str,
+        lineage: &str,
+        mid: &str,
+        parts: impl Iterator<Item = Option<(PartKind, String)>>,
+    ) -> Result<Vec<cortexkit_role_llm_runner::tags::PartTag>, crate::Error> {
+        use cortexkit_role_llm_runner::tags::PartTag;
         let rows = self.ledger.lineage_rows(session_ref, lineage, mid)?;
-        message["parts"]
-            .as_array()
-            .ok_or("message_parts_missing")?
-            .iter()
+        parts
             .enumerate()
             .map(|(index, part)| {
-                let Some((kind, _)) = opencode::taggable(part) else {
+                let Some((kind, digest)) = part else {
                     return Ok(PartTag::untagged(index.to_string()));
                 };
                 let row = rows
                     .iter()
                     .find(|row| {
-                        row.part as usize == index
-                            && row.kind == kind
-                            && row.digest == super::contract::digest::content_digest(part)
+                        row.part as usize == index && row.kind == kind && row.digest == digest
                     })
                     .ok_or("tag_assignments_not_ready")?;
                 Ok(PartTag::tagged(index.to_string(), row.tag.to_string()))

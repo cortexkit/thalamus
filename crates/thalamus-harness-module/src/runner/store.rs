@@ -26,6 +26,7 @@ mod retention;
 pub(crate) mod compaction_facts;
 #[allow(dead_code)]
 pub(crate) mod entries;
+pub(crate) mod media;
 pub(crate) mod projections;
 pub(crate) mod transcript;
 

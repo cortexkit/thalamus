@@ -19,13 +19,50 @@ async fn post(
     stream.write_all(&body).await?;
     let mut response = Vec::new();
     stream.read_to_end(&mut response).await?;
+    let (ok, body) = http_body(&response)?;
+    Ok((ok, serde_json::from_slice(&body)?))
+}
+
+/// Whether an HTTP/1.1 response is a 200, and its body. The test process's server
+/// (tiny_http) sends a body of 32 KiB or more with chunked transfer encoding, so a
+/// large scripted tool result arrives in chunks that must be joined before parsing.
+fn http_body(response: &[u8]) -> Result<(bool, Vec<u8>), Box<dyn std::error::Error + Send + Sync>> {
     let boundary = response
         .windows(4)
         .position(|p| p == b"\r\n\r\n")
         .ok_or("missing HTTP headers")?;
     let ok = response.starts_with(b"HTTP/1.1 200") || response.starts_with(b"HTTP/1.0 200");
-    Ok((ok, serde_json::from_slice(&response[boundary + 4..])?))
+    let headers = String::from_utf8_lossy(&response[..boundary]).to_ascii_lowercase();
+    let chunked = headers
+        .lines()
+        .any(|line| line.starts_with("transfer-encoding:") && line.contains("chunked"));
+    let mut rest = &response[boundary + 4..];
+    if !chunked {
+        return Ok((ok, rest.to_vec()));
+    }
+    let mut body = Vec::new();
+    loop {
+        let end = rest
+            .windows(2)
+            .position(|p| p == b"\r\n")
+            .ok_or("truncated chunk size")?;
+        let line = std::str::from_utf8(&rest[..end])?;
+        let size = usize::from_str_radix(line.split(';').next().unwrap_or("").trim(), 16)?;
+        rest = &rest[end + 2..];
+        if size == 0 {
+            return Ok((ok, body));
+        }
+        if rest.len() < size + 2 || &rest[size..size + 2] != b"\r\n" {
+            return Err("truncated chunk".into());
+        }
+        body.extend_from_slice(&rest[..size]);
+        rest = &rest[size + 2..];
+    }
 }
+
+/// The member of a scripted tool result that carries a complete MCP tool result for
+/// the provider to answer with verbatim. Shared with the test rig's media fixtures.
+pub const MCP_RESULT: &str = "conformance_mcp_result";
 
 async fn tool(arguments: Value) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
     Ok(post("/tool", &arguments).await?.1)
@@ -243,6 +280,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 catalog
             } else if body["name"] == "conformance_echo" {
                 match tool(body["arguments"].clone()).await {
+                    // A scripted result that is itself a tool result (an image, or a
+                    // structured result) goes out exactly as scripted, so the host stores
+                    // it in its own result slots rather than as echoed text.
+                    Ok(result) if result.get(MCP_RESULT).is_some() => result[MCP_RESULT].clone(),
                     Ok(result) => {
                         json!({"content":[{"type":"text","text":result.to_string()}],"isError":false})
                     }
@@ -271,4 +312,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::http_body;
+
+    #[test]
+    fn a_chunked_response_body_is_joined_before_it_is_parsed() {
+        let response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n5\r\n{\"a\":\r\n3\r\n42}\r\n0\r\n\r\n";
+        let (ok, body) = http_body(response).unwrap();
+        assert!(ok);
+        assert_eq!(body, br#"{"a":42}"#);
+    }
+
+    #[test]
+    fn a_plain_response_body_is_returned_as_sent_and_a_cut_chunk_is_an_error() {
+        let (ok, body) =
+            http_body(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 2\r\n\r\n{}").unwrap();
+        assert!(!ok);
+        assert_eq!(body, b"{}");
+        assert!(
+            http_body(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\na\r\n{}").is_err()
+        );
+    }
 }

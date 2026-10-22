@@ -134,6 +134,102 @@ async fn send_reminder(connection: PathBuf, root: PathBuf) {
     )
     .await;
     std::fs::write(root.join("reminder-read.json"), page.to_string()).unwrap();
+    let checked = check_descriptor_read(&connection, &root, &page).await;
+    std::fs::write(
+        root.join("reminder-read-descriptors.json"),
+        checked.to_string(),
+    )
+    .unwrap();
+}
+
+/// Read the same history with `media: "descriptors"` through the real daemon, as Magic
+/// Context reads it, and report every way it departs from the contract against the
+/// inline page: each message's `digest` and `part_digests` must be the content digests
+/// of the inline message and its top-level parts, keyed by position, and an unknown
+/// `media` must be refused. `{checked, problems}`; no problems is a pass.
+async fn check_descriptor_read(
+    connection: &std::path::Path,
+    root: &std::path::Path,
+    inline: &Value,
+) -> Value {
+    use cortexkit_role_llm_runner::{content_digest::content_digest, read::ReadMessage};
+    let mut problems = Vec::new();
+    let mut described = Vec::new();
+    let mut from = 0;
+    loop {
+        let page = runner_call(
+            connection,
+            root,
+            "session.read",
+            json!({"from_ordinal":from,"limit":1000,"media":"descriptors"}),
+        )
+        .await;
+        if page.get("error").is_some() {
+            problems.push(format!("descriptors read failed: {page}"));
+            break;
+        }
+        described.extend(page["messages"].as_array().cloned().unwrap_or_default());
+        match page["next_from_ordinal"].as_u64() {
+            Some(next) if next > from => from = next,
+            _ => break,
+        }
+    }
+    let inline: Vec<Value> = inline["messages"].as_array().cloned().unwrap_or_default();
+    if inline.len() != described.len() {
+        problems.push(format!(
+            "descriptors read {} messages, inline {}",
+            described.len(),
+            inline.len()
+        ));
+    }
+    for (old, new) in inline.iter().zip(&described) {
+        let ordinal = &old["ordinal"];
+        if old.get("digest").is_some() || old.get("part_digests").is_some() {
+            problems.push(format!("inline message {ordinal} carries digests"));
+        }
+        if old["mid"] != new["mid"] {
+            problems.push(format!("message {ordinal} changed mid"));
+        }
+        let message = &old["message"];
+        if new["digest"] != json!(content_digest(message)) {
+            problems.push(format!(
+                "message {ordinal} digest is not the inline content digest"
+            ));
+        }
+        let parts: Vec<(String, &Value)> = match &message["content"] {
+            Value::Array(blocks) => blocks
+                .iter()
+                .enumerate()
+                .map(|(i, b)| (i.to_string(), b))
+                .collect(),
+            content => vec![("0".into(), content)],
+        };
+        let expected: Vec<Value> = parts
+            .iter()
+            .map(|(part, value)| json!({"part": part, "digest": content_digest(value)}))
+            .collect();
+        if new["part_digests"] != json!(expected) {
+            problems.push(format!(
+                "message {ordinal} part digests are not the inline parts'"
+            ));
+        }
+        let keys: Vec<String> = parts.into_iter().map(|(key, _)| key).collect();
+        match serde_json::from_value::<ReadMessage>(new.clone()) {
+            Ok(decoded) => {
+                if let Err(error) = decoded.check_descriptors(&keys) {
+                    problems.push(format!("message {ordinal}: {error}"));
+                }
+            }
+            Err(error) => problems.push(format!("message {ordinal} does not decode: {error}")),
+        }
+    }
+    // The client reports a refusal as an error string; the unit tests check that it
+    // names `media`. Here it must be refused rather than served.
+    let refused = runner_call(connection, root, "session.read", json!({"media":"bogus"})).await;
+    if refused.get("error").is_none() {
+        problems.push(format!("an unknown media was served: {refused}"));
+    }
+    json!({"checked": described.len(), "problems": problems, "unknown_media": refused})
 }
 
 async fn runner_call(

@@ -1842,6 +1842,7 @@ dependencies = [
 name = "thalamus-runner-core"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "cortexkit-role-compaction-provider",
  "cortexkit-role-llm-runner",
  "cortexkit-store",

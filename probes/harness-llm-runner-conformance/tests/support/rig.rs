@@ -19,6 +19,26 @@ use std::{
     time::Duration,
 };
 
+/// The member of a scripted tool result that the conformance provider
+/// (`src/provider.rs`, `MCP_RESULT`) answers verbatim as the MCP tool result.
+const MCP_RESULT: &str = "conformance_mcp_result";
+
+/// A scripted result the provider answers as an MCP tool result holding one PNG image.
+fn image_result(bytes: &[u8]) -> Value {
+    let data = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes);
+    json!({
+        (MCP_RESULT): {"content":[{"type":"image","mimeType":"image/png","data":data}],"isError":false}
+    })
+}
+
+/// A scripted result the provider answers as an MCP tool result with no text blocks and
+/// `texts` as its `structuredContent`.
+fn structured_result(texts: &[String]) -> Value {
+    json!({
+        (MCP_RESULT): {"content":[],"structuredContent":texts,"isError":false}
+    })
+}
+
 /// The supervised modules that authenticate management routes: the session owner, a
 /// stranger the runner must refuse, and the module a plan names as a sender.
 const SCOPE_OWNERS: [&str; 3] = [
@@ -661,6 +681,30 @@ impl LlmRunnerSubject for Subject {
     fn tool_provider_module(&self) -> String {
         "conformance-tools".into()
     }
+    /// OpenCode 1 keeps a tool's images in the tool part's `state.attachments`, so the
+    /// image is nested in its tool result whether or not the case asks for nesting. It
+    /// reaches OpenCode the real way: the provider answers an MCP image block, and the
+    /// Thalamus plugin stores it as a data-URL attachment.
+    fn media_tool_result(&self, bytes: &[u8], _nested: bool, _scenario: &str) -> Option<Value> {
+        Some(image_result(bytes))
+    }
+    /// OpenCode 1 stores a tool's text as one `state.output` string, so separate text
+    /// payloads ride as an MCP `structuredContent`, which the Thalamus plugin stores under
+    /// `state.metadata`; the runner describes each string there separately.
+    fn multipart_tool_result(&self, texts: &[String]) -> Option<Value> {
+        Some(structured_result(texts))
+    }
+    /// The runner keys a message's parts by position in `parts`, as its tags and
+    /// digest rows name them, not by OpenCode's part ids.
+    fn read_parts(&self, message: &Value) -> Vec<(String, Value)> {
+        message["parts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .map(|(index, part)| (index.to_string(), part.clone()))
+            .collect()
+    }
     async fn install_script(&self, session: &str, script: Script) -> Result<(), HarnessError> {
         model::install(&self.model.shared, session, script);
         Ok(())
@@ -762,6 +806,19 @@ fn advertised(groups: &[&str]) -> BTreeSet<Capability> {
         .copied()
         .filter(|capability| capability.group().is_some_and(|g| groups.contains(&g)))
         .collect()
+}
+
+#[test]
+fn media_fixtures_are_mcp_results_the_provider_answers_verbatim() {
+    let image = image_result(&[1, 2, 3]);
+    assert_eq!(
+        image[MCP_RESULT]["content"][0],
+        json!({"type":"image","mimeType":"image/png","data":"AQID"})
+    );
+    let texts = vec!["a".to_owned(), "b".to_owned()];
+    let multi = structured_result(&texts);
+    assert_eq!(multi[MCP_RESULT]["structuredContent"], json!(["a", "b"]));
+    assert_eq!(multi[MCP_RESULT]["content"], json!([]));
 }
 
 #[test]

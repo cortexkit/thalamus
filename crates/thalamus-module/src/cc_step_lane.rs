@@ -284,6 +284,11 @@ impl StepLane {
                 thalamus_runner_core::compaction::store::NAMESPACE,
                 thalamus_runner_core::compaction::store::MIGRATIONS,
             ),
+            // Admission writes each message's descriptor record.
+            (
+                crate::runner_read::media::NAMESPACE,
+                crate::runner_read::media::MIGRATIONS,
+            ),
         ] {
             if shared
                 .migrate(namespace, migrations)

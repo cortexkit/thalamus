@@ -130,6 +130,8 @@ fn full_page(f: &Fixture, mode: ReadMode<'_>, limit: usize, cap: usize) -> Resul
             }),
             tags,
             message: &row.raw,
+            digest: None,
+            part_digests: None,
         })
         .unwrap()
     };
@@ -374,7 +376,14 @@ fn full_result(f: &Fixture, run_id: &str) -> Value {
 }
 
 fn page(f: &Fixture, mode: ReadMode<'_>, limit: usize, cap: usize) -> Result<String, Refusal> {
-    f.runner.page(&key(), &current(f), mode, limit, cap)
+    f.runner.page(
+        &key(),
+        &current(f),
+        mode,
+        limit,
+        cap,
+        cortexkit_role_llm_runner::read::MediaMode::Inline,
+    )
 }
 
 fn status(f: &Fixture, run_id: &str) -> Value {

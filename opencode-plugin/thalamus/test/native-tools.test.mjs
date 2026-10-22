@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createBridge } from "../bridge.mjs";
-import { fakeModule, envFor, history } from "./helpers.mjs";
+import { fakeModule, envFor, history, json } from "./helpers.mjs";
 
 const tools = [{ module_id: "aft", name: "bash", description: "Owner's exact bash description", input_schema: {
   type: "object", properties: { command: { type: "string", description: "command bytes" }, wait: { type: "boolean" } },
@@ -108,4 +108,41 @@ test("native first-party images and sidecars reach OpenCode result slots", async
     output: "image preview", attachments: [{ type: "file", mime: "image/png", url: "data:image/png;base64,aW1hZ2U=" }],
     metadata: { aft: { success: true, image: "fixture" } },
   });
+});
+
+test("native calls carry arguments and results sized to a delivered frame, not the 1 MiB default", async (t) => {
+  const big = "p".repeat(2_200_000);
+  const { module, bridge } = await fixture(t, () => ({ result: { outcome: "completed", result: { content: [{ type: "text", text: "r".repeat(3_000_000) }] } } }));
+  const result = await bridge.hooks.tool.read.execute({ filePath: big }, { sessionID: "ses_host", callID: "call_large" });
+  assert.equal(result.length, 3_000_000);
+  const calls = module.requests.filter((r) => r.path.endsWith("/execute"));
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].body.args.filePath.length, 2_200_000);
+});
+
+test("a native call over the frame-sized cap is a readable tool error and never reaches the module", async (t) => {
+  const { module, bridge } = await fixture(t, () => ({ result: { outcome: "completed", result: "ran" } }));
+  await assert.rejects(
+    bridge.hooks.tool.read.execute({ filePath: "p".repeat(4_200_000) }, { sessionID: "ses_host", callID: "call_over" }),
+    (error) => error.code === "arguments_too_large" && /a native tool call carries at most 4128768 bytes/.test(error.message),
+  );
+  assert.equal(module.requests.filter((r) => r.path.endsWith("/execute")).length, 0, "an over-cap call reached the module");
+});
+
+test("a module refusing a call's size fails the tool rather than returning a result", async (t) => {
+  const module = await fakeModule(async (request, response) => {
+    if (request.url.endsWith("/catalog")) return { catalog: { tools, fallback_ms: 120_000, relay_margin_ms: 10 } };
+    if (request.url.endsWith("/execute")) {
+      json(response, { error: "body_limit" }, 413);
+      return null;
+    }
+    return {};
+  });
+  t.after(() => module.close());
+  const bridge = createBridge({ env: { ...envFor(module.url), THALAMUS_NATIVE_TOOLS: "true" }, report() {} });
+  await bridge.initializeNativeTools();
+  await assert.rejects(
+    bridge.hooks.tool.read.execute({ filePath: "x" }, { sessionID: "ses_host", callID: "call_refused" }),
+    (error) => error.code === "http_status",
+  );
 });

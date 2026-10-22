@@ -65,6 +65,26 @@ provider boundary, and held calls wait for explicit release. Scripts, counters
 and request observations live in the test process, outside every runner state
 root. An exhausted or unknown script is an HTTP error, not a fallback answer.
 
+The kit's media fixtures (`media_tool_result`, `multipart_tool_result`) are scripted
+results wrapped in `conformance_mcp_result`, which the provider answers verbatim as
+the MCP tool result instead of echoing it as text. They reach OpenCode the real way,
+through the Thalamus plugin's `renderResult`: an MCP image block becomes a data-URL
+entry in the tool part's `state.attachments`, and a `structuredContent` with no text
+blocks becomes `state.metadata.aft`, one string per text payload, since OpenCode keeps
+a tool's text as one `state.output` string. The adapter keys `read_parts` by position
+in `parts`, as the runner's tags and digest rows do. The provider fetches each
+scripted result from the test process over HTTP/1.1 and joins a chunked body (the
+test server chunks every body of 32 KiB or more) before parsing it.
+
+Tool calls cross the daemon twice: arguments from the module to the provider, the
+result back. The daemon delivers a provider's reply only if it fits 4,194,304 bytes
+including the 21-byte frame header (a larger one ends the call `frame_too_large`), and
+the harness bridge reads a native tool call of at most that frame less a 64 KiB
+envelope reserve (4,128,768 bytes) from the plugin. A kit fixture whose result or
+arguments exceed those sizes cannot be stored by any runner whose tools cross the
+daemon; kit 0.9.1 sizes `media_descriptors_frame_budget` and
+`media_descriptors_stable_across_pages` to fit.
+
 Before the suite, an independent private-daemon preflight requires two actual
 model requests and exactly one echo invocation; the second request must contain
 the scripted echo result. This proves both external boundaries even when a

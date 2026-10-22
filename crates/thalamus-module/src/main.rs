@@ -379,8 +379,9 @@ fn migration_chain_versions() -> Vec<(String, u32)> {
 }
 
 /// Every migration chain the gateway applies to `store.db` when it starts with its
-/// pipeline installed: the core chains, then the runner-tag, reminder and high-water
-/// chains, then the two the step lane applies for asynchronous compaction.
+/// pipeline installed: the core chains, then the runner-tag, reminder, high-water and
+/// descriptor-record chains, then the two the step lane applies for asynchronous
+/// compaction.
 ///
 /// `--migration-chains` reports exactly this list and a restored copy is migrated with
 /// it. `tests::a_full_start_records_exactly_the_reported_chains` opens a fresh store
@@ -397,6 +398,10 @@ fn migration_chain_sets() -> Vec<(&'static str, &'static [cortexkit_store::Migra
         (
             thalamus_high_water::NAMESPACE,
             thalamus_high_water::MIGRATIONS,
+        ),
+        (
+            runner_read::media::NAMESPACE,
+            runner_read::media::MIGRATIONS,
         ),
         (async_compaction::NAMESPACE, async_compaction::MIGRATIONS),
         (
@@ -3448,10 +3453,12 @@ mod tests {
         let printed: serde_json::Value = serde_json::from_str(&migration_chains_json()).unwrap();
         let object = printed.as_object().expect("a JSON object");
         let expected = thalamus_core::migration_chains();
-        // The core chains, the three the gateway adds at boot, and the two the step lane
-        // applies for asynchronous compaction.
-        assert_eq!(object.len(), expected.len() + 5);
+        // The core chains, the three the gateway adds at boot, the descriptor-record chain
+        // its runner reads and step lane both apply, and the two the step lane applies for
+        // asynchronous compaction.
+        assert_eq!(object.len(), expected.len() + 6);
         assert_eq!(object[reminders::NAMESPACE], 1);
+        assert_eq!(object[runner_read::media::NAMESPACE], 1);
         for (namespace, migrations) in [
             (async_compaction::NAMESPACE, async_compaction::MIGRATIONS),
             (

@@ -392,7 +392,10 @@ model-facing request; the attested fixture also reads the gateway's runner histo
 
 `report.json` separately reports exact equality at the plugin handoff, native
 request and `session.read`, plus the text block's message/block indices and whether
-it shares a user message with tool results. Model-facing observations include the
+it shares a user message with tool results. `descriptorsRead` is the fixture's
+`media: "descriptors"` read of the same history through the daemon: every message's
+`digest` and `part_digests` checked against the inline page's content digests, and an
+unknown `media` refused; the probe passes only with no problems listed. Model-facing observations include the
 **actual text**, base64 UTF-8 and assigned tag number: the gateway tags user text
 before forwarding it to the model, so model-facing equality is reported, not assumed.
 The private output directory retains native/model request captures, history and

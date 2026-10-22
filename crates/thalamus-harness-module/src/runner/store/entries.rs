@@ -120,12 +120,15 @@ pub(crate) struct Visits {
     pub vm_steps: i32,
     /// Run-summary rows written.
     pub projection_writes: usize,
+    /// Descriptor records read, and their stored bytes.
+    pub media_rows: usize,
+    pub media_bytes: usize,
 }
 #[cfg(test)]
 thread_local! {
     static VISITS: std::cell::Cell<Visits> = const { std::cell::Cell::new(Visits {
         body_rows: 0, body_bytes: 0, written_rows: 0, written_bytes: 0,
-        rebuild_rows: 0, vm_steps: 0, projection_writes: 0,
+        rebuild_rows: 0, vm_steps: 0, projection_writes: 0, media_rows: 0, media_bytes: 0,
     }) };
     /// Ordinals of the entry bodies read, in read order, so a test can name the entries
     /// an operation visited outside the range it served.
@@ -147,6 +150,17 @@ pub(super) fn visit(f: impl FnOnce(&mut Visits)) {
         f(&mut value);
         cell.set(value);
     });
+}
+
+/// Count one descriptor record of `bytes` stored bytes read, for the cost tests.
+pub(super) fn visit_media(bytes: usize) {
+    #[cfg(test)]
+    visit(|v| {
+        v.media_rows += 1;
+        v.media_bytes += bytes;
+    });
+    #[cfg(not(test))]
+    let _ = bytes;
 }
 
 pub(super) fn extract(row: &Row<'_>) -> rusqlite::Result<Entry> {
@@ -281,6 +295,7 @@ impl Tx<'_> {
                 v.written_rows += 1;
                 v.written_bytes += input.raw.len();
             });
+            self.describe_entry(lineage, ordinal, input.raw);
             host_count += u64::from(input.origin == "host");
             if input.role == "assistant" {
                 assistant = Some(ordinal);
@@ -312,6 +327,25 @@ impl Tx<'_> {
             ],
         )?;
         Ok(count)
+    }
+
+    /// Compute and store an entry's descriptor record from its full bytes, the one
+    /// time they are decoded and hashed for descriptor reads. A record that cannot be
+    /// computed is logged and left out rather than refusing the entry: a descriptors
+    /// read computes a missing record from the stored body once, the same way.
+    pub(crate) fn describe_entry(&self, lineage: &str, ordinal: u64, raw: &str) {
+        let described = serde_json::from_str::<serde_json::Value>(raw)
+            .map_err(|e| e.to_string())
+            .and_then(|message| crate::runner::media::describe(&message));
+        let outcome = match described {
+            Ok((described, parts)) => self
+                .put_entry_media(lineage, ordinal, &described, &parts)
+                .map_err(|e| e.to_string()),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = outcome {
+            tracing::warn!(target: "runner", reason = "entry_descriptors_unrecorded", ordinal, %error, "descriptor record not stored with the entry");
+        }
     }
 
     pub(crate) fn entry_ordinal(&self, lineage: &str, mid: &str) -> rusqlite::Result<Option<u64>> {

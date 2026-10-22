@@ -305,6 +305,24 @@ async fn harness_delete_erases_module_and_native_conversation_copies() {
     h.read().await;
     let tag = tag(&h);
     let (journal, native) = mirror(&h);
+    let descriptor_records = || {
+        h.f.store
+            .with_conn(|c| {
+                let mut query =
+                    c.prepare("SELECT base FROM harness_runner_entry_media WHERE session_ref=?1")?;
+                let rows = query
+                    .query_map([h.session_ref()], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<String>>>();
+                rows
+            })
+            .unwrap()
+    };
+    assert!(
+        descriptor_records()
+            .iter()
+            .any(|base| base.contains("hello there")),
+        "the fixture stores no descriptor records"
+    );
     assert_eq!(
         h.f.call(&owner(), "harness.delete", json!({}))
             .await
@@ -323,6 +341,11 @@ async fn harness_delete_erases_module_and_native_conversation_copies() {
         .unwrap()
         .contains("memory head"));
     assert_tag_erased(&h, tag);
+    assert_eq!(
+        descriptor_records(),
+        Vec::<String>::new(),
+        "explicit deletion retained descriptor records"
+    );
     assert!(journal.history(&native).unwrap().is_empty());
     assert!(h.f.host.session(|s| s.rows.is_empty()));
     assert_landing_and_setup_erased(true).await;
