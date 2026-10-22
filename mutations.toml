@@ -16024,3 +16024,19 @@ select = "expected"
 expect_red = ["compaction::opencode::tag_vectors::opencode_tag_vector_digest"]
 timeout_s = 600
 build_timeout_s = 1800
+
+# OpenCode notice usage controls
+[[control]]
+id = "opencode-notice-usage-requires-every-count"
+guards = "A notice reports the newest assistant response only when OpenCode stored every token count."
+file = "crates/thalamus-harness-module/src/compaction/opencode.rs"
+old = 'let input = tokens["input"].as_u64()?;'
+new = 'let input = tokens["input"].as_u64().unwrap_or(0); // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-module/src/runner/tests_compaction.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::compaction_tests::usage_with_a_missing_count_is_unreported"]
+timeout_s = 600
+build_timeout_s = 1800

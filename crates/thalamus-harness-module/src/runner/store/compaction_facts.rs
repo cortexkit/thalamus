@@ -227,12 +227,25 @@ impl Tx<'_> {
         };
         let model = own_at(folded.model_user)?.and_then(|(_, own)| own.model);
         let reading = own_at(folded.reading)?;
+        // Input estimates ignore responses with missing or zero input-side counts, but a notice
+        // must still use the newest assistant response rather than an older measured one.
+        let newest_assistant = self
+            .tx
+            .query_row(
+                "SELECT ordinal FROM harness_runner_entry
+                 WHERE session_ref=?1 AND lineage=?2 AND role='assistant' AND ordinal < ?3
+                 ORDER BY ordinal DESC LIMIT 1",
+                params![self.session_ref, lineage, count],
+                |row| row.get::<_, u64>(0),
+            )
+            .optional()?;
+        let usage = own_at(newest_assistant)?.and_then(|(_, own)| own.usage);
         let overflow = own_at(folded.overflow)?
             .and_then(|(ordinal, own)| own.overflow.map(|overflow| (ordinal, overflow)));
         Ok(StoredFacts {
             facts: LineageFacts {
                 model,
-                usage: reading.as_ref().and_then(|(_, own)| own.usage),
+                usage,
                 reading: reading
                     .and_then(|(ordinal, own)| own.reading.map(|tokens| (ordinal, tokens))),
                 overflow,

@@ -482,7 +482,7 @@ pub struct MessageFacts {
     /// The whole request this assistant message measured ([`measured_input`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reading: Option<u64>,
-    /// With a reading, its four counts when all four are recorded ([`last_usage`]).
+    /// Its four usage counts when all four are present and not all zero ([`last_usage`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<(u64, u64, u64, u64)>,
     /// A provider's context-overflow refusal ([`overflow`]).
@@ -515,7 +515,7 @@ pub fn message_facts(message: &Value) -> MessageFacts {
         marker_user: message["info"]["role"] == "user" && message["info"]["model"].is_object(),
         path: message["info"]["path"].is_object(),
         reading,
-        usage: reading.and_then(|_| last_usage(&one)),
+        usage: last_usage(&one),
         overflow: overflow(message),
         prompt: prompt(message),
         assistant: assistant_facts(message),
@@ -552,22 +552,20 @@ fn request_tokens(message: &Value) -> Option<u64> {
     (total > 0).then_some(total)
 }
 
-/// The newest finished assistant's measured usage, as `(input, cache_read,
-/// cache_write, output)`, from the newest message that holds a reading (see
-/// [`request_tokens`]). `None` unless that message records all four counts: a missing
-/// count is not a measured zero.
+/// The newest finished assistant's stored usage, as `(input, cache_read,
+/// cache_write, output)`. `None` unless that response records all four counts and at
+/// least one is non-zero; an incomplete or empty response never borrows an older reading.
 pub fn last_usage(entries: &[(u64, Value)]) -> Option<(u64, u64, u64, u64)> {
     let (_, message) = entries
         .iter()
         .rev()
-        .find(|(_, message)| request_tokens(message).is_some())?;
+        .find(|(_, message)| message["info"]["role"] == "assistant")?;
     let tokens = &message["info"]["tokens"];
-    Some((
-        tokens["input"].as_u64()?,
-        tokens["cache"]["read"].as_u64()?,
-        tokens["cache"]["write"].as_u64()?,
-        tokens["output"].as_u64()?,
-    ))
+    let input = tokens["input"].as_u64()?;
+    let read = tokens["cache"]["read"].as_u64()?;
+    let write = tokens["cache"]["write"].as_u64()?;
+    let output = tokens["output"].as_u64()?;
+    (input != 0 || read != 0 || write != 0 || output != 0).then_some((input, read, write, output))
 }
 
 /// The newest real reading of a whole request at or after ordinal `from`, as

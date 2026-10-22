@@ -749,6 +749,116 @@ async fn a_cache_heavy_reading_counts_cached_tokens_and_a_later_empty_row_change
     assert!(matches!(outcome, StepOutcome::Ceiling(_)), "{outcome:?}");
 }
 
+async fn notice_usage_fixture() -> Hosted {
+    let h = hosted();
+    h.admit().await;
+    h.f.runner
+        .compaction_limits(&h.session_ref(), Some(1_000), None);
+    h.f.call(&owner(), "session.send", send("next", "second"))
+        .await
+        .unwrap();
+    let _ = h.step().await;
+    h
+}
+
+async fn record_notice_usage(h: &Hosted, id: &str, tokens: Value) -> Option<String> {
+    let native = h.f.host.session(|s| s.native.clone());
+    let row = json!({
+        "info": {
+            "id": id,
+            "sessionID": native,
+            "role": "assistant",
+            "finish": "stop",
+            "time": {"created": 9_001, "completed": 9_001},
+            "tokens": tokens
+        },
+        "parts": [{"id": format!("prt_{id}"), "type": "text", "text": "ok"}]
+    });
+    h.f.host.push_raw(&row.to_string());
+    let _ = h.step().await;
+    let notices = h.bus.notices.lock().unwrap();
+    let latest = notices.last().expect("the stored prefix has a notice");
+    latest.to_headers().get("last_usage").cloned()
+}
+
+#[tokio::test(start_paused = true)]
+async fn notice_usage_reports_all_four_stored_counts() {
+    let h = notice_usage_fixture().await;
+    assert_eq!(
+        record_notice_usage(
+            &h,
+            "msg_9101",
+            json!({"input": 10, "cache": {"read": 20, "write": 30}, "output": 40})
+        )
+        .await
+        .as_deref(),
+        Some("10:20:30:40")
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn usage_with_a_missing_count_is_unreported() {
+    let h = notice_usage_fixture().await;
+    assert_eq!(
+        record_notice_usage(
+            &h,
+            "msg_9102",
+            json!({"input": 10, "cache": {"read": 20, "write": 30}, "output": 40})
+        )
+        .await
+        .as_deref(),
+        Some("10:20:30:40")
+    );
+    assert_eq!(
+        record_notice_usage(
+            &h,
+            "msg_9103",
+            json!({"cache": {"read": 21, "write": 31}, "output": 41})
+        )
+        .await,
+        None
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn notice_usage_with_all_zero_counts_is_unreported() {
+    let h = notice_usage_fixture().await;
+    assert_eq!(
+        record_notice_usage(
+            &h,
+            "msg_9104",
+            json!({"input": 10, "cache": {"read": 20, "write": 30}, "output": 40})
+        )
+        .await
+        .as_deref(),
+        Some("10:20:30:40")
+    );
+    assert_eq!(
+        record_notice_usage(
+            &h,
+            "msg_9105",
+            json!({"input": 0, "cache": {"read": 0, "write": 0}, "output": 0})
+        )
+        .await,
+        None
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn notice_usage_with_only_output_nonzero_is_reported() {
+    let h = notice_usage_fixture().await;
+    assert_eq!(
+        record_notice_usage(
+            &h,
+            "msg_9106",
+            json!({"input": 0, "cache": {"read": 0, "write": 0}, "output": 7})
+        )
+        .await
+        .as_deref(),
+        Some("0:0:0:7")
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_model_step_dropped_mid_hold_ends_its_run_once_the_host_goes_idle() {
     let h = hosted();

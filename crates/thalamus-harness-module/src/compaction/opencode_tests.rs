@@ -206,15 +206,15 @@ fn estimate_counts_replacements_instead_of_the_ranges_they_cover() {
 
 #[test]
 fn a_reading_counts_cached_tokens_and_an_all_zero_row_is_no_reading() {
-    let assistant = |id: &str, input: u64, read: u64, write: u64| json!({"info":{"id":id,"role":"assistant","tokens":{"input":input,"output":5,"reasoning":0,"cache":{"read":read,"write":write}}},"parts":[]});
+    let assistant = |id: &str, input: u64, read: u64, write: u64, output: u64| json!({"info":{"id":id,"role":"assistant","tokens":{"input":input,"output":output,"reasoning":0,"cache":{"read":read,"write":write}}},"parts":[]});
     let mut entries = entries();
     // OpenCode stores `input` without the cached part: the request is all three counts.
-    entries.push((3, assistant("a2", 20, 880, 100)));
+    entries.push((3, assistant("a2", 20, 880, 100, 5)));
     assert_eq!(measured_input(&entries, 0), Some((3, 1000)));
-    // An aborted step's all-zero row is skipped; the earlier reading stands.
-    entries.push((4, assistant("a3", 0, 0, 0)));
+    // Input estimation can retain an older reading; notice usage is response-specific.
+    entries.push((4, assistant("a3", 0, 0, 0, 0)));
     assert_eq!(measured_input(&entries, 0), Some((3, 1000)));
-    assert_eq!(last_usage(&entries), Some((20, 880, 100, 5)));
+    assert_eq!(last_usage(&entries), None);
     // Nothing at or after the requested ordinal: no reading.
     assert_eq!(measured_input(&entries, 4), None);
     assert_eq!(measured_input(&entries, 3), Some((3, 1000)));
