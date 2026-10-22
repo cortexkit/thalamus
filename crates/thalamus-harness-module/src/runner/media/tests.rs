@@ -10,9 +10,10 @@ fn big(fill: char, bytes: usize) -> String {
     fill.to_string().repeat(bytes)
 }
 
-/// An assistant row holding one module tool result (shaped like one from the AFT
-/// code-tools module) as OpenCode 1 stores it: the text in `state.output`, the MCP
-/// `structuredContent` under `state.metadata.aft`, and an image in `state.attachments`.
+/// An assistant row holding one module tool result as OpenCode 1 stores it: the text in
+/// `state.output`, the MCP `structuredContent` under `state.metadata.aft` (the key the
+/// plugin uses for every module tool's structured result), and an image in
+/// `state.attachments`.
 fn aft_tool_row() -> Value {
     json!({
         "info": {"id": "msg_tool", "role": "assistant", "sessionID": "ses", "time": {"created": 1, "completed": 2}},

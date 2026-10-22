@@ -21,9 +21,9 @@ const LIMIT: usize = 1024 * 1024;
 
 /// The bridge path of a native tool call, whose body carries the call's arguments.
 const NATIVE_EXECUTE: &str = "/bridge/v2/native-tools/execute";
-/// Room kept for everything in a native tool call but its arguments: the bridge
-/// envelope here, and the module's call envelope (name, call ids, schema pin, preset)
-/// when it forwards the arguments to the tool provider.
+/// Room kept for everything in a native tool call besides its arguments: the bridge's
+/// own envelope, and the fields the module adds when it forwards the call to the tool
+/// provider (the tool's name, call ids, catalog preset and the rest of that request).
 const NATIVE_CALL_ENVELOPE_RESERVE: usize = 64 * 1024;
 /// The largest frame the daemon delivers between modules, 4,194,304 bytes including the
 /// frame header: a tool provider's reply larger than this ends the call with

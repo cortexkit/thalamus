@@ -345,8 +345,9 @@ row and parts, and replaces large payloads in place with the contract's referenc
   or the 3 MiB per-message budget's largest-first fallback picks it. That includes a
   tool's `state.output` and every string under `state.metadata`, at any depth.
   OpenCode 1 keeps a tool's text as the single `state.output` string, so a tool result
-  with several payloads (a tool's MCP `structuredContent`, for example from the AFT
-  code-tools module, which the plugin stores as `state.metadata.aft`) has each large string described separately.
+  with several payloads (a module tool's MCP `structuredContent`, which the plugin
+  stores as `state.metadata.aft` for every module tool) has each large string
+  described separately.
   Identity and pairing members (`id`, `callID`, `tool`, `type`, `status`, `mime`,
   `url`, signatures and the like) are never described.
 
