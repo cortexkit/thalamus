@@ -34,6 +34,10 @@ impl Backup {
         check_space(self.space.as_ref(), &self.directory)
     }
     pub(super) fn batch_room(&self) -> Result<u64> {
+        // Count only bytes Engram has not yet acknowledged. Acknowledged bytes
+        // the spool keeps until Engram's cloud copy reaches them are left out:
+        // a slow upload must never read as backpressure, and each head holds
+        // at most one such batch because its next batch waits for the cloud.
         let pending = self.store.with_conn(|c| {
             c.query_row("SELECT COALESCE(SUM(end-base),0) FROM hs_spool", [], |r| {
                 r.get::<_, u64>(0)

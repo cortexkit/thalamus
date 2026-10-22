@@ -251,7 +251,7 @@ impl crate::engram_door::Client for WrongDigest {
         params: Value,
     ) -> std::result::Result<Value, crate::engram_door::DoorError> {
         let mut reply = crate::engram_door::Client::call(&self.0, method, params)?;
-        if method == "session.cover" {
+        if method == "session.offsets" {
             reply["durableDigest"] = "0".repeat(64).into();
         }
         Ok(reply)

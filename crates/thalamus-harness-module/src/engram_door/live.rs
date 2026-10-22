@@ -19,7 +19,9 @@ pub const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 /// runs its cloud writer for the session and uploads every record admitted so
 /// far before it replies, so right after a fresh 64 MiB batch it can
 /// legitimately take minutes. A 60 s deadline would report such a cover as
-/// failed although Engram goes on to finish the upload.
+/// failed although Engram goes on to finish the upload. Only moves call cover;
+/// background backup reads positions with `session.offsets`, which answers
+/// at once and keeps the 60 s deadline.
 pub const COVER_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 /// The reply deadline for one call to `method`.

@@ -3029,8 +3029,10 @@ expect_message = "manifest omits"
 id = "harness-session-door-cloud-coverage"
 guards = "Export does not advance after local durability without confirmed cloud coverage"
 file = "crates/thalamus-harness-module/src/engram_door.rs"
-old = "        self.covered(session_ref, from)"
-new = "        Ok(()) // NON-VACUITY BREAK: report readiness before cloud coverage"
+old = '''        // receiver needs every byte even if this machine sleeps immediately afterwards.
+        self.covered(session_ref, source.len(), source)'''
+new = '''        // receiver needs every byte even if this machine sleeps immediately afterwards.
+        Ok(()) // NON-VACUITY BREAK: report readiness before cloud coverage'''
 test_file = "crates/thalamus-harness-module/src/agent_data_tests.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
@@ -3097,7 +3099,7 @@ expect_red = ["head_backup::tests::door_failure_tests::door_route_open_refusal_l
 
 [[control]]
 id = "harness-session-door-cover-has-its-own-deadline"
-guards = "session.cover, Engram's flush-and-wait call, waits up to 10 minutes for its reply while every other session-door method keeps the 60 s deadline."
+guards = "session.cover, Engram's flush-and-wait call that only moves make, waits up to 10 minutes for its reply while every other session-door method, including the session.offsets position read, keeps the 60 s deadline."
 file = "crates/thalamus-harness-module/src/engram_door/live.rs"
 old = '        "session.cover" => COVER_TIMEOUT,'
 new = '        "session.cover" => CALL_TIMEOUT, // NON-VACUITY BREAK: cover times out after 60 s again'
@@ -3106,7 +3108,46 @@ runner = "cargo"
 package = "thalamus-harness-module"
 target = "--lib"
 select = "expected"
-expect_red = ["head_backup::tests::door_failure_tests::door_cover_waits_ten_minutes_and_every_other_call_sixty_seconds", "head_backup::tests::door_failure_tests::door_cover_timeout_is_logged_with_its_method_deadline_and_elapsed_time", "engram_door::live::tests::subc_transport_passes_each_calls_deadline_to_the_consumer"]
+expect_red = ["head_backup::tests::door_failure_tests::background_reads_offsets_without_cover_and_a_move_covers_with_ten_minutes", "head_backup::tests::door_failure_tests::move_cover_timeout_is_logged_with_its_method_deadline_and_elapsed_time", "engram_door::live::tests::subc_transport_passes_each_calls_deadline_to_the_consumer"]
+
+[[control]]
+id = "harness-head-backup-background-never-covers"
+guards = "A background head-backup pass admits a batch without calling session.cover, Engram's flush-and-wait call; only moves wait on Engram's upload."
+file = "crates/thalamus-harness-module/src/head_backup.rs"
+old = "        door.append_source(reference, STREAM, &source)"
+new = "        door.admit_source(reference, STREAM, &source) // NON-VACUITY BREAK: wait on session.cover in the background again"
+test_file = "crates/thalamus-harness-module/src/head_backup/cloud_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["head_backup::tests::cloud_tests::background_passes_never_call_session_cover", "head_backup::tests::cloud_tests::batch_not_yet_in_the_cloud_keeps_its_bytes_and_holds_the_next_batch", "head_backup::tests::cloud_tests::partial_cloud_copy_frees_only_the_confirmed_prefix", "head_backup::tests::door_failure_tests::background_reads_offsets_without_cover_and_a_move_covers_with_ten_minutes", "head_backup::tests::door_failure_tests::move_cover_timeout_is_logged_with_its_method_deadline_and_elapsed_time", "head_backup::tests::door_failure_tests::offsets_failure_is_logged_by_name_and_retried_without_falling_back_to_cover"]
+
+[[control]]
+id = "harness-head-backup-frees-spool-only-to-cloud-offset"
+guards = "A background position check frees local spool bytes only up to Engram's cloudOffset, never up to the durable offset Engram holds on this machine."
+file = "crates/thalamus-harness-module/src/engram_door.rs"
+old = "            .cloud_confirmed(offsets.cloud_offset)"
+new = "            .cloud_confirmed(offsets.durable_offset) // NON-VACUITY BREAK: free bytes the cloud does not hold yet"
+test_file = "crates/thalamus-harness-module/src/head_backup/cloud_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["head_backup::tests::cloud_tests::batch_not_yet_in_the_cloud_keeps_its_bytes_and_holds_the_next_batch", "head_backup::tests::cloud_tests::partial_cloud_copy_frees_only_the_confirmed_prefix"]
+
+[[control]]
+id = "harness-head-backup-next-batch-waits-for-cloud"
+guards = "A head's next background batch starts only once Engram's cloudOffset reaches the end of the batch handed over before it."
+file = "crates/thalamus-harness-module/src/head_backup/tick.rs"
+old = "            if cloud < s.uploaded {"
+new = "            if false && cloud < s.uploaded { // NON-VACUITY BREAK: start the next batch before the cloud holds the last"
+test_file = "crates/thalamus-harness-module/src/head_backup/cloud_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["head_backup::tests::cloud_tests::batch_not_yet_in_the_cloud_keeps_its_bytes_and_holds_the_next_batch", "head_backup::tests::cloud_tests::partial_cloud_copy_frees_only_the_confirmed_prefix"]
 
 [[control]]
 id = "harness-session-door-reply-error-member-keeps-code"
@@ -11274,7 +11315,11 @@ id = "head-backup-repairs-aborted-move-before-tick"
 guards = "A background append first completes and verifies the exact abandoned move prefix."
 file = "crates/thalamus-harness-module/src/head_backup.rs"
 old = '''let repair = p
-            .repair_abandoned(&head.role_ref(), door)
+            .repair_abandoned(
+                &head.role_ref(),
+                door,
+                crate::agent_data::opencode::Coverage::Later,
+            )
             .map_err(|e| format!("{e:?}"))?;'''
 new = '''let repair = crate::agent_data::opencode::StreamRepair {
             stream: p.baseline(&head.role_ref()).map_err(|e| format!("{e:?}"))?,

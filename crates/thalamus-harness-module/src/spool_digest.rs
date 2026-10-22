@@ -1,5 +1,7 @@
 //! Pending-only chunk spools and persisted whole-stream SHA-256 checkpoints.
-//! Acknowledged bytes are removed; logical sources never read below the base.
+//! The base is the prefix Engram has acknowledged holding durably; logical
+//! sources never read below it. Chunk bytes below the base stay on disk until
+//! Engram reports its cloud copy reaches them, and are removed then.
 use crate::{opencode_rows::Segment, stream_digest::State};
 use cortexkit_store::{Migration, SqliteStore};
 use rusqlite::{params, OptionalExtension};
@@ -349,6 +351,36 @@ impl Cache {
         if offset == meta.end && state.hex() != meta.state.hex() {
             return Err("spool_durable_digest_mismatch".into());
         }
+        self.connection(|c| {
+            let tx = c.unchecked_transaction()?;
+            tx.execute(
+                "UPDATE hs_spool SET base=?2,durable=?3 WHERE path=?1",
+                params![path_text(path)?, offset, state.save()?],
+            )?;
+            tx.execute(
+                "INSERT OR REPLACE INTO hs_checkpoint VALUES (?1,?2,?3)",
+                params![path_text(path)?, offset, state.save()?],
+            )?;
+            tx.execute(
+                "DELETE FROM hs_checkpoint WHERE path=?1 AND offset<?2",
+                params![path_text(path)?, offset],
+            )?;
+            tx.execute(
+                "DELETE FROM hs_admit WHERE path=?1 AND end_offset<=?2",
+                params![path_text(path)?, offset],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+    /// Delete the local chunk bytes below `offset`, the point Engram reports
+    /// its cloud copy has reached. `durable` alone keeps them: Engram holding
+    /// bytes on this machine does not yet put them in the cloud. The release
+    /// never passes the recorded durable base, so bytes this spool has not
+    /// seen Engram acknowledge stay readable whatever the cloud reports.
+    pub(crate) fn release(&self, path: &Path, offset: u64) -> Result<()> {
+        let offset = offset.min(self.meta(path)?.base);
         let mut keep = Vec::new();
         let mut remove = Vec::new();
         let candidates: Vec<Chunk> = self.connection(|c| {
@@ -364,6 +396,9 @@ impl Cache {
             })?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })?;
+        if candidates.is_empty() {
+            return Ok(());
+        }
         for chunk in candidates {
             if chunk.end <= offset {
                 remove.push(chunk);
@@ -385,22 +420,6 @@ impl Cache {
         File::open(path)?.sync_all()?;
         self.connection(|c| {
             let tx = c.unchecked_transaction()?;
-            tx.execute(
-                "UPDATE hs_spool SET base=?2,durable=?3 WHERE path=?1",
-                params![path_text(path)?, offset, state.save()?],
-            )?;
-            tx.execute(
-                "INSERT OR REPLACE INTO hs_checkpoint VALUES (?1,?2,?3)",
-                params![path_text(path)?, offset, state.save()?],
-            )?;
-            tx.execute(
-                "DELETE FROM hs_checkpoint WHERE path=?1 AND offset<?2",
-                params![path_text(path)?, offset],
-            )?;
-            tx.execute(
-                "DELETE FROM hs_admit WHERE path=?1 AND end_offset<=?2",
-                params![path_text(path)?, offset],
-            )?;
             for chunk in &remove {
                 tx.execute(
                     "DELETE FROM hs_chunk WHERE spool=?1 AND start=?2",
@@ -768,6 +787,11 @@ impl CutSource for Source {
     fn confirmed(&self, offset: u64) -> io::Result<()> {
         self.cache
             .durable(&self.segment.path, offset)
+            .map_err(sql_error)
+    }
+    fn cloud_confirmed(&self, offset: u64) -> io::Result<()> {
+        self.cache
+            .release(&self.segment.path, offset)
             .map_err(sql_error)
     }
     fn durable_prefix(&self) -> io::Result<Option<thalamus_harness::agent_data::CutRange>> {

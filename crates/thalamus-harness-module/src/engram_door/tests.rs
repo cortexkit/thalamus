@@ -19,6 +19,9 @@ struct State {
     cuts: BTreeMap<(String, String, String), (u64, String)>,
     calls: Vec<(String, Value)>,
     lag: bool,
+    /// Stands in for Engram's background cloud writer falling behind: while
+    /// set, `session.offsets` reports at most this many bytes in the cloud.
+    cloud_hold: Option<u64>,
     corrupt_digest: bool,
     lost_admit_reply: bool,
     mismatched_admit_reply: bool,
@@ -68,6 +71,30 @@ impl FakeDoor {
     }
     pub(crate) fn lag(&self, lag: bool) {
         self.state.lock().unwrap().lag = lag;
+    }
+    /// Let Engram's cloud writer reach at most `hold` bytes of any stream, or
+    /// with `None` let it catch up with everything Engram holds.
+    pub(crate) fn hold_cloud(&self, hold: Option<u64>) {
+        self.state.lock().unwrap().cloud_hold = hold;
+    }
+    pub(crate) fn cloud(&self, session: &str, principal: &str) -> u64 {
+        self.state
+            .lock()
+            .unwrap()
+            .cloud
+            .get(&(session.into(), principal.into()))
+            .copied()
+            .unwrap_or(0)
+    }
+    /// How many times each session-door method has been called so far.
+    pub(crate) fn method_count(&self, method: &str) -> usize {
+        self.state
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .filter(|(called, _)| called == method)
+            .count()
     }
     pub(crate) fn lose_next_admit_reply(&self) {
         self.state.lock().unwrap().lost_admit_reply = true;
@@ -148,6 +175,23 @@ impl Client for FakeClient {
                         expected_offset: Some(end),
                         cause: None,
                     });
+                }
+                Ok(
+                    json!({"durableOffset":end,"cloudOffset":state.cloud.get(&key).copied().unwrap_or(0)}),
+                )
+            }
+            "session.offsets" => {
+                // Like Engram, an unknown session answers zeros, not a refusal.
+                let end = state
+                    .streams
+                    .get(&key)
+                    .map_or(0, |bytes| bytes.len() as u64);
+                // Engram's writer uploads on its own schedule. Unless a test
+                // holds it back, it has caught up by the time anyone reads.
+                if !state.lag && state.streams.contains_key(&key) {
+                    let reach = state.cloud_hold.map_or(end, |hold| hold.min(end));
+                    let cloud = state.cloud.entry(key.clone()).or_insert(0);
+                    *cloud = (*cloud).max(reach);
                 }
                 Ok(
                     json!({"durableOffset":end,"cloudOffset":state.cloud.get(&key).copied().unwrap_or(0)}),
@@ -561,7 +605,7 @@ impl Client for DiscardClient {
                 state.0 += bytes.len() as u64;
                 state.1 += 1;
             }
-            "session.cover" => {}
+            "session.cover" | "session.offsets" => {}
             _ => panic!("unexpected operation {method}"),
         }
         Ok(json!({"durableOffset":state.0,"cloudOffset":state.0}))

@@ -339,6 +339,7 @@ impl Probe {
                     }
                     offset += n as u64;
                     source.confirmed(offset)?;
+                    source.cloud_confirmed(offset)?;
                 }
                 state.uploaded = state.stream.length;
                 backup.save(&head.reference(), &state)?;
@@ -448,6 +449,8 @@ pub fn cold_spool_append(directory: &Path) -> Result<Value> {
     )
 }
 
+/// Stands in for an Engram whose cloud writer keeps up: every byte it holds
+/// is reported as already in the cloud.
 struct SimulatedDoor;
 impl Door for SimulatedDoor {
     fn current_len(&self, _: &str) -> std::result::Result<u64, ErrorBody> {
@@ -457,11 +460,16 @@ impl Door for SimulatedDoor {
         &self,
         _: &str,
         _: &str,
-        _: &dyn thalamus_harness::agent_data::CutSource,
-    ) -> std::result::Result<(), ErrorBody> {
-        Ok(())
+        source: &dyn thalamus_harness::agent_data::CutSource,
+    ) -> std::result::Result<u64, ErrorBody> {
+        let end = source
+            .durable_prefix()
+            .map_err(unavailable)?
+            .map_or(0, |p| p.end_offset);
+        source.cloud_confirmed(end).map_err(unavailable)?;
+        Ok(end)
     }
-    fn admit_source(
+    fn append_source(
         &self,
         _: &str,
         _: &str,
@@ -480,6 +488,7 @@ impl Door for SimulatedDoor {
             }
             offset += n as u64;
             source.confirmed(offset).map_err(unavailable)?;
+            source.cloud_confirmed(offset).map_err(unavailable)?;
         }
         Ok(())
     }

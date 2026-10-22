@@ -110,7 +110,21 @@ struct Bundle {
 
 pub(crate) struct StreamRepair {
     pub(crate) stream: Option<Segment>,
+    /// The returned stream was checked byte for byte against Engram's copy.
+    /// After a `Coverage::Wait` repair Engram's cloud also holds it; after a
+    /// `Coverage::Later` repair it may not yet.
     pub(crate) verified: bool,
+}
+
+/// Whether a repair waits for Engram's cloud to hold the repaired stream.
+#[derive(Clone, Copy)]
+pub(crate) enum Coverage {
+    /// Moves: wait for `session.cover`, because a move must not complete
+    /// before the cloud holds every byte.
+    Wait,
+    /// Background backup: return once Engram holds the bytes on this machine.
+    /// A later pass reads `session.offsets` to see when the cloud has them.
+    Later,
 }
 
 pub(crate) struct Participant {
@@ -233,6 +247,7 @@ impl Participant {
         &self,
         reference: &Ref,
         door: &dyn Door,
+        coverage: Coverage,
     ) -> Result<StreamRepair> {
         let mut stream = self.baseline(reference)?;
         let mut verified = false;
@@ -251,11 +266,15 @@ impl Participant {
                 .as_ref()
                 .is_none_or(|s| s.length < bundle.stream.length)
             {
-                door.admit_source(
-                    &reference.r#ref,
-                    ledger_data::STREAM,
-                    &self.source(reference, &bundle.stream)?,
-                )?;
+                let source = self.source(reference, &bundle.stream)?;
+                match coverage {
+                    Coverage::Wait => {
+                        door.admit_source(&reference.r#ref, ledger_data::STREAM, &source)?
+                    }
+                    Coverage::Later => {
+                        door.append_source(&reference.r#ref, ledger_data::STREAM, &source)?
+                    }
+                }
                 stream = Some(bundle.stream.clone());
                 verified = false;
             }
@@ -263,11 +282,15 @@ impl Participant {
                 .as_ref()
                 .ok_or_else(|| Failure(unavailable("abandoned stream baseline missing")))?;
             if !verified {
-                door.cover_source(
-                    &reference.r#ref,
-                    ledger_data::STREAM,
-                    &self.source(reference, baseline)?,
-                )?;
+                let source = self.source(reference, baseline)?;
+                match coverage {
+                    Coverage::Wait => {
+                        door.cover_source(&reference.r#ref, ledger_data::STREAM, &source)?
+                    }
+                    Coverage::Later => {
+                        door.verify_source(&reference.r#ref, ledger_data::STREAM, &source)?
+                    }
+                }
                 verified = true;
             }
             bundle.repaired = true;
@@ -517,7 +540,7 @@ impl Participant {
         if request.op() == Op::Prepare {
             for reference in &references {
                 self.native_idle(reference, false)?;
-                let repair = self.repair_abandoned(reference, door)?;
+                let repair = self.repair_abandoned(reference, door, Coverage::Wait)?;
                 if !repair.verified {
                     if let Some(baseline) = repair.stream {
                         door.cover_source(

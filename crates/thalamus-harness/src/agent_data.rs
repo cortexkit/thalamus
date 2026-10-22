@@ -160,13 +160,18 @@ pub trait Door {
     fn continuous_head(&self, _reference: &Ref) -> bool {
         false
     }
+    /// Background backup's position check. Without asking the door to upload
+    /// anything, confirm that the door's stream still matches the source's
+    /// recorded prefix, let the source discard local bytes the door's cloud
+    /// already holds, and return how far that cloud copy reaches. A short
+    /// cloud copy is not an error: the caller tries again on a later pass.
     fn validate_source(
         &self,
-        session_ref: &str,
-        stream: &str,
-        source: &dyn CutSource,
-    ) -> std::result::Result<(), ErrorBody> {
-        self.cover_source(session_ref, stream, source)
+        _session_ref: &str,
+        _stream: &str,
+        _source: &dyn CutSource,
+    ) -> std::result::Result<u64, ErrorBody> {
+        Err(unavailable("session-door position check is not wired"))
     }
     fn current_len(&self, _session_ref: &str) -> std::result::Result<u64, ErrorBody> {
         Err(unavailable("current session-door offset is not wired"))
@@ -193,6 +198,30 @@ pub trait Door {
         _source: &dyn CutSource,
     ) -> std::result::Result<(), ErrorBody> {
         Err(unavailable("streaming session-door admission is not wired"))
+    }
+    /// Background backup's admission: the same checks and appends as
+    /// `admit_source`, but it returns once the door durably holds the bytes,
+    /// without waiting for them to reach the cloud. `validate_source` on a
+    /// later pass reports when they have.
+    fn append_source(
+        &self,
+        _session_ref: &str,
+        _stream: &str,
+        _source: &dyn CutSource,
+    ) -> std::result::Result<(), ErrorBody> {
+        Err(unavailable("streaming session-door append is not wired"))
+    }
+    /// Background backup's baseline check: prove the door's current stream is
+    /// exactly `source`, as `cover_source` does, without waiting for the cloud.
+    fn verify_source(
+        &self,
+        _session_ref: &str,
+        _stream: &str,
+        _source: &dyn CutSource,
+    ) -> std::result::Result<(), ErrorBody> {
+        Err(unavailable(
+            "streaming session-door verification is not wired",
+        ))
     }
     fn read_to(
         &self,

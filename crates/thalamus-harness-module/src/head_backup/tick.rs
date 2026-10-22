@@ -134,9 +134,7 @@ impl Backup {
         }
         if let Some(s) = state.as_mut().filter(|s| s.prepared.is_some()) {
             if self.prepared_valid(head, s)? {
-                let source = self.digests.source(&s.stream)?;
-                door.validate_source(&reference, STREAM, &source)
-                    .map_err(|e| format!("head_backup_validation: {e:?}"))?;
+                self.cloud_end(&reference, s, door)?;
                 // A crash can commit the native-row cursor before oc_agent_stream
                 // records the new stream. Finish the validated saved frame first;
                 // adopting the older recorded stream would discard committed bytes.
@@ -167,9 +165,7 @@ impl Backup {
             }
         }
         if let Some(s) = &mut state {
-            let source = self.digests.source(&s.stream)?;
-            door.validate_source(&reference, STREAM, &source)
-                .map_err(|e| format!("head_backup_validation: {e:?}"))?;
+            let mut cloud = self.cloud_end(&reference, s, door)?;
             let pending = s.stream.length.saturating_sub(s.uploaded);
             if pending > 0 {
                 if pending < NEAR_CAP
@@ -178,7 +174,16 @@ impl Backup {
                 {
                     return Ok(());
                 }
-                self.upload(&reference, s, door)?;
+                self.append(&reference, s, door)?;
+                // Engram's writer may already have uploaded the batch; reading
+                // again costs one quick call and can save a whole pass.
+                cloud = self.cloud_end(&reference, s, door)?;
+            }
+            // Produce the next batch only once Engram's cloud holds the end of
+            // the last one handed over. Until then this head simply waits for
+            // a later pass: a slow upload is neither an error nor backpressure.
+            if cloud < s.uploaded {
+                return Ok(());
             }
         }
         if state.is_none() && self.current_pi_len(&reference, door)? > 0 {
@@ -197,7 +202,11 @@ impl Backup {
                 || self.remaining(head, &state)?
                 || (pending > 0 && now.saturating_sub(state.pending_since) >= BACKSTOP_SECONDS)
             {
-                self.upload(&reference, &mut state, door)?;
+                // Hand the batch over without waiting for its upload. One quick
+                // position read frees its spool bytes at once if Engram's writer
+                // has already uploaded them; otherwise a later pass does.
+                self.append(&reference, &mut state, door)?;
+                self.cloud_end(&reference, &state, door)?;
             }
         }
         Ok(())

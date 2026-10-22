@@ -20,8 +20,17 @@ pub trait CutSource {
     fn digest(&self) -> &str;
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize>;
     /// The adapter has confirmed this logical prefix durably exists in the door.
-    /// Suffix-backed producers may persist that checkpoint and discard its bytes.
+    /// The door may not have uploaded it to the cloud yet, so a suffix-backed
+    /// producer may persist that checkpoint but must keep the bytes until
+    /// `cloud_confirmed` reaches them.
     fn confirmed(&self, _offset: u64) -> io::Result<()> {
+        Ok(())
+    }
+    /// The door reports that its cloud copy holds this logical prefix.
+    /// Suffix-backed producers may now discard local bytes below it, and never
+    /// beyond it. A producer that has confirmed a shorter durable prefix
+    /// discards only up to that prefix.
+    fn cloud_confirmed(&self, _offset: u64) -> io::Result<()> {
         Ok(())
     }
     /// The remote prefix this producer has already verified and recorded.

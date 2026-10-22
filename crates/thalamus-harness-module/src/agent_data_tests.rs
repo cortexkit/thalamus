@@ -776,9 +776,13 @@ fn session_door_export_cover_import_activate_round_trip() {
     assert!(calls
         .iter()
         .any(|(op, params)| op == "session.read" && params["cutId"] == CUT));
-    assert!(calls
-        .iter()
-        .all(|(op, _)| ["session.admit", "session.read", "session.cover"].contains(&op.as_str())));
+    assert!(calls.iter().all(|(op, _)| [
+        "session.admit",
+        "session.read",
+        "session.offsets",
+        "session.cover"
+    ]
+    .contains(&op.as_str())));
 }
 
 #[test]

@@ -138,8 +138,8 @@ impl Captured {
     /// The single door-failure line, checked for the request's position and
     /// for the absence of payload bytes.
     fn door_failure(&self, head: &Head) -> Fields {
-        // Other calls in the pass can fail too, such as `session.cover`
-        // answering `not_found` for a stream Engram has not seen yet.
+        // Other calls in the pass may fail too; only the scripted admission
+        // failure is checked here.
         let lines: Vec<_> = self
             .with_message("engram session door call failed")
             .into_iter()
@@ -462,22 +462,47 @@ fn door_stop_code_still_pauses_the_head_and_logs_its_cause() {
     assert_eq!(h.f.state().stream, state.stream);
 }
 
+impl Harness {
+    /// Prepare and export a move of the head through the scripted door.
+    fn move_head(&mut self) -> std::result::Result<(), ErrorBody> {
+        for op in ["agent_data.prepare", "agent_data.export"] {
+            let step = request(op, &self.f.head);
+            self.f
+                .backup
+                .dispatch(&mut self.f.ledger, &step, &self.door, |l, d| {
+                    l.agent_data(&step, &Idle, d)
+                })?;
+        }
+        Ok(())
+    }
+    fn called(&self, method: &str) -> bool {
+        self.deadlines
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(called, _)| called == method)
+    }
+}
+
 #[test]
-fn door_cover_waits_ten_minutes_and_every_other_call_sixty_seconds() {
-    let h = Harness::on("none", None);
+fn background_reads_offsets_without_cover_and_a_move_covers_with_ten_minutes() {
+    let mut h = Harness::on("none", None);
     h.f.backup.tick(&h.door, 0).unwrap();
     assert_eq!(
         h.f.fake.stream(&h.f.head.reference(), STREAM),
         h.f.stream_bytes(&h.f.state().stream)
     );
-    let deadlines = h.deadlines.lock().unwrap().clone();
-    for method in ["session.cover", "session.admit"] {
-        assert!(
-            deadlines.iter().any(|(called, _)| called == method),
-            "the pass never called {method}: {deadlines:?}"
-        );
+    for method in ["session.offsets", "session.admit"] {
+        assert!(h.called(method), "the pass never called {method}");
     }
-    for (method, deadline) in &deadlines {
+    assert!(
+        !h.called("session.cover"),
+        "a background pass waited on Engram's upload"
+    );
+    // A move must still confirm cloud coverage before it completes.
+    h.move_head().unwrap();
+    assert!(h.called("session.cover"), "the move never called cover");
+    for (method, deadline) in h.deadlines.lock().unwrap().iter() {
         let expected = if method == "session.cover" {
             Duration::from_secs(600)
         } else {
@@ -488,8 +513,8 @@ fn door_cover_waits_ten_minutes_and_every_other_call_sixty_seconds() {
 }
 
 #[test]
-fn door_cover_timeout_is_logged_with_its_method_deadline_and_elapsed_time() {
-    let h = Harness::on(
+fn move_cover_timeout_is_logged_with_its_method_deadline_and_elapsed_time() {
+    let mut h = Harness::on(
         "session.cover",
         Some(Script::Call {
             error: CallError::OutcomeUnknown(Box::new(std::io::Error::other(
@@ -499,7 +524,12 @@ fn door_cover_timeout_is_logged_with_its_method_deadline_and_elapsed_time() {
             deliver: false,
         }),
     );
-    h.failing_tick();
+    // Background passes never call cover, so the scripted failure waits for
+    // the move.
+    h.f.backup.tick(&h.door, 0).unwrap();
+    let log = h.log.clone();
+    log.run(|| h.move_head())
+        .expect_err("the move completed although cover timed out");
     let lines: Vec<_> = h
         .log
         .with_message("engram session door call failed")
@@ -516,5 +546,50 @@ fn door_cover_timeout_is_logged_with_its_method_deadline_and_elapsed_time() {
         line["elapsed_ms"].parse::<u64>().unwrap() >= 5,
         "elapsed time not measured: {line:?}"
     );
+    h.move_head().unwrap();
+}
+
+#[test]
+fn offsets_failure_is_logged_by_name_and_retried_without_falling_back_to_cover() {
+    // An Engram too old to know `session.offsets` refuses the method. The
+    // pass names that failure and the head retries on its next pass; it
+    // never asks `session.cover` for the position instead.
+    let h = Harness::on(
+        "session.offsets",
+        Some(Script::Call {
+            error: CallError::Module(FrameError {
+                code: "method_not_found".into(),
+                message: "unknown session-door method".into(),
+                detail: None,
+            }),
+            refusal: None,
+            deliver: false,
+        }),
+    );
+    let error = h.failing_tick();
+    let lines: Vec<_> = h
+        .log
+        .with_message("engram session door call failed")
+        .into_iter()
+        .filter(|line| line.get("method").map(String::as_str) == Some("session.offsets"))
+        .collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "expected one offsets failure line: {lines:?}"
+    );
+    assert_eq!(lines[0]["session_ref"], h.f.head.reference());
+    assert_eq!(lines[0]["timeout_ms"], "60000");
+    assert_eq!(lines[0]["cause_code"], "method_not_found");
+    assert!(
+        error.contains("session door refused: method_not_found"),
+        "{error}"
+    );
+    assert!(
+        h.log.skipped_reason().contains("method_not_found"),
+        "the skipped notice does not name the failure"
+    );
+    assert!(!h.called("session.cover"), "fell back to session.cover");
     h.assert_retried();
+    assert!(!h.called("session.cover"), "fell back to session.cover");
 }

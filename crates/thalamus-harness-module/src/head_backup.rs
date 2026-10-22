@@ -111,6 +111,9 @@ impl HeadSource for UnavailableHeadSource {
 #[derive(Clone, Serialize, Deserialize)]
 struct State {
     stream: Segment,
+    /// End of the stream handed to Engram. A background pass sets it once
+    /// Engram durably holds the bytes, without waiting for cloud coverage; a
+    /// move sets it only after Engram confirms cloud coverage.
     uploaded: u64,
     pending_since: u64,
     native_offset: u64,
@@ -392,6 +395,26 @@ impl Backup {
         state.uploaded = state.stream.length;
         self.save(reference, state)
     }
+    /// Background admission of a head's pending batch. Unlike `upload`, which
+    /// moves use, it returns once Engram durably holds the bytes on this
+    /// machine and never waits for Engram's upload; `cloud_end` on a later
+    /// pass reports when the cloud holds them.
+    fn append(&self, reference: &str, state: &mut State, door: &dyn Door) -> Result<()> {
+        let source = self.digests.source(&state.stream)?;
+        door.append_source(reference, STREAM, &source)
+            .map_err(|e| format!("head_backup_admission: {e:?}"))?;
+        state.uploaded = state.stream.length;
+        self.save(reference, state)
+    }
+    /// How far Engram's cloud copy of this head's stream reaches, read with
+    /// `session.offsets` after the same splice and ownership checks every
+    /// pass runs. Local spool bytes are freed up to that point and no further.
+    fn cloud_end(&self, reference: &str, state: &State, door: &dyn Door) -> Result<u64> {
+        let source = self.digests.source(&state.stream)?;
+        Ok(door
+            .validate_source(reference, STREAM, &source)
+            .map_err(|e| format!("head_backup_validation: {e:?}"))?)
+    }
     fn remaining(&self, head: &Head, state: &State) -> Result<bool> {
         if head.harness == "pi" {
             return Ok(state.native_stamp.is_empty());
@@ -416,7 +439,11 @@ impl Backup {
             .as_ref()
             .ok_or("head_backup_opencode_unconfigured")?;
         let repair = p
-            .repair_abandoned(&head.role_ref(), door)
+            .repair_abandoned(
+                &head.role_ref(),
+                door,
+                crate::agent_data::opencode::Coverage::Later,
+            )
             .map_err(|e| format!("{e:?}"))?;
         if let Some(baseline) = repair.stream {
             if old.as_ref().is_none_or(|s| s.stream != baseline) {
@@ -660,7 +687,12 @@ impl Backup {
                     // Repair re-sends an abandoned frame through the door; its
                     // failure is a door or store failure, not the spool cap, so
                     // it must not read as backpressure.
-                    p.repair_abandoned(&head.role_ref(), door).map_err(|e| {
+                    p.repair_abandoned(
+                        &head.role_ref(),
+                        door,
+                        crate::agent_data::opencode::Coverage::Wait,
+                    )
+                    .map_err(|e| {
                         ErrorBody::new(RefusalCode::Busy, format!("head_backup_repair: {e:?}"))
                     })?;
                 }

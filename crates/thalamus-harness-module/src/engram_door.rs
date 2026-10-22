@@ -220,39 +220,64 @@ impl<C: Client> EngramDoor<C> {
             digest,
         })
     }
-    /// Read the session's durable and cloud offsets through `session.cover`.
-    /// Cover is Engram's flush-and-wait call: it uploads every record admitted
-    /// so far before replying, so it can take minutes and the live client gives
-    /// it a longer deadline than other methods. Its reply carries only
-    /// `durableOffset` and `cloudOffset`; today's Engram never sends a digest,
-    /// so `durable_digest` is always `None` here.
+    /// Read where Engram stands on this session's stream with `session.offsets`.
+    /// It answers at once, without uploading anything: `durableOffset` is the
+    /// end of the stream Engram holds on this machine, so the next admit must
+    /// start there, and `cloudOffset` is how far Engram's own background
+    /// writer has confirmed uploading it, which can lag by seconds or minutes.
+    /// A session Engram has never seen answers zero for both. Its reply has
+    /// no digest, so `durable_digest` is always `None` here. Every position
+    /// check reads this; only `covered` asks Engram to flush first.
     fn offsets(&self, session_ref: &str) -> Result<Offsets, ErrorBody> {
-        let reply: Offsets = self.call("session.cover", json!({"sessionRef":session_ref}))?;
-        if reply.cloud_offset > reply.durable_offset {
-            return Err(unavailable("cloud offset exceeds durable offset"));
-        }
-        Ok(reply)
+        checked_offsets(self.call("session.offsets", json!({"sessionRef":session_ref}))?)
     }
-    fn covered(&self, session_ref: &str, end: u64) -> Result<(), ErrorBody> {
-        let reply = self.offsets(session_ref)?;
-        if reply.durable_offset != end
-            || reply.cloud_offset < end
-            || reply.cloud_offset > reply.durable_offset
-        {
+    /// Ask Engram to upload everything admitted so far and wait for the cloud
+    /// to confirm it (`session.cover`, which can take minutes, so the live
+    /// client gives it a longer deadline). Only moves call this: a move must
+    /// know the cloud holds the exact prefix before it completes. Background
+    /// backup reads `offsets` instead and never waits on an upload. Once the
+    /// cloud confirms the prefix, the source may discard its local copy.
+    fn covered(
+        &self,
+        session_ref: &str,
+        end: u64,
+        source: &dyn CutSource,
+    ) -> Result<(), ErrorBody> {
+        let reply =
+            checked_offsets(self.call("session.cover", json!({"sessionRef":session_ref}))?)?;
+        if reply.durable_offset != end || reply.cloud_offset < end {
             return Err(unavailable(
                 "session door has not cloud-covered the exact prefix",
             ));
         }
-        Ok(())
+        source
+            .cloud_confirmed(end)
+            .map_err(|_| unavailable("producer cloud checkpoint failed"))
     }
 
-    /// Verify a recorded baseline, not a retry checkpoint. This is the only
-    /// explicit baseline operation that rereads remote bytes: a durable length
-    /// alone cannot prove the baseline's identity. Lost-reply recovery in
-    /// `checked_offset` also rereads the remote prefix whenever the door sends
-    /// no durable digest, which against today's Engram is every time.
-    /// The bytes are hashed page by page into a discard sink.
+    /// Verify a recorded baseline, not a retry checkpoint, and wait until the
+    /// cloud holds it. Moves call this; background backup calls
+    /// `verify_source` alone, which never waits on an upload.
     pub fn cover_source(
+        &self,
+        session_ref: &str,
+        stream: &str,
+        source: &dyn CutSource,
+    ) -> Result<(), ErrorBody> {
+        self.verify_source(session_ref, stream, source)?;
+        if source.is_empty() {
+            return Ok(());
+        }
+        self.covered(session_ref, source.len(), source)
+    }
+
+    /// Prove Engram's current stream is exactly a recorded baseline. This is
+    /// the only explicit baseline operation that rereads remote bytes: a
+    /// durable length alone cannot prove the baseline's identity. Lost-reply
+    /// recovery in `checked_offset` also rereads the remote prefix whenever
+    /// the door sends no durable digest, which against today's Engram is
+    /// every time. The bytes are hashed page by page into a discard sink.
+    pub fn verify_source(
         &self,
         session_ref: &str,
         stream: &str,
@@ -266,10 +291,25 @@ impl<C: Client> EngramDoor<C> {
         if prior.end_offset != source.len() || prior.digest != source.digest() {
             return Err(mismatch("door does not hold the recorded baseline"));
         }
-        self.covered(session_ref, source.len())
+        Ok(())
     }
 
-    fn checked_offset(&self, session_ref: &str, source: &dyn CutSource) -> Result<u64, ErrorBody> {
+    /// The splice and ownership check every admission and position check
+    /// runs first. Engram's `durableOffset` from `session.offsets` must equal
+    /// the end this source recorded as acknowledged, or exceed it only by
+    /// bytes this source journaled before sending, verified against Engram's
+    /// copy byte for byte. Anything else means another writer or a lost
+    /// stream, and the check fails with `head_backup_stream_diverged`, which
+    /// pauses that head. Returns Engram's reply, whose
+    /// durable offset is where the next admit starts.
+    fn checked_offset(
+        &self,
+        session_ref: &str,
+        source: &dyn CutSource,
+    ) -> Result<Offsets, ErrorBody> {
+        // `session.offsets` answers zero for both offsets for a session Engram
+        // has never seen; a door that refuses with `not_found` instead means
+        // the same thing.
         let offsets = match self.offsets(session_ref) {
             Ok(offsets) => offsets,
             Err(error) if error.code == RefusalCode::CutNotReady => Offsets {
@@ -284,7 +324,7 @@ impl<C: Client> EngramDoor<C> {
             .durable_prefix()
             .map_err(|_| unavailable("producer checkpoint unavailable"))?
         else {
-            return Ok(from);
+            return Ok(offsets);
         };
         let diverged = || unavailable("head_backup_stream_diverged");
         if from < prefix.end_offset || from > source.len() {
@@ -292,8 +332,8 @@ impl<C: Client> EngramDoor<C> {
         }
         if from == prefix.end_offset {
             // A door that reports a digest lets this catch a same-length
-            // divergence; today's cover never does, so this check is skipped
-            // and the recorded prefix is trusted by length alone.
+            // divergence; `session.offsets` never does, so this check is
+            // skipped and the recorded prefix is trusted by length alone.
             if offsets
                 .durable_digest
                 .as_ref()
@@ -301,7 +341,7 @@ impl<C: Client> EngramDoor<C> {
             {
                 return Err(diverged());
             }
-            return Ok(from);
+            return Ok(offsets);
         }
         // Only a persisted admission intent can explain an unacknowledged advance.
         // Its local immutable bytes still need verification against Engram's prefix.
@@ -313,10 +353,10 @@ impl<C: Client> EngramDoor<C> {
             return Err(diverged());
         }
         let digest = source.digest_at(from).map_err(|_| diverged())?;
-        // Today's cover reply has no digest, so recovery always takes the
-        // second branch and reads Engram's whole stream back to compare it.
-        if let Some(remote) = offsets.durable_digest {
-            if remote != digest {
+        // The `session.offsets` reply has no digest, so recovery always takes
+        // the second branch and reads Engram's whole stream back to compare it.
+        if let Some(remote) = &offsets.durable_digest {
+            if remote != &digest {
                 return Err(diverged());
             }
         } else {
@@ -326,16 +366,32 @@ impl<C: Client> EngramDoor<C> {
             }
         }
         tracing::info!(target: "head_backup", reason = "head_backup_verified_inflight_recovery", session_ref, end = from, "verified a lost admission reply before confirming its prefix");
-        Ok(from)
+        Ok(offsets)
     }
 
-    /// Append only the not-yet-durable suffix of an immutable producer cut.
+    /// Admit the not-yet-durable suffix, then wait until Engram's cloud holds
+    /// the whole source. Moves call this; background backup calls
+    /// `append_source`, which never waits on an upload.
+    pub fn admit_source(
+        &self,
+        session_ref: &str,
+        stream: &str,
+        source: &dyn CutSource,
+    ) -> Result<(), ErrorBody> {
+        self.append_source(session_ref, stream, source)?;
+        // Do not record the exported step until Engram confirms remote coverage: a
+        // receiver needs every byte even if this machine sleeps immediately afterwards.
+        self.covered(session_ref, source.len(), source)
+    }
+
+    /// Append only the not-yet-durable suffix of an immutable producer cut,
+    /// returning once Engram durably holds it on this machine.
     /// Normal retries require the recorded durable end and optional digest.
     /// Only a journaled in-flight admission may recover an advance, after
     /// verifying its exact prefix rather than trusting an offset alone.
     /// Peak adapter storage is one raw cap-sized buffer plus its 2*cap hex
     /// string and bounded RPC serialization copies, O(cap), not O(source.len()).
-    pub fn admit_source(
+    pub fn append_source(
         &self,
         session_ref: &str,
         stream: &str,
@@ -345,7 +401,7 @@ impl<C: Client> EngramDoor<C> {
         if !is_digest(source.digest()) {
             return Err(mismatch("invalid prepared digest"));
         }
-        let mut from = self.checked_offset(session_ref, source)?;
+        let mut from = self.checked_offset(session_ref, source)?.durable_offset;
         if from > source.len() {
             return Err(mismatch("door is ahead of the prepared export"));
         }
@@ -429,9 +485,7 @@ impl<C: Client> EngramDoor<C> {
                 .confirmed(from)
                 .map_err(|_| unavailable("producer durability checkpoint failed"))?;
         }
-        // Do not record the exported step until Engram confirms remote coverage: a
-        // receiver needs every byte even if this machine sleeps immediately afterwards.
-        self.covered(session_ref, from)
+        Ok(())
     }
 }
 
@@ -441,12 +495,34 @@ impl<C: Client> Door for EngramDoor<C> {
         session_ref: &str,
         stream: &str,
         source: &dyn CutSource,
-    ) -> Result<(), ErrorBody> {
+    ) -> Result<u64, ErrorBody> {
         identity(session_ref, stream)?;
-        let from = self.checked_offset(session_ref, source)?;
+        let offsets = self.checked_offset(session_ref, source)?;
         source
-            .confirmed(from)
-            .map_err(|_| unavailable("producer durability checkpoint failed"))
+            .confirmed(offsets.durable_offset)
+            .map_err(|_| unavailable("producer durability checkpoint failed"))?;
+        // Free local bytes only as far as Engram's cloud copy reaches, read
+        // from the same reply the checks above used.
+        source
+            .cloud_confirmed(offsets.cloud_offset)
+            .map_err(|_| unavailable("producer cloud checkpoint failed"))?;
+        Ok(offsets.cloud_offset)
+    }
+    fn append_source(
+        &self,
+        session_ref: &str,
+        stream: &str,
+        source: &dyn CutSource,
+    ) -> Result<(), ErrorBody> {
+        EngramDoor::append_source(self, session_ref, stream, source)
+    }
+    fn verify_source(
+        &self,
+        session_ref: &str,
+        stream: &str,
+        source: &dyn CutSource,
+    ) -> Result<(), ErrorBody> {
+        EngramDoor::verify_source(self, session_ref, stream, source)
     }
     fn current_len(&self, session_ref: &str) -> Result<u64, ErrorBody> {
         identity(session_ref, STREAM)?;
@@ -538,11 +614,19 @@ struct ReadReply {
 struct Offsets {
     durable_offset: u64,
     cloud_offset: u64,
-    /// Digest of the durable prefix, when the door reports one. `session.cover`
-    /// in today's Engram replies with the two offsets only, so a cover reply
-    /// always leaves this `None`.
+    /// Digest of the durable prefix, when the door reports one. Today's Engram
+    /// replies to `session.offsets`, `session.cover` and `session.admit` with
+    /// the two offsets only, so this is always `None` against it.
     #[serde(default, alias = "digest")]
     durable_digest: Option<String>,
+}
+/// Engram's cloud copy is uploaded from what it holds locally, so it can never
+/// be longer; a reply saying otherwise is not trusted for any check.
+fn checked_offsets(reply: Offsets) -> Result<Offsets, ErrorBody> {
+    if reply.cloud_offset > reply.durable_offset {
+        return Err(unavailable("cloud offset exceeds durable offset"));
+    }
+    Ok(reply)
 }
 fn identity(session_ref: &str, stream: &str) -> Result<(), ErrorBody> {
     if stream != STREAM || session_ref.len() != 32 || !session_ref.bytes().all(is_hex) {
