@@ -20,12 +20,24 @@ impl Participant {
     ) -> crate::opencode_rows::Result<Option<Self>> {
         Self::open_configured(store, rows, None)
     }
+    #[cfg(test)]
     pub(crate) fn open_configured(
         store: std::sync::Arc<cortexkit_store::SqliteStore>,
         rows: Option<crate::opencode_rows::Config>,
         config: Option<crate::head_backup::Config>,
     ) -> crate::opencode_rows::Result<Option<Self>> {
-        let opencode = opencode::Participant::open(store.clone(), rows)?.map(std::sync::Arc::new);
+        Self::open_configured_with(store, rows, config, false)
+    }
+    /// `defer` opens without waiting for the scan cache's one-time move; the
+    /// caller starts it with [`Self::start_scan_move`] once the module serves.
+    pub(crate) fn open_configured_with(
+        store: std::sync::Arc<cortexkit_store::SqliteStore>,
+        rows: Option<crate::opencode_rows::Config>,
+        config: Option<crate::head_backup::Config>,
+        defer: bool,
+    ) -> crate::opencode_rows::Result<Option<Self>> {
+        let opencode =
+            opencode::Participant::open_with(store.clone(), rows, defer)?.map(std::sync::Arc::new);
         let backup = config
             .filter(|c| c.enabled)
             .map(|c| crate::head_backup::Backup::open(store, c, opencode.clone()))
@@ -34,6 +46,25 @@ impl Participant {
             return Ok(None);
         }
         Ok(Some(Self { opencode, backup }))
+    }
+    /// Finish the scan cache's one-time move in the background, if opening
+    /// deferred it. Head backup and agent-data operations wait for it.
+    pub(crate) fn start_scan_move(
+        &self,
+        report: impl Fn(Option<String>) + Send + 'static,
+    ) -> crate::opencode_rows::Result<Option<std::thread::JoinHandle<()>>> {
+        match &self.opencode {
+            Some(p) => p.engine.start_scan_move(report),
+            None => Ok(None),
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn scan_phase(&self) -> Option<crate::opencode_rows::scan_file::Phase> {
+        self.opencode.as_ref().map(|p| p.engine.scan_phase())
+    }
+    #[cfg(test)]
+    pub(crate) fn backup(&self) -> Option<&crate::head_backup::Backup> {
+        self.backup.as_ref()
     }
     pub(crate) fn activation_status(&self, request: &Request) -> Option<ErrorBody> {
         self.opencode
@@ -75,6 +106,16 @@ impl Participant {
         door: &dyn Door,
         host: &dyn HostReader,
     ) -> Result<Value, ErrorBody> {
+        // Until the scan cache's one-time move finishes, nothing that could read
+        // or write the scan tables runs; a status read touches neither.
+        if request.op() != cortexkit_role_agent_data::Op::Status {
+            if let Some(Err(error)) = self.opencode.as_ref().map(|p| p.engine.require_scan()) {
+                return Err(thalamus_harness::agent_data::constrain_refusal(
+                    request.op(),
+                    ErrorBody::new(RefusalCode::Busy, error.to_string()),
+                ));
+            }
+        }
         let run = |ledger: &mut thalamus_harness::Ledger, door: &dyn Door| match &self.opencode {
             Some(p) => p.dispatch(ledger, request, door),
             None => ledger.agent_data(request, host, door),

@@ -30,6 +30,7 @@ mod http;
 pub(crate) mod incremental;
 pub(crate) mod native;
 mod scan;
+pub(crate) mod scan_file;
 mod short;
 mod staging;
 
@@ -178,6 +179,7 @@ pub struct Engine {
     observer: std::sync::Mutex<Option<native::Reader>>,
     fast_generation: std::sync::Mutex<std::collections::HashMap<String, incremental::Fence>>,
     pub(crate) reads: incremental::Reads,
+    scan: Arc<std::sync::Mutex<scan_file::Phase>>,
 }
 
 impl Engine {
@@ -185,7 +187,27 @@ impl Engine {
         self.staging_directory
             .join(format!("opencode-{}.{}", uuid::Uuid::new_v4(), extension))
     }
+    /// Open the engine, finishing the scan cache's one-time move first if a
+    /// start has not finished it yet.
     pub fn open(store: Arc<SqliteStore>, config: Option<Config>) -> Result<Option<Self>> {
+        Self::open_with(store, config, false)
+    }
+
+    /// Open the engine without waiting for the scan cache's one-time move. The
+    /// engine then refuses everything that uses the scan tables until
+    /// [`Self::start_scan_move`] has finished the move.
+    pub(crate) fn open_deferred(
+        store: Arc<SqliteStore>,
+        config: Option<Config>,
+    ) -> Result<Option<Self>> {
+        Self::open_with(store, config, true)
+    }
+
+    fn open_with(
+        store: Arc<SqliteStore>,
+        config: Option<Config>,
+        defer: bool,
+    ) -> Result<Option<Self>> {
         let Some(config) = config else {
             return Ok(None);
         };
@@ -214,6 +236,12 @@ impl Engine {
             .filter(|p| !p.as_os_str().is_empty())
             .ok_or("file-backed module store required")?
             .to_owned();
+        let ready = if defer {
+            scan_file::open_ready(&store, &staging_directory)?
+        } else {
+            scan_file::open(&store, &staging_directory)?;
+            true
+        };
         let digests = crate::spool_digest::Cache::open(store.clone())?;
         Ok(Some(Self {
             store,
@@ -223,6 +251,11 @@ impl Engine {
             observer: std::sync::Mutex::new(None),
             fast_generation: std::sync::Mutex::new(std::collections::HashMap::new()),
             reads: incremental::Reads::default(),
+            scan: Arc::new(std::sync::Mutex::new(if ready {
+                scan_file::Phase::Ready
+            } else {
+                scan_file::Phase::Moving
+            })),
         }))
     }
 
@@ -281,6 +314,10 @@ impl Engine {
     }
 
     pub(crate) fn prepare_short(&self, reference: &str, path: &Path) -> Result<Prepared> {
+        // Refuse before scanning every row of the session and its children:
+        // without hashes that describe the committed cut, that scan cannot
+        // produce a safe cut anyway.
+        self.require_baseline(reference)?;
         self.reconcile_head(reference)?;
         self.prepare_changes(reference, path, true)?
             .ok_or_else(|| "missing_move_segment".into())
@@ -323,6 +360,9 @@ impl Engine {
         snapshot: Snapshot,
     ) -> Result<Prepared> {
         let root = self.resolve(&snapshot, reference)?.ok_or("unknown_ref")?;
+        // Deletions are found from the previous hashes, so a lost hash index
+        // would silently drop tombstones from the cut.
+        self.require_baseline(reference)?;
         let source_version = snapshot.source_version(&root)?;
         self.connection(|conn| {
             let tx = conn.unchecked_transaction()?;
@@ -368,35 +408,128 @@ impl Engine {
 
     /// Compare-and-swap prevents two exports prepared from the same cut from
     /// silently overwriting each other's committed index.
+    ///
+    /// Commits `store.db` first, then the hashes in `scan.db`, then drops the
+    /// store's copy of a whole-closure preparation's hashes. A crash after the
+    /// first step leaves the cache one cut behind; opening finishes it from the
+    /// preparation data each file still holds (see `scan_file`).
     pub fn commit(&self, token: &str) -> Result<()> {
+        let reference: String = self.connection(|conn| {
+            Ok(conn.query_row(
+                "SELECT ref FROM oc_rows_prepare WHERE token=?1",
+                [token],
+                |r| r.get(0),
+            )?)
+        })?;
+        self.require_baseline(&reference)?;
         self.connection(|conn| {
             let tx = conn.unchecked_transaction()?;
-            let (reference, base): (String, Option<String>) = tx.query_row("SELECT ref,base_cut FROM oc_rows_prepare WHERE token=?1", [token], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let base: Option<String> = tx.query_row("SELECT base_cut FROM oc_rows_prepare WHERE token=?1", [token], |r| r.get(0))?;
             if index(&tx, &reference)?.map(|p| p.cut_id) != base { return fail("stale_preparation"); }
-            let incremental = tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='hb_scan_cut')",[],|r|r.get::<_,bool>(0))? && tx.query_row("SELECT EXISTS(SELECT 1 FROM hb_scan_cut WHERE token=?1)",[token],|r|r.get::<_,bool>(0))?;
-            if incremental {
-                tx.execute("DELETE FROM oc_rows_hash WHERE ref=?1 AND (table_name,row_key) IN (SELECT table_name,row_key FROM hb_scan_delta WHERE token=?2)",params![reference,token])?;
-                tx.execute("INSERT INTO oc_rows_hash SELECT ?1,table_name,row_key,hash FROM hb_scan_delta WHERE token=?2 AND hash IS NOT NULL",params![reference,token])?;
-                tx.execute("DELETE FROM hb_scan_row WHERE ref=?1 AND (table_name,row_key) IN (SELECT table_name,row_key FROM hb_scan_delta WHERE token=?2 AND hash IS NULL)",params![reference,token])?;
-                tx.execute("DELETE FROM hb_scan_dirty WHERE ref=?1 AND (table_name,row_key) IN (SELECT table_name,row_key FROM hb_scan_delta WHERE token=?2)",params![reference,token])?;
-            } else {
-                tx.execute("DELETE FROM oc_rows_hash WHERE ref=?1", [&reference])?;
-                tx.execute("INSERT INTO oc_rows_hash SELECT ?1,table_name,row_key,hash FROM oc_rows_pending WHERE token=?2", params![reference, token])?;
-            }
             tx.execute("INSERT OR REPLACE INTO oc_rows_cut SELECT ref,cut_id,end_offset,format FROM oc_rows_prepare WHERE token=?1", [token])?;
-            discard(&tx, token)?;
+            tx.execute("DELETE FROM oc_rows_prepare WHERE token=?1", [token])?;
             tx.commit()?;
             Ok(())
-        })
+        })?;
+        scan_file::crash_point("commit_store_committed")?;
+        let applied = self.connection(|conn| {
+            scan_file::apply_cut(conn, &reference, token)?;
+            scan_file::tag(conn, &reference)
+        })?;
+        scan_file::crash_point("commit_scan_committed")?;
+        self.connection(|conn| {
+            conn.execute("DELETE FROM oc_rows_pending WHERE token=?1", [token])?;
+            Ok(())
+        })?;
+        if applied.as_deref() != Some(token) {
+            return fail("backup_baseline_missing");
+        }
+        Ok(())
     }
 
     pub fn abort(&self, token: &str) -> Result<()> {
         self.connection(|conn| {
             let tx = conn.unchecked_transaction()?;
-            discard(&tx, token)?;
+            tx.execute("DELETE FROM oc_rows_pending WHERE token=?1", [token])?;
+            tx.execute("DELETE FROM oc_rows_prepare WHERE token=?1", [token])?;
+            tx.commit()?;
+            Ok(())
+        })?;
+        // Leftovers of a crash between the two are dropped when the engine opens.
+        scan_file::crash_point("abort_store_committed")?;
+        self.connection(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute("DELETE FROM scan.hb_scan_cut WHERE token=?1", [token])?;
+            tx.execute("DELETE FROM scan.hb_scan_delta WHERE token=?1", [token])?;
             tx.commit()?;
             Ok(())
         })
+    }
+
+    pub(crate) fn scan_phase(&self) -> scan_file::Phase {
+        self.scan.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// Refuse while the scan cache's one-time move has not finished.
+    pub(crate) fn require_scan(&self) -> Result<()> {
+        match self.scan_phase() {
+            scan_file::Phase::Ready => Ok(()),
+            scan_file::Phase::Moving => fail("scan_cache_moving"),
+            scan_file::Phase::Failed(reason) => fail(&format!("scan_cache_unavailable: {reason}")),
+        }
+    }
+
+    /// Finish the scan cache's one-time move on a thread of its own, if this
+    /// engine was opened before it finished. `report` receives `None` once the
+    /// cache is ready, or the reason it is not.
+    pub(crate) fn start_scan_move(
+        &self,
+        report: impl Fn(Option<String>) + Send + 'static,
+    ) -> Result<Option<std::thread::JoinHandle<()>>> {
+        if self.scan_phase() != scan_file::Phase::Moving {
+            return Ok(None);
+        }
+        report(Some("scan_cache_moving".into()));
+        let store = self.store.clone();
+        let directory = self.staging_directory.clone();
+        let phase = self.scan.clone();
+        // A test's simulated crash armed on the calling thread fires in the move.
+        #[cfg(test)]
+        let armed = scan_file::take_crash_point();
+        let thread = std::thread::Builder::new()
+            .name("scan-cache-move".into())
+            .spawn(move || {
+                #[cfg(test)]
+                if let Some(point) = armed {
+                    scan_file::crash_at(point);
+                }
+                let next = match scan_file::finish(&store, &directory) {
+                    Ok(()) => scan_file::Phase::Ready,
+                    Err(error) => {
+                        tracing::warn!(target: "head_backup", reason = "scan_cache_move_failed", error = %error, "scan cache move failed; head backup and moves stay held until the next start resumes it");
+                        scan_file::Phase::Failed(error.to_string())
+                    }
+                };
+                let reason = match &next {
+                    scan_file::Phase::Failed(reason) => {
+                        Some(format!("scan_cache_unavailable: {reason}"))
+                    }
+                    _ => None,
+                };
+                *phase.lock().unwrap_or_else(|p| p.into_inner()) = next;
+                report(reason);
+            })?;
+        Ok(Some(thread))
+    }
+
+    /// Refuse with `backup_baseline_missing` unless this reference's hashes in
+    /// `scan.db` describe the store's committed cut.
+    pub(crate) fn require_baseline(&self, reference: &str) -> Result<()> {
+        self.require_scan()?;
+        if self.connection(|c| scan_file::baseline(c, reference))? {
+            self.forget_observation(reference)?;
+        }
+        Ok(())
     }
 
     pub fn diverged(&self, incoming: &Cut) -> Result<Diverged> {
@@ -462,20 +595,6 @@ fn index(conn: &Connection, reference: &str) -> Result<Option<Index>> {
             },
         )
         .optional()?)
-}
-
-fn discard(conn: &Connection, token: &str) -> Result<()> {
-    if conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='hb_scan_cut')",
-        [],
-        |r| r.get::<_, bool>(0),
-    )? {
-        conn.execute("DELETE FROM hb_scan_cut WHERE token=?1", [token])?;
-        conn.execute("DELETE FROM hb_scan_delta WHERE token=?1", [token])?;
-    }
-    conn.execute("DELETE FROM oc_rows_pending WHERE token=?1", [token])?;
-    conn.execute("DELETE FROM oc_rows_prepare WHERE token=?1", [token])?;
-    Ok(())
 }
 
 #[cfg(test)]

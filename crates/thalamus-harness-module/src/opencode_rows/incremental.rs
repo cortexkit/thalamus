@@ -205,7 +205,8 @@ impl Engine {
         {
             return fail("head_backup_scan_schema_ahead");
         }
-        Ok(())
+        // The tables themselves live in the attached scan file.
+        self.connection(super::scan_file::drop_shadowing)
     }
 
     fn scan_state<T: serde::de::DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {

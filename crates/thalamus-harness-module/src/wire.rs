@@ -271,10 +271,18 @@ pub(crate) fn open_runtime(
             machine_id,
         )) as Arc<dyn crate::head_backup::HeadSource>
     });
+    // The scan cache's one-time move out of store.db can take tens of seconds
+    // on a large store, so it runs after opening, on its own thread, while the
+    // module serves; head backup and agent-data operations wait for it.
     let participant =
-        crate::agent_data::Participant::open_configured(store.clone(), rows, backup)?.map(Arc::new);
+        crate::agent_data::Participant::open_configured_with(store.clone(), rows, backup, true)?
+            .map(Arc::new);
     if let (Some(participant), Some(source)) = (&participant, head_source) {
         participant.set_head_source(source);
+    }
+    if let Some(participant) = &participant {
+        let health = health.clone();
+        participant.start_scan_move(move |reason| health.scan_cache(reason))?;
     }
     let manager = configure_opencode(
         config,

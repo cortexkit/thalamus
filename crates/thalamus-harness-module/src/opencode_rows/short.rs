@@ -154,6 +154,9 @@ impl Engine {
         allow_empty: bool,
         limit: u64,
     ) -> Result<Option<Prepared>> {
+        // Unchanged rows are skipped and deletions found by comparing with the
+        // previous hashes, which are only usable while they describe the cut.
+        self.require_baseline(reference)?;
         let count: i64 = self.connection(|c| {
             Ok(c.query_row(
                 "SELECT COUNT(*) FROM hb_scan_dirty WHERE ref=?1",
@@ -310,10 +313,20 @@ impl Engine {
             .start_offset
             .checked_add(segment.length)
             .ok_or("offset overflow")?;
+        // The cache records the preparation before the store does. A crash
+        // between them leaves a cache entry no store preparation names, which
+        // the next open drops; the reverse would let a commit find no delta.
+        self.connection(|c| {
+            c.execute(
+                "INSERT INTO scan.hb_scan_cut(token,ref,base_cut) VALUES (?1,?2,?3)",
+                params![token, reference, cut.base_cut],
+            )?;
+            Ok(())
+        })?;
+        scan_file::crash_point("prepare_scan_recorded")?;
         self.connection(|c| {
             let tx = c.unchecked_transaction()?;
             if index(&tx,reference)?.map(|i|i.cut_id) != cut.base_cut { return fail("stale_preparation"); }
-            tx.execute("INSERT INTO hb_scan_cut VALUES (?1)",[&token])?;
             tx.execute("INSERT INTO oc_rows_prepare(token,ref,cut_id,base_cut,end_offset,format,path,length,sha256) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",params![token,reference,cut.cut_id,cut.base_cut,i64::try_from(end_offset)?,cut.format,path.to_str().ok_or("non-UTF-8 segment path")?,i64::try_from(segment.length)?,segment.sha256])?;
             tx.commit()?;
             Ok(())

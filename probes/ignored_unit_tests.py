@@ -170,10 +170,13 @@ LOCAL_BENCHMARKS = {
     "thalamus-runner-core compaction::performance::long_session_boundary_benchmark",
 }
 
-# Explicit capacity proof: 175,000 synthetic rows exceed SQLite's single-value limit.
-# Run on Linux with --ignored --nocapture; prints time, peak RSS and database/WAL size.
+# Explicit capacity proofs, run on Linux with --ignored --nocapture. 175,000 synthetic
+# rows exceed SQLite's single-value limit (prints time, peak RSS and database/WAL size).
 LOCAL_CAPACITY = {
     "thalamus-harness-module runner::store::entries::tests::stores_175000_entries_beyond_single_value_limit_and_pages",
+    # Builds a store with about 2.1 GB of head-backup scan tables and prints how long
+    # moving them into scan.db takes and the peak extra disk it uses.
+    "thalamus-harness-module opencode_rows::tests::scan_cache::scan_table_move_time_and_peak_disk_at_production_size",
 }
 
 REGISTERED = CORPUS_REPLAYS | LOCAL_HOST_BINARY | LOCAL_BENCHMARKS | LOCAL_CAPACITY

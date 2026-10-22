@@ -86,6 +86,17 @@ async fn a_full_start_records_exactly_the_reported_chains() {
         "every feature must be running for the start to apply every chain"
     );
 
+    // The scan cache's one-time move runs on its own thread after opening.
+    let participant = opened.participant.as_ref().unwrap();
+    let waited = std::time::Instant::now();
+    while participant.scan_phase() != Some(crate::opencode_rows::scan_file::Phase::Ready) {
+        assert!(
+            waited.elapsed() < Duration::from_secs(60),
+            "scan cache move did not finish: {:?}",
+            participant.scan_phase()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let recorded: std::collections::BTreeMap<String, u32> = store
         .with_read(|conn| {
             conn.prepare(
@@ -98,6 +109,30 @@ async fn a_full_start_records_exactly_the_reported_chains() {
     let reported: std::collections::BTreeMap<String, u32> =
         serde_json::from_str(&crate::cli::migration_chains()).unwrap();
     assert_eq!(recorded, reported);
+    // The scan cache's one-time move ends with a VACUUM. SQLite's VACUUM copies
+    // each table in rowid order and gives fresh rowids to a table with neither an
+    // INTEGER PRIMARY KEY nor any index (sqlite3.c xferOptimization, OP_NewRowid).
+    // Those tables were reviewed for any stored rowid; a new one must be reviewed
+    // and listed too.
+    let renumbered: Vec<String> = store
+        .with_read(|conn| {
+            conn.prepare(
+                "SELECT m.name FROM sqlite_master m WHERE m.type='table' AND m.name NOT LIKE 'sqlite_%' \
+                 AND NOT EXISTS (SELECT 1 FROM pragma_table_list t WHERE t.schema='main' AND t.name=m.name AND t.wr=1) \
+                 AND NOT ((SELECT COUNT(*) FROM pragma_table_info(m.name) WHERE pk>0)=1 \
+                      AND (SELECT upper(type) FROM pragma_table_info(m.name) WHERE pk>0)='INTEGER') \
+                 AND NOT EXISTS (SELECT 1 FROM pragma_index_list(m.name)) \
+                 ORDER BY m.name",
+            )?
+            .query_map([], |row| row.get(0))?
+            .collect()
+        })
+        .unwrap();
+    assert_eq!(
+        renumbered,
+        crate::opencode_rows::scan_file::RENUMBERED_BY_VACUUM,
+        "a table whose rowids VACUUM may renumber is not on the reviewed list"
+    );
     drop(opened);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -486,4 +521,98 @@ fn manifest_announces_agent_data_with_all_harness_session_types() {
     );
     drop(ledger);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A start does not wait for the scan cache's one-time move out of `store.db`:
+/// it runs on its own thread while the module serves. Until it finishes, health
+/// names it, head backup passes do nothing, and agent-data operations other
+/// than status are refused as busy. Then all three return to normal.
+#[test]
+fn scan_cache_move_runs_after_opening_and_holds_backup_and_moves() {
+    use cortexkit_role_agent_data::Op;
+    use serde_json::json;
+    use subc_protocol::Principal;
+    use thalamus_harness::agent_data::UnwiredDoor;
+    let root = scratch::scratch("scan-cache-deferred");
+    let opencode_db = root.join("opencode.db");
+    let conn = rusqlite::Connection::open(&opencode_db).unwrap();
+    conn.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
+    conn.execute_batch(include_str!("opencode_rows/tests/schema.sql"))
+        .unwrap();
+    conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA user_version=1;")
+        .unwrap();
+    drop(conn);
+    let (store, ledger) = open(&root.join("store.db"));
+    let rows = crate::opencode_rows::Config {
+        database: opencode_db,
+        server_url: "http://127.0.0.1:1".into(),
+        busy_timeout_ms: 100,
+    };
+    let backup = crate::head_backup::Config {
+        enabled: true,
+        pi_sessions: Some(root.join("pi")),
+    };
+    let participant = crate::agent_data::Participant::open_configured_with(
+        store.clone(),
+        Some(rows),
+        Some(backup),
+        true,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        participant.scan_phase(),
+        Some(crate::opencode_rows::scan_file::Phase::Moving)
+    );
+    let caller = Principal::Reserved {
+        module_id: "entorhinal".into(),
+    };
+    let call = |op: Op| {
+        let params = json!({"refs":[],"cutId":"0123456789abcdef0123456789abcdef"});
+        let bytes = serde_json::to_vec(&json!({"method":op.method(),"params":params})).unwrap();
+        crate::agent_data::dispatch_with_participant(
+            Some(&ledger),
+            Some(&caller),
+            &bytes,
+            &UnwiredDoor,
+            Some(&participant),
+        )
+    };
+    let refused = call(Op::Prepare).unwrap_err();
+    assert!(refused.message.contains("scan_cache_moving"), "{refused:?}");
+    if let Err(error) = call(Op::Status) {
+        assert!(!error.message.contains("scan_cache"), "{error:?}");
+    }
+    participant
+        .backup()
+        .unwrap()
+        .tick(&UnwiredDoor, 1_000)
+        .expect("a held pass is not an error");
+    let health = Arc::new(Health::default());
+    let reported = health.clone();
+    let history = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = history.clone();
+    let mover = participant
+        .start_scan_move(move |reason| {
+            seen.lock().unwrap().push(reason.clone());
+            reported.scan_cache(reason);
+        })
+        .unwrap()
+        .expect("the move was deferred");
+    mover.join().unwrap();
+    assert_eq!(
+        *history.lock().unwrap(),
+        vec![Some("scan_cache_moving".to_string()), None],
+        "health must show the move while it runs, then ready"
+    );
+    let done = health.report().2["components"]["scan_cache"].clone();
+    assert_eq!(done, json!({"ready":true,"reason":null}));
+    assert_eq!(
+        participant.scan_phase(),
+        Some(crate::opencode_rows::scan_file::Phase::Ready)
+    );
+    if let Err(error) = call(Op::Prepare) {
+        assert!(!error.message.contains("scan_cache"), "{error:?}");
+    }
+    let _ = std::fs::remove_dir_all(&root);
 }

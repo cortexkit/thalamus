@@ -63,30 +63,26 @@ impl Engine {
         let staged = &durable;
         let source =
             Connection::open_with_flags(&staged.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        // The store records the cut first and the cache its hashes second, so
+        // the cache is never ahead of the store. A retry after a crash between
+        // them finds the cut already recorded and writes only the hashes.
         self.connection(|conn| {
             let tx = conn.unchecked_transaction()?;
             if let Some(previous) = super::index(&tx, &staged.cut.reference)? {
+                // The same preparation, already recorded: its cut id is a fresh
+                // UUID minted for that one preparation, and the length and format
+                // must agree too. Any other fold naming a recorded cut falls
+                // through to the base check below and is refused as stale.
+                if previous.cut_id == staged.cut.cut_id
+                    && previous.end_offset == staged.end_offset
+                    && previous.format == staged.cut.format
+                {
+                    return Ok(());
+                }
                 if staged.cut.base_cut.as_deref() != Some(&previous.cut_id)
                     || staged.cut.start_offset != previous.end_offset
                 {
                     return fail("stale_preparation");
-                }
-            }
-            tx.execute(
-                "DELETE FROM oc_rows_hash WHERE ref=?1",
-                [&staged.cut.reference],
-            )?;
-            {
-                let mut query = source.prepare("SELECT table_name,row_key,hash FROM fold")?;
-                let mut rows = query.query([])?;
-                let mut insert = tx.prepare("INSERT INTO oc_rows_hash VALUES (?1,?2,?3,?4)")?;
-                while let Some(row) = rows.next()? {
-                    insert.execute(params![
-                        staged.cut.reference,
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?
-                    ])?;
                 }
             }
             tx.execute(
@@ -98,6 +94,36 @@ impl Engine {
                     staged.cut.format
                 ],
             )?;
+            tx.commit()?;
+            Ok(())
+        })?;
+        super::scan_file::crash_point("staged_store_committed")?;
+        self.connection(|conn| {
+            if super::scan_file::tag(conn, &staged.cut.reference)?.as_deref()
+                == Some(staged.cut.cut_id.as_str())
+            {
+                return Ok(());
+            }
+            let tx = conn.unchecked_transaction()?;
+            tx.execute(
+                "DELETE FROM scan.oc_rows_hash WHERE ref=?1",
+                [&staged.cut.reference],
+            )?;
+            {
+                let mut query = source.prepare("SELECT table_name,row_key,hash FROM fold")?;
+                let mut rows = query.query([])?;
+                let mut insert =
+                    tx.prepare("INSERT INTO scan.oc_rows_hash VALUES (?1,?2,?3,?4)")?;
+                while let Some(row) = rows.next()? {
+                    insert.execute(params![
+                        staged.cut.reference,
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?
+                    ])?;
+                }
+            }
+            super::scan_file::set_tag(&tx, &staged.cut.reference, &staged.cut.cut_id)?;
             tx.commit()?;
             Ok(())
         })

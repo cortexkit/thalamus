@@ -116,14 +116,21 @@ impl Engine {
         Ok(())
     }
 
+    /// Records the activated cut in the store, then its hashes in the scan
+    /// cache, so the cache is never ahead of the store. A retry after a crash
+    /// between them finds the cut recorded and writes only the hashes.
     fn confirm_activation(&self, staged: &Staged) -> Result<()> {
         self.connection(|conn| {
             let tx = conn.unchecked_transaction()?;
             let previous = super::index(&tx, &staged.cut.reference)?;
-            if previous
-                .as_ref()
-                .is_some_and(|p| p.cut_id == staged.cut.cut_id && p.end_offset == staged.end_offset)
-            {
+            // Only the preparation that recorded this cut: same cut id (a UUID
+            // minted per preparation), length and format. Any other fold falls
+            // through to the base check and is refused as stale.
+            if previous.as_ref().is_some_and(|p| {
+                p.cut_id == staged.cut.cut_id
+                    && p.end_offset == staged.end_offset
+                    && p.format == staged.cut.format
+            }) {
                 return Ok(());
             }
             if previous.as_ref().map(|p| p.cut_id.as_str()) != staged.cut.base_cut.as_deref()
@@ -132,7 +139,27 @@ impl Engine {
                 return fail("stale_preparation");
             }
             tx.execute(
-                "DELETE FROM oc_rows_hash WHERE ref=?1",
+                "INSERT OR REPLACE INTO oc_rows_cut VALUES (?1,?2,?3,?4)",
+                params![
+                    staged.cut.reference,
+                    staged.cut.cut_id,
+                    i64::try_from(staged.end_offset)?,
+                    staged.cut.format
+                ],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })?;
+        super::scan_file::crash_point("activation_store_committed")?;
+        self.connection(|conn| {
+            if super::scan_file::tag(conn, &staged.cut.reference)?.as_deref()
+                == Some(staged.cut.cut_id.as_str())
+            {
+                return Ok(());
+            }
+            let tx = conn.unchecked_transaction()?;
+            tx.execute(
+                "DELETE FROM scan.oc_rows_hash WHERE ref=?1",
                 [&staged.cut.reference],
             )?;
             staged.visit(|record| {
@@ -145,21 +172,13 @@ impl Engine {
                 {
                     unarchive(&table, &mut row);
                     tx.execute(
-                        "INSERT INTO oc_rows_hash VALUES (?1,?2,?3,?4)",
+                        "INSERT INTO scan.oc_rows_hash VALUES (?1,?2,?3,?4)",
                         params![staged.cut.reference, table, key, super::row_hash(&row)],
                     )?;
                 }
                 Ok(())
             })?;
-            tx.execute(
-                "INSERT OR REPLACE INTO oc_rows_cut VALUES (?1,?2,?3,?4)",
-                params![
-                    staged.cut.reference,
-                    staged.cut.cut_id,
-                    i64::try_from(staged.end_offset)?,
-                    staged.cut.format
-                ],
-            )?;
+            super::scan_file::set_tag(&tx, &staged.cut.reference, &staged.cut.cut_id)?;
             tx.commit()?;
             Ok(())
         })

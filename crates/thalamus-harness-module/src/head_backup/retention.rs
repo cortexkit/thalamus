@@ -134,9 +134,12 @@ pub(crate) fn erase_stream(
     tx: &rusqlite::Transaction<'_>,
     reference: &str,
 ) -> rusqlite::Result<()> {
+    // The scan tables live in the attached scan file while the module runs and
+    // are absent when the removals journal replays at store open; either way
+    // the unqualified name reaches the one copy that exists.
     let exists = |table: &str| -> rusqlite::Result<bool> {
         tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_list WHERE type='table' AND name=?1)",
             [table],
             |r| r.get(0),
         )
@@ -150,6 +153,7 @@ pub(crate) fn erase_stream(
         "hb_scan_dirty",
         "hb_scan_owner",
         "oc_rows_hash",
+        "oc_rows_hash_cut",
         "oc_rows_cut",
         "oc_agent_stream",
     ] {
@@ -158,24 +162,8 @@ pub(crate) fn erase_stream(
         }
     }
     if exists("hb_scan_state")? {
-        for prefix in [
-            "initialized",
-            "closed_seen",
-            "highwater",
-            "last_poll",
-            "reconcile_needed",
-            "observation",
-        ] {
-            tx.execute(
-                "DELETE FROM hb_scan_state WHERE key=?1",
-                [format!("{prefix}:{reference}")],
-            )?;
-        }
-        for table in ["session", "message", "part"] {
-            tx.execute(
-                "DELETE FROM hb_scan_state WHERE key=?1",
-                [format!("tail:{reference}:{table}")],
-            )?;
+        for key in crate::opencode_rows::scan_file::state_keys(reference) {
+            tx.execute("DELETE FROM hb_scan_state WHERE key=?1", [key])?;
         }
         tx.execute(
             "DELETE FROM hb_scan_state WHERE key='census' AND json_extract(data,'$.reference')=?1",

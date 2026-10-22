@@ -4,6 +4,15 @@ use super::*;
 
 impl Backup {
     pub(crate) fn tick(&self, door: &dyn Door, now: u64) -> Result<()> {
+        // Every head waits while the scan cache's one-time move runs: the pass
+        // below reads the scan tables before it looks at any one head.
+        if let Some(p) = &self.opencode {
+            match p.engine.scan_phase() {
+                crate::opencode_rows::scan_file::Phase::Ready => {}
+                crate::opencode_rows::scan_file::Phase::Moving => return Ok(()),
+                crate::opencode_rows::scan_file::Phase::Failed(_) => p.engine.require_scan()?,
+            }
+        }
         let source = {
             let mut runtime = self
                 .runtime
@@ -108,6 +117,15 @@ impl Backup {
             return Ok(());
         }
         self.bind(head)?;
+        if head.harness == "opencode" {
+            // Without hashes that describe the stream's last cut, a pass could
+            // neither skip rows the stream holds nor find deleted ones.
+            self.opencode
+                .as_ref()
+                .ok_or("head_backup_opencode_unconfigured")?
+                .engine
+                .require_baseline(&reference)?;
+        }
         let mut state = self.state(&reference)?;
         if state.is_none() && head.harness == "opencode" {
             if let Some(stream) = self

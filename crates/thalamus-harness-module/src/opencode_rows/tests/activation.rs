@@ -525,3 +525,54 @@ async fn failed_install_rolls_back_and_archive_is_cleared_on_retry() {
         None
     );
 }
+
+/// Activation records the cut in the store, then its hashes in the scan cache.
+/// After a crash between the two the receiver refuses to prepare from that cut,
+/// and repeating the activation writes only the hashes.
+#[tokio::test]
+async fn activation_interrupted_after_the_store_is_finished_by_retry() {
+    let source = Fixture::new();
+    let target = receiver();
+    let staged = stage(&source, &target);
+    crate::opencode_rows::scan_file::crash_at("activation_store_committed");
+    let error = target.engine.activate(&staged).await.unwrap_err();
+    assert!(error.to_string().contains("simulated crash"), "{error}");
+    assert_eq!(
+        target
+            .engine
+            .index(&target.reference)
+            .unwrap()
+            .unwrap()
+            .cut_id,
+        staged.cut.cut_id
+    );
+    let tag = || {
+        target
+            .store
+            .with_conn(|c| {
+                c.query_row(
+                    "SELECT cut_id FROM scan.oc_rows_hash_cut WHERE ref=?1",
+                    [&target.reference],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+            })
+            .unwrap()
+    };
+    assert_eq!(tag(), None, "the cache ran ahead of the crash");
+    let refused = target
+        .engine
+        .prepare(
+            &target.reference,
+            &target.directory.path().join("refused.rows"),
+        )
+        .unwrap_err();
+    assert!(
+        refused.to_string().contains("backup_baseline_missing"),
+        "{refused}"
+    );
+    target.engine.activate(&staged).await.unwrap();
+    assert_eq!(tag().as_deref(), Some(staged.cut.cut_id.as_str()));
+    assert_eq!(content(&source), content(&target));
+    assert!(records(&target.export().segment).is_empty());
+}

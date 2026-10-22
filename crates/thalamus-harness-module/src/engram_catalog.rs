@@ -10,7 +10,10 @@
 //! llm-runner's and `agent-data` state: all of it portable to another
 //! machine. `config.json` is operator-written, `logs/` and `backups/` are this
 //! machine's diagnostics, and the writer lease describes one boot; none of them
-//! belong in an off-machine snapshot.
+//! belong in an off-machine snapshot. Head backup's scan cache sits beside the
+//! store in `scan.db` and is declared excluded: a missing or foreign cache is
+//! replaced by an empty one, and a stream it holds no hashes for refuses to
+//! continue rather than trusting a copy from elsewhere.
 
 use std::path::Path;
 
@@ -34,12 +37,19 @@ pub const FILE_NAME: &str = "engram-catalog.json";
 /// with `"capture": "after_databases"`, so Engram copies it only after `store.db`. A
 /// journal copied first could miss a removal the copied database already applied, and
 /// the store refuses to open a database that is ahead of its journal.
+///
+/// `scan.db` holds head backup's scan cache: what it has observed of OpenCode's
+/// rows and the hashes of rows it already sent. It is never restored: the module
+/// discards a copy that does not belong to the store beside it, so a restored one
+/// would only be thrown away, and an empty one takes its place. It sits directly in the data
+/// directory, outside `removals/`, the one directory captured as a file tree.
 pub const CATALOG_JSON: &str = concat!(
     r#"{"schema_version":1,"module_id":"thalamus-harness","entries":["#,
     r#"{"entry_id":"thalamus-harness/store","class":"portable","mechanism":"whole-db","#,
     r#""path":"store.db","writer_interaction":"backup-api-live"},"#,
     r#"{"entry_id":"thalamus-harness/store-high-water","class":"excluded","path":"store.high-water","reason":"rewind detector; must describe the live store, never a restored one"},"#,
-    r#"{"entry_id":"thalamus-harness/removals","class":"portable","mechanism":"filetree","path":"removals","capture":"after_databases"}]}"#
+    r#"{"entry_id":"thalamus-harness/removals","class":"portable","mechanism":"filetree","path":"removals","capture":"after_databases"},"#,
+    r#"{"entry_id":"thalamus-harness/scan-state","class":"excluded","path":"scan.db","reason":"rebuildable head-backup scan cache; re-verified against the stream after a restore"}]}"#
 );
 
 /// What [`write`] did to the data directory.
@@ -156,13 +166,37 @@ mod tests {
                 r#"{"entry_id":"thalamus-harness/store","class":"portable","mechanism":"whole-db","#,
                 r#""path":"store.db","writer_interaction":"backup-api-live"},"#,
                 r#"{"entry_id":"thalamus-harness/store-high-water","class":"excluded","path":"store.high-water","reason":"rewind detector; must describe the live store, never a restored one"},"#,
-                r#"{"entry_id":"thalamus-harness/removals","class":"portable","mechanism":"filetree","path":"removals","capture":"after_databases"}]}"#
+                r#"{"entry_id":"thalamus-harness/removals","class":"portable","mechanism":"filetree","path":"removals","capture":"after_databases"},"#,
+                r#"{"entry_id":"thalamus-harness/scan-state","class":"excluded","path":"scan.db","reason":"rebuildable head-backup scan cache; re-verified against the stream after a restore"}]}"#
             )
         );
         let parsed: serde_json::Value = serde_json::from_slice(&written).unwrap();
         assert_eq!(parsed["schema_version"], 1);
         assert_eq!(parsed["module_id"], "thalamus-harness");
-        assert_eq!(parsed["entries"].as_array().unwrap().len(), 3);
+        assert_eq!(parsed["entries"].as_array().unwrap().len(), 4);
+        // The scan cache is excluded with Engram's stated reason. It needs no
+        // mechanism, and it must not sit inside the file tree captured whole,
+        // or that capture would carry it anyway.
+        assert_eq!(
+            parsed["entries"][3],
+            serde_json::json!({"entry_id":"thalamus-harness/scan-state","class":"excluded","path":"scan.db","reason":"rebuildable head-backup scan cache; re-verified against the stream after a restore"})
+        );
+        assert_eq!(
+            parsed["entries"][3]["path"],
+            crate::opencode_rows::scan_file::FILE_NAME
+        );
+        for tree in parsed["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["mechanism"] == "filetree")
+        {
+            let tree = tree["path"].as_str().unwrap();
+            assert!(
+                !std::path::Path::new("scan.db").starts_with(tree),
+                "scan.db sits inside the file tree {tree}"
+            );
+        }
         // The removals journal is backed up as its own directory, copied after the
         // database: a journal older than the database it is restored with would make
         // the store refuse to open (its applied removals would be ahead of it).

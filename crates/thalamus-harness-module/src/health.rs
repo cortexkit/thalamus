@@ -22,6 +22,12 @@ struct Readiness {
     /// cannot write the file still serves, and a degraded report can drive a restart
     /// that would cut off live sessions.
     catalog: Option<String>,
+    /// Why head backup's scan cache is not ready: its one-time move out of
+    /// `store.db` is running or failed. Head backup and agent-data operations
+    /// wait meanwhile. Kept out of the aggregate verdict like the catalog: a
+    /// degraded report could get the module restarted mid-move, and the move
+    /// resumes on its own.
+    scan_cache: Option<String>,
     lease: Option<String>,
     migration: Option<String>,
     host: Option<String>,
@@ -54,6 +60,7 @@ impl Default for Health {
                 high_water: None,
                 store: Some("store not opened".into()),
                 catalog: None,
+                scan_cache: None,
                 lease: Some("writer lease not acquired".into()),
                 migration: Some("ledger migrations not ready".into()),
                 host: None,
@@ -173,6 +180,12 @@ impl Health {
         log_error_change("engram_catalog", &r.catalog, &error);
         r.catalog = error;
     }
+    /// Record whether head backup's scan cache is ready (`None`) or why not.
+    pub fn scan_cache(&self, error: Option<String>) {
+        let mut r = self.readiness.write().unwrap_or_else(|p| p.into_inner());
+        log_error_change("scan_cache", &r.scan_cache, &error);
+        r.scan_cache = error;
+    }
     pub fn host(&self, error: Option<String>) {
         let mut r = self.readiness.write().unwrap_or_else(|p| p.into_inner());
         log_error_change("host_readiness", &r.host, &error);
@@ -248,6 +261,7 @@ impl Health {
         let mut metrics = json!({"reason":detail,"components":{
             "store":component(&r.store),"lease":component(&r.lease),"migration":component(&r.migration),
             "engram_catalog":component(&r.catalog),
+            "scan_cache":component(&r.scan_cache),
             "high_water":r.high_water,
             "control":component(&control),
             "host_readiness":component(&r.host),"bridge_handshake":component(&r.bridge),

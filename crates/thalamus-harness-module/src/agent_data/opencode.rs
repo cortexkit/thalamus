@@ -147,11 +147,27 @@ impl Drop for ActivationProgress<'_> {
 }
 
 impl Participant {
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn open(
         store: Arc<SqliteStore>,
         config: Option<crate::opencode_rows::Config>,
     ) -> crate::opencode_rows::Result<Option<Self>> {
-        let Some(engine) = Engine::open(store.clone(), config)? else {
+        Self::open_with(store, config, false)
+    }
+
+    /// `defer` leaves the scan cache's one-time move to
+    /// [`Engine::start_scan_move`], so opening does not wait for it.
+    pub(crate) fn open_with(
+        store: Arc<SqliteStore>,
+        config: Option<crate::opencode_rows::Config>,
+        defer: bool,
+    ) -> crate::opencode_rows::Result<Option<Self>> {
+        let engine = if defer {
+            Engine::open_deferred(store.clone(), config)?
+        } else {
+            Engine::open(store.clone(), config)?
+        };
+        let Some(engine) = engine else {
             return Ok(None);
         };
         if store.migrate("harness_opencode_agent_data", &[Migration {version:1,statements:"

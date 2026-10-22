@@ -54,6 +54,17 @@ state. A stale preparation cannot overwrite a newer committed cut. The caller
 owns segment file cleanup. An interrupted write may leave a partial file but
 cannot replace the previous index.
 
+The committed cut (`oc_rows_cut`), preparations and their pending hashes stay
+in the module store. The per-row hashes of the last committed cut
+(`oc_rows_hash`) and head backup's scan tables live in `scan.db` beside it, a
+cache Engram does not back up. A cut commit writes the store first and
+`scan.db` second, and the hashes are used only while `scan.db` records the
+store's current cut for that reference; otherwise preparation refuses with
+`backup_baseline_missing`. `scan_file.rs` describes the ordering, when the file
+is discarded, and the one-time move of these tables out of the store, which
+runs after the module starts serving and holds head backup and agent-data
+operations until it finishes.
+
 `stage` validates lengths, framing, row hashes and the segment digest while
 folding to a unique SQLite file next to the module store. Incremental staging
 extends a verified previous fold without modifying that fold. `commit_staged`

@@ -83,7 +83,8 @@ impl Backup {
                     c.execute("DELETE FROM oc_rows_pending WHERE token=?1",[&token])?;
                     c.execute("DELETE FROM oc_rows_prepare WHERE token=?1",[&token])?;
                 }
-                if c.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='hb_scan_delta')",[],|r|r.get::<_,bool>(0))? {
+                // The scan tables sit in the attached scan file.
+                if c.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_list WHERE name='hb_scan_delta')",[],|r|r.get::<_,bool>(0))? {
                     c.execute("DELETE FROM hb_scan_delta WHERE token NOT IN (SELECT token FROM oc_rows_prepare)",[])?;
                     c.execute("DELETE FROM hb_scan_cut WHERE token NOT IN (SELECT token FROM oc_rows_prepare)",[])?;
                 }

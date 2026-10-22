@@ -15175,3 +15175,257 @@ select = "expected"
 expect_red = ["runner::media::tests::media_refs_replace_only_the_data_url_and_keep_every_identity_beside_it"]
 timeout_s = 600
 build_timeout_s = 1800
+
+[[control]]
+id = "scan-cache-open-finishes-a-store-committed-cut"
+guards = "A cut the store committed before a crash stopped the scan cache's commit is finished from the cache's kept delta when the engine opens, not left without a baseline or resent."
+file = "crates/thalamus-harness-module/src/opencode_rows/scan_file.rs"
+old = "            apply_cut(c, &reference, &cut)?;"
+new = "            let _ = (&reference, &cut); /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/opencode_rows/tests/scan_cache.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["opencode_rows::tests::scan_cache::commit_interrupted_after_the_store_is_finished_on_reopen", "head_backup::tests::scan_cache_tests::backup_commit_interrupted_after_the_store_is_finished_on_restart"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "scan-cache-open-drops-applied-hash-lists"
+guards = "The store's copy of a whole-closure cut's hashes is dropped on open once the scan cache holds them, so a crash after both commits leaves nothing behind."
+file = "crates/thalamus-harness-module/src/opencode_rows/scan_file.rs"
+old = '"DELETE FROM main.oc_rows_pending WHERE token NOT IN (SELECT token FROM main.oc_rows_prepare)",'
+new = '"DELETE FROM main.oc_rows_pending WHERE 0 /* NON-VACUITY BREAK */",'
+test_file = "crates/thalamus-harness-module/src/opencode_rows/tests/scan_cache.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["opencode_rows::tests::scan_cache::commit_interrupted_after_the_cache_drops_the_store_copy_on_reopen", "opencode_rows::tests::scan_cache::commit_interrupted_after_the_store_is_finished_on_reopen"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "scan-cache-change-stays-dirty-until-its-cut-commits"
+guards = "A change stays dirty until the store has committed the cut carrying it, so a crash between the cache recording a preparation and the store recording it loses nothing: the change is sent by the next pass."
+file = "crates/thalamus-harness-module/src/opencode_rows/short.rs"
+old = "deltas.push((table, key, hash));"
+new = "cleared.push((table.clone(), key.clone(), false)); deltas.push((table, key, hash)); /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/head_backup/scan_cache_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::scan_cache_tests::backup_preparation_interrupted_before_the_store_is_dropped_and_resent"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "scan-cache-staged-commit-retry-writes-only-hashes"
+guards = "A receiver whose store recorded a staged cut before a crash finishes the cache's hashes on retry instead of refusing the cut as stale."
+file = "crates/thalamus-harness-module/src/opencode_rows/staging.rs"
+old = "                if previous.cut_id == staged.cut.cut_id"
+new = "                if false /* NON-VACUITY BREAK */ && previous.cut_id == staged.cut.cut_id"
+test_file = "crates/thalamus-harness-module/src/opencode_rows/tests/scan_cache.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["opencode_rows::tests::scan_cache::staged_commit_interrupted_after_the_store_is_finished_by_retry"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "scan-cache-discarded-after-a-scrub"
+guards = "A scan cache written before the store's latest high-water scrub is discarded, because the rewound store may not have the cuts it names."
+file = "crates/thalamus-harness-module/src/opencode_rows/scan_file.rs"
+old = 'Ok(format!("{marker}:{scrub}"))'
+new = 'Ok(format!("{marker}:{}", 0 * scrub)) /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/opencode_rows/tests/scan_cache.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["opencode_rows::tests::scan_cache::scrub_discards_the_cache_and_streams_refuse", "head_backup::tests::scan_cache_tests::discarded_cache_pauses_the_head_with_baseline_missing"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "scan-cache-discarded-when-foreign"
+guards = "A scan cache written for another store is discarded: the store's own marker must match the one the file records."
+file = "crates/thalamus-harness-module/src/opencode_rows/scan_file.rs"
+old = '''    let marker: String =
+        c.query_row("SELECT id FROM main.hb_scan_file_marker", [], |r| r.get(0))?;'''
+new = '''    let marker: String = "shared".into(); /* NON-VACUITY BREAK */
+    let _: String = c.query_row("SELECT id FROM main.hb_scan_file_marker", [], |r| r.get(0))?;'''
+test_file = "crates/thalamus-harness-module/src/opencode_rows/tests/scan_cache.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["opencode_rows::tests::scan_cache::foreign_scan_file_is_discarded"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "scan-cache-without-baseline-refuses"
+guards = "A stream whose hashes do not describe its committed cut (cache missing, unreadable, foreign or older than a scrub) refuses with backup_baseline_missing instead of resending every row and missing deletions."
+file = "crates/thalamus-harness-module/src/opencode_rows/scan_file.rs"
+old = '''            return fail("backup_baseline_missing");
+        }
+    }
+    Ok(false)'''
+new = '''            return Ok(false); /* NON-VACUITY BREAK */
+        }
+    }
+    Ok(false)'''
+test_file = "crates/thalamus-harness-module/src/opencode_rows/tests/scan_cache.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["opencode_rows::tests::scan_cache::missing_or_unreadable_scan_file_is_discarded", "opencode_rows::tests::scan_cache::scrub_discards_the_cache_and_streams_refuse", "opencode_rows::tests::scan_cache::foreign_scan_file_is_discarded", "opencode_rows::tests::scan_cache::staged_commit_interrupted_after_the_store_is_finished_by_retry", "head_backup::tests::scan_cache_tests::discarded_cache_pauses_the_head_with_baseline_missing"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "scan-cache-move-rebuilds-after-a-crash"
+guards = "A copy left half-finished by a crash during the one-time move is removed and rebuilt from the store's tables, never reused or duplicated."
+file = "crates/thalamus-harness-module/src/opencode_rows/scan_file.rs"
+old = "    remove_database(&building)?;"
+new = "    /* NON-VACUITY BREAK: keep the leftover build */"
+test_file = "crates/thalamus-harness-module/src/opencode_rows/tests/scan_cache.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["opencode_rows::tests::scan_cache::scan_tables_move_once_and_survive_a_crash_at_every_step"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "scan-cache-move-runs-once"
+guards = "Once recorded in the store's migrations, the move never runs again: a later start keeps the cache instead of rebuilding it from tables that are gone."
+file = "crates/thalamus-harness-module/src/opencode_rows/scan_file.rs"
+old = "    if recorded < 1 {"
+new = "    if recorded < 3 /* NON-VACUITY BREAK */ {"
+test_file = "crates/thalamus-harness-module/src/opencode_rows/tests/scan_cache.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["opencode_rows::tests::scan_cache::scan_table_move_never_runs_twice"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "scan-cache-move-tags-each-cut"
+guards = "The move records that each reference's copied hashes describe the store's committed cut; without it every moved stream would refuse as if its baseline were lost."
+file = "crates/thalamus-harness-module/src/opencode_rows/scan_file.rs"
+old = '"INSERT INTO scan_build.oc_rows_hash_cut SELECT ref,cut_id FROM main.oc_rows_cut",'
+new = '"INSERT INTO scan_build.oc_rows_hash_cut SELECT ref,cut_id FROM main.oc_rows_cut WHERE 0 /* NON-VACUITY BREAK */",'
+test_file = "crates/thalamus-harness-module/src/opencode_rows/tests/scan_cache.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["opencode_rows::tests::scan_cache::a_store_written_by_the_deployed_build_moves_and_continues_from_its_cut", "opencode_rows::tests::scan_cache::scan_tables_move_once_and_survive_a_crash_at_every_step"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "scan-cache-staged-commit-repeats-only-the-same-preparation"
+guards = "A confirmation repeated for a cut the store already holds succeeds only for the preparation that recorded it; a fold naming that cut with a different length is refused as stale."
+file = "crates/thalamus-harness-module/src/opencode_rows/staging.rs"
+old = """                    && previous.end_offset == staged.end_offset
+                    && previous.format == staged.cut.format"""
+new = """                    && previous.format == staged.cut.format /* NON-VACUITY BREAK: length not compared */"""
+test_file = "crates/thalamus-harness-module/src/opencode_rows/tests/scan_cache.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["opencode_rows::tests::scan_cache::staged_commit_is_repeated_only_for_the_same_preparation"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "scan-cache-activation-retry-writes-only-hashes"
+guards = "Repeating an activation whose store commit landed before a crash finishes the cache's hashes instead of refusing the activated cut as stale."
+file = "crates/thalamus-harness-module/src/opencode_rows/activation.rs"
+old = """                p.cut_id == staged.cut.cut_id
+                    && p.end_offset == staged.end_offset
+                    && p.format == staged.cut.format"""
+new = """                false /* NON-VACUITY BREAK */
+                    && p.cut_id == staged.cut.cut_id
+                    && p.end_offset == staged.end_offset
+                    && p.format == staged.cut.format"""
+test_file = "crates/thalamus-harness-module/src/opencode_rows/tests/activation.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["opencode_rows::tests::activation::activation_interrupted_after_the_store_is_finished_by_retry"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "scan-cache-open-drops-aborted-preparations"
+guards = "A preparation whose store record an abort removed before a crash is dropped from the scan cache when the engine opens, before head backup's own startup cleanup."
+file = "crates/thalamus-harness-module/src/opencode_rows/scan_file.rs"
+old = '"DELETE FROM scan.hb_scan_cut WHERE token NOT IN (SELECT token FROM main.oc_rows_prepare)",'
+new = '"DELETE FROM scan.hb_scan_cut WHERE 0 /* NON-VACUITY BREAK */",'
+test_file = "crates/thalamus-harness-module/src/head_backup/scan_cache_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::scan_cache_tests::abort_interrupted_after_the_store_leaves_the_change_to_send"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "scan-cache-move-holds-agent-data"
+guards = "While the scan cache's one-time move runs after opening, agent-data operations other than status are refused as busy instead of reading or writing scan tables mid-move."
+file = "crates/thalamus-harness-module/src/agent_data.rs"
+old = "if request.op() != cortexkit_role_agent_data::Op::Status {"
+new = "if false /* NON-VACUITY BREAK */ && request.op() != cortexkit_role_agent_data::Op::Status {"
+test_file = "crates/thalamus-harness-module/src/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["tests::scan_cache_move_runs_after_opening_and_holds_backup_and_moves"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "scan-cache-deferred-move-resumes"
+guards = "A start finds a move that dropped the store's tables but did not compact and record it, and resumes it instead of treating the scan cache as ready."
+file = "crates/thalamus-harness-module/src/opencode_rows/scan_file.rs"
+old = "        0 | 1 => Ok(false),"
+new = "        0 => Ok(false),\n        1 => Ok(true), // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-module/src/opencode_rows/tests/scan_cache.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["opencode_rows::tests::scan_cache::deferred_move_resumes_after_a_restart_at_every_step"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "scan-cache-vacuum-renumbered-tables-reviewed"
+guards = "Every store table whose rowids the move's VACUUM may renumber is on the reviewed list; a new one fails the full-start test until it is reviewed."
+file = "crates/thalamus-harness-module/src/opencode_rows/scan_file.rs"
+old = '''pub(crate) const RENUMBERED_BY_VACUUM: &[&str] = &["harness_agent_swap", "hb_scan_file_marker"];'''
+new = '''pub(crate) const RENUMBERED_BY_VACUUM: &[&str] = &["hb_scan_file_marker"]; // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-module/src/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["tests::a_full_start_records_exactly_the_reported_chains"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800

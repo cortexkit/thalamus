@@ -1415,9 +1415,18 @@ fn a_pruned_stream_stays_pruned_in_a_copy_taken_before_the_prune() {
     .unwrap();
     store
         .with_conn(|conn| {
-            for table in ["hb_state", "hb_head", "hb_retention", "hb_scan_row"] {
+            for table in ["hb_state", "hb_head", "hb_retention", "oc_rows_cut"] {
                 assert_eq!(count(conn, table), 0, "{table} came back");
             }
+            // The scan rows never come back with a copy: they live in scan.db,
+            // which backups exclude, and a cache naming a cut the store no
+            // longer has is forgotten when the engine opens.
+            let scan_rows: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='hb_scan_row')",
+                [],
+                |r| r.get(0),
+            )?;
+            assert!(!scan_rows, "the copy still carries the scan cache");
             Ok(())
         })
         .unwrap();

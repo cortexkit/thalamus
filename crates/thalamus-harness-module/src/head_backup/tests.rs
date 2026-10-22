@@ -20,6 +20,8 @@ mod cloud_tests;
 mod door_failure_tests;
 #[path = "resource_tests.rs"]
 mod resource_tests;
+#[path = "scan_cache_tests.rs"]
+mod scan_cache_tests;
 
 struct Heads(Vec<Head>);
 impl HeadSource for Heads {
