@@ -230,8 +230,8 @@ dependencies = [
  "subc-client-rs 0.29.3",
  "subc-control 0.31.0",
  "subc-os",
- "subc-protocol 0.32.4",
- "subc-transport 0.13.0",
+ "subc-protocol",
+ "subc-transport",
  "tempfile",
  "tokio",
 ]
@@ -333,21 +333,21 @@ dependencies = [
  "futures-util",
  "serde",
  "serde_json",
- "subc-protocol 0.32.4",
+ "subc-protocol",
  "tokio",
 ]
 
 [[package]]
 name = "cortexkit-role-tool-provider"
-version = "0.7.2"
+version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "60e9b39e9efd8d14b6705fc362a9c6afae7ad4ffb4179787e6dbd0c723ba27a9"
+checksum = "c4906d000d0c53f8e4f6dd95cb6109ad8db8aa7b5a356e60baf0eef6fbbd4de3"
 dependencies = [
  "serde",
  "serde_jcs",
  "serde_json",
  "sha2",
- "subc-protocol 0.31.0",
+ "subc-protocol",
 ]
 
 [[package]]
@@ -680,11 +680,10 @@ dependencies = [
  "rusqlite",
  "serde_json",
  "sha2",
- "subc-client-rs 0.29.3",
+ "subc-client-rs 0.30.6",
  "subc-os",
- "subc-protocol 0.31.0",
- "subc-protocol 0.32.4",
- "subc-transport 0.12.0",
+ "subc-protocol",
+ "subc-transport",
  "tempfile",
  "thalamus-harness-module",
  "thalamus-harness-opencode",
@@ -1581,24 +1580,6 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "subc-client-rs"
-version = "0.28.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a289dc82f587c0e33ef36835b4ae20aabdac96689a854caff187315bc366bab4"
-dependencies = [
- "async-trait",
- "serde",
- "serde_json",
- "subc-control 0.30.0",
- "subc-os",
- "subc-protocol 0.31.0",
- "subc-transport 0.12.0",
- "tokio",
- "tokio-util",
- "tracing",
-]
-
-[[package]]
-name = "subc-client-rs"
 version = "0.29.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4d8244d45a29719b2bb9d6f9f22831efdeb0e285e629388382c9083a93d78ce2"
@@ -1609,22 +1590,30 @@ dependencies = [
  "sha2",
  "subc-control 0.31.0",
  "subc-os",
- "subc-protocol 0.32.4",
- "subc-transport 0.13.0",
+ "subc-protocol",
+ "subc-transport",
  "tokio",
  "tokio-util",
  "tracing",
 ]
 
 [[package]]
-name = "subc-control"
-version = "0.30.0"
+name = "subc-client-rs"
+version = "0.30.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "85053ab416524b6736ce128d3ff5ad4c32bf88e869f28bb2a0c649b5dbabad7c"
+checksum = "6e1ca1100be6fffe60eddb504efab36665d9bd06ac7083a3f82e2f05fa73b562"
 dependencies = [
+ "async-trait",
  "serde",
  "serde_json",
- "subc-protocol 0.31.0",
+ "sha2",
+ "subc-control 0.32.2",
+ "subc-os",
+ "subc-protocol",
+ "subc-transport",
+ "tokio",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]
@@ -1635,7 +1624,18 @@ checksum = "b2b017b243c6247349195d24385b70b627f81136e1b95ca371b592138d4348fe"
 dependencies = [
  "serde",
  "serde_json",
- "subc-protocol 0.32.4",
+ "subc-protocol",
+]
+
+[[package]]
+name = "subc-control"
+version = "0.32.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "56fb0d74996a9da0809cb151fdaa637dd66a3209da5fe017b70a164220182597"
+dependencies = [
+ "serde",
+ "serde_json",
+ "subc-protocol",
 ]
 
 [[package]]
@@ -1651,40 +1651,12 @@ dependencies = [
 
 [[package]]
 name = "subc-protocol"
-version = "0.31.0"
+version = "0.32.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b6252f827f7763153d01487298f9163d26a58432c5a5d6acba7303ad2390dc2"
+checksum = "4f00b185d27c905d09c2c310ca4bd3c08e1e38117907f510091a7b48a9fd75cb"
 dependencies = [
  "serde",
  "serde_json",
-]
-
-[[package]]
-name = "subc-protocol"
-version = "0.32.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "53b464124236ea21cb154d41fde47cb712b29b1ea50e5c8cadc933fa9e5ea1b2"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "subc-transport"
-version = "0.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c174608340d9619c9db01ee322a791d7533da98a5655c6aa0d31735a5c89c03c"
-dependencies = [
- "getrandom 0.2.17",
- "hmac",
- "rustix",
- "serde",
- "serde_json",
- "sha2",
- "subc-os",
- "subc-protocol 0.31.0",
- "subtle",
- "tokio",
 ]
 
 [[package]]
@@ -1700,7 +1672,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "subc-os",
- "subc-protocol 0.32.4",
+ "subc-protocol",
  "subtle",
  "tokio",
 ]
@@ -1827,10 +1799,10 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "subc-client-rs 0.28.0",
+ "subc-client-rs 0.30.6",
  "subc-os",
- "subc-protocol 0.31.0",
- "subc-transport 0.12.0",
+ "subc-protocol",
+ "subc-transport",
  "thalamus-harness",
  "thalamus-harness-claude",
  "thalamus-harness-opencode",

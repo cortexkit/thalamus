@@ -209,11 +209,11 @@ fn scope_owner<'de, D: serde::Deserializer<'de>>(
 }
 impl SessionScope {
     pub fn selector(&self) -> subc_protocol::scope::ScopeSelector {
-        subc_protocol::scope::ScopeSelector {
-            owner: self.owner.clone(),
-            scope_ref: self.scope_ref.clone(),
-            scope_epoch: Some(self.epoch),
-        }
+        subc_protocol::scope::ScopeSelector::new(
+            self.owner.clone(),
+            self.scope_ref.clone(),
+            Some(self.epoch),
+        )
     }
     pub fn ledger_id(&self) -> ScopeId {
         // Preserve owner and epoch as well as ref: reuse of a scope name must

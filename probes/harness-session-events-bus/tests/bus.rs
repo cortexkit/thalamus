@@ -246,13 +246,13 @@ mod session_events {
                     .open_route_scoped(
                         target.clone(),
                         identity.clone(),
-                        ScopeSelector {
-                            owner: Principal::Reserved {
+                        ScopeSelector::new(
+                            Principal::Reserved {
                                 module_id: "prefrontal-core".into(),
                             },
-                            scope_ref: "carrier".into(),
-                            scope_epoch: Some(1),
-                        },
+                            "carrier",
+                            Some(1),
+                        ),
                         options.clone(),
                     )
                     .await

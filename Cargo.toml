@@ -71,15 +71,15 @@ panic = "unwind"
 # from a fresh clone. When re-pinning after such a rewrite, compare the `crates/`
 # tree hash at the old and new revs rather than the full tree, since the consumed
 # code can be identical while docs differ.
-subc-protocol = "0.31.0"
-subc-transport = "0.12.0"
-subc-client-rs = "0.28.0"
+subc-protocol = "=0.32.9"
+subc-transport = "=0.13.0"
+subc-client-rs = "=0.30.6"
 subc-os = "0.1.15"
 # Claude Code's asynchronous compaction: compaction-provider is the gateway's contract
 # with Magic Context, and llm-runner defines the history reads and message tags the
 # gateway serves as the session's runner (the gateway assigns the tags itself).
 cortexkit-role-compaction-provider = "=0.4.1"
-cortexkit-role-tool-provider = "0.7.2"
+cortexkit-role-tool-provider = "=0.10.1"
 cortexkit-role-agent-data = "0.1"
 cortexkit-role-llm-runner = "=0.4.2"
 # The daemon's own project-root canonicalization: the spelling every route bind presents.
@@ -94,7 +94,7 @@ cortexkit-paths = "=0.1.2"
 broca-ck = { git = "https://github.com/cortexkit/broca.git", rev = "75959eec1d6bb3c07f22c91cb09a1244f919fda2" }
 broca-provider = { git = "https://github.com/cortexkit/broca.git", rev = "75959eec1d6bb3c07f22c91cb09a1244f919fda2" }
 cortexkit-anthropic-policy = "=0.1.0"
-cortexkit-claustrum-client = "=0.4.0"
+cortexkit-claustrum-client = "=0.7.0"
 
 # Managed storage crates share a crates.io source so the daemon's HELLO_ACK
 # descriptor and the leased store opener use the same StorageDescriptor type.
@@ -169,4 +169,4 @@ tokio-stream = "0.1"
 # commit lacks a linked subc crate or declares an older version of it than Cargo.lock.
 [workspace.metadata.subc-test-daemon]
 repository = "cortexkit/subconscious"
-rev = "481b9d4a8189ae42f4c691fb29bd9d3b464955eb"
+rev = "81f6f4a22bf0b8c11fde1d0c79d03747442523b5"

@@ -56,7 +56,7 @@ fn empty_object() -> Value {
 
 /// Module providers cap their own replies; the host denies OpenCode's file-reading tools, so the model cannot recover a truncated reply.
 fn prepare_tool_output_limits(providers: &mut Value) {
-    let frame_limit = crate::bridge::DELIVERED_FRAME_LIMIT;
+    let frame_limit = subc_protocol::MAX_DELIVERED_FRAME_LEN;
     // Splitting on newlines can produce one more line segment than the byte count.
     providers["tool_output"] = json!({
         "max_bytes": frame_limit,

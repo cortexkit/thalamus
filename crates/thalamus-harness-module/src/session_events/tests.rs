@@ -433,7 +433,7 @@ fn events_get_is_management_only_and_tool_calls_are_refused() {
     let manifest_text = serde_json::to_string(&manifest).unwrap();
     assert!(manifest_text.contains(subc_protocol::scope::FLOW_SCOPES_CAPABILITY));
     assert!(!manifest_text.contains(cortexkit_role_tool_provider::PROVIDES));
-    assert_eq!(manifest["events"].as_array().unwrap().len(), 4);
+    assert_eq!(manifest["events"].as_array().unwrap().len(), 5);
     let management_role = provides
         .iter()
         .find(|role| role["role"] == "management_surface")
@@ -445,6 +445,16 @@ fn events_get_is_management_only_and_tool_calls_are_refused() {
         .any(|op| op["name"] == "events_get" && op["kind"] == "query"));
     let config: crate::opencode::Config = serde_json::from_value(json!({})).unwrap();
     assert!(!config.session_events);
+}
+
+#[test]
+fn manifest_declares_compaction_advanced_event() {
+    let manifest = serde_json::to_value(crate::wire::manifest(None)).unwrap();
+    assert!(manifest["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|event| event["name"] == "compaction.advanced"));
 }
 
 #[test]

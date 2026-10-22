@@ -365,8 +365,8 @@ revision of the checkout it was built in, OpenCode by `--version`):
 
 ```sh
 S=~/Work/Projects/CortexKit-scratch
-export CK_SUBC_BIN=$S/subconscious-481b9d4a/target/debug/ck-subc
-export CK_BUS_BIN=$S/subconscious-481b9d4a/target/debug/ck-bus
+export CK_SUBC_BIN=$S/subconscious-81f6f4a2/target/debug/ck-subc
+export CK_BUS_BIN=$S/subconscious-81f6f4a2/target/debug/ck-bus
 export CK_MC_BIN=$S/mc-async-c8fa8ebf/ckdev-mc
 export CK_MC_CONTEXT_FIXTURE=$S/mc-async-c8fa8ebf/context-v102.db   # the test copies it; Magic Context writes only to the copy
 export THALAMUS_OPENCODE_BINS=$S/opencode-stock-1.18.35/opencode:$HOME/.opencode/bin/opencode

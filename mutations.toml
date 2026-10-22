@@ -14185,7 +14185,7 @@ build_timeout_s = 1800
 id = "harness-bridge-native-call-cap-refuses-before-the-provider"
 guards = "A native tool call over the frame-sized cap is refused body_limit before the tool provider sees it."
 file = "crates/thalamus-harness-module/src/bridge.rs"
-old = '''pub(crate) const NATIVE_CALL_LIMIT: usize = DELIVERED_FRAME_LIMIT - NATIVE_CALL_ENVELOPE_RESERVE;'''
+old = '''pub(crate) const NATIVE_CALL_LIMIT: usize = MAX_DELIVERED_FRAME_LEN - NATIVE_CALL_ENVELOPE_RESERVE;'''
 new = '''pub(crate) const NATIVE_CALL_LIMIT: usize = 64 * 1024 * 1024; // NON-VACUITY BREAK: uncapped by the delivered frame'''
 test_file = "crates/thalamus-harness-module/src/opencode_tests.rs"
 runner = "cargo"

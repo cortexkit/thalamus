@@ -12,6 +12,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
+use subc_protocol::MAX_DELIVERED_FRAME_LEN;
 use thalamus_harness::contract::{NativeSessionId, SessionHandle};
 use thalamus_harness_opencode::runner::Admission;
 use tokio::sync::{mpsc, oneshot};
@@ -25,15 +26,10 @@ const NATIVE_EXECUTE: &str = "/bridge/v2/native-tools/execute";
 /// own envelope, and the fields the module adds when it forwards the call to the tool
 /// provider (the tool's name, call ids, catalog preset and the rest of that request).
 const NATIVE_CALL_ENVELOPE_RESERVE: usize = 64 * 1024;
-/// The largest frame the daemon delivers between modules, 4,194,304 bytes including the
-/// frame header: a tool provider's reply larger than this ends the call with
-/// `frame_too_large`. The daemon will export it as `subc_protocol::MAX_DELIVERED_FRAME_LEN`;
-/// until a subc-protocol release carries that constant, this is its value.
-pub(crate) const DELIVERED_FRAME_LIMIT: usize = 4_194_304;
 /// The largest native tool call body the bridge reads. The arguments go on to the tool
 /// provider through the daemon, and its result comes back the same way, so a call is
 /// sized to what the daemon delivers. Every other bridge path keeps [`LIMIT`].
-pub(crate) const NATIVE_CALL_LIMIT: usize = DELIVERED_FRAME_LIMIT - NATIVE_CALL_ENVELOPE_RESERVE;
+pub(crate) const NATIVE_CALL_LIMIT: usize = MAX_DELIVERED_FRAME_LEN - NATIVE_CALL_ENVELOPE_RESERVE;
 
 /// The request-body cap for bridge `path`.
 fn body_limit(path: &str) -> usize {

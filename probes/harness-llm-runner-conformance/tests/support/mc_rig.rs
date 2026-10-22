@@ -30,7 +30,7 @@ pub const MC_SHA256: &str = "d243c036ad76a64591f4c458d1f2f1c90bd51e65657c686a4dd
 pub const MC_FIXTURE_SHA256: &str =
     "1cd29ef456d54e6577dd0621e2b31deb65deb1c99c4f3d6e4ca078b43caf146a";
 /// The subconscious revision of the daemon and ck-bus that Magic Context's build was staged against.
-pub const SUBC_REVISION: &str = "481b9d4a8189ae42f4c691fb29bd9d3b464955eb";
+pub const SUBC_REVISION: &str = "81f6f4a22bf0b8c11fde1d0c79d03747442523b5";
 pub const OWNER: &str = "conformance-owner";
 /// The fake provider's second model, which Magic Context's historian is configured to
 /// use. It is served by the same loopback model; its own name lets the evidence tell
@@ -465,13 +465,12 @@ impl Rig {
             timeout: Duration::from_secs(5),
             ..Default::default()
         };
-        let bind =
-            subc_protocol_observer::BindIdentity::new(self.root.clone(), "mc-live", "observer");
+        let bind = subc_protocol::BindIdentity::new(self.root.clone(), "mc-live", "observer");
         let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         let credential = loop {
             let reply = consumer
                 .call(
-                    subc_protocol_observer::RouteTarget::ManagementSurface {
+                    subc_protocol::RouteTarget::ManagementSurface {
                         module_id: "ckbus".into(),
                     },
                     bind.clone(),

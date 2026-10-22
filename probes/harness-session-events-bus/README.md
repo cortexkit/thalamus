@@ -42,8 +42,8 @@ There is deliberately no fixture-synthesized descriptor or storage fallback.
 From the Thalamus repository root, with NATS >=2.10 on PATH (verified with 2.15.0):
 
 ```sh
-SUBC="$HOME/.local/share/cortexkit/thalamus/verification/subc-481b9d4a"
-test "$(git -C "$SUBC" rev-parse HEAD)" = 481b9d4a8189ae42f4c691fb29bd9d3b464955eb
+SUBC="$HOME/.local/share/cortexkit/thalamus/verification/subc-81f6f4a2"
+test "$(git -C "$SUBC" rev-parse HEAD)" = 81f6f4a22bf0b8c11fde1d0c79d03747442523b5"
 (cd "$SUBC" && cargo build --locked -p subc-core -p ck-bus --bin ck-subc --bin ck-bus -j 4)
 CK_SUBC_BIN="$SUBC/target/debug/ck-subc" \
 CK_BUS_BIN="$SUBC/target/debug/ck-bus" \

@@ -241,7 +241,8 @@ move.
 
 The live publisher takes `cortexkit-bus-naming =0.2.0` and `cortexkit-bus-nats =0.3.0` from
 crates.io. Subjects come from `AccountNames::event_subject`, using the module's fixed id
-`thalamus-harness`. The manifest declares all four v1 events even when publication is off.
+`thalamus-harness`. The manifest declares all four v1 session events and the v1
+`compaction.advanced` notice even when publication is off.
 The account is taken only from `ckbus.credential`, never from config, an environment variable
 or a session. When opening the route to ckbus's management surface, the supervised module
 presents its module id and launch nonce so the daemon can attest who is requesting credentials.

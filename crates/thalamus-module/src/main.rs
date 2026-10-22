@@ -83,9 +83,10 @@ use command_client::spawn_command_worker;
 use subc_client_rs::CallOptions;
 use subc_protocol::{
     manifest::{
-        build_provenance_from_source, Bindings, BuildGitShaSource, Concurrency, IdentityBinding,
-        IdentityScope, ManagementOperation, ManagementOperationKind, ManifestProvenance,
-        ModuleManifest, ProviderRole, StorageBinding, StorageKind, StorageScope, TrustTier,
+        build_provenance_from_source, Bindings, BuildGitShaSource, Concurrency, EventDeclaration,
+        IdentityBinding, IdentityScope, ManagementOperation, ManagementOperationKind,
+        ManifestProvenance, ModuleManifest, ProviderRole, StorageBinding, StorageKind,
+        StorageScope, TrustTier,
     },
     session::{HealthStatus, ModuleControlRequest, ModuleControlResponse},
     ErrorBody, Flags, Frame, FrameType, ModuleHelloAckBody, ModuleHelloBody, Principal, Priority,
@@ -2784,6 +2785,8 @@ fn manifest(module_id: &str, nonce_source: Option<subc_os::LaunchNonceSource>) -
                 optional: Vec::new(),
             },
         }))
+        // The provider contract uses this dotted v1 name for compaction notices.
+        .events(Some(vec![EventDeclaration::new("compaction.advanced", 1)]))
         .provenance(Some(manifest_provenance(nonce_source)))
         .build()
 }
@@ -3439,6 +3442,16 @@ mod tests {
         }
         let declared = serde_json::to_value(manifest("thalamus", None)).unwrap();
         assert!(declared["provenance"].get("launch_nonce_source").is_none());
+    }
+
+    #[test]
+    fn manifest_declares_compaction_advanced_event() {
+        let manifest = serde_json::to_value(manifest("thalamus", None)).unwrap();
+        assert!(manifest["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["name"] == "compaction.advanced"));
     }
 
     /// The deploy check parses this output, so its shape is the contract: one JSON object

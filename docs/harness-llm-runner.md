@@ -429,9 +429,9 @@ A plan's `compaction_item` (`{provider, preset?, params?}`) names the session's
   connection. `through_digest` is the content digest of the entry's `message` exactly as
   `session.read` serves it. Both steps are idempotent and repeat at the next
   observation, so a crash between the write and either one is finished later; a notice
-  recorded while the bus is down is republished with its sequence number. The event is
-  not declared in the module manifest: manifest event names admit no dots, and a module
-  needs no declaration to publish under its own prefix.
+  recorded while the bus is down is republished with its sequence number. The module
+   manifest declares this dotted v1 event by the same name as the compaction-provider
+   contract.
 - **Views.** `view_ready` events from the session's own provider are pulled from the
   module's pre-provisioned durable consumer, fetched with `view.get`, checked and stored
   by the views engine before acknowledgement. The consumer reconnects after a failure,

@@ -94,10 +94,14 @@ pub(crate) fn manifest_declaring(
                 optional: vec![],
             },
         }))
-        // The compaction advance notice (`compaction.advanced`) is published on its
-        // contract subject but not declared here: manifest event names admit no dots,
-        // and a module needs no declaration to publish under its own prefix.
-        .events(Some(crate::session_events::EVENT_NAMES.iter().map(|name| EventDeclaration::new(*name, 1).with_headers(vec!["session_ref".into()])).collect()))
+        // The provider contract uses this dotted v1 name for compaction notices.
+        .events(Some(
+            crate::session_events::EVENT_NAMES
+                .iter()
+                .map(|name| EventDeclaration::new(*name, 1).with_headers(vec!["session_ref".into()]))
+                .chain([EventDeclaration::new("compaction.advanced", 1)])
+                .collect(),
+        ))
         .provenance(Some(cli::provenance(nonce)))
         .build()
 }

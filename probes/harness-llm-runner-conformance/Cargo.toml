@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
-# The conformance kit uses a newer wire contract than the private test daemon.
+# The conformance kit uses the same published wire contract as the harness module.
 [workspace]
 
 [[bin]]
@@ -17,10 +17,10 @@ path = "src/provider.rs"
 
 [dependencies]
 thalamus-harness-module = { path = "../../crates/thalamus-harness-module", features = ["test-support", "runner-crash-hooks"] }
-subc-protocol = "=0.31.0"
-subc-transport = "=0.12.0"
+subc-protocol = "=0.32.9"
+subc-transport = "=0.13.0"
 subc-os = "0.1.15"
-cortexkit-role-tool-provider = "0.7.2"
+cortexkit-role-tool-provider = "=0.10.1"
 serde_json = "1"
 tracing = "0.1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
@@ -38,9 +38,7 @@ tiny_http = "0.12"
 rusqlite = { version = "0.32", features = ["bundled"] }
 # The live compaction probe's private bus and its observer.
 cortexkit-bus-testkit = "=0.1.1"
-subc-client-rs = "=0.29.3"
-# The wire types the observer's client speaks (the module itself speaks 0.31).
-subc-protocol-observer = { package = "subc-protocol", version = "=0.32.4" }
+subc-client-rs = "=0.30.6"
 async-nats = "=0.50.0"
 nkeys = "=0.4.5"
 futures-util = "0.3"
