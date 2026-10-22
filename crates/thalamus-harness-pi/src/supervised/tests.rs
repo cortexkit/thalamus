@@ -29,7 +29,8 @@ impl Fixture {
         fs::write(bin.join("options.json"), options.to_string()).unwrap();
         let node = format!("#!/bin/sh\nif [ \"$#\" = 1 ] && [ \"$1\" = --version ]; then exec /usr/bin/python3 '{}' --node-version; fi\nexec /usr/bin/python3 \"$@\"\n", bin.join("pi.py").display());
         // Keep writable executable descriptors out of the test runner: another test's
-        // fork can inherit one before exec and make Linux reject this shim with ETXTBSY.
+        // fork can inherit one before exec, and Linux then refuses to run this shim
+        // with "text file busy" (ETXTBSY).
         host::tests::write_fixture_executable(&bin.join("node"), &node, before_node_write);
         let extension = root.join("extension.mjs");
         fs::write(&extension, "export default () => {};\n").unwrap();
