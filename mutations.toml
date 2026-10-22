@@ -1064,6 +1064,20 @@ expect_red = ["orphan_sweep::sweep_tests::process_listing_finds_daemon_marker_af
 expect_message = "daemon marker missing after multiline environment"
 
 [[control]]
+id = "real-daemon-linux-listing-waits-for-child"
+guards = "Linux listing tests read a child's /proc record only after the child says it is running; spawn returns before the kernel records the new argv and environment"
+file = "crates/thalamus-module/tests/support/orphan_sweep.rs"
+old = "wait_for_announcement(&mut child.0);"
+new = "// NON-VACUITY BREAK: list the child as soon as spawn returns"
+test_file = "crates/thalamus-module/tests/support/orphan_sweep.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--test real_daemon_e2e"
+platforms = ["linux"]
+expect_red = ["orphan_sweep::sweep_tests::process_listing_waits_for_a_child_that_publishes_its_identity_late"]
+expect_message = "the listing was taken before the child had published its daemon identity"
+
+[[control]]
 id = "real-daemon-macos-multiline-fields"
 guards = "Darwin daemon ownership survives multiline argv and environment values before the XDG run marker"
 file = "crates/thalamus-module/tests/support/process_listing.rs"

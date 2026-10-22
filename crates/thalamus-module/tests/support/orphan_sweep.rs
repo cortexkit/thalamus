@@ -545,44 +545,150 @@ mod sweep_tests {
     use super::*;
 
     #[cfg(target_os = "linux")]
-    fn daemon_listing_with_environment(key: &str, value: &str) -> String {
-        use std::os::unix::process::CommandExt;
-        use std::process::Command;
+    use std::{
+        io::{BufRead, BufReader, Write},
+        os::unix::process::CommandExt,
+        process::{Child, Command, Stdio},
+    };
 
-        struct ChildGuard(std::process::Child);
-        impl Drop for ChildGuard {
-            fn drop(&mut self) {
-                let _ = self.0.kill();
-                let _ = self.0.wait();
+    /// Environment variable that turns a re-executed copy of this test binary into a
+    /// stand-in process for the listing tests. Its value names the role to play.
+    #[cfg(target_os = "linux")]
+    const LISTING_CHILD_ROLE: &str = "THALAMUS_ORPHAN_SWEEP_LISTING_CHILD";
+    /// The line a stand-in prints once its own code is running.
+    #[cfg(target_os = "linux")]
+    const LISTING_CHILD_READY: &str = "orphan-sweep-listing-child-ready";
+
+    #[cfg(target_os = "linux")]
+    struct ChildGuard(Child);
+
+    #[cfg(target_os = "linux")]
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// Play the stand-in role this process was re-executed for, if any; never returns then.
+    ///
+    /// Each listing test calls this first, because the stand-in is this same test binary
+    /// running that same test with `LISTING_CHILD_ROLE` set.
+    #[cfg(target_os = "linux")]
+    fn act_as_listing_child_if_asked() {
+        match std::env::var(LISTING_CHILD_ROLE).as_deref() {
+            Ok("daemon") => {
+                let mut stdout = std::io::stdout().lock();
+                // The leading newline keeps the marker off a line the test runner has
+                // already started.
+                let _ = writeln!(stdout, "\n{LISTING_CHILD_READY}");
+                let _ = stdout.flush();
+                drop(stdout);
+                // The parent kills this process once it has listed it.
+                std::thread::sleep(Duration::from_secs(30));
+                std::process::exit(0);
+            }
+            Ok("launcher") => {
+                // One MiB is more than a pipe holds, so this write finishes only after
+                // the parent has started reading. Until then this process stays the
+                // launcher, and nothing in its command line names a daemon.
+                let filler = format!("{}\n", ".".repeat(1023));
+                let mut stdout = std::io::stdout().lock();
+                for _ in 0..1024 {
+                    let _ = stdout.write_all(filler.as_bytes());
+                }
+                let _ = stdout.flush();
+                drop(stdout);
+                let error = Command::new(std::env::current_exe().expect("test executable"))
+                    .arg0("ckdev-subc")
+                    .args(std::env::args_os().skip(1))
+                    .env(LISTING_CHILD_ROLE, "daemon")
+                    .exec();
+                panic!("re-execute the launcher as the daemon stand-in: {error}");
+            }
+            _ => {}
+        }
+    }
+
+    /// Start `command` and return once the program it runs has said it is running.
+    ///
+    /// `spawn` returning does not mean the child's /proc record is complete. Linux lets
+    /// the parent continue (the vfork wait inside posix_spawn, or the close-on-exec
+    /// error pipe after a plain fork) as soon as execve has swapped in the new address
+    /// space, which is before the kernel records where the new argv and environment
+    /// lie. Until it does, /proc/<pid>/cmdline and environ read back empty, so a
+    /// listing taken in that gap shows the child with no command line or no
+    /// environment. A program's own code runs only after execve has finished, so the
+    /// announcement it prints marks the point from which its record is complete.
+    #[cfg(target_os = "linux")]
+    fn spawn_announced(command: &mut Command) -> ChildGuard {
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+        let mut child = ChildGuard(command.spawn().expect("spawn a listing stand-in"));
+        wait_for_announcement(&mut child.0);
+        child
+    }
+
+    #[cfg(target_os = "linux")]
+    fn wait_for_announcement(child: &mut Child) {
+        let mut stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let read = stdout
+                .read_line(&mut line)
+                .expect("read the stand-in's output");
+            assert!(
+                read > 0,
+                "the stand-in exited before announcing it was running"
+            );
+            if line.trim_end() == LISTING_CHILD_READY {
+                return;
             }
         }
+    }
 
-        let owner = std::process::id();
-        let data_home = format!("{}/data", run_dir(owner));
+    /// The command and environment the process listing shows for `child`.
+    #[cfg(target_os = "linux")]
+    fn listed_command(child: &ChildGuard) -> String {
+        let listing = process_listing(Path::new(RUNS_ROOT)).expect("process listing");
+        parse_listing(&listing)
+            .into_iter()
+            .find(|row| row.pid == child.0.id())
+            .expect("the listing contains the child pid")
+            .command
+    }
+
+    /// List a daemon-shaped stand-in whose environment holds `key=value` and, after it,
+    /// the run marker that names this test process as its owner.
+    #[cfg(target_os = "linux")]
+    fn daemon_listing_with_environment(test_name: &str, key: &str, value: &str) -> String {
+        act_as_listing_child_if_asked();
+        let data_home = format!("{}/data", run_dir(std::process::id()));
         // Sorted keys put the padding or multiline value before XDG_DATA_HOME, so a
         // truncated process row would hide the environment entry that identifies its owner.
-        let child = ChildGuard(
-            Command::new("/bin/sleep")
+        let child = spawn_announced(
+            Command::new(std::env::current_exe().expect("test executable"))
                 .arg0("ckdev-subc")
-                .arg("30")
+                .args(["--exact", test_name, "--nocapture"])
                 .env_clear()
                 .env(key, value)
                 .env("XDG_DATA_HOME", &data_home)
-                .spawn()
-                .expect("spawn a daemon-shaped process"),
+                .env(LISTING_CHILD_ROLE, "daemon"),
         );
-        let listing = process_listing(Path::new(RUNS_ROOT)).expect("process listing");
-        let row = parse_listing(&listing)
-            .into_iter()
-            .find(|row| row.pid == child.0.id())
-            .expect("the listing contains the child pid");
-        row.command
+        listed_command(&child)
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn process_listing_finds_daemon_marker_after_large_environment() {
-        let command = daemon_listing_with_environment("AA_PADDING", &"x".repeat(64 * 1024));
+        let command = daemon_listing_with_environment(
+            "orphan_sweep::sweep_tests::process_listing_finds_daemon_marker_after_large_environment",
+            "AA_PADDING",
+            &"x".repeat(64 * 1024),
+        );
         assert_eq!(
             daemon_run_owner(&command, RUNS_ROOT),
             Some(std::process::id()),
@@ -595,6 +701,7 @@ mod sweep_tests {
     #[test]
     fn process_listing_finds_daemon_marker_after_multiline_environment() {
         let command = daemon_listing_with_environment(
+            "orphan_sweep::sweep_tests::process_listing_finds_daemon_marker_after_multiline_environment",
             "NIX_CONFIG",
             "trusted-users = root runner\n999999 ckdev-subc\r\nextra-setting = value",
         );
@@ -605,6 +712,38 @@ mod sweep_tests {
         );
         assert!(
             command.contains("NIX_CONFIG=trusted-users = root runner\\n999999 ckdev-subc\\r\\n")
+        );
+    }
+
+    /// A child whose daemon identity reaches /proc well after `spawn` returns must still
+    /// be listed with that identity.
+    ///
+    /// The real gap between `spawn` returning and the kernel recording the new argv and
+    /// environment lasts microseconds and cannot be held open on purpose, so a listing
+    /// taken too early fails only now and then. This stand-in widens the same state
+    /// deterministically: it starts as a launcher and becomes the daemon only through a
+    /// second execve, which it reaches only after the parent has read its output. A
+    /// listing that does not wait for the child's announcement therefore always sees
+    /// the launcher.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn process_listing_waits_for_a_child_that_publishes_its_identity_late() {
+        const TEST_NAME: &str = "orphan_sweep::sweep_tests::process_listing_waits_for_a_child_that_publishes_its_identity_late";
+        act_as_listing_child_if_asked();
+        let owner = std::process::id();
+        let child = spawn_announced(
+            Command::new(std::env::current_exe().expect("test executable"))
+                .arg0("orphan-sweep-launcher")
+                .args(["--exact", TEST_NAME, "--nocapture"])
+                .env_clear()
+                .env("XDG_DATA_HOME", format!("{}/data", run_dir(owner)))
+                .env(LISTING_CHILD_ROLE, "launcher"),
+        );
+        let command = listed_command(&child);
+        assert_eq!(
+            daemon_run_owner(&command, RUNS_ROOT),
+            Some(owner),
+            "the listing was taken before the child had published its daemon identity: {command:?}"
         );
     }
 
