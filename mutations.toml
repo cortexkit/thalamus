@@ -16356,3 +16356,52 @@ select = "expected"
 expect_red = ["exact_messages_are_full_and_pruned_messages_are_named"]
 timeout_s = 120
 build_timeout_s = 600
+[[control]]
+id = "opencode-window-last-part"
+guards = "A part-only revert with an unchanged model digest invalidates the reported cursor"
+file = "opencode-plugin/thalamus/shim/window.mjs"
+old = '''      if (lastPart(message) !== cursor.last_part_id) return "last_part";'''
+new = '''      // NON-VACUITY BREAK: ignore the cursor's last part id.'''
+test_file = "opencode-plugin/thalamus/test/shim.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/shim.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["window_check_catches_a_changed_last_part"]
+
+[[control]]
+id = "opencode-window-constant-check"
+guards = "A steady step digests at most its acknowledged cursor, never its rendered prefix"
+file = "opencode-plugin/thalamus/shim/window.mjs"
+old = '''    const cursor = current.acked;'''
+new = '''    for (const message of raw) hash(message); // NON-VACUITY BREAK: digest the cached prefix.
+    const cursor = current.acked;'''
+test_file = "opencode-plugin/thalamus/test/shim.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/shim.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["step_reads_only_new_messages"]
+
+[[control]]
+id = "opencode-window-removal-event"
+guards = "A removal below the reported cursor invalidates an otherwise identical host array"
+file = "opencode-plugin/thalamus/shim/window.mjs"
+old = '''    if (removalBelowCursor) return "removed";'''
+new = '''    // NON-VACUITY BREAK: ignore removal events.'''
+test_file = "opencode-plugin/thalamus/test/shim.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/shim.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["removal_event_below_cursor_forces_resync"]
+
+[[control]]
+id = "opencode-window-render-once"
+guards = "A view is rendered into the cached prefix once, not once per model step"
+file = "opencode-plugin/thalamus/shim/window.mjs"
+old = '''      let reason = started ? check(messages) : null;'''
+new = '''      if (started) current = build(current); // NON-VACUITY BREAK: render the prefix every step.
+      let reason = started ? check(messages) : null;'''
+test_file = "opencode-plugin/thalamus/test/shim.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/shim.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["prefix_rendered_once_per_view"]

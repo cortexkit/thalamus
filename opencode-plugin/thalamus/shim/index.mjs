@@ -1,12 +1,14 @@
-// The thin shim for runner-managed OpenCode sessions. It holds no history logic:
-// on each model step it sends the module the messages the module has not
-// acknowledged yet, and applies the module's view (a list of edits) to the host's
-// message array in place. See docs/harness-bridge-protocol.md, "OpenCode thin shim".
+// Runner-managed sessions use a cached window when a push transport is injected.
+// Both paths pair a system prompt with its model request using the same tracker.
+// The legacy request/response exchange remains the default until the host wires
+// the push transport at launch.
 import { failure } from "../transport.mjs";
 import { digest, wireMessage } from "./digest.mjs";
 import { shimEnvelope, shimExchange } from "./transport.mjs";
 import { apply, compile } from "./view.mjs";
 import { stockTitleSystem } from "../opencode-title.mjs";
+import { createWindow } from "./window.mjs";
+import { createPersistence } from "./persist.mjs";
 
 export const HANDSHAKE = "/bridge/v3/shim/handshake";
 export const STEP = "/bridge/v3/shim/step";
@@ -187,7 +189,8 @@ function paginate(entries, pendingBytes, cap) {
   return pages;
 }
 
-export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDGET_MS, report = () => {}, cost } = {}) {
+export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDGET_MS, report = () => {},
+  connect, numberParts, exposeModelText, cost, stateDirectory } = {}) {
   // Per session: the module's cursor as last confirmed (null until a handshake), the
   // module's request cap, the compiled view, and the tail of its serialized steps.
   const sessions = new Map();
@@ -341,6 +344,57 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
     }
   }
 
+  async function windowRun(settings, sessionID, messages, state) {
+    try {
+      if (!state.connection) {
+        const directory = stateDirectory ?? settings?.stateDirectory;
+        state.persistence = directory ? createPersistence(directory, sessionID) : null;
+        const saved = await state.persistence?.load();
+        const controls = [];
+        const push = (change) => {
+          if (state.deleted) return;
+          try {
+            if (Object.hasOwn(change, "limits")) state.limits = runLimitsOf(change.limits);
+            if (change.reopen) { state.reopen = true; return; }
+            if (state.window) state.window.push(change);
+            else controls.push(change);
+          } catch (error) { state.error = error; }
+        };
+        state.connection = connect(settings, sessionID, { push, acknowledge: (reply) => {
+          try { state.window?.acknowledge(reply); } catch (error) { state.error = error; }
+        } });
+        const initialize = (initial) => {
+          state.window = createWindow({ initial, numberParts, exposeModelText, cost,
+            persist: (value) => {
+              // Control changes are saved asynchronously; a save failure refuses
+              // the next send rather than silently losing the restart view.
+              void state.persistence?.save(value).catch((error) => { state.error = error; });
+            }, resync: (value) => state.connection.resync(value),
+          });
+        };
+        if (saved) initialize(saved);
+        state.opening = Promise.resolve(state.connection.open()).then((reply) => {
+          if (state.deleted) return;
+          if (!state.window) initialize(reply);
+          push(reply);
+          for (const change of controls.splice(0)) push(change);
+          if (!saved && state.persistence) return state.persistence.save(state.window.snapshot());
+        }).catch((error) => { state.error = error; });
+        // A saved view is available before the connection finishes opening. A
+        // session with no persisted window waits for the initial open reply.
+        if (!saved) await state.opening;
+      }
+      if (state.reopen) {
+        state.reopen = false;
+        await state.connection.open().then((reply) => state.window.push(reply));
+      }
+      if (state.error) throw state.error;
+      if (!state.window) throw failure("invalid_reply");
+      const batch = state.window.step(messages);
+      state.connection.enqueue(batch);
+    } catch (cause) { throw refuse(cause); }
+  }
+
   return {
     // The system hook can precede /bridge/v2/admit's reply. Retain its system
     // array without changing it until messages.transform confirms runner ownership.
@@ -383,7 +437,8 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
         sessions.set(sessionID, state);
       }
       const result = state.tail.then(async () => {
-        await run(settings, sessionID, messages, state, refusal);
+        if (connect) await windowRun(settings, sessionID, messages, state);
+        else await run(settings, sessionID, messages, state, refusal);
         const request = material.deferred(sessionID, taken);
         if (request) {
           if (!composed.has(request.system)) await compose(settings, sessionID, request, true);
@@ -395,18 +450,29 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
     },
     // Drops a session's cursor and view cache; the next step starts with a handshake.
     forget(sessionID) {
+      const state = sessions.get(sessionID);
+      if (state) {
+        state.deleted = true;
+        state.window?.dispose();
+        state.connection?.close();
+        void state.persistence?.remove().catch((error) => report({ code: "THALAMUS_SHIM_PERSIST_FAILED", detail: error.code }));
+      }
       sessions.delete(sessionID);
       material.forget(sessionID);
     },
-    // Forgets a session once it is deleted or goes idle.
+    // Idle is not a transcript boundary: the next turn reuses its rendered
+    // prefix. Deletion alone releases the window and its persisted view.
     event(event, sessionID) {
       const type = event?.type;
-      if (type === "session.deleted" || type === "session.idle" ||
-          (type === "session.status" && event?.properties?.status?.type === "idle")) {
-        sessions.delete(sessionID);
-        material.forget(sessionID);
-      }
+      if (type === "session.deleted") this.forget(sessionID);
+      if (type === "message.removed" || type === "message.part.removed") sessions.get(sessionID)?.window?.remove(event?.properties?.messageID);
     },
-    cached: (sessionID) => sessions.get(sessionID)?.view ?? null,
+    cached: (sessionID) => sessions.get(sessionID)?.window?.view ?? sessions.get(sessionID)?.view ?? null,
+    settled: async (sessionID) => {
+      const state = sessions.get(sessionID);
+      await state?.opening;
+      await state?.persistence?.flush();
+      if (state?.error) throw state.error;
+    },
   };
 }

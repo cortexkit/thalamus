@@ -7,6 +7,10 @@ import { shimEnvelope, shimExchange } from "../shim/transport.mjs";
 import { STOCK_TITLE_PROMPT } from "../opencode-title.mjs";
 import { apply, compile } from "../shim/view.mjs";
 import { envFor, httpServer, json } from "./helpers.mjs";
+import { createWindow } from "../shim/window.mjs";
+import { createPersistence, ordinalMap, ordinalRanges } from "../shim/persist.mjs";
+import { mkdtemp, rm, stat, readFile } from "node:fs/promises";
+import { resolve } from "node:path";
 
 const SESSION = "ses_shim";
 const refusal = { message: "THALAMUS_MODEL_SEND_REFUSED", code: "THALAMUS_MODEL_SEND_REFUSED", retryable: true, reason: REFUSAL_REASON };
@@ -397,7 +401,7 @@ for (const [name, fault] of [
   });
 }
 
-test("session idle and deletion drop the cached cursor and view", async (t) => {
+test("session idle keeps the cache and deletion drops it", async (t) => {
   const module = await shimModule(t);
   const shim = createShim();
   for (const event of [
@@ -408,10 +412,10 @@ test("session idle and deletion drop the cached cursor and view", async (t) => {
     await shim.step(module.settings, SESSION, history(["m1"]));
     assert.ok(shim.cached(SESSION));
     shim.event(event, SESSION);
-    assert.equal(shim.cached(SESSION), null, `${event.type} kept the cache`);
+    assert.equal(shim.cached(SESSION) === null, event.type === "session.deleted", `${event.type} has the wrong cache lifecycle`);
   }
   shim.event({ type: "session.status", properties: { sessionID: SESSION, status: { type: "busy" } } }, SESSION);
-  assert.equal(module.handshakes().length, 3, "each step after a drop asks for the cursor again");
+  assert.equal(module.handshakes().length, 1, "idle must not ask for the cursor again");
 });
 
 test("view application handles shifted starts, absent targets and overlaps deterministically", () => {
@@ -922,4 +926,345 @@ test("an output edit of a failed call changes the string OpenCode sends the mode
   const done = [failed({ status: "completed", output: "listing" })];
   apply(done, view);
   assert.equal(done[0].parts[0].state.output, "§7§ listing\n\nreminder");
+});
+
+// A small injected numbering function lets these tests focus on incremental
+// rendering rather than the numbering rule itself.
+function windowNumbers(checkpoint, cutMid, parts) {
+  let started = cutMid === null;
+  const numbers = parts.map(({ mid, part }) => {
+    if (mid === cutMid) started = true;
+    return started && part.type === "text" && part.text ? ++checkpoint : null;
+  });
+  if (!started) throw Object.assign(new Error("cut_missing"), { code: "cut_missing" });
+  return numbers;
+}
+const windowInitial = (extra = {}) => ({ lineage: "lineage-1", first_ordinal: 0, cut: null, checkpoint: 0,
+  acked: null, view: { view_version: 0, edits: [] }, ...extra });
+function windowMessage(id) {
+  return msg(id, { parts: [{ id: `${id}-text`, type: "text", text: `body ${id}` }, { id: `${id}-reason`, type: "reasoning", text: "thinking" }] });
+}
+const windowHistory = (ids) => ids.map(windowMessage);
+function windowFixture(initial = windowInitial()) {
+  const cost = {}, reports = [], saved = [];
+  const window = createWindow({ initial, numberParts: windowNumbers, cost, resync: (report) => reports.push(report), persist: (value) => saved.push(value) });
+  let ordinal = initial.first_ordinal;
+  const assigned = new Map(ordinalMap(initial.ordinals));
+  const acknowledge = (batch) => {
+    const rows = batch.messages.map(({ mid }) => {
+      if (!assigned.has(mid)) assigned.set(mid, ordinal++);
+      return { mid, ordinal: assigned.get(mid) };
+    });
+    window.acknowledge({ accepted: true, lineage: batch.lineage, assigned: rows });
+  };
+  return { window, cost, reports, saved, acknowledge };
+}
+
+function fakeWindowModule({ initial = windowInitial(), open } = {}) {
+  let callbacks, connection;
+  const batches = [], reports = [];
+  const assigned = new Map();
+  let ordinal = initial.first_ordinal;
+  const connect = (_settings, _session, hooks) => {
+    callbacks = hooks;
+    connection = { open: open ?? (async () => initial), enqueue(batch) { batches.push(batch); }, resync(report) { reports.push(report); }, close() {} };
+    return connection;
+  };
+  const acknowledge = () => {
+    const rows = batches.at(-1).messages.map(({ mid }) => {
+      if (!assigned.has(mid)) assigned.set(mid, ordinal++);
+      return { mid, ordinal: assigned.get(mid) };
+    });
+    callbacks.acknowledge({ accepted: true, lineage: initial.lineage, assigned: rows });
+  };
+  return { connect, batches, reports, acknowledge, push: (change) => callbacks.push(change) };
+}
+
+test("window matches a from-scratch render over 1000 steps with random deltas", () => {
+  const fixture = windowFixture();
+  let seed = 4781, serial = 0, version = 0;
+  const random = () => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed; };
+  const ids = [];
+  let dropped = 0, replaced = false;
+  for (let step = 0; step < 1000; step++) {
+    for (let delta = random() % 4; delta >= 0; delta--) ids.push(`m${serial++}`);
+    if (step > 0 && step % 23 === 0) {
+      dropped = random() % (ids.length - 1);
+      replaced = random() % 2 === 0;
+      fixture.window.push({ view: { view_version: ++version, edits: [{ op: replaced ? "replace" : "drop", from: 0, to: dropped,
+        ...(replaced ? { messages: [windowMessage("head")] } : {}) }] } });
+    }
+    const messages = windowHistory(ids), originalArray = messages;
+    const batch = fixture.window.step(messages);
+    const expectedIds = [...(replaced ? ["head"] : []), ...ids.slice(dropped)];
+    const expected = windowHistory(expectedIds);
+    expected.forEach((message, index) => { message.parts[0].text = `§${index + 1}§ ${message.parts[0].text}`; });
+    assert.equal(messages, originalArray);
+    assert.equal(JSON.stringify(messages), JSON.stringify(expected), `step ${step}`);
+    fixture.acknowledge(batch);
+  }
+});
+
+test("a watched view swaps at the next step only and renders off the step", () => {
+  const { window, cost, acknowledge } = windowFixture();
+  const first = windowHistory(["m0", "m1"]);
+  acknowledge(window.step(first));
+  const oldPrefix = window.prefix;
+  window.push({ view: { view_version: 1, edits: [{ op: "replace", from: 0, to: 1, messages: [windowMessage("summary")] }] } });
+  assert.equal(window.prefix, oldPrefix);
+  assert.equal(window.view.view_version, 0);
+  assert.equal(cost.prefixRenders, 2, "watch must prepare the prefix before a step");
+  const next = windowHistory(["m0", "m1", "m2"]);
+  window.step(next);
+  assert.deepEqual(next.map((message) => message.info.id), ["summary", "m1", "m2"]);
+  assert.equal(window.view.view_version, 1);
+  assert.equal(cost.prefixRenders, 2);
+});
+
+test("window_check_catches_a_changed_last_part", () => {
+  const { window, reports, acknowledge } = windowFixture();
+  acknowledge(window.step(windowHistory(["m0", "m1"])));
+  const changed = windowHistory(["m0", "m1"]);
+  changed[1].parts.at(-1).id = "different-part-with-the-same-model-digest";
+  const before = digest(windowMessage("m1"));
+  assert.equal(digest(changed[1]), before, "only the part-id check can catch this change");
+  window.step(changed);
+  assert.equal(reports.length, 1);
+  assert.equal(reports[0].reason, "last_part");
+});
+
+test("removal_event_below_cursor_forces_resync", () => {
+  const { window, reports, acknowledge } = windowFixture();
+  acknowledge(window.step(windowHistory(["m0", "m1", "m2"])));
+  window.remove("m0");
+  const unchanged = windowHistory(["m0", "m1", "m2"]);
+  window.step(unchanged);
+  assert.equal(reports.length, 1);
+  assert.equal(reports[0].reason, "removed");
+  window.step(windowHistory(["m0", "m1", "m2"]));
+  assert.equal(reports.length, 1, "one removal must not resync every later step");
+});
+
+for (const [name, change] of [
+  ["window start", (messages) => { messages[0] = windowMessage("new-start"); }],
+  ["cursor id", (messages) => { messages[1] = windowMessage("other"); }],
+  ["cursor digest", (messages) => { messages[1].parts[0].text = "changed"; }],
+]) {
+  test(`one failed ${name} check reports exactly one resync`, () => {
+    const { window, reports, acknowledge } = windowFixture();
+    acknowledge(window.step(windowHistory(["m0", "m1"])));
+    const changed = windowHistory(["m0", "m1"]);
+    change(changed);
+    const again = structuredClone(changed);
+    window.step(changed);
+    assert.equal(reports.length, 1);
+    window.step(again);
+    assert.equal(reports.length, 1);
+  });
+}
+
+test("step_reads_only_new_messages", () => {
+  const { window, cost, acknowledge } = windowFixture();
+  const ids = Array.from({ length: 20000 }, (_, index) => `m${index}`);
+  acknowledge(window.step(windowHistory(ids)));
+  cost.digested = cost.tagged = 0;
+  const messages = windowHistory([...ids, "new0", "new1"]);
+  const batch = window.step(messages);
+  assert.ok(cost.digested <= 1, `step digested ${cost.digested} messages`);
+  assert.ok(cost.tagged <= 6, `step visited ${cost.tagged} parts`);
+  assert.deepEqual(batch.messages.map(({ mid }) => mid), ["new0", "new1"]);
+  assert.equal(batch.messages[0].message.info.id, "new0");
+});
+
+test("prefix_rendered_once_per_view", () => {
+  const { window, cost, acknowledge } = windowFixture();
+  acknowledge(window.step(windowHistory(["m0", "m1"])));
+  const first = window.prefix[0];
+  const ids = ["m0", "m1"];
+  for (let step = 0; step < 20; step++) {
+    ids.push(`m${step + 2}`);
+    acknowledge(window.step(windowHistory(ids)));
+  }
+  assert.equal(cost.prefixRenders, 1);
+  assert.equal(window.prefix[0], first, "steps must reuse cached rendered objects");
+});
+
+test("the native marker pair renders only the view head and a removed marker resyncs", () => {
+  const marker = windowMessage("marker"), summary = windowMessage("native-summary");
+  const initial = windowInitial({ first_ordinal: 9, cut: { mid: "marker", summary_mid: "native-summary", first_mid: "tail", digest: digest(marker) },
+    ordinals: [{ from: 9, mids: ["tail"] }], view: { view_version: 1, edits: [{ op: "replace", from: 0, to: 9, messages: [windowMessage("history-head")] }] } });
+  const { window, reports } = windowFixture(initial);
+  const messages = [marker, summary, windowMessage("tail")];
+  window.step(messages);
+  assert.deepEqual(messages.map((message) => message.info.id), ["history-head", "tail"]);
+  assert.equal(messages[0].parts[0].text, "body history-head");
+  assert.equal(messages[1].parts[0].text, "§1§ body tail", "numbering starts at first_mid, not at the hidden marker");
+  window.step(windowHistory(["tail"]));
+  assert.equal(reports.length, 1, "a revert removing the marker must invalidate the window");
+});
+
+test("half-open ranges include empty inserts and do not consume their boundary message", () => {
+  const { window } = windowFixture(windowInitial({ ordinals: [{ from: 0, mids: ["m0", "m1", "m2"] }],
+    view: { view_version: 1, edits: [{ op: "replace", from: 1, to: 1, messages: [windowMessage("insert")] }, { op: "drop", from: 1, to: 2 }] } }));
+  const messages = windowHistory(["m0", "m1", "m2"]);
+  window.step(messages);
+  assert.deepEqual(messages.map((message) => message.info.id), ["m0", "insert", "m2"]);
+});
+
+test("crash message and part edits also apply after the acknowledged cursor", () => {
+  const { window, acknowledge } = windowFixture();
+  acknowledge(window.step(windowHistory(["m0"])));
+  window.push({ view: { view_version: 1, edits: [{ op: "remove_message", mid: "hidden" }, { op: "replace_text", mid: "new", part: 0, text: "recovered" }] } });
+  for (let step = 0; step < 2; step++) {
+    const messages = windowHistory(["m0", "hidden", "new"]);
+    window.step(messages);
+    assert.deepEqual(messages.map((message) => message.info.id), ["m0", "new"]);
+    assert.equal(messages[1].parts[0].text, "§2§ recovered");
+  }
+});
+
+test("replay after overflow returns only the current unacknowledged suffix by reference", () => {
+  const { window, acknowledge } = windowFixture();
+  const first = windowHistory(["m0", "m1"]);
+  const references = [...first];
+  const batch = window.step(first);
+  window.acknowledge({ accepted: true, assigned: [{ mid: "m0", ordinal: 0 }] });
+  const replay = batch.replay();
+  assert.deepEqual(replay.messages.map(({ mid }) => mid), ["m1"]);
+  assert.equal(replay.messages[0].message, references[1]);
+  const next = windowHistory(["m0", "m1", "m2"]), newest = next[2], newestUnacknowledged = next[1];
+  const latest = window.step(next);
+  assert.deepEqual(batch.replay().messages.map(({ mid }) => mid), ["m1", "m2"]);
+  assert.equal(batch.replay().messages[1].message, newest);
+  assert.equal(batch.replay().messages[0].message, newestUnacknowledged);
+  acknowledge(latest);
+  assert.deepEqual(batch.replay(), { messages: [], steps: [] });
+});
+
+
+test("persisted view renders before open answers and writes only on control changes", async (t) => {
+  const scratch = resolve("target/scratch");
+  const { mkdir } = await import("node:fs/promises");
+  await mkdir(scratch, { recursive: true });
+  const directory = await mkdtemp(resolve(scratch, "shim-persist-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const module = fakeWindowModule();
+  const shim = createShim({ connect: module.connect, numberParts: windowNumbers, stateDirectory: directory });
+  const raw = windowHistory(["m0", "m1"]);
+  await shim.step({}, SESSION, raw);
+  module.acknowledge();
+  module.push({ view: { view_version: 1, edits: [{ op: "replace", from: 0, to: 1, messages: [windowMessage("persisted-head")] }] } });
+  await shim.settled(SESSION);
+  const storage = createPersistence(directory, SESSION);
+  const text = await readFile(storage.path, "utf8"), original = await stat(storage.path);
+  assert.equal(original.mode & 0o777, 0o600);
+  assert.equal((await stat(directory)).mode & 0o777, 0o700);
+  assert.deepEqual(JSON.parse(text).ordinals, [{ from: 0, mids: ["m0", "m1"] }]);
+  assert.equal(Object.hasOwn(JSON.parse(text), "acked"), false, "no per-step cursor belongs in the file");
+  for (let index = 0; index < 3; index++) {
+    await shim.step({}, SESSION, windowHistory(["m0", "m1", ...Array.from({ length: index + 1 }, (_, n) => `m${n + 2}`)]));
+    module.acknowledge();
+  }
+  await shim.settled(SESSION);
+  assert.equal(await readFile(storage.path, "utf8"), text);
+  assert.equal((await stat(storage.path)).mtimeMs, original.mtimeMs, "steps and acks must not write persistence");
+  let answer;
+  const restartedModule = fakeWindowModule({ open: () => new Promise((resolve) => { answer = resolve; }) });
+  const restarted = createShim({ connect: restartedModule.connect, numberParts: windowNumbers, stateDirectory: directory });
+  const messages = windowHistory(["m0", "m1", "m2"]);
+  await restarted.step({}, SESSION, messages);
+  assert.deepEqual(messages.map((message) => message.info.id), ["persisted-head", "m1", "m2"]);
+  assert.equal(messages[0].parts[0].text, "§1§ body persisted-head");
+  assert.deepEqual(restartedModule.batches.at(-1).messages.map(({ mid }) => mid), ["m2"]);
+  answer(windowInitial({ view: JSON.parse(text).view }));
+  await restarted.settled(SESSION);
+});
+
+test("idle keeps the window prefix and removal events reach its check", async () => {
+  const module = fakeWindowModule(), cost = {};
+  const shim = createShim({ connect: module.connect, numberParts: windowNumbers, cost });
+  const first = windowHistory(["m0", "m1"]);
+  await shim.step({}, SESSION, first);
+  module.acknowledge();
+  const rendered = first[0];
+  for (const type of ["session.idle", "session.status"]) {
+    shim.event({ type, properties: { status: { type: "idle" } } }, SESSION);
+    const next = windowHistory(["m0", "m1"]);
+    await shim.step({}, SESSION, next);
+    assert.equal(next[0], rendered);
+  }
+  assert.equal(cost.prefixRenders, 1);
+  for (const type of ["message.removed", "message.part.removed"]) {
+    shim.event({ type, properties: { messageID: "m0" } }, SESSION);
+    await shim.step({}, SESSION, windowHistory(["m0", "m1"]));
+  }
+  assert.equal(module.reports.length, 2);
+  shim.event({ type: "session.deleted" }, SESSION);
+  assert.equal(shim.cached(SESSION), null);
+});
+
+test("ordinal ranges preserve gaps without repeating ordinals per message", () => {
+  const map = new Map([["a", 10], ["b", 11], ["c", 15]]);
+  assert.deepEqual(ordinalRanges(map), [{ from: 10, mids: ["a", "b"] }, { from: 15, mids: ["c"] }]);
+  assert.deepEqual(ordinalMap(ordinalRanges(map)), map);
+  assert.throws(() => ordinalMap([{ from: 2, mids: ["a", "a"] }]));
+});
+
+
+test("a pushed lineage and cut prepare the smaller window before the next step", () => {
+  const fixture = windowFixture();
+  fixture.acknowledge(fixture.window.step(windowHistory(["old", "marker", "native-summary", "tail"])));
+  const oldPrefix = fixture.window.prefix;
+  fixture.window.push({ lineage: "lineage-2", first_ordinal: 3, checkpoint: 40,
+    cut: { mid: "marker", summary_mid: "native-summary", first_mid: "tail", digest: digest(windowMessage("marker")) },
+    view: { view_version: 2, edits: [{ op: "replace", from: 0, to: 3, messages: [windowMessage("head")] }] } });
+  assert.equal(fixture.window.prefix, oldPrefix);
+  const renders = fixture.cost.prefixRenders;
+  const messages = windowHistory(["marker", "native-summary", "tail", "new"]);
+  fixture.window.step(messages);
+  assert.deepEqual(messages.map((message) => message.info.id), ["head", "tail", "new"]);
+  assert.equal(messages[0].parts[0].text, "body head");
+  assert.equal(messages[1].parts[0].text, "§41§ body tail");
+  assert.equal(fixture.cost.prefixRenders, renders, "the cut must not render inside the next hook");
+  assert.equal(fixture.reports.length, 0, "an announced cut is not a resync");
+});
+
+test("open cursor reconstructs ordinals with one window check and unfinished messages remain unacknowledged", () => {
+  const cursorMessage = windowMessage("m1");
+  const initial = windowInitial({ first_ordinal: 20, acked: { mid: "m1", ordinal: 21, last_part_id: cursorMessage.parts.at(-1).id, last_digest: digest(cursorMessage) } });
+  const { window } = windowFixture(initial);
+  const pending = windowMessage("unfinished");
+  pending.info.role = "assistant";
+  const messages = [...windowHistory(["m0", "m1"]), pending];
+  const batch = window.step(messages);
+  assert.deepEqual(batch.messages, []);
+  assert.equal(window.acked.mid, "m1");
+  assert.deepEqual(window.snapshot().ordinals, [{ from: 20, mids: ["m0", "m1"] }]);
+  assert.equal(messages.at(-1).parts[0].text, "§3§ body unfinished");
+});
+
+
+test("replacement of the first ordinal retains the numbering anchor id", () => {
+  const { window } = windowFixture(windowInitial({ first_ordinal: 9, checkpoint: 40,
+    cut: { mid: "marker", summary_mid: "native-summary", first_mid: "tail", digest: digest(windowMessage("marker")) },
+    ordinals: [{ from: 9, mids: ["tail"] }], view: { view_version: 1, edits: [{ op: "replace", from: 9, to: 10, messages: [msg("tail", { parts: [{ id: "replacement-part", type: "text", text: "replacement" }] })] }] } }));
+  const messages = windowHistory(["marker", "native-summary", "tail", "new"]);
+  window.step(messages);
+  assert.deepEqual(messages.map((message) => message.info.id), ["tail", "new"]);
+  assert.equal(messages[0].parts[0].text, "§41§ replacement");
+  assert.equal(messages[1].parts[0].text, "§42§ body new");
+});
+
+test("a view missing the numbering anchor reports a resync and refuses by name", async () => {
+  const module = fakeWindowModule({ initial: windowInitial({ first_ordinal: 9, checkpoint: 40,
+    cut: { mid: "marker", summary_mid: "native-summary", first_mid: "tail", digest: digest(windowMessage("marker")) },
+    ordinals: [{ from: 9, mids: ["tail"] }] }) });
+  const shim = createShim({ connect: module.connect, numberParts: windowNumbers });
+  await shim.step({}, SESSION, windowHistory(["marker", "native-summary", "tail"]));
+  module.push({ view: { view_version: 1, edits: [{ op: "replace", from: 9, to: 10, messages: [windowMessage("wrong-id")] }] } });
+  const raw = windowHistory(["marker", "native-summary", "tail"]), snapshot = JSON.stringify(raw);
+  await assert.rejects(shim.step({}, SESSION, raw), { reason: REFUSAL_REASON, detail: "cut_missing" });
+  assert.equal(JSON.stringify(raw), snapshot);
+  assert.equal(module.reports.length, 1);
+  assert.equal(module.reports[0].reason, "cut_missing");
 });

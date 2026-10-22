@@ -1,7 +1,5 @@
-// The module's view of a runner-managed session, as edits the shim applies to the
-// host's message array on every model step. Messages are named by id and parts by
-// their index in the message as the host sent it, so the same edits give the same
-// result however the array's start has shifted.
+// Replacement bodies arrive already rendered by the module. Window ranges name
+// ordinals; part edits and anchored inserts still name the host's message ids.
 
 const TEXT_OPS = new Set(["prepend", "append", "replace_text"]);
 const MAX_PART = 1_000_000;
@@ -30,19 +28,26 @@ function part(value) {
 export function compile(version, edits) {
   if (!Number.isSafeInteger(version) || version < 0 || !Array.isArray(edits)) throw invalid();
   const parts = new Map();
+  const removedMessages = new Set();
   const ranges = [];
   const inserts = [];
   for (const edit of edits) {
     if (!edit || typeof edit !== "object") throw invalid();
-    if (edit.op === "insert") {
+    if (edit.op === "remove_message") {
+      removedMessages.add(id(edit.mid));
+    } else if (edit.op === "insert") {
       if (edit.position !== "before" && edit.position !== "after") throw invalid();
       if (!Array.isArray(edit.messages) || !edit.messages.every((m) => m && typeof m === "object" && m.info && Array.isArray(m.parts))) throw invalid();
       inserts.push({ anchor: id(edit.anchor_mid), position: edit.position, messages: structuredClone(edit.messages) });
     } else if (edit.op === "drop" || edit.op === "replace") {
-      const range = { from: id(edit.from_mid), through: id(edit.through_mid), messages: null };
+      const ordinal = edit.from !== undefined || edit.to !== undefined;
+      const from = ordinal ? edit.from : id(edit.from_mid);
+      const through = ordinal ? edit.to : id(edit.through_mid);
+      if (ordinal && (!Number.isSafeInteger(from) || from < 0 || !Number.isSafeInteger(through) || through < from)) throw invalid();
+      const range = { from, through, ordinal, messages: null };
       if (edit.op === "replace") {
         if (!Array.isArray(edit.messages) || !edit.messages.every((m) => m && typeof m === "object" && m.info && Array.isArray(m.parts))) throw invalid();
-        range.messages = edit.messages;
+        range.messages = structuredClone(edit.messages);
       }
       ranges.push(range);
     } else if (TEXT_OPS.has(edit.op) || edit.op === "remove_part" || edit.op === "replace_part") {
@@ -64,7 +69,12 @@ export function compile(version, edits) {
       throw invalid();
     }
   }
-  return Object.freeze({ version, parts, ranges, inserts, size: edits.length });
+  const byAnchor = new Map();
+  for (const insert of inserts) {
+    if (!byAnchor.has(insert.anchor)) byAnchor.set(insert.anchor, []);
+    byAnchor.get(insert.anchor).push(insert);
+  }
+  return Object.freeze({ version, parts, ranges, inserts, byAnchor, removedMessages, size: edits.length });
 }
 
 function edited(text, change) {
@@ -76,7 +86,7 @@ function edited(text, change) {
 // Applies one message's part edits in edit order. Text edits address parts by their
 // original index, so removals wait until every text edit has run. Edited parts and
 // the parts array are copies: the host's objects are never changed.
-function editParts(message, changes) {
+function editParts(message, changes, reuse = false) {
   if (!Array.isArray(message.parts)) return message;
   const parts = message.parts.slice();
   let removed = null;
@@ -86,6 +96,7 @@ function editParts(message, changes) {
     if (change.op === "remove_part") {
       (removed ??= new Set()).add(change.part);
     } else if (change.op === "replace_part") {
+      if (reuse) { parts[change.part] = change.value; continue; }
       parts[change.part] = structuredClone(change.value);
     } else if (change.field === "text" && typeof current.text === "string") {
       parts[change.part] = { ...current, text: edited(current.text, change) };
@@ -118,7 +129,7 @@ function editParts(message, changes) {
 // absent but whose `through_mid` is present starts at the array's first message:
 // the host has moved the array's start (a compaction marker) into the range.
 // Ranges that overlap an earlier-starting range are skipped.
-export function apply(messages, view) {
+export function apply(messages, view, ordinals = new Map()) {
   // Validate anchors before changing anything. An insertion cannot be safely
   // replayed against a host array that no longer contains its finished anchor.
   for (const insert of view.inserts) {
@@ -139,8 +150,10 @@ export function apply(messages, view) {
     positions.set(range.through, undefined);
   }
   for (let index = 0; index < messages.length; index++) {
-    const key = messages[index]?.info?.id;
-    if (positions.has(key) && positions.get(key) === undefined) positions.set(key, index);
+    const mid = messages[index]?.info?.id;
+    for (const key of [mid, ordinals.get(mid)]) {
+      if (positions.has(key) && positions.get(key) === undefined) positions.set(key, index);
+    }
   }
   const spans = [];
   view.ranges.forEach((range, order) => {
@@ -181,6 +194,47 @@ export function apply(messages, view) {
   messages.length = 0;
   for (const message of result) messages.push(message);
   return messages;
+}
+
+// Only window rebuilds call this; normal steps reuse the resulting objects and
+// append newly tagged messages without applying the view again.
+export function render(messages, view, ordinals) {
+  const source = [];
+  for (const message of messages) {
+    if (view.removedMessages.has(message.info.id)) continue;
+    const inserts = view.byAnchor.get(message.info.id) ?? [];
+    for (const insert of inserts) if (insert.position === "before") for (const value of insert.messages) source.push(value);
+    const changes = view.parts.get(message.info.id);
+    source.push(changes ? editParts(message, changes, true) : message);
+    for (const insert of inserts) if (insert.position === "after") for (const value of insert.messages) source.push(value);
+  }
+  const positions = [];
+  source.forEach((message, index) => {
+    const ordinal = ordinals.get(message.info.id);
+    if (ordinal !== undefined) positions.push({ ordinal, index });
+  });
+  const boundary = (ordinal) => {
+    let low = 0, high = positions.length;
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      if (positions[mid].ordinal < ordinal) low = mid + 1;
+      else high = mid;
+    }
+    return positions[low]?.index ?? (positions.at(-1)?.index + 1 || 0);
+  };
+  const spans = view.ranges.filter((range) => range.ordinal).map((range, order) => ({
+    from: boundary(range.from), to: boundary(range.through), messages: range.messages, order,
+  })).sort((a, b) => a.from - b.from || a.order - b.order);
+  const result = [];
+  let next = 0;
+  for (const span of spans) {
+    if (span.from < next) continue;
+    for (; next < span.from; next++) result.push(source[next]);
+    if (span.messages) for (const message of span.messages) result.push(message);
+    next = span.to;
+  }
+  for (; next < source.length; next++) result.push(source[next]);
+  return result;
 }
 
 function insertMessages(messages, inserts) {

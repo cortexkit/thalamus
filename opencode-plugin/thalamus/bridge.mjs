@@ -203,10 +203,14 @@ export function createBridge({ env = process.env, now = () => performance.now(),
       if (!state?.admitted) shim.capture(input, output);
     },
     "experimental.chat.messages.transform"(_input, output) {
+      const started = now();
       return gate("experimental.chat.messages.transform", "THALAMUS_MODEL_SEND_REFUSED", () => {
         const messages = output?.messages;
         if (!Array.isArray(messages) || !messages.length) throw failure("invalid_identity");
         const sessionID = identity(messages[0]?.info?.sessionID);
+        // Admitted runner sessions validate only their new suffix in the window;
+        // constructing an observation's id list would reread the cached prefix.
+        if (sessions.get(sessionID)?.runnerManaged) return { sessionID };
         const messageIDs = messages.map((message) => {
           if (identity(message?.info?.sessionID) !== sessionID) throw failure("invalid_identity");
           return identity(message?.info?.id);
@@ -214,6 +218,10 @@ export function createBridge({ env = process.env, now = () => performance.now(),
         return { sessionID, payload: { message_ids: messageIDs, message_count: messages.length } };
       }, async (sessionID, state) => {
         if (state.runnerManaged) await shim.step(settings, sessionID, output.messages, hostRefusal);
+      }).finally(() => {
+        if (env.THALAMUS_SHIM_TIMING === "1") {
+          try { report({ code: "THALAMUS_SHIM_STEP_TIME", hook_ms: now() - started }); } catch {}
+        }
       });
     },
     "tool.execute.before"(input, output) {
