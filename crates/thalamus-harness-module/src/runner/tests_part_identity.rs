@@ -334,12 +334,12 @@ async fn keep_view(h: &Hosted, version: u64) -> crate::compaction::contract::vie
     )
 }
 
-/// Signed reasoning an applied view stripped stays stripped after a crash cut moves
-/// the session to a new lineage, even under a later view that changes nothing before
-/// it. The provider already saw that block removed after history that had changed
-/// before it; sending it back would show it a signature over a prefix it was not made
-/// for. Only the strip record carried across the cut keeps it removed: nothing in the
-/// later view derives it again.
+/// Signed reasoning that an applied view stripped stays stripped after crash recovery
+/// removes the tool call a crash left unrun and moves the session to a new lineage,
+/// even under a later view that changes nothing before it. The provider already saw
+/// that block removed after history that had changed before it; sending it back would
+/// show it a signature over a prefix it was not made for. Only the strip record carried
+/// to the new lineage keeps it removed: nothing in the later view derives it again.
 #[tokio::test]
 async fn a_retained_signed_strip_survives_a_crash_cut_under_the_next_view() {
     let mut h = hosted();

@@ -12543,7 +12543,7 @@ expect_red = ["compaction::tests::readiness::catchup_does_not_rewrite_previously
 
 [[control]]
 id = "opencode-part-state-transfer-required"
-guards = "Signed reasoning an applied view stripped stays stripped across a crash cut: the strip record, carried to the new lineage's part keys, is the only thing that keeps it removed under a later view."
+guards = "Signed reasoning that an applied view stripped stays stripped after crash recovery removes a tool call the crash left unrun and moves the session to a new lineage: the strip record, carried to the new lineage's part keys, is the only thing that keeps it removed under a later view."
 file = "crates/thalamus-harness-module/src/runner/part_identity.rs"
 old = "transfer_part_state(conn, session, old_lineage, new_lineage, &retained)?;"
 new = "if false { transfer_part_state(conn, session, old_lineage, new_lineage, &retained)?; } // NON-VACUITY BREAK"
@@ -14086,7 +14086,7 @@ expect_red = ["computed::tests::computed_tags_follow_render_order_not_storage"]
 
 [[control]]
 id = "computed-tags-revert"
-guards = "A revert to a new lineage computes the numbers again from the cut; it never keeps counting up from the lineage it left."
+guards = "A revert to a new lineage computes the tag numbers again from that lineage's compaction cut (the first message the model sees after the last compaction); it never keeps counting up from the lineage it left."
 file = "crates/thalamus-runner-core/src/computed.rs"
 old = '''        let candidate = Numbering::compute(basis, stream)?;'''
 new = '''        let candidate = match &self.head { Some(head) if head.basis.lineage != basis.lineage => Numbering::compute(Basis { anchor: AnchorSource::Stored { checkpoint: head.highest(), cut: None }, ..basis }, stream)?, _ => Numbering::compute(basis, stream)? }; // NON-VACUITY BREAK: count on from the left lineage'''

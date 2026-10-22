@@ -1300,7 +1300,8 @@ async fn render_tags_without_a_provider_numbers_model_text_on_every_provider() {
             .unwrap()
             .to_owned()
     };
-    // User text, plain model text and the stateful text all carry `§N§ `.
+    // User text, plain model text, and the model text part that carries provider
+    // metadata (the `"stateful"` part above) all carry `§N§ `.
     assert!(
         prefixed.contains(&(mid(0), format!("{} ", tag(0)))),
         "{prefixed:?}"
