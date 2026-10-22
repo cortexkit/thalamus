@@ -87,40 +87,6 @@ pub fn open(descriptor: &StorageDescriptor) -> Result<SqliteStore, StoreError> {
     open_sqlite_with_removals(descriptor, SqliteOpenOptions::default(), &REMOVALS)
 }
 
-/// Check and claim the store's writer fence inside a removal's transaction, as
-/// `SqliteStore::with_conn_fenced` does for an ordinary write: refuse when a newer
-/// writer (`cortexkit_fence.epoch` above `epoch`) owns the database, otherwise record
-/// `epoch` as the owner. `SqliteStore::remove` runs its erase in a transaction of its
-/// own, without that check.
-pub(crate) fn fence(tx: &Transaction<'_>, epoch: u64) -> rusqlite::Result<()> {
-    tx.execute_batch(
-        "CREATE TABLE IF NOT EXISTS cortexkit_fence (\
-             id INTEGER PRIMARY KEY CHECK (id = 0), \
-             epoch INTEGER NOT NULL)",
-    )?;
-    let db_epoch: u64 = tx.query_row(
-        "SELECT COALESCE((SELECT epoch FROM cortexkit_fence WHERE id = 0), 0)",
-        [],
-        |r| r.get::<_, i64>(0).map(|v| v.max(0) as u64),
-    )?;
-    if db_epoch > epoch {
-        return Err(rusqlite::Error::ToSqlConversionFailure(
-            format!(
-                "fenced: a newer writer (epoch {db_epoch}) owns the store; this one holds {epoch}"
-            )
-            .into(),
-        ));
-    }
-    if epoch > db_epoch {
-        tx.execute(
-            "INSERT INTO cortexkit_fence (id, epoch) VALUES (0, ?1) \
-             ON CONFLICT(id) DO UPDATE SET epoch = excluded.epoch",
-            [epoch as i64],
-        )?;
-    }
-    Ok(())
-}
-
 /// The health or notice reason for a removals-journal error, by name; `None` for an
 /// error that is not about the journal. Each names what an operator has to look at:
 /// the store refused to serve, and none of these is a success.

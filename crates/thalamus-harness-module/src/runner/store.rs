@@ -596,15 +596,16 @@ impl Store {
     ) -> Result<T, Error> {
         #[cfg(test)]
         self.write_transactions.fetch_add(1, Ordering::SeqCst);
-        // A superseded writer must not even append the record: the journal's next open
-        // would replay it. So the fence is checked before the append, and again in the
-        // erase's own transaction.
-        self.db.with_conn_fenced(|_| Ok(()))?;
-        let epoch = self.db.epoch();
+        // cortexkit-store's `remove` (from 0.4.1) is a fenced write: it checks the
+        // writer's lease fence inside its own IMMEDIATE transaction before it appends
+        // the record, and runs this erase in that same transaction. So a superseded
+        // writer (an older process whose lease a newer one has taken) is refused
+        // before anything reaches the journal, where the next open would replay it.
+        // No fence check is added here, which is why the workspace requires 0.4.1: in
+        // 0.4.0 `remove` appended first and did not fence the erase.
         let mut out = None;
         self.db
             .remove(kind, ids, |tx, _| {
-                crate::removals::fence(tx, epoch)?;
                 let mut handle = Tx {
                     tx,
                     session_ref,

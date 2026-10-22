@@ -210,3 +210,69 @@ async fn the_first_open_backfills_a_deletion_made_before_the_journal() {
     drop(crate::tests::open(&older.join("store.db")));
     assert_eq!(held(&older.join("store.db"), &key), (0, 0, 0, false));
 }
+
+/// A superseded writer is refused before its removal reaches the journal. A newer
+/// writer's fenced write has stamped a fence epoch above this store's lease epoch (as
+/// when an older process is still running after another took the lease). The runner's
+/// journaled removal must then fail without appending a record, which every later
+/// open would replay against the newer writer's data, and without running its erase.
+///
+/// The runner adds no fence check of its own: cortexkit-store 0.4.1 refuses inside
+/// `SqliteStore::remove`. Under 0.4.0 the record was appended and the erase ran, so
+/// this test fails if the dependency ever goes back to it.
+#[tokio::test]
+async fn a_superseded_writer_appends_no_removal_and_erases_nothing() {
+    let f = fixture();
+    let root = f._dir.path().to_path_buf();
+    let store = crate::runner::store::Store::open(f.store.clone()).unwrap();
+    let journal = root.join("removals").join("journal");
+    let journal_before = std::fs::read(&journal).unwrap();
+
+    // A newer writer claims the database: its fence epoch is above this store's.
+    let newer = f.store.epoch() + 1;
+    let raw = rusqlite::Connection::open(root.join("store.db")).unwrap();
+    raw.execute_batch(
+        "CREATE TABLE IF NOT EXISTS cortexkit_fence (
+             id INTEGER PRIMARY KEY CHECK (id = 0), epoch INTEGER NOT NULL)",
+    )
+    .unwrap();
+    raw.execute(
+        "INSERT INTO cortexkit_fence (id, epoch) VALUES (0, ?1)
+         ON CONFLICT(id) DO UPDATE SET epoch = excluded.epoch",
+        [newer as i64],
+    )
+    .unwrap();
+
+    let mut erased = false;
+    let result = store.remove(
+        "superseded-session",
+        crate::removals::RUNNER_SESSION,
+        vec!["superseded-session".into()],
+        |_tx| {
+            erased = true;
+            Ok(())
+        },
+    );
+    let error = result.expect_err("a superseded writer's removal must be refused");
+    assert!(
+        error.to_string().contains("fenced write rejected"),
+        "refused for the wrong reason: {error}"
+    );
+    assert!(!erased, "a refused removal ran its erase");
+    assert_eq!(
+        std::fs::read(&journal).unwrap(),
+        journal_before,
+        "a refused removal changed the journal"
+    );
+    let fence_epoch: i64 = raw
+        .query_row(
+            "SELECT COALESCE((SELECT epoch FROM cortexkit_fence WHERE id = 0), 0)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        fence_epoch, newer as i64,
+        "the newer writer's claim was overwritten"
+    );
+}
