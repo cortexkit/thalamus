@@ -130,16 +130,22 @@ function editParts(message, changes, reuse = false) {
 // the host has moved the array's start (a compaction marker) into the range.
 // Ranges that overlap an earlier-starting range are skipped.
 export function apply(messages, view, ordinals = new Map()) {
+  applyRanges(messages, view, ordinals);
+  let end = 0;
+  for (const message of messages) {
+    if (view.removedMessages.has(message?.info?.id)) continue;
+    const changes = view.parts.get(message?.info?.id);
+    messages[end++] = changes ? editParts(message, changes) : message;
+  }
+  messages.length = end;
+  return messages;
+}
+
+function applyRanges(messages, view, ordinals) {
   // Validate anchors before changing anything. An insertion cannot be safely
   // replayed against a host array that no longer contains its finished anchor.
   for (const insert of view.inserts) {
     if (!messages.some((message) => message?.info?.id === insert.anchor)) throw invalid();
-  }
-  if (view.parts.size) {
-    for (let index = 0; index < messages.length; index++) {
-      const changes = view.parts.get(messages[index]?.info?.id);
-      if (changes) messages[index] = editParts(messages[index], changes);
-    }
   }
   insertMessages(messages, view.inserts);
   if (!view.ranges.length) return messages;
@@ -201,11 +207,9 @@ export function apply(messages, view, ordinals = new Map()) {
 export function render(messages, view, ordinals) {
   const source = [];
   for (const message of messages) {
-    if (view.removedMessages.has(message.info.id)) continue;
     const inserts = view.byAnchor.get(message.info.id) ?? [];
     for (const insert of inserts) if (insert.position === "before") for (const value of insert.messages) source.push(value);
-    const changes = view.parts.get(message.info.id);
-    source.push(changes ? editParts(message, changes, true) : message);
+    source.push(message);
     for (const insert of inserts) if (insert.position === "after") for (const value of insert.messages) source.push(value);
   }
   const positions = [];
@@ -234,7 +238,12 @@ export function render(messages, view, ordinals) {
     next = span.to;
   }
   for (; next < source.length; next++) result.push(source[next]);
-  return result;
+  // Apply crash edits after splicing so they cover retained messages, inserted
+  // landings and replacement bodies alike. Range boundaries still use raw ids.
+  return result.filter((message) => !view.removedMessages.has(message.info.id)).map((message) => {
+    const changes = view.parts.get(message.info.id);
+    return changes ? editParts(message, changes, true) : message;
+  });
 }
 
 function insertMessages(messages, inserts) {

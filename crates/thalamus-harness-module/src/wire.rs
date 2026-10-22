@@ -124,6 +124,7 @@ fn start_compaction(
     )?;
     restore_runner_sessions(runner, store, &high_water, compaction)?;
     runner.spawn_view_consumer(bus);
+    manager.set_window_ingest(runner.clone());
     manager.set_step_hook(Arc::new(crate::runner::compaction::Steps(Arc::downgrade(
         runner,
     ))));

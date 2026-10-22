@@ -1,6 +1,8 @@
 import { digest } from "./digest.mjs";
 import { compile, render } from "./view.mjs";
 import { ordinalMap, ordinalRanges } from "./persist.mjs";
+import { createCost } from "./cost.mjs";
+import { numberParts as defaultNumberParts, exposeModelText as defaultExposeModelText } from "./tags.mjs";
 
 const finished = (message) => message?.info?.role === "user" || typeof message?.info?.time?.completed === "number" || message?.info?.error != null;
 const midOf = (message) => message?.info?.id;
@@ -9,10 +11,9 @@ const invalid = () => Object.assign(new Error("invalid_window"), { code: "invali
 
 // Counter storage is deliberately injected: the host can collect just the hook's
 // work separately from acknowledgement, watch rendering and transport draining.
-export function createWindow({ initial, numberParts, exposeModelText = (text) => text, cost = {}, persist = () => {}, resync = () => {} } = {}) {
+export function createWindow({ initial, numberParts = defaultNumberParts, exposeModelText = defaultExposeModelText, cost = createCost(), persist = () => {}, resync = () => {} } = {}) {
   if (typeof numberParts !== "function") throw invalid();
-  const count = (name, n = 1) => { cost[name] = (cost[name] ?? 0) + n; };
-  const hash = (message) => { count("digested"); return digest(message); };
+  const hash = (message) => { cost.digested.increment(); return digest(message); };
   let ordinals = ordinalMap(initial?.ordinals);
   let tagRendered = new Map();
   for (const [mid, bit] of initial?.tag_rendered ?? []) {
@@ -65,7 +66,7 @@ export function createWindow({ initial, numberParts, exposeModelText = (text) =>
     for (const message of messages) for (const part of message.parts) {
       parts.push({ mid: midOf(message), role: message.info.role, part, tagRendered: bits.get(midOf(message)) ?? state.render_tags });
     }
-    count("tagged", parts.length);
+    cost.tagged.increment(parts.length);
     const numbers = numberParts(checkpoint, cutMid, parts);
     if (!Array.isArray(numbers) || numbers.length !== parts.length) throw invalid();
     const tags = new Map();
@@ -97,7 +98,7 @@ export function createWindow({ initial, numberParts, exposeModelText = (text) =>
   }
 
   function build(state, source = raw, map = ordinals, bits = tagRendered) {
-    count("prefixRenders");
+    cost.prefixRenders.increment();
     const visible = source.filter((message) => !hiddenMarker(message, state));
     try {
       const tagged = tag(render(visible, state.compiled, map), state.checkpoint, state.cut?.first_mid ?? null, state, bits);
@@ -178,7 +179,7 @@ export function createWindow({ initial, numberParts, exposeModelText = (text) =>
     for (const message of messages) {
       const mid = midOf(message);
       if (hiddenMarker(message, current) || ordinals.has(mid) || entries.has(mid)) continue;
-      const entry = { mid, message, tags: tags.get(mid) ?? [] };
+      const entry = { mid, message, tag_rendered: tagRendered.get(mid), tags: tags.get(mid) ?? [] };
       entries.set(mid, entry);
       unacknowledged.push(entry);
       added.push(entry);

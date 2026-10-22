@@ -1,7 +1,6 @@
-// Runner-managed sessions use a cached window when a push transport is injected.
-// Both paths pair a system prompt with its model request using the same tracker.
-// The legacy request/response exchange remains the default until the host wires
-// the push transport at launch.
+// The bridge supplies the window transport for every runner-managed session.
+// The legacy protocol remains available for its compatibility tests; both paths
+// pair a system prompt with its model request using the same tracker.
 import { failure } from "../transport.mjs";
 import { digest, wireMessage } from "./digest.mjs";
 import { shimEnvelope, shimExchange } from "./transport.mjs";
@@ -190,7 +189,7 @@ function paginate(entries, pendingBytes, cap) {
 }
 
 export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDGET_MS, report = () => {},
-  connect, numberParts, exposeModelText, cost, stateDirectory } = {}) {
+  connect, numberParts, cleanModelText, exposeModelText, cost, stateDirectory } = {}) {
   // Per session: the module's cursor as last confirmed (null until a handshake), the
   // module's request cap, the compiled view, and the tail of its serialized steps.
   const sessions = new Map();
@@ -344,7 +343,7 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
     }
   }
 
-  async function windowRun(settings, sessionID, messages, state) {
+  async function windowRun(settings, sessionID, messages, state, refusal) {
     try {
       if (!state.connection) {
         const directory = stateDirectory ?? settings?.stateDirectory;
@@ -354,7 +353,9 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
         const push = (change) => {
           if (state.deleted) return;
           try {
-            if (Object.hasOwn(change, "limits")) state.limits = runLimitsOf(change.limits);
+             if (Object.hasOwn(change, "limits")) state.limits = runLimitsOf(change.limits);
+             if (Object.hasOwn(change, "refusal")) state.refusal = change.refusal;
+             if (change.reason === "message_too_large") state.refusal = { reason: change.reason };
             if (change.reopen) { state.reopen = true; return; }
             if (state.window) state.window.push(change);
             else controls.push(change);
@@ -362,9 +363,9 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
         };
         state.connection = connect(settings, sessionID, { push, acknowledge: (reply) => {
           try { state.window?.acknowledge(reply); } catch (error) { state.error = error; }
-        } });
+         }, cost });
         const initialize = (initial) => {
-          state.window = createWindow({ initial, numberParts, exposeModelText, cost,
+           state.window = createWindow({ initial, numberParts, cleanModelText, exposeModelText, cost,
             persist: (value) => {
               // Control changes are saved asynchronously; a save failure refuses
               // the next send rather than silently losing the restart view.
@@ -388,11 +389,13 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
         state.reopen = false;
         await state.connection.open().then((reply) => state.window.push(reply));
       }
-      if (state.error) throw state.error;
-      if (!state.window) throw failure("invalid_reply");
-      const batch = state.window.step(messages);
-      state.connection.enqueue(batch);
-    } catch (cause) { throw refuse(cause); }
+       if (state.error) throw state.error;
+       if (!state.window) throw failure("invalid_reply");
+       if (state.refusal) throw failure(state.refusal.reason);
+       const batch = refusal ? { lineage: state.window.snapshot().lineage, messages: [], steps: [], refusal } : state.window.step(messages);
+       state.connection.enqueue(batch);
+       if (refusal) throw failure(refusal.detail);
+    } catch (cause) { throw refuse(refusal ? failure(refusal.detail) : cause); }
   }
 
   return {
@@ -437,7 +440,7 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
         sessions.set(sessionID, state);
       }
       const result = state.tail.then(async () => {
-        if (connect) await windowRun(settings, sessionID, messages, state);
+        if (connect) await windowRun(settings, sessionID, messages, state, refusal);
         else await run(settings, sessionID, messages, state, refusal);
         const request = material.deferred(sessionID, taken);
         if (request) {
@@ -448,7 +451,7 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
       state.tail = result.catch(() => {});
       return result;
     },
-    // Drops a session's cursor and view cache; the next step starts with a handshake.
+    // Deletion releases the connection, cached render and durable restart view.
     forget(sessionID) {
       const state = sessions.get(sessionID);
       if (state) {

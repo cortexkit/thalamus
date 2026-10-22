@@ -54,6 +54,7 @@ async fn a_model_step_through_the_bridge_records_the_runner_work_it_caused() {
     bridge.set_step_hook(super::super::scaling_tests::production_steps(
         &f.runner, &f.store,
     ));
+    bridge.set_window_ingest(f.runner.clone());
     let launch = bridge.launch().unwrap();
     launch.set_runner_managed(true);
     launch.set_runner_session(Some(&session_ref));
@@ -161,6 +162,7 @@ async fn runner_bridge(f: &Fixture, session_ref: &str) -> (Bridge, crate::bridge
     bridge.set_step_hook(super::super::scaling_tests::production_steps(
         &f.runner, &f.store,
     ));
+    bridge.set_window_ingest(f.runner.clone());
     let launch = bridge.launch().unwrap();
     launch.set_runner_managed(true);
     launch.set_runner_session(Some(session_ref));
@@ -280,6 +282,27 @@ async fn cost_baseline_case(n: usize) -> Vec<crate::step_cost::StepRecord> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn step_cost_counts_today_scale_with_session_length() {
+    // The recorder is process-wide. Other runner tests intentionally drive host
+    // reads concurrently, so measure this fixture in its own test process.
+    const ISOLATED: &str = "THALAMUS_STEP_COST_ISOLATED";
+    if std::env::var_os(ISOLATED).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "runner::tests::step_cost_wiring::step_cost_counts_today_scale_with_session_length",
+                "--nocapture",
+            ])
+            .env(ISOLATED, "1")
+            .output()
+            .unwrap();
+        println!("{}", String::from_utf8_lossy(&output.stdout));
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
     let _recording = crate::step_cost::EXCLUSIVE.lock().await;
     let small = cost_baseline_case(1_000).await;
     let large = cost_baseline_case(20_000).await;
@@ -293,4 +316,91 @@ async fn step_cost_counts_today_scale_with_session_length() {
         small.counters.store_rows_read < large.counters.store_rows_read,
         "store entry rows did not scale with N: small={small:?}, large={large:?}"
     );
+    let small = window_cost_case(1_000).await;
+    let large = window_cost_case(20_000).await;
+    assert_eq!(small.store_rows_read, large.store_rows_read);
+    assert_eq!(small.host_history_reads, 0);
+    assert_eq!(large.host_history_reads, 0);
+    assert_eq!(small.shim_sync_calls, 0);
+    assert_eq!(large.shim_sync_calls, 0);
+    assert!(large.store_rows_read <= 4, "{large:?}");
+    assert_eq!(large.store_rows_written, 2);
+}
+
+async fn window_cost_case(n: usize) -> crate::step_cost::Totals {
+    let f = fixture();
+    f.call(&owner(), "session.send", send("seed", "window-cost"))
+        .await
+        .unwrap();
+    let session_ref = owner().session_ref().unwrap();
+    let (bridge, launch) = runner_bridge(&f, &session_ref).await;
+    let lineage = f.runner.session(&session_ref).unwrap().unwrap().lineage;
+    let entry = |mid: String| {
+        let message = opencode_message(NATIVE, &mid, "user", "fixed body", None);
+        json!({"mid":mid,"digest":format!("{:064x}",0),"tags":[],"tag_rendered":false,"message":message})
+    };
+    for start in (0..n).step_by(500) {
+        let mut batch = envelope(4);
+        batch["lineage"] = json!(lineage);
+        batch["base"] = Value::Null;
+        batch["steps"] = json!([]);
+        batch["messages"] = json!((start..(start + 500).min(n))
+            .map(|i| entry(format!("msg_seed_{i:08}")))
+            .collect::<Vec<_>>());
+        let (_, reply) = post(
+            &bridge.url,
+            &launch.token,
+            crate::bridge::shim_v4::BATCH,
+            &batch.to_string(),
+        )
+        .await;
+        assert_eq!(reply["accepted"], true, "{reply}");
+    }
+    let mut batch = envelope(4);
+    batch["lineage"] = json!(lineage);
+    batch["base"] = Value::Null;
+    batch["steps"] = json!([{"included_through_mid":"a_delta"}]);
+    // Submission order, not lexical id order, defines the model's transcript.
+    batch["messages"] = json!([entry("z_delta".into()), entry("a_delta".into())]);
+    crate::step_cost::start();
+    let (_, reply) = post(
+        &bridge.url,
+        &launch.token,
+        crate::bridge::shim_v4::BATCH,
+        &batch.to_string(),
+    )
+    .await;
+    assert_eq!(reply["accepted"], true, "{reply}");
+    assert_eq!(reply["assigned"][0]["mid"], "z_delta");
+    assert_eq!(
+        reply["assigned"][1]["ordinal"].as_u64(),
+        reply["assigned"][0]["ordinal"].as_u64().map(|n| n + 1)
+    );
+    let records = crate::step_cost::finish();
+    assert_eq!(records.len(), 1, "{records:?}");
+    let counters = records[0].counters;
+    println!("step_cost window N={n} Δ=2: {counters:?}");
+    let first = reply["assigned"][0]["ordinal"].as_u64().unwrap();
+    let session = f.runner.session(&session_ref).unwrap().unwrap();
+    f.runner
+        .store
+        .write(&session_ref, |tx| {
+            tx.ingest_window(
+                &session,
+                &[],
+                Some(&store::window::WindowCut {
+                    first_ordinal: first,
+                    mid: "native-marker".into(),
+                    summary_mid: "native-summary".into(),
+                    first_mid: "z_delta".into(),
+                    digest: "a".repeat(64),
+                }),
+            )
+        })
+        .unwrap();
+    let head = f.call(&owner(), "session.head", json!({})).await.unwrap();
+    assert_eq!(head["first_ordinal"], first);
+    assert_eq!(head["history_version"], session.history_version);
+    assert_eq!(head["cut"]["mid"], "native-marker");
+    counters
 }

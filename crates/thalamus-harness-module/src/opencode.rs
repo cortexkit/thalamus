@@ -344,6 +344,9 @@ impl Manager {
     pub fn set_step_hook(&self, steps: Arc<dyn crate::bridge::shim::StepHook>) {
         self.bridge.set_step_hook(steps);
     }
+    pub fn set_window_ingest(&self, ingest: Arc<dyn crate::bridge::shim_v4::WindowIngest>) {
+        self.bridge.set_window_ingest(ingest);
+    }
     /// Which run limits this manager's runner sessions can enforce: `tools: []` through
     /// the session permission the OpenCode 1 adapter sets at creation, and the output cap
     /// and step limit through the shim's step hook, which must be installed and enforcing.

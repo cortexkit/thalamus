@@ -18,6 +18,8 @@ async function moduleFor(t, decide) {
 
 async function runnerModuleFor(t) {
   const requests = [];
+  let arrived;
+  const batch = new Promise((resolve) => { arrived = resolve; });
   const module = await httpServer(async (request, response, body) => {
     requests.push({ path: request.url, body });
     if (request.url === "/bridge/v2/admit") {
@@ -26,22 +28,24 @@ async function runnerModuleFor(t) {
       });
       return;
     }
-    const reply = { protocol_version: 3, request_id: body.request_id };
-    if (request.url === "/bridge/v3/shim/handshake") {
-      json(response, { ...reply, cursor: { last_mid: null, last_digest: null, view_version: 0 }, max_body_bytes: 1_048_576 });
+    if (request.url.includes("/watch?")) return;
+    const reply = { protocol_version: 4, request_id: body.request_id };
+    if (request.url === "/bridge/v4/shim/open") {
+      json(response, { ...reply, lineage: "l1", first_ordinal: 0, cut: null, render_tags: false,
+        view: {view_version: 0, edits: []} });
       return;
     }
-    assert.equal(request.url, "/bridge/v3/shim/step");
+    assert.equal(request.url, "/bridge/v4/shim/batch");
     json(response, {
       ...reply,
       accepted: true,
-      cursor: { last_mid: null, last_digest: null, view_version: 0 },
-      view: { view_version: 0, edits: [] },
+      assigned: body.messages.map((m, ordinal) => ({ mid: m.mid, ordinal })),
       ...(body.refusal ? { refusal: body.refusal } : {}),
     });
+    arrived();
   });
   t.after(() => module.close());
-  return { ...module, requests };
+  return { ...module, requests, batch };
 }
 
 const send = (b, output = history()) => b.hooks["experimental.chat.messages.transform"]({}, output);
@@ -62,6 +66,7 @@ for (const { name, config, refused } of [
   test(name, async (t) => {
     const module = await runnerModuleFor(t);
     const b = bridge(module.url);
+    t.after(() => b.hooks.event({ event: { type: "session.deleted", properties: { info: { id: "ses_test" } } } }));
     b.hooks.config(config);
     if (name === "absent_auto_compaction_refuses") b.hooks.config(config);
 
@@ -75,12 +80,13 @@ for (const { name, config, refused } of [
       await send(b);
     }
 
-    const steps = module.requests.filter((request) => request.path === "/bridge/v3/shim/step");
+    await module.batch;
+    const steps = module.requests.filter((request) => request.path === "/bridge/v4/shim/batch");
     assert.equal(steps.length, 1, "the runner step must reach the module once");
     assert.equal(steps[0].body.refusal?.detail, refused ? "host_compaction_enabled" : undefined);
     if (refused) {
       assert.deepEqual(steps[0].body.messages, [], "unsafe host history must not be ingested");
-      assert.deepEqual(steps[0].body.pending, []);
+      assert.deepEqual(steps[0].body.steps, []);
       assert.equal(module.requests.some((request) => request.path === "/bridge/v2/hook"), false);
       assert.equal(b.reports.filter((report) => report.code === "THALAMUS_HOST_COMPACTION_ENABLED").length, 1);
     } else {

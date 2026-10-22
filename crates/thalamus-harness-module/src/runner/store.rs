@@ -573,6 +573,10 @@ impl Store {
     pub fn changes(&self, session_ref: &str) -> watch::Receiver<u64> {
         self.sender(session_ref).subscribe()
     }
+    pub(super) fn window_changed(&self, session_ref: &str) {
+        self.sender(session_ref)
+            .send_modify(|n| *n = n.wrapping_add(1));
+    }
     #[cfg(test)]
     pub fn event_reads(&self) -> u64 {
         self.event_reads.load(Ordering::SeqCst)

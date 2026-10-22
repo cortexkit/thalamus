@@ -115,3 +115,10 @@ test("a descriptor that cannot be read is refused", () => {
     { code: "invalid_launch_settings" },
   );
 });
+
+test("launch settings carry the private shim state directory and refuse a relative one", () => {
+  const env = { ...BASE, THALAMUS_BRIDGE_TOKEN_FD: "3", THALAMUS_BRIDGE_STATE_DIRECTORY: "/private/launch/state/thalamus/shim" };
+  const options = { readToken: () => "pipe-token" };
+  assert.equal(settingsFromEnv(env, options).stateDirectory, env.THALAMUS_BRIDGE_STATE_DIRECTORY);
+  assert.throws(() => settingsFromEnv({ ...env, THALAMUS_BRIDGE_STATE_DIRECTORY: ".state" }, options), {code:"invalid_launch_settings"});
+});

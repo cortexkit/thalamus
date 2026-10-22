@@ -24,3 +24,8 @@ CREATE TABLE harness_runner_window_tag (
     part_id TEXT NOT NULL, n INTEGER NOT NULL CHECK (n >= 0),
     PRIMARY KEY (session_ref, lineage, mid, part_id)
 ) WITHOUT ROWID;
+CREATE TABLE harness_runner_window_transport (
+    session_ref TEXT PRIMARY KEY,
+    seq INTEGER NOT NULL,
+    record TEXT NOT NULL
+);

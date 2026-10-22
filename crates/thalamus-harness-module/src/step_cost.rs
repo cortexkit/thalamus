@@ -202,6 +202,18 @@ impl Recorder {
         serve: impl std::future::Future<Output = T>,
         answer: impl FnOnce(&T) -> (u16, u64),
     ) -> T {
+        self.record_work(request_bytes, last, true, serve, answer)
+            .await
+    }
+
+    async fn record_work<T>(
+        &self,
+        request_bytes: usize,
+        last: bool,
+        synchronous: bool,
+        serve: impl std::future::Future<Output = T>,
+        answer: impl FnOnce(&T) -> (u16, u64),
+    ) -> T {
         if !self.recording.load(Ordering::Relaxed) {
             return serve.await;
         }
@@ -210,7 +222,9 @@ impl Recorder {
             .unwrap_or_default()
             .as_nanos() as u64;
         let before = self.totals();
-        self.add(|totals| totals.shim_sync_calls += 1);
+        if synchronous {
+            self.add(|totals| totals.shim_sync_calls += 1);
+        }
         let started = Instant::now();
         let out = serve.await;
         let elapsed_ns = started.elapsed().as_nanos() as u64;
@@ -269,6 +283,17 @@ pub(crate) async fn record_step<T>(
     answer: impl FnOnce(&T) -> (u16, u64),
 ) -> T {
     GLOBAL.record_step(request_bytes, last, serve, answer).await
+}
+
+/// An asynchronously drained batch records ingest work, not a model-hook wait.
+pub(crate) async fn record_batch<T>(
+    request_bytes: usize,
+    serve: impl std::future::Future<Output = T>,
+    answer: impl FnOnce(&T) -> (u16, u64),
+) -> T {
+    GLOBAL
+        .record_work(request_bytes, true, false, serve, answer)
+        .await
 }
 
 #[cfg(test)]

@@ -80,6 +80,8 @@ pub struct Item {
 pub struct Setup {
     pub initial: CompactionMessage,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_ttl: Option<super::contract::cache_ttl::CacheTtl>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ceiling: Option<CeilingPolicy>,
 }
 
@@ -372,6 +374,31 @@ fn rendered_version(edits: &[ShimEdit]) -> u64 {
 }
 
 impl Compaction {
+    /// Apply an accepted view without a provider call or a ceiling wait. The
+    /// transport prepares this render outside the model's transform hook.
+    pub(crate) fn window_view(
+        &self,
+        lin: Lineage<'_>,
+        record: &mut SessionCompaction,
+    ) -> Result<Rendered, crate::Error> {
+        let setup = record.setup.as_ref().ok_or("compaction_setup_missing")?;
+        let engine = self.engine(lin.session_ref)?;
+        let facts = lin.source.facts(lin.count())?;
+        let (provider, _) = lin.step_model(&facts)?;
+        let (plan, version) = self.boundary(&engine, &lin, setup, &provider)?;
+        let state = self.state(lin.session_ref)?;
+        let edits = lin
+            .source
+            .render(&plan, state.marker.as_ref().map(|m| &m.written))??;
+        if let Some(version) = version {
+            record.applied_floor = record.applied_floor.max(version);
+        }
+        Ok(Rendered {
+            version: rendered_version(&edits),
+            edits,
+        })
+    }
+
     pub fn open(
         store: Arc<SqliteStore>,
         high_water: Arc<thalamus_high_water::HighWater>,
@@ -660,6 +687,7 @@ impl Compaction {
                 if let Some(initial) = answer.initial() {
                     Ok(Setup {
                         initial: initial.clone(),
+                        cache_ttl: answer.cache_ttl().cloned(),
                         ceiling: answer.ceiling().cloned(),
                     })
                 } else if let Some(code) = answer.refuse_code() {

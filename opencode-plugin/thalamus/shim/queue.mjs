@@ -33,7 +33,7 @@ export function createQueue({ client, acknowledge = () => {}, push = () => {}, c
   const waiters = [];
   const wake = () => { for (const resolve of waiters.splice(0)) resolve(); };
   const serialize = (message) => {
-    cost?.add?.("serialized");
+    cost?.serialized.increment();
     return Buffer.from(JSON.stringify(message));
   };
   const kick = () => {
@@ -93,7 +93,8 @@ export function createQueue({ client, acknowledge = () => {}, push = () => {}, c
             const raw = serialize(message);
             const item = { mid: entry.mid ?? message.info.id,
               digest: entry.digest ?? createHash("sha256").update(raw).digest("hex"),
-              tags: entry.tags ?? [], message };
+              tags: entry.tags ?? [],
+              ...(typeof entry.tag_rendered === "boolean" ? { tag_rendered: entry.tag_rendered } : {}), message };
             if (raw.length > bounds.max_message_bytes) {
               if (bounded.length) break;
               bounded.push({ item: { ...item, message: undefined, message_bytes: raw.length }, raw: null });

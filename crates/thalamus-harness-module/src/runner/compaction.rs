@@ -1019,6 +1019,15 @@ impl Runner {
         };
         if let Err(error) = result {
             tracing::warn!(target: "compaction", reason = "view_ready_failed", error = %error, "view_ready left for redelivery");
+        } else if held.is_some()
+            && self
+                .store
+                .snapshot(&session_ref, |tx| tx.window_is_open())
+                .unwrap_or(false)
+        {
+            if let Err(reason) = self.prepare_window(&session_ref).await {
+                tracing::warn!(target: "compaction", reason, "window render not published");
+            }
         }
     }
 

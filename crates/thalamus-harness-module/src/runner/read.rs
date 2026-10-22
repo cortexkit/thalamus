@@ -733,18 +733,45 @@ impl Runner {
         strict_empty(params)?;
         let session_ref = binding.session_ref()?;
         let _guard = self.lock(&session_ref).await;
-        self.observe_locked(&session_ref).await;
+        if !self
+            .store
+            .snapshot(&session_ref, |tx| tx.window_is_open())?
+        {
+            self.observe_locked(&session_ref).await;
+        }
         let Some(session) = self.readable_snapshot(&session_ref)? else {
             return Ok(serde_json::to_value(HeadMeta::no_lineage()).expect("head is JSON"));
         };
-        let mut meta = HeadMeta::new(&session.lineage, 0, session.last_activity)
-            .with_history_version(session.history_version);
-        let count = self
+        let catalog = self
             .store
-            .read(&session_ref, |tx| tx.entry_catalog(&session.lineage))?
-            .entry_count;
-        if count > 0 {
-            meta = meta.with_last_ordinal(count - 1);
+            .read(&session_ref, |tx| tx.entry_catalog(&session.lineage))?;
+        let mut meta = HeadMeta::new(
+            &session.lineage,
+            catalog.first_ordinal,
+            session.last_activity,
+        )
+        .with_history_version(session.history_version);
+        if let Some(cut) = self
+            .store
+            .snapshot(&session_ref, |tx| tx.window_cut(&session.lineage))?
+        {
+            let written_at = self
+                .store
+                .snapshot(&session_ref, |tx| tx.message_assignment(&cut.first_mid))?
+                .ok_or_else(|| {
+                    Refusal::new(
+                        "cut_unreadable",
+                        "window cut has no durable assignment",
+                        None,
+                    )
+                })?
+                .written_at;
+            meta = meta.with_cut(cortexkit_role_llm_runner::read::HeadCut::new(
+                cut.mid, cut.digest, written_at,
+            ));
+        }
+        if catalog.entry_count > catalog.first_ordinal {
+            meta = meta.with_last_ordinal(catalog.entry_count - 1);
         }
         if let Some(head) = self.store.last_cursor(&session_ref)? {
             meta = meta.with_head(head.to_head());

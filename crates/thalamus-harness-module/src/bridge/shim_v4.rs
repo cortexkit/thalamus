@@ -42,6 +42,8 @@ pub struct Tag {
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Message {
     pub mid: String,
+    #[serde(default)]
+    pub tag_rendered: Option<bool>,
     pub digest: String,
     pub tags: Vec<Tag>,
     pub message: Value,
@@ -403,7 +405,21 @@ pub(super) async fn exchange(
         };
         session
     };
-    let result = transport.request(&session_ref, path, value.clone()).await;
+    let serve = transport.request(&session_ref, path, value.clone());
+    #[cfg(test)]
+    let result = if path == BATCH {
+        crate::step_cost::record_batch(value.to_string().len(), serve, |reply| {
+            (
+                200,
+                reply.as_ref().map_or(0, |v| v.to_string().len() as u64),
+            )
+        })
+        .await
+    } else {
+        serve.await
+    };
+    #[cfg(not(test))]
+    let result = serve.await;
     let mut reply = match result {
         Ok(value) => value,
         Err(reason) => json!({"accepted":false,"reason":reason}),

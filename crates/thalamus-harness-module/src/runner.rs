@@ -40,6 +40,7 @@ mod tool_calls;
 mod tool_result;
 mod usage;
 mod user_commands;
+mod window;
 
 pub use events::Subscription;
 pub(crate) use retention::{backfill_removals, replay_removal};

@@ -2241,3 +2241,28 @@ async fn restored_sessions_scrub_and_change_lineage_before_startup_relaunch() {
     assert!(control.await.unwrap().is_ok());
     drop(dir);
 }
+
+#[tokio::test]
+async fn committed_view_wakes_window_watch_without_a_model_step() {
+    use crate::bridge::shim_v4::WindowIngest;
+    let h = hosted();
+    h.admit().await;
+    let view = h.summary_view(1, 0, false).await;
+    let session_ref = h.session_ref();
+    let opened = h.f.runner.open(&session_ref).await.unwrap();
+    assert!(opened.fields["first_ordinal"].is_u64());
+    assert!(opened.fields["pending_landings"].is_array());
+    let before = h.f.runner.watch(&session_ref, 0).await.unwrap();
+    let (pushed, acked) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::join!(h.f.runner.watch(&session_ref, before.seq), h.deliver(&view))
+    })
+    .await
+    .expect("committed view must wake the long poll");
+    assert_eq!(acked, 1);
+    let pushed = pushed.unwrap();
+    assert!(pushed.seq > before.seq);
+    assert_ne!(pushed.fields["view"], opened.fields["view"]);
+    assert!(pushed.fields["view"]["edits"]
+        .to_string()
+        .contains("summary v1"));
+}

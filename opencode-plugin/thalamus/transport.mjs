@@ -79,7 +79,12 @@ export function settingsFromEnv(env, { readToken = readInheritedToken } = {}) {
       typeof version !== "string" || !version.trim()) {
     throw failure("invalid_launch_settings");
   }
-  return { origin: new URL(origin).origin, token, version };
+  const stateDirectory = env.THALAMUS_BRIDGE_STATE_DIRECTORY;
+  if (stateDirectory !== undefined && (typeof stateDirectory !== "string" || !isAbsolute(stateDirectory))) {
+    throw failure("invalid_launch_settings");
+  }
+  return { origin: new URL(origin).origin, token, version,
+    ...(stateDirectory === undefined ? {} : { stateDirectory }) };
 }
 
 export function encode(value, maxBytes = MAX_BYTES) {
@@ -173,3 +178,4 @@ export async function exchange(settings, path, request, deadline, now = () => pe
     controller.abort();
   }
 }
+import { isAbsolute } from "node:path";

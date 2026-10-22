@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createCost } from "../shim/cost.mjs";
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { once } from "node:events";
@@ -35,13 +36,14 @@ function replayOf(messages, steps = []) {
 
 test("step_serializes_nothing", async () => {
   // This counter records serialization in the hook and drain separately.
-  const cost = { serialized: 0, add(name) { this[name]++; } };
+  const cost = createCost();
+  cost.start();
   const { queue } = fixture({ cost });
   const messages = [message("m", "x".repeat(50 * 1024 * 1024))];
   queue.enqueue({ messages, replay: replayOf(messages) });
-  assert.equal(cost.serialized, 0, "the model hook must not stringify a finished message");
+  assert.equal(cost.snapshot().serialized, 0, "the model hook must not stringify a finished message");
   await queue.idle();
-  assert.equal(cost.serialized, 1, "the drain serializes each accepted message once");
+  assert.equal(cost.snapshot().serialized, 1, "the drain serializes each accepted message once");
   queue.close();
 });
 
@@ -266,7 +268,8 @@ test("a_reopen_fences_an_old_in_flight_ack_from_the_new_lineage", async () => {
 test("unreachable_drain_backs_off_without_serializing_replay", async (context) => {
   context.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 0 });
   const attempts = [];
-  const cost = { serialized: 0, add(name) { this[name]++; } };
+  const cost = createCost();
+  cost.start();
   let forcedDown = false;
   let replays = 0;
   const down = () => forcedDown || Date.now() < 10_000;
@@ -296,12 +299,12 @@ test("unreachable_drain_backs_off_without_serializing_replay", async (context) =
       await immediate();
     }
     assert.ok(attempts.length <= 10, `attempts during 10 s outage: ${attempts.length}`);
-    assert.equal(cost.serialized, 0);
+    assert.equal(cost.snapshot().serialized, 0);
     assert.equal(replays, 0, "the suffix must not be read before a successful cheap probe");
     context.mock.timers.tick(1300);
     await immediate();
     await queue.idle();
-    assert.equal(cost.serialized, messages.length);
+    assert.equal(cost.snapshot().serialized, messages.length);
     assert.equal(replays, 1);
     assert.equal(attempts.find((a) => a.at >= 10_000).kind, "probe");
     forcedDown = true;

@@ -9,7 +9,7 @@ const files = [
   "mc-ui/controller.mjs", "mc-ui/transport.mjs", "mc-ui/ipc.mjs", "mc-ui/server.mjs", "mc-ui/tui.mjs",
   "mc-ui/grammar.mjs", "mc-ui/grammar.test.mjs", "test/mc-ui.test.mjs",
   "shim/index.mjs", "shim/cost.mjs", "shim/digest.mjs", "shim/view.mjs", "shim/transport.mjs", "shim/window.mjs", "shim/persist.mjs", "test/shim.test.mjs", "test/cost.test.mjs",
-  "shim/tags.mjs", "test/tags.test.mjs", "shim/host-config.mjs",
+  "shim/tags.mjs", "test/tags.test.mjs", "shim/host-config.mjs", "shim/queue.mjs", "test/queue.test.mjs",
 ];
 console.log(`Node ${process.version}`);
 for (const file of files) {
