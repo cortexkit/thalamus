@@ -1,0 +1,1178 @@
+[
+  {
+    "checkpoint": 0,
+    "cut_mid": null,
+    "expected": {
+      "exposed": [
+        {
+          "info": {
+            "id": "u1",
+            "role": "user"
+          },
+          "parts": [
+            {
+              "id": "p1",
+              "text": "hello\n雪 \"quoted\"",
+              "type": "text"
+            }
+          ]
+        },
+        {
+          "info": {
+            "id": "a1",
+            "role": "assistant"
+          },
+          "parts": [
+            {
+              "id": "p2",
+              "text": "reply",
+              "type": "text"
+            },
+            {
+              "id": "p3",
+              "text": "next",
+              "type": "text"
+            }
+          ]
+        }
+      ],
+      "numbers": [
+        1,
+        2,
+        3
+      ]
+    },
+    "messages": [
+      {
+        "info": {
+          "id": "u1",
+          "role": "user"
+        },
+        "parts": [
+          {
+            "id": "p1",
+            "text": "hello\n雪 \"quoted\"",
+            "type": "text"
+          }
+        ]
+      },
+      {
+        "info": {
+          "id": "a1",
+          "role": "assistant"
+        },
+        "parts": [
+          {
+            "id": "p2",
+            "text": "reply",
+            "type": "text"
+          },
+          {
+            "id": "p3",
+            "text": "next",
+            "type": "text"
+          }
+        ]
+      }
+    ],
+    "name": "plain_text",
+    "tag_rendered": [
+      false,
+      false
+    ]
+  },
+  {
+    "checkpoint": 0,
+    "cut_mid": null,
+    "expected": {
+      "exposed": [
+        {
+          "info": {
+            "id": "a1",
+            "role": "assistant"
+          },
+          "parts": [
+            {
+              "callID": "call1",
+              "id": "t1",
+              "state": {
+                "attachments": [
+                  {
+                    "mime": "image/png"
+                  }
+                ],
+                "output": "§99§ raw tool output",
+                "status": "completed"
+              },
+              "type": "tool"
+            },
+            {
+              "id": "t2",
+              "state": {
+                "attachments": [
+                  {
+                    "mime": "image/png"
+                  },
+                  {
+                    "mime": "image/jpeg"
+                  }
+                ],
+                "output": "",
+                "status": "completed"
+              },
+              "type": "tool"
+            },
+            {
+              "id": "t3",
+              "state": {
+                "attachments": [
+                  {
+                    "mime": "image/png"
+                  },
+                  {
+                    "mime": "text/plain"
+                  }
+                ],
+                "output": "",
+                "status": "completed"
+              },
+              "type": "tool"
+            },
+            {
+              "id": "t4",
+              "state": {
+                "attachments": [],
+                "output": "",
+                "status": "completed"
+              },
+              "type": "tool"
+            },
+            {
+              "id": "f1",
+              "mime": "image/png",
+              "type": "file",
+              "url": "data:image/png;base64,AA=="
+            }
+          ]
+        }
+      ],
+      "numbers": [
+        1,
+        2,
+        null,
+        null,
+        null
+      ]
+    },
+    "messages": [
+      {
+        "info": {
+          "id": "a1",
+          "role": "assistant"
+        },
+        "parts": [
+          {
+            "callID": "call1",
+            "id": "t1",
+            "state": {
+              "attachments": [
+                {
+                  "mime": "image/png"
+                }
+              ],
+              "output": "§99§ raw tool output",
+              "status": "completed"
+            },
+            "type": "tool"
+          },
+          {
+            "id": "t2",
+            "state": {
+              "attachments": [
+                {
+                  "mime": "image/png"
+                },
+                {
+                  "mime": "image/jpeg"
+                }
+              ],
+              "output": "",
+              "status": "completed"
+            },
+            "type": "tool"
+          },
+          {
+            "id": "t3",
+            "state": {
+              "attachments": [
+                {
+                  "mime": "image/png"
+                },
+                {
+                  "mime": "text/plain"
+                }
+              ],
+              "output": "",
+              "status": "completed"
+            },
+            "type": "tool"
+          },
+          {
+            "id": "t4",
+            "state": {
+              "attachments": [],
+              "output": "",
+              "status": "completed"
+            },
+            "type": "tool"
+          },
+          {
+            "id": "f1",
+            "mime": "image/png",
+            "type": "file",
+            "url": "data:image/png;base64,AA=="
+          }
+        ]
+      }
+    ],
+    "name": "tool_text_and_image_only",
+    "tag_rendered": [
+      true
+    ]
+  },
+  {
+    "checkpoint": 0,
+    "cut_mid": null,
+    "expected": {
+      "exposed": [
+        {
+          "info": {
+            "id": "a1",
+            "role": "assistant"
+          },
+          "parts": [
+            {
+              "id": "t1",
+              "state": {
+                "error": "failed",
+                "status": "error"
+              },
+              "type": "tool"
+            },
+            {
+              "id": "t2",
+              "state": {
+                "error": "",
+                "metadata": {
+                  "interrupted": true,
+                  "output": "partial"
+                },
+                "status": "error"
+              },
+              "type": "tool"
+            },
+            {
+              "id": "t3",
+              "state": {
+                "error": "not exposed",
+                "metadata": {
+                  "interrupted": true,
+                  "output": ""
+                },
+                "status": "error"
+              },
+              "type": "tool"
+            },
+            {
+              "id": "t4",
+              "state": {
+                "input": {
+                  "text": "§9§"
+                },
+                "status": "pending"
+              },
+              "type": "tool"
+            },
+            {
+              "id": "t5",
+              "state": {
+                "output": "not finished",
+                "status": "running"
+              },
+              "type": "tool"
+            },
+            {
+              "id": "t6",
+              "state": {
+                "error": "fallback",
+                "metadata": {
+                  "interrupted": true
+                },
+                "status": "error"
+              },
+              "type": "tool"
+            }
+          ]
+        }
+      ],
+      "numbers": [
+        1,
+        2,
+        null,
+        null,
+        null,
+        3
+      ]
+    },
+    "messages": [
+      {
+        "info": {
+          "id": "a1",
+          "role": "assistant"
+        },
+        "parts": [
+          {
+            "id": "t1",
+            "state": {
+              "error": "failed",
+              "status": "error"
+            },
+            "type": "tool"
+          },
+          {
+            "id": "t2",
+            "state": {
+              "error": "",
+              "metadata": {
+                "interrupted": true,
+                "output": "partial"
+              },
+              "status": "error"
+            },
+            "type": "tool"
+          },
+          {
+            "id": "t3",
+            "state": {
+              "error": "not exposed",
+              "metadata": {
+                "interrupted": true,
+                "output": ""
+              },
+              "status": "error"
+            },
+            "type": "tool"
+          },
+          {
+            "id": "t4",
+            "state": {
+              "input": {
+                "text": "§9§"
+              },
+              "status": "pending"
+            },
+            "type": "tool"
+          },
+          {
+            "id": "t5",
+            "state": {
+              "output": "not finished",
+              "status": "running"
+            },
+            "type": "tool"
+          },
+          {
+            "id": "t6",
+            "state": {
+              "error": "fallback",
+              "metadata": {
+                "interrupted": true
+              },
+              "status": "error"
+            },
+            "type": "tool"
+          }
+        ]
+      }
+    ],
+    "name": "tool_errors_and_unfinished_calls",
+    "tag_rendered": [
+      true
+    ]
+  },
+  {
+    "checkpoint": 0,
+    "cut_mid": null,
+    "expected": {
+      "exposed": [
+        {
+          "info": {
+            "id": "a1",
+            "role": "assistant"
+          },
+          "parts": [
+            {
+              "id": "r1",
+              "text": "§99§ think",
+              "type": "reasoning"
+            },
+            {
+              "id": "r2",
+              "metadata": {
+                "anthropic": {
+                  "signature": "signed-by-provider"
+                }
+              },
+              "text": "§98§ signed",
+              "type": "reasoning"
+            },
+            {
+              "id": "r3",
+              "metadata": {
+                "openai": {
+                  "itemId": "encrypted"
+                }
+              },
+              "text": "",
+              "type": "reasoning"
+            },
+            {
+              "id": "p1",
+              "text": "answer",
+              "type": "text"
+            }
+          ]
+        }
+      ],
+      "numbers": [
+        null,
+        null,
+        null,
+        1
+      ]
+    },
+    "messages": [
+      {
+        "info": {
+          "id": "a1",
+          "role": "assistant"
+        },
+        "parts": [
+          {
+            "id": "r1",
+            "text": "§99§ think",
+            "type": "reasoning"
+          },
+          {
+            "id": "r2",
+            "metadata": {
+              "anthropic": {
+                "signature": "signed-by-provider"
+              }
+            },
+            "text": "§98§ signed",
+            "type": "reasoning"
+          },
+          {
+            "id": "r3",
+            "metadata": {
+              "openai": {
+                "itemId": "encrypted"
+              }
+            },
+            "text": "",
+            "type": "reasoning"
+          },
+          {
+            "id": "p1",
+            "text": "answer",
+            "type": "text"
+          }
+        ]
+      }
+    ],
+    "name": "reasoning_and_signed_reasoning",
+    "tag_rendered": [
+      true
+    ]
+  },
+  {
+    "checkpoint": 0,
+    "cut_mid": null,
+    "expected": {
+      "exposed": [
+        {
+          "info": {
+            "id": "a1",
+            "role": "assistant"
+          },
+          "parts": [
+            {
+              "id": "p1",
+              "text": "",
+              "type": "text"
+            },
+            {
+              "id": "p2",
+              "text": "",
+              "type": "text"
+            },
+            {
+              "id": "p3",
+              "text": "after",
+              "type": "text"
+            }
+          ]
+        },
+        {
+          "info": {
+            "id": "u1",
+            "role": "user"
+          },
+          "parts": [
+            {
+              "id": "p4",
+              "text": "",
+              "type": "text"
+            },
+            {
+              "id": "p5",
+              "text": " ",
+              "type": "text"
+            },
+            {
+              "id": "p6",
+              "text": "§99§ user content",
+              "type": "text"
+            }
+          ]
+        }
+      ],
+      "numbers": [
+        null,
+        null,
+        1,
+        null,
+        2,
+        3
+      ]
+    },
+    "messages": [
+      {
+        "info": {
+          "id": "a1",
+          "role": "assistant"
+        },
+        "parts": [
+          {
+            "id": "p1",
+            "text": "",
+            "type": "text"
+          },
+          {
+            "id": "p2",
+            "text": "§42§  §7\">§8§ \t",
+            "type": "text"
+          },
+          {
+            "id": "p3",
+            "text": "after",
+            "type": "text"
+          }
+        ]
+      },
+      {
+        "info": {
+          "id": "u1",
+          "role": "user"
+        },
+        "parts": [
+          {
+            "id": "p4",
+            "text": "",
+            "type": "text"
+          },
+          {
+            "id": "p5",
+            "text": " ",
+            "type": "text"
+          },
+          {
+            "id": "p6",
+            "text": "§99§ user content",
+            "type": "text"
+          }
+        ]
+      }
+    ],
+    "name": "empty_exposed_text",
+    "tag_rendered": [
+      true,
+      true
+    ]
+  },
+  {
+    "checkpoint": 7,
+    "cut_mid": "cut",
+    "expected": {
+      "exposed": [
+        {
+          "info": {
+            "id": "before",
+            "role": "user"
+          },
+          "parts": [
+            {
+              "id": "p0",
+              "text": "not numbered",
+              "type": "text"
+            }
+          ]
+        },
+        {
+          "info": {
+            "id": "cut",
+            "role": "user"
+          },
+          "parts": [
+            {
+              "id": "p1",
+              "text": "included",
+              "type": "text"
+            },
+            {
+              "id": "p2",
+              "text": "also included",
+              "type": "text"
+            }
+          ]
+        },
+        {
+          "info": {
+            "id": "after",
+            "role": "assistant"
+          },
+          "parts": [
+            {
+              "id": "p3",
+              "text": "later",
+              "type": "text"
+            }
+          ]
+        }
+      ],
+      "numbers": [
+        null,
+        8,
+        9,
+        10
+      ]
+    },
+    "messages": [
+      {
+        "info": {
+          "id": "before",
+          "role": "user"
+        },
+        "parts": [
+          {
+            "id": "p0",
+            "text": "not numbered",
+            "type": "text"
+          }
+        ]
+      },
+      {
+        "info": {
+          "id": "cut",
+          "role": "user"
+        },
+        "parts": [
+          {
+            "id": "p1",
+            "text": "included",
+            "type": "text"
+          },
+          {
+            "id": "p2",
+            "text": "also included",
+            "type": "text"
+          }
+        ]
+      },
+      {
+        "info": {
+          "id": "after",
+          "role": "assistant"
+        },
+        "parts": [
+          {
+            "id": "p3",
+            "text": "later",
+            "type": "text"
+          }
+        ]
+      }
+    ],
+    "name": "cut_inside_array",
+    "tag_rendered": [
+      false,
+      false,
+      true
+    ]
+  },
+  {
+    "checkpoint": 20,
+    "cut_mid": "msg_10_tail",
+    "expected": {
+      "exposed": [
+        {
+          "info": {
+            "id": "msg_20_marker",
+            "role": "user"
+          },
+          "parts": [
+            {
+              "id": "c",
+              "tail_start_id": "msg_10_tail",
+              "type": "compaction"
+            }
+          ]
+        },
+        {
+          "info": {
+            "id": "msg_21_summary",
+            "role": "assistant",
+            "summary": true
+          },
+          "parts": [
+            {
+              "id": "s",
+              "text": "summary bookkeeping",
+              "type": "text"
+            }
+          ]
+        },
+        {
+          "info": {
+            "id": "msg_10_tail",
+            "role": "user"
+          },
+          "parts": [
+            {
+              "id": "p1",
+              "text": "retained before marker",
+              "type": "text"
+            }
+          ]
+        },
+        {
+          "info": {
+            "id": "msg_11_tail",
+            "role": "assistant"
+          },
+          "parts": [
+            {
+              "id": "p2",
+              "text": "retained answer",
+              "type": "text"
+            }
+          ]
+        },
+        {
+          "info": {
+            "id": "msg_22_new",
+            "role": "user"
+          },
+          "parts": [
+            {
+              "id": "p3",
+              "text": "newer",
+              "type": "text"
+            }
+          ]
+        }
+      ],
+      "numbers": [
+        21,
+        22,
+        23
+      ]
+    },
+    "messages": [
+      {
+        "info": {
+          "id": "msg_20_marker",
+          "role": "user"
+        },
+        "parts": [
+          {
+            "id": "c",
+            "tail_start_id": "msg_10_tail",
+            "type": "compaction"
+          }
+        ]
+      },
+      {
+        "info": {
+          "id": "msg_21_summary",
+          "role": "assistant",
+          "summary": true
+        },
+        "parts": [
+          {
+            "id": "s",
+            "text": "summary bookkeeping",
+            "type": "text"
+          }
+        ]
+      },
+      {
+        "info": {
+          "id": "msg_10_tail",
+          "role": "user"
+        },
+        "parts": [
+          {
+            "id": "p1",
+            "text": "retained before marker",
+            "type": "text"
+          }
+        ]
+      },
+      {
+        "info": {
+          "id": "msg_11_tail",
+          "role": "assistant"
+        },
+        "parts": [
+          {
+            "id": "p2",
+            "text": "retained answer",
+            "type": "text"
+          }
+        ]
+      },
+      {
+        "info": {
+          "id": "msg_22_new",
+          "role": "user"
+        },
+        "parts": [
+          {
+            "id": "p3",
+            "text": "newer",
+            "type": "text"
+          }
+        ]
+      }
+    ],
+    "name": "retained_tail_older_than_marker",
+    "tag_rendered": [
+      false,
+      false,
+      false,
+      true,
+      false
+    ]
+  },
+  {
+    "checkpoint": 1234,
+    "cut_mid": null,
+    "expected": {
+      "exposed": [
+        {
+          "info": {
+            "id": "u1",
+            "role": "user"
+          },
+          "parts": [
+            {
+              "id": "p1",
+              "text": "first after cut",
+              "type": "text"
+            }
+          ]
+        }
+      ],
+      "numbers": [
+        1235
+      ]
+    },
+    "messages": [
+      {
+        "info": {
+          "id": "u1",
+          "role": "user"
+        },
+        "parts": [
+          {
+            "id": "p1",
+            "text": "first after cut",
+            "type": "text"
+          }
+        ]
+      }
+    ],
+    "name": "checkpoint_continues_old_highest",
+    "tag_rendered": [
+      false
+    ]
+  },
+  {
+    "checkpoint": 9007199254740990,
+    "cut_mid": null,
+    "expected": {
+      "exposed": [
+        {
+          "info": {
+            "id": "u1",
+            "role": "user"
+          },
+          "parts": [
+            {
+              "id": "p1",
+              "text": "last exactly representable number",
+              "type": "text"
+            }
+          ]
+        }
+      ],
+      "numbers": [
+        9007199254740991
+      ]
+    },
+    "messages": [
+      {
+        "info": {
+          "id": "u1",
+          "role": "user"
+        },
+        "parts": [
+          {
+            "id": "p1",
+            "text": "last exactly representable number",
+            "type": "text"
+          }
+        ]
+      }
+    ],
+    "name": "last_safe_integer",
+    "tag_rendered": [
+      false
+    ]
+  },
+  {
+    "checkpoint": 30,
+    "cut_mid": null,
+    "expected": {
+      "exposed": [
+        {
+          "info": {
+            "id": "a1",
+            "role": "assistant"
+          },
+          "parts": [
+            {
+              "id": "p1",
+              "text": "99 files  and  hybrids  done  ok 12.3 123.4 5.1 word straysigil",
+              "type": "text"
+            }
+          ]
+        }
+      ],
+      "numbers": [
+        31
+      ]
+    },
+    "messages": [
+      {
+        "info": {
+          "id": "a1",
+          "role": "assistant"
+        },
+        "parts": [
+          {
+            "id": "p1",
+            "text": "§01§ ﻿§2§ 99 files §3§ and §4\">§5§ hybrids §6! done §7😀 ok §12.3 §123.4 §5.1 §8word stray§sigil",
+            "type": "text"
+          }
+        ]
+      }
+    ],
+    "name": "model_text_cleaned_when_producing_run_tagged",
+    "tag_rendered": [
+      true
+    ]
+  },
+  {
+    "checkpoint": 30,
+    "cut_mid": null,
+    "expected": {
+      "exposed": [
+        {
+          "info": {
+            "id": "a1",
+            "role": "assistant"
+          },
+          "parts": [
+            {
+              "id": "p1",
+              "text": "§01§ ﻿§2§ 99 files §3§ and §4\">§5§ hybrids §6! done §7😀 ok §12.3 §123.4 §5.1 §8word stray§sigil",
+              "type": "text"
+            }
+          ]
+        }
+      ],
+      "numbers": [
+        31
+      ]
+    },
+    "messages": [
+      {
+        "info": {
+          "id": "a1",
+          "role": "assistant"
+        },
+        "parts": [
+          {
+            "id": "p1",
+            "text": "§01§ ﻿§2§ 99 files §3§ and §4\">§5§ hybrids §6! done §7😀 ok §12.3 §123.4 §5.1 §8word stray§sigil",
+            "type": "text"
+          }
+        ]
+      }
+    ],
+    "name": "model_text_kept_when_producing_run_untagged",
+    "tag_rendered": [
+      false
+    ]
+  },
+  {
+    "checkpoint": 0,
+    "cut_mid": null,
+    "expected": {
+      "exposed": [
+        {
+          "info": {
+            "id": "a1",
+            "role": "assistant"
+          },
+          "parts": [
+            {
+              "id": "p1",
+              "text": "",
+              "type": "text"
+            }
+          ]
+        },
+        {
+          "info": {
+            "id": "a2",
+            "role": "assistant"
+          },
+          "parts": [
+            {
+              "id": "p2",
+              "text": "§42§",
+              "type": "text"
+            }
+          ]
+        },
+        {
+          "info": {
+            "id": "a3",
+            "role": "assistant"
+          },
+          "parts": [
+            {
+              "id": "p3",
+              "text": "body",
+              "type": "text"
+            }
+          ]
+        },
+        {
+          "info": {
+            "id": "a4",
+            "role": "assistant"
+          },
+          "parts": [
+            {
+              "id": "p4",
+              "text": "body",
+              "type": "text"
+            }
+          ]
+        }
+      ],
+      "numbers": [
+        null,
+        1,
+        2,
+        3
+      ]
+    },
+    "messages": [
+      {
+        "info": {
+          "id": "a1",
+          "role": "assistant"
+        },
+        "parts": [
+          {
+            "id": "p1",
+            "text": "§42§",
+            "type": "text"
+          }
+        ]
+      },
+      {
+        "info": {
+          "id": "a2",
+          "role": "assistant"
+        },
+        "parts": [
+          {
+            "id": "p2",
+            "text": "§42§",
+            "type": "text"
+          }
+        ]
+      },
+      {
+        "info": {
+          "id": "a3",
+          "role": "assistant"
+        },
+        "parts": [
+          {
+            "id": "p3",
+            "text": "﻿ body ﻿",
+            "type": "text"
+          }
+        ]
+      },
+      {
+        "info": {
+          "id": "a4",
+          "role": "assistant"
+        },
+        "parts": [
+          {
+            "id": "p4",
+            "text": "body",
+            "type": "text"
+          }
+        ]
+      }
+    ],
+    "name": "writer_flag_is_per_message",
+    "tag_rendered": [
+      true,
+      false,
+      true,
+      true
+    ]
+  }
+]

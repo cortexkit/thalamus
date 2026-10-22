@@ -1,6 +1,7 @@
 # Each control injects an independent regression; never apply these edits to production.
 
 # App display mapping, pacing and byte-verbatim phone samples.
+
 [[control]]
 id = "app-display-unknown-event-resets"
 guards = "An event type the reader doesn't know, on either lane, discards pending text and reopens display with a gap."
@@ -15993,3 +15994,33 @@ package = "thalamus-app-reader"
 target = "--lib"
 select = "expected"
 expect_red = ["activity::tests::second_instability_omits_token_clears_watermark_and_never_third_reads"]
+
+# OpenCode shim numbering and shared-vector coverage.
+
+[[control]]
+id = "opencode-tags-reasoning-never-counts"
+guards = "Reasoning, including signed reasoning, never consumes a tag number."
+file = "opencode-plugin/thalamus/shim/tags.mjs"
+old = 'if (part?.type !== "tool") return false;'
+new = '''if (part?.type === "reasoning") return true; // NON-VACUITY BREAK
+  if (part?.type !== "tool") return false;'''
+test_file = "opencode-plugin/thalamus/test/tags.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/tags.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["opencode_tag_vectors_match"]
+
+[[control]]
+id = "opencode-tags-generator-keeps-cleaning-case"
+guards = "The vector digest pins generated coverage, so dropping the tagged model-text cleaning case cannot silently regenerate a smaller oracle."
+file = "crates/thalamus-harness-module/src/compaction/opencode_tag_vectors.rs"
+old = "cases.extend(cleaning_cases());"
+new = "cases.extend(cleaning_cases().into_iter().skip(1)); // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-module/src/compaction/opencode_tag_vectors.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["compaction::opencode::tag_vectors::opencode_tag_vector_digest"]
+timeout_s = 600
+build_timeout_s = 1800

@@ -45,7 +45,8 @@ node --test opencode-plugin/thalamus/test/unit.test.mjs \
   opencode-plugin/thalamus/test/native-tools-v2.test.mjs \
   opencode-plugin/thalamus/test/mc-ui.test.mjs \
   opencode-plugin/thalamus/mc-ui/grammar.test.mjs \
-  opencode-plugin/thalamus/test/shim.test.mjs
+  opencode-plugin/thalamus/test/shim.test.mjs \
+  opencode-plugin/thalamus/test/tags.test.mjs
 
 THALAMUS_SUBCONSCIOUS_ROOT=<subconscious checkout> \
   cargo nextest run --workspace -E 'kind(test)' --run-ignored=all --locked

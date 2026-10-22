@@ -1060,6 +1060,10 @@ mod tests;
 #[path = "opencode_turn_tests.rs"]
 mod turn_tests;
 
+#[cfg(test)]
+#[path = "opencode_tag_vectors.rs"]
+mod tag_vectors;
+
 /// An id in OpenCode's ascending format, `msg_`/`prt_` plus twelve hex digits of the
 /// creation time and a counter, then random letters: written now, it sorts after every
 /// message already stored, which is where OpenCode looks for its newest compaction.
