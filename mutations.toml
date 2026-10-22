@@ -13608,7 +13608,7 @@ test_file = "crates/thalamus-harness-module/src/runner/tests_media.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
 target = "--lib"
-expect_red = ["runner::tests::media_reads::descriptors_and_inline_pages_carry_the_same_computed_numbers"]
+expect_red = ["runner::tests::media_reads::descriptors_and_inline_pages_carry_the_same_computed_numbers", "runner::tests::media_reads::descriptors_pages_describe_media_in_place_with_full_inline_digests"]
 only = true
 timeout_s = 900
 build_timeout_s = 1800
@@ -13659,11 +13659,11 @@ id = "opencode-descriptors-page-reads-no-entry-body"
 guards = "A descriptors page of a long image session reads descriptor records and envelope columns only, never an entry body."
 file = "crates/thalamus-harness-module/src/runner/read.rs"
 old = '''                MediaMode::Descriptors => {
-                    self.described(session_ref, session, index as u64, &compaction, &final_of)
+                    self.described(session_ref, session, index as u64, &tag_rows, &final_of)
                 }'''
 new = '''                MediaMode::Descriptors => {
                     let _ = self.store.snapshot(session_ref, |tx| tx.entry_at(&session.lineage, index as u64)); // NON-VACUITY BREAK: body read
-                    self.described(session_ref, session, index as u64, &compaction, &final_of)
+                    self.described(session_ref, session, index as u64, &tag_rows, &final_of)
                 }'''
 test_file = "crates/thalamus-harness-module/src/runner/tests_media.rs"
 runner = "cargo"
@@ -13681,7 +13681,7 @@ filter = "runner::tests::media_reads"
 id = "opencode-descriptors-records-are-computed-at-intake"
 guards = "Storing an entry stores its descriptor record, so a descriptors read never computes one from the body."
 file = "crates/thalamus-harness-module/src/runner/store/entries.rs"
-old = '''            self.describe_entry(lineage, ordinal, input.raw);'''
+old = '''            self.describe_entry(lineage, ordinal, input.raw, input.tag_rendered);'''
 new = '''            // NON-VACUITY BREAK: no descriptor record at intake'''
 test_file = "crates/thalamus-harness-module/src/runner/tests_media.rs"
 runner = "cargo"
@@ -13699,7 +13699,7 @@ filter = "runner::tests::media_reads"
 id = "opencode-descriptors-backfill-a-missing-record"
 guards = "An entry stored without a descriptor record gets one computed from its body and stored on its first descriptors read."
 file = "crates/thalamus-harness-module/src/runner/read.rs"
-old = '''                        tx.describe_entry(lineage, ordinal, &entry.raw);'''
+old = '''                        tx.describe_entry(lineage, ordinal, &entry.raw, entry.tag_rendered);'''
 new = '''                        let _ = &entry; // NON-VACUITY BREAK: missing record not computed'''
 test_file = "crates/thalamus-harness-module/src/runner/tests_media.rs"
 runner = "cargo"
@@ -14269,8 +14269,10 @@ build_timeout_s = 1800
 id = "gateway-runner-read-tags-from-frozen-admission"
 guards = "A read shows each message's numbers from its admission record in the current lineage."
 file = "crates/thalamus-module/src/runner_read/codec.rs"
-old = '''Some(record) => frozen_numbers(record)?,'''
-new = '''Some(_) => BTreeMap::<usize, u64>::new(), // NON-VACUITY BREAK'''
+old = '''            Some(record) => frozen_numbers(record)?
+                .into_iter()'''
+new = '''            Some(record) => frozen_numbers(record)?
+                .into_iter().filter(|_| false) // NON-VACUITY BREAK: no frozen numbers'''
 test_file = "crates/thalamus-module/src/runner_read/tests.rs"
 runner = "cargo"
 package = "thalamus-module"
