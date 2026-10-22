@@ -1,0 +1,683 @@
+//! One transcript page body over session-bound, in-process sources.
+//!
+//! Adapters supply canonical display rows and durable cursors, not transport or
+//! authorization. The caller resolves the session and admits the request first.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tokio::sync::watch;
+
+use crate::activity::ActivityTokens;
+use crate::claim::{
+    self, NewestPageFit, OlderPageCursor, TranscriptClaimState, TranscriptPageSnapshot,
+};
+use crate::page::{self, PageRequest};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl ReadError {
+    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+impl From<claim::ClaimRefusal> for ReadError {
+    fn from(value: claim::ClaimRefusal) -> Self {
+        Self::new(value.code, value.message)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Attachments {
+    Yes,
+    No,
+    #[default]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct InputCapability {
+    pub attachments: Attachments,
+    pub mime_types: Option<Vec<String>>,
+    pub modalities: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Head {
+    /// The oldest assigned ordinal, if numbered history exists.
+    pub first_ordinal: Option<u64>,
+    /// Rises when already-served history is rewritten (an edit or a revert), never on
+    /// an append, and never when compaction starts a new lineage at a summary cut,
+    /// since a cut leaves every stored message in place.
+    pub history_version: Option<u64>,
+    /// Compatibility for sources that have not yet gained a history counter.
+    pub lineage_id: Option<String>,
+    pub input: InputCapability,
+}
+
+impl Head {
+    fn claim_version(&self) -> Option<String> {
+        self.history_version
+            .map(|version| format!("history:{version}"))
+            .or_else(|| self.lineage_id.clone())
+    }
+}
+
+/// Cursors are opaque to the reader; adapters must preserve their message anchor
+/// across restarts and refuse deleted anchors with `cursor_expired`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum Anchor {
+    Cursor(String),
+    Mid(String),
+    Ordinal(u64),
+    /// Re-read the newest history window when there are no numbered rows yet.
+    Newest,
+}
+
+#[derive(Debug, Clone)]
+pub struct Row {
+    pub mid: String,
+    pub ordinal: Option<u64>,
+    pub written_at: Option<i64>,
+    /// The app's display form, including optional clientMessageId and file references.
+    pub display: Value,
+}
+
+impl Row {
+    fn value(&self) -> Result<Value, ReadError> {
+        if self.mid.is_empty()
+            || self
+                .ordinal
+                .is_some_and(|ordinal| ordinal > i64::MAX as u64)
+        {
+            return Err(ReadError::new(
+                "identity_unsupported",
+                "invalid transcript row identity",
+            ));
+        }
+        let mut value = self.display.clone();
+        let Some(object) = value.as_object_mut() else {
+            return Err(ReadError::new(
+                "identity_unsupported",
+                "transcript row is not an object",
+            ));
+        };
+        object.insert("messageId".into(), json!(self.mid));
+        object.remove("ordinal");
+        if let Some(ordinal) = self.ordinal {
+            object.insert("ordinal".into(), json!(ordinal));
+        }
+        if let Some(written_at) = self.written_at {
+            object.insert("createdAtMs".into(), json!(written_at));
+        }
+        Ok(value)
+    }
+}
+
+/// Rows are oldest first, with unnumbered history before numbered history. The
+/// cursors address the next older/newer window exclusively, without overlap.
+#[derive(Debug, Clone, Default)]
+pub struct HistoryPage {
+    pub rows: Vec<Row>,
+    pub older: Option<String>,
+    pub newer: Option<String>,
+    pub history_version: Option<u64>,
+    pub lineage_id: Option<String>,
+}
+
+impl HistoryPage {
+    fn agrees_with(&self, head: &Head) -> bool {
+        self.history_version == head.history_version
+            && (head.history_version.is_some() || self.lineage_id == head.lineage_id)
+    }
+}
+
+#[async_trait]
+pub trait TranscriptSource: Send + Sync {
+    fn harness(&self) -> &'static str;
+    async fn head(&self) -> Result<Head, ReadError>;
+    async fn newest(&self, limit: u32) -> Result<HistoryPage, ReadError>;
+    /// Mid and ordinal anchors are exclusive upper bounds. Newest includes
+    /// unnumbered history; ordinary newest app pages filter it out themselves.
+    async fn older(&self, anchor: &Anchor, limit: u32) -> Result<HistoryPage, ReadError>;
+    async fn newer(&self, from_mid: &str, limit: u32) -> Result<HistoryPage, ReadError>;
+    /// Exact reads use full content, with none of the display summary budgets.
+    async fn exact(&self, anchor: &Anchor) -> Result<Option<Row>, ReadError>;
+    fn changes(&self) -> watch::Receiver<u64>;
+    fn activity(&self) -> Option<(&'static str, i64)>;
+    /// A disconnected feed cannot authorize an activity-token cache hit.
+    fn activity_feed_live(&self) -> bool {
+        true
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HistoryCursor {
+    anchor: Anchor,
+    version: Option<String>,
+}
+
+/// Shared by page reads, claim evaluation and the watch's oversize fallback.
+#[derive(Debug, Default)]
+pub struct TranscriptReader {
+    pub activity: ActivityTokens,
+    claims: Mutex<TranscriptClaimState>,
+    revisions: Mutex<HashMap<String, u64>>,
+}
+
+impl TranscriptReader {
+    fn sync_revision(&self, session: &str, revision: u64) {
+        let previous = self
+            .revisions
+            .lock()
+            .expect("transcript revisions poisoned")
+            .insert(session.to_string(), revision);
+        if previous != Some(revision) {
+            self.activity.note_transcript_activity(session);
+        }
+    }
+
+    /// The page handler's bounded reply. `None` is a session the resolver does
+    /// not know, not an offline provider.
+    pub async fn read(
+        &self,
+        source: Option<&dyn TranscriptSource>,
+        params: Value,
+    ) -> Result<Value, ReadError> {
+        bounded(self.read_for_watch(source, params).await?)
+    }
+
+    /// The same page body before the transport-size guard. A watch needs to
+    /// inspect even very large deltas so it can replace them with a fitted
+    /// resync; this result must never be sent directly as a transport reply.
+    pub async fn read_for_watch(
+        &self,
+        source: Option<&dyn TranscriptSource>,
+        params: Value,
+    ) -> Result<Value, ReadError> {
+        let request = match PageRequest::parse(&params) {
+            Ok(request) => request,
+            Err(error) if error.code != "invalid_request" => return Ok(error.reply()),
+            Err(error) => return Err(error.into()),
+        };
+        let Some(source) = source else {
+            return Ok(if request.claim.is_some() {
+                claim::error_reply(
+                    "session_unknown",
+                    &format!(
+                        "no session '{}' is known to this daemon",
+                        request.session_id
+                    ),
+                    None,
+                )
+            } else {
+                let mut page = json!({"messages": [], "reachedStart": true, "emptyReason": "provider_unavailable"});
+                if request.message_ordinal.is_some() {
+                    page["fullContentUnavailable"] = json!("no available transcript provider");
+                }
+                page
+            });
+        };
+        if let Some(harness) = request.requested_harness.as_deref() {
+            if harness != source.harness() && request.claim.is_some() {
+                return Ok(claim::harness_mismatch_reply(
+                    harness,
+                    &request.session_id,
+                    source.harness(),
+                ));
+            }
+        }
+        page::assert_transcript_harness(request.requested_harness.as_deref(), source.harness())?;
+        let events = source.changes();
+        self.sync_revision(&request.session_id, *events.borrow());
+        if !source.activity_feed_live() {
+            self.activity
+                .invalidate_transcript_activity_token(&request.session_id);
+        }
+        let newest_request = request.before_ordinal.is_none() && request.before_cursor.is_none();
+        if request.claim.is_none()
+            && newest_request
+            && source.activity_feed_live()
+            && request.activity_token.as_deref().is_some_and(|token| {
+                self.activity
+                    .transcript_activity_token_matches(&request.session_id, token)
+            })
+        {
+            let head = source.head().await?;
+            // A head read may itself deliver a pending change notification.
+            self.sync_revision(&request.session_id, *events.borrow());
+            if request.activity_token.as_deref().is_some_and(|token| {
+                self.activity
+                    .transcript_activity_token_matches(&request.session_id, token)
+            }) {
+                let mut reply = json!({"unchanged": true, "activityToken": request.activity_token});
+                decorate(&mut reply, &head, source);
+                return Ok(reply);
+            }
+        }
+        if let Some(ordinal) = request.message_ordinal {
+            let head = source.head().await.unwrap_or_default();
+            let full = source.exact(&Anchor::Ordinal(ordinal as u64)).await;
+            let mut reply = match full {
+                Ok(Some(row)) if row.ordinal == Some(ordinal as u64) => {
+                    json!({"messages": [row.value()?], "reachedStart": true, "fullContent": true})
+                }
+                unavailable => {
+                    let reason = match unavailable {
+                        Err(error) => error.message,
+                        _ => format!("source no longer contains message [{ordinal}]"),
+                    };
+                    // A retained summary is useful during an outage, but must
+                    // never masquerade as the full arguments or tool output.
+                    let summary = source
+                        .older(&Anchor::Ordinal(ordinal as u64 + 1), 1)
+                        .await
+                        .map(|page| page.rows)
+                        .unwrap_or_default();
+                    let rows = summary
+                        .into_iter()
+                        .filter(|row| row.ordinal == Some(ordinal as u64))
+                        .map(|row| row.value())
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let mut reply = json!({"messages": rows, "reachedStart": true});
+                    reply["fullContentUnavailable"] = json!(reason);
+                    reply
+                }
+            };
+            decorate(&mut reply, &head, source);
+            return Ok(reply);
+        }
+        if let Some(held) = request.claim.as_ref() {
+            let head = source.head().await?;
+            if let Some(version) = head.claim_version() {
+                if claim::discriminate_runner_lineage(&held.held_version, Some(&version))
+                    == claim::RunnerLineageDisposition::Matched
+                {
+                    match self.delta(source, &request, &head).await {
+                        Ok(turns) => {
+                            let mut reply = claim::runner_claim_reply(
+                                &version,
+                                true,
+                                claim::RunnerClaimEvaluation::Matched {
+                                    new_turns: turns,
+                                    vouched_from_message_id: held.held_floor_message_id.clone(),
+                                },
+                            );
+                            decorate(&mut reply, &head, source);
+                            return Ok(reply);
+                        }
+                        Err(error)
+                            if matches!(
+                                error.code,
+                                "unknown_mid" | "cursor_expired" | "observation_unstable"
+                            ) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
+        }
+        let stable = self
+            .activity
+            .read_newest_transcript_page_stably(&request.session_id, || async {
+                let revision = *events.borrow();
+                let head = source.head().await?;
+                let page = if let Some(cursor) = request.before_cursor.as_deref() {
+                    let cursor: HistoryCursor = serde_json::from_str(cursor).map_err(|_| {
+                        ReadError::new("cursor_expired", "the history cursor is not recognized")
+                    })?;
+                    if cursor.version != head.claim_version() {
+                        return Err(ReadError::new(
+                            "cursor_expired",
+                            "the history cursor names rewritten history",
+                        ));
+                    }
+                    source.older(&cursor.anchor, request.limit as u32).await?
+                } else if let Some(ordinal) = request.before_ordinal {
+                    source
+                        .older(&Anchor::Ordinal(ordinal as u64), request.limit as u32)
+                        .await?
+                } else {
+                    source.newest(request.limit as u32).await?
+                };
+                let boundary = if request.before_cursor.is_none()
+                    && page.rows.iter().any(|row| row.ordinal.is_none())
+                {
+                    if let Some(ordinal) = request.before_ordinal {
+                        let row = source
+                            .exact(&Anchor::Ordinal(ordinal as u64))
+                            .await?
+                            .ok_or_else(|| {
+                                ReadError::new(
+                                    "unknown_ordinal",
+                                    "the history boundary ordinal is not assigned",
+                                )
+                            })?;
+                        Some(Anchor::Mid(row.mid))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let after = source.head().await?;
+                self.sync_revision(&request.session_id, *events.borrow());
+                if revision != *events.borrow()
+                    || !page.agrees_with(&head)
+                    || head.claim_version() != after.claim_version()
+                {
+                    self.activity.note_transcript_activity(&request.session_id);
+                }
+                Ok::<_, ReadError>((head, page, boundary))
+            })
+            .await?;
+        let (head, history, boundary) = stable.page;
+        let mut mapped = map_page(history, &head, request.before_cursor.is_some(), boundary)?;
+        let version = head
+            .claim_version()
+            .unwrap_or_else(|| self.activity.ensure_transcript_version(&request.session_id));
+        let native = head.claim_version().is_some();
+        let mut reply = if let Some(held) = request.claim.as_ref() {
+            if stable.activity_token.is_none() {
+                return Ok(claim::observation_unstable_reply(if native {
+                    "native"
+                } else {
+                    "scan"
+                }));
+            }
+            let current = match TranscriptPageSnapshot::from_page(
+                &version,
+                head.claim_version(),
+                mapped.clone(),
+            ) {
+                Ok(snapshot) => snapshot,
+                Err(_) => return Ok(claim::identity_unsupported_reply()),
+            };
+            let reply = if native {
+                claim::runner_claim_reply(
+                    &version,
+                    true,
+                    claim::RunnerClaimEvaluation::CursorExpired {
+                        resync: current.resync_page(),
+                    },
+                )
+            } else {
+                let previous = self
+                    .claims
+                    .lock()
+                    .expect("transcript claims poisoned")
+                    .held_snapshot(&request.session_id, held);
+                claim::claim_reply(
+                    &version,
+                    claim::evaluate_claim(held, previous.as_ref(), &current),
+                )
+            };
+            self.record(&request.session_id, current);
+            reply
+        } else {
+            mapped["version"] = json!(version);
+            mapped["diagnostics"] =
+                claim::diagnostics("durable", if native { "native" } else { "scan" });
+            if newest_request && stable.activity_token.is_some() {
+                if let Ok(snapshot) = TranscriptPageSnapshot::from_page(
+                    &version,
+                    head.claim_version(),
+                    mapped.clone(),
+                ) {
+                    self.record(&request.session_id, snapshot);
+                }
+            }
+            mapped
+        };
+        if stable.activity_token.is_some() {
+            self.activity.attach_captured_transcript_activity_token(
+                &request.session_id,
+                stable.activity_token.as_deref(),
+                &mut reply,
+            );
+        } else {
+            self.activity
+                .attach_unstable_transcript_activity_discard(&request.session_id, &mut reply);
+        }
+        decorate(&mut reply, &head, source);
+        Ok(reply)
+    }
+
+    async fn delta(
+        &self,
+        source: &dyn TranscriptSource,
+        request: &PageRequest,
+        head: &Head,
+    ) -> Result<Vec<Value>, ReadError> {
+        let held = request.claim.as_ref().expect("a delta requires a claim");
+        // The held-floor and since message IDs must still refer to numbered
+        // rows, even when older history is available through opaque cursors.
+        for mid in [&held.held_floor_message_id, &held.since_message_id] {
+            if !source
+                .exact(&Anchor::Mid(mid.clone()))
+                .await?
+                .is_some_and(|row| row.ordinal.is_some())
+            {
+                return Err(ReadError::new(
+                    "unknown_mid",
+                    "the claim anchor is no longer numbered history",
+                ));
+            }
+        }
+        let mut page = source
+            .newer(&held.since_message_id, request.limit as u32)
+            .await?;
+        let mut cursors = HashSet::new();
+        let mut ids = HashSet::new();
+        let mut turns = Vec::new();
+        loop {
+            if !page.agrees_with(head) {
+                return Err(ReadError::new(
+                    "observation_unstable",
+                    "history changed during the delta read",
+                ));
+            }
+            for row in page.rows {
+                if row.ordinal.is_none()
+                    || row.mid == held.since_message_id
+                    || !ids.insert(row.mid.clone())
+                {
+                    return Err(ReadError::new(
+                        "cursor_expired",
+                        "the delta cursor repeated or lost a numbered anchor",
+                    ));
+                }
+                turns.push(row.value()?);
+            }
+            let Some(cursor) = page.newer else {
+                break;
+            };
+            if !cursors.insert(cursor.clone()) {
+                return Err(ReadError::new(
+                    "cursor_expired",
+                    "the delta cursor did not advance",
+                ));
+            }
+            page = source
+                .older(&Anchor::Cursor(cursor), request.limit as u32)
+                .await?;
+        }
+        if source.head().await?.claim_version() != head.claim_version() {
+            return Err(ReadError::new(
+                "observation_unstable",
+                "history changed after the delta read",
+            ));
+        }
+        turns.sort_by_key(|row| row["ordinal"].as_u64());
+        Ok(turns)
+    }
+
+    fn record(&self, session: &str, snapshot: TranscriptPageSnapshot) {
+        self.claims
+            .lock()
+            .expect("transcript claims poisoned")
+            .record(session, snapshot);
+    }
+
+    pub fn trimmed_newest(
+        &self,
+        session: &str,
+        version: &str,
+        newest: &Value,
+        fits: &mut (dyn FnMut(&Value) -> bool + Send),
+    ) -> Option<NewestPageFit> {
+        let lineage = newest
+            .get("historyVersion")
+            .and_then(Value::as_u64)
+            .map(|version| format!("history:{version}"));
+        let snapshot = TranscriptPageSnapshot::from_page(version, lineage, newest.clone()).ok()?;
+        let fit = snapshot.fit_newest(OlderPageCursor::BelowOldestRetained, fits);
+        match &fit {
+            NewestPageFit::Whole => self.record(session, snapshot),
+            NewestPageFit::Trimmed(snapshot) => self.record(session, snapshot.clone()),
+            NewestPageFit::NewestTooLarge => {}
+        }
+        Some(fit)
+    }
+
+    pub fn remove_session(&self, session: &str) {
+        self.claims
+            .lock()
+            .expect("transcript claims poisoned")
+            .remove_session(session);
+        self.revisions
+            .lock()
+            .expect("transcript revisions poisoned")
+            .remove(session);
+        self.activity.invalidate_transcript_activity_token(session);
+    }
+}
+
+fn map_page(
+    page: HistoryPage,
+    head: &Head,
+    history: bool,
+    boundary: Option<Anchor>,
+) -> Result<Value, ReadError> {
+    let mut rows = page.rows;
+    let mut ids = HashSet::new();
+    let mut last_ordinal = None;
+    let mut numbered = false;
+    for row in &rows {
+        if !ids.insert(&row.mid) || (numbered && row.ordinal.is_none()) {
+            return Err(ReadError::new(
+                "identity_unsupported",
+                "history rows are repeated or out of order",
+            ));
+        }
+        if let Some(ordinal) = row.ordinal {
+            if last_ordinal.is_some_and(|last| ordinal <= last) {
+                return Err(ReadError::new(
+                    "identity_unsupported",
+                    "history ordinals are not increasing",
+                ));
+            }
+            last_ordinal = Some(ordinal);
+            numbered = true;
+        }
+    }
+    let has_unnumbered = rows.iter().any(|row| row.ordinal.is_none());
+    let has_numbered = rows.iter().any(|row| row.ordinal.is_some());
+    let mut cursor = page.older.map(Anchor::Cursor);
+    // Newest pages and claim baselines never lend unnumbered rows to the
+    // ordinal-based claim protocol. The boundary is an exclusive message anchor.
+    if !history && has_unnumbered {
+        cursor = Some(rows.iter().find(|row| row.ordinal.is_some()).map_or_else(
+            || boundary.unwrap_or(Anchor::Newest),
+            |row| Anchor::Mid(row.mid.clone()),
+        ));
+        rows.retain(|row| row.ordinal.is_some());
+    } else if !history
+        && rows.first().and_then(|row| row.ordinal) == head.first_ordinal
+        && head.first_ordinal.is_some()
+        && cursor.is_some()
+    {
+        cursor = Some(Anchor::Mid(rows[0].mid.clone()));
+    } else if history && has_unnumbered && has_numbered {
+        return Err(ReadError::new(
+            "identity_unsupported",
+            "a history window mixes numbered and unnumbered rows",
+        ));
+    }
+    let mut reply =
+        json!({"messages": rows.iter().map(Row::value).collect::<Result<Vec<_>, _>>()?});
+    if let Some(anchor) = cursor {
+        if let Some(ordinal) = rows.first().and_then(|row| row.ordinal) {
+            reply["nextBeforeOrdinal"] = json!(ordinal);
+        } else {
+            reply["nextBeforeCursor"] = json!(serde_json::to_string(&HistoryCursor {
+                anchor,
+                version: head.claim_version()
+            })
+            .expect("a history cursor serializes"));
+        }
+        // A numbered boundary above unnumbered history must be traversed with
+        // beforeCursor, not beforeOrdinal, even if its ordinal is known.
+        if !history
+            && has_numbered
+            && (has_unnumbered || rows.first().and_then(|row| row.ordinal) == head.first_ordinal)
+        {
+            let mid = rows.first().expect("numbered rows remain").mid.clone();
+            reply
+                .as_object_mut()
+                .expect("a page is an object")
+                .remove("nextBeforeOrdinal");
+            reply["nextBeforeCursor"] = json!(serde_json::to_string(&HistoryCursor {
+                anchor: Anchor::Mid(mid),
+                version: head.claim_version()
+            })
+            .expect("a history cursor serializes"));
+        }
+    } else {
+        reply["reachedStart"] = json!(true);
+    }
+    Ok(reply)
+}
+
+fn decorate(reply: &mut Value, head: &Head, source: &dyn TranscriptSource) {
+    if let Some(version) = head.history_version {
+        reply["historyVersion"] = json!(version);
+    }
+    match head.input.attachments {
+        Attachments::Yes => {
+            reply["acceptsAttachments"] = json!(true);
+            if let Some(modalities) = &head.input.modalities {
+                reply["acceptedModalities"] = json!(modalities);
+            }
+        }
+        Attachments::No => reply["acceptsAttachments"] = json!(false),
+        Attachments::Unknown => {}
+    }
+    if let Some(types) = &head.input.mime_types {
+        reply["acceptedMimeTypes"] = json!(types);
+    }
+    if let Some((activity, at)) = source.activity() {
+        reply["activity"] = json!(activity);
+        reply["activityAtMs"] = json!(at);
+    }
+}
+
+fn bounded(reply: Value) -> Result<Value, ReadError> {
+    page::check_reply_size(
+        serde_json::to_vec(&reply)
+            .expect("a JSON reply serializes")
+            .len(),
+    )?;
+    Ok(reply)
+}

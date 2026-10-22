@@ -8,3 +8,6 @@ pub mod display_events;
 pub mod display_watch;
 pub mod page;
 pub mod signals;
+pub mod source;
+pub mod transcript_watch;
+pub mod watches;

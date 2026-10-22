@@ -16101,3 +16101,258 @@ select = "expected"
 expect_red = ["runner::tests::compaction_tests::usage_with_a_missing_count_is_unreported"]
 timeout_s = 600
 build_timeout_s = 1800
+
+# App transcript sources, claim delivery, history boundaries and watch lifetime.
+
+[[control]]
+id = "app-transcript-suppression-keeps-claim"
+guards = "Quiet evaluations cannot advance the claim the phone last received."
+file = "crates/thalamus-app-reader/src/transcript_watch.rs"
+old = "if emitted.should_emit(&reply) || end_after {"
+new = "if !emitted.should_emit(&reply) { advance_claim(&mut claim, &reply); } /* NON-VACUITY BREAK */ if emitted.should_emit(&reply) || end_after {"
+test_file = "crates/thalamus-app-reader/tests/transcript.rs"
+runner = "cargo"
+package = "thalamus-app-reader"
+target = "--test transcript"
+select = "expected"
+expect_red = ["transcript_watch_suppressed_replies_preserve_the_last_emitted_claim"]
+timeout_s = 120
+build_timeout_s = 600
+
+[[control]]
+id = "app-transcript-watch-paced"
+guards = "A burst of session events coalesces behind the 350 ms evaluation interval."
+file = "crates/thalamus-app-reader/src/transcript_watch.rs"
+old = "pub const TRANSCRIPT_MIN_INTERVAL: Duration = Duration::from_millis(350);"
+new = "pub const TRANSCRIPT_MIN_INTERVAL: Duration = Duration::ZERO; // NON-VACUITY BREAK"
+test_file = "crates/thalamus-app-reader/tests/transcript.rs"
+runner = "cargo"
+package = "thalamus-app-reader"
+target = "--test transcript"
+select = "expected"
+expect_red = ["a_hundred_events_a_second_cause_at_most_three_evaluations_a_second"]
+timeout_s = 120
+build_timeout_s = 600
+
+[[control]]
+id = "app-transcript-oversize-resync"
+guards = "A notice that cannot fit is replaced by a trimmed valid baseline."
+file = "crates/thalamus-app-reader/src/transcript_watch.rs"
+old = "if encode(&reply).len() > NOTICE_BOUND {"
+new = "if false && encode(&reply).len() > NOTICE_BOUND { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-app-reader/tests/transcript.rs"
+runner = "cargo"
+package = "thalamus-app-reader"
+target = "--test transcript"
+select = "expected"
+expect_red = ["an_oversize_transcript_reply_is_sent_as_a_trimmed_page_that_later_claims_match"]
+timeout_s = 120
+build_timeout_s = 600
+
+[[control]]
+id = "app-watch-capacity"
+guards = "Both watch kinds share one module-local budget of 32 capacity slots."
+file = "crates/thalamus-app-reader/src/watches.rs"
+old = "if state.open.len() >= MAX_OPEN_WATCHES {"
+new = "if false && state.open.len() >= MAX_OPEN_WATCHES { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-app-reader/src/watches.rs"
+runner = "cargo"
+package = "thalamus-app-reader"
+target = "--lib"
+select = "expected"
+expect_red = ["watches::tests::the_thirty_third_watch_is_refused_and_slots_free_when_watches_end"]
+timeout_s = 120
+build_timeout_s = 600
+
+[[control]]
+id = "app-history-exclusive-ordinal"
+guards = "Older-than reads never repeat the oldest row the phone already holds."
+file = "crates/thalamus-app-reader/src/source.rs"
+old = ".older(&Anchor::Ordinal(ordinal as u64), request.limit as u32)"
+new = ".older(&Anchor::Ordinal(ordinal as u64 + 1), request.limit as u32) /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-app-reader/tests/transcript.rs"
+runner = "cargo"
+package = "thalamus-app-reader"
+target = "--test transcript"
+select = "expected"
+expect_red = ["history_pages_neither_repeat_nor_skip_across_next_before_ordinal"]
+timeout_s = 120
+build_timeout_s = 600
+
+[[control]]
+id = "app-transcript-full-delta-after-gap"
+guards = "Coalesced change sequence gaps still return every new turn across all delta windows."
+file = "crates/thalamus-app-reader/src/source.rs"
+old = "let Some(cursor) = page.newer else {"
+new = "let Some(cursor) = None::<String> else { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-app-reader/tests/transcript.rs"
+runner = "cargo"
+package = "thalamus-app-reader"
+target = "--test transcript"
+select = "expected"
+expect_red = ["a_claim_reads_the_entire_delta_after_a_change_sequence_gap"]
+timeout_s = 120
+build_timeout_s = 600
+
+[[control]]
+id = "app-transcript-history-reset-not-suppressed"
+guards = "An invalidated claim must reach the phone even if its replacement page has identical text."
+file = "crates/thalamus-app-reader/src/transcript_watch.rs"
+old = "if reply.get(\"historyVersion\") != self.history_version.as_ref() {"
+new = "if false && reply.get(\"historyVersion\") != self.history_version.as_ref() { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-app-reader/tests/transcript.rs"
+runner = "cargo"
+package = "thalamus-app-reader"
+target = "--test transcript"
+select = "expected"
+expect_red = ["a_history_counter_change_is_not_suppressed_even_when_page_material_is_equal"]
+timeout_s = 120
+build_timeout_s = 600
+
+[[control]]
+id = "app-transcript-cut-preserves-history"
+guards = "Claims use the history counter when the source has one, and lineage_id otherwise, so a compaction cut that starts a new lineage does not invalidate a claim."
+file = "crates/thalamus-app-reader/src/source.rs"
+old = '''self.history_version
+            .map(|version| format!("history:{version}"))'''
+new = '''None::<u64> // NON-VACUITY BREAK
+            .map(|version| format!("history:{version}"))'''
+test_file = "crates/thalamus-app-reader/tests/transcript.rs"
+runner = "cargo"
+package = "thalamus-app-reader"
+target = "--test transcript"
+select = "expected"
+expect_red = ["a_cut_keeps_claims_matched_but_a_rewrite_expires_once"]
+timeout_s = 120
+build_timeout_s = 600
+
+[[control]]
+id = "app-history-stale-cursor-refused"
+guards = "A restart-safe cursor never silently pages a different history generation."
+file = "crates/thalamus-app-reader/src/source.rs"
+old = "if cursor.version != head.claim_version() {"
+new = "if false && cursor.version != head.claim_version() { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-app-reader/tests/transcript.rs"
+runner = "cargo"
+package = "thalamus-app-reader"
+target = "--test transcript"
+select = "expected"
+expect_red = ["pre_adoption_history_uses_restart_safe_cursors_and_never_enters_claims"]
+timeout_s = 120
+build_timeout_s = 600
+
+[[control]]
+id = "app-history-unnumbered-outside-claims"
+guards = "Unnumbered history cannot leak into newest pages or ordinal claim baselines."
+file = "crates/thalamus-app-reader/src/source.rs"
+old = "rows.retain(|row| row.ordinal.is_some());"
+new = "rows.retain(|_| true); // NON-VACUITY BREAK"
+test_file = "crates/thalamus-app-reader/tests/transcript.rs"
+runner = "cargo"
+package = "thalamus-app-reader"
+target = "--test transcript"
+select = "expected"
+expect_red = ["pre_adoption_history_uses_restart_safe_cursors_and_never_enters_claims"]
+timeout_s = 120
+build_timeout_s = 600
+
+[[control]]
+id = "app-history-boundary-cursor"
+guards = "The oldest numbered row switches history paging to an opaque message cursor."
+file = "crates/thalamus-app-reader/src/source.rs"
+old = '''if !history
+            && has_numbered
+            && (has_unnumbered || rows.first().and_then(|row| row.ordinal) == head.first_ordinal)
+        {'''
+new = "if !history && has_numbered && has_unnumbered { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-app-reader/tests/transcript.rs"
+runner = "cargo"
+package = "thalamus-app-reader"
+target = "--test transcript"
+select = "expected"
+expect_red = ["a_numbered_boundary_uses_a_cursor_even_when_the_page_ends_exactly_there"]
+timeout_s = 120
+build_timeout_s = 600
+
+[[control]]
+id = "app-transcript-delta-generation"
+guards = "A delta from another history generation cannot vouch for the phone's held range."
+file = "crates/thalamus-app-reader/src/source.rs"
+old = "if !page.agrees_with(head) {"
+new = "if false && !page.agrees_with(head) { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-app-reader/tests/transcript.rs"
+runner = "cargo"
+package = "thalamus-app-reader"
+target = "--test transcript"
+select = "expected"
+expect_red = ["a_delta_from_another_history_generation_requires_a_resync"]
+timeout_s = 120
+build_timeout_s = 600
+
+[[control]]
+id = "app-watch-display-sequence-no-replay"
+guards = "The phone applies only display frames strictly newer than its last sequence."
+file = "crates/thalamus-app-reader/src/display.rs"
+old = ".filter(|frame| frame.seq > since_seq)"
+new = ".filter(|frame| frame.seq >= since_seq) // NON-VACUITY BREAK"
+test_file = "crates/thalamus-app-reader/tests/transcript.rs"
+runner = "cargo"
+package = "thalamus-app-reader"
+target = "--test transcript"
+select = "expected"
+expect_red = ["display_sequence_numbers_never_replay_and_a_gap_requires_a_fresh_baseline"]
+timeout_s = 120
+build_timeout_s = 600
+
+[[control]]
+id = "app-watch-display-gap-resync"
+guards = "A display sequence gap expires the window instead of showing an incomplete copy."
+file = "crates/thalamus-app-reader/src/display.rs"
+old = "if since_seq > self.next_seq || since_seq.saturating_add(1) < oldest_seq {"
+new = "if since_seq > self.next_seq { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-app-reader/tests/transcript.rs"
+runner = "cargo"
+package = "thalamus-app-reader"
+target = "--test transcript"
+select = "expected"
+expect_red = ["display_sequence_numbers_never_replay_and_a_gap_requires_a_fresh_baseline"]
+timeout_s = 120
+build_timeout_s = 600
+
+[[control]]
+id = "app-transcript-transport-limit-still-resyncs"
+guards = "The internal watch read can inspect an oversized delta before replacing it with a fitted resync."
+file = "crates/thalamus-app-reader/src/source.rs"
+old = '''        decorate(&mut reply, &head, source);
+        Ok(reply)
+    }
+
+    async fn delta'''
+new = '''        decorate(&mut reply, &head, source);
+        bounded(reply) // NON-VACUITY BREAK
+    }
+
+    async fn delta'''
+test_file = "crates/thalamus-app-reader/tests/transcript.rs"
+runner = "cargo"
+package = "thalamus-app-reader"
+target = "--test transcript"
+select = "expected"
+expect_red = ["a_delta_above_the_transport_limit_still_resyncs_within_the_notice_bound"]
+timeout_s = 120
+build_timeout_s = 600
+
+[[control]]
+id = "app-transcript-pruned-full-content-named"
+guards = "A retained summary cannot be mistaken for the full message when full content was pruned."
+file = "crates/thalamus-app-reader/src/source.rs"
+old = 'reply["fullContentUnavailable"] = json!(reason);'
+new = 'reply["fullContentUnavailable"] = json!(true); let _ = reason; // NON-VACUITY BREAK'
+test_file = "crates/thalamus-app-reader/tests/transcript.rs"
+runner = "cargo"
+package = "thalamus-app-reader"
+target = "--test transcript"
+select = "expected"
+expect_red = ["exact_messages_are_full_and_pruned_messages_are_named"]
+timeout_s = 120
+build_timeout_s = 600
