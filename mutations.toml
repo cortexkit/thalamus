@@ -16497,3 +16497,31 @@ command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{tes
 test_count_pattern = "# tests {count}\n# suites"
 expect_red = ["tags_disabled_never_add_prefixes_but_keep_historical_cleaning"]
 
+[[control]]
+id = "opencode-v4-drain-outage-backoff"
+guards = "A disconnected module gets exponentially spaced cheap probes instead of fixed-rate window replay."
+file = "opencode-plugin/thalamus/shim/queue.mjs"
+old = "const delay = retryDelay;"
+new = "const delay = retryMs; // NON-VACUITY BREAK: retry at a fixed cadence"
+test_file = "opencode-plugin/thalamus/test/queue.test.mjs"
+runner = "command"
+command = ["node", "--expose-gc", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/queue.test.mjs"]
+list_command = ["python3", "-c", "import json,re,subprocess,sys; result=subprocess.run(['node','--expose-gc','--test','--test-reporter=tap','--test-name-pattern',sys.argv[1],'opencode-plugin/thalamus/test/queue.test.mjs'],text=True,stdout=subprocess.PIPE); result.check_returncode(); print(json.dumps([m.group(1) for line in result.stdout.splitlines() if (m:=re.fullmatch(r'ok \\d+ - (.+)',line)) and ' # SKIP' not in line]))", "{test}"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["unreachable_drain_backs_off_without_serializing_replay"]
+timeout_s = 180
+
+[[control]]
+id = "opencode-v4-watch-outage-backoff"
+guards = "The watch reconnect loop backs off from 100 ms to five seconds during a module outage."
+file = "opencode-plugin/thalamus/shim/transport.mjs"
+old = "const delay = watchRetryDelay;"
+new = "const delay = 100; // NON-VACUITY BREAK: retry at a fixed cadence"
+test_file = "opencode-plugin/thalamus/test/queue.test.mjs"
+runner = "command"
+command = ["node", "--expose-gc", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/queue.test.mjs"]
+list_command = ["python3", "-c", "import json,re,subprocess,sys; result=subprocess.run(['node','--expose-gc','--test','--test-reporter=tap','--test-name-pattern',sys.argv[1],'opencode-plugin/thalamus/test/queue.test.mjs'],text=True,stdout=subprocess.PIPE); result.check_returncode(); print(json.dumps([m.group(1) for line in result.stdout.splitlines() if (m:=re.fullmatch(r'ok \\d+ - (.+)',line)) and ' # SKIP' not in line]))", "{test}"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["unreachable_watch_uses_exponential_backoff_and_resets_on_success"]
+timeout_s = 180
+

@@ -69,6 +69,24 @@ pub struct Batch {
     pub resync: Option<Value>,
 }
 
+/// Committed session settings returned when a plugin opens the connection.
+#[derive(Debug, Serialize)]
+pub struct OpenState {
+    pub render_tags: bool,
+    #[serde(flatten)]
+    pub fields: serde_json::Map<String, Value>,
+}
+
+/// A committed update. The ingest owner advances seq and publishes a fresh
+/// render_tags value whenever the session's tag-display setting changes.
+#[derive(Debug, Serialize)]
+pub struct WatchState {
+    pub seq: u64,
+    pub render_tags: bool,
+    #[serde(flatten)]
+    pub fields: serde_json::Map<String, Value>,
+}
+
 /// Implementations commit messages and step confirmations together before returning.
 /// Replaying a mid returns its original ordinal and never overwrites its first body
 /// or tags. A refusal ends the run named by the batch's final step, by its reason,
@@ -78,8 +96,9 @@ pub struct Batch {
 pub trait WindowIngest: Send + Sync {
     /// Return the current lineage and first ordinal, the cut (window-start
     /// marker), acknowledged cursor, view (ordinal-keyed edits), run limits,
-    /// ceiling (context-size hold policy), cache_ttl and step_budget_ms.
-    async fn open(&self, session: &str) -> Result<Value, &'static str>;
+    /// ceiling (context-size hold policy), cache_ttl and step_budget_ms. The
+    /// required render_tags value comes from the session's committed record.
+    async fn open(&self, session: &str) -> Result<OpenState, &'static str>;
     async fn batch(&self, session: &str, batch: Batch) -> Result<Vec<Assigned>, &'static str>;
     /// Durably end the active run with this reason and block later steps while mid
     /// survives. Only a revert removing mid may clear the refusal. Return only
@@ -94,7 +113,7 @@ pub trait WindowIngest: Send + Sync {
     /// Run limits and pending tool-result inserts must never be published ahead
     /// of the transaction which records them.
     /// The reply includes `seq`; replay remains possible after a dropped reply.
-    async fn watch(&self, session: &str, after_seq: u64) -> Result<Value, &'static str>;
+    async fn watch(&self, session: &str, after_seq: u64) -> Result<WatchState, &'static str>;
 }
 
 struct Upload {
@@ -284,7 +303,8 @@ impl Transport {
         let ingest = self.ingest()?;
         match path {
             OPEN => {
-                let mut state = ingest.open(session).await?;
+                let mut state = serde_json::to_value(ingest.open(session).await?)
+                    .map_err(|_| "shim_unavailable")?;
                 state["bounds"] = json!({"max_message_bytes":MAX_MESSAGE_BYTES,"queue_bytes":64*1024*1024,
                     "queue_messages":1024,"chunk_bytes":CHUNK_BYTES});
                 Ok(state)
@@ -340,7 +360,7 @@ impl Transport {
             WATCH => {
                 let after = value["after_seq"].as_u64().ok_or("invalid_request")?;
                 match tokio::time::timeout(WATCH_TIMEOUT, ingest.watch(session, after)).await {
-                    Ok(result) => result,
+                    Ok(result) => serde_json::to_value(result?).map_err(|_| "shim_unavailable"),
                     Err(_) => Ok(json!({"seq":after})),
                 }
             }
@@ -444,7 +464,7 @@ pub(super) fn watch_query(query: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use tokio::sync::Notify;
 
     #[derive(Default)]
@@ -453,15 +473,18 @@ mod tests {
         refused: Mutex<Option<(String, String)>>,
         steps: Mutex<Vec<Option<String>>>,
         committed: AtomicBool,
+        render_tags: AtomicBool,
+        seq: AtomicU64,
         changed: Notify,
     }
     #[async_trait]
     impl WindowIngest for Fake {
-        async fn open(&self, _: &str) -> Result<Value, &'static str> {
-            Ok(
-                json!({"lineage":"lineage","first_ordinal":0,"cut":null,"acked":null,
-                "view":null,"limits":{},"ceiling":null,"cache_ttl":null,"step_budget_ms":300000}),
-            )
+        async fn open(&self, _: &str) -> Result<OpenState, &'static str> {
+            Ok(OpenState {
+                render_tags: self.render_tags.load(Ordering::SeqCst),
+                fields: serde_json::from_value(json!({"lineage":"lineage","first_ordinal":0,"cut":null,"acked":null,
+                    "view":null,"limits":{},"ceiling":null,"cache_ttl":null,"step_budget_ms":300000})).unwrap(),
+            })
         }
         async fn batch(&self, _: &str, batch: Batch) -> Result<Vec<Assigned>, &'static str> {
             if self
@@ -496,6 +519,7 @@ mod tests {
                 *self.refused.lock().unwrap() = Some(("step".into(), refusal.reason));
             }
             self.committed.store(true, Ordering::SeqCst);
+            self.seq.fetch_add(1, Ordering::SeqCst);
             self.changed.notify_one();
             Ok(assigned)
         }
@@ -507,13 +531,25 @@ mod tests {
         ) -> Result<(), &'static str> {
             *self.refused.lock().unwrap() = Some((mid.to_owned(), reason.to_owned()));
             self.committed.store(true, Ordering::SeqCst);
+            self.seq.fetch_add(1, Ordering::SeqCst);
             self.changed.notify_one();
             Ok(())
         }
-        async fn watch(&self, _: &str, _: u64) -> Result<Value, &'static str> {
-            self.changed.notified().await;
-            assert!(self.committed.load(Ordering::SeqCst));
-            Ok(json!({"seq":1,"limits":{"final_step":true}}))
+        async fn watch(&self, _: &str, after_seq: u64) -> Result<WatchState, &'static str> {
+            loop {
+                let changed = self.changed.notified();
+                let seq = self.seq.load(Ordering::SeqCst);
+                if seq > after_seq {
+                    assert!(self.committed.load(Ordering::SeqCst));
+                    return Ok(WatchState {
+                        seq,
+                        render_tags: self.render_tags.load(Ordering::SeqCst),
+                        fields: serde_json::from_value(json!({"limits":{"final_step":true}}))
+                            .unwrap(),
+                    });
+                }
+                changed.await;
+            }
         }
     }
     fn fixture() -> (Arc<Transport>, Arc<Fake>) {
@@ -661,6 +697,26 @@ mod tests {
         assert_eq!(output.len(), 200 * 1024 * 1024);
         assert!(output.bytes().all(|b| b == b'x'));
         assert_eq!(rows.len(), 1);
+    }
+    #[tokio::test]
+    async fn open_and_watch_carry_the_committed_render_tags_setting() {
+        let (transport, fake) = fixture();
+        let opened = transport.request("s", OPEN, json!({})).await.unwrap();
+        assert_eq!(opened["render_tags"], false);
+        assert_eq!(opened["lineage"], "lineage");
+        for (after, render_tags) in [(0, true), (1, false)] {
+            fake.render_tags.store(render_tags, Ordering::SeqCst);
+            transport
+                .request("s", BATCH, batch(json!([])))
+                .await
+                .unwrap();
+            let pushed = transport
+                .request("s", WATCH, json!({"after_seq":after}))
+                .await
+                .unwrap();
+            assert_eq!(pushed["seq"], after + 1);
+            assert_eq!(pushed["render_tags"], render_tags);
+        }
     }
     #[tokio::test(start_paused = true)]
     async fn watch_waits_for_a_durable_commit_and_times_out_at_25_seconds() {

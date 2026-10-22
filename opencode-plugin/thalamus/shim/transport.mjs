@@ -89,6 +89,7 @@ export function connect(settings, sessionID, { push = () => {}, acknowledge = ()
   let seq = 0;
   let retry;
   let resumeRetry;
+  let watchRetryDelay = 100;
   const lifetime = new AbortController();
   const envelope = () => ({ protocol_version: 4, request_id: randomUUID(), session_id: sessionID });
   async function post(route, fields, encoded) {
@@ -100,6 +101,11 @@ export function connect(settings, sessionID, { push = () => {}, acknowledge = ()
       performance.now() + 30_000, undefined, { signal: lifetime.signal });
   }
   const queue = createQueue({ client: {
+    async probe() {
+      const state = await post("open", { session_id: sessionID });
+      if (state.accepted !== false) push(state);
+      return state;
+    },
     batch: (request, encoded) => post("batch", request, encoded),
     chunk: (request) => post("chunk", request),
   }, push, acknowledge, cost });
@@ -117,6 +123,8 @@ export function connect(settings, sessionID, { push = () => {}, acknowledge = ()
           if (reply.accepted === false) throw failure(reply.reason ?? "invalid_reply");
           if (!Number.isSafeInteger(reply.seq) || reply.seq < seq) throw failure("invalid_reply");
           seq = reply.seq;
+          watchRetryDelay = 100;
+          queue.available();
           push(reply);
           if (reply.reopen) {
             opening = null;
@@ -125,7 +133,9 @@ export function connect(settings, sessionID, { push = () => {}, acknowledge = ()
         } catch (error) {
           if (closed) break;
           push({ error: error.code ?? "unreachable" });
-          await new Promise((resolve) => { resumeRetry = resolve; retry = setTimeout(resolve, 100); });
+          const delay = watchRetryDelay;
+          watchRetryDelay = Math.min(watchRetryDelay * 2, 5000);
+          await new Promise((resolve) => { resumeRetry = resolve; retry = setTimeout(resolve, delay); });
           resumeRetry = null;
         }
       }
@@ -136,6 +146,7 @@ export function connect(settings, sessionID, { push = () => {}, acknowledge = ()
     if (!opening) opening = post("open", { session_id: sessionID }).then((state) => {
       if (state.accepted === false) throw failure(state.reason ?? "invalid_reply");
       queue.configure(state);
+      watchRetryDelay = 100;
       push(state);
       void watch();
       return state;

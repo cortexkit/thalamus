@@ -24,6 +24,8 @@ export function createQueue({ client, acknowledge = () => {}, push = () => {}, c
   let closed = false;
   let refusal;
   let retry;
+  let retryDelay = retryMs;
+  let needsProbe = false;
   let queuedBytes = 0;
   let queuedMessages = 0;
   let peakBytes = 0;
@@ -35,9 +37,16 @@ export function createQueue({ client, acknowledge = () => {}, push = () => {}, c
     return Buffer.from(JSON.stringify(message));
   };
   const kick = () => {
-    if (scheduled || running || closed || refusal || !lineage) return;
+    if (scheduled || running || retry || closed || refusal || !lineage) return;
     scheduled = true;
     schedule(() => { scheduled = false; void drain(); });
+  };
+  const available = () => {
+    needsProbe = false;
+    retryDelay = retryMs;
+    clearTimeout(retry);
+    retry = null;
+    kick();
   };
   const replayNow = () => {
     if (!replay) throw Object.assign(new Error("replay_required"), { code: "replay_required" });
@@ -61,6 +70,13 @@ export function createQueue({ client, acknowledge = () => {}, push = () => {}, c
     if (running || closed || refusal) return;
     running = true;
     try {
+      // Replaying can encode a full queue. Probe with a small request first so
+      // a module outage costs retry requests, not repeated message serialization.
+      if (needsProbe) {
+        const reply = await client.probe();
+        if (reply.accepted === false) throw new Error(reply.reason ?? "unreachable");
+        available();
+      }
       let pending = overflow ? replayNow() : latest;
       latest = null;
       while (!closed && pending) {
@@ -144,6 +160,7 @@ export function createQueue({ client, acknowledge = () => {}, push = () => {}, c
                 reply.assigned.some((assigned, index) => assigned.mid !== messages[index].mid))) {
               throw new Error("invalid_ack");
             }
+            available();
             if (messages.length) cursor = reply.assigned.at(-1);
             if (report === resync) report = null;
             if (stepRefusal === sentRefusal) stepRefusal = null;
@@ -163,8 +180,11 @@ export function createQueue({ client, acknowledge = () => {}, push = () => {}, c
     } catch (error) {
       if (!closed) {
         overflow = true;
+        needsProbe = true;
         push({ error: error.code ?? "unreachable" });
-        retry = setTimeout(() => { retry = null; kick(); }, retryMs);
+        const delay = retryDelay;
+        retryDelay = Math.min(retryDelay * 2, 5000);
+        retry = setTimeout(() => { retry = null; kick(); }, delay);
       }
     } finally {
       queuedBytes = 0;
@@ -181,8 +201,9 @@ export function createQueue({ client, acknowledge = () => {}, push = () => {}, c
       cursor = state.acked ? { mid: state.acked.mid, ordinal: state.acked.ordinal } : null;
       bounds = { ...bounds, ...state.bounds };
       refusal = state.reason === "message_too_large" ? state.reason : null;
-      kick();
+      available();
     },
+    available,
     enqueue(batch) {
       if (closed) return;
       // Replacing an unmeasured batch is an overflow too: measuring here would

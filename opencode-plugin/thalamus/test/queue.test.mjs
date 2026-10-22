@@ -17,7 +17,7 @@ function fixture({ beforeBatch = async () => {}, chunk = async () => ({ accepted
   const acks = [];
   const pushes = [];
   const queue = createQueue({ cost, retryMs: 1, push: (state) => pushes.push(state), acknowledge: (ack) => acks.push(ack),
-    client: { chunk, async batch(batch, encoded) {
+    client: { chunk, async probe() { return { accepted: true }; }, async batch(batch, encoded) {
       calls.push(batch);
       const assigned = batch.messages.map((entry) => {
         if (!rows.has(entry.mid)) rows.set(entry.mid, rows.size);
@@ -188,6 +188,7 @@ test("batch_wire_bytes_reuse_the_message_serialization_and_carry_local_refusals"
 test("connect_opens_once_watches_by_get_and_never_acks_an_unaccepted_batch", async () => {
   const requests = [];
   const pushed = deferred();
+  const states = [];
   const acked = deferred();
   const server = createServer(async (request, response) => {
     const url = new URL(request.url, "http://localhost");
@@ -198,25 +199,27 @@ test("connect_opens_once_watches_by_get_and_never_acks_an_unaccepted_batch", asy
     requests.push({ path: url.pathname, method: request.method, value });
     assert.equal(request.headers.authorization, "Bearer secret");
     const reply = { protocol_version: 4, request_id: value.request_id };
-    if (url.pathname.endsWith("open")) Object.assign(reply, { lineage: "l", acked: null });
+    if (url.pathname.endsWith("open")) Object.assign(reply, { lineage: "l", acked: null, render_tags: false });
     else if (url.pathname.endsWith("watch")) {
-      if (+value.after_seq > 0) return;
-      Object.assign(reply, { seq: 1, limits: { final_step: true } });
+      if (+value.after_seq >= 2) return;
+      const seq = +value.after_seq + 1;
+      Object.assign(reply, { seq, render_tags: seq === 1, limits: { final_step: true } });
     } else Object.assign(reply, { accepted: true, assigned: value.messages.map((m, i) => ({ mid: m.mid, ordinal: i })) });
     response.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(reply));
   });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   const connection = connect({ origin: `http://127.0.0.1:${server.address().port}`, token: "secret" }, "session/a", {
-    push: (state) => { if (state.seq === 1) pushed.resolve(state); },
+    push: (state) => { states.push(state); if (state.seq === 2) pushed.resolve(state); },
     acknowledge: (state) => acked.resolve(state),
   });
   try {
-    await connection.open();
+    assert.equal((await connection.open()).render_tags, false);
     await connection.open();
     connection.enqueue({ lineage: "l", messages: [message("m")], steps: [{ included_through_mid: "m" }] });
     await acked.promise;
     assert.equal((await pushed.promise).limits.final_step, true);
+    assert.deepEqual(states.map((state) => state.render_tags), [false, true, false]);
     assert.equal(requests.filter((r) => r.path.endsWith("open")).length, 1);
     const watch = requests.find((r) => r.path.endsWith("watch"));
     assert.equal(watch.method, "GET");
@@ -258,4 +261,100 @@ test("a_reopen_fences_an_old_in_flight_ack_from_the_new_lineage", async () => {
   assert.equal(calls[1].lineage, "new-lineage");
   assert.deepEqual(calls[1].base, { mid: "new-cut", ordinal: 10 });
   queue.close();
+});
+
+test("unreachable_drain_backs_off_without_serializing_replay", async (context) => {
+  context.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 0 });
+  const attempts = [];
+  const cost = { serialized: 0, add(name) { this[name]++; } };
+  let forcedDown = false;
+  let replays = 0;
+  const down = () => forcedDown || Date.now() < 10_000;
+  const queue = createQueue({ cost, client: {
+    async probe() {
+      attempts.push({ at: Date.now(), kind: "probe" });
+      if (down()) throw new Error("connection refused");
+      return { accepted: true };
+    },
+    async chunk() { return { accepted: true }; },
+    async batch(batch) {
+      attempts.push({ at: Date.now(), kind: "batch" });
+      if (down()) throw new Error("connection refused");
+      return { accepted: true, assigned: batch.messages.map((m, ordinal) => ({ mid: m.mid, ordinal })) };
+    },
+  } });
+  const messages = [message("a", "x".repeat(8 * 1024 * 1024)), message("b")];
+  const replay = (cursor) => { replays++; return replayOf(messages)(cursor); };
+  try {
+    queue.configure({ lineage: "l" });
+    // A step confirmation discovers the outage without encoding any message.
+    queue.enqueue({ messages: [], steps: [{ included_through_mid: null }], replay });
+    await immediate();
+    for (let i = 0; i < 100; i++) {
+      queue.enqueue({ messages, replay });
+      context.mock.timers.tick(100);
+      await immediate();
+    }
+    assert.ok(attempts.length <= 10, `attempts during 10 s outage: ${attempts.length}`);
+    assert.equal(cost.serialized, 0);
+    assert.equal(replays, 0, "the suffix must not be read before a successful cheap probe");
+    context.mock.timers.tick(1300);
+    await immediate();
+    await queue.idle();
+    assert.equal(cost.serialized, messages.length);
+    assert.equal(replays, 1);
+    assert.equal(attempts.find((a) => a.at >= 10_000).kind, "probe");
+    forcedDown = true;
+    queue.enqueue({ messages: [], replay: () => ({ messages: [] }) });
+    await immediate();
+    const count = attempts.length;
+    context.mock.timers.tick(99);
+    await immediate();
+    assert.equal(attempts.length, count);
+    context.mock.timers.tick(1);
+    await immediate();
+    assert.equal(attempts.length, count + 1, "a successful drain resets the retry delay to 100 ms");
+  } finally { queue.close(); }
+});
+
+test("unreachable_watch_uses_exponential_backoff_and_resets_on_success", async (context) => {
+  context.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 0 });
+  const attempts = [];
+  let recovered = false;
+  const pushed = [];
+  context.mock.method(globalThis, "fetch", async (address, options) => {
+    const url = new URL(address);
+    const request = url.pathname.endsWith("open") ? JSON.parse(options.body) : Object.fromEntries(url.searchParams);
+    const reply = { protocol_version: 4, request_id: request.request_id };
+    if (url.pathname.endsWith("open")) Object.assign(reply, { lineage: "l", acked: null, render_tags: false });
+    else {
+      attempts.push(Date.now());
+      if (Date.now() < 10_000 || recovered) throw new Error("connection refused");
+      recovered = true;
+      Object.assign(reply, { seq: 1, render_tags: true });
+    }
+    return new Response(JSON.stringify(reply), { status: 200 });
+  });
+  const connection = connect({ origin: "http://module.invalid", token: "secret" }, "s", {
+    push: (state) => pushed.push(state),
+  });
+  try {
+    await connection.open();
+    await immediate();
+    for (let i = 0; i < 100; i++) {
+      context.mock.timers.tick(100);
+      await immediate();
+    }
+    assert.ok(attempts.length <= 10, `watch attempts during 10 s outage: ${attempts.length}`);
+    context.mock.timers.tick(1300);
+    await immediate();
+    assert.equal(pushed.find((state) => state.seq === 1).render_tags, true);
+    const count = attempts.length;
+    context.mock.timers.tick(99);
+    await immediate();
+    assert.equal(attempts.length, count);
+    context.mock.timers.tick(1);
+    await immediate();
+    assert.equal(attempts.length, count + 1, "a successful watch resets the retry delay to 100 ms");
+  } finally { connection.close(); }
 });
