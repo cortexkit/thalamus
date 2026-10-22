@@ -597,7 +597,8 @@ impl Runner {
     }
 
     /// Reconcile host history and commit any replacement with its durable transition.
-    /// Answers the host state the observation found, or `Unknown` when it did not ask.
+    /// Answers the host state the observation found, or `Unknown` when it has no usable
+    /// one: it did not ask the host, or the host's state could not be read.
     async fn observe_inner(
         &self,
         session_ref: &str,

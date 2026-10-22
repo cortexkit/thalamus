@@ -1683,12 +1683,11 @@ fn an_over_frame_message_is_refused_inline_and_served_described() {
     assert_eq!(block["input"]["name"], "write");
 }
 
-/// The published descriptors vector resolves `§1§` to an image in a user message, which
-/// the tag contract does not count: such an image never carries a number, so that tag
-/// is unknown here. The descriptors answer is checked on the counted image case
-/// instead, a tool result holding only the vector's image: it resolves to the result
-/// as a descriptors read describes it, the image a nested `media_ref` with the
-/// vector's digest.
+/// The published descriptors vector's `§1§` request names a top-level image in a user
+/// message, but the tag contract does not number user images, so resolving it answers
+/// `unknown_tag`. The test then places the same image in a tool result, which counts,
+/// and checks the descriptors answer: the result as a descriptors read describes it,
+/// the image a nested `media_ref` with the vector's digest.
 #[test]
 fn descriptors_resolve_answers_a_counted_image_with_the_published_reference() {
     let file: Value = serde_json::from_str(
