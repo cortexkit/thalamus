@@ -860,7 +860,7 @@ fn authored(from: u64, to: u64, bytes: &str) -> Result<Vec<Value>, &'static str>
         {
             if part.is_object() {
                 if part["id"].as_str().is_none_or(str::is_empty) {
-                    part["id"] = json!(format!("prt_{}_{at}", &id[4..]));
+                    part["id"] = json!(format!("prt_{}_{at}", id.get(4..).unwrap_or(&id)));
                 }
                 part["messageID"] = json!(id);
             }

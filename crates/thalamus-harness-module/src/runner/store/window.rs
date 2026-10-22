@@ -669,7 +669,7 @@ mod tests {
             edits: vec![Edit::ReplaceRange {
                 from: first,
                 to: first + 1,
-                bytes: json!([{"info":{"id":"different","role":"assistant"},"parts":[]}])
+                bytes: json!([{"info":{"id":"x","role":"assistant"},"parts":[{"type":"text","text":"replacement"}]}])
                     .to_string(),
             }]
             .into(),
