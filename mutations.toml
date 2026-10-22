@@ -1,5 +1,82 @@
 # Each control injects an independent regression; never apply these edits to production.
 
+# App display mapping, pacing and byte-verbatim phone samples.
+[[control]]
+id = "app-display-unknown-event-resets"
+guards = "An event type the reader doesn't know, on either lane, discards pending text and reopens display with a gap."
+file = "crates/thalamus-app-reader/src/display_events.rs"
+old = "return Some(DisplayInput::Reset);"
+new = "return None; // NON-VACUITY BREAK: ignore unfamiliar event types"
+test_file = "crates/thalamus-app-reader/src/display_events.rs"
+runner = "cargo"
+package = "thalamus-app-reader"
+target = "--lib"
+select = "expected"
+expect_red = ["display_events::tests::an_unknown_display_event_type_resets_the_display", "display_events::tests::an_unknown_control_event_type_also_resets_the_display"]
+timeout_s = 120
+build_timeout_s = 600
+
+[[control]]
+id = "app-display-keys-on-mid"
+guards = "Two runner mids with empty provider ids remain separate live display chunks."
+file = "crates/thalamus-app-reader/src/display_events.rs"
+old = 'let mid = event.get("mid").and_then(Value::as_str)?;'
+new = 'let mid = event.get("message_id").and_then(Value::as_str)?; // NON-VACUITY BREAK: key on the provider id'
+test_file = "crates/thalamus-app-reader/src/display_events.rs"
+runner = "cargo"
+package = "thalamus-app-reader"
+target = "--lib"
+select = "expected"
+expect_red = ["display_events::tests::display_deltas_are_keyed_by_mid_even_when_the_provider_message_id_is_empty"]
+timeout_s = 120
+build_timeout_s = 600
+
+[[control]]
+id = "app-display-empty-mid-delivered"
+guards = "Even an empty runner mid is delivered instead of silently losing live text."
+file = "crates/thalamus-app-reader/src/display_events.rs"
+old = 'let mid = event.get("mid").and_then(Value::as_str)?;'
+new = 'let mid = event.get("mid").and_then(Value::as_str).filter(|mid| !mid.is_empty())?; // NON-VACUITY BREAK: drop empty mids'
+test_file = "crates/thalamus-app-reader/src/display_events.rs"
+runner = "cargo"
+package = "thalamus-app-reader"
+target = "--lib"
+select = "expected"
+expect_red = ["display_events::tests::a_display_delta_with_an_empty_mid_is_still_delivered"]
+timeout_s = 120
+build_timeout_s = 600
+
+[[control]]
+id = "app-display-watch-paced"
+guards = "A display watch emits at most one notice per 300 ms window, including split notices."
+file = "crates/thalamus-app-reader/src/display_watch.rs"
+old = "pub const DISPLAY_WINDOW: Duration = Duration::from_millis(300);"
+new = "pub const DISPLAY_WINDOW: Duration = Duration::ZERO; // NON-VACUITY BREAK: remove display pacing"
+test_file = "crates/thalamus-app-reader/src/display_watch.rs"
+runner = "cargo"
+package = "thalamus-app-reader"
+target = "--lib"
+select = "expected"
+expect_red = ["display_watch::tests::display_watch_waits_for_a_projection_then_paces_frames_and_marks_oversize"]
+timeout_s = 120
+build_timeout_s = 600
+
+[[control]]
+id = "app-display-vector-checksum"
+guards = "A copied phone display sample cannot change without failing its pinned checksum."
+edits = [
+  { file = "crates/thalamus-app-reader/test-vectors/phone-watch-v1/session.display_watch/baseline.json", old = "Hello", new = "Jello" },
+  { file = "crates/thalamus-app-reader/src/display_watch.rs", old = "pub const NOTICE_BOUND: usize = 196_608;", new = "pub const NOTICE_BOUND: usize = 196_608; // NON-VACUITY BREAK: alter one display vector byte" },
+]
+test_file = "crates/thalamus-app-reader/src/display_watch.rs"
+runner = "cargo"
+package = "thalamus-app-reader"
+target = "--lib"
+select = "expected"
+expect_red = ["display_watch::tests::the_phone_watch_vectors_are_complete_and_their_checksums_verify"]
+timeout_s = 120
+build_timeout_s = 600
+
 [[control]]
 id = "cc-async-held-notice-filter-keeps-post-hold-sequences"
 guards = "The stale-delivery filter may discard only notices recorded before hold; a later sequence must fail the escape check even at the initial ordinal."
@@ -15493,3 +15570,426 @@ command = ["sh", "-c", "cd probes/opencode-scaling && exec python3 -m unittest \
 test_count_pattern = "Ran {count} test"
 expect_red = ["test_rig.OwnerWatch.test_the_server_group_dies_with_its_owner"]
 expect_message = "the launcher outlived its owner"
+
+# App transcript claims, page requests, activity-token handling, and session signals.
+
+[[control]]
+id = "app-reader-claim-nonempty-anchors"
+guards = "Each claim anchor is a nonempty opaque string."
+file = "crates/thalamus-app-reader/src/claim.rs"
+old = '.filter(|value| !value.is_empty())'
+new = '.filter(|_| true /* NON-VACUITY BREAK */)'
+test_file = "crates/thalamus-app-reader/src/claim.rs"
+runner = "cargo"
+package = "thalamus-app-reader"
+target = "--lib"
+select = "expected"
+expect_red = ["claim::tests::claim_requires_an_object_and_three_nonempty_string_anchors"]
+[control.scope]
+after = "fn required_claim_string("
+before = "pub fn diagnostics("
+
+[[control]]
+id = "app-reader-claim-activity-conflict"
+guards = "Claims and activity tokens never share a request."
+file = "crates/thalamus-app-reader/src/claim.rs"
+old = 'if params.get("activityToken").is_some() {'
+new = 'if false { // NON-VACUITY BREAK'
+test_file = "crates/thalamus-app-reader/src/claim.rs"
+runner = "cargo"
+package = "thalamus-app-reader"
+target = "--lib"
+select = "expected"
+expect_red = ["claim::tests::mutation_proof_claim_activity_token_exclusivity_refusal"]
+
+[[control]]
+id = "app-reader-claim-ordinal-conflict"
+guards = "Claims address newest material, never ordinal history."
+file = "crates/thalamus-app-reader/src/claim.rs"
+old = 'params.get("beforeOrdinal").is_some() || params.get("beforeCursor").is_some()'
+new = 'params.get("beforeCursor").is_some() /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-app-reader/src/claim.rs"
+runner = "cargo"
+package = "thalamus-app-reader"
+target = "--lib"
+select = "expected"
+expect_red = ["claim::tests::mutation_proof_claim_before_ordinal_refusal"]
+
+[[control]]
+id = "app-reader-claim-cursor-conflict"
+guards = "Unnumbered history uses opaque cursors, not ordinal claims."
+file = "crates/thalamus-app-reader/src/claim.rs"
+old = 'params.get("beforeOrdinal").is_some() || params.get("beforeCursor").is_some()'
+new = 'params.get("beforeOrdinal").is_some() /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-app-reader/src/claim.rs"
+runner = "cargo"
+package = "thalamus-app-reader"
+target = "--lib"
+select = "expected"
+expect_red = ["claim::tests::claims_cannot_page_unnumbered_history"]
+
+[[control]]
+id = "app-reader-claim-native-lineage"
+guards = "Only an equal native lineage matches; missing or unequal lineage expires."
+file = "crates/thalamus-app-reader/src/claim.rs"
+old = 'current_lineage_id == Some(held_lineage_id)'
+new = 'current_lineage_id != Some(held_lineage_id) /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-app-reader/src/claim.rs"
+runner = "cargo"
+package = "thalamus-app-reader"
+target = "--lib"
+select = "expected"
+expect_red = ["claim::tests::mutation_proof_runner_lineage_discrimination_equal_absent_unequal_never_diverges"]
+
+[[control]]
+id = "app-reader-claim-harness-refusal"
+guards = "A harness refusal names the requested and resolved harnesses."
+file = "crates/thalamus-app-reader/src/claim.rs"
+old = "request asserted harness '{requested}' but session '{session_id}' resolves to '{actual}'"
+new = "request asserted harness '{actual}' but session '{session_id}' resolves to '{requested}' NON-VACUITY BREAK"
+test_file = "crates/thalamus-app-reader/src/claim.rs"
+runner = "cargo"
+package = "thalamus-app-reader"
+target = "--lib"
+select = "expected"
+expect_red = ["claim::tests::mutation_proof_harness_mismatch_message_names_both_values"]
+
+[[control]]
+id = "app-reader-claim-numbered-snapshot"
+guards = "Claim snapshots refuse unnumbered rows instead of inventing ordinals."
+file = "crates/thalamus-app-reader/src/claim.rs"
+old = '.and_then(Value::as_i64)'
+new = '.and_then(Value::as_i64).or(Some(0)) /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-app-reader/src/claim.rs"
+runner = "cargo"
+package = "thalamus-app-reader"
+target = "--lib"
+select = "expected"
+expect_red = ["claim::tests::snapshots_require_durable_ids_numbered_rows_and_renderable_content"]
+[control.scope]
+after = "pub fn from_page("
+before = "pub fn lineage_id("
+
+[[control]]
+id = "app-reader-claim-ordinal-not-content"
+guards = "Ordinal renumbering does not masquerade as a content rewrite."
+file = "crates/thalamus-app-reader/src/claim.rs"
+old = '.remove("ordinal")'
+new = '.remove("NON-VACUITY BREAK")'
+test_file = "crates/thalamus-app-reader/src/claim.rs"
+runner = "cargo"
+package = "thalamus-app-reader"
+target = "--lib"
+select = "expected"
+expect_red = ["claim::tests::claim_comparison_ignores_ordinals_but_returns_turns_in_ordinal_order"]
+
+[[control]]
+id = "app-reader-claim-scan-content"
+guards = "An edit inside held material diverges at its first affected row."
+file = "crates/thalamus-app-reader/src/claim.rs"
+old = 'old.message_id != new.message_id || old.body != new.body'
+new = 'old.message_id != new.message_id /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-app-reader/src/claim.rs"
+runner = "cargo"
+package = "thalamus-app-reader"
+target = "--lib"
+select = "expected"
+expect_red = ["claim::tests::mutation_proof_matched_vs_diverged_classifier_boundary"]
+
+[[control]]
+id = "app-reader-claim-scan-lineage"
+guards = "A changed scan lineage expires the claim rather than reporting divergence."
+file = "crates/thalamus-app-reader/src/claim.rs"
+old = 'held.lineage_id != current.lineage_id || !current.contains(&claim.since_message_id)'
+new = '!current.contains(&claim.since_message_id) /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-app-reader/src/claim.rs"
+runner = "cargo"
+package = "thalamus-app-reader"
+target = "--lib"
+select = "expected"
+expect_red = ["claim::tests::mutation_proof_cursor_expired_on_lineage_change"]
+
+[[control]]
+id = "app-reader-claim-missing-baseline"
+guards = "Without a held baseline the server expires instead of vouching."
+file = "crates/thalamus-app-reader/src/claim.rs"
+old = '''let Some(held) = held else {
+        return ClaimEvaluation::CursorExpired {
+            resync: current.page_with_rows(&current.rows),
+        };
+    };'''
+new = '''let held = held.unwrap_or(current); // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-app-reader/src/claim.rs"
+runner = "cargo"
+package = "thalamus-app-reader"
+target = "--lib"
+select = "expected"
+expect_red = ["claim::tests::missing_baselines_or_since_anchors_expire_instead_of_vouching"]
+
+[[control]]
+id = "app-reader-claim-window-vouch"
+guards = "The server vouches only from the oldest retained row it actually compared."
+file = "crates/thalamus-app-reader/src/claim.rs"
+old = 'let vouched_from_message_id = current.rows[current_start].message_id.clone();'
+new = 'let vouched_from_message_id = claim.held_floor_message_id.clone(); // NON-VACUITY BREAK'
+test_file = "crates/thalamus-app-reader/src/claim.rs"
+runner = "cargo"
+package = "thalamus-app-reader"
+target = "--lib"
+select = "expected"
+expect_red = ["claim::tests::below_window_floor_is_matched_with_a_bounded_vouch"]
+
+[[control]]
+id = "app-reader-claim-matched-vouch"
+guards = "Every matched envelope carries the phone decoder's required vouch field."
+file = "crates/thalamus-app-reader/src/claim.rs"
+old = '"vouchedFromMessageId": vouched_from_message_id,'
+new = '"NON-VACUITY BREAK": vouched_from_message_id,'
+test_file = "crates/thalamus-app-reader/src/claim.rs"
+runner = "cargo"
+package = "thalamus-app-reader"
+target = "--lib"
+select = "expected"
+expect_red = ["claim::tests::every_matched_claim_reply_carries_the_vouched_from_message_id"]
+[control.scope]
+after = "pub fn claim_reply("
+before = "fn remove_module_decorations_from_resync("
+
+[[control]]
+id = "app-reader-claim-diverged-vouch"
+guards = "Only a below-window divergence carries a bounded vouch."
+file = "crates/thalamus-app-reader/src/claim.rs"
+old = '''let below_window_vouch = current_floor
+        .is_none()'''
+new = '''let below_window_vouch = current_floor
+        .is_some() /* NON-VACUITY BREAK */'''
+test_file = "crates/thalamus-app-reader/src/claim.rs"
+runner = "cargo"
+package = "thalamus-app-reader"
+target = "--lib"
+select = "expected"
+expect_red = ["claim::tests::diverged_claim_reply_vouches_only_below_the_window"]
+
+[[control]]
+id = "app-reader-claim-trim-cursor"
+guards = "A trimmed newest page points below its retained rows, without skipping history."
+file = "crates/thalamus-app-reader/src/claim.rs"
+old = 'OlderPageCursor::BelowOldestRetained => rows[0].ordinal,'
+new = 'OlderPageCursor::BelowOldestRetained => self.rows[0].ordinal, // NON-VACUITY BREAK'
+test_file = "crates/thalamus-app-reader/src/claim.rs"
+runner = "cargo"
+package = "thalamus-app-reader"
+target = "--lib"
+select = "expected"
+expect_red = ["claim::tests::trimmed_newest_page_keeps_newest_rows_and_points_below_them_for_opencode_and_pi"]
+
+[[control]]
+id = "app-reader-claim-trim-cursor-exclusivity"
+guards = "Trimming a page must not leave both history cursor kinds or a false reachedStart."
+file = "crates/thalamus-app-reader/src/claim.rs"
+old = 'object.remove("nextBeforeCursor");'
+new = 'object.remove("NON-VACUITY BREAK");'
+test_file = "crates/thalamus-app-reader/src/claim.rs"
+runner = "cargo"
+package = "thalamus-app-reader"
+target = "--lib"
+select = "expected"
+expect_red = ["claim::tests::trimming_a_boundary_page_replaces_the_cursor_and_reached_start_marker"]
+
+[[control]]
+id = "app-reader-claim-held-floor"
+guards = "A trimmed baseline may serve only claims whose held floor it retains."
+file = "crates/thalamus-app-reader/src/claim.rs"
+old = '&& snapshot.contains(&claim.held_floor_message_id)'
+new = '&& true /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-app-reader/src/claim.rs"
+runner = "cargo"
+package = "thalamus-app-reader"
+target = "--lib"
+select = "expected"
+expect_red = ["claim::tests::held_snapshot_prefers_one_holding_the_floor_and_otherwise_only_untrimmed_pages"]
+
+[[control]]
+id = "app-reader-claim-retains-full-baseline"
+guards = "An equal trimmed snapshot must not suppress recording a full baseline."
+file = "crates/thalamus-app-reader/src/claim.rs"
+old = '&& (!existing.trimmed || snapshot.trimmed)'
+new = '&& true /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-app-reader/src/claim.rs"
+runner = "cargo"
+package = "thalamus-app-reader"
+target = "--lib"
+select = "expected"
+expect_red = ["claim::tests::recording_an_untrimmed_page_equal_to_a_retained_trimmed_one_keeps_both"]
+
+[[control]]
+id = "app-reader-claim-retention-bound"
+guards = "Evicted claim versions expire rather than growing session memory without bound."
+file = "crates/thalamus-app-reader/src/claim.rs"
+old = 'while snapshots.len() > MAX_SNAPSHOTS_PER_SESSION {'
+new = 'while snapshots.len() > MAX_SNAPSHOTS_PER_SESSION + 1 { // NON-VACUITY BREAK'
+test_file = "crates/thalamus-app-reader/src/claim.rs"
+runner = "cargo"
+package = "thalamus-app-reader"
+target = "--lib"
+select = "expected"
+expect_red = ["claim::tests::snapshot_retention_is_bounded_and_session_removal_is_local"]
+
+[[control]]
+id = "app-reader-claim-vector-checksum"
+guards = "The phone's copied served-reply captures must retain their pinned bytes."
+file = "crates/thalamus-app-reader/test-vectors/transcript-claim-v1.1/opencode-matched.json"
+old = '"invalidation":"none"'
+new = '"invalidation":"None"' # NON-VACUITY BREAK: change exactly one copied byte.
+test_file = "crates/thalamus-app-reader/src/claim.rs"
+runner = "cargo"
+package = "thalamus-app-reader"
+target = "--lib"
+select = "expected"
+expect_red = ["claim::tests::every_matched_transcript_claim_vector_carries_vouched_from_message_id"]
+
+[[control]]
+id = "app-reader-page-claim-limit"
+guards = "A claim requires a nonzero usable newest page."
+file = "crates/thalamus-app-reader/src/page.rs"
+old = 'if claim.is_some() && limit == 0 {'
+new = 'if false { // NON-VACUITY BREAK'
+test_file = "crates/thalamus-app-reader/src/page.rs"
+runner = "cargo"
+package = "thalamus-app-reader"
+target = "--lib"
+select = "expected"
+expect_red = ["page::tests::claims_refuse_zero_limits_and_exact_or_history_reads"]
+
+[[control]]
+id = "app-reader-page-cursor-exclusivity"
+guards = "A history request carries either an ordinal or an opaque cursor, never both."
+file = "crates/thalamus-app-reader/src/page.rs"
+old = 'if requested_before_ordinal.is_some() && before_cursor.is_some() {'
+new = 'if false { // NON-VACUITY BREAK'
+test_file = "crates/thalamus-app-reader/src/page.rs"
+runner = "cargo"
+package = "thalamus-app-reader"
+target = "--lib"
+select = "expected"
+expect_red = ["page::tests::page_history_cursors_are_opaque_and_exclusive"]
+
+[[control]]
+id = "app-reader-page-size-bound"
+guards = "An oversized serialized reply is refused before transport truncates it."
+file = "crates/thalamus-app-reader/src/page.rs"
+old = 'if bytes > MAX_REPLY_BODY_BYTES {'
+new = 'if false { // NON-VACUITY BREAK'
+test_file = "crates/thalamus-app-reader/src/page.rs"
+runner = "cargo"
+package = "thalamus-app-reader"
+target = "--lib"
+select = "expected"
+expect_red = ["page::tests::reply_size_guard_checks_the_exact_transport_boundary"]
+
+[[control]]
+id = "app-reader-activity-boot-nonce"
+guards = "A first token from a different boot must not equal a persisted token."
+file = "crates/thalamus-app-reader/src/activity.rs"
+old = 'format!("activity-{nonce:08x}-{sequence}")'
+new = '{ let _ = nonce; format!("activity-{sequence}") } // NON-VACUITY BREAK'
+test_file = "crates/thalamus-app-reader/src/activity.rs"
+runner = "cargo"
+package = "thalamus-app-reader"
+target = "--lib"
+select = "expected"
+expect_red = ["activity::tests::activity_tokens_from_different_boots_never_collide"]
+
+[[control]]
+id = "app-reader-activity-stable-fence"
+guards = "An event during a provider read requires one retry before publishing its token."
+file = "crates/thalamus-app-reader/src/activity.rs"
+old = 'if before.watermark.as_deref() != after_watermark {'
+new = 'if false { // NON-VACUITY BREAK'
+test_file = "crates/thalamus-app-reader/src/activity.rs"
+runner = "cargo"
+package = "thalamus-app-reader"
+target = "--lib"
+select = "expected"
+expect_red = ["activity::tests::quiet_sessions_publish_only_a_stable_captured_token_and_retry_once"]
+
+[[control]]
+id = "app-reader-activity-discard"
+guards = "The second unstable read invalidates every previously offered activity token."
+file = "crates/thalamus-app-reader/src/activity.rs"
+old = 'self.invalidate_transcript_activity_token(session_id);'
+new = 'let _ = session_id; // NON-VACUITY BREAK'
+test_file = "crates/thalamus-app-reader/src/activity.rs"
+runner = "cargo"
+package = "thalamus-app-reader"
+target = "--lib"
+select = "expected"
+expect_red = ["activity::tests::second_instability_omits_token_clears_watermark_and_never_third_reads"]
+
+[[control]]
+id = "app-reader-session-signal"
+guards = "An event wakes the session's watchers rather than silently waiting for a sweep."
+file = "crates/thalamus-app-reader/src/signals.rs"
+old = 'sender.send_modify(|count| *count = count.wrapping_add(1));'
+new = 'let _ = sender; // NON-VACUITY BREAK'
+test_file = "crates/thalamus-app-reader/src/signals.rs"
+runner = "cargo"
+package = "thalamus-app-reader"
+target = "--lib"
+select = "expected"
+expect_red = ["signals::tests::session_signals_wake_only_their_own_session_and_drop_unwatched_ones"]
+
+[[control]]
+id = "app-reader-claim-new-turn-boundary"
+guards = "Matched replies include only turns strictly after the claimed since message."
+file = "crates/thalamus-app-reader/src/claim.rs"
+old = 'current.rows[current_since.saturating_add(1)..]'
+new = 'current.rows[current_since..] /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-app-reader/src/claim.rs"
+runner = "cargo"
+package = "thalamus-app-reader"
+target = "--lib"
+select = "expected"
+expect_red = ["claim::tests::every_matched_claim_reply_carries_the_vouched_from_message_id"]
+
+[[control]]
+id = "app-reader-claim-divergence-resync-boundary"
+guards = "A divergence resync starts at the first affected message, preserving the vouched prefix."
+file = "crates/thalamus-app-reader/src/claim.rs"
+old = 'current.page_with_rows(&current.rows[affected_current_index..])'
+new = 'current.page_with_rows(&current.rows[..]) /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-app-reader/src/claim.rs"
+runner = "cargo"
+package = "thalamus-app-reader"
+target = "--lib"
+select = "expected"
+expect_red = ["claim::tests::mutation_proof_matched_vs_diverged_classifier_boundary"]
+
+[[control]]
+id = "app-reader-claim-native-matched-vouch"
+guards = "Native matched replies vouch from the caller's held floor too."
+file = "crates/thalamus-app-reader/src/claim.rs"
+old = '"vouchedFromMessageId": vouched_from_message_id,'
+new = '"NON-VACUITY BREAK": vouched_from_message_id,'
+test_file = "crates/thalamus-app-reader/src/claim.rs"
+runner = "cargo"
+package = "thalamus-app-reader"
+target = "--lib"
+select = "expected"
+expect_red = ["claim::tests::every_matched_claim_reply_carries_the_vouched_from_message_id"]
+[control.scope]
+after = "pub fn runner_claim_reply("
+before = "pub struct TranscriptPageSnapshot"
+
+[[control]]
+id = "app-reader-activity-unstable-version"
+guards = "An unstable observation cannot advertise a reliable claim version."
+file = "crates/thalamus-app-reader/src/activity.rs"
+old = 'object.remove("version");'
+new = 'object.remove("NON-VACUITY BREAK");'
+test_file = "crates/thalamus-app-reader/src/activity.rs"
+runner = "cargo"
+package = "thalamus-app-reader"
+target = "--lib"
+select = "expected"
+expect_red = ["activity::tests::second_instability_omits_token_clears_watermark_and_never_third_reads"]
