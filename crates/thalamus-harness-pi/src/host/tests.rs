@@ -174,7 +174,7 @@ impl Fixture {
 // causing Linux to reject our exec with ETXTBSY. Waiting for the writer process to exit
 // leaves no writable descriptor for another test's child to inherit.
 // The callback lets the regression pause an unrelated fork at the publication boundary.
-fn write_fixture_executable(path: &Path, script: &str, before_write: impl FnOnce()) {
+pub(crate) fn write_fixture_executable(path: &Path, script: &str, before_write: impl FnOnce()) {
     before_write();
     let status = Command::new("/bin/sh")
         .args([

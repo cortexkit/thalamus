@@ -381,7 +381,7 @@ pub struct PiHost {
     exit: watch::Receiver<Option<HostExit>>,
     stopped: bool,
     stop_requested: Arc<AtomicBool>,
-    ownership: Option<fs::File>,
+    ownership: Option<ManagedOwnership>,
     /// Device and inode of the token pipe's read end, so tests can prove the module kept no
     /// descriptor for it.
     #[cfg(test)]
@@ -499,10 +499,27 @@ pub async fn start(
     start_with_policy(config, session, bridge, None).await
 }
 
+pub(crate) struct ManagedOwnership(fs::File);
+
+impl ManagedOwnership {
+    pub(crate) fn from_locked_file(file: fs::File) -> Self {
+        Self(file)
+    }
+}
+
+impl Drop for ManagedOwnership {
+    fn drop(&mut self) {
+        // A concurrent fork can retain this open-file description until exec, even
+        // with CLOEXEC. Closing our descriptor alone would leave its flock held.
+        // SAFETY: this guard still owns the live descriptor and its exclusive lock.
+        let _ = unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
 pub(crate) struct ManagedLaunch {
     pub generation: u64,
     pub exact_file: Option<PathBuf>,
-    pub ownership: fs::File,
+    pub ownership: ManagedOwnership,
 }
 
 pub(crate) async fn start_managed(
@@ -610,7 +627,7 @@ struct Prepared {
     env: Vec<(&'static str, OsString)>,
     bridge: BridgeLaunch,
     node_binary: Option<PathBuf>,
-    ownership: Option<fs::File>,
+    ownership: Option<ManagedOwnership>,
 }
 
 fn prepare_with_policy(
@@ -1509,4 +1526,4 @@ fn sweep_sync(inventory_dir: &Path) -> Result<SweepReport, HostError> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

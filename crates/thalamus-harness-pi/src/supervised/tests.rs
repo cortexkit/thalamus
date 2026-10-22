@@ -10,6 +10,10 @@ struct Fixture {
 
 impl Fixture {
     fn new(options: Value) -> Self {
+        Self::new_with_before_node_write(options, || {})
+    }
+
+    fn new_with_before_node_write(options: Value, before_node_write: impl FnOnce()) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(temp.path()).unwrap();
         fs::create_dir(root.join("bin")).unwrap();
@@ -23,8 +27,10 @@ impl Fixture {
         .unwrap();
         fs::write(bin.join("state.json"), include_str!("fixtures/state.json")).unwrap();
         fs::write(bin.join("options.json"), options.to_string()).unwrap();
-        fs::write(bin.join("node"), format!("#!/bin/sh\nif [ \"$#\" = 1 ] && [ \"$1\" = --version ]; then exec /usr/bin/python3 '{}' --node-version; fi\nexec /usr/bin/python3 \"$@\"\n", bin.join("pi.py").display())).unwrap();
-        fs::set_permissions(bin.join("node"), fs::Permissions::from_mode(0o700)).unwrap();
+        let node = format!("#!/bin/sh\nif [ \"$#\" = 1 ] && [ \"$1\" = --version ]; then exec /usr/bin/python3 '{}' --node-version; fi\nexec /usr/bin/python3 \"$@\"\n", bin.join("pi.py").display());
+        // Keep writable executable descriptors out of the test runner: another test's
+        // fork can inherit one before exec and make Linux reject this shim with ETXTBSY.
+        host::tests::write_fixture_executable(&bin.join("node"), &node, before_node_write);
         let extension = root.join("extension.mjs");
         fs::write(&extension, "export default () => {};\n").unwrap();
         let config = host::HostConfig {
@@ -262,6 +268,115 @@ async fn binding_precedes_external_actions_and_private_launch_is_isolated() {
         fs::read_to_string(f.root.join("bin/eof")).unwrap(),
         "clean EOF"
     );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn node_fixture_executes_while_an_unrelated_child_waits_to_exec() {
+    use std::process::Command;
+
+    std::thread::scope(|scope| {
+        let mut paused_child = None;
+        let f = Fixture::new_with_before_node_write(json!({}), || {
+            paused_child = Some(pause_unrelated_child_before_exec(scope));
+        });
+        // The shim must be executable before another test's fork reaches exec, even
+        // if that fork overlapped fixture creation and inherited the runner's fds.
+        let status = Command::new(&f.config.node).args(["-c", "pass"]).status();
+        assert!(
+            status.as_ref().is_ok_and(|status| status.success()),
+            "node fixture must execute while an unrelated fork is paused: {status:?}"
+        );
+        drop(paused_child);
+    });
+}
+
+#[cfg(target_os = "linux")]
+fn pause_unrelated_child_before_exec<'scope, 'env>(
+    scope: &'scope std::thread::Scope<'scope, 'env>,
+) -> (
+    std::io::PipeWriter,
+    std::thread::ScopedJoinHandle<'scope, ()>,
+) {
+    use std::{io, os::fd::AsRawFd, os::unix::process::CommandExt, process::Command};
+
+    let (mut ready, notify) = io::pipe().unwrap();
+    let (resume, release) = io::pipe().unwrap();
+    let release_fd = release.as_raw_fd();
+    let child = scope.spawn(move || {
+        let notify_fd = notify.as_raw_fd();
+        let resume_fd = resume.as_raw_fd();
+        let mut command = Command::new("/bin/true");
+        // Only async-signal-safe syscalls run before exec. Closing the release pipe
+        // also lets the child proceed when an assertion unwinds the test.
+        unsafe {
+            command.pre_exec(move || {
+                libc::close(release_fd);
+                if libc::write(notify_fd, b"x".as_ptr().cast(), 1) != 1 {
+                    return Err(io::Error::last_os_error());
+                }
+                let mut byte = 0u8;
+                while libc::read(resume_fd, (&mut byte as *mut u8).cast(), 1) < 0 {
+                    let error = io::Error::last_os_error();
+                    if error.kind() != io::ErrorKind::Interrupted {
+                        return Err(error);
+                    }
+                }
+                Ok(())
+            });
+        }
+        assert!(command.status().unwrap().success());
+    });
+    io::Read::read_exact(&mut ready, &mut [0u8]).unwrap();
+    (release, child)
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn shutdown_releases_ownership_before_an_unrelated_child_execs() {
+    const ISOLATED: &str = "THALAMUS_PI_TEST_OWNERSHIP_ISOLATED";
+    const DONE: &str = "isolated ownership restart completed";
+    if std::env::var(ISOLATED).as_deref() != Ok("1") {
+        // A paused fork also retains stdin writers from other tests and prevents EOF.
+        // Re-exec first so this deliberately long-lived fork affects only its own Pi.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "supervised::tests::shutdown_releases_ownership_before_an_unrelated_child_execs",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(ISOLATED, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains(DONE),
+            "isolated ownership regression failed ({}):\n{stdout}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let f = Fixture::new(json!({}));
+    let first = runtime.block_on(f.start()).unwrap();
+    std::thread::scope(|scope| {
+        // This fork inherits the open owner.lock description but never owns the session.
+        let paused_child = pause_unrelated_child_before_exec(scope);
+        runtime.block_on(async {
+            refused(f.start().await, "session_already_owned");
+            first.shutdown().await.unwrap();
+            let second = f.start().await.unwrap();
+            assert_eq!(second.binding().generation, 2);
+            second.shutdown().await.unwrap();
+        });
+        drop(paused_child);
+    });
+    println!("{DONE}");
 }
 
 #[tokio::test]

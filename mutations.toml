@@ -10114,6 +10114,39 @@ select = "expected"
 expect_red = ["supervised::tests::binding_drift_refuses_before_restart_probe"]
 
 [[control]]
+id = "pi-supervised-node-fixture-writer-is-not-in-the-test-runner"
+guards = "The supervised node shim can execute while an unrelated test's fork is still before exec"
+file = "crates/thalamus-harness-pi/src/supervised/tests.rs"
+old = 'host::tests::write_fixture_executable(&bin.join("node"), &node, before_node_write);'
+new = '''let mut writer = File::create(bin.join("node")).unwrap(); // NON-VACUITY BREAK
+        before_node_write();
+        writer.write_all(node.as_bytes()).unwrap();
+        drop(writer);
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(bin.join("node"), fs::Permissions::from_mode(0o700)).unwrap();
+        }'''
+test_file = "crates/thalamus-harness-pi/src/supervised/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-pi"
+target = "--lib"
+select = "expected"
+expect_red = ["supervised::tests::node_fixture_executes_while_an_unrelated_child_waits_to_exec"]
+
+[[control]]
+id = "pi-supervised-ownership-unlocks-before-inherited-fd-closes"
+guards = "A stopped session releases its ownership lock even while an unrelated fork retains the open-file description"
+file = "crates/thalamus-harness-pi/src/host.rs"
+old = 'let _ = unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };'
+new = 'let _ = self.0.as_raw_fd(); // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-pi/src/supervised/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-pi"
+target = "--lib"
+select = "expected"
+expect_red = ["supervised::tests::shutdown_releases_ownership_before_an_unrelated_child_execs"]
+
+[[control]]
 id = "pi-supervised-exact-file"
 guards = "Flushed sessions reopen the exact validated file, never an ID search"
 file = "crates/thalamus-harness-pi/src/host.rs"
