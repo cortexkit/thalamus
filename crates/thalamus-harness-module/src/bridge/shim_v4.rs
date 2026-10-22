@@ -1,0 +1,704 @@
+//! Asynchronous window transport. The ingest owner supplies all durable state;
+//! this layer owns only disposable, bounded chunk staging files.
+use super::{response, uuid, valid_id, LaunchState};
+use async_trait::async_trait;
+use base64::{engine::general_purpose::STANDARD, Engine};
+use bytes::Bytes;
+use http_body_util::Full;
+use hyper::{Response, StatusCode};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs::{File, OpenOptions},
+    io::{Read, Seek, SeekFrom, Write},
+    path::PathBuf,
+    sync::{Arc, Mutex, RwLock},
+    time::{Duration, Instant},
+};
+
+pub const PREFIX: &str = "/bridge/v4/shim/";
+pub const OPEN: &str = "/bridge/v4/shim/open";
+pub const BATCH: &str = "/bridge/v4/shim/batch";
+pub const CHUNK: &str = "/bridge/v4/shim/chunk";
+pub const WATCH: &str = "/bridge/v4/shim/watch";
+pub const MAX_MESSAGE_BYTES: u64 = 256 * 1024 * 1024;
+pub const CHUNK_BYTES: usize = 1024 * 1024 - 4096;
+const MAX_UPLOADS: usize = 128;
+const UPLOAD_TTL: Duration = Duration::from_secs(300);
+pub const WATCH_TIMEOUT: Duration = Duration::from_secs(25);
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Assigned {
+    pub mid: String,
+    pub ordinal: u64,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Tag {
+    pub part_id: String,
+    pub n: u64,
+}
+#[derive(Debug, Deserialize, Serialize)]
+pub struct Message {
+    pub mid: String,
+    pub digest: String,
+    pub tags: Vec<Tag>,
+    pub message: Value,
+}
+#[derive(Debug, Deserialize, Serialize)]
+pub struct Step {
+    pub included_through_mid: Option<String>,
+}
+#[derive(Debug, Deserialize, Serialize)]
+pub struct Refusal {
+    pub reason: String,
+    pub detail: Value,
+}
+#[derive(Debug, Deserialize, Serialize)]
+pub struct Batch {
+    pub lineage: String,
+    pub base: Option<Assigned>,
+    pub messages: Vec<Message>,
+    pub steps: Vec<Step>,
+    /// A local hook refusal belongs to the step named by the final confirmation.
+    /// Ingest records its run ending in the same transaction as that confirmation.
+    #[serde(default)]
+    pub refusal: Option<Refusal>,
+    #[serde(default)]
+    pub resync: Option<Value>,
+}
+
+/// Implementations commit messages and step confirmations together before returning.
+/// Replaying a mid returns its original ordinal and never overwrites its first body
+/// or tags. A refusal ends the run named by the batch's final step, by its reason,
+/// without requiring a provider call. `base` is an acknowledged prefix, not a requirement that retries start
+/// at the latest head. A lineage mismatch is refused as `reopen`.
+#[async_trait]
+pub trait WindowIngest: Send + Sync {
+    /// Return the current lineage and first ordinal, the cut (window-start
+    /// marker), acknowledged cursor, view (ordinal-keyed edits), run limits,
+    /// ceiling (context-size hold policy), cache_ttl and step_budget_ms.
+    async fn open(&self, session: &str) -> Result<Value, &'static str>;
+    async fn batch(&self, session: &str, batch: Batch) -> Result<Vec<Assigned>, &'static str>;
+    /// Durably end the active run with this reason and block later steps while mid
+    /// survives. Only a revert removing mid may clear the refusal. Return only
+    /// after the commit; transport must not acknowledge a merely queued refusal.
+    async fn refuse_message(
+        &self,
+        session: &str,
+        mid: &str,
+        reason: &'static str,
+    ) -> Result<(), &'static str>;
+    /// Read durable pushes after seq, waiting for a new commit if necessary.
+    /// Run limits and pending tool-result inserts must never be published ahead
+    /// of the transaction which records them.
+    /// The reply includes `seq`; replay remains possible after a dropped reply.
+    async fn watch(&self, session: &str, after_seq: u64) -> Result<Value, &'static str>;
+}
+
+struct Upload {
+    session: String,
+    mid: String,
+    sha256: String,
+    path: PathBuf,
+    file: File,
+    length: u64,
+    hash: Sha256,
+    complete: bool,
+    touched: Instant,
+}
+impl Drop for Upload {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+#[derive(Default)]
+pub struct Transport {
+    ingest: RwLock<Option<Arc<dyn WindowIngest>>>,
+    uploads: Mutex<BTreeMap<String, Upload>>,
+}
+impl Transport {
+    pub fn set_ingest(&self, ingest: Arc<dyn WindowIngest>) {
+        *self.ingest.write().expect("window ingest lock") = Some(ingest);
+    }
+    fn ingest(&self) -> Result<Arc<dyn WindowIngest>, &'static str> {
+        self.ingest
+            .read()
+            .map_err(|_| "shim_unavailable")?
+            .clone()
+            .ok_or("shim_unavailable")
+    }
+    fn chunk(&self, session: &str, value: &Value) -> Result<(), &'static str> {
+        let id = value["upload_id"]
+            .as_str()
+            .filter(|_| uuid(&value["upload_id"]))
+            .ok_or("invalid_request")?;
+        let mid = value["mid"]
+            .as_str()
+            .filter(|_| valid_id(&value["mid"]))
+            .ok_or("invalid_request")?;
+        let offset = value["offset"].as_u64().ok_or("invalid_request")?;
+        let final_chunk = value["final"].as_bool().ok_or("invalid_request")?;
+        let sha256 = value["sha256"]
+            .as_str()
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or("invalid_request")?;
+        let data = value["data"]
+            .as_str()
+            .filter(|s| s.len() <= CHUNK_BYTES)
+            .ok_or("invalid_request")?;
+        let data = STANDARD.decode(data).map_err(|_| "invalid_request")?;
+        if data.is_empty() {
+            return Err("invalid_request");
+        }
+        if offset
+            .checked_add(data.len() as u64)
+            .ok_or("message_too_large")?
+            > MAX_MESSAGE_BYTES
+        {
+            return Err("message_too_large");
+        }
+        let mut uploads = self.uploads.lock().map_err(|_| "shim_unavailable")?;
+        uploads.retain(|_, upload| upload.touched.elapsed() < UPLOAD_TTL);
+        if !uploads.contains_key(id) {
+            if offset != 0 {
+                return Err("upload_offset");
+            }
+            uploads.retain(|_, upload| upload.session != session);
+            if uploads.len() >= MAX_UPLOADS {
+                return Err("uploads_full");
+            }
+            // Random names plus create_new prevent another local process from
+            // substituting a symlink. Content is never world-readable.
+            let path = std::env::temp_dir().join(format!("thalamus-shim-{}", uuid::Uuid::new_v4()));
+            let mut options = OpenOptions::new();
+            options.read(true).write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let file = options.open(&path).map_err(|_| "upload_unavailable")?;
+            uploads.insert(
+                id.to_owned(),
+                Upload {
+                    session: session.to_owned(),
+                    mid: mid.to_owned(),
+                    sha256: sha256.to_owned(),
+                    path,
+                    file,
+                    length: 0,
+                    hash: Sha256::new(),
+                    complete: false,
+                    touched: Instant::now(),
+                },
+            );
+        }
+        let upload = uploads.get_mut(id).expect("inserted upload");
+        if upload.session != session || upload.mid != mid || upload.sha256 != sha256 {
+            return Err("upload_mismatch");
+        }
+        upload.touched = Instant::now();
+        if offset < upload.length {
+            // A chunk ack can be lost independently of the batch ack. Exact
+            // replay succeeds without hashing or appending the bytes twice.
+            if offset + data.len() as u64 > upload.length {
+                return Err("upload_offset");
+            }
+            upload
+                .file
+                .seek(SeekFrom::Start(offset))
+                .map_err(|_| "upload_unavailable")?;
+            let mut previous = vec![0; data.len()];
+            upload
+                .file
+                .read_exact(&mut previous)
+                .map_err(|_| "upload_unavailable")?;
+            if previous != data {
+                return Err("upload_mismatch");
+            }
+        } else {
+            if offset != upload.length || upload.complete {
+                return Err("upload_offset");
+            }
+            upload
+                .file
+                .seek(SeekFrom::Start(offset))
+                .map_err(|_| "upload_unavailable")?;
+            upload
+                .file
+                .write_all(&data)
+                .map_err(|_| "upload_unavailable")?;
+            upload.hash.update(&data);
+            upload.length += data.len() as u64;
+        }
+        if final_chunk {
+            let actual = format!("{:x}", upload.hash.clone().finalize());
+            if actual != upload.sha256 {
+                uploads.remove(id);
+                return Err("chunk_sha256_mismatch");
+            }
+            upload.complete = true;
+        }
+        Ok(())
+    }
+    fn resolve_batch(&self, session: &str, value: &Value) -> Result<Batch, &'static str> {
+        let mut value = value.clone();
+        let messages = value["messages"]
+            .as_array_mut()
+            .filter(|m| m.len() <= 1024)
+            .ok_or("invalid_request")?;
+        let mut uploads = self.uploads.lock().map_err(|_| "shim_unavailable")?;
+        for message in messages {
+            if let Some(id) = message["upload_id"].as_str() {
+                if !message["message"].is_null() {
+                    return Err("invalid_request");
+                }
+                let upload = uploads.get_mut(id).ok_or("unknown_upload")?;
+                if upload.session != session || message["mid"] != upload.mid || !upload.complete {
+                    return Err("upload_incomplete");
+                }
+                upload
+                    .file
+                    .seek(SeekFrom::Start(0))
+                    .map_err(|_| "upload_unavailable")?;
+                // Parse directly from the file; don't create a second 256 MiB
+                // byte buffer alongside the decoded message.
+                message["message"] =
+                    serde_json::from_reader(std::io::BufReader::new(&mut upload.file))
+                        .map_err(|_| "invalid_message")?;
+            }
+            if !valid_id(&message["mid"]) || message["message"]["info"]["id"] != message["mid"] {
+                return Err("invalid_message");
+            }
+        }
+        serde_json::from_value(value).map_err(|_| "invalid_request")
+    }
+    async fn request(
+        self: &Arc<Self>,
+        session: &str,
+        path: &str,
+        value: Value,
+    ) -> Result<Value, &'static str> {
+        let ingest = self.ingest()?;
+        match path {
+            OPEN => {
+                let mut state = ingest.open(session).await?;
+                state["bounds"] = json!({"max_message_bytes":MAX_MESSAGE_BYTES,"queue_bytes":64*1024*1024,
+                    "queue_messages":1024,"chunk_bytes":CHUNK_BYTES});
+                Ok(state)
+            }
+            BATCH => {
+                if let Some(mid) = value["messages"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|m| {
+                        m["message_bytes"]
+                            .as_u64()
+                            .is_some_and(|n| n > MAX_MESSAGE_BYTES)
+                    })
+                    .and_then(|m| m["mid"].as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    ingest
+                        .refuse_message(session, mid, "message_too_large")
+                        .await?;
+                    return Err("message_too_large");
+                }
+                let transport = self.clone();
+                let session_owned = session.to_owned();
+                let batch = tokio::task::spawn_blocking(move || {
+                    transport.resolve_batch(&session_owned, &value)
+                })
+                .await
+                .map_err(|_| "shim_unavailable")??;
+                let assigned = ingest.batch(session, batch).await?;
+                Ok(json!({"accepted":true,"assigned":assigned}))
+            }
+            CHUNK => {
+                let mid = value["mid"]
+                    .as_str()
+                    .filter(|_| valid_id(&value["mid"]))
+                    .ok_or("invalid_request")?
+                    .to_owned();
+                let transport = self.clone();
+                let session_owned = session.to_owned();
+                let result =
+                    tokio::task::spawn_blocking(move || transport.chunk(&session_owned, &value))
+                        .await
+                        .map_err(|_| "shim_unavailable")?;
+                if result == Err("message_too_large") {
+                    ingest
+                        .refuse_message(session, &mid, "message_too_large")
+                        .await?;
+                }
+                result?;
+                Ok(json!({"accepted":true}))
+            }
+            WATCH => {
+                let after = value["after_seq"].as_u64().ok_or("invalid_request")?;
+                match tokio::time::timeout(WATCH_TIMEOUT, ingest.watch(session, after)).await {
+                    Ok(result) => result,
+                    Err(_) => Ok(json!({"seq":after})),
+                }
+            }
+            _ => Err("unknown_route"),
+        }
+    }
+}
+
+pub(super) async fn exchange(
+    transport: &Arc<Transport>,
+    launch: &Mutex<LaunchState>,
+    path: &str,
+    value: Value,
+) -> Response<Full<Bytes>> {
+    if value["protocol_version"] != 4
+        || !uuid(&value["request_id"])
+        || !valid_id(&value["session_id"])
+    {
+        return response(StatusCode::BAD_REQUEST, json!({"error":"invalid_request"}));
+    }
+    let session_ref = {
+        let Ok(launch) = launch.lock() else {
+            return response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"error":"shim_unavailable"}),
+            );
+        };
+        if !launch.active
+            || !launch.recorded
+            || !launch.runner_managed
+            || launch.session.as_deref() != value["session_id"].as_str()
+        {
+            return response(StatusCode::UNAUTHORIZED, json!({"error":"not_admitted"}));
+        }
+        let Some(session) = launch.runner_session_ref.clone() else {
+            return response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"error":"shim_unavailable"}),
+            );
+        };
+        session
+    };
+    let result = transport.request(&session_ref, path, value.clone()).await;
+    let mut reply = match result {
+        Ok(value) => value,
+        Err(reason) => json!({"accepted":false,"reason":reason}),
+    };
+    reply["protocol_version"] = json!(4);
+    reply["request_id"] = value["request_id"].clone();
+    response(StatusCode::OK, reply)
+}
+
+// Decode only the small, authenticated watch query. Invalid escapes, duplicate
+// fields and overflowing sequence numbers fail closed instead of changing cursors.
+pub(super) fn watch_query(query: &str) -> Value {
+    fn decode(text: &str) -> Option<String> {
+        let mut output = Vec::new();
+        let mut bytes = text.bytes();
+        while let Some(byte) = bytes.next() {
+            output.push(match byte {
+                b'+' => b' ',
+                b'%' => {
+                    let hi = (bytes.next()? as char).to_digit(16)?;
+                    let lo = (bytes.next()? as char).to_digit(16)?;
+                    (hi * 16 + lo) as u8
+                }
+                b => b,
+            });
+        }
+        String::from_utf8(output).ok()
+    }
+    let mut fields = serde_json::Map::new();
+    if query.len() > 8192 {
+        return Value::Null;
+    }
+    for pair in query.split('&') {
+        let Some((key, value)) = pair.split_once('=') else {
+            return Value::Null;
+        };
+        let (Some(key), Some(value)) = (decode(key), decode(value)) else {
+            return Value::Null;
+        };
+        let value = if key == "after_seq" || key == "protocol_version" {
+            let Ok(value) = value.parse::<u64>() else {
+                return Value::Null;
+            };
+            json!(value)
+        } else {
+            json!(value)
+        };
+        if fields.insert(key, value).is_some() {
+            return Value::Null;
+        }
+    }
+    if fields.get("session").is_some() && fields.get("session") != fields.get("session_id") {
+        return Value::Null;
+    }
+    Value::Object(fields)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::Notify;
+
+    #[derive(Default)]
+    struct Fake {
+        rows: Mutex<BTreeMap<String, (u64, Value)>>,
+        refused: Mutex<Option<(String, String)>>,
+        steps: Mutex<Vec<Option<String>>>,
+        committed: AtomicBool,
+        changed: Notify,
+    }
+    #[async_trait]
+    impl WindowIngest for Fake {
+        async fn open(&self, _: &str) -> Result<Value, &'static str> {
+            Ok(
+                json!({"lineage":"lineage","first_ordinal":0,"cut":null,"acked":null,
+                "view":null,"limits":{},"ceiling":null,"cache_ttl":null,"step_budget_ms":300000}),
+            )
+        }
+        async fn batch(&self, _: &str, batch: Batch) -> Result<Vec<Assigned>, &'static str> {
+            if self
+                .refused
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|(mid, _)| mid != "step")
+            {
+                return Err("message_too_large");
+            }
+            if batch.lineage != "lineage" {
+                return Err("reopen");
+            }
+            let mut rows = self.rows.lock().unwrap();
+            let mut assigned = Vec::new();
+            for message in batch.messages {
+                let next = rows.len() as u64;
+                let row = rows
+                    .entry(message.mid.clone())
+                    .or_insert((next, message.message));
+                assigned.push(Assigned {
+                    mid: message.mid,
+                    ordinal: row.0,
+                });
+            }
+            self.steps
+                .lock()
+                .unwrap()
+                .extend(batch.steps.into_iter().map(|s| s.included_through_mid));
+            if let Some(refusal) = batch.refusal {
+                *self.refused.lock().unwrap() = Some(("step".into(), refusal.reason));
+            }
+            self.committed.store(true, Ordering::SeqCst);
+            self.changed.notify_one();
+            Ok(assigned)
+        }
+        async fn refuse_message(
+            &self,
+            _: &str,
+            mid: &str,
+            reason: &'static str,
+        ) -> Result<(), &'static str> {
+            *self.refused.lock().unwrap() = Some((mid.to_owned(), reason.to_owned()));
+            self.committed.store(true, Ordering::SeqCst);
+            self.changed.notify_one();
+            Ok(())
+        }
+        async fn watch(&self, _: &str, _: u64) -> Result<Value, &'static str> {
+            self.changed.notified().await;
+            assert!(self.committed.load(Ordering::SeqCst));
+            Ok(json!({"seq":1,"limits":{"final_step":true}}))
+        }
+    }
+    fn fixture() -> (Arc<Transport>, Arc<Fake>) {
+        let transport = Arc::new(Transport::default());
+        let fake = Arc::new(Fake::default());
+        transport.set_ingest(fake.clone());
+        (transport, fake)
+    }
+    fn chunk(
+        id: &str,
+        mid: &str,
+        offset: u64,
+        data: &[u8],
+        final_chunk: bool,
+        hash: &str,
+    ) -> Value {
+        json!({"upload_id":id,"mid":mid,"offset":offset,"data":STANDARD.encode(data),"final":final_chunk,"sha256":hash})
+    }
+    fn batch(messages: Value) -> Value {
+        json!({"lineage":"lineage","base":null,"messages":messages,"steps":[{"included_through_mid":"m"}]})
+    }
+    #[tokio::test]
+    async fn chunk_corruption_is_refused() {
+        let (transport, fake) = fixture();
+        let raw = br#"{"info":{"id":"m"},"parts":[]}"#;
+        let hash = format!("{:x}", Sha256::digest(raw));
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut corrupt = raw.to_vec();
+        corrupt[1] = b'x';
+        assert_eq!(
+            transport
+                .request("s", CHUNK, chunk(&id, "m", 0, &corrupt, true, &hash))
+                .await,
+            Err("chunk_sha256_mismatch")
+        );
+        assert!(fake.rows.lock().unwrap().is_empty());
+        assert!(transport.uploads.lock().unwrap().is_empty());
+    }
+    #[tokio::test]
+    async fn dropped_ack_replays_without_duplicate_ordinals() {
+        let (transport, fake) = fixture();
+        let value = batch(
+            json!([{"mid":"m","digest":"d","tags":[],"message":{"info":{"id":"m"},"parts":[]}}]),
+        );
+        let first = transport.request("s", BATCH, value.clone()).await.unwrap();
+        let retry = transport.request("s", BATCH, value).await.unwrap();
+        assert_eq!(first, retry);
+        assert_eq!(fake.rows.lock().unwrap().len(), 1);
+        assert_eq!(first["assigned"][0]["ordinal"], 0);
+    }
+    #[tokio::test]
+    async fn batch_refusal_records_the_run_ending_without_a_provider_call() {
+        let (transport, fake) = fixture();
+        let mut value = batch(json!([]));
+        value["refusal"] = json!({"reason":"host_compaction_enabled","detail":"compaction.auto"});
+        transport.request("s", BATCH, value).await.unwrap();
+        assert_eq!(
+            fake.refused.lock().unwrap().as_ref().unwrap().1,
+            "host_compaction_enabled"
+        );
+        assert!(fake.committed.load(Ordering::SeqCst));
+        assert_eq!(*fake.steps.lock().unwrap(), vec![Some("m".into())]);
+        assert!(fake.rows.lock().unwrap().is_empty());
+    }
+    #[tokio::test]
+    async fn message_above_256_mib_is_refused_by_name_and_recorded() {
+        let (transport, fake) = fixture();
+        let result = transport
+            .request(
+                "s",
+                BATCH,
+                batch(json!([
+                    {"mid":"large","digest":"d","tags":[],"message_bytes":300*1024*1024u64}
+                ])),
+            )
+            .await;
+        assert_eq!(result, Err("message_too_large"));
+        assert_eq!(
+            *fake.refused.lock().unwrap(),
+            Some(("large".into(), "message_too_large".into()))
+        );
+        let id = uuid::Uuid::new_v4().to_string();
+        assert_eq!(
+            transport
+                .request(
+                    "s",
+                    CHUNK,
+                    chunk(&id, "large", MAX_MESSAGE_BYTES, b"x", true, &"0".repeat(64))
+                )
+                .await,
+            Err("message_too_large")
+        );
+        assert!(transport.uploads.lock().unwrap().is_empty());
+        assert_eq!(
+            transport.request("s", BATCH, batch(json!([]))).await,
+            Err("message_too_large")
+        );
+        // A revert removes the offending message in the ingest owner's durable
+        // state, so a new lineage is no longer blocked by that message.
+        *fake.refused.lock().unwrap() = None;
+        assert!(transport
+            .request("s", BATCH, batch(json!([])))
+            .await
+            .is_ok());
+    }
+    #[tokio::test]
+    async fn tool_output_of_200_mib_arrives_intact_through_chunks() {
+        let (transport, fake) = fixture();
+        let id = uuid::Uuid::new_v4().to_string();
+        let prefix = br#"{"info":{"id":"m"},"parts":[{"type":"tool","state":{"output":""#;
+        let suffix = br#""}}]}"#;
+        let body = vec![b'x'; 512 * 1024];
+        let mut digest = Sha256::new();
+        digest.update(prefix);
+        for _ in 0..400 {
+            digest.update(&body);
+        }
+        digest.update(suffix);
+        let hash = format!("{:x}", digest.finalize());
+        let first = chunk(&id, "m", 0, prefix, false, &hash);
+        transport.request("s", CHUNK, first.clone()).await.unwrap();
+        transport.request("s", CHUNK, first).await.unwrap();
+        let mut offset = prefix.len() as u64;
+        for _ in 0..400 {
+            transport
+                .request("s", CHUNK, chunk(&id, "m", offset, &body, false, &hash))
+                .await
+                .unwrap();
+            offset += body.len() as u64;
+        }
+        let final_chunk = chunk(&id, "m", offset, suffix, true, &hash);
+        transport
+            .request("s", CHUNK, final_chunk.clone())
+            .await
+            .unwrap();
+        transport.request("s", CHUNK, final_chunk).await.unwrap();
+        let request = batch(json!([{"mid":"m","digest":"d","tags":[],"upload_id":id}]));
+        transport
+            .request("s", BATCH, request.clone())
+            .await
+            .unwrap();
+        transport.request("s", BATCH, request).await.unwrap();
+        let rows = fake.rows.lock().unwrap();
+        let output = rows["m"].1["parts"][0]["state"]["output"].as_str().unwrap();
+        assert_eq!(output.len(), 200 * 1024 * 1024);
+        assert!(output.bytes().all(|b| b == b'x'));
+        assert_eq!(rows.len(), 1);
+    }
+    #[tokio::test(start_paused = true)]
+    async fn watch_waits_for_a_durable_commit_and_times_out_at_25_seconds() {
+        let (transport, _) = fixture();
+        let started = tokio::time::Instant::now();
+        assert_eq!(
+            transport
+                .request("s", WATCH, json!({"after_seq":3}))
+                .await
+                .unwrap(),
+            json!({"seq":3})
+        );
+        assert_eq!(started.elapsed(), WATCH_TIMEOUT);
+        transport
+            .request("s", BATCH, batch(json!([])))
+            .await
+            .unwrap();
+        assert_eq!(
+            transport
+                .request("s", WATCH, json!({"after_seq":0}))
+                .await
+                .unwrap()["seq"],
+            1
+        );
+    }
+    #[test]
+    fn watch_query_refuses_invalid_escapes_duplicates_and_overflow() {
+        assert_eq!(
+            watch_query("session_id=a%2Fb&session=a%2Fb&after_seq=1")["session_id"],
+            "a/b"
+        );
+        for query in [
+            "session_id=%xx",
+            "after_seq=1&after_seq=2",
+            "after_seq=18446744073709551616",
+            "session_id=a&session=b",
+        ] {
+            assert!(watch_query(query).is_null());
+        }
+    }
+}

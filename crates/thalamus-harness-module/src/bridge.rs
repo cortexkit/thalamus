@@ -180,6 +180,7 @@ struct State {
     ui_routes: Arc<crate::mc_ui::route::Routes>,
     ui_workers: Option<Arc<crate::mc_ui::Workers>>,
     shim: Arc<shim::Shim>,
+    shim_v4: Arc<shim_v4::Transport>,
 }
 pub struct Bridge {
     pub url: String,
@@ -188,6 +189,9 @@ pub struct Bridge {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 impl Bridge {
+    pub fn set_window_ingest(&self, ingest: Arc<dyn shim_v4::WindowIngest>) {
+        self.state.shim_v4.set_ingest(ingest);
+    }
     #[cfg(test)]
     pub(crate) fn reopen_system_store(&self) {
         self.state.shim.reopen_system_store();
@@ -262,6 +266,7 @@ impl Bridge {
             ui_routes,
             ui_workers: ui,
             shim: Arc::new(shim::Shim::new(shim_store)),
+            shim_v4: Arc::new(shim_v4::Transport::default()),
         });
         let (stop, stopped) = oneshot::channel();
         let shared = state.clone();
@@ -455,6 +460,12 @@ async fn dispatch(
     if request.uri().path().starts_with("/bridge/v2/ui/") {
         return ui::exchange(&launch, request).await;
     }
+    if request.uri().path() == shim_v4::WATCH && request.method() == "GET" {
+        let value = shim_v4::watch_query(request.uri().query().unwrap_or_default());
+        return shim_v4::exchange(&state.shim_v4, &launch, shim_v4::WATCH, value)
+            .await
+            .map(BodyExt::boxed);
+    }
     if request.method() != "POST"
         || request
             .headers()
@@ -516,6 +527,11 @@ async fn dispatch(
             .await
             .map(BodyExt::boxed);
     }
+    if path.starts_with(shim_v4::PREFIX) {
+        return shim_v4::exchange(&state.shim_v4, &launch, &path, value)
+            .await
+            .map(BodyExt::boxed);
+    }
     if path.starts_with("/bridge/v2/native-tools/") {
         return native_exchange(&launch, &path, value)
             .await
@@ -525,6 +541,7 @@ async fn dispatch(
 }
 
 pub mod shim;
+pub mod shim_v4;
 mod upload;
 
 #[path = "bridge/ui.rs"]

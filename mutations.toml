@@ -1,5 +1,52 @@
 # Each control injects an independent regression; never apply these edits to production.
 
+# Protocol 4 asynchronous transport guards.
+[[control]]
+id = "opencode-v4-queue-byte-bound"
+guards = "A stalled module cannot make the queue retain more than 64 MiB of serialized message bytes."
+file = "opencode-plugin/thalamus/shim/queue.mjs"
+old = "if (queuedBytes + raw.length > bounds.queue_bytes && bounded.length) break;"
+new = "if (false && queuedBytes + raw.length > bounds.queue_bytes && bounded.length) break; // NON-VACUITY BREAK"
+test_file = "opencode-plugin/thalamus/test/queue.test.mjs"
+runner = "command"
+command = ["node", "--expose-gc", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/queue.test.mjs"]
+list_command = ["python3", "-c", "import json,re,subprocess,sys; result=subprocess.run(['node','--expose-gc','--test','--test-reporter=tap','--test-name-pattern',sys.argv[1],'opencode-plugin/thalamus/test/queue.test.mjs'],text=True,stdout=subprocess.PIPE); result.check_returncode(); print(json.dumps([m.group(1) for line in result.stdout.splitlines() if (m:=re.fullmatch(r'ok \\d+ - (.+)',line)) and ' # SKIP' not in line]))", "{test}"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["queue_never_exceeds_its_byte_bound"]
+timeout_s = 180
+
+[[control]]
+id = "opencode-v4-chunk-sha256"
+guards = "A corrupt staged message must be refused before it can reach window ingest."
+file = "crates/thalamus-harness-module/src/bridge/shim_v4.rs"
+old = "if actual != upload.sha256 {"
+new = "if false && actual != upload.sha256 { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-module/src/bridge/shim_v4.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["bridge::shim_v4::tests::chunk_corruption_is_refused"]
+timeout_s = 300
+build_timeout_s = 1800
+
+[[control]]
+id = "opencode-v4-enqueue-does-not-serialize"
+guards = "The model hook hands message references to the queue without serializing tool output."
+file = "opencode-plugin/thalamus/shim/queue.mjs"
+old = '''if (closed) return;
+      // Replacing an unmeasured batch'''
+new = '''if (closed) return;
+      serialize(batch.messages[0]?.message ?? {}); // NON-VACUITY BREAK
+      // Replacing an unmeasured batch'''
+test_file = "opencode-plugin/thalamus/test/queue.test.mjs"
+runner = "command"
+command = ["node", "--expose-gc", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/queue.test.mjs"]
+list_command = ["python3", "-c", "import json,re,subprocess,sys; result=subprocess.run(['node','--expose-gc','--test','--test-reporter=tap','--test-name-pattern',sys.argv[1],'opencode-plugin/thalamus/test/queue.test.mjs'],text=True,stdout=subprocess.PIPE); result.check_returncode(); print(json.dumps([m.group(1) for line in result.stdout.splitlines() if (m:=re.fullmatch(r'ok \\d+ - (.+)',line)) and ' # SKIP' not in line]))", "{test}"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["step_serializes_nothing"]
+timeout_s = 180
+
 [[control]]
 id = "app-display-unknown-event-resets"
 guards = "An event type the reader doesn't know, on either lane, discards pending text and reopens display with a gap."

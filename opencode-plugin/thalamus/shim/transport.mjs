@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { failure, within } from "../transport.mjs";
+import { createQueue } from "./queue.mjs";
 
 export const SHIM_PROTOCOL_VERSION = 3;
 // A view with tens of thousands of edits is several megabytes; the bridge's
@@ -13,15 +14,18 @@ export function shimEnvelope(sessionID) {
 // One authenticated POST to a shim route. Resolves the parsed reply, or throws a
 // failure coded `deadline`, `http_status`, `invalid_reply` or `unreachable`.
 // `body` is the already-encoded request text; `request` supplies its request_id.
-export async function shimExchange(settings, path, request, body, deadline, now = () => performance.now()) {
+export async function shimExchange(settings, path, request, body, deadline, now = () => performance.now(), options = {}) {
   const controller = new AbortController();
   const remaining = deadline - now();
   if (remaining <= 0) throw failure("deadline");
   const timer = setTimeout(() => controller.abort(), remaining);
+  const abort = () => controller.abort();
+  options.signal?.addEventListener("abort", abort, { once: true });
+  if (options.signal?.aborted) controller.abort();
   try {
     return await within((async () => {
       const response = await fetch(settings.origin + path, {
-        method: "POST",
+        method: options.method ?? "POST",
         redirect: "error",
         signal: controller.signal,
         // Bun, which runs OpenCode, ends any fetch after 300 s by default, but a model
@@ -60,7 +64,7 @@ export async function shimExchange(settings, path, request, body, deadline, now 
       } catch {
         throw failure("invalid_reply");
       }
-      if (!reply || typeof reply !== "object" || reply.protocol_version !== SHIM_PROTOCOL_VERSION ||
+      if (!reply || typeof reply !== "object" || reply.protocol_version !== request.protocol_version ||
           reply.request_id !== request.request_id) {
         throw failure("invalid_reply");
       }
@@ -71,6 +75,83 @@ export async function shimExchange(settings, path, request, body, deadline, now 
     throw failure(error?.code === "http_status" || error?.code === "invalid_reply" ? error.code : "unreachable");
   } finally {
     clearTimeout(timer);
+    options.signal?.removeEventListener("abort", abort);
     controller.abort();
   }
+}
+
+// A connection is session-scoped. Neither enqueue nor resync performs I/O or
+// returns a promise to the model hook; open and watch run outside that hook.
+export function connect(settings, sessionID, { push = () => {}, acknowledge = () => {}, cost = null } = {}) {
+  let closed = false;
+  let opening;
+  let watching = false;
+  let seq = 0;
+  let retry;
+  let resumeRetry;
+  const lifetime = new AbortController();
+  const envelope = () => ({ protocol_version: 4, request_id: randomUUID(), session_id: sessionID });
+  async function post(route, fields, encoded) {
+    const request = { ...envelope(), ...fields };
+    const body = encoded ? `${JSON.stringify({ ...request, messages: undefined }).slice(0, -1)},"messages":[${encoded.join(",")}]}`
+      : JSON.stringify(request);
+    if (Buffer.byteLength(body) > 1024 * 1024) throw failure("body_limit");
+    return shimExchange(settings, `/bridge/v4/shim/${route}`, request, body,
+      performance.now() + 30_000, undefined, { signal: lifetime.signal });
+  }
+  const queue = createQueue({ client: {
+    batch: (request, encoded) => post("batch", request, encoded),
+    chunk: (request) => post("chunk", request),
+  }, push, acknowledge, cost });
+  async function watch() {
+    if (watching || closed) return;
+    watching = true;
+    try {
+      while (!closed) {
+        try {
+          const request = { ...envelope(), after_seq: seq };
+          const query = new URLSearchParams({ ...request, session: sessionID });
+          const reply = await shimExchange(settings, `/bridge/v4/shim/watch?${query}`, request,
+            undefined, performance.now() + 27_000, undefined, { method: "GET", signal: lifetime.signal });
+          if (closed) break;
+          if (reply.accepted === false) throw failure(reply.reason ?? "invalid_reply");
+          if (!Number.isSafeInteger(reply.seq) || reply.seq < seq) throw failure("invalid_reply");
+          seq = reply.seq;
+          push(reply);
+          if (reply.reopen) {
+            opening = null;
+            await open();
+          }
+        } catch (error) {
+          if (closed) break;
+          push({ error: error.code ?? "unreachable" });
+          await new Promise((resolve) => { resumeRetry = resolve; retry = setTimeout(resolve, 100); });
+          resumeRetry = null;
+        }
+      }
+    } finally { watching = false; }
+  }
+  function open() {
+    if (closed) return Promise.reject(failure("closed"));
+    if (!opening) opening = post("open", { session_id: sessionID }).then((state) => {
+      if (state.accepted === false) throw failure(state.reason ?? "invalid_reply");
+      queue.configure(state);
+      push(state);
+      void watch();
+      return state;
+    }).catch((error) => { opening = null; throw error; });
+    return opening;
+  }
+  return {
+    open,
+    enqueue(batch) { queue.enqueue(batch); },
+    resync(report) { queue.resync(report); },
+    close() {
+      closed = true;
+      queue.close();
+      lifetime.abort();
+      clearTimeout(retry);
+      resumeRetry?.();
+    },
+  };
 }

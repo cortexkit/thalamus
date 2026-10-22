@@ -1,0 +1,210 @@
+import { createHash, randomUUID } from "node:crypto";
+
+export const QUEUE_BYTES = 64 * 1024 * 1024;
+export const QUEUE_MESSAGES = 1024;
+export const MAX_MESSAGE_BYTES = 256 * 1024 * 1024;
+export const CHUNK_BYTES = 1024 * 1024 - 4096;
+
+// The hook hands over references, not copies. Only the drain measures messages,
+// builds bounded batches, or asks the window to replay a discarded suffix.
+export function createQueue({ client, acknowledge = () => {}, push = () => {}, cost = null,
+  schedule = setImmediate, retryMs = 100 }) {
+  let bounds = { queue_bytes: QUEUE_BYTES, queue_messages: QUEUE_MESSAGES,
+    chunk_bytes: CHUNK_BYTES, max_message_bytes: MAX_MESSAGE_BYTES };
+  let cursor = null;
+  let lineage;
+  let generation = 0;
+  let latest;
+  let replay;
+  let report;
+  let stepRefusal;
+  let overflow = false;
+  let running = false;
+  let scheduled = false;
+  let closed = false;
+  let refusal;
+  let retry;
+  let queuedBytes = 0;
+  let queuedMessages = 0;
+  let peakBytes = 0;
+  let peakMessages = 0;
+  const waiters = [];
+  const wake = () => { for (const resolve of waiters.splice(0)) resolve(); };
+  const serialize = (message) => {
+    cost?.add?.("serialized");
+    return Buffer.from(JSON.stringify(message));
+  };
+  const kick = () => {
+    if (scheduled || running || closed || refusal || !lineage) return;
+    scheduled = true;
+    schedule(() => { scheduled = false; void drain(); });
+  };
+  const replayNow = () => {
+    if (!replay) throw Object.assign(new Error("replay_required"), { code: "replay_required" });
+    overflow = false;
+    return replay(cursor);
+  };
+  async function upload(item, raw) {
+    const upload_id = randomUUID();
+    const sha256 = createHash("sha256").update(raw).digest("hex");
+    // Base64 expansion counts against the request cap, not the message cap.
+    const size = Math.floor(bounds.chunk_bytes / 4) * 3;
+    for (let offset = 0; offset < raw.length; offset += size) {
+      const reply = await client.chunk({ upload_id, mid: item.mid, offset,
+        data: raw.subarray(offset, offset + size).toString("base64"),
+        final: offset + size >= raw.length, sha256 });
+      if (reply.accepted === false) return reply;
+    }
+    return { upload_id };
+  }
+  async function drain() {
+    if (running || closed || refusal) return;
+    running = true;
+    try {
+      let pending = overflow ? replayNow() : latest;
+      latest = null;
+      while (!closed && pending) {
+        const source = pending.messages ?? [];
+        let position = 0;
+        do {
+          const startedGeneration = generation;
+          const bounded = [];
+          queuedBytes = 0;
+          queuedMessages = 0;
+          while (position < source.length && bounded.length < bounds.queue_messages) {
+            const entry = source[position];
+            const message = entry.message ?? entry;
+            const raw = serialize(message);
+            const item = { mid: entry.mid ?? message.info.id,
+              digest: entry.digest ?? createHash("sha256").update(raw).digest("hex"),
+              tags: entry.tags ?? [], message };
+            if (raw.length > bounds.max_message_bytes) {
+              if (bounded.length) break;
+              bounded.push({ item: { ...item, message: undefined, message_bytes: raw.length }, raw: null });
+              position++;
+              break;
+            }
+            if (queuedBytes + raw.length > bounds.queue_bytes && bounded.length) break;
+            if (raw.length > bounds.queue_bytes) {
+              // One oversize message travels alone, outside the bounded queue.
+              bounded.push({ item, raw });
+              position++;
+              break;
+            }
+            queuedBytes += raw.length;
+            queuedMessages++;
+            bounded.push({ item, raw });
+            position++;
+          }
+          peakBytes = Math.max(peakBytes, queuedBytes);
+          peakMessages = Math.max(peakMessages, queuedMessages);
+          while (bounded.length || !source.length) {
+            const messages = [];
+            const encoded = [];
+            let bytes = 4096;
+            while (bounded.length) {
+              const { item, raw } = bounded[0];
+              const metadataBytes = Buffer.byteLength(JSON.stringify({ ...item, message: undefined }));
+              const size = (raw?.length ?? 0) + metadataBytes + 16;
+              if (messages.length && bytes + size > bounds.chunk_bytes) break;
+              if (size + 4096 > bounds.chunk_bytes) {
+                if (messages.length) break;
+                const uploaded = await upload(item, raw);
+                if (uploaded.accepted === false) {
+                  refusal = uploaded.reason;
+                  push(uploaded);
+                  return;
+                }
+                delete item.message;
+                item.upload_id = uploaded.upload_id;
+              }
+              bounded.shift();
+              messages.push(item);
+              const metadata = JSON.stringify({ ...item, message: undefined });
+              encoded.push(item.message ? `${metadata.slice(0, -1)},"message":${raw.toString("utf8")}}` : metadata);
+              bytes += size;
+              if (item.upload_id) break;
+            }
+            // An open/reopen may supersede a batch while its chunks or reply
+            // are in flight. Its old cursor must not overwrite the new lineage.
+            if (generation !== startedGeneration) { overflow = true; break; }
+            const last = !bounded.length && position === source.length;
+            const resync = report;
+            const sentRefusal = last ? stepRefusal ?? pending.refusal : null;
+            const reply = await client.batch({ lineage: pending.lineage ?? lineage, base: cursor,
+              messages, steps: last ? pending.steps ?? [] : [],
+              ...(sentRefusal ? { refusal: sentRefusal } : {}), ...(resync ? { resync } : {}) }, encoded);
+            if (generation !== startedGeneration) { overflow = true; break; }
+            if (reply.accepted !== true) {
+              push(reply);
+              if (reply.reason === "message_too_large") { refusal = reply.reason; return; }
+              throw Object.assign(new Error(reply.reason ?? "invalid_ack"), { code: reply.reason });
+            }
+            if (messages.length && (reply.assigned?.length !== messages.length ||
+                reply.assigned.some((assigned, index) => assigned.mid !== messages[index].mid))) {
+              throw new Error("invalid_ack");
+            }
+            if (messages.length) cursor = reply.assigned.at(-1);
+            if (report === resync) report = null;
+            if (stepRefusal === sentRefusal) stepRefusal = null;
+            acknowledge(reply);
+            if (overflow) break;
+            if (!source.length) break;
+          }
+          queuedBytes = 0;
+          queuedMessages = 0;
+          // Drop the tail, then obtain fresh references only after the in-flight
+          // ack. The newest callback owns confirmations arriving during the wait.
+          if (overflow) break;
+        } while (position < source.length);
+        pending = overflow ? replayNow() : latest;
+        latest = null;
+      }
+    } catch (error) {
+      if (!closed) {
+        overflow = true;
+        push({ error: error.code ?? "unreachable" });
+        retry = setTimeout(() => { retry = null; kick(); }, retryMs);
+      }
+    } finally {
+      queuedBytes = 0;
+      queuedMessages = 0;
+      running = false;
+      wake();
+    }
+  }
+  return {
+    configure(state) {
+      if (lineage && replay) overflow = true;
+      generation++;
+      lineage = state.lineage;
+      cursor = state.acked ? { mid: state.acked.mid, ordinal: state.acked.ordinal } : null;
+      bounds = { ...bounds, ...state.bounds };
+      refusal = state.reason === "message_too_large" ? state.reason : null;
+      kick();
+    },
+    enqueue(batch) {
+      if (closed) return;
+      // Replacing an unmeasured batch is an overflow too: measuring here would
+      // put a large JSON.stringify back on the model's critical path.
+      if (latest || running) overflow = true;
+      latest = batch;
+      if (batch.refusal) stepRefusal = batch.refusal;
+      replay = batch.replay ?? replay;
+      kick();
+    },
+    resync(value) {
+      report = value;
+      overflow = !!replay;
+      latest ??= { messages: [], steps: [] };
+      kick();
+    },
+    get cursor() { return cursor; },
+    get refusal() { return refusal; },
+    get stats() { return { queuedBytes, queuedMessages, peakBytes, peakMessages }; },
+    async idle() {
+      while (scheduled || running || retry) await new Promise((resolve) => waiters.push(resolve));
+    },
+    close() { closed = true; clearTimeout(retry); retry = null; wake(); },
+  };
+}
