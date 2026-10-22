@@ -337,9 +337,12 @@ naming `media` before any read work. A descriptors entry adds `digest` and
 `part_digests` (one row per part, keyed by index), the content digests of the inline
 row and parts, and replaces large payloads in place with the contract's references:
 
-- a `file` part with a `data:` URL becomes a top-level `media_ref` with its part key;
-- a tool part's `state.input` is an `args_ref` named for the tool, and each data-URL
-  entry in `state.attachments` a nested `media_ref`;
+- a `file` part with a base64 `data:` URL keeps every member but its `url`, whose
+  value becomes a nested `media_ref` (no part key; the part stays the unit for tags
+  and digests);
+- a tool part's `state.input` is an `args_ref` named for the tool, and each entry in
+  `state.attachments` with a base64 `data:` URL has its `url` replaced by a nested
+  `media_ref` the same way, keeping the attachment's `id` and other members;
 - a `reasoning` part's `text` is a `reasoning_ref`; its provider `metadata` stays;
 - every other string is text, and becomes a nested `text_ref` when it is over 256 KiB
   or the 3 MiB per-message budget's largest-first fallback picks it. That includes a
@@ -349,7 +352,8 @@ row and parts, and replaces large payloads in place with the contract's referenc
   stores as `state.metadata.aft` for every module tool) has each large string
   described separately.
   Identity and pairing members (`id`, `callID`, `tool`, `type`, `status`, `mime`,
-  `url`, signatures and the like) are never described.
+  signatures and the like) are never described, nor is any `url` other than a base64
+  `data:` URL.
 
 Everything a descriptors read serves is computed once, when the entry is stored, and
 kept in `harness_runner_entry_media` (namespace version 7): the digests, the row with

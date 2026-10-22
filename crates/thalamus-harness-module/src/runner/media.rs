@@ -9,12 +9,16 @@
 //!
 //! Payload locations, in message order:
 //!
-//! - a `file` part whose `url` is a `data:…;base64,…` URL is byte-backed media: the whole
-//!   part becomes a `media_ref` carrying its part key. Any other URL stays inline.
+//! - a `file` part whose `url` is a `data:…;base64,…` URL is byte-backed media: the `url`
+//!   value becomes a `media_ref` in place, with no part key of its own (it is nested in
+//!   the part, which stays the unit for tags and digests). The part keeps its `id`,
+//!   `sessionID`, `messageID`, `type`, `mime`, `filename` and every other member. Any
+//!   other URL stays inline.
 //! - a `tool` part's `state.input` is the call's arguments (`args_ref`, with the tool's
-//!   name); each `state.attachments` entry with a data URL is nested media (a `media_ref`
-//!   with no part key, in place of the attachment). The part's `callID`, `tool`, status
-//!   and every other identity stay as they are.
+//!   name); each `state.attachments` entry with a data URL is media the same way as a
+//!   `file` part: its `url` becomes a `media_ref` and the attachment keeps its `id` and
+//!   every other member. The part's `callID`, `tool`, status and every other identity
+//!   stay as they are.
 //! - a `reasoning` part's `text` is reasoning data (`reasoning_ref`); its `metadata`,
 //!   where OpenCode keeps provider signatures and encrypted content, is kept verbatim.
 //! - every other string in the message is text and may become a nested `text_ref`: a
@@ -65,15 +69,10 @@ fn part_payloads(part: &Value, index: usize, out: &mut Vec<Payload>) {
     let at = format!("/parts/{index}");
     let none = |_: &str| false;
     match part["type"].as_str() {
-        Some("file") => match part["url"].as_str().and_then(media::data_url) {
-            Some((mime, bytes)) => out.push(media::media(
-                at,
-                Some(index.to_string()),
-                part["mime"].as_str().unwrap_or(mime),
-                &bytes,
-            )),
-            None => media::strings(part, &at, &none, out),
-        },
+        Some("file") => {
+            file_url(part, &at, out);
+            media::strings(part, &at, &none, out);
+        }
         Some("reasoning") => {
             media::strings(part, &at, &|key| key == "text" || key == "metadata", out);
             if let Some(text) = part["text"].as_str() {
@@ -98,15 +97,8 @@ fn part_payloads(part: &Value, index: usize, out: &mut Vec<Payload>) {
                 .enumerate()
             {
                 let attachment_at = format!("{state_at}/attachments/{j}");
-                match attachment["url"].as_str().and_then(media::data_url) {
-                    Some((mime, bytes)) => out.push(media::media(
-                        attachment_at,
-                        None,
-                        attachment["mime"].as_str().unwrap_or(mime),
-                        &bytes,
-                    )),
-                    None => media::strings(attachment, &attachment_at, &none, out),
-                }
+                file_url(attachment, &attachment_at, out);
+                media::strings(attachment, &attachment_at, &none, out);
             }
             media::strings(
                 state,
@@ -116,6 +108,25 @@ fn part_payloads(part: &Value, index: usize, out: &mut Vec<Payload>) {
             );
         }
         _ => media::strings(part, &at, &none, out),
+    }
+}
+
+/// The media payload of an OpenCode file object (a `file` part or a tool attachment) at
+/// `at`, when its `url` is a base64 data URL. Only the `url` value is the payload: the
+/// reference goes in its place and the object keeps its `id`, `sessionID`, `messageID`,
+/// `type`, `mime`, `filename` and anything else beside it, as the contract requires of
+/// a reference (it replaces only payload bytes, so ids and pairing survive). Because the
+/// reference sits inside the part rather than replacing it, it is a nested reference and
+/// has no part key of its own. Any other URL is not byte-backed and stays inline; `url`
+/// is a structural member, so [`media::strings`] never describes it either way.
+fn file_url(file: &Value, at: &str, out: &mut Vec<Payload>) {
+    if let Some((mime, bytes)) = file["url"].as_str().and_then(media::data_url) {
+        out.push(media::media(
+            media::pointer(at, "url"),
+            None,
+            file["mime"].as_str().unwrap_or(mime),
+            &bytes,
+        ));
     }
 }
 

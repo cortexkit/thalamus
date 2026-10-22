@@ -13754,7 +13754,7 @@ test_file = "crates/thalamus-harness-module/src/runner/tests_media.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
 target = "--lib"
-expect_red = ["runner::tests::media_reads::descriptors_pages_describe_media_in_place_with_full_inline_digests"]
+expect_red = ["runner::tests::media_reads::descriptors_pages_describe_media_in_place_with_full_inline_digests", "runner::tests::media_reads::descriptors_and_inline_pages_carry_the_same_computed_numbers"]
 only = true
 timeout_s = 900
 build_timeout_s = 1800
@@ -13782,12 +13782,12 @@ filter = "runner::tests::media_reads"
 
 [[control]]
 id = "opencode-descriptors-nested-media-has-no-part-key"
-guards = "An image attached to a tool result is described in place, as a nested media_ref without its own part key."
+guards = "An image in a file part or attached to a tool result is described in place, as a nested media_ref without its own part key."
 file = "crates/thalamus-harness-module/src/runner/media.rs"
-old = '''                        attachment_at,
-                        None,'''
-new = '''                        attachment_at,
-                        Some(index.to_string()), // NON-VACUITY BREAK: nested media claims a part key'''
+old = '''            media::pointer(at, "url"),
+            None,'''
+new = '''            media::pointer(at, "url"),
+            Some("0".into()), // NON-VACUITY BREAK: nested media claims a part key'''
 test_file = "crates/thalamus-harness-module/src/runner/tests_media.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
@@ -15144,5 +15144,20 @@ package = "thalamus-core"
 target = "--lib"
 select = "expected"
 expect_red = ["proxy::tests::unavailable_with_message_is_a_retryable_503_carrying_it"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "opencode-descriptors-keep-media-part-identity"
+guards = "A descriptors read of an OpenCode file part or tool attachment replaces only its data URL with the media_ref, so the part's id, session and message ids, MIME and file name stay beside it for pairing."
+file = "crates/thalamus-harness-module/src/runner/media.rs"
+old = '''            media::pointer(at, "url"),'''
+new = '''            at.to_owned(), // NON-VACUITY BREAK: replace the whole file object'''
+test_file = "crates/thalamus-harness-module/src/runner/media/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::media::tests::media_refs_replace_only_the_data_url_and_keep_every_identity_beside_it"]
 timeout_s = 600
 build_timeout_s = 1800

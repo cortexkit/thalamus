@@ -197,14 +197,16 @@ async fn descriptors_pages_describe_media_in_place_with_full_inline_digests() {
     let tool = &described.messages[2].message["parts"][1];
     assert_eq!(tool["callID"], "call_img");
     assert_eq!(tool["tool"], "conformance_echo");
-    let image = &tool["state"]["attachments"][0];
+    let image = &tool["state"]["attachments"][0]["url"];
     assert_eq!(image["type"], "media_ref");
     assert!(image.get("part").is_none(), "nested media has no part key");
     assert_eq!(image["sha256"], sha256_hex(&bytes));
     assert_eq!(image["byte_size"], bytes.len());
+    // A file part keeps its id beside the reference that replaced its data URL.
     let file = &described.messages[3].message["parts"][0];
-    assert_eq!(file["type"], "media_ref");
-    assert_eq!(file["part"], "0");
+    assert_eq!(file["id"], "prt_f");
+    assert_eq!(file["url"]["type"], "media_ref");
+    assert!(file["url"].get("part").is_none());
     // Text and inline-sized payloads are unchanged.
     assert_eq!(described.messages[0].message, inline.messages[0].message);
 }
@@ -356,7 +358,7 @@ async fn a_descriptors_page_of_a_long_image_session_reads_no_entry_body() {
     let messages = described["messages"].as_array().unwrap();
     assert_eq!(messages.len(), IMAGES);
     for (n, message) in messages.iter().enumerate() {
-        let image = &message["message"]["parts"][0]["state"]["attachments"][0];
+        let image = &message["message"]["parts"][0]["state"]["attachments"][0]["url"];
         assert_eq!(image["type"], "media_ref");
         assert_eq!(image["sha256"], digests[n], "image {n}");
         assert_eq!(image["byte_size"], 512 * 1024);

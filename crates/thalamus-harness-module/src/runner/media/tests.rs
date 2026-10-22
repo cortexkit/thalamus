@@ -59,10 +59,9 @@ fn a_tool_results_output_and_each_large_metadata_string_are_described_separately
     assert_eq!(files[2]["type"], "text_ref");
     assert_eq!(files[2]["byte_size"], PART_INLINE_MAX + 2);
     let image = &tool["state"]["attachments"][0];
-    let bytes = thalamus_runner_core::media::base64_bytes(PNG).unwrap();
     assert_eq!(
         *image,
-        json!({"type":"media_ref","kind":"image","mime":"image/png","byte_size":bytes.len(),"sha256":sha256_hex(&bytes),"width":1,"height":1})
+        with_url_ref(&row["parts"][1]["state"]["attachments"][0])
     );
     assert_eq!(
         served["parts"][0], row["parts"][0],
@@ -113,8 +112,77 @@ fn descriptors_describe_the_cleaned_model_text_of_a_tag_rendering_run() {
     assert_eq!(parts[1].tag_kind.as_deref(), Some("assistant_text"));
 }
 
+/// The `media_ref` a descriptors read serves for the 1x1 [`PNG`].
+fn png_ref() -> Value {
+    let bytes = thalamus_runner_core::media::base64_bytes(PNG).unwrap();
+    json!({"type":"media_ref","kind":"image","mime":"image/png","byte_size":bytes.len(),"sha256":sha256_hex(&bytes),"width":1,"height":1})
+}
+
+/// `file` (an OpenCode file part or tool attachment holding [`PNG`] as a data URL) as a
+/// descriptors read must serve it: every member exactly as stored except `url`, which
+/// holds the reference.
+fn with_url_ref(file: &Value) -> Value {
+    let mut expected = file.clone();
+    expected["url"] = png_ref();
+    expected
+}
+
+/// A user's photo and a tool's image attachment, shaped as OpenCode 1 stores them. A
+/// descriptors read replaces only each data URL: the part and attachment ids, session
+/// and message ids, type, MIME, file name and source stay where they were, because a
+/// consumer pairs and edits parts by those ids.
 #[test]
-fn byte_backed_file_parts_become_top_level_media_refs_and_url_files_stay_inline() {
+fn media_refs_replace_only_the_data_url_and_keep_every_identity_beside_it() {
+    let url = format!("data:image/png;base64,{PNG}");
+    let user = json!({
+        "info": {"id": "msg_user", "sessionID": "ses_1", "role": "user", "time": {"created": 1},
+                 "agent": "build", "model": {"providerID": "anthropic", "modelID": "claude"}},
+        "parts": [
+            {"id": "prt_text", "sessionID": "ses_1", "messageID": "msg_user", "type": "text", "text": "what is in @photo.png?"},
+            {"id": "prt_photo", "sessionID": "ses_1", "messageID": "msg_user", "type": "file",
+             "mime": "image/png", "filename": "photo.png", "url": url,
+             "source": {"type": "file", "path": "/work/photo.png", "text": {"value": "@photo.png", "start": 11, "end": 21}}}
+        ]
+    });
+    let assistant = json!({
+        "info": {"id": "msg_tool", "sessionID": "ses_1", "role": "assistant", "parentID": "msg_user",
+                 "time": {"created": 2, "completed": 3}, "providerID": "anthropic", "modelID": "claude"},
+        "parts": [
+            {"id": "prt_tool", "sessionID": "ses_1", "messageID": "msg_tool", "type": "tool", "callID": "toolu_1", "tool": "read",
+             "state": {"status": "completed", "input": {"filePath": "/work/photo.png"}, "output": "Image read successfully",
+                       "title": "photo.png", "metadata": {"truncated": false},
+                       "attachments": [{"id": "prt_attachment", "sessionID": "ses_1", "messageID": "msg_tool",
+                                        "type": "file", "mime": "image/png", "filename": "photo.png", "url": url}],
+                       "time": {"start": 2, "end": 3}}}
+        ]
+    });
+
+    let (described, parts) = describe(&user, false).unwrap();
+    let served = described.serve(0).unwrap();
+    let mut expected = user.clone();
+    expected["parts"][1] = with_url_ref(&user["parts"][1]);
+    assert_eq!(served, expected);
+    assert!(
+        served["parts"][1]["url"].get("part").is_none(),
+        "the reference is nested in its part, so it carries no part key of its own"
+    );
+    assert_eq!(described.digest, content_digest(&user));
+    let keys: Vec<_> = parts.iter().map(|p| p.part.as_str()).collect();
+    assert_eq!(keys, ["0", "1"]);
+    assert_eq!(parts[1].digest, content_digest(&user["parts"][1]));
+
+    let (described, parts) = describe(&assistant, false).unwrap();
+    let served = described.serve(0).unwrap();
+    let mut expected = assistant.clone();
+    expected["parts"][0]["state"]["attachments"][0] =
+        with_url_ref(&assistant["parts"][0]["state"]["attachments"][0]);
+    assert_eq!(served, expected);
+    assert_eq!(described.digest, content_digest(&assistant));
+    assert_eq!(parts[0].digest, content_digest(&assistant["parts"][0]));
+}
+
+#[test]
+fn byte_backed_file_parts_describe_their_url_in_place_and_url_files_stay_inline() {
     let row = json!({
         "info": {"id": "msg_user", "role": "user", "time": {"created": 1}},
         "parts": [
@@ -125,11 +193,16 @@ fn byte_backed_file_parts_become_top_level_media_refs_and_url_files_stay_inline(
     });
     let (described, parts) = describe(&row, false).unwrap();
     let served = described.serve(0).unwrap();
-    assert_eq!(served["parts"][0]["type"], "media_ref");
-    assert_eq!(served["parts"][0]["part"], "0");
-    assert_eq!(served["parts"][1]["kind"], "pdf");
-    assert_eq!(served["parts"][1]["byte_size"], 3);
-    assert_eq!(served["parts"][1]["part"], "1");
+    assert_eq!(served["parts"][0], with_url_ref(&row["parts"][0]));
+    let pdf = &served["parts"][1];
+    assert_eq!(
+        (&pdf["id"], &pdf["type"]),
+        (&json!("prt_pdf"), &json!("file"))
+    );
+    assert_eq!(pdf["url"]["type"], "media_ref");
+    assert_eq!(pdf["url"]["kind"], "pdf");
+    assert_eq!(pdf["url"]["byte_size"], 3);
+    assert!(pdf["url"].get("part").is_none());
     assert_eq!(served["parts"][2], row["parts"][2]);
     assert!(parts.iter().all(|p| p.tag_kind.is_none()));
 }
