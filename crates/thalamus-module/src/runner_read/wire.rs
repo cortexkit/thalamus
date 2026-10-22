@@ -51,16 +51,13 @@ pub(crate) fn bind(
     }
 }
 
-/// The RESPONSE body of an llm-runner role reply: exactly `{"result": <answer>}`,
-/// the answer's encoded bytes kept as they are inside the one envelope. Refusals are
-/// ERROR frames carrying the refusal object and never pass through here. When
-/// llm-runner 0.4.1 publishes, this becomes `cortexkit_role_llm_runner::wire::reply_body`.
-pub(crate) fn reply_body(answer: Vec<u8>) -> Vec<u8> {
-    let mut body = Vec::with_capacity(answer.len() + 11);
-    body.extend_from_slice(br#"{"result":"#);
-    body.extend_from_slice(&answer);
-    body.push(b'}');
-    body
+/// The RESPONSE body of a role reply whose answer the runner encoded as `answer`: the
+/// contract's `{"result": <answer>}`, the answer taken as JSON rather than wrapped as a
+/// string. Encoding it again can change its length, so a page that must fit one
+/// transport frame is measured with this function, the same bytes the frame carries.
+pub(super) fn reply_bytes(answer: &[u8]) -> serde_json::Result<Vec<u8>> {
+    let answer: &RawValue = serde_json::from_slice(answer)?;
+    cortexkit_role_llm_runner::wire::reply_body(answer)
 }
 
 pub(crate) fn handle(
@@ -73,8 +70,13 @@ pub(crate) fn handle(
             .ok_or_else(|| Refusal::new(errors::TRANSIENT))?
             .dispatch(binding, &frame.body)
     });
+    // Refusals are ERROR frames carrying the refusal object, never inside the reply
+    // envelope.
     let (ty, body) = match result {
-        Ok(answer) => (FrameType::Response, reply_body(answer)),
+        Ok(answer) => (
+            FrameType::Response,
+            reply_bytes(&answer).map_err(crate::ModuleError::Json)?,
+        ),
         Err(error) => (
             FrameType::Error,
             serde_json::to_vec(&error).map_err(crate::ModuleError::Json)?,

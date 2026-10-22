@@ -29,7 +29,7 @@ pub(crate) const DEFAULT_BYTES: u64 = 1024 * 1024;
 pub(crate) const MAX_BYTES: u64 = 3 * 1024 * 1024;
 const DEFAULT_LIMIT: u64 = 100;
 const MAX_LIMIT: u64 = 1000;
-const FRAME_LIMIT: usize = 4_194_304;
+const FRAME_LIMIT: usize = cortexkit_role_llm_runner::TRANSPORT_FRAME_LIMIT;
 const OPS: &[&str] = &[
     ops::ROLE_DESCRIBE,
     ops::SESSION_BASELINE,

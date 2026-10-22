@@ -561,3 +561,114 @@ async fn undeclared_role_methods_get_named_role_refusals() {
         assert_eq!(f.sessions_written(), 0);
     }
 }
+
+/// An OpenCode assistant row answering `parent` whose tool call carries `1e15` `count`
+/// times. A read serves the row's bytes as stored, while the reply envelope encodes the
+/// answer again and spells each number out in full (`1000000000000000.0`), so the
+/// wrapped reply is almost four times the size of the answer it wraps.
+fn spelled_out_row(id: &str, parent: &Value, count: usize) -> String {
+    format!(
+        r#"{{"info":{{"id":"{id}","role":"assistant","parentID":{parent},"time":{{"created":2,"completed":3}}}},"parts":[{{"type":"tool","callID":"{id}_call","tool":"read","state":{{"status":"completed","input":{{"n":[{}]}},"output":"ok"}}}}]}}"#,
+        vec!["1e15"; count].join(",")
+    )
+}
+
+/// One `session.read` answer as the runner encodes it, before the reply envelope.
+async fn read_text(f: &Fixture, params: Value) -> String {
+    let body = json!({"method": "session.read", "params": params}).to_string();
+    f.runner.dispatch(&owner(), body.as_bytes()).await.unwrap()
+}
+
+/// A read page is sized by the reply the frame carries, not by the answer before it is
+/// wrapped: two entries whose answers fit one frame together, but whose wrapped reply
+/// does not, are served one page each instead of as one over-frame reply.
+#[tokio::test]
+async fn a_read_page_that_fits_only_unwrapped_drops_its_last_entry() {
+    use super::super::read::{FRAME_HEADER, FRAME_LIMIT};
+    let f = fixture();
+    f.call(&owner(), "session.send", send("hello", "first"))
+        .await
+        .unwrap();
+    let parent = f
+        .host
+        .session(|s| serde_json::from_str::<Value>(&s.rows[0]).unwrap()["info"]["id"].clone());
+    f.host.push_raw(&spelled_out_row("big_a", &parent, 40_000));
+    f.host.push_raw(&spelled_out_row("big_b", &parent, 200_000));
+    let framed =
+        |answer: &str| crate::wire::runner_reply_body(answer).unwrap().len() as u64 + FRAME_HEADER;
+    let max = 3 * 1024 * 1024;
+    let a = read_text(&f, json!({"from_ordinal": 1, "limit": 1, "max_bytes": max})).await;
+    let b = read_text(&f, json!({"from_ordinal": 2, "limit": 1, "max_bytes": max})).await;
+    let mid =
+        |text: &str| serde_json::from_str::<Value>(text).unwrap()["messages"][0]["mid"].clone();
+    assert_eq!((mid(&a), mid(&b)), (json!("big_a"), json!("big_b")));
+    // Both answers together fit the frame as the runner encodes them, so a budget
+    // measured before wrapping would serve them on one page; wrapped, they do not fit.
+    assert!((a.len() + b.len()) as u64 + FRAME_HEADER < FRAME_LIMIT);
+    assert!(framed(&a) + framed(&b) > FRAME_LIMIT + 1024);
+    let both = read_text(&f, json!({"from_ordinal": 1, "limit": 2, "max_bytes": max})).await;
+    assert!(framed(&both) <= FRAME_LIMIT);
+    let page: Value = serde_json::from_str(&both).unwrap();
+    assert_eq!(
+        page["messages"].as_array().unwrap().len(),
+        1,
+        "the page did not shrink"
+    );
+    assert_eq!(page["messages"][0]["mid"], "big_a");
+    assert_eq!(page["next_from_ordinal"], 2);
+    // The dropped entry is served on the next page, alone, within the frame.
+    assert!(framed(&b) <= FRAME_LIMIT);
+}
+
+/// `run.tool_calls` for a run whose only call carries an argument of `len` bytes: the
+/// answer as the runner encodes it, before the reply envelope, or the refusal.
+async fn tool_page(len: usize) -> Result<String, Refusal> {
+    let f = fixture();
+    let first = f
+        .call(&owner(), "session.send", send("hello", "first"))
+        .await
+        .unwrap();
+    let parent = f
+        .host
+        .session(|s| serde_json::from_str::<Value>(&s.rows[0]).unwrap()["info"]["id"].clone());
+    let row = json!({"info":{"id":"huge", "role":"assistant","parentID":parent,"time":{"completed":1}},"parts":[{"type":"tool","callID":"big","tool":"read","state":{"status":"completed","input":{"large":"x".repeat(len)},"output":"ok"}}]});
+    f.host.push_raw(&row.to_string());
+    let body = json!({"method": "run.tool_calls", "params": {"run_id": first["run_id"]}});
+    f.runner
+        .dispatch(&owner(), body.to_string().as_bytes())
+        .await
+}
+
+/// A tool-call page is sized by the reply the frame carries. A call whose page is a few
+/// bytes under the frame as the runner encodes it, but over once the reply envelope
+/// wraps it, is refused by name, never sent.
+#[tokio::test]
+async fn a_tool_call_page_that_fits_only_unwrapped_is_refused_by_name() {
+    use super::super::read::{FRAME_HEADER, FRAME_LIMIT};
+    // Measured here, independently of the runner's own sizing: a small page served,
+    // as the runner encodes it and as the frame carries it. Each byte of the argument
+    // is one byte of either, so the length that puts the framed reply 5 bytes over the
+    // frame follows from it.
+    let small = 1000;
+    let answer = tool_page(small).await.unwrap();
+    let wrapped = crate::wire::runner_reply_body(&answer).unwrap().len() as u64;
+    let envelope = wrapped - answer.len() as u64;
+    let len = small + (FRAME_LIMIT + 5 - FRAME_HEADER - wrapped) as usize;
+    // Framed, 5 bytes over the frame; as the runner encodes it, `envelope` bytes fewer,
+    // which is under the frame.
+    assert!(FRAME_LIMIT + 5 - envelope <= FRAME_LIMIT, "{envelope}");
+    let refusal = tool_page(len)
+        .await
+        .expect_err("an over-frame tool-call page was served");
+    assert_eq!(refusal.code, "reply_too_large");
+    let detail = refusal.detail.unwrap();
+    assert_eq!(detail["subject"]["kind"], "tool_call");
+    assert_eq!(detail["bytes"], FRAME_LIMIT + 5);
+    // One byte shorter leaves the framed reply 4 bytes over, still refused; five bytes
+    // shorter puts it exactly at the frame, and it is served.
+    assert!(tool_page(len - 1).await.is_err());
+    assert!(
+        tool_page(len - 5).await.is_ok(),
+        "a page exactly at the frame was refused"
+    );
+}

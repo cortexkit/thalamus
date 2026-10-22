@@ -483,15 +483,11 @@ async fn role_replies_leave_the_module_wrapped_in_one_result_member() {
             subc_protocol::FrameType::Response,
             "{method}"
         );
-        let body: Value = serde_json::from_slice(&frame.body).unwrap();
-        let keys: Vec<&String> = body
-            .as_object()
-            .unwrap_or_else(|| panic!("{method}: {body}"))
-            .keys()
-            .collect();
-        assert_eq!(keys, ["result"], "{method} is not wrapped once: {body}");
+        // The contract's reader refuses a bare answer or extra top-level members.
+        let answer: Value = cortexkit_role_llm_runner::wire::read_reply(&frame.body)
+            .unwrap_or_else(|e| panic!("{method} is not wrapped once: {e}"));
         assert_eq!(
-            body["result"],
+            answer,
             serde_json::from_str::<Value>(&text).unwrap(),
             "{method}"
         );

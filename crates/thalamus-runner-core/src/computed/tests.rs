@@ -302,7 +302,11 @@ fn an_overflowing_checkpoint_is_refused_by_name_not_saturated() {
     ];
     assert!(matches!(
         Numbering::compute(basis("l", u64::MAX - 1, None), &stream),
-        Err(TagError::NumbersExhausted { .. })
+        Err(TagError::NumberingOverflow {
+            checkpoint,
+            counted: 2,
+            ..
+        }) if checkpoint == u64::MAX - 1
     ));
     let full = Numbering::compute(basis("l", u64::MAX - 1, None), &stream[..1]).unwrap();
     assert_eq!(full.number_of("m0", "0"), Some(u64::MAX));
@@ -317,8 +321,44 @@ fn an_overflowing_checkpoint_is_refused_by_name_not_saturated() {
         .unwrap();
     assert!(matches!(
         tagger.observe(basis("l", u64::MAX - 1, None), &stream, true),
-        Err(TagError::NumbersExhausted { .. })
+        Err(TagError::NumberingOverflow {
+            checkpoint: u64::MAX,
+            counted: 1,
+            ..
+        })
     ));
+}
+
+/// The contract's overflow vector: two counted parts from `u64::MAX - 1`, with a part
+/// between them that does not count. The second counted part has no number left, so
+/// the computation returns `TagError::NumberingOverflow` and no part is given
+/// `u64::MAX` twice.
+#[test]
+fn numbering_past_the_top_is_refused_as_overflow_never_a_repeated_number() {
+    let stream = vec![
+        part("m0", "0", Kind::UserText, 0),
+        part("m0", "1", Kind::Reasoning, 1),
+        part("m1", "0", Kind::AssistantText, 2),
+    ];
+    let refused = Numbering::compute(basis("l", u64::MAX - 1, None), &stream).unwrap_err();
+    assert!(
+        matches!(
+            &refused,
+            TagError::NumberingOverflow { session, checkpoint, counted: 2 }
+                if session == SESSION && *checkpoint == u64::MAX - 1
+        ),
+        "{refused:?}"
+    );
+    assert!(
+        refused.to_string().starts_with("numbering_overflow:"),
+        "{refused}"
+    );
+    // One number lower, the same parts end exactly at the top and are numbered.
+    let fits = Numbering::compute(basis("l", u64::MAX - 2, None), &stream).unwrap();
+    assert_eq!(
+        numbers(&fits, &stream),
+        [Some(u64::MAX - 1), None, Some(u64::MAX)]
+    );
 }
 
 #[test]

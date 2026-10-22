@@ -156,22 +156,56 @@ fn completed_steps(rows: &[&Row]) -> u64 {
         .count() as u64
 }
 
+/// Whether `row`, a finished model step, asked for a tool call that leads to another
+/// step. Read from the step's own tool parts, never from OpenCode's `finish`: OpenCode
+/// 1.18.35 copies `finish` from the provider's reported finish reason
+/// (`packages/opencode/src/session/processor.ts:457`), and a provider can report
+/// `unknown` for a step with no tool call, or `stop` for one with tool calls. OpenCode
+/// itself keeps looping on a tool part (`prompt.ts:1106-1116`) unless the provider ran
+/// the tool (`metadata.providerExecuted`), which needs no further model step.
+fn requested_tool_call(row: &Row) -> bool {
+    if row.tool_calls.is_empty() {
+        return false;
+    }
+    let value: Value = serde_json::from_str(row.raw.get()).unwrap_or(Value::Null);
+    value["parts"].as_array().is_some_and(|parts| {
+        parts
+            .iter()
+            .any(|part| part["type"] == "tool" && part["metadata"]["providerExecuted"] != true)
+    })
+}
+
+/// The run's newest finished model step, when it finished without an error.
+fn last_good_step<'a>(rows: &[&'a Row]) -> Option<&'a Row> {
+    rows.iter()
+        .rev()
+        .find(|r| r.role == "assistant" && !r.summary && r.completed)
+        .copied()
+        .filter(|r| r.error.is_none())
+}
+
 /// Whether a run whose host rows are `rows` has used its last allowed step and that
-/// step asked for another (it ended on tool calls): the run ends `max_steps` instead.
-/// A last step that answered in full completes the run as usual.
+/// step asked for a tool call that would need another step: the run ends `max_steps`
+/// (CONTRACT.md §9.3.1). A last step with no tool call ends the run `completed`
+/// instead ([`answered_at_limit`]).
 pub(super) fn reached(max_steps: Option<u64>, rows: &[&Row]) -> bool {
     let Some(max) = max_steps else {
         return false;
     };
-    let steps = completed_steps(rows);
-    let last = rows
-        .iter()
-        .rev()
-        .find(|r| r.role == "assistant" && !r.summary && r.completed);
-    steps >= max
-        && last.is_some_and(|r| {
-            r.error.is_none() && matches!(r.finish.as_deref(), Some("tool-calls" | "unknown"))
-        })
+    completed_steps(rows) >= max && last_good_step(rows).is_some_and(requested_tool_call)
+}
+
+/// Whether a run whose host rows are `rows` has used its last allowed step and that
+/// step asked for no tool call: the run ends `completed` with that step as its final
+/// message, whatever finish reason OpenCode recorded for it. OpenCode keeps looping
+/// after a step it reports as `unknown`, so the run has to end here rather than wait
+/// for the host to go idle; the step OpenCode starts next is refused by
+/// [`Runner::step_limits`].
+pub(super) fn answered_at_limit(max_steps: Option<u64>, rows: &[&Row]) -> bool {
+    let Some(max) = max_steps else {
+        return false;
+    };
+    completed_steps(rows) >= max && last_good_step(rows).is_some_and(|r| !requested_tool_call(r))
 }
 
 /// How long the runner waits for OpenCode to abort a run held at its step limit before
@@ -182,7 +216,8 @@ impl Runner {
     /// The limits for the model step OpenCode is about to send in `session_ref`.
     ///
     /// The step belongs to the run of the newest message OpenCode holds: its user
-    /// message, or that run's latest answer. If that run already ended `max_steps`, the
+    /// message, or that run's latest answer. If that run already ended at its step limit
+    /// (`max_steps`, or `completed` on its last allowed step), the
     /// step is the one past its limit: the runner aborts the host's run while the step
     /// is held and refuses it, so nothing is sent. Otherwise the step carries the
     /// session's output cap, and is marked final when it is the run's last allowed
@@ -219,9 +254,13 @@ impl Runner {
             (session, run, steps)
         };
         let limits = of_session(&session.frozen);
+        // A run that ended at its step limit takes no further step: one that ended
+        // `max_steps`, and one that completed on its last allowed step while OpenCode
+        // went on to start another (it does after a step it records as `unknown`).
         if run.as_ref().is_some_and(|r| {
             r.lineage == session.lineage
-                && r.state == cortexkit_role_llm_runner::run::states::MAX_STEPS
+                && (r.state == cortexkit_role_llm_runner::run::states::MAX_STEPS
+                    || (r.state == "completed" && limits.max_steps.is_some_and(|max| steps >= max)))
         }) {
             tracing::info!(target: "runner", reason = "max_steps", "model step past the run's step limit refused; aborting the host run");
             if let Some(host) = &session.host {

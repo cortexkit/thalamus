@@ -288,20 +288,38 @@ impl RunnerRead {
         if tail {
             page.messages.reverse();
         }
-        if let (Some(last), Some(snapshot)) = (page.messages.last(), &snapshot) {
-            if Some(last.ordinal) < snapshot.last {
-                page.next_from_ordinal = Some(last.ordinal + 1);
+        // The page is measured as the frame carries it: wrapped in the reply envelope,
+        // encoded again, with the frame header. A page over the frame drops its message
+        // farthest from where the read started (a tail read keeps its newest messages)
+        // until it fits; a single message that still does not fit is refused.
+        let encoded = loop {
+            page.next_from_ordinal = match (page.messages.last(), &snapshot) {
+                (Some(last), Some(snapshot)) if Some(last.ordinal) < snapshot.last => {
+                    Some(last.ordinal + 1)
+                }
+                _ => None,
+            };
+            let encoded = encode(&page)?;
+            let frame_bytes = super::wire::reply_bytes(&encoded)
+                .map_err(Refusal::unavailable)?
+                .len()
+                + subc_protocol::HEADER_LEN;
+            if frame_bytes <= FRAME_LIMIT {
+                break encoded;
             }
-        }
-        let encoded = encode(&page)?;
-        let frame_bytes = encoded.len() + subc_protocol::HEADER_LEN;
-        if frame_bytes > FRAME_LIMIT {
-            let mut refusal = Refusal::new(errors::REPLY_TOO_LARGE);
-            refusal.detail = Some(
-                json!({"bytes": frame_bytes, "limit": FRAME_LIMIT, "subject": {"kind": "message", "session": binding.identity.session, "ordinal": page.messages[0].ordinal}}),
-            );
-            return Err(refusal);
-        }
+            if page.messages.len() <= 1 {
+                let mut refusal = Refusal::new(errors::REPLY_TOO_LARGE);
+                refusal.detail = Some(
+                    json!({"bytes": frame_bytes, "limit": FRAME_LIMIT, "subject": {"kind": "message", "session": binding.identity.session, "ordinal": page.messages.first().map(|m| m.ordinal)}}),
+                );
+                return Err(refusal);
+            }
+            if tail {
+                page.messages.remove(0);
+            } else {
+                page.messages.pop();
+            }
+        };
         #[cfg(feature = "replay-harness")]
         {
             // Count only successful pages, including the highest ordinal actually

@@ -89,17 +89,17 @@ pub async fn rpc(
 }
 /// The answer inside an llm-runner role RESPONSE body, which must be exactly
 /// `{"result": <answer>}`. The kit checks typed answers, so the envelope is removed
-/// here, and any other body shape (a bare answer, extra members) fails the call by
-/// name rather than reaching the kit. Refusals are ERROR frames and never get here.
+/// here by the contract's reader, and any other body shape (a bare answer, extra
+/// members) fails the call by name rather than reaching the kit. Refusals are ERROR
+/// frames and never get here.
 fn role_answer(method: &str, body: Value) -> Result<Value, RouteFailure> {
-    match body {
-        Value::Object(mut members) if members.len() == 1 && members.contains_key("result") => {
-            Ok(members.remove("result").unwrap())
-        }
-        other => Err(failure(format!(
-            "{method} reply is not exactly {{\"result\": <answer>}}: {other}"
-        ))),
-    }
+    let bytes = serde_json::to_vec(&body).map_err(failure)?;
+    cortexkit_role_llm_runner::wire::read_reply(&bytes).map_err(|error| {
+        failure(format!(
+            "{method} reply is not exactly {{\"result\": <answer>}} ({}): {body}",
+            error.name()
+        ))
+    })
 }
 
 pub struct Route {

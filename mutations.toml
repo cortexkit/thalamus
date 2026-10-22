@@ -7461,8 +7461,8 @@ build_timeout_s = 1800
 id = "gateway-runner-reply-envelope"
 guards = "Every llm-runner role RESPONSE body is exactly {\"result\": <answer>}, never the bare answer."
 file = "crates/thalamus-module/src/runner_read/wire.rs"
-old = 'Ok(answer) => (FrameType::Response, reply_body(answer)),'
-new = 'Ok(answer) => (FrameType::Response, answer), // NON-VACUITY BREAK'
+old = 'cortexkit_role_llm_runner::wire::reply_body(answer)'
+new = 'Ok::<_, serde_json::Error>(answer.get().as_bytes().to_vec()) /* NON-VACUITY BREAK */'
 test_file = "crates/thalamus-module/src/runner_read/tests.rs"
 runner = "cargo"
 package = "thalamus-module"
@@ -7715,8 +7715,8 @@ build_timeout_s = 1800
 id = "llm-runner030-tool-frame-refusal"
 guards = "A whole tool call that exceeds one transport frame is refused, never served or truncated."
 file = "crates/thalamus-harness-module/src/runner/tool_calls.rs"
-old = 'if framed > 4_194_304 {'
-new = 'if framed > 4_194_304 && false { /* NON-VACUITY BREAK */'
+old = 'if framed <= super::read::FRAME_LIMIT {'
+new = 'if framed <= super::read::FRAME_LIMIT || true { // NON-VACUITY BREAK'
 test_file = "crates/thalamus-harness-module/src/runner/tests_030.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
@@ -7724,6 +7724,51 @@ target = "--lib"
 expect_red = ["runner::tests::upgrade::tool_call_frame_overflow_is_refused_without_truncating_args"]
 select = "expected"
 timeout_s = 120
+build_timeout_s = 1800
+
+[[control]]
+id = "gateway-read-page-sized-by-wrapped-reply"
+guards = "A gateway read page is measured as the frame carries it, after the reply envelope encodes it again: a page that fits only unwrapped shrinks, and a single message that fits only unwrapped is refused reply_too_large."
+file = "crates/thalamus-module/src/runner_read/store.rs"
+old = """let frame_bytes = super::wire::reply_bytes(&encoded)"""
+new = """let frame_bytes = Ok::<_, serde_json::Error>(encoded.clone()) // NON-VACUITY BREAK: measure the answer unwrapped"""
+test_file = "crates/thalamus-module/src/runner_read/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["runner_read::tests::a_page_that_fits_only_unwrapped_drops_its_last_message", "runner_read::tests::a_single_message_that_fits_only_unwrapped_is_refused_by_name"]
+select = "expected"
+timeout_s = 900
+build_timeout_s = 1800
+
+[[control]]
+id = "harness-read-page-sized-by-wrapped-reply"
+guards = "A harness read page is measured as the frame carries it, after the reply envelope encodes it again: a page that fits only unwrapped drops its last entry."
+file = "crates/thalamus-harness-module/src/runner/read.rs"
+old = """let framed = crate::wire::runner_reply_body(&page)"""
+new = """let framed = Ok::<_, serde_json::Error>(page.clone().into_bytes()) // NON-VACUITY BREAK: measure the answer unwrapped"""
+test_file = "crates/thalamus-harness-module/src/runner/tests_030.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::upgrade::a_read_page_that_fits_only_unwrapped_drops_its_last_entry"]
+select = "expected"
+timeout_s = 900
+build_timeout_s = 1800
+
+[[control]]
+id = "harness-tool-call-page-sized-by-wrapped-reply"
+guards = "A run.tool_calls page is measured as the frame carries it, envelope included: a call that fits only unwrapped is refused reply_too_large."
+file = "crates/thalamus-harness-module/src/runner/tool_calls.rs"
+old = """let framed = crate::wire::runner_reply_body(&value.to_string())"""
+new = """let framed = Ok::<_, serde_json::Error>(value.to_string().into_bytes()) // NON-VACUITY BREAK: measure the answer unwrapped"""
+test_file = "crates/thalamus-harness-module/src/runner/tests_030.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::upgrade::a_tool_call_page_that_fits_only_unwrapped_is_refused_by_name"]
+select = "expected"
+timeout_s = 900
 build_timeout_s = 1800
 
 [[control]]
@@ -7805,8 +7850,8 @@ build_timeout_s = 1800
 id = "llm-runner-wire-reply-envelope"
 guards = "Every llm-runner role RESPONSE body is exactly {\"result\": <answer>}, never the bare answer."
 file = "crates/thalamus-harness-module/src/wire.rs"
-old = 'let body = format!("{{\"result\":{text}}}");'
-new = 'let body = text.to_owned(); // NON-VACUITY BREAK'
+old = 'let body = cortexkit_role_llm_runner::wire::reply_body(answer)?;'
+new = 'let body = answer.get().as_bytes().to_vec(); // NON-VACUITY BREAK'
 test_file = "crates/thalamus-harness-module/src/wire.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
@@ -8645,8 +8690,8 @@ timeout_s = 60
 id = "llm-runner-max-steps-ends-the-run"
 guards = "A run whose last allowed step asked for more ends max_steps, and the step past the limit is refused with the host run aborted."
 file = "crates/thalamus-harness-module/src/runner/run_params.rs"
-old = """    steps >= max"""
-new = """    steps > max // NON-VACUITY BREAK"""
+old = """    completed_steps(rows) >= max && last_good_step(rows).is_some_and(requested_tool_call)"""
+new = """    completed_steps(rows) > max && last_good_step(rows).is_some_and(requested_tool_call) // NON-VACUITY BREAK"""
 test_file = "crates/thalamus-harness-module/src/runner/tests_run_limits.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
@@ -8667,6 +8712,81 @@ runner = "cargo"
 package = "thalamus-harness-module"
 target = "--lib"
 expect_red = ["runner::tests::run_limits::max_steps_ends_the_run_at_the_step_past_its_limit_with_the_calls_never_executed"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "llm-runner-max-steps-decided-by-tool-calls"
+guards = "A run ends max_steps only when its last allowed step requests a tool call that needs another model step, whatever finish reason OpenCode recorded."
+file = "crates/thalamus-harness-module/src/runner/run_params.rs"
+old = """fn requested_tool_call(row: &Row) -> bool {"""
+new = """fn requested_tool_call(row: &Row) -> bool { return matches!(row.finish.as_deref(), Some("tool-calls" | "unknown")); // NON-VACUITY BREAK"""
+test_file = "crates/thalamus-harness-module/src/runner/tests_run_limits.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::run_limits::a_last_step_reported_unknown_without_a_tool_call_completes_the_run_with_its_answer", "runner::tests::run_limits::a_last_step_reported_stop_with_a_tool_call_ends_the_run_max_steps", "runner::tests::run_limits::a_last_step_whose_only_tool_ran_at_the_provider_completes_the_run"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "llm-runner-max-steps-provider-executed-tool"
+guards = "A tool the provider ran itself needs no further step, so a last allowed step whose only tool the provider ran completes the run."
+file = "crates/thalamus-harness-module/src/runner/run_params.rs"
+old = """.any(|part| part["type"] == "tool" && part["metadata"]["providerExecuted"] != true)"""
+new = """.any(|part| part["type"] == "tool") // NON-VACUITY BREAK"""
+test_file = "crates/thalamus-harness-module/src/runner/tests_run_limits.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::run_limits::a_last_step_whose_only_tool_ran_at_the_provider_completes_the_run"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "llm-runner-max-steps-answered-completes"
+guards = "A last allowed step with no tool call completes the run, even when OpenCode records its finish as unknown and starts another step."
+file = "crates/thalamus-harness-module/src/runner/events.rs"
+old = """None if super::run_params::answered_at_limit(max_steps, &mine) => {"""
+new = """None if false && super::run_params::answered_at_limit(max_steps, &mine) => { // NON-VACUITY BREAK"""
+test_file = "crates/thalamus-harness-module/src/runner/tests_run_limits.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::run_limits::a_last_step_reported_unknown_without_a_tool_call_completes_the_run_with_its_answer", "runner::tests::run_limits::a_last_step_whose_only_tool_ran_at_the_provider_completes_the_run"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "llm-runner-max-steps-completed-run-takes-no-step"
+guards = "When OpenCode starts another step after the run completed on its last allowed step, the runner refuses that step before it is sent and aborts the host run."
+file = "crates/thalamus-harness-module/src/runner/run_params.rs"
+old = """|| (r.state == "completed" && limits.max_steps.is_some_and(|max| steps >= max)))"""
+new = """|| (false && r.state == "completed" && limits.max_steps.is_some_and(|max| steps >= max))) // NON-VACUITY BREAK"""
+test_file = "crates/thalamus-harness-module/src/runner/tests_run_limits.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::run_limits::a_last_step_reported_unknown_without_a_tool_call_completes_the_run_with_its_answer", "runner::tests::run_limits::a_last_step_whose_only_tool_ran_at_the_provider_completes_the_run"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "llm-runner-final-message-skips-errored-steps"
+guards = "A step recorded with an error after a run completed (the refused step past its limit) never becomes the run's final message."
+file = "crates/thalamus-harness-module/src/runner/store/projections.rs"
+old = """            if !facts.errored {"""
+new = """            if true { // NON-VACUITY BREAK"""
+test_file = "crates/thalamus-harness-module/src/runner/tests_run_limits.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::run_limits::a_last_step_reported_unknown_without_a_tool_call_completes_the_run_with_its_answer", "runner::tests::run_limits::a_last_step_whose_only_tool_ran_at_the_provider_completes_the_run"]
 select = "expected"
 timeout_s = 600
 build_timeout_s = 1800
@@ -13203,9 +13323,9 @@ select = "expected"
 id = "harness-runner-result-reads-only-final-message"
 guards = "run.result reads only the final message's body; usage and positions come from the stored summary."
 file = "crates/thalamus-harness-module/src/runner/read.rs"
-old = "        // The final message is the run's newest assistant entry, or with none its newest"
+old = "        // The final message is the run's newest assistant entry without an error; when"
 new = '''        let _ = self.store.snapshot(session_ref, |tx| tx.full_entry_snapshot(&session.lineage))?; // NON-VACUITY BREAK
-        // The final message is the run's newest assistant entry, or with none its newest'''
+        // The final message is the run's newest assistant entry without an error; when'''
 test_file = "crates/thalamus-harness-module/src/runner/tests_projections.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
@@ -13952,7 +14072,7 @@ test_file = "crates/thalamus-module/src/runner_read/tests.rs"
 runner = "cargo"
 package = "thalamus-module"
 target = "--bin ck-thalamus"
-expect_red = ["runner_read::tests::descriptors_resolve_answers_a_counted_image_with_the_published_reference"]
+expect_red = ["runner_read::tests::descriptors_resolve_answers_the_published_vector"]
 only = true
 timeout_s = 900
 build_timeout_s = 1800
@@ -14203,14 +14323,14 @@ expect_red = ["computed::tests::computed_cleaning_matches_standalone_exclusions"
 id = "computed-tags-overflow-refused"
 guards = "A checkpoint plus counted parts beyond a number's range is refused by name instead of saturating into repeated numbers."
 file = "crates/thalamus-runner-core/src/computed.rs"
-old = '''            .checked_add(counted)'''
-new = '''            .checked_add(0) /* NON-VACUITY BREAK: let the helper saturate */'''
+old = '''let numbers = tags::try_number_parts(highest, &rendered).map_err(|overflow| {'''
+new = '''let numbers = tags::try_number_parts(highest.min(u64::MAX - rendered.len() as u64), &rendered).map_err(|overflow| { /* NON-VACUITY BREAK: clamp the checkpoint so the overflow is never seen */'''
 test_file = "crates/thalamus-runner-core/src/computed/tests.rs"
 runner = "cargo"
 package = "thalamus-runner-core"
 target = "--lib"
 select = "expected"
-expect_red = ["computed::tests::an_overflowing_checkpoint_is_refused_by_name_not_saturated"]
+expect_red = ["computed::tests::an_overflowing_checkpoint_is_refused_by_name_not_saturated", "computed::tests::numbering_past_the_top_is_refused_as_overflow_never_a_repeated_number"]
 
 [[control]]
 id = "computed-tags-step-boundary"

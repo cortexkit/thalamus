@@ -21,8 +21,11 @@ pub(crate) struct RunFacts {
     pub start: Option<u64>,
     /// The run's newest entry of any role.
     pub last_entry: Option<u64>,
-    /// The run's newest assistant entry and how it finished.
+    /// The run's newest assistant entry without an error: the answer a completed run
+    /// reports. A step OpenCode records as aborted or failed after the run has already
+    /// completed (the step past a step limit, refused) never replaces it.
     pub final_assistant: Option<u64>,
+    /// How the run's newest assistant entry finished, error or not.
     pub final_finish: Option<String>,
     /// The last ordinal folded in.
     pub through: Option<u64>,
@@ -37,7 +40,9 @@ impl RunFacts {
         self.start.get_or_insert(ordinal);
         self.last_entry = Some(ordinal);
         if facts.assistant {
-            self.final_assistant = Some(ordinal);
+            if !facts.errored {
+                self.final_assistant = Some(ordinal);
+            }
             self.final_finish = facts.finish;
         }
         if facts.step {

@@ -4,7 +4,7 @@
 //! A number is the checkpoint (how many counted parts came before the cut) plus the
 //! part's position among the counted parts the runner renders from the cut, in the
 //! order it renders them. The contract crate owns the rules: which kinds count
-//! ([`tags::counts`]), the numbering itself ([`tags::number_parts`]) and the cleaning of
+//! ([`tags::counts`]), the numbering itself ([`tags::try_number_parts`]) and the cleaning of
 //! the model's own text ([`tags::exposed_model_text`]). This module only feeds them a
 //! runner's parts and keeps the answer so that each step does not start from scratch.
 //!
@@ -200,9 +200,9 @@ pub struct Numbering {
 impl Numbering {
     /// Number `stream`, every part of the lineage in storage order, from the basis's
     /// cut. Refused when the cut is not in the stream, when one identity appears
-    /// twice, or when the checkpoint plus the counted parts would not fit a `u64`:
-    /// the contract's helper saturates at the top, which would give two parts one
-    /// number, so the sum is checked before it runs.
+    /// twice, or when the checkpoint plus the counted parts would not fit a `u64`
+    /// ([`TagError::NumberingOverflow`]): numbering past the top would give two
+    /// parts one number.
     pub fn compute(basis: Basis, stream: &[Counted]) -> Result<Self, TagError> {
         static GENERATIONS: AtomicU64 = AtomicU64::new(1);
         let start = match basis.cut() {
@@ -235,13 +235,7 @@ impl Numbering {
 
     /// Number `parts`, all of which render after every part numbered so far.
     fn number(&mut self, parts: &[Counted]) -> Result<(), TagError> {
-        let counted = parts.iter().filter(|part| tags::counts(part.kind)).count() as u64;
         let highest = self.highest();
-        highest
-            .checked_add(counted)
-            .ok_or_else(|| TagError::NumbersExhausted {
-                session: self.basis.session.clone(),
-            })?;
         // Rendered order, never storage order. The sort is stable, so parts at one
         // position keep the order they are stored in.
         let mut order: Vec<usize> = (0..parts.len()).collect();
@@ -250,10 +244,16 @@ impl Numbering {
             .iter()
             .map(|&index| RenderedPart::new(parts[index].kind, parts[index].rendered_at))
             .collect();
-        for (at, number) in tags::number_parts(highest, &rendered)
-            .into_iter()
-            .enumerate()
-        {
+        // The contract's numbering refuses parts that would pass `u64::MAX` rather
+        // than repeat a number; that refusal is returned as `NumberingOverflow`.
+        let numbers = tags::try_number_parts(highest, &rendered).map_err(|overflow| {
+            TagError::NumberingOverflow {
+                session: self.basis.session.clone(),
+                checkpoint: overflow.checkpoint,
+                counted: overflow.counted,
+            }
+        })?;
+        for (at, number) in numbers.into_iter().enumerate() {
             let part = &parts[order[at]];
             if let Some(number) = number {
                 if self.numbers.insert(part.id.clone(), number).is_some() {

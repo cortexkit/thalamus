@@ -273,18 +273,12 @@ async fn real_daemon_handshake_role_describe_and_clean_eof() {
         json!({"method":"role.describe","params":{}}),
     )
     .await;
-    // The llm-runner surface answers on the module's own management route, its
-    // reply body exactly `{"result": <answer>}`.
-    assert_eq!(
-        result.as_object().map(|body| body.len()),
-        Some(1),
-        "{result}"
-    );
-    assert_eq!(
-        result["result"]["extensions"],
-        json!(["harness.delete"]),
-        "{result}"
-    );
+    // The llm-runner surface answers on the module's own management route. Its reply
+    // body is exactly `{"result": <answer>}`, which the contract's reader checks.
+    let answer: Value =
+        cortexkit_role_llm_runner::wire::read_reply(&serde_json::to_vec(&result).unwrap())
+            .unwrap_or_else(|e| panic!("role.describe is not wrapped once: {e}: {result}"));
+    assert_eq!(answer["extensions"], json!(["harness.delete"]), "{result}");
     daemon.child.kill().unwrap();
     daemon.child.wait().unwrap();
     wait_for_file(&exit_file).await;

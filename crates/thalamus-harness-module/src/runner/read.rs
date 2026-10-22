@@ -20,7 +20,7 @@ use serde_json::value::RawValue;
 use thalamus_harness::contract::DeliveryId;
 
 /// The transport frame limit a complete reply must fit, header included.
-pub(super) const FRAME_LIMIT: u64 = 4_194_304;
+pub(super) const FRAME_LIMIT: u64 = cortexkit_role_llm_runner::TRANSPORT_FRAME_LIMIT as u64;
 pub(super) const FRAME_HEADER: u64 = 21;
 pub(super) const DEFAULT_LIMIT: u64 = 50;
 pub(super) const MAX_LIMIT: u64 = 500;
@@ -558,39 +558,55 @@ impl Runner {
         if start.is_none() {
             picked.reverse();
         }
-        let next = picked
-            .last()
-            .map(|(index, _)| index + 1)
-            .or(start)
-            .filter(|next| *next < catalog.entry_count as usize);
-        let mut page = format!(
-            "{{\"lineage_id\":{},\"messages\":[{}]",
-            json!(session.lineage),
-            picked
-                .iter()
-                .map(|(_, e)| e.as_str())
-                .collect::<Vec<_>>()
-                .join(",")
-        );
-        if let Some(next) = next {
-            page.push_str(&format!(",\"next_from_ordinal\":{next}"));
+        // The page is measured as the frame carries it: wrapped in the reply envelope,
+        // encoded again, with the frame header. A page over the frame drops its entry
+        // farthest from where the read started (a tail read keeps its newest entries)
+        // until it fits; a single entry that still does not fit is refused.
+        loop {
+            let next = picked
+                .last()
+                .map(|(index, _)| index + 1)
+                .or(start)
+                .filter(|next| *next < catalog.entry_count as usize);
+            let mut page = format!(
+                "{{\"lineage_id\":{},\"messages\":[{}]",
+                json!(session.lineage),
+                picked
+                    .iter()
+                    .map(|(_, e)| e.as_str())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            );
+            if let Some(next) = next {
+                page.push_str(&format!(",\"next_from_ordinal\":{next}"));
+            }
+            if let Some(head) = &head {
+                page.push_str(&format!(",\"head\":{}", Value::Object(head.to_head())));
+            }
+            page.push('}');
+            let framed = crate::wire::runner_reply_body(&page)
+                .map_err(|_| Refusal::transient("a session.read page cannot be encoded"))?
+                .len() as u64
+                + FRAME_HEADER;
+            if framed <= FRAME_LIMIT {
+                return Ok(page);
+            }
+            if picked.len() <= 1 {
+                let ordinal = picked.first().map_or(0, |(i, _)| *i as u64);
+                return Err(Refusal::new(
+                    errors::REPLY_TOO_LARGE,
+                    "the message does not fit one transport frame",
+                    Some(
+                        json!({"bytes": framed, "limit": FRAME_LIMIT, "subject": {"kind": "message", "session": session_ref, "ordinal": ordinal}}),
+                    ),
+                ));
+            }
+            if start.is_none() {
+                picked.remove(0);
+            } else {
+                picked.pop();
+            }
         }
-        if let Some(head) = head {
-            page.push_str(&format!(",\"head\":{}", Value::Object(head.to_head())));
-        }
-        page.push('}');
-        let framed = page.len() as u64 + FRAME_HEADER;
-        if framed > FRAME_LIMIT {
-            let ordinal = picked.first().map_or(0, |(i, _)| *i as u64);
-            return Err(Refusal::new(
-                errors::REPLY_TOO_LARGE,
-                "the message does not fit one transport frame",
-                Some(
-                    json!({"bytes": framed, "limit": FRAME_LIMIT, "subject": {"kind": "message", "session": session_ref, "ordinal": ordinal}}),
-                ),
-            ));
-        }
-        Ok(page)
     }
 
     /// One descriptors-mode page entry, from the entry's envelope columns and its
@@ -925,8 +941,8 @@ impl Runner {
         }
         let facts = self.run_facts(session_ref, session, &run.run_id)?;
         result = result.with_usage(facts.usage.clone());
-        // The final message is the run's newest assistant entry, or with none its newest
-        // entry of any role.
+        // The final message is the run's newest assistant entry without an error; when
+        // there is none, the run's newest entry of any role.
         let index = facts.final_assistant.or(facts.last_entry);
         let final_row = match (run.state == "completed", index) {
             (true, Some(index)) => Some((index, self.entry_row(session_ref, session, index)?)),

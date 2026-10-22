@@ -209,14 +209,10 @@ fn describe_and_answers_are_wrapped_once_and_declare_only_served_runner_groups()
             subc_protocol::FrameType::Response,
             "{method}"
         );
-        let body: Value = serde_json::from_slice(&reply.body).unwrap();
-        let keys: Vec<&String> = body
-            .as_object()
-            .unwrap_or_else(|| panic!("{method}: {body}"))
-            .keys()
-            .collect();
-        assert_eq!(keys, ["result"], "{method} is not wrapped once: {body}");
-        assert!(body["result"].get(member).is_some(), "{method}: {body}");
+        // The contract's reader refuses a bare answer or extra top-level members.
+        let answer: Value = cortexkit_role_llm_runner::wire::read_reply(&reply.body)
+            .unwrap_or_else(|e| panic!("{method} is not wrapped once: {e}"));
+        assert!(answer.get(member).is_some(), "{method}: {answer}");
     }
     for method in [
         ops::RUN_RESULT,
@@ -876,7 +872,7 @@ async fn role_route_and_legacy_management_resolve_are_distinct() {
     .await;
     assert_eq!(role.header.ty, subc_protocol::FrameType::Response);
     assert_eq!(
-        serde_json::from_slice::<Value>(&role.body).unwrap()["result"]["content"],
+        cortexkit_role_llm_runner::wire::read_reply::<Value>(&role.body).unwrap()["content"],
         "tag content"
     );
     let wrong_surface = crate::tests::management_frame(
@@ -1683,45 +1679,27 @@ fn an_over_frame_message_is_refused_inline_and_served_described() {
     assert_eq!(block["input"]["name"], "write");
 }
 
-/// The published descriptors vector's `§1§` request names a top-level image in a user
-/// message, but the tag contract does not number user images, so resolving it answers
-/// `unknown_tag`. The test then places the same image in a tool result, which counts,
-/// and checks the descriptors answer: the result as a descriptors read describes it,
-/// the image a nested `media_ref` with the vector's digest.
+/// The published descriptors resolve vector: `§1§` names the image-only tool result of
+/// the vector's nested-image case, the first counted part, and the descriptors answer
+/// is that tool-result part described in place: `tool_use_id` and `is_error` inline and
+/// the image a nested `media_ref` with no part key of its own. The same request
+/// without `media` keeps its inline string content.
 #[test]
-fn descriptors_resolve_answers_a_counted_image_with_the_published_reference() {
+fn descriptors_resolve_answers_the_published_vector() {
     let file: Value = serde_json::from_str(
         cortexkit_role_llm_runner::vectors::file("read-descriptors.json").unwrap(),
     )
     .unwrap();
-    let case = &file["cases"][0];
-    assert_eq!(case["name"], "top-level image");
+    let case = &file["cases"][1];
+    assert_eq!(case["name"], "image nested in a tool_result");
     let request = &file["resolve"]["request"];
-    let expected = &file["resolve"]["reply"]["content"];
     let fixture = Fixture::new();
-    admit_through_gateway(&fixture, &case["inline"].to_string());
-    let refusal = fixture
-        .call(ops::SESSION_RESOLVE, request.clone())
-        .unwrap_err();
-    assert_eq!(refusal.code, errors::UNKNOWN_TAG, "a user image counted");
-    let image = &case["inline"]["content"][0];
-    let source = admit_through_gateway(
-        &fixture,
-        &json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1",
-            "content":[image]}]})
-        .to_string(),
-    );
+    let source = admit_through_gateway(&fixture, &case["inline"].to_string());
     let reply = fixture.call(ops::SESSION_RESOLVE, request.clone()).unwrap();
-    assert_eq!(reply["tag"], request["tag"]);
-    assert_eq!(reply["mid"], source.mid);
-    assert_eq!(reply["part"], "0");
-    assert_eq!(reply["content"]["type"], "tool_result");
-    let nested = &reply["content"]["content"][0];
-    assert_eq!(nested["type"], "media_ref");
-    assert!(nested.get("part").is_none(), "nested media has no part key");
-    for key in ["kind", "mime", "byte_size", "sha256"] {
-        assert_eq!(nested[key], expected[key], "{key}");
-    }
+    let mut expected = file["resolve"]["reply"].clone();
+    // The vector calls its message `m0`; the gateway names messages itself.
+    expected["mid"] = json!(source.mid);
+    assert_eq!(reply, expected);
     let inline = fixture
         .call(ops::SESSION_RESOLVE, json!({"tag": request["tag"]}))
         .unwrap();
@@ -1729,4 +1707,96 @@ fn descriptors_resolve_answers_a_counted_image_with_the_published_reference() {
         inline["content"].is_string(),
         "inline resolve keeps its string content"
     );
+}
+
+/// Beyond the published vector: an image in a user message is never numbered (the tag
+/// contract counts only parts rendered with a number), so a descriptors resolve of the
+/// number it would have had answers `unknown_tag` instead of describing the image.
+#[test]
+fn descriptors_resolve_never_answers_a_user_message_image() {
+    let file: Value = serde_json::from_str(
+        cortexkit_role_llm_runner::vectors::file("read-descriptors.json").unwrap(),
+    )
+    .unwrap();
+    let case = &file["cases"][0];
+    assert_eq!(case["name"], "top-level image");
+    let fixture = Fixture::new();
+    admit_through_gateway(&fixture, &case["inline"].to_string());
+    let refusal = fixture
+        .call(ops::SESSION_RESOLVE, file["resolve"]["request"].clone())
+        .unwrap_err();
+    assert_eq!(refusal.code, errors::UNKNOWN_TAG, "a user image counted");
+}
+
+/// A tool call's arguments written as `1e15`, `count` times. The runner serves the
+/// message's bytes as stored, while the reply envelope encodes the answer again and
+/// spells each number out in full (`1000000000000000.0`), so the wrapped reply is
+/// almost four times the size of the answer it wraps.
+fn spelled_out_numbers(id: &str, count: usize) -> String {
+    format!(
+        r#"{{"role":"assistant","content":[{{"type":"tool_use","id":"{id}","name":"read","input":{{"n":[{}]}}}}]}}"#,
+        vec!["1e15"; count].join(",")
+    )
+}
+
+/// A page is sized by the reply the frame carries, not by the answer before it is
+/// wrapped: two messages whose answers fit one frame together, but whose wrapped reply
+/// does not, are served one page each instead of as one over-frame reply.
+#[test]
+fn a_page_that_fits_only_unwrapped_drops_its_last_message() {
+    let fixture = Fixture::new();
+    admit_through_gateway(&fixture, &spelled_out_numbers("toolu_a", 40_000));
+    admit_through_gateway(&fixture, &spelled_out_numbers("toolu_b", 200_000));
+    let read = |params: Value| {
+        fixture
+            .runner
+            .dispatch(
+                &provider(),
+                &serde_json::to_vec(&json!({"method": ops::SESSION_READ, "params": params}))
+                    .unwrap(),
+            )
+            .unwrap()
+    };
+    let framed =
+        |answer: &[u8]| wire::reply_bytes(answer).unwrap().len() + subc_protocol::HEADER_LEN;
+    let (a, b) = (
+        read(json!({"from_ordinal": 0, "limit": 1, "max_bytes": MAX_BYTES})),
+        read(json!({"from_ordinal": 1, "limit": 1, "max_bytes": MAX_BYTES})),
+    );
+    // Both answers together fit the frame as the runner encodes them, so a budget
+    // measured before wrapping would serve them on one page; wrapped, they do not fit.
+    assert!(a.len() + b.len() + subc_protocol::HEADER_LEN < FRAME_LIMIT);
+    assert!(framed(&a) + framed(&b) > FRAME_LIMIT + 1024);
+    let both = read(json!({"from_ordinal": 0, "limit": 2, "max_bytes": MAX_BYTES}));
+    assert!(framed(&both) <= FRAME_LIMIT);
+    let page: Value = serde_json::from_slice(&both).unwrap();
+    assert_eq!(
+        page["messages"].as_array().unwrap().len(),
+        1,
+        "the page did not shrink"
+    );
+    assert_eq!(page["messages"][0]["ordinal"], 0);
+    assert_eq!(page["next_from_ordinal"], 1);
+    // The dropped message is served on the next page, alone, within the frame.
+    assert!(framed(&b) <= FRAME_LIMIT);
+}
+
+/// A single message whose answer fits the frame but whose wrapped reply does not is
+/// refused `reply_too_large`, naming it, rather than sent in an over-frame reply.
+#[test]
+fn a_single_message_that_fits_only_unwrapped_is_refused_by_name() {
+    let fixture = Fixture::new();
+    let message = spelled_out_numbers("toolu_big", 300_000);
+    assert!(message.len() + subc_protocol::HEADER_LEN < FRAME_LIMIT / 2);
+    admit_through_gateway(&fixture, &message);
+    let refusal = fixture
+        .call(
+            ops::SESSION_READ,
+            json!({"from_ordinal": 0, "max_bytes": MAX_BYTES}),
+        )
+        .unwrap_err();
+    assert_eq!(refusal.code, errors::REPLY_TOO_LARGE);
+    let detail = refusal.detail.unwrap();
+    assert!(detail["bytes"].as_u64().unwrap() > FRAME_LIMIT as u64);
+    assert_eq!(detail["subject"]["ordinal"], 0);
 }

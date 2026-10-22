@@ -179,6 +179,133 @@ async fn a_run_inside_its_step_limit_keeps_going_and_one_that_answers_completes(
     assert_eq!(f.host.session(|s| s.interrupts), 0);
 }
 
+/// An OpenCode assistant row for one finished model step answering `parent`, with
+/// OpenCode's recorded `finish` and the step's own parts.
+fn step_row(id: &str, parent: &Value, finish: &str, parts: Value) -> String {
+    json!({"info": {"id": id, "role": "assistant", "parentID": parent, "finish": finish, "time": {"created": 5, "completed": 6}},
+        "parts": parts})
+    .to_string()
+}
+
+/// §9.3.1: the step that reached the limit decides by its own tool calls, not by the
+/// finish reason OpenCode copied from the provider. A provider can report `unknown` for
+/// a step that only answered; that step is the run's answer, and the run completes.
+#[tokio::test]
+async fn a_last_step_reported_unknown_without_a_tool_call_completes_the_run_with_its_answer() {
+    let f = fixture();
+    let reply = f
+        .call(&owner(), "session.send", limited("hello", "first"))
+        .await
+        .unwrap();
+    let run_id = reply["run_id"].as_str().unwrap().to_owned();
+    let session_ref = owner().session_ref().unwrap();
+    assert!(f.runner.step_limits(&session_ref).await.unwrap().final_step);
+    let parent = user_row(&f);
+    f.host.push_raw(&step_row(
+        "msg_step1",
+        &parent,
+        "unknown",
+        json!([{"id": "p1", "type": "text", "text": "THE ANSWER"}]),
+    ));
+    // OpenCode loops after an `unknown` finish, so a second step reaches the runner. The
+    // run has already completed at its limit, so that step is refused and never sent.
+    assert_eq!(
+        f.runner.step_limits(&session_ref).await,
+        Err("max_steps"),
+        "the step past the limit was not refused"
+    );
+    assert_eq!(f.host.session(|s| s.interrupts), 1);
+    let result = f
+        .call(&owner(), "run.result", json!({"run_id": run_id}))
+        .await
+        .unwrap();
+    assert_eq!(result["state"], "completed", "{result}");
+    assert_eq!(result["final_message"]["text"], "THE ANSWER", "{result}");
+    assert_eq!(result["final_message"]["mid"], "msg_step1", "{result}");
+    assert!(result.get("error").is_none(), "{result}");
+    // The refused step, which OpenCode records afterwards as aborted, neither reopens
+    // the run nor replaces its answer.
+    f.host.push_raw(
+        &json!({"info": {"id": "msg_step2", "role": "assistant", "parentID": parent,
+            "error": {"name": "MessageAbortedError", "data": {"message": "aborted"}},
+            "time": {"created": 7, "completed": 8}}, "parts": []})
+        .to_string(),
+    );
+    assert_eq!(f.runner.step_limits(&session_ref).await, Err("max_steps"));
+    let result = f
+        .call(&owner(), "run.result", json!({"run_id": run_id}))
+        .await
+        .unwrap();
+    assert_eq!(result["state"], "completed", "{result}");
+    assert_eq!(result["final_message"]["text"], "THE ANSWER", "{result}");
+}
+
+/// The other way round: a provider can report `stop` for a step that called a tool, and
+/// OpenCode would run that tool and take another step. At the limit that step ends the
+/// run `max_steps`, whatever its finish says.
+#[tokio::test]
+async fn a_last_step_reported_stop_with_a_tool_call_ends_the_run_max_steps() {
+    let f = fixture();
+    let reply = f
+        .call(&owner(), "session.send", limited("hello", "first"))
+        .await
+        .unwrap();
+    let run_id = reply["run_id"].as_str().unwrap().to_owned();
+    let session_ref = owner().session_ref().unwrap();
+    assert!(f.runner.step_limits(&session_ref).await.unwrap().final_step);
+    let parent = user_row(&f);
+    f.host.push_raw(&step_row(
+        "msg_step1",
+        &parent,
+        "stop",
+        json!([
+            {"id": "p1", "type": "text", "text": "calling a tool"},
+            {"id": "p2", "type": "tool", "callID": "call_1", "tool": "bash",
+                "state": {"status": "error", "input": {"command": "true"}, "error": "THALAMUS_TOOL_NOT_EXECUTED: max_steps", "time": {"start": 5, "end": 6}}}
+        ]),
+    ));
+    assert_eq!(f.runner.step_limits(&session_ref).await, Err("max_steps"));
+    let result = f
+        .call(&owner(), "run.result", json!({"run_id": run_id}))
+        .await
+        .unwrap();
+    assert_eq!(result["state"], "max_steps", "{result}");
+    assert!(result.get("final_message").is_none(), "{result}");
+}
+
+/// A tool the provider ran itself (`metadata.providerExecuted`) needs no further step,
+/// so OpenCode does not loop for it; a last step whose only tool is such a call answered
+/// in full and completes the run.
+#[tokio::test]
+async fn a_last_step_whose_only_tool_ran_at_the_provider_completes_the_run() {
+    let f = fixture();
+    let reply = f
+        .call(&owner(), "session.send", limited("hello", "first"))
+        .await
+        .unwrap();
+    let run_id = reply["run_id"].as_str().unwrap().to_owned();
+    let session_ref = owner().session_ref().unwrap();
+    f.runner.step_limits(&session_ref).await.unwrap();
+    let parent = user_row(&f);
+    f.host.push_raw(&step_row(
+        "msg_step1",
+        &parent,
+        "unknown",
+        json!([
+            {"id": "p1", "type": "tool", "callID": "srv_1", "tool": "web_search", "metadata": {"providerExecuted": true},
+                "state": {"status": "completed", "input": {}, "output": "found", "time": {"start": 5, "end": 6}}},
+            {"id": "p2", "type": "text", "text": "searched"}
+        ]),
+    ));
+    assert_eq!(f.runner.step_limits(&session_ref).await, Err("max_steps"));
+    let result = f
+        .call(&owner(), "run.result", json!({"run_id": run_id}))
+        .await
+        .unwrap();
+    assert_eq!(result["state"], "completed", "{result}");
+    assert_eq!(result["final_message"]["text"], "searched", "{result}");
+}
+
 #[tokio::test]
 async fn a_limit_the_host_cannot_enforce_is_refused_by_name_and_never_run() {
     let f = fixture();

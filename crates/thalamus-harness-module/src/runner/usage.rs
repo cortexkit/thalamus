@@ -66,6 +66,9 @@ pub(super) fn step(info: &Value) -> StepUsage {
 /// stored so later status and result reads never parse the transcript again.
 pub(super) struct EntryFacts {
     pub assistant: bool,
+    /// The entry records an error (an aborted or failed step). Such an entry is never a
+    /// run's answer.
+    pub errored: bool,
     pub finish: Option<String>,
     /// A finished model step: see [`is_step`].
     pub step: bool,
@@ -87,6 +90,7 @@ pub(super) fn facts(value: &Value) -> EntryFacts {
     let marker = crate::compaction::opencode::marker(value);
     EntryFacts {
         assistant,
+        errored: info.get("error").is_some(),
         finish: info["finish"].as_str().map(str::to_owned),
         step: assistant && completed && !summary && !marker,
         completed_step: assistant && !summary && completed && info.get("error").is_none(),

@@ -175,29 +175,44 @@ impl Runner {
             bytes += size;
             picked.push(call.clone());
         }
-        let end = start + picked.len();
-        let mut page = ToolCallsPage::new(&run.run_id, picked);
-        if end < run.calls.len() {
-            let cursor = run
-                .call_cursors
-                .iter()
-                .find(|(_, offset)| **offset == end)
-                .map(|(cursor, _)| cursor.clone())
-                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-            run.call_cursors.insert(cursor.clone(), end);
-            page.next = Some(cursor);
-        }
-        let value = serde_json::to_value(&page).expect("tool page is JSON");
-        let framed = value.to_string().len() as u64 + 21;
-        if framed > 4_194_304 {
-            let call = &page.calls[0];
-            return Err(Refusal::new(
-                errors::REPLY_TOO_LARGE,
-                "the tool call does not fit one transport frame",
-                Some(
-                    json!({"bytes": framed, "limit": 4_194_304, "subject": {"kind": "tool_call", "run_id": run.run_id, "tool_call_id": call.tool_call_id, "call_key": call.call_key}}),
-                ),
-            ));
+        // The page is measured as the frame carries it: wrapped in the reply envelope,
+        // encoded again, with the frame header. A page over the frame drops its last call
+        // until it fits; a single call that still does not fit is refused.
+        let (value, next) = loop {
+            let end = start + picked.len();
+            let next = (end < run.calls.len()).then(|| {
+                let cursor = run
+                    .call_cursors
+                    .iter()
+                    .find(|(_, offset)| **offset == end)
+                    .map(|(cursor, _)| cursor.clone())
+                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+                (cursor, end)
+            });
+            let mut page = ToolCallsPage::new(&run.run_id, picked.clone());
+            page.next = next.as_ref().map(|(cursor, _)| cursor.clone());
+            let value = serde_json::to_value(&page).expect("tool page is JSON");
+            let framed = crate::wire::runner_reply_body(&value.to_string())
+                .expect("tool page is JSON")
+                .len() as u64
+                + super::read::FRAME_HEADER;
+            if framed <= super::read::FRAME_LIMIT {
+                break (value, next);
+            }
+            if picked.len() <= 1 {
+                let call = &page.calls[0];
+                return Err(Refusal::new(
+                    errors::REPLY_TOO_LARGE,
+                    "the tool call does not fit one transport frame",
+                    Some(
+                        json!({"bytes": framed, "limit": super::read::FRAME_LIMIT, "subject": {"kind": "tool_call", "run_id": run.run_id, "tool_call_id": call.tool_call_id, "call_key": call.call_key}}),
+                    ),
+                ));
+            }
+            picked.pop();
+        };
+        if let Some((cursor, end)) = next {
+            run.call_cursors.insert(cursor, end);
         }
         self.store
             .write(&session_ref, |tx| tx.put_run(&run.run_id, &run))?;

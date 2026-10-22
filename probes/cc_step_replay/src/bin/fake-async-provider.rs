@@ -270,13 +270,13 @@ async fn runner_call(
     {
         // An llm-runner role reply body is exactly `{"result": <answer>}`. Hand back
         // the answer, and report any other shape as an error rather than a reply.
-        Ok(bytes) => match serde_json::from_slice::<Value>(&bytes).unwrap() {
-            Value::Object(mut body) if body.len() == 1 && body.contains_key("result") => {
-                body.remove("result").unwrap()
-            }
-            other => {
-                json!({"error":format!("{method} reply is not exactly {{\"result\": <answer>}}: {other}")})
-            }
+        Ok(bytes) => match cortexkit_role_llm_runner::wire::read_reply::<Value>(&bytes) {
+            Ok(answer) => answer,
+            Err(error) => json!({"error":format!(
+                "{method} reply is not exactly {{\"result\": <answer>}} ({}): {}",
+                error.name(),
+                String::from_utf8_lossy(&bytes)
+            )}),
         },
         Err(error) => json!({"error":error.to_string()}),
     }

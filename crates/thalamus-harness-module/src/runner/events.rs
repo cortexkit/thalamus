@@ -1278,6 +1278,14 @@ impl Runner {
                             Some(found)
                         }
                         None if later_started => Some(("interrupted".to_owned(), None)),
+                        // The run's last allowed step asked for no tool call, but OpenCode
+                        // did not record it as a final answer (a provider-reported
+                        // `unknown`, say) and will start another step. The run completes
+                        // here, with the finished step as its answer, before the next
+                        // step is sent.
+                        None if super::run_params::answered_at_limit(max_steps, &mine) => {
+                            Some(("completed".to_owned(), None))
+                        }
                         // The shim refused the model step and the host went idle without
                         // an answer: the run ends with the refusal, by code.
                         None if state == host::HostState::Idle

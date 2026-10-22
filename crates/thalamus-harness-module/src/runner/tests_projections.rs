@@ -248,7 +248,9 @@ fn full_directives(
         .iter()
         .zip(attribution)
         .rev()
-        .find(|(row, owner)| owner.as_deref() == Some(&run.run_id) && row.role == "assistant")?
+        .find(|(row, owner)| {
+            owner.as_deref() == Some(&run.run_id) && row.role == "assistant" && row.error.is_none()
+        })?
         .0;
     let text = cortexkit_role_llm_runner::run::join_text_parts(&row.text);
     parse_trailing(&text).map(|wake| vec![Directive::from(wake)])
@@ -368,7 +370,9 @@ fn full_result(f: &Fixture, run_id: &str) -> Value {
         let index = rows
             .iter()
             .zip(&attribution)
-            .rposition(|(r, a)| a.as_deref() == Some(&run.run_id) && r.role == "assistant")
+            .rposition(|(r, a)| {
+                a.as_deref() == Some(&run.run_id) && r.role == "assistant" && r.error.is_none()
+            })
             .or_else(|| {
                 attribution
                     .iter()

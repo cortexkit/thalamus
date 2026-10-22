@@ -138,6 +138,14 @@ pub enum TagError {
     NumbersExhausted {
         session: String,
     },
+    /// Numbering the transcript would pass `u64::MAX`: adding one number for each of
+    /// the `counted` parts to `checkpoint` overflows. The contract's numbering refuses
+    /// this rather than give two parts one number.
+    NumberingOverflow {
+        session: String,
+        checkpoint: u64,
+        counted: u64,
+    },
     /// A fold or restart would move the checkpoint below the stored one.
     CheckpointBackwards {
         session: String,
@@ -170,6 +178,15 @@ impl fmt::Display for TagError {
             Self::NumbersExhausted { session } => {
                 write!(f, "session {session} has no tag numbers left")
             }
+            Self::NumberingOverflow {
+                session,
+                checkpoint,
+                counted,
+            } => write!(
+                f,
+                "numbering_overflow: session {session}'s tag numbering from checkpoint \
+                 {checkpoint} over {counted} counted parts would pass u64::MAX"
+            ),
             Self::CheckpointBackwards {
                 session,
                 stored,

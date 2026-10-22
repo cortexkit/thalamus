@@ -29,7 +29,7 @@ const MAX_REQUEST_BYTES: usize = 64 * 1024;
 /// prompt and system text whole, and Magic Context's historian system prompt alone is
 /// about 63 KB, so the 64 KiB cap above, meant for management requests, does not
 /// apply to runner operations.
-pub(crate) const RUNNER_FRAME_LIMIT: usize = 4_194_304;
+pub(crate) const RUNNER_FRAME_LIMIT: usize = cortexkit_role_llm_runner::TRANSPORT_FRAME_LIMIT;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 const DECLARE_AGENT_DATA: bool = true;
@@ -926,28 +926,32 @@ pub(crate) fn runner_operation(
     Some(Ok((method, params)))
 }
 
-fn reply_text(request: &Frame, ty: FrameType, text: &str) -> Result<Frame, Error> {
+/// The RESPONSE frame of every llm-runner role reply, and of the `harness.delete`
+/// extension, which shares the envelope: the body is the contract's
+/// `{"result": <answer>}`, built by `cortexkit_role_llm_runner::wire::reply_body`.
+/// Refusals are ERROR frames carrying the refusal object (`refusal_frame`), and
+/// `session.subscribe` events are bare STREAM_DATA frames (`stream_frame`); neither
+/// passes through here.
+pub(crate) fn runner_reply(request: &Frame, text: &str) -> Result<Frame, Error> {
     Ok(Frame::build_with_version(
         request.header.ver,
-        ty,
+        FrameType::Response,
         flags(),
         request.header.channel,
         request.header.epoch,
         request.header.corr,
-        text.as_bytes().to_vec(),
+        runner_reply_body(text)?,
     )?)
 }
 
-/// The RESPONSE frame of every llm-runner role reply, and of the `harness.delete`
-/// extension, which shares the envelope: the body is exactly `{"result": <answer>}`,
-/// the answer's text kept as it is inside the one member. Refusals are ERROR frames
-/// carrying the refusal object (`refusal_frame`), and `session.subscribe` events are
-/// bare STREAM_DATA frames (`stream_frame`); neither passes through here. When
-/// llm-runner 0.4.1 publishes, this envelope becomes
-/// `cortexkit_role_llm_runner::wire::reply_body`.
-pub(crate) fn runner_reply(request: &Frame, text: &str) -> Result<Frame, Error> {
-    let body = format!("{{\"result\":{text}}}");
-    reply_text(request, FrameType::Response, &body)
+/// The RESPONSE body [`runner_reply`] sends for `text`, the answer the runner encoded:
+/// the answer is taken as JSON rather than wrapped as a string, and encoded again inside
+/// the envelope, which can change its length. A reply that must fit one transport frame
+/// is measured with this function, so it counts the bytes the frame carries.
+pub(crate) fn runner_reply_body(text: &str) -> Result<Vec<u8>, serde_json::Error> {
+    let answer: &serde_json::value::RawValue = serde_json::from_str(text)?;
+    let body = cortexkit_role_llm_runner::wire::reply_body(answer)?;
+    Ok(body)
 }
 
 /// One `session.subscribe` event as a STREAM_DATA frame: the event object itself,
@@ -1082,28 +1086,36 @@ mod runner_wire_tests {
 
     #[test]
     fn role_replies_and_the_harness_extension_share_one_result_envelope() {
+        use cortexkit_role_llm_runner::wire::read_reply;
         let request = Frame::build(FrameType::Request, flags(), 7, 1, 99, b"{}".to_vec()).unwrap();
         let describe = crate::runner::describe();
         let frame = runner_reply(&request, &describe.to_string()).unwrap();
         assert_eq!(keys(&frame), ["result"]);
-        let body: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();
+        // The contract's reader refuses a bare answer or extra top-level members, so
+        // decoding through it proves the body is the one envelope.
         let decoded: cortexkit_role_llm_runner::describe::RoleDescribe =
-            serde_json::from_value(body["result"].clone())
-                .expect("the answer inside the envelope must contain majors");
+            read_reply(&frame.body).expect("the answer inside the envelope must contain majors");
         assert_eq!(
             decoded.majors[0].version,
             cortexkit_role_llm_runner::PROVIDES
         );
-        assert_eq!(body["result"], describe);
+        assert_eq!(
+            read_reply::<serde_json::Value>(&frame.body).unwrap(),
+            describe
+        );
         for text in ["{\"state\":\"active\"}", "\"ack\"", "{\"messages\":[]}"] {
             let response = runner_reply(&request, text).unwrap();
             assert_eq!(response.header.ty, FrameType::Response);
             assert_eq!(response.body, format!("{{\"result\":{text}}}").as_bytes());
+            assert_eq!(
+                read_reply::<serde_json::Value>(&response.body).unwrap(),
+                serde_json::from_str::<serde_json::Value>(text).unwrap()
+            );
         }
         let extension = runner_reply(&request, "{\"ok\":true}").unwrap();
         assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&extension.body).unwrap(),
-            json!({"result":{"ok":true}})
+            read_reply::<serde_json::Value>(&extension.body).unwrap(),
+            json!({"ok":true})
         );
         let refusal = crate::runner::Refusal::invalid("delivery");
         let error = refusal_frame(&request, &refusal).unwrap();

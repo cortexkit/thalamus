@@ -7,8 +7,8 @@ pub enum AttachCheck {
 }
 
 pub const LINKED_ROLE_PACKAGES: [(&str, &str); 3] = [
-    ("compaction-provider", "0.4.0"),
-    ("llm-runner", "0.4.0"),
+    ("compaction-provider", "0.4.1"),
+    ("llm-runner", "0.4.2"),
     ("tool-provider", "0.7.2"),
 ];
 
