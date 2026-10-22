@@ -13,7 +13,9 @@ use thalamus_runner_core::compaction::{
     PlanOutcome,
 };
 
-/// A binding model whose thinking accepts the drop-block control.
+/// A request on a model whose signed thinking is bound to the history before it, with
+/// a thinking mode that accepts Anthropic's `drop_block` control: when that history
+/// changes, the server drops the stale thinking block instead of rejecting the request.
 const BODY: &[u8] =
     br#"{"model":"claude-opus-5-5","max_tokens":16,"thinking":{"type":"adaptive"},"messages":[]}"#;
 
