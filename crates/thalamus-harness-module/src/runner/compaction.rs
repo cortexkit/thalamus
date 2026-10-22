@@ -602,7 +602,9 @@ impl Runner {
         // plugin's connection closed during a hold, or the module stopped) is dropped
         // mid-way and never returns.
         let mut run_id = None;
-        let mut outcome = self.compaction_step_inner(session_ref, &mut run_id).await;
+        let mut outcome = self
+            .compaction_step_inner(session_ref, &mut run_id, None)
+            .await;
         if let StepOutcome::Send(rendered) = outcome {
             // Sends riding this step's tool results, and every earlier one replayed.
             outcome = match self.tool_result_step(session_ref, rendered).await {
@@ -610,7 +612,10 @@ impl Runner {
                 // The landing moved the session to a new lineage, because a send landed
                 // inside numbered history: the view rendered before it shows the old
                 // numbers, so the step is rendered again on the new lineage.
-                Ok(None) => match self.compaction_step_inner(session_ref, &mut run_id).await {
+                Ok(None) => match self
+                    .compaction_step_inner(session_ref, &mut run_id, None)
+                    .await
+                {
                     StepOutcome::Send(rendered) => {
                         match self.tool_result_step(session_ref, rendered).await {
                             Ok(Some(rendered)) => StepOutcome::Send(rendered),
@@ -654,6 +659,31 @@ impl Runner {
         outcome
     }
 
+    /// Record a shim refusal against the run waiting for this model step.
+    pub async fn refuse_compaction_step(
+        &self,
+        session_ref: &str,
+        reason: &'static str,
+    ) -> Result<(), &'static str> {
+        let compaction = self.compaction().ok_or("compaction_service_missing")?;
+        let mut run_id = None;
+        let outcome = self
+            .compaction_step_inner(session_ref, &mut run_id, Some(reason))
+            .await;
+        if !matches!(outcome, StepOutcome::Unavailable(found) if found == reason) {
+            return Err("step_refusal_not_recorded");
+        }
+        let run_id = run_id.ok_or("active_run_missing")?;
+        compaction.set_step_refusal(
+            session_ref,
+            Some(StepRefusal {
+                run_id,
+                reason: reason.to_owned(),
+            }),
+        );
+        Ok(())
+    }
+
     /// The run a model step of `session` belongs to: the newest of its lineage that
     /// has started or is about to. `None` when no run is waiting for a model answer.
     fn stepping_run(&self, session_ref: &str, session: &SessionRecord) -> Option<String> {
@@ -676,6 +706,7 @@ impl Runner {
         &self,
         session_ref: &str,
         run_id: &mut Option<String>,
+        forced_refusal: Option<&'static str>,
     ) -> StepOutcome {
         let Some(compaction) = self.compaction() else {
             return StepOutcome::Unavailable("compaction_service_missing");
@@ -703,6 +734,9 @@ impl Runner {
             return StepOutcome::Unavailable("session_ended");
         }
         *run_id = self.stepping_run(session_ref, &session);
+        if let Some(reason) = forced_refusal {
+            return StepOutcome::Unavailable(reason);
+        }
         let source = match self.compaction_source(session_ref, &session) {
             Ok(source) => source,
             Err(_) => return StepOutcome::Unavailable("transcript_unreadable"),
@@ -1068,6 +1102,18 @@ impl crate::bridge::shim::StepHook for Steps {
             StepOutcome::Ceiling(_) => Err("context_ceiling"),
             StepOutcome::Unavailable(reason) => Err(reason),
         }
+    }
+
+    async fn refuse_step(
+        &self,
+        session_ref: &str,
+        reason: &'static str,
+    ) -> Result<(), &'static str> {
+        self.0
+            .upgrade()
+            .ok_or("runner_stopped")?
+            .refuse_compaction_step(session_ref, reason)
+            .await
     }
     fn limits(&self, session_ref: &str, window: Option<u64>, output: Option<u64>) {
         if let Some(runner) = self.0.upgrade() {

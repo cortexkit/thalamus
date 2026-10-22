@@ -1730,6 +1730,20 @@ select = "expected"
 expect_red = ["opencode::tests::native_owner_outage_never_changes_frozen_catalog"]
 expect_message = "owner outage removed tools"
 
+# OpenCode refuses runner steps when host compaction can rewrite history.
+[[control]]
+id = "opencode-runner-refuses-absent-auto-compaction"
+guards = "OpenCode's compaction auto setting must be explicitly disabled for runner-managed steps"
+file = "opencode-plugin/thalamus/shim/host-config.mjs"
+old = '''config?.compaction?.auto !== false'''
+new = '''config?.compaction?.auto === true /* NON-VACUITY BREAK */'''
+test_file = "opencode-plugin/thalamus/test/unit.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/unit.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["absent_auto_compaction_refuses"]
+expect_message = "OpenCode compaction must refuse the managed model step"
+
 [[control]]
 id = "opencode-native-plugin-cannot-bypass-module"
 guards = "A native plugin call must reach the authenticated module even when the visible output could be forged locally"
@@ -7057,8 +7071,8 @@ expect_message = "a valid cursor was ignored"
 id = "opencode-shim-no-stale-view-when-module-down"
 guards = "When the module cannot answer, the thin shim refuses the send instead of applying its cached view"
 file = "opencode-plugin/thalamus/shim/index.mjs"
-old = '''      // Forget the cursor: after any failure, the session's next model step starts
-      // with a handshake instead of trusting the cursor this plugin last saw.
+old = '''      // After an exchange failure, the next normal model step starts with a handshake
+      // instead of trusting the cursor this plugin last saw. Config refusals send no cursor.
       state.cursor = null;'''
 new = '''      state.cursor = null;
       if (state.view) { apply(messages, state.view); return; } // NON-VACUITY BREAK: stale view'''

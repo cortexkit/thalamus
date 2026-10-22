@@ -415,19 +415,27 @@ async fn a_refused_model_step_ends_its_run_once_the_host_goes_idle() {
         h.f.call(&owner(), "session.send", send("second", "second"))
             .await
             .unwrap();
-    // The shim refused the step: OpenCode records no answer and goes idle.
-    h.compaction().set_step_refusal(
-        &h.session_ref(),
-        Some(StepRefusal {
-            run_id: reply["run_id"].as_str().unwrap().into(),
-            reason: "compaction_step_failed".into(),
-        }),
+    h.f.runner
+        .refuse_compaction_step(&h.session_ref(), "host_compaction_enabled")
+        .await
+        .unwrap();
+    assert_eq!(
+        h.compaction()
+            .step_refusal(&h.session_ref())
+            .unwrap()
+            .reason,
+        "host_compaction_enabled"
     );
+    // The shim refused the step: OpenCode records no answer and goes idle.
     let id = h.f.host.only();
     h.f.host.sessions.lock().unwrap().get_mut(&id).unwrap().busy = false;
     let status = run_of(&h, &reply).await;
     assert_eq!(status["state"], "error", "{status}");
     assert_eq!(status["error"]["provider_code"], "compaction_unavailable");
+    assert!(status["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("host_compaction_enabled"));
     // The refusal is consumed: a later run does not end from it.
     assert!(h.compaction().step_refusal(&h.session_ref()).is_none());
 }

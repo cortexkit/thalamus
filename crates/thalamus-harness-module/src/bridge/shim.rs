@@ -157,6 +157,14 @@ pub trait StepHook: Send + Sync {
     }
     /// IDs of every input message in this model request, including unfinished trailing messages.
     async fn step(&self, session_ref: &str, message_ids: &[String]) -> Result<View, &'static str>;
+    /// Record a local refusal that arrived from the host shim without ingesting its messages.
+    async fn refuse_step(
+        &self,
+        _session_ref: &str,
+        reason: &'static str,
+    ) -> Result<(), &'static str> {
+        Err(reason)
+    }
     /// The model's context window and output limit, as OpenCode's system hook saw them.
     fn limits(&self, session_ref: &str, window: Option<u64>, output: Option<u64>);
     /// How long the shim may wait for one model step, ceiling hold included.
@@ -569,6 +577,16 @@ pub(super) async fn exchange(
             }
         }
         STEP => {
+            let refusal = match value.get("refusal") {
+                None => None,
+                Some(refusal)
+                    if refusal["reason"] == "runner_view_unavailable"
+                        && refusal["detail"] == "host_compaction_enabled" =>
+                {
+                    Some("host_compaction_enabled")
+                }
+                Some(_) => return invalid(),
+            };
             let (Some(entries), Some((mid, hash)), Some(reset), Some(last)) = (
                 messages(&value["messages"]),
                 base(&value["base"]),
@@ -585,6 +603,44 @@ pub(super) async fn exchange(
                     .is_some_and(|pending| pending.iter().all(Value::is_object))
             {
                 return invalid();
+            }
+            if refusal.is_some()
+                && (!last
+                    || reset
+                    || !entries.is_empty()
+                    || !value["pending"]
+                        .as_array()
+                        .is_some_and(|pending| pending.is_empty()))
+            {
+                return invalid();
+            }
+            if let Some(reason) = refusal {
+                let (Some(steps), Some(session_ref)) = (shim.steps(), session_ref.as_deref())
+                else {
+                    return unavailable();
+                };
+                if let Err(cause) = steps.refuse_step(session_ref, reason).await {
+                    return response(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        json!({"error":"shim_unavailable","reason":cause}),
+                    );
+                }
+                let key = session.clone();
+                let Ok(Ok(cursor)) =
+                    tokio::task::spawn_blocking(move || journal.cursor(&key)).await
+                else {
+                    return unavailable();
+                };
+                let (version, edits) = shim.views().current(&session);
+                reply["accepted"] = json!(true);
+                reply["cursor"] = cursor_json(&cursor, version);
+                reply["view"] = if value["view_version"].as_u64() == Some(version) {
+                    json!({"view_version":version})
+                } else {
+                    json!({"view_version":version,"edits":edits.as_slice()})
+                };
+                reply["refusal"] = json!({"reason":"runner_view_unavailable","detail":reason});
+                return response(StatusCode::OK, reply);
             }
             let key = session.clone();
             let ingested = tokio::task::spawn_blocking(move || {

@@ -16,6 +16,34 @@ async function moduleFor(t, decide) {
   return module;
 }
 
+async function runnerModuleFor(t) {
+  const requests = [];
+  const module = await httpServer(async (request, response, body) => {
+    requests.push({ path: request.url, body });
+    if (request.url === "/bridge/v2/admit") {
+      json(response, {
+        protocol_version: 2, request_id: body.request_id, decision: "allow", runner_managed: true,
+      });
+      return;
+    }
+    const reply = { protocol_version: 3, request_id: body.request_id };
+    if (request.url === "/bridge/v3/shim/handshake") {
+      json(response, { ...reply, cursor: { last_mid: null, last_digest: null, view_version: 0 }, max_body_bytes: 1_048_576 });
+      return;
+    }
+    assert.equal(request.url, "/bridge/v3/shim/step");
+    json(response, {
+      ...reply,
+      accepted: true,
+      cursor: { last_mid: null, last_digest: null, view_version: 0 },
+      view: { view_version: 0, edits: [] },
+      ...(body.refusal ? { refusal: body.refusal } : {}),
+    });
+  });
+  t.after(() => module.close());
+  return { ...module, requests };
+}
+
 const send = (b, output = history()) => b.hooks["experimental.chat.messages.transform"]({}, output);
 const execute = (b, args = tool()) => b.hooks["tool.execute.before"](...args);
 const modelRefusal = { message: "THALAMUS_MODEL_SEND_REFUSED", retryable: true };
@@ -23,6 +51,42 @@ const toolRefusal = { message: "THALAMUS_TOOL_REFUSED", retryable: true };
 
 function created(b, sessionID = "ses_test") {
   b.hooks.event({ event: { type: "session.created", properties: { info: { id: sessionID } } } });
+}
+
+for (const { name, config, refused } of [
+  { name: "absent_auto_compaction_refuses", config: { compaction: { prune: false } }, refused: true },
+  { name: "enabled_auto_compaction_refuses", config: { compaction: { auto: true, prune: false } }, refused: true },
+  { name: "enabled_host_pruning_refuses", config: { compaction: { auto: false, prune: true } }, refused: true },
+  { name: "host_compaction_disabled_allows_steps", config: { compaction: { auto: false, prune: false } }, refused: false },
+]) {
+  test(name, async (t) => {
+    const module = await runnerModuleFor(t);
+    const b = bridge(module.url);
+    b.hooks.config(config);
+    if (name === "absent_auto_compaction_refuses") b.hooks.config(config);
+
+    if (refused) {
+      await assert.rejects(send(b), {
+        message: modelRefusal.message,
+        reason: "runner_view_unavailable",
+        detail: "host_compaction_enabled",
+      }, "OpenCode compaction must refuse the managed model step");
+    } else {
+      await send(b);
+    }
+
+    const steps = module.requests.filter((request) => request.path === "/bridge/v3/shim/step");
+    assert.equal(steps.length, 1, "the runner step must reach the module once");
+    assert.equal(steps[0].body.refusal?.detail, refused ? "host_compaction_enabled" : undefined);
+    if (refused) {
+      assert.deepEqual(steps[0].body.messages, [], "unsafe host history must not be ingested");
+      assert.deepEqual(steps[0].body.pending, []);
+      assert.equal(module.requests.some((request) => request.path === "/bridge/v2/hook"), false);
+      assert.equal(b.reports.filter((report) => report.code === "THALAMUS_HOST_COMPACTION_ENABLED").length, 1);
+    } else {
+      assert.equal(b.reports.length, 0);
+    }
+  });
 }
 
 test("a private resumed session is admitted before its first prompt without a created event", async (t) => {

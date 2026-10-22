@@ -286,12 +286,24 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
     return reply;
   }
 
-  async function run(settings, sessionID, messages, state) {
+  async function run(settings, sessionID, messages, state, refusal) {
     const start = now();
-    // The first step of a session learns its budget from the handshake.
+    // Normal model steps learn their budget from the first handshake.
     let deadline = start + Math.max(budgetMs, state.stepBudget ?? 0);
     try {
       if (!settings || !Array.isArray(messages) || !messages.every((m) => typeof m?.info?.id === "string")) throw failure("invalid_messages");
+      // A host-side compaction override makes its current message window unsafe to ingest.
+      // Tell the module to close the waiting run without sending any of those messages.
+      if (refusal) {
+        const request = {
+          ...shimEnvelope(sessionID), base: NO_BASE, reset: false, final: true,
+          view_version: state.view?.version ?? null, refusal, messages: [], pending: [],
+        };
+        const reply = await shimExchange(settings, STEP, request, JSON.stringify(request), deadline, now);
+        if (reply.accepted !== true || reply.refusal?.reason !== refusal.reason ||
+            reply.refusal?.detail !== refusal.detail) throw failure("refusal_unconfirmed");
+        throw failure(refusal.detail);
+      }
       let split = messages.findIndex((message) => !complete(message));
       if (split < 0) split = messages.length;
       const completed = messages.slice(0, split);
@@ -319,13 +331,13 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
         return;
       }
     } catch (cause) {
-      // Forget the cursor: after any failure, the session's next model step starts
-      // with a handshake instead of trusting the cursor this plugin last saw.
+      // After an exchange failure, the next normal model step starts with a handshake
+      // instead of trusting the cursor this plugin last saw. Config refusals send no cursor.
       state.cursor = null;
       state.limits = null;
       // Without a fresh reply nothing may be sent: not the host's raw array, and
       // not an earlier view, since only the module can tag the new parts.
-      throw refuse(cause);
+      throw refuse(refusal ? failure(refusal.detail) : cause);
     }
   }
 
@@ -362,7 +374,7 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
     },
     // Rewrites `messages` (the host's array) in place for this model step, or throws
     // the model-send refusal.
-    step(settings, sessionID, messages) {
+    step(settings, sessionID, messages, refusal = null) {
       const taken = material.rotate(sessionID);
       material.claim(sessionID, taken, messages);
       let state = sessions.get(sessionID);
@@ -371,7 +383,7 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
         sessions.set(sessionID, state);
       }
       const result = state.tail.then(async () => {
-        await run(settings, sessionID, messages, state);
+        await run(settings, sessionID, messages, state, refusal);
         const request = material.deferred(sessionID, taken);
         if (request) {
           if (!composed.has(request.system)) await compose(settings, sessionID, request, true);

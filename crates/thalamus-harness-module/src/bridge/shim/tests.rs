@@ -483,6 +483,7 @@ struct ScriptedSteps {
     delay: Mutex<Option<std::time::Duration>>,
     calls: Mutex<Vec<String>>,
     message_ids: Mutex<Vec<Vec<String>>>,
+    refusals: Mutex<Vec<&'static str>>,
     limits: Mutex<Vec<Limits>>,
     /// What `run_limits` returns for every model step this fake is asked about: the
     /// output-token cap and whether the step is the run's last allowed one. Unset means
@@ -505,6 +506,10 @@ impl StepHook for ScriptedSteps {
             tokio::time::sleep(delay).await;
         }
         self.answer.lock().unwrap().clone().unwrap()
+    }
+    async fn refuse_step(&self, _: &str, reason: &'static str) -> Result<(), &'static str> {
+        self.refusals.lock().unwrap().push(reason);
+        Ok(())
     }
     fn limits(&self, session_ref: &str, window: Option<u64>, output: Option<u64>) {
         self.limits
@@ -565,6 +570,34 @@ async fn runner_step_hook_renders_the_final_page_and_its_refusal_blocks_the_send
         steps.limits.lock().unwrap().as_slice(),
         [("runner-ref".to_owned(), Some(200_000), None)]
     );
+}
+
+#[tokio::test]
+async fn runner_step_refusal_reaches_the_module_without_ingesting_messages() {
+    let (bridge, launch, store) = managed("shim-host-compaction-refusal").await;
+    launch.set_runner_session(Some("runner-ref"));
+    let steps = Arc::new(ScriptedSteps::default());
+    bridge.set_step_hook(steps.clone());
+    let mut request = step(none(), false, vec![], Value::Null);
+    request["refusal"] = json!({
+        "reason":"runner_view_unavailable",
+        "detail":"host_compaction_enabled"
+    });
+
+    let (status, reply) = post(&bridge.url, &launch.token, STEP, request).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(reply["accepted"], true);
+    assert_eq!(reply["refusal"]["reason"], "runner_view_unavailable");
+    assert_eq!(reply["refusal"]["detail"], "host_compaction_enabled");
+    assert_eq!(
+        steps.refusals.lock().unwrap().as_slice(),
+        ["host_compaction_enabled"]
+    );
+    assert!(Journal::open(store)
+        .unwrap()
+        .history(SESSION)
+        .unwrap()
+        .is_empty());
 }
 
 #[tokio::test]

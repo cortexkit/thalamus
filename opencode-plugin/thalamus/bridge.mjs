@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { nativeTools } from "./native-tools.mjs";
 import { createShim } from "./shim/index.mjs";
 import { createCost } from "./shim/cost.mjs";
+import { hostCompactionRefusal } from "./shim/host-config.mjs";
 import {
   CAPABILITIES, DEADLINE_MS, PLUGIN_VERSION, PROTOCOL_VERSION,
   encode, exchange, failure, settingsFromEnv, within,
@@ -42,6 +43,8 @@ export function createBridge({ env = process.env, now = () => performance.now(),
   let overflow = 0;
   let failed = 0;
   let nativeReady = false;
+  let hostRefusal = null;
+  let hostRefusalReported = false;
   const cost = createCost();
   const shim = createShim({ now, report, cost });
 
@@ -172,6 +175,13 @@ export function createBridge({ env = process.env, now = () => performance.now(),
   }
 
   const hooks = {
+    config(config) {
+      hostRefusal = hostCompactionRefusal(config);
+      if (hostRefusal && !hostRefusalReported) {
+        hostRefusalReported = true;
+        diagnostic("THALAMUS_HOST_COMPACTION_ENABLED", "config", undefined, hostRefusal.detail);
+      }
+    },
     event(input) {
       const event = input?.event;
       const sessionID = eventSession(event);
@@ -203,7 +213,7 @@ export function createBridge({ env = process.env, now = () => performance.now(),
         });
         return { sessionID, payload: { message_ids: messageIDs, message_count: messages.length } };
       }, async (sessionID, state) => {
-        if (state.runnerManaged) await shim.step(settings, sessionID, output.messages);
+        if (state.runnerManaged) await shim.step(settings, sessionID, output.messages, hostRefusal);
       });
     },
     "tool.execute.before"(input, output) {
