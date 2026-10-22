@@ -69,9 +69,6 @@ impl Backup {
                     );
                     continue;
                 }
-                if error.to_string().contains("head_backup_admission") {
-                    self.notice(&head, "head_backup_backpressure");
-                }
                 if let Some(code) = Self::stop_code(&error.to_string()) {
                     if let Err(error) = self.pause(&reference, code) {
                         first_error.get_or_insert(error);

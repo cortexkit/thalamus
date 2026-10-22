@@ -92,6 +92,7 @@ fn refused(code: &str) -> DoorError {
     DoorError {
         code: code.into(),
         expected_offset: None,
+        cause: None,
     }
 }
 impl Client for FakeClient {
@@ -133,6 +134,7 @@ impl Client for FakeClient {
                     return Err(DoorError {
                         code: "offset_mismatch".into(),
                         expected_offset: Some(stream.len() as u64),
+                        cause: None,
                     });
                 }
                 stream.extend(bytes);
@@ -144,6 +146,7 @@ impl Client for FakeClient {
                     return Err(DoorError {
                         code: "offset_mismatch".into(),
                         expected_offset: Some(end),
+                        cause: None,
                     });
                 }
                 Ok(

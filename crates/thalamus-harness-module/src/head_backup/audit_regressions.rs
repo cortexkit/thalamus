@@ -199,6 +199,7 @@ impl crate::engram_door::Client for RefusingClient {
             return Err(crate::engram_door::DoorError {
                 code: self.code.into(),
                 expected_offset: Some(0),
+                cause: None,
             });
         }
         crate::engram_door::Client::call(&self.inner, method, params)

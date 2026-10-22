@@ -657,11 +657,11 @@ impl Backup {
                         .opencode
                         .as_ref()
                         .ok_or_else(|| unavailable("head_backup_opencode_unconfigured"))?;
+                    // Repair re-sends an abandoned frame through the door; its
+                    // failure is a door or store failure, not the spool cap, so
+                    // it must not read as backpressure.
                     p.repair_abandoned(&head.role_ref(), door).map_err(|e| {
-                        ErrorBody::new(
-                            RefusalCode::Busy,
-                            format!("head_backup_backpressure: {e:?}"),
-                        )
+                        ErrorBody::new(RefusalCode::Busy, format!("head_backup_repair: {e:?}"))
                     })?;
                 }
                 if head.harness == "pi" {

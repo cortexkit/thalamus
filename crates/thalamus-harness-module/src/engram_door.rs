@@ -11,7 +11,9 @@ use thalamus_harness::agent_data::{
 };
 
 mod live;
-pub use live::LiveClient;
+#[cfg(test)]
+pub(crate) use live::call_failure as live_call_failure;
+pub use live::{LiveClient, SubcTransport, Transport};
 
 // Engram's fixed 1 MiB per-call cap keeps hex-encoded JSON payloads under the
 // daemon's 4 MiB module-to-client frame limit.
@@ -19,9 +21,83 @@ pub const PAYLOAD_CAP: usize = 1_048_576;
 
 #[derive(Debug)]
 pub struct DoorError {
+    /// Decides what the caller does next: a stop code pauses the head, anything
+    /// else is retried on a later pass. Transport and reply failures all carry
+    /// `unavailable` here, whatever their cause.
     pub code: String,
     pub expected_offset: Option<u64>,
+    /// Why the call failed, when the live client observed it. Reporting only:
+    /// it never changes whether a head stops or retries.
+    pub cause: Option<Box<DoorCause>>,
 }
+
+/// Why one session-door call failed, kept so a refused upload can be diagnosed
+/// from this module's own log. It never holds request or reply payload bytes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DoorCause {
+    pub kind: CauseKind,
+    /// The most specific code known: the daemon's route-open refusal code, the
+    /// module's error code, the reply's `error.code`, or otherwise this client's
+    /// own `door_*` code for the failing stage.
+    pub code: String,
+    /// The daemon's refusal code when it refused to open the route to Engram.
+    pub route_open_code: Option<String>,
+    /// Why a sent call saw no reply (for example `Deadline`), when the client
+    /// library recorded it.
+    pub outcome: Option<String>,
+    /// `message` of a module error frame, a reply's `error` member or a
+    /// route-open refusal, at most 512 characters.
+    pub message: Option<String>,
+    /// `detail` of the same error, as sent.
+    pub detail: Option<Value>,
+    /// The failure's display text, at most 512 characters.
+    pub text: String,
+    /// Time from the start of the call, including any connect, to the failure.
+    pub elapsed_ms: u64,
+}
+
+/// The stage at which a session-door call failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CauseKind {
+    /// The module has no launch nonce, so it refuses to call unattested.
+    Unattested,
+    /// Connecting to the subc daemon failed.
+    ConnectFailed,
+    /// The request never left: route open was refused or failed before send.
+    NotSent,
+    /// The request was sent but no terminal reply arrived (including timeout).
+    OutcomeUnknown,
+    /// Engram answered with an error frame.
+    ModuleError,
+    StaleRouteHandle,
+    SubscriptionBackpressure,
+    /// The client library could not resolve the target capability.
+    CapabilityResolution,
+    /// The reply was not JSON.
+    ReplyUnparseable,
+    /// The reply was JSON with neither a `result` nor a usable `error` member.
+    ReplyUnrecognized,
+    /// The reply carried an `error` member instead of `result`.
+    ReplyError,
+}
+impl CauseKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unattested => "unattested",
+            Self::ConnectFailed => "connect_failed",
+            Self::NotSent => "not_sent",
+            Self::OutcomeUnknown => "outcome_unknown",
+            Self::ModuleError => "module_error",
+            Self::StaleRouteHandle => "stale_route_handle",
+            Self::SubscriptionBackpressure => "subscription_backpressure",
+            Self::CapabilityResolution => "capability_resolution",
+            Self::ReplyUnparseable => "reply_unparseable",
+            Self::ReplyUnrecognized => "reply_unrecognized",
+            Self::ReplyError => "reply_error",
+        }
+    }
+}
+
 impl DoorError {
     fn participant(self) -> ErrorBody {
         let stop = match self.code.as_str() {
@@ -39,7 +115,13 @@ impl DoorError {
             "verify_failed" | "decrypt_failed" => RefusalCode::DigestMismatch,
             _ => RefusalCode::Unavailable,
         };
-        ErrorBody::new(code, format!("session door refused: {}", self.code))
+        // Name the observed cause, not just `unavailable`, so the head-backup
+        // notice says why. Stop decisions above read only `self.code`.
+        let reported = self
+            .cause
+            .as_ref()
+            .map_or(self.code.as_str(), |cause| cause.code.as_str());
+        ErrorBody::new(code, format!("session door refused: {reported}"))
     }
 }
 
@@ -138,6 +220,12 @@ impl<C: Client> EngramDoor<C> {
             digest,
         })
     }
+    /// Read the session's durable and cloud offsets through `session.cover`.
+    /// Cover is Engram's flush-and-wait call: it uploads every record admitted
+    /// so far before replying, so it can take minutes and the live client gives
+    /// it a longer deadline than other methods. Its reply carries only
+    /// `durableOffset` and `cloudOffset`; today's Engram never sends a digest,
+    /// so `durable_digest` is always `None` here.
     fn offsets(&self, session_ref: &str) -> Result<Offsets, ErrorBody> {
         let reply: Offsets = self.call("session.cover", json!({"sessionRef":session_ref}))?;
         if reply.cloud_offset > reply.durable_offset {
@@ -160,8 +248,9 @@ impl<C: Client> EngramDoor<C> {
 
     /// Verify a recorded baseline, not a retry checkpoint. This is the only
     /// explicit baseline operation that rereads remote bytes: a durable length
-    /// alone cannot prove the baseline's identity. Lost-reply recovery also
-    /// verifies a remote prefix when the door supplies no durable digest.
+    /// alone cannot prove the baseline's identity. Lost-reply recovery in
+    /// `checked_offset` also rereads the remote prefix whenever the door sends
+    /// no durable digest, which against today's Engram is every time.
     /// The bytes are hashed page by page into a discard sink.
     pub fn cover_source(
         &self,
@@ -202,6 +291,9 @@ impl<C: Client> EngramDoor<C> {
             return Err(diverged());
         }
         if from == prefix.end_offset {
+            // A door that reports a digest lets this catch a same-length
+            // divergence; today's cover never does, so this check is skipped
+            // and the recorded prefix is trusted by length alone.
             if offsets
                 .durable_digest
                 .as_ref()
@@ -221,6 +313,8 @@ impl<C: Client> EngramDoor<C> {
             return Err(diverged());
         }
         let digest = source.digest_at(from).map_err(|_| diverged())?;
+        // Today's cover reply has no digest, so recovery always takes the
+        // second branch and reads Engram's whole stream back to compare it.
         if let Some(remote) = offsets.durable_digest {
             if remote != digest {
                 return Err(diverged());
@@ -444,6 +538,9 @@ struct ReadReply {
 struct Offsets {
     durable_offset: u64,
     cloud_offset: u64,
+    /// Digest of the durable prefix, when the door reports one. `session.cover`
+    /// in today's Engram replies with the two offsets only, so a cover reply
+    /// always leaves this `None`.
     #[serde(default, alias = "digest")]
     durable_digest: Option<String>,
 }

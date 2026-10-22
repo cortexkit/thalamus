@@ -27,6 +27,7 @@ impl crate::engram_door::Client for Outage {
             return Err(crate::engram_door::DoorError {
                 code: "unavailable".into(),
                 expected_offset: None,
+                cause: None,
             });
         }
         crate::engram_door::Client::call(&self.inner, method, params)
@@ -145,7 +146,10 @@ fn pi_first_copy_and_outage_keep_one_bounded_batch_and_resume_exact_bytes() {
     assert!(first.native_offset < fs::metadata(&path).unwrap().len());
     assert!(first.stream.length <= resources::HEAD_CAP);
     assert_eq!(pending(&f), first.stream.length);
-    assert!(notice(&f, &f.head, "head_backup_backpressure"));
+    // The door outage is not the spool cap: its notice names the failed
+    // admission and must not also claim backpressure.
+    assert!(!notice(&f, &f.head, "head_backup_backpressure"));
+    assert!(notice(&f, &f.head, "head_backup_admission"));
     native.write_all(b"bytes written during outage").unwrap();
     assert!(f.backup.tick(&door, 60).is_err());
     assert_eq!(f.state().stream, first.stream);

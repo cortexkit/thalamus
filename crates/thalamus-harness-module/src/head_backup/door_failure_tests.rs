@@ -1,0 +1,520 @@
+//! Representative session-door failures, one per failing stage, driven
+//! through the real `LiveClient` over a scripted transport. Each test checks the cause that
+//! reaches the log and that the head still stops or retries exactly as it did
+//! before the cause was recorded.
+use super::*;
+use crate::engram_door::{tests::FakeClient, CauseKind, LiveClient, Transport};
+use std::{
+    collections::BTreeMap,
+    fmt::Debug,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use subc_client_rs::CallError;
+use subc_protocol::ErrorBody as FrameError;
+use tracing_subscriber::layer::SubscriberExt;
+
+/// How the next `session.admit` fails.
+enum Script {
+    /// The subc call fails. `refusal` stands in for the daemon's route-open
+    /// refusal body, which only the client library itself can attach to a
+    /// `CallError`. `deliver` lets the bytes reach Engram first, as when a
+    /// reply is lost after the append committed.
+    Call {
+        error: CallError,
+        refusal: Option<FrameError>,
+        deliver: bool,
+    },
+    /// Engram answers with these raw reply bytes.
+    Reply(&'static [u8]),
+}
+
+/// Forwards to the in-memory door, encoding its answers the way Engram's
+/// service does, except for one scripted `session.admit` failure.
+struct ScriptedTransport {
+    inner: FakeClient,
+    /// The method whose first call fails as scripted.
+    scripted: &'static str,
+    script: Mutex<Option<Script>>,
+    admits: Arc<Mutex<usize>>,
+    deadlines: Arc<Mutex<Vec<(String, Duration)>>>,
+}
+impl Transport for ScriptedTransport {
+    fn send(
+        &self,
+        body: Vec<u8>,
+        timeout: Duration,
+    ) -> std::result::Result<Vec<u8>, crate::engram_door::DoorError> {
+        let request: Value = serde_json::from_slice(&body).unwrap();
+        let method = request["method"].as_str().unwrap();
+        self.deadlines
+            .lock()
+            .unwrap()
+            .push((method.to_owned(), timeout));
+        let params = request["params"].clone();
+        let forward = || match crate::engram_door::Client::call(&self.inner, method, params.clone())
+        {
+            Ok(result) => Ok(serde_json::to_vec(&json!({ "result": result })).unwrap()),
+            // The in-memory door's refusals travel as module error frames.
+            Err(error) => Err(crate::engram_door::live_call_failure(
+                &CallError::Module(FrameError {
+                    code: error.code,
+                    message: "refused by the in-memory door".into(),
+                    detail: error
+                        .expected_offset
+                        .map(|offset| json!({ "expectedOffset": offset })),
+                }),
+                None,
+            )),
+        };
+        if method == "session.admit" {
+            *self.admits.lock().unwrap() += 1;
+        }
+        if method != self.scripted {
+            return forward();
+        }
+        let Some(script) = self.script.lock().unwrap().take() else {
+            return forward();
+        };
+        // Long enough that a dropped elapsed time cannot read as zero.
+        std::thread::sleep(Duration::from_millis(5));
+        match script {
+            Script::Call {
+                error,
+                refusal,
+                deliver,
+            } => {
+                if deliver {
+                    forward().unwrap();
+                }
+                Err(crate::engram_door::live_call_failure(
+                    &error,
+                    refusal.as_ref(),
+                ))
+            }
+            Script::Reply(bytes) => Ok(bytes.to_vec()),
+        }
+    }
+}
+
+type Fields = BTreeMap<String, String>;
+
+/// Collects `head_backup` warnings with their fields as text.
+#[derive(Clone, Default)]
+struct Captured(Arc<Mutex<Vec<Fields>>>);
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Captured {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        struct Visit<'a>(&'a mut Fields);
+        impl tracing::field::Visit for Visit<'_> {
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                self.0.insert(field.name().into(), value.into());
+            }
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn Debug) {
+                self.0.insert(field.name().into(), format!("{value:?}"));
+            }
+        }
+        let metadata = event.metadata();
+        if metadata.target() != "head_backup" || *metadata.level() != tracing::Level::WARN {
+            return;
+        }
+        let mut fields = Fields::new();
+        event.record(&mut Visit(&mut fields));
+        self.0.lock().unwrap().push(fields);
+    }
+}
+impl Captured {
+    fn run<T>(&self, run: impl FnOnce() -> T) -> T {
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(self.clone()), run)
+    }
+    fn with_message(&self, message: &str) -> Vec<Fields> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|fields| fields.get("message").map(String::as_str) == Some(message))
+            .cloned()
+            .collect()
+    }
+    /// The single door-failure line, checked for the request's position and
+    /// for the absence of payload bytes.
+    fn door_failure(&self, head: &Head) -> Fields {
+        // Other calls in the pass can fail too, such as `session.cover`
+        // answering `not_found` for a stream Engram has not seen yet.
+        let lines: Vec<_> = self
+            .with_message("engram session door call failed")
+            .into_iter()
+            .filter(|line| line.get("method").map(String::as_str) == Some("session.admit"))
+            .collect();
+        assert_eq!(
+            lines.len(),
+            1,
+            "expected one admission failure line: {lines:?}"
+        );
+        let line = lines[0].clone();
+        assert_eq!(line["method"], "session.admit");
+        assert_eq!(line["session_ref"], head.reference());
+        assert_eq!(line["from_offset"], "0");
+        assert_eq!(line["timeout_ms"], "60000");
+        assert_eq!(
+            line["end_offset"],
+            crate::engram_door::PAYLOAD_CAP.to_string()
+        );
+        assert!(
+            line["elapsed_ms"].parse::<u64>().unwrap() >= 5,
+            "elapsed time not measured: {line:?}"
+        );
+        // The appended bytes are all 'p' (0x70); their hex must never be logged.
+        assert!(
+            line.values().all(|value| !value.contains("707070")),
+            "payload hex reached the log: {line:?}"
+        );
+        line
+    }
+    fn skipped_reason(&self) -> String {
+        let lines = self.with_message("head session backup skipped");
+        assert_eq!(lines.len(), 1, "expected one skipped notice: {lines:?}");
+        lines[0]["reason"].clone()
+    }
+}
+
+struct Harness {
+    f: Fixture,
+    door: EngramDoor<LiveClient<ScriptedTransport>>,
+    admits: Arc<Mutex<usize>>,
+    deadlines: Arc<Mutex<Vec<(String, Duration)>>>,
+    log: Captured,
+}
+impl Harness {
+    /// A pi head with more than one payload's worth of new bytes, whose first
+    /// `session.admit` fails as scripted.
+    fn new(script: Script) -> Self {
+        Self::on("session.admit", Some(script))
+    }
+    /// The same head, with the first call to the session-door method named by
+    /// `scripted` failing as `script` says.
+    fn on(scripted: &'static str, script: Option<Script>) -> Self {
+        let f = Fixture::new("pi");
+        fs::OpenOptions::new()
+            .append(true)
+            .open(f.pi_file())
+            .unwrap()
+            .write_all(&vec![b'p'; 1_200_000])
+            .unwrap();
+        let admits = Arc::new(Mutex::new(0));
+        let deadlines = Arc::new(Mutex::new(Vec::new()));
+        let door = EngramDoor::new(LiveClient::with_transport(ScriptedTransport {
+            inner: f.fake.client(),
+            scripted,
+            script: Mutex::new(script),
+            admits: admits.clone(),
+            deadlines: deadlines.clone(),
+        }));
+        Self {
+            f,
+            door,
+            admits,
+            deadlines,
+            log: Captured::default(),
+        }
+    }
+    fn failing_tick(&self) -> String {
+        let error = self
+            .log
+            .run(|| self.f.backup.tick(&self.door, 0))
+            .expect_err("the scripted door failure was not reported");
+        error.to_string()
+    }
+    /// A retryable failure leaves the head running, and the next pass
+    /// admits every byte.
+    fn assert_retried(&self) {
+        assert_eq!(
+            self.f.backup.paused(&self.f.head.reference()).unwrap(),
+            None
+        );
+        self.f.backup.tick(&self.door, 60).unwrap();
+        assert_eq!(
+            self.f.fake.stream(&self.f.head.reference(), STREAM),
+            self.f.stream_bytes(&self.f.state().stream)
+        );
+    }
+}
+
+fn not_sent(text: &str) -> CallError {
+    CallError::NotSent(Box::new(std::io::Error::other(text.to_owned())))
+}
+
+#[test]
+fn door_timeout_logs_outcome_unknown_and_keeps_inflight_recovery() {
+    let h = Harness::new(Script::Call {
+        error: CallError::OutcomeUnknown(Box::new(std::io::Error::other(
+            "no reply within the 60s call timeout",
+        ))),
+        refusal: None,
+        deliver: true,
+    });
+    let error = h.failing_tick();
+    let line = h.log.door_failure(&h.f.head);
+    assert_eq!(line["cause_kind"], CauseKind::OutcomeUnknown.as_str());
+    assert_eq!(line["cause_code"], "door_outcome_unknown");
+    assert_eq!(line["decision"], "unavailable");
+    assert_eq!(
+        line["error_text"],
+        "request outcome unknown: no reply within the 60s call timeout"
+    );
+    assert!(
+        error.contains("session door refused: door_outcome_unknown"),
+        "{error}"
+    );
+    assert!(
+        h.log
+            .skipped_reason()
+            .contains("session door refused: door_outcome_unknown"),
+        "the skipped notice does not name the cause"
+    );
+    // The bytes landed but the reply was lost: the next pass reads Engram's
+    // prefix back and compares its digest with the local prefix before
+    // trusting it, then finishes the stream.
+    assert_eq!(
+        h.f.fake.stream(&h.f.head.reference(), STREAM).len(),
+        crate::engram_door::PAYLOAD_CAP
+    );
+    let reads = |f: &Fixture| {
+        f.fake
+            .calls()
+            .iter()
+            .filter(|(op, _)| op == "session.read")
+            .count()
+    };
+    let before = reads(&h.f);
+    h.assert_retried();
+    assert!(
+        reads(&h.f) > before,
+        "lost reply resumed without verifying Engram's bytes"
+    );
+}
+
+#[test]
+fn door_failure_notice_names_its_cause_not_backpressure() {
+    let h = Harness::new(Script::Call {
+        error: CallError::OutcomeUnknown(Box::new(std::io::Error::other(
+            "no reply within the 60s call timeout",
+        ))),
+        refusal: None,
+        deliver: false,
+    });
+    h.failing_tick();
+    let skipped = h.log.with_message("head session backup skipped");
+    assert!(
+        skipped
+            .iter()
+            .all(|line| !line["reason"].contains("backpressure")),
+        "a door failure was reported as backpressure: {skipped:?}"
+    );
+    let reason = h.log.skipped_reason();
+    assert!(reason.starts_with("head_backup_admission"), "{reason}");
+    assert!(
+        reason.contains("session door refused: door_outcome_unknown"),
+        "{reason}"
+    );
+    let notices = &h.f.backup.runtime.lock().unwrap().notices;
+    let head = h.f.head.reference();
+    assert!(!notices.contains(&format!("{head}:head_backup_backpressure")));
+    assert!(notices.contains(&format!("{head}:head_backup_admission")));
+}
+
+#[test]
+fn door_route_open_refusal_logs_the_daemon_code_and_retries() {
+    let h = Harness::new(Script::Call {
+        error: not_sent("route.open failed for target engram/session-door: module_warming"),
+        refusal: Some(FrameError {
+            code: "module_warming".into(),
+            message: "engram is still starting".into(),
+            detail: Some(json!({ "reason": "required_capability_unprovided" })),
+        }),
+        deliver: false,
+    });
+    let error = h.failing_tick();
+    let line = h.log.door_failure(&h.f.head);
+    assert_eq!(line["cause_kind"], CauseKind::NotSent.as_str());
+    assert_eq!(line["cause_code"], "module_warming");
+    assert_eq!(line["route_open_code"], "module_warming");
+    assert_eq!(line["error_message"], "engram is still starting");
+    assert_eq!(
+        line["error_detail"],
+        r#"{"reason":"required_capability_unprovided"}"#
+    );
+    assert_eq!(line["decision"], "unavailable");
+    assert!(
+        error.contains("session door refused: module_warming"),
+        "{error}"
+    );
+    assert!(h.f.fake.stream(&h.f.head.reference(), STREAM).is_empty());
+    h.assert_retried();
+}
+
+#[test]
+fn door_module_error_frame_logs_code_message_and_detail_and_retries() {
+    let h = Harness::new(Script::Call {
+        error: CallError::Module(FrameError {
+            code: "storage_unavailable".into(),
+            message: "spool volume is read-only".into(),
+            detail: Some(json!({ "volume": "spool" })),
+        }),
+        refusal: None,
+        deliver: false,
+    });
+    let error = h.failing_tick();
+    let line = h.log.door_failure(&h.f.head);
+    assert_eq!(line["cause_kind"], CauseKind::ModuleError.as_str());
+    assert_eq!(line["cause_code"], "storage_unavailable");
+    assert_eq!(line["error_message"], "spool volume is read-only");
+    assert_eq!(line["error_detail"], r#"{"volume":"spool"}"#);
+    // A module code still decides, as before.
+    assert_eq!(line["decision"], "storage_unavailable");
+    assert!(
+        error.contains("session door refused: storage_unavailable"),
+        "{error}"
+    );
+    h.assert_retried();
+}
+
+#[test]
+fn door_reply_error_member_keeps_engram_code_and_retries() {
+    let h = Harness::new(Script::Reply(
+        br#"{"error":{"code":"quota_exceeded","message":"daily upload quota reached","detail":{"limitBytes":1024}}}"#,
+    ));
+    let error = h.failing_tick();
+    let line = h.log.door_failure(&h.f.head);
+    assert_eq!(line["cause_kind"], CauseKind::ReplyError.as_str());
+    assert_eq!(line["cause_code"], "quota_exceeded");
+    assert_eq!(line["error_message"], "daily upload quota reached");
+    assert_eq!(line["error_detail"], r#"{"limitBytes":1024}"#);
+    assert_eq!(line["decision"], "unavailable");
+    assert!(
+        error.contains("session door refused: quota_exceeded"),
+        "{error}"
+    );
+    h.assert_retried();
+}
+
+#[test]
+fn door_unparseable_reply_logs_door_reply_unparseable_and_retries() {
+    let h = Harness::new(Script::Reply(b"pppp not json"));
+    let error = h.failing_tick();
+    let line = h.log.door_failure(&h.f.head);
+    assert_eq!(line["cause_kind"], CauseKind::ReplyUnparseable.as_str());
+    assert_eq!(line["cause_code"], "door_reply_unparseable");
+    assert_eq!(line["decision"], "unavailable");
+    assert!(
+        !line["error_text"].contains("pppp"),
+        "reply bytes reached the log: {line:?}"
+    );
+    assert!(
+        error.contains("session door refused: door_reply_unparseable"),
+        "{error}"
+    );
+    h.assert_retried();
+}
+
+#[test]
+fn door_reply_without_result_or_error_logs_door_reply_unrecognized() {
+    let h = Harness::new(Script::Reply(br#"{"accepted":true}"#));
+    let error = h.failing_tick();
+    let line = h.log.door_failure(&h.f.head);
+    assert_eq!(line["cause_kind"], CauseKind::ReplyUnrecognized.as_str());
+    assert_eq!(line["cause_code"], "door_reply_unrecognized");
+    assert!(
+        error.contains("session door refused: door_reply_unrecognized"),
+        "{error}"
+    );
+    h.assert_retried();
+}
+
+#[test]
+fn door_stop_code_still_pauses_the_head_and_logs_its_cause() {
+    let h = Harness::new(Script::Call {
+        error: CallError::Module(FrameError {
+            code: "taken_over".into(),
+            message: "another machine holds this session".into(),
+            detail: None,
+        }),
+        refusal: None,
+        deliver: false,
+    });
+    let error = h.failing_tick();
+    let line = h.log.door_failure(&h.f.head);
+    assert_eq!(line["cause_kind"], CauseKind::ModuleError.as_str());
+    assert_eq!(line["cause_code"], "taken_over");
+    assert_eq!(line["decision"], "taken_over");
+    assert_eq!(line["error_message"], "another machine holds this session");
+    assert!(error.contains("head_backup_taken_over"), "{error}");
+    assert_eq!(
+        h.f.backup.paused(&h.f.head.reference()).unwrap().as_deref(),
+        Some("head_backup_taken_over")
+    );
+    let state = h.f.state();
+    h.f.backup.tick(&h.door, 60).unwrap();
+    assert_eq!(
+        *h.admits.lock().unwrap(),
+        1,
+        "a stopped head retried admission"
+    );
+    assert_eq!(h.f.state().stream, state.stream);
+}
+
+#[test]
+fn door_cover_waits_ten_minutes_and_every_other_call_sixty_seconds() {
+    let h = Harness::on("none", None);
+    h.f.backup.tick(&h.door, 0).unwrap();
+    assert_eq!(
+        h.f.fake.stream(&h.f.head.reference(), STREAM),
+        h.f.stream_bytes(&h.f.state().stream)
+    );
+    let deadlines = h.deadlines.lock().unwrap().clone();
+    for method in ["session.cover", "session.admit"] {
+        assert!(
+            deadlines.iter().any(|(called, _)| called == method),
+            "the pass never called {method}: {deadlines:?}"
+        );
+    }
+    for (method, deadline) in &deadlines {
+        let expected = if method == "session.cover" {
+            Duration::from_secs(600)
+        } else {
+            Duration::from_secs(60)
+        };
+        assert_eq!(*deadline, expected, "{method} used the wrong deadline");
+    }
+}
+
+#[test]
+fn door_cover_timeout_is_logged_with_its_method_deadline_and_elapsed_time() {
+    let h = Harness::on(
+        "session.cover",
+        Some(Script::Call {
+            error: CallError::OutcomeUnknown(Box::new(std::io::Error::other(
+                "no reply within the call timeout",
+            ))),
+            refusal: None,
+            deliver: false,
+        }),
+    );
+    h.failing_tick();
+    let lines: Vec<_> = h
+        .log
+        .with_message("engram session door call failed")
+        .into_iter()
+        .filter(|line| line.get("method").map(String::as_str) == Some("session.cover"))
+        .collect();
+    assert_eq!(lines.len(), 1, "expected one cover failure line: {lines:?}");
+    let line = &lines[0];
+    assert_eq!(line["session_ref"], h.f.head.reference());
+    assert_eq!(line["timeout_ms"], "600000");
+    assert_eq!(line["cause_kind"], CauseKind::OutcomeUnknown.as_str());
+    assert_eq!(line["cause_code"], "door_outcome_unknown");
+    assert!(
+        line["elapsed_ms"].parse::<u64>().unwrap() >= 5,
+        "elapsed time not measured: {line:?}"
+    );
+    h.assert_retried();
+}

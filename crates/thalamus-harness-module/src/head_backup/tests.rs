@@ -14,6 +14,8 @@ use thalamus_harness::{
 
 #[path = "audit_regressions.rs"]
 mod audit_regressions;
+#[path = "door_failure_tests.rs"]
+mod door_failure_tests;
 #[path = "resource_tests.rs"]
 mod resource_tests;
 

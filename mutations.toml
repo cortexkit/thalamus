@@ -3068,6 +3068,74 @@ expect_red = ["engram_door::tests::door_refuses_digest_mismatch"]
 expect_message = "called `Result::unwrap_err()` on an `Ok` value"
 
 [[control]]
+id = "harness-session-door-cause-keeps-outcome-unknown"
+guards = "A sent session-door call with no reply is recorded and logged as outcome unknown, not collapsed into a generic transport failure, so a 60 s call timeout can be told apart from a route that never opened."
+file = "crates/thalamus-harness-module/src/engram_door/live.rs"
+old = '        CallError::OutcomeUnknown(_) => (CauseKind::OutcomeUnknown, "door_outcome_unknown"),'
+new = '        CallError::OutcomeUnknown(_) => (CauseKind::NotSent, "door_not_sent"), // NON-VACUITY BREAK: lose the transport variant'
+test_file = "crates/thalamus-harness-module/src/head_backup/door_failure_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["head_backup::tests::door_failure_tests::door_timeout_logs_outcome_unknown_and_keeps_inflight_recovery", "head_backup::tests::door_failure_tests::door_failure_notice_names_its_cause_not_backpressure"]
+
+[[control]]
+id = "harness-session-door-cause-keeps-route-open-refusal"
+guards = "A route open the daemon refused keeps the daemon's refusal code, message and detail in the recorded and logged cause instead of a bare not-sent failure."
+file = "crates/thalamus-harness-module/src/engram_door/live.rs"
+old = '''            cause.route_open_code = refusal.map(|body| body.code.clone());
+            refusal'''
+new = '''            cause.route_open_code = None;
+            None // NON-VACUITY BREAK: drop the daemon's route-open refusal'''
+test_file = "crates/thalamus-harness-module/src/head_backup/door_failure_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["head_backup::tests::door_failure_tests::door_route_open_refusal_logs_the_daemon_code_and_retries"]
+
+[[control]]
+id = "harness-session-door-cover-has-its-own-deadline"
+guards = "session.cover, Engram's flush-and-wait call, waits up to 10 minutes for its reply while every other session-door method keeps the 60 s deadline."
+file = "crates/thalamus-harness-module/src/engram_door/live.rs"
+old = '        "session.cover" => COVER_TIMEOUT,'
+new = '        "session.cover" => CALL_TIMEOUT, // NON-VACUITY BREAK: cover times out after 60 s again'
+test_file = "crates/thalamus-harness-module/src/head_backup/door_failure_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["head_backup::tests::door_failure_tests::door_cover_waits_ten_minutes_and_every_other_call_sixty_seconds", "head_backup::tests::door_failure_tests::door_cover_timeout_is_logged_with_its_method_deadline_and_elapsed_time", "engram_door::live::tests::subc_transport_passes_each_calls_deadline_to_the_consumer"]
+
+[[control]]
+id = "harness-session-door-reply-error-member-keeps-code"
+guards = "A session-door reply carrying an error member instead of result keeps that error's code, message and detail rather than reporting an unrecognized reply."
+file = "crates/thalamus-harness-module/src/engram_door/live.rs"
+old = '        .filter(|error| error.get("code").is_some_and(Value::is_string));'
+new = '        .filter(|_| false); // NON-VACUITY BREAK: treat an error member as an unrecognized reply'
+test_file = "crates/thalamus-harness-module/src/head_backup/door_failure_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["head_backup::tests::door_failure_tests::door_reply_error_member_keeps_engram_code_and_retries"]
+
+[[control]]
+id = "harness-head-backup-door-failure-is-not-backpressure"
+guards = "A failed session-door admission is noticed under its own cause, never also as head_backup_backpressure, which only the spool cap may raise."
+file = "crates/thalamus-harness-module/src/head_backup/tick.rs"
+old = '                if let Some(code) = Self::stop_code(&error.to_string()) {'
+new = '''                if error.to_string().contains("head_backup_admission") { self.notice(&head, "head_backup_backpressure"); } // NON-VACUITY BREAK: label door failures as backpressure
+                if let Some(code) = Self::stop_code(&error.to_string()) {'''
+test_file = "crates/thalamus-harness-module/src/head_backup/door_failure_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["head_backup::tests::door_failure_tests::door_failure_notice_names_its_cause_not_backpressure", "head_backup::tests::door_failure_tests::door_timeout_logs_outcome_unknown_and_keeps_inflight_recovery", "head_backup::tests::resource_tests::pi_first_copy_and_outage_keep_one_bounded_batch_and_resume_exact_bytes"]
+
+[[control]]
 id = "module-route-open-retries-target-unavailable"
 guards = "A listed module's target_unavailable route.open reply is retried until forwarding is live, while other errors fail immediately"
 file = "crates/thalamus-module/tests/common/mod.rs"
