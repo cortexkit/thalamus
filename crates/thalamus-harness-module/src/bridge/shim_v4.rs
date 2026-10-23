@@ -23,6 +23,7 @@ pub const OPEN: &str = "/bridge/v4/shim/open";
 pub const BATCH: &str = "/bridge/v4/shim/batch";
 pub const CHUNK: &str = "/bridge/v4/shim/chunk";
 pub const WATCH: &str = "/bridge/v4/shim/watch";
+pub const RIDE: &str = "/bridge/v4/shim/ride";
 pub const MAX_MESSAGE_BYTES: u64 = 256 * 1024 * 1024;
 pub const CHUNK_BYTES: usize = 1024 * 1024 - 4096;
 const MAX_UPLOADS: usize = 128;
@@ -116,6 +117,19 @@ pub trait WindowIngest: Send + Sync {
     /// of the transaction which records them.
     /// The reply includes `seq`; replay remains possible after a dropped reply.
     async fn watch(&self, session: &str, after_seq: u64) -> Result<WatchState, &'static str>;
+    /// Rebuild opportunities never make an otherwise usable view unavailable.
+    async fn ride(&self, _session: &str, _request: RewriteRide) -> Result<Value, &'static str> {
+        Ok(json!({"nothing":true}))
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct RewriteRide {
+    pub cause: crate::compaction::contract::ride::RideCause,
+    pub model: String,
+    pub surface_digest: Option<String>,
+    pub sent_ttl_ms: Option<u64>,
+    pub deadline_ms: u64,
 }
 
 struct Upload {
@@ -366,6 +380,30 @@ impl Transport {
                     Err(_) => Ok(json!({"seq":after})),
                 }
             }
+            RIDE => {
+                let request: RewriteRide =
+                    serde_json::from_value(value).map_err(|_| "invalid_request")?;
+                use crate::compaction::contract::ride::RideCause;
+                if !matches!(
+                    request.cause,
+                    RideCause::ModelChange | RideCause::SurfaceChange | RideCause::TtlExpired
+                ) || request.model.is_empty()
+                    || request.model.len() > 1024
+                    || request.deadline_ms == 0
+                    || request.deadline_ms > 10_000
+                    || request
+                        .surface_digest
+                        .as_ref()
+                        .is_some_and(|s| s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()))
+                {
+                    return Err("invalid_request");
+                }
+                let budget = Duration::from_millis(request.deadline_ms);
+                match tokio::time::timeout(budget, ingest.ride(session, request)).await {
+                    Ok(Ok(answer)) => Ok(answer),
+                    _ => Ok(json!({"nothing":true})),
+                }
+            }
             _ => Err("unknown_route"),
         }
     }
@@ -424,6 +462,24 @@ pub(super) async fn exchange(
         Ok(value) => value,
         Err(reason) => json!({"accepted":false,"reason":reason}),
     };
+    // The private host's catalog is sealed by the admitted plan. Project MCP
+    // servers cannot add tools here, so control pushes describe the whole surface.
+    if let Some(system_digest) = reply
+        .as_object_mut()
+        .and_then(|r| r.remove("system_digest"))
+    {
+        let tools = launch
+            .lock()
+            .ok()
+            .and_then(|s| s.native_tools.as_ref().map(|lane| lane.catalog()))
+            .and_then(|c| c["tools"].as_array().cloned())
+            .unwrap_or_default();
+        let tools: Vec<_> = tools
+            .into_iter()
+            .map(|t| json!({"name":t["name"],"input_schema":t["input_schema"]}))
+            .collect();
+        reply["surface"] = json!({"system_digest":system_digest,"tools":tools});
+    }
     reply["protocol_version"] = json!(4);
     reply["request_id"] = value["request_id"].clone();
     response(StatusCode::OK, reply)
@@ -492,9 +548,19 @@ mod tests {
         render_tags: AtomicBool,
         seq: AtomicU64,
         changed: Notify,
+        rides: Mutex<Vec<RewriteRide>>,
     }
     #[async_trait]
     impl WindowIngest for Fake {
+        async fn ride(&self, _: &str, request: RewriteRide) -> Result<Value, &'static str> {
+            self.rides.lock().unwrap().push(request.clone());
+            if request.model == "slow/model" {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }
+            Ok(
+                json!({"nothing":true,"cache_ttl":{"model":request.model,"ms":123,"configured":false}}),
+            )
+        }
         async fn open(&self, _: &str) -> Result<OpenState, &'static str> {
             Ok(OpenState {
                 render_tags: self.render_tags.load(Ordering::SeqCst),
@@ -586,6 +652,45 @@ mod tests {
     }
     fn batch(messages: Value) -> Value {
         json!({"lineage":"lineage","base":null,"messages":messages,"steps":[{"included_through_mid":"m"}]})
+    }
+    #[tokio::test(start_paused = true)]
+    async fn rewrite_route_accepts_only_rebuild_causes_and_bounds_the_entire_call() {
+        let (transport, fake) = fixture();
+        for cause in ["model_change", "surface_change", "ttl_expired"] {
+            let reply = transport.request("s", RIDE, json!({"cause":cause,"model":"p/m","surface_digest":"a".repeat(64),"sent_ttl_ms":123,"deadline_ms":10000})).await.unwrap();
+            assert_eq!(reply["cache_ttl"]["ms"], 123);
+        }
+        for (cause, deadline) in [
+            ("ceiling", 10000),
+            ("future", 10000),
+            ("model_change", 10001),
+            ("model_change", 0),
+        ] {
+            assert_eq!(
+                transport
+                    .request(
+                        "s",
+                        RIDE,
+                        json!({"cause":cause,"model":"p/m","deadline_ms":deadline})
+                    )
+                    .await,
+                Err("invalid_request")
+            );
+        }
+        let start = tokio::time::Instant::now();
+        assert_eq!(
+            transport
+                .request(
+                    "s",
+                    RIDE,
+                    json!({"cause":"model_change","model":"slow/model","deadline_ms":10000})
+                )
+                .await
+                .unwrap(),
+            json!({"nothing":true})
+        );
+        assert_eq!(start.elapsed(), Duration::from_secs(10));
+        assert_eq!(fake.rides.lock().unwrap().len(), 4);
     }
     #[tokio::test]
     async fn chunk_corruption_is_refused() {

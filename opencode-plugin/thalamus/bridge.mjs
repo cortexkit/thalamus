@@ -197,7 +197,9 @@ export function createBridge({ env = process.env, now = () => performance.now(),
       observe("chat.message", input?.sessionID, { input, output });
     },
     async "chat.params"(input, output) {
-      if (sessions.get(input?.sessionID)?.runnerManaged) return shim.params(input, output);
+      if (sessions.get(input?.sessionID)?.runnerManaged) {
+        if (shim.params(input, output)) shim.cacheParams(input, output);
+      }
     },
     "experimental.chat.system.transform"(input, output) {
       const state = sessions.get(input?.sessionID);

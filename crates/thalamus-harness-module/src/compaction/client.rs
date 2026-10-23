@@ -230,6 +230,7 @@ impl Client {
     }
 
     /// Ride failures, including malformed and late answers, are always `nothing`.
+    /// Successful answers retain cache_ttl even when the provider has no view.
     pub async fn ride(&self, request: &RideRequest) -> RideAnswer {
         self.ride_checked(request)
             .await
@@ -326,6 +327,35 @@ mod tests {
         assert_eq!(
             fake.calls.lock().unwrap()[0]["params"]["overflow"],
             json!({})
+        );
+    }
+
+    #[tokio::test]
+    async fn cache_lifetime_survives_setup_and_nothing_ride_answers() {
+        use super::super::contract::{cache_ttl::CacheTtl, ride::RideCause};
+        let lifetime = json!({"model":"test/model","ms":null,"configured":true});
+        let (setup_client, _) = client(json!({"answer":"ready","request_id":"request",
+            "initial":{"compaction_id":"head","version":1,"range":{"from":0,"to":0},"replacement":[]},"cache_ttl":lifetime}));
+        let answer = setup_client
+            .setup(&setup_request(), Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(
+            answer.cache_ttl(),
+            Some(&CacheTtl::new("test/model", None, true))
+        );
+        let (ride_client, _) = client(json!({"answer":"nothing","cache_ttl":lifetime}));
+        let answer = ride_client
+            .ride(&RideRequest::new(
+                "a".repeat(32),
+                RideCause::ModelChange,
+                10000,
+            ))
+            .await;
+        assert!(matches!(answer, RideAnswer::Nothing { .. }));
+        assert_eq!(
+            answer.cache_ttl(),
+            Some(&CacheTtl::new("test/model", None, true))
         );
     }
 

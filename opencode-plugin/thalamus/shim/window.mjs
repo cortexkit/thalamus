@@ -3,6 +3,7 @@ import { compile, render } from "./view.mjs";
 import { ordinalMap, ordinalRanges } from "./persist.mjs";
 import { createCost } from "./cost.mjs";
 import { numberParts as defaultNumberParts, exposeModelText as defaultExposeModelText } from "./tags.mjs";
+import { requestModel } from "./rides.mjs";
 
 const finished = (message) => message?.info?.role === "user" || typeof message?.info?.time?.completed === "number" || message?.info?.error != null;
 const midOf = (message) => message?.info?.id;
@@ -31,6 +32,12 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
   let removalBelowCursor = false;
   let started = false;
   let deleted = false;
+  let latestModel;
+  let prepared;
+
+  function rememberModel(message) {
+    if (message?.info?.role === "user") latestModel = requestModel(message.info) ?? latestModel;
+  }
 
   function metadata(value, previous = {}) {
     const next = { ...previous, ...value };
@@ -133,6 +140,7 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
     tagRendered = new Map([...tagRendered].filter(([mid]) => mids.has(mid)));
     for (const message of messages) freeze(message);
     for (const message of messages) {
+      rememberModel(message);
       if (typeof midOf(message) !== "string" || !Array.isArray(message.parts)) throw invalid();
       if (!finished(message)) break;
       positions.set(midOf(message), raw.length);
@@ -246,6 +254,42 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
     steps = steps.filter((step) => !ordinals.has(step.included_through_mid));
   }
 
+  function swapPending() {
+    current = pending;
+    pending = null;
+    ({ raw, positions, ordinals, tagRendered, unacknowledged, steps, entries } = current.frame);
+    delete current.frame;
+  }
+
+  // Capture metadata in the same traversal that retains the new raw suffix. The
+  // rebuild detector then sees the newest user's model, never a task assistant's.
+  function prepare(messages) {
+    if (deleted || !Array.isArray(messages)) throw invalid();
+    if (pending) swapPending();
+    const reason = started ? check(messages) : null;
+    const rebuild = !started || !!reason;
+    if (rebuild) {
+      capture(messages);
+      recoverCursor(current);
+      removed.clear();
+      removalBelowCursor = false;
+    }
+    const suffix = [];
+    let split = rebuild ? raw.length : current.end + 1;
+    while (split < messages.length && finished(messages[split])) {
+      const message = messages[split++];
+      if (typeof midOf(message) !== "string" || !Array.isArray(message.parts)) throw invalid();
+      rememberModel(message);
+      freeze(message);
+      positions.set(midOf(message), raw.length);
+      raw.push(message);
+      suffix.push(message);
+    }
+    sentry(current);
+    started = true;
+    return { messages, reason, rebuild, suffix, split };
+  }
+
   return {
     push, acknowledge,
     replay,
@@ -261,37 +305,30 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
       }
     },
     dispose() { deleted = true; raw = []; entries.clear(); tagRendered.clear(); unacknowledged = []; steps = []; current.prefix = []; pending = null; removed.clear(); },
+    async before(messages, hook) {
+      prepared = prepare(messages);
+      await hook(latestModel);
+    },
     step(messages) {
       if (deleted || !Array.isArray(messages)) throw invalid();
+      let phase = prepared?.messages === messages ? prepared : prepare(messages);
+      prepared = null;
+      let rememberAll = phase.rebuild;
+      let reason = phase.reason;
       if (pending) {
-        current = pending;
-        pending = null;
-        ({ raw, positions, ordinals, tagRendered, unacknowledged, steps, entries } = current.frame);
-        delete current.frame;
+        // A ride or watch may have rendered the freshly captured suffix while
+        // the hook waited. Reuse that render instead of appending the suffix twice.
+        phase = prepare(messages);
+        rememberAll = true;
+        reason ??= phase.reason;
       }
-      let reason = started ? check(messages) : null;
       let added = [];
-      if (!started || reason) {
-        capture(messages);
-        recoverCursor(current);
+      if (phase.rebuild) {
         current = build(current);
-        sentry(current);
-        started = true;
-        removed.clear();
-        removalBelowCursor = false;
-        added = remember(raw, current.tags);
-        if (reason) resync({ lineage: current.lineage, cut: current.cut, reason, messages: raw });
       }
-      const suffix = [];
-      let split = current.end + 1;
-      while (split < messages.length && finished(messages[split])) {
-        const message = messages[split++];
-        if (typeof midOf(message) !== "string" || !Array.isArray(message.parts)) throw invalid();
-        freeze(message);
-        positions.set(midOf(message), raw.length);
-        raw.push(message);
-        suffix.push(message);
-      }
+      if (rememberAll) added = remember(phase.suffix.length ? raw.slice(0, raw.length - phase.suffix.length) : raw, current.tags);
+      if (reason) resync({ lineage: current.lineage, cut: current.cut, reason, messages: raw });
+      const { suffix, split } = phase;
       const visible = suffix.filter((message) => !hiddenMarker(message, current));
       const tagged = tag(render(visible, suffixView(visible), ordinals), current.highest);
       for (const message of tagged.output) current.prefix.push(message);

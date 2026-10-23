@@ -52,6 +52,12 @@ impl Runner {
     }
 
     fn window_state(&self, session_ref: &str) -> Result<(u64, OpenState), &'static str> {
+        let cache_ttl = self
+            .compaction()
+            .map(|c| c.cache_ttl_state(session_ref))
+            .transpose()
+            .map_err(|_| UNREADABLE)?
+            .flatten();
         let checkpoint = self
             .compaction()
             .map(|c| c.tags().anchor(session_ref))
@@ -91,7 +97,8 @@ impl Runner {
             state["limits"] = json!({"max_output_tokens":limits.max_output_tokens,"final_step":false});
             state["pending_landings"] = json!(landings);
             state["ceiling"] = json!(setup.and_then(|s| s.ceiling.as_ref()));
-            state["cache_ttl"] = json!(setup.and_then(|s| s.cache_ttl.as_ref()));
+            state["cache_ttl"] = json!(cache_ttl.clone().unwrap_or_else(|| setup.and_then(|s| s.cache_ttl.clone())));
+            state["system_digest"] = json!(crate::compaction::service::system_digest(session.launch.bootstrap.system.as_deref()));
             state["step_budget_ms"] = json!(crate::compaction::service::STEP_BASE_MS + crate::compaction::contract::ride::MAX_REWRITE_RIDE_DEADLINE_MS + wait);
             let seq = tx.put_transport(&state)?;
             let mut fields = state.as_object().cloned().ok_or(rusqlite::Error::InvalidQuery)?;
@@ -104,6 +111,58 @@ impl Runner {
 
 #[async_trait]
 impl WindowIngest for Runner {
+    async fn ride(
+        &self,
+        session_ref: &str,
+        request: crate::bridge::shim_v4::RewriteRide,
+    ) -> Result<Value, &'static str> {
+        let _guard = self.lock(session_ref).await;
+        let mut session = self
+            .session(session_ref)
+            .map_err(|_| UNREADABLE)?
+            .ok_or("session_missing")?;
+        let (Some(compaction), Some(mut record)) = (self.compaction(), session.compaction.clone())
+        else {
+            return Ok(json!({"nothing":true}));
+        };
+        let source = self
+            .compaction_source(session_ref, &session)
+            .map_err(|_| UNREADABLE)?;
+        let mut answer = compaction
+            .rewrite_ride(
+                crate::compaction::service::StepInput {
+                    lin: super::compaction::lineage_of(session_ref, &session, source.as_ref()),
+                    project_root: &session.project_root,
+                },
+                &mut record,
+                &request,
+            )
+            .await
+            .map_err(|_| "ride_unavailable")?;
+        session.compaction = Some(record);
+        self.store
+            .write(session_ref, |tx| {
+                let (_, mut state) = tx.transport()?;
+                if let Some(view) = answer.get_mut("view") {
+                    let mut rendered = crate::compaction::service::Rendered {
+                        version: view["view_version"]
+                            .as_u64()
+                            .ok_or(rusqlite::Error::InvalidQuery)?,
+                        edits: serde_json::from_value(view["edits"].clone())
+                            .map_err(|_| rusqlite::Error::InvalidQuery)?,
+                    };
+                    super::recovery::hide_dropped(&tx.crash_edits()?, &mut rendered);
+                    *view = json!({"view_version":rendered.version,"edits":rendered.edits});
+                    state["view"] = view.clone();
+                }
+                tx.put_session(&session, self.now())?;
+                tx.put_transport(&state)
+            })
+            .map_err(|_| UNREADABLE)?;
+        self.store.window_changed(session_ref);
+        Ok(answer)
+    }
+
     async fn open(&self, session: &str) -> Result<OpenState, &'static str> {
         self.prepare_window(session).await?;
         self.window_state(session).map(|(_, state)| state)

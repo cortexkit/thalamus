@@ -8,6 +8,7 @@ import { apply, compile } from "./view.mjs";
 import { stockTitleSystem } from "../opencode-title.mjs";
 import { createWindow } from "./window.mjs";
 import { createPersistence } from "./persist.mjs";
+import { createRides } from "./rides.mjs";
 
 export const HANDSHAKE = "/bridge/v3/shim/handshake";
 export const STEP = "/bridge/v3/shim/step";
@@ -195,6 +196,7 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
   const sessions = new Map();
   const material = systemTracker();
   const composed = new WeakMap();
+  const rides = createRides({ now, cost });
 
   function systemRefusal() {
     report({ code: "THALAMUS_SHIM_REFUSED", reason: "runner_system_unavailable" });
@@ -350,9 +352,10 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
         state.persistence = directory ? createPersistence(directory, sessionID) : null;
         const saved = await state.persistence?.load();
         const controls = [];
-        const push = (change) => {
-          if (state.deleted) return;
-          try {
+         const push = (change) => {
+           if (state.deleted) return;
+           try {
+             rides.observe(sessionID, change);
              if (Object.hasOwn(change, "limits")) state.limits = runLimitsOf(change.limits);
              if (Object.hasOwn(change, "refusal")) state.refusal = change.refusal;
              if (change.reason === "message_too_large") state.refusal = { reason: change.reason };
@@ -390,15 +393,17 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
         await state.connection.open().then((reply) => state.window.push(reply));
       }
        if (state.error) throw state.error;
-       if (!state.window) throw failure("invalid_reply");
-       if (state.refusal) throw failure(state.refusal.reason);
-       const batch = refusal ? { lineage: state.window.snapshot().lineage, messages: [], steps: [], refusal } : state.window.step(messages);
+        if (!state.window) throw failure("invalid_reply");
+        if (state.refusal) throw failure(state.refusal.reason);
+        if (!refusal) await state.window.before(messages, (model) => rides.before({ settings, sessionID, model, push: (change) => state.window.push(change) }));
+        const batch = refusal ? { lineage: state.window.snapshot().lineage, messages: [], steps: [], refusal } : state.window.step(messages);
        state.connection.enqueue(batch);
        if (refusal) throw failure(refusal.detail);
     } catch (cause) { throw refuse(refusal ? failure(refusal.detail) : cause); }
   }
 
   return {
+    cacheParams: (input, output) => rides.params(input, output),
     // The system hook can precede /bridge/v2/admit's reply. Retain its system
     // array without changing it until messages.transform confirms runner ownership.
     capture(input, output) { material.system(input?.sessionID, output, input?.model); },
@@ -419,6 +424,7 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
         const own = output.maxOutputTokens;
         output.maxOutputTokens = Number.isSafeInteger(own) && own > 0 ? Math.min(cap, own) : cap;
       }
+      return true;
     },
     // A tool call of the run's last allowed step: refused before it executes, with
     // the never-executed result, so the run ends `max_steps` with nothing dispatched.
@@ -461,6 +467,7 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
         void state.persistence?.remove().catch((error) => report({ code: "THALAMUS_SHIM_PERSIST_FAILED", detail: error.code }));
       }
       sessions.delete(sessionID);
+      rides.forget(sessionID);
       material.forget(sessionID);
     },
     // Idle is not a transcript boundary: the next turn reuses its rendered

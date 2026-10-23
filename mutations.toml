@@ -1,5 +1,80 @@
 # Each control injects an independent regression; never apply these edits to production.
 
+# Prompt-cache rebuild causes and cache-lifetime precedence.
+[[control]]
+id = "opencode-rides-view-ttl-model"
+guards = "A late view for a previous model cannot replace the current model's cache configuration."
+file = "crates/thalamus-harness-module/src/compaction/service.rs"
+old = '.is_none_or(|model| model == ttl.model)'
+new = '.is_none_or(|_model| true /* NON-VACUITY BREAK: accept a previous model lifetime */)'
+test_file = "crates/thalamus-harness-module/src/compaction/service.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["compaction::service::rewrite_tests::view_lifetime_for_a_previous_model_cannot_replace_current_configuration"]
+timeout_s = 300
+build_timeout_s = 1800
+
+[[control]]
+id = "opencode-rides-configured-ttl-precedence"
+guards = "A configured cache lifetime wins over observed provider options."
+file = "opencode-plugin/thalamus/shim/rides.mjs"
+old = 'const lifetime = provider?.configured ? provider : state.observedTtl ?? provider;'
+new = 'const lifetime = state.observedTtl ?? provider; // NON-VACUITY BREAK'
+test_file = "opencode-plugin/thalamus/test/rides.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/rides.test.mjs"]
+list_command = ["python3", "-c", "import json,re,subprocess,sys; result=subprocess.run(['node','--test','--test-reporter=tap','--test-name-pattern',sys.argv[1],'opencode-plugin/thalamus/test/rides.test.mjs'],text=True,stdout=subprocess.PIPE); result.check_returncode(); print(json.dumps([m.group(1) for line in result.stdout.splitlines() if (m:=re.fullmatch(r'ok \\d+ - (.+)',line)) and ' # SKIP' not in line]))", "{test}"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["configured_ttl_beats_chat_params"]
+timeout_s = 120
+
+[[control]]
+id = "opencode-rides-forget-old-model-ttl"
+guards = "A model switch cannot reuse a previous model's lifetime after a missed ride reply."
+file = "opencode-plugin/thalamus/shim/rides.mjs"
+old = 'if (state.providerTtl?.model !== model) state.providerTtl = null;'
+new = '// NON-VACUITY BREAK: keep the previous model lifetime'
+test_file = "opencode-plugin/thalamus/test/rides.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/rides.test.mjs"]
+list_command = ["python3", "-c", "import json,re,subprocess,sys; result=subprocess.run(['node','--test','--test-reporter=tap','--test-name-pattern',sys.argv[1],'opencode-plugin/thalamus/test/rides.test.mjs'],text=True,stdout=subprocess.PIPE); result.check_returncode(); print(json.dumps([m.group(1) for line in result.stdout.splitlines() if (m:=re.fullmatch(r'ok \\d+ - (.+)',line)) and ' # SKIP' not in line]))", "{test}"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["model_switch_forgets_previous_lifetime"]
+timeout_s = 120
+
+[[control]]
+id = "opencode-rides-tool-surface"
+guards = "The cache surface digest includes tool names and input schemas, not just system text."
+file = "opencode-plugin/thalamus/shim/rides.mjs"
+old = 'canonical({ tools: surface.tools, system_digest: surface.system_digest })'
+new = 'canonical({ system_digest: surface.system_digest }) /* NON-VACUITY BREAK */'
+test_file = "opencode-plugin/thalamus/test/rides.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/rides.test.mjs"]
+list_command = ["python3", "-c", "import json,re,subprocess,sys; result=subprocess.run(['node','--test','--test-reporter=tap','--test-name-pattern',sys.argv[1],'opencode-plugin/thalamus/test/rides.test.mjs'],text=True,stdout=subprocess.PIPE); result.check_returncode(); print(json.dumps([m.group(1) for line in result.stdout.splitlines() if (m:=re.fullmatch(r'ok \\d+ - (.+)',line)) and ' # SKIP' not in line]))", "{test}"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["tool_list_change_rides_surface_change"]
+timeout_s = 120
+
+[[control]]
+id = "opencode-rides-no-message-reads"
+guards = "Cache-rebuild detection must not read or digest message bodies on the model hook."
+file = "opencode-plugin/thalamus/shim/index.mjs"
+old = 'if (!refusal) await state.window.before(messages, (model) => rides.before({ settings, sessionID, model, push: (change) => state.window.push(change) }));'
+new = '''if (!refusal) {
+          for (const message of messages) { cost?.digested?.increment(); digest(message); } // NON-VACUITY BREAK
+          await state.window.before(messages, (model) => rides.before({ settings, sessionID, model, push: (change) => state.window.push(change) }));
+        }'''
+test_file = "opencode-plugin/thalamus/test/rides.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/rides.test.mjs"]
+list_command = ["python3", "-c", "import json,re,subprocess,sys; result=subprocess.run(['node','--test','--test-reporter=tap','--test-name-pattern',sys.argv[1],'opencode-plugin/thalamus/test/rides.test.mjs'],text=True,stdout=subprocess.PIPE); result.check_returncode(); print(json.dumps([m.group(1) for line in result.stdout.splitlines() if (m:=re.fullmatch(r'ok \\d+ - (.+)',line)) and ' # SKIP' not in line]))", "{test}"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["ride_check_reads_no_messages"]
+timeout_s = 120
+
 [[control]]
 id = "opencode-v4-queue-byte-bound"
 guards = "A stalled module cannot make the queue retain more than 64 MiB of serialized message bytes."
@@ -16441,9 +16516,9 @@ expect_red = ["removal_event_below_cursor_forces_resync"]
 id = "opencode-window-render-once"
 guards = "A view is rendered into the cached prefix once, not once per model step"
 file = "opencode-plugin/thalamus/shim/window.mjs"
-old = '''      let reason = started ? check(messages) : null;'''
-new = '''      if (started) current = build(current); // NON-VACUITY BREAK: render the prefix every step.
-      let reason = started ? check(messages) : null;'''
+old = '''    const reason = started ? check(messages) : null;'''
+new = '''    if (started) current = build(current); // NON-VACUITY BREAK: render the prefix every step.
+    const reason = started ? check(messages) : null;'''
 test_file = "opencode-plugin/thalamus/test/shim.test.mjs"
 runner = "command"
 command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/shim.test.mjs"]

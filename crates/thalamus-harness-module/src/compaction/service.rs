@@ -14,7 +14,7 @@ use super::{
         notice::{LastUsage, ViewReady},
         ride::{Overflow as RideOverflow, RideAnswer, RideCause, RideRequest},
         setup::SetupRequest,
-        view::CompactionView,
+        view::{CompactionView, ViewDisposition, ViewGetAnswer, ViewGetRequest},
     },
     opencode::{self, OpenCode, Overflow, WrittenMarker},
     publisher,
@@ -147,6 +147,12 @@ struct State {
     #[serde(default)]
     step_model: Option<String>,
     #[serde(default)]
+    cache_ttl: Option<super::contract::cache_ttl::CacheTtl>,
+    #[serde(default)]
+    cache_ttl_initialized: bool,
+    #[serde(default)]
+    ttl_view_version: Option<u64>,
+    #[serde(default)]
     overflow: Option<OverflowHold>,
     #[serde(default)]
     ceiling: Option<ContextCeilingDetail>,
@@ -189,6 +195,17 @@ struct Sent {
 }
 
 impl State {
+    fn observe_view_ttl(&mut self, ttl: &super::contract::cache_ttl::CacheTtl) {
+        if self
+            .step_model
+            .as_deref()
+            .is_none_or(|model| model == ttl.model)
+        {
+            self.cache_ttl = Some(ttl.clone());
+            self.cache_ttl_initialized = true;
+        }
+    }
+
     /// Learn the overhead from the newest measured response to a request this runner
     /// sent: the whole request the provider measured minus the text estimate that
     /// request went out under. A response without a real reading changes nothing; the
@@ -247,6 +264,7 @@ pub enum StepOutcome {
 
 /// One session's transcript as the runner stores it: its lineage and a source for each
 /// entry's first-seen host message, in ordinal order.
+#[derive(Clone, Copy)]
 pub struct Lineage<'a> {
     pub session_ref: &'a str,
     pub lineage: &'a str,
@@ -350,6 +368,28 @@ impl RideCall for Ride<'_> {
     }
 }
 
+struct RewriteCall<'a> {
+    client: &'a Client,
+    ttl: Mutex<Option<super::contract::cache_ttl::CacheTtl>>,
+}
+impl RideCall for RewriteCall<'_> {
+    async fn call(&self, request: RideRequest) -> Result<RideAnswer, ()> {
+        let answer = self.client.ride_checked(&request).await.map_err(|_| ())?;
+        *self.ttl.lock().map_err(|_| ())? = answer.cache_ttl().cloned();
+        Ok(answer)
+    }
+}
+
+/// Only plan-owned text contributes to surface changes. The host prefix is frozen
+/// per lineage and model, whose changes already rebuild the prompt cache.
+pub(crate) fn system_digest(system: Option<&str>) -> String {
+    use sha2::{Digest, Sha256};
+    format!(
+        "{:x}",
+        Sha256::digest(system.unwrap_or_default().as_bytes())
+    )
+}
+
 /// The plan Setup's initial message renders as: its replacement in place of its range.
 fn initial_plan(initial: &CompactionMessage) -> Plan {
     let mut plan = Plan::default();
@@ -386,7 +426,16 @@ impl Compaction {
         let facts = lin.source.facts(lin.count())?;
         let (provider, _) = lin.step_model(&facts)?;
         let (plan, version) = self.boundary(&engine, &lin, setup, &provider)?;
-        let state = self.state(lin.session_ref)?;
+        let mut state = self.state(lin.session_ref)?;
+        if let Some(view) = engine.applied_view() {
+            if state.ttl_view_version.is_none_or(|v| v < view.view_version) {
+                if let Some(ttl) = &view.cache_ttl {
+                    state.observe_view_ttl(ttl);
+                }
+                state.ttl_view_version = Some(view.view_version);
+                self.put_state(lin.session_ref, &state)?;
+            }
+        }
         let edits = lin
             .source
             .render(&plan, state.marker.as_ref().map(|m| &m.written))??;
@@ -397,6 +446,96 @@ impl Compaction {
             version: rendered_version(&edits),
             edits,
         })
+    }
+
+    pub(crate) fn cache_ttl(
+        &self,
+        session_ref: &str,
+    ) -> Result<Option<super::contract::cache_ttl::CacheTtl>, crate::Error> {
+        Ok(self.state(session_ref)?.cache_ttl)
+    }
+
+    /// Older sessions may have a Setup cache TTL but no service-side TTL state.
+    /// Return `None` to allow fallback to that Setup; after a model switch,
+    /// `Some(None)` prevents reuse of the old Setup TTL when the new ride did not answer.
+    pub(crate) fn cache_ttl_state(
+        &self,
+        session_ref: &str,
+    ) -> Result<Option<Option<super::contract::cache_ttl::CacheTtl>>, crate::Error> {
+        let state = self.state(session_ref)?;
+        Ok(state.cache_ttl_initialized.then_some(state.cache_ttl))
+    }
+
+    /// Execute the shim's single selected rebuild cause, without entering a
+    /// context-ceiling hold. A missed opportunity keeps the current render usable.
+    pub(crate) async fn rewrite_ride(
+        &self,
+        input: StepInput<'_>,
+        record: &mut SessionCompaction,
+        request: &crate::bridge::shim_v4::RewriteRide,
+    ) -> Result<Value, crate::Error> {
+        let StepInput { lin, project_root } = input;
+        let session_ref = lin.session_ref;
+        let setup = record.setup.as_ref().ok_or("compaction_setup_missing")?;
+        let mut state = self.state(lin.session_ref)?;
+        if !state.cache_ttl_initialized {
+            state.cache_ttl = setup.cache_ttl.clone();
+        }
+        if state
+            .cache_ttl
+            .as_ref()
+            .is_some_and(|ttl| ttl.model != request.model)
+        {
+            state.cache_ttl = None;
+        }
+        state.step_model = Some(request.model.clone());
+        state.cache_ttl_initialized = true;
+        // Persist the model switch before awaiting: cancellation must not leave
+        // the previous model's lifetime available to a later watch or restart.
+        self.put_state(lin.session_ref, &state)?;
+        let engine = self.engine(lin.session_ref)?;
+        if request.cause == RideCause::ModelChange {
+            let _ = engine.queue_event(super::contract::notice::Event::ModelChange, false);
+        }
+        let mut machine =
+            Machine::new(lin.session_ref, setup.ceiling.clone(), request.sent_ttl_ms)?;
+        let clock = Monotonic(tokio::time::Instant::now());
+        let Ok(Action::Ride(ride)) =
+            machine.rewrite_with_budget(&clock, request.cause.clone(), request.deadline_ms)
+        else {
+            return Ok(serde_json::json!({"nothing":true}));
+        };
+        let client = self.routes.client(&record.item.provider, project_root);
+        let call = RewriteCall {
+            client: &client,
+            ttl: Mutex::new(None),
+        };
+        let view = machine.ride(&clock, &call, ride).await;
+        if let Some(view) = &view {
+            self.intake_ride(&engine, view, &lin)?;
+        }
+        let mut answer = serde_json::json!({"nothing":true});
+        if view.is_some() {
+            let rendered = self.window_view(lin, record)?;
+            answer = serde_json::json!({"view":{"view_version":rendered.version,"edits":rendered.edits}});
+        }
+        // The machine returns only the candidate view. Keep TTL from a timely
+        // `nothing` answer too, without accepting a late transport completion.
+        if clock.now_ms() < request.deadline_ms {
+            if let Some(ttl) = call
+                .ttl
+                .into_inner()
+                .map_err(|_| "ride ttl poisoned")?
+                .filter(|ttl| ttl.model == request.model)
+            {
+                let mut state = self.state(session_ref)?;
+                state.cache_ttl = Some(ttl);
+                self.put_state(session_ref, &state)?;
+            }
+        }
+        answer["cache_ttl"] = serde_json::to_value(self.cache_ttl(session_ref)?)?;
+        self.publish(&engine).await;
+        Ok(answer)
     }
 
     pub fn open(
@@ -685,6 +824,15 @@ impl Compaction {
         match client.setup(&request, SETUP_BUDGET).await {
             Ok(answer) => {
                 if let Some(initial) = answer.initial() {
+                    let mut state = state;
+                    state.cache_ttl = answer
+                        .cache_ttl()
+                        .filter(|ttl| ttl.model == input.model)
+                        .cloned();
+                    state.cache_ttl_initialized = true;
+                    state.ttl_view_version = None;
+                    self.put_state(input.session_ref, &state)
+                        .map_err(|error| unavailable(error.to_string()))?;
                     Ok(Setup {
                         initial: initial.clone(),
                         cache_ttl: answer.cache_ttl().cloned(),
@@ -1111,17 +1259,22 @@ impl Compaction {
         let client = self.routes.client(&record.item.provider, project_root);
         let mut state = self.state(lin.session_ref)?;
         state.learn_overhead(&facts);
-        // A changed model rewrites the cached prefix anyway: give the provider a short
-        // chance to compact it now.
+        // Legacy callers know only the model cause. Window callers select all
+        // rebuild causes in the shim and enter the same executor directly.
         if state.step_model.as_deref().is_some_and(|m| m != model) {
-            let _ = engine.queue_event(super::contract::notice::Event::ModelChange, false);
-            let mut machine = Machine::new(lin.session_ref, setup.ceiling.clone(), None)?;
-            let clock = Monotonic(tokio::time::Instant::now());
-            if let Ok(Action::Ride(request)) = machine.rewrite(&clock, RideCause::ModelChange) {
-                if let Some(view) = machine.ride(&clock, &Ride(&client), request).await {
-                    self.intake_ride(&engine, &view, &lin)?;
-                }
-            }
+            self.rewrite_ride(
+                StepInput { lin, project_root },
+                record,
+                &crate::bridge::shim_v4::RewriteRide {
+                    cause: RideCause::ModelChange,
+                    model: model.clone(),
+                    surface_digest: None,
+                    sent_ttl_ms: None,
+                    deadline_ms: 10_000,
+                },
+            )
+            .await?;
+            state = self.state(lin.session_ref)?;
         }
         let (mut plan, mut version) = self.boundary(&engine, &lin, &setup, &provider)?;
         let window = state
@@ -1265,9 +1418,28 @@ impl Compaction {
         view: &CompactionView,
         lin: &Lineage<'_>,
     ) -> Result<(), crate::Error> {
-        engine
+        let outcome = engine
             .intake_from(&ViewReady::for_view(view), view, lin.lineage, lin.source, 0)
             .map_err(store_error)?;
+        if outcome == ViewDisposition::Apply {
+            self.remember_view_ttl(lin.session_ref, view)?;
+        }
+        Ok(())
+    }
+
+    fn remember_view_ttl(
+        &self,
+        session_ref: &str,
+        view: &CompactionView,
+    ) -> Result<(), crate::Error> {
+        let mut state = self.state(session_ref)?;
+        if state.ttl_view_version.is_none_or(|v| v < view.view_version) {
+            if let Some(ttl) = &view.cache_ttl {
+                state.observe_view_ttl(ttl);
+            }
+            state.ttl_view_version = Some(view.view_version);
+            self.put_state(session_ref, &state)?;
+        }
         Ok(())
     }
 
@@ -1283,12 +1455,25 @@ impl Compaction {
             Some((lin, provider, project_root)) if provider == delivery.provider() => {
                 let engine = self.engine(lin.session_ref)?;
                 let client = self.routes.client(provider, project_root);
-                super::consumer::receive_from(
-                    delivery,
-                    &client,
-                    Some((&engine, lin.lineage, lin.source, 0)),
-                )
-                .await?;
+                match client
+                    .view(
+                        &ViewGetRequest::for_ready(delivery.ready()),
+                        Duration::from_secs(5),
+                    )
+                    .await
+                {
+                    Ok(ViewGetAnswer::View { view, .. }) => {
+                        let outcome = engine
+                            .intake_from(delivery.ready(), &view, lin.lineage, lin.source, 0)
+                            .map_err(store_error)?;
+                        if outcome == ViewDisposition::Apply {
+                            self.remember_view_ttl(lin.session_ref, &view)?;
+                        }
+                    }
+                    Err(ClientError::Unavailable) => return Err("view_get_unavailable".into()),
+                    _ => {}
+                }
+                delivery.ack().await?;
                 let mut state = self.state(lin.session_ref)?;
                 if state.ceiling.take().is_some() {
                     self.put_state(lin.session_ref, &state)?;
@@ -1353,5 +1538,253 @@ impl Compaction {
         // instead of waiting for the transcript to grow.
         state.noticed = state.noticed.saturating_sub(1);
         self.put_state(session_ref, &state)
+    }
+}
+
+#[cfg(test)]
+mod rewrite_tests {
+    use super::*;
+    use crate::bridge::shim_v4::RewriteRide;
+    use crate::compaction::{client::Transport, contract::cache_ttl::CacheTtl, source::FullSlice};
+    use serde_json::json;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const SESSION: &str = "357f07b24fd03982c83220c3c73f52fd";
+    #[derive(Default)]
+    struct Script {
+        calls: Mutex<Vec<Value>>,
+        answer: Mutex<Value>,
+        slow: AtomicBool,
+    }
+    #[async_trait::async_trait]
+    impl Transport for Script {
+        async fn request(&self, body: Vec<u8>, _: Duration) -> Result<Vec<u8>, ClientError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(serde_json::from_slice(&body).unwrap());
+            if self.slow.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }
+            Ok(self.answer.lock().unwrap().to_string().into_bytes())
+        }
+    }
+    struct TestRoutes(Arc<Script>);
+    impl Routes for TestRoutes {
+        fn client(&self, _: &str, _: &str) -> Client {
+            Client::new(self.0.clone())
+        }
+    }
+    #[async_trait::async_trait]
+    impl publisher::Bus for Script {
+        async fn publish_advance(
+            &self,
+            _: &super::super::contract::notice::AdvanceNotice,
+        ) -> Result<(), &'static str> {
+            Ok(())
+        }
+    }
+    fn fixture() -> (
+        tempfile::TempDir,
+        Arc<Compaction>,
+        Arc<Script>,
+        SessionCompaction,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = crate::tests::open(&dir.path().join("store.db"));
+        let script = Arc::new(Script::default());
+        *script.answer.lock().unwrap() = json!({"answer":"nothing"});
+        let compaction = Compaction::open(
+            store.clone(),
+            crate::high_water::test_handle(&store),
+            Arc::new(TestRoutes(script.clone())),
+            script.clone(),
+            Arc::new(|| 0),
+        )
+        .unwrap();
+        let record = serde_json::from_value(json!({"item":{"provider":"mc"},"setup":{
+            "initial":{"compaction_id":"head","version":1,"range":{"from":0,"to":0},"replacement":[]}
+        }})).unwrap();
+        (dir, compaction, script, record)
+    }
+    fn input(source: &FullSlice) -> StepInput<'_> {
+        StepInput {
+            lin: Lineage {
+                session_ref: SESSION,
+                lineage: "l1",
+                source,
+                render_tags: false,
+                model: Some(("p", "a")),
+            },
+            project_root: "/root",
+        }
+    }
+    fn request(cause: RideCause, model: &str) -> RewriteRide {
+        RewriteRide {
+            cause,
+            model: model.into(),
+            surface_digest: None,
+            sent_ttl_ms: Some(100),
+            deadline_ms: 10_000,
+        }
+    }
+
+    #[tokio::test]
+    async fn all_rewrite_causes_reach_the_provider_and_keep_nothing_ttl() {
+        let (_dir, compaction, script, mut record) = fixture();
+        let source = FullSlice::new(vec![]);
+        for cause in [
+            RideCause::ModelChange,
+            RideCause::SurfaceChange,
+            RideCause::TtlExpired,
+        ] {
+            *script.answer.lock().unwrap() =
+                json!({"answer":"nothing","cache_ttl":{"model":"p/a","ms":42,"configured":true}});
+            let reply = compaction
+                .rewrite_ride(input(&source), &mut record, &request(cause.clone(), "p/a"))
+                .await
+                .unwrap();
+            assert_eq!(
+                reply,
+                json!({"nothing":true,"cache_ttl":{"model":"p/a","ms":42,"configured":true}})
+            );
+            let calls = script.calls.lock().unwrap();
+            let last = calls.last().unwrap();
+            assert_eq!(last["method"], "compaction.ride");
+            assert_eq!(last["params"]["cause"], cause.as_str());
+            assert!(last["params"]["deadline_ms"].as_u64().unwrap() <= 10_000);
+        }
+        assert_eq!(script.calls.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn an_inherited_setup_lifetime_survives_a_nothing_surface_ride() {
+        let (_dir, compaction, _script, mut record) = fixture();
+        let source = FullSlice::new(vec![]);
+        let ttl = CacheTtl::new("p/a", None, true);
+        record.setup.as_mut().unwrap().cache_ttl = Some(ttl.clone());
+        assert_eq!(compaction.cache_ttl_state(SESSION).unwrap(), None);
+        let reply = compaction
+            .rewrite_ride(
+                input(&source),
+                &mut record,
+                &request(RideCause::SurfaceChange, "p/a"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply["cache_ttl"], serde_json::to_value(&ttl).unwrap());
+        assert_eq!(
+            compaction.cache_ttl_state(SESSION).unwrap(),
+            Some(Some(ttl))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timed_out_model_ride_clears_previous_lifetime_and_drops_late_ttl() {
+        let (_dir, compaction, script, mut record) = fixture();
+        let source = FullSlice::new(vec![]);
+        let state = State {
+            cache_ttl: Some(CacheTtl::new("p/a", Some(1), true)),
+            ..State::default()
+        };
+        compaction.put_state(SESSION, &state).unwrap();
+        assert_eq!(compaction.cache_ttl_state(SESSION).unwrap(), None);
+        *script.answer.lock().unwrap() =
+            json!({"answer":"nothing","cache_ttl":{"model":"p/b","ms":2,"configured":true}});
+        script.slow.store(true, Ordering::SeqCst);
+        let start = tokio::time::Instant::now();
+        let reply = compaction
+            .rewrite_ride(
+                input(&source),
+                &mut record,
+                &request(RideCause::ModelChange, "p/b"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(start.elapsed(), Duration::from_secs(10));
+        assert_eq!(reply, json!({"nothing":true,"cache_ttl":null}));
+        assert_eq!(compaction.cache_ttl(SESSION).unwrap(), None);
+        assert_eq!(compaction.cache_ttl_state(SESSION).unwrap(), Some(None));
+    }
+
+    #[tokio::test]
+    async fn a_view_lifetime_is_kept_before_render_and_a_stale_view_cannot_replace_it() {
+        use super::super::contract::view::ViewRange;
+        let (_dir, compaction, _script, mut record) = fixture();
+        let source = FullSlice::new(vec![(
+            0,
+            json!({"info":{"id":"m0","role":"user"},"parts":[{"id":"p0","type":"text","text":"hello"}]}),
+        )]);
+        let lin = input(&source).lin;
+        let engine = compaction.engine(SESSION).unwrap();
+        for version in [2, 1] {
+            let view = CompactionView::new(
+                SESSION,
+                version,
+                "l1",
+                MessageRef {
+                    ordinal: 0,
+                    mid: "m0".into(),
+                },
+                vec![ViewRange::keep(0, 1)],
+            )
+            .with_cache_ttl(CacheTtl::new("p/a", Some(version * 100), true));
+            compaction.intake_ride(&engine, &view, &lin).unwrap();
+        }
+        assert_eq!(
+            compaction.cache_ttl(SESSION).unwrap(),
+            Some(CacheTtl::new("p/a", Some(200), true))
+        );
+        compaction.window_view(lin, &mut record).unwrap();
+        assert_eq!(
+            compaction.cache_ttl(SESSION).unwrap(),
+            Some(CacheTtl::new("p/a", Some(200), true))
+        );
+    }
+
+    #[tokio::test]
+    async fn view_lifetime_for_a_previous_model_cannot_replace_current_configuration() {
+        use super::super::contract::view::ViewRange;
+        let (_dir, compaction, _script, _record) = fixture();
+        let source = FullSlice::new(vec![(
+            0,
+            json!({"info":{"id":"m0","role":"user"},"parts":[{"id":"p0","type":"text","text":"hello"}]}),
+        )]);
+        let lin = input(&source).lin;
+        let engine = compaction.engine(SESSION).unwrap();
+        let current = CacheTtl::new("p/b", None, true);
+        compaction
+            .put_state(
+                SESSION,
+                &State {
+                    step_model: Some("p/b".into()),
+                    cache_ttl: Some(current.clone()),
+                    cache_ttl_initialized: true,
+                    ..State::default()
+                },
+            )
+            .unwrap();
+        for (version, model) in [(1, "p/a"), (2, "p/b")] {
+            let view = CompactionView::new(
+                SESSION,
+                version,
+                "l1",
+                MessageRef {
+                    ordinal: 0,
+                    mid: "m0".into(),
+                },
+                vec![ViewRange::keep(0, 1)],
+            )
+            .with_cache_ttl(CacheTtl::new(model, Some(100), false));
+            compaction.intake_ride(&engine, &view, &lin).unwrap();
+            assert_eq!(
+                compaction.cache_ttl(SESSION).unwrap(),
+                Some(if version == 1 {
+                    current.clone()
+                } else {
+                    CacheTtl::new("p/b", Some(100), false)
+                })
+            );
+        }
     }
 }
