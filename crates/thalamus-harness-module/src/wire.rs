@@ -187,9 +187,7 @@ pub async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
 /// The host-readiness reason when the OpenCode adapter has no usable configuration.
 pub(crate) const OPENCODE_CONFIG_UNAVAILABLE: &str = "OpenCode configuration missing or unreadable";
 
-pub fn open_ledger(
-    ack: &ModuleHelloAckBody,
-) -> Result<(Arc<SqliteStore>, SharedLedger, PathBuf), Error> {
+fn storage_descriptor(ack: &ModuleHelloAckBody) -> Result<StorageDescriptor, Error> {
     let descriptor: StorageDescriptor = serde_json::from_value(
         ack.storage
             .clone()
@@ -198,13 +196,24 @@ pub fn open_ledger(
     if descriptor.module_id != MODULE_ID {
         return Err("storage descriptor belongs to another module".into());
     }
-    let root = match &descriptor.backend {
-        cortexkit_store_types::StorageBackend::Sqlite { path } => PathBuf::from(path)
+    Ok(descriptor)
+}
+
+fn module_data_root(descriptor: &StorageDescriptor) -> Result<PathBuf, Error> {
+    match &descriptor.backend {
+        cortexkit_store_types::StorageBackend::Sqlite { path } => Ok(PathBuf::from(path)
             .parent()
             .ok_or("store path has no parent")?
-            .to_path_buf(),
-        _ => return Err("harness ledger requires sqlite storage".into()),
-    };
+            .to_path_buf()),
+        _ => Err("harness ledger requires sqlite storage".into()),
+    }
+}
+
+pub fn open_ledger(
+    ack: &ModuleHelloAckBody,
+) -> Result<(Arc<SqliteStore>, SharedLedger, PathBuf), Error> {
+    let descriptor = storage_descriptor(ack)?;
+    let root = module_data_root(&descriptor)?;
     // Opened with the removals journal, which replays every deletion the database has
     // not applied (a restored older copy) before anything reads it. A journal error
     // stops the start with its reason name on the storage health detail.
@@ -449,6 +458,16 @@ async fn run_inner(
         .machine_id
         .as_deref()
         .and_then(|id| subc_protocol::MachineId::parse(id).ok());
+    // The lookup bind uses this module's data directory, the same parent as its
+    // SQLite store, so it never depends on the daemon's working directory.
+    let app_root = storage_descriptor(&ack)
+        .and_then(|descriptor| module_data_root(&descriptor))
+        .map_err(|error| {
+            thalamus_app_reader::source::ReadError::new(
+                "provider_unavailable",
+                format!("Broca reader data directory unavailable: {error}"),
+            )
+        });
     let boot = tokio::task::spawn_blocking(move || open_ledger(&ack)).await?;
     let (ledger, manager, door, participant, runner) = match boot {
         Ok((store, ledger, root)) => {
@@ -523,6 +542,16 @@ async fn run_inner(
             None
         }
     };
+    let app_resolver = Arc::new(crate::app_reader::broca::LazyBrocaSources::live(
+        connection_file_path.clone(),
+        nonce
+            .as_ref()
+            .map(|nonce| subc_client_rs::ConsumerIdentity {
+                module_id: crate::MODULE_ID.into(),
+                launch_nonce: nonce.value().into(),
+            }),
+        app_root,
+    ));
     let (mut reader, mut writer) = tokio::io::split(stream);
     let (tx, mut rx) = mpsc::channel::<Frame>(QUEUE_CAPACITY);
     let mut writer_task = tokio::spawn(async move {
@@ -532,7 +561,7 @@ async fn run_inner(
         Ok::<_, Error>(())
     });
     let result = tokio::select! {
-        result = serve_with_participant(&mut reader, &tx, ledger.clone(), health.clone(), manager.clone(), door, participant, runner.clone()) => result,
+        result = serve_with_app_participant(&mut reader, &tx, ledger.clone(), health.clone(), manager.clone(), door, participant, runner.clone(), AppReaderInit::Lazy(app_resolver)) => result,
         result = &mut writer_task => match result { Ok(Ok(())) => Ok(()), Ok(Err(e)) => Err(e), Err(e) => Err(e.into()) },
     };
     if let Some(watcher) = backup_watcher {
@@ -681,7 +710,33 @@ async fn serve_with_participant<R: AsyncRead + Unpin>(
         door,
         participant,
         runner,
-        Arc::new(crate::app_reader::AppReader::default()),
+        AppReaderInit::Ready(Arc::new(crate::app_reader::AppReader::default())),
+    )
+    .await
+}
+
+enum AppReaderInit {
+    Ready(Arc<crate::app_reader::AppReader>),
+    Lazy(Arc<crate::app_reader::broca::LazyBrocaSources>),
+}
+
+#[cfg(test)]
+pub(crate) async fn serve_with_lazy_app_reader<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    tx: &mpsc::Sender<Frame>,
+    health: Arc<Health>,
+    app_resolver: Arc<crate::app_reader::broca::LazyBrocaSources>,
+) -> Result<(), Error> {
+    serve_with_app_participant(
+        reader,
+        tx,
+        None,
+        health,
+        None,
+        Arc::new(thalamus_harness::agent_data::UnwiredDoor),
+        None,
+        None,
+        AppReaderInit::Lazy(app_resolver),
     )
     .await
 }
@@ -702,7 +757,7 @@ pub async fn serve_with_app_reader<R: AsyncRead + Unpin>(
         Arc::new(thalamus_harness::agent_data::UnwiredDoor),
         None,
         None,
-        app,
+        AppReaderInit::Ready(app),
     )
     .await
 }
@@ -717,8 +772,14 @@ async fn serve_with_app_participant<R: AsyncRead + Unpin>(
     door: Arc<dyn thalamus_harness::agent_data::Door + Send + Sync>,
     participant: Option<Arc<crate::agent_data::Participant>>,
     runner: Option<Arc<crate::runner::Runner>>,
-    app: Arc<crate::app_reader::AppReader>,
+    app: AppReaderInit,
 ) -> Result<(), Error> {
+    let app = match app {
+        AppReaderInit::Ready(app) => app,
+        AppReaderInit::Lazy(app_resolver) => {
+            Arc::new(crate::app_reader::AppReader::new(app_resolver))
+        }
+    };
     let mut app_connection = crate::app_reader::Connection::new(app);
     let mut recovery_jobs = tokio::task::JoinSet::<()>::new();
     if let Some(runner) = &runner {

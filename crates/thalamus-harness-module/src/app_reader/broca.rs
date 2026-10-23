@@ -1,0 +1,2085 @@
+//! Owner-free Broca reads and one lingering feed shared by transcript/display watches.
+
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    path::Path,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, Weak,
+    },
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use futures_util::future::{BoxFuture, FutureExt, Shared};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use subc_client_rs::consumer::{
+    CallError, CallOptions, ConsumerOptions, SubcConsumer, SubscribeOptions, Subscription,
+};
+use subc_client_rs::ConsumerIdentity;
+use subc_protocol::RouteTarget;
+use thalamus_app_reader::{
+    broca_entries,
+    display_events::{self, DisplayInput},
+    source::{
+        Anchor, Attachments, Head, HistoryPage, InputCapability, ReadError, Row, TranscriptSource,
+    },
+};
+use tokio::sync::{broadcast, watch};
+
+use super::{
+    display_hub::DisplayHub,
+    resolve::{DaemonEntorhinal, Resolved, Resolver, SessionRef, BROCA_RUNNER_MODULE_ID},
+    SourceResolver, SourceWatch,
+};
+
+#[async_trait]
+pub trait SourceConnector: Send + Sync {
+    async fn connect(&self) -> Result<Arc<BrocaSources>, ReadError>;
+}
+
+type ConnectAttempt = Shared<BoxFuture<'static, Result<Arc<BrocaSources>, ReadError>>>;
+
+#[derive(Default)]
+struct LazyState {
+    next: u64,
+    attempt: Option<(u64, ConnectAttempt)>,
+    ready: Option<Arc<BrocaSources>>,
+}
+
+/// Open daemon client connections only when an app read or watch needs them.
+/// Concurrent requests share an attempt; later requests retry after failure
+/// without a module restart.
+pub struct LazyBrocaSources {
+    connector: Arc<dyn SourceConnector>,
+    state: Mutex<LazyState>,
+}
+
+impl LazyBrocaSources {
+    pub fn new(connector: Arc<dyn SourceConnector>) -> Self {
+        Self {
+            connector,
+            state: Mutex::new(LazyState::default()),
+        }
+    }
+
+    pub fn live(
+        connection: std::path::PathBuf,
+        principal: Option<ConsumerIdentity>,
+        root: Result<std::path::PathBuf, ReadError>,
+    ) -> Self {
+        Self::new(Arc::new(LiveConnector {
+            connection,
+            principal,
+            root,
+        }))
+    }
+
+    pub(crate) async fn connected(&self) -> Result<Arc<BrocaSources>, ReadError> {
+        let (generation, attempt) = {
+            let mut state = self.state.lock().expect("lazy Broca sources");
+            if let Some(ready) = &state.ready {
+                return Ok(ready.clone());
+            }
+            if state.attempt.is_none() {
+                state.next = state.next.wrapping_add(1);
+                let connector = self.connector.clone();
+                let attempt = async move { connector.connect().await }.boxed().shared();
+                state.attempt = Some((state.next, attempt));
+            }
+            state
+                .attempt
+                .as_ref()
+                .expect("connection attempt installed")
+                .clone()
+        };
+        let result = attempt.await.map_err(|error| {
+            ReadError::new(
+                "provider_unavailable",
+                format!("Broca reader connection unavailable: {}", error.message),
+            )
+        });
+        let mut state = self.state.lock().expect("lazy Broca sources");
+        if state
+            .attempt
+            .as_ref()
+            .is_some_and(|(current, _)| *current == generation)
+        {
+            if let Ok(ready) = &result {
+                state.ready = Some(ready.clone());
+            }
+            state.attempt = None;
+        }
+        result
+    }
+}
+
+struct LiveConnector {
+    connection: std::path::PathBuf,
+    principal: Option<ConsumerIdentity>,
+    root: Result<std::path::PathBuf, ReadError>,
+}
+
+#[async_trait]
+impl SourceConnector for LiveConnector {
+    async fn connect(&self) -> Result<Arc<BrocaSources>, ReadError> {
+        let principal = self.principal.clone().ok_or_else(|| {
+            ReadError::new(
+                "provider_unavailable",
+                "Broca reader requires the module launch nonce",
+            )
+        })?;
+        let root = self.root.clone()?;
+        BrocaSources::live(
+            &self.connection,
+            principal,
+            subc_protocol::BindIdentity::new(root, crate::MODULE_ID, "app-reader"),
+        )
+        .await
+        .map(Arc::new)
+    }
+}
+
+#[async_trait]
+impl SourceResolver for LazyBrocaSources {
+    async fn resolve(
+        &self,
+        session: &str,
+        harness: Option<&str>,
+    ) -> Result<Option<Arc<dyn TranscriptSource>>, ReadError> {
+        if harness.is_some_and(|harness| harness != "broca") {
+            return Ok(None);
+        }
+        SourceResolver::resolve(self.connected().await?.as_ref(), session, harness).await
+    }
+
+    async fn watch(
+        &self,
+        session: &str,
+        harness: Option<&str>,
+        hub: Arc<DisplayHub>,
+    ) -> Result<SourceWatch, ReadError> {
+        if harness.is_some_and(|harness| harness != "broca") {
+            return Ok(SourceWatch::default());
+        }
+        self.connected().await?.watch(session, harness, hub).await
+    }
+}
+
+pub const SUBSCRIPTION_LINGER: Duration = Duration::from_secs(60);
+const SOURCE_PAGE_LIMIT: u32 = 100;
+const MAX_SOURCE_PAGES: usize = 64;
+
+/// Only observation operations can cross this adapter's route boundary. In
+/// particular, attaching a reader never opens a session or acquires its owner.
+#[derive(Debug, Clone, Copy)]
+pub enum ReadOp {
+    Head,
+    Read,
+    Status,
+}
+
+impl ReadOp {
+    fn method(self) -> &'static str {
+        match self {
+            Self::Head => "session.head",
+            Self::Read => "session.read",
+            Self::Status => "run.status",
+        }
+    }
+}
+
+#[async_trait]
+pub trait EventStream: Send {
+    async fn next(&mut self) -> Result<Option<Value>, ReadError>;
+}
+
+#[async_trait]
+pub trait BrocaRoute: Send + Sync {
+    async fn read(&self, op: ReadOp, params: Value) -> Result<Value, ReadError>;
+    /// Dropping the returned stream cancels only the subscription, never the run.
+    async fn subscribe(&self) -> Result<Box<dyn EventStream>, ReadError>;
+}
+
+#[async_trait]
+pub trait BrocaRoutes: Send + Sync {
+    async fn open(&self, resolved: &Resolved) -> Result<Arc<dyn BrocaRoute>, ReadError>;
+}
+
+struct DaemonRoutes {
+    calls: Arc<SubcConsumer>,
+    streams: Arc<SubcConsumer>,
+    principal: ConsumerIdentity,
+}
+
+#[async_trait]
+impl BrocaRoutes for DaemonRoutes {
+    async fn open(&self, resolved: &Resolved) -> Result<Arc<dyn BrocaRoute>, ReadError> {
+        Ok(Arc::new(DaemonRoute {
+            calls: self.calls.clone(),
+            streams: self.streams.clone(),
+            principal: self.principal.clone(),
+            resolved: resolved.clone(),
+        }))
+    }
+}
+
+struct DaemonRoute {
+    calls: Arc<SubcConsumer>,
+    streams: Arc<SubcConsumer>,
+    principal: ConsumerIdentity,
+    resolved: Resolved,
+}
+
+fn target(resolved: &Resolved) -> RouteTarget {
+    RouteTarget::ManagementSurface {
+        module_id: resolved.reference.runner.clone(),
+    }
+}
+
+fn versions() -> Option<BTreeMap<String, String>> {
+    Some(BTreeMap::from([("llm-runner".into(), "v1".into())]))
+}
+
+fn body(op: ReadOp, params: Value) -> Vec<u8> {
+    json!({"method":op.method(), "params":params})
+        .to_string()
+        .into_bytes()
+}
+
+fn call_error(error: CallError) -> ReadError {
+    let code = match error.code() {
+        Some("unknown_mid" | "unknown_ordinal" | "cursor_expired") => "cursor_expired",
+        Some("session_unknown" | "unknown_session") => "session_unknown",
+        _ => "provider_unavailable",
+    };
+    ReadError::new(code, format!("Broca: {error}"))
+}
+
+fn result(value: Value) -> Result<Value, ReadError> {
+    if let Some(code) = value.get("code").and_then(Value::as_str) {
+        return Err(ReadError::new(
+            match code {
+                "unknown_mid" | "unknown_ordinal" | "cursor_expired" => "cursor_expired",
+                "session_unknown" | "unknown_session" => "session_unknown",
+                _ => "provider_unavailable",
+            },
+            format!("Broca {code}: {}", value["message"]),
+        ));
+    }
+    Ok(value.get("result").cloned().unwrap_or(value))
+}
+
+#[async_trait]
+impl BrocaRoute for DaemonRoute {
+    async fn read(&self, op: ReadOp, params: Value) -> Result<Value, ReadError> {
+        let bytes = self
+            .calls
+            .call(
+                target(&self.resolved),
+                self.resolved.identity(),
+                body(op, params),
+                CallOptions {
+                    consumer_identity: Some(self.principal.clone()),
+                    role_versions: versions(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(call_error)?;
+        result(serde_json::from_slice(&bytes).map_err(|error| invalid(error.to_string()))?)
+    }
+
+    async fn subscribe(&self) -> Result<Box<dyn EventStream>, ReadError> {
+        let subscription = self
+            .streams
+            .subscribe(
+                target(&self.resolved),
+                self.resolved.identity(),
+                json!({"method":"session.subscribe", "params":{"from":"live"}})
+                    .to_string()
+                    .into_bytes(),
+                SubscribeOptions {
+                    consumer_identity: Some(self.principal.clone()),
+                    role_versions: versions(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(call_error)?;
+        Ok(Box::new(DaemonEvents(subscription)))
+    }
+}
+
+struct DaemonEvents(Subscription);
+
+#[async_trait]
+impl EventStream for DaemonEvents {
+    async fn next(&mut self) -> Result<Option<Value>, ReadError> {
+        match self.0.events().recv().await {
+            Some(bytes) => serde_json::from_slice(&bytes)
+                .map(Some)
+                .map_err(|error| invalid(error.to_string())),
+            None => {
+                let end = self.0.ended().await;
+                Err(ReadError::new(
+                    "provider_unavailable",
+                    format!("Broca subscription ended: {end:?}"),
+                ))
+            }
+        }
+    }
+}
+
+/// The serving layer keeps this registry for its lifetime. Repeated resolutions
+/// share a source (and hence a feed) only while the bind identity is unchanged.
+pub struct BrocaSources {
+    resolver: Arc<Resolver>,
+    routes: Arc<dyn BrocaRoutes>,
+    sources: tokio::sync::Mutex<HashMap<SessionRef, SourceSlot>>,
+}
+
+type SourceSlot = Arc<tokio::sync::Mutex<Weak<BrocaSource>>>;
+
+impl BrocaSources {
+    pub fn new(resolver: Arc<Resolver>, routes: Arc<dyn BrocaRoutes>) -> Self {
+        Self {
+            resolver,
+            routes,
+            sources: tokio::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub async fn live(
+        connection: &Path,
+        principal: ConsumerIdentity,
+        lookup_identity: subc_protocol::BindIdentity,
+    ) -> Result<Self, ReadError> {
+        let consumer = Arc::new(
+            SubcConsumer::connect(connection, ConsumerOptions::default())
+                .await
+                .map_err(|error| ReadError::new("provider_unavailable", error.to_string()))?,
+        );
+        let resolver = Arc::new(Resolver::new(Arc::new(DaemonEntorhinal {
+            consumer,
+            identity: lookup_identity,
+            principal: principal.clone(),
+        })));
+        Self::connect(connection, principal, resolver).await
+    }
+    pub async fn connect(
+        connection: &Path,
+        principal: ConsumerIdentity,
+        resolver: Arc<Resolver>,
+    ) -> Result<Self, ReadError> {
+        let connect = || SubcConsumer::connect(connection, ConsumerOptions::default());
+        let calls = Arc::new(
+            connect()
+                .await
+                .map_err(|error| ReadError::new("provider_unavailable", error.to_string()))?,
+        );
+        // A held request consumes a flow-control permit; keep ordinary reads on a separate connection.
+        let streams = Arc::new(
+            connect()
+                .await
+                .map_err(|error| ReadError::new("provider_unavailable", error.to_string()))?,
+        );
+        Ok(Self::new(
+            resolver,
+            Arc::new(DaemonRoutes {
+                calls,
+                streams,
+                principal,
+            }),
+        ))
+    }
+
+    pub async fn source(&self, reference: &SessionRef) -> Result<Arc<BrocaSource>, ReadError> {
+        let slot = {
+            let mut sources = self.sources.lock().await;
+            sources.retain(|_, slot| {
+                Arc::strong_count(slot) > 1
+                    || slot
+                        .try_lock()
+                        .map_or(true, |source| source.strong_count() != 0)
+            });
+            sources
+                .entry(reference.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(Weak::new())))
+                .clone()
+        };
+        // Only resolutions for this session wait for its network round trip.
+        let mut slot = slot.lock().await;
+        if let Some(source) = slot.upgrade() {
+            match source.refresh_binding().await {
+                Ok(()) => return Ok(source),
+                Err(error) if error.code == "session_binding_changed" => source.retire().await,
+                Err(error) => return Err(error),
+            }
+        }
+        let resolved = self.resolver.resolve(reference).await?;
+        let route = self.routes.open(&resolved).await?;
+        let source = BrocaSource::new(resolved, route);
+        *source.resolver.lock().expect("Broca resolver") = Some(self.resolver.clone());
+        *slot = Arc::downgrade(&source);
+        Ok(source)
+    }
+}
+
+#[async_trait]
+impl SourceResolver for BrocaSources {
+    async fn resolve(
+        &self,
+        session: &str,
+        harness: Option<&str>,
+    ) -> Result<Option<Arc<dyn TranscriptSource>>, ReadError> {
+        if harness.is_some_and(|harness| harness != "broca") {
+            return Ok(None);
+        }
+        let source = self
+            .source(&SessionRef {
+                runner: BROCA_RUNNER_MODULE_ID.into(),
+                session: session.into(),
+            })
+            .await?;
+        Ok(Some(source))
+    }
+
+    async fn watch(
+        &self,
+        session: &str,
+        harness: Option<&str>,
+        hub: Arc<DisplayHub>,
+    ) -> Result<SourceWatch, ReadError> {
+        if harness.is_some_and(|harness| harness != "broca") {
+            return Ok(SourceWatch::default());
+        }
+        let source = self
+            .source(&SessionRef {
+                runner: BROCA_RUNNER_MODULE_ID.into(),
+                session: session.into(),
+            })
+            .await?;
+        let lease = source.acquire_inner(Some((session, &hub))).await?;
+        let live = Some(source.feed_state());
+        Ok(SourceWatch {
+            source: Some(source),
+            lease: Some(Box::new(lease)),
+            live,
+        })
+    }
+}
+
+struct Feed {
+    users: watch::Sender<usize>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+pub struct BrocaSource {
+    resolved: Mutex<Resolved>,
+    resolver: Mutex<Option<Arc<Resolver>>>,
+    binding_refresh: tokio::sync::Mutex<()>,
+    retired: AtomicBool,
+    route: Arc<dyn BrocaRoute>,
+    changes: watch::Sender<u64>,
+    display: broadcast::Sender<DisplayInput>,
+    display_targets: Mutex<Vec<(String, Weak<DisplayHub>)>>,
+    live: watch::Sender<bool>,
+    activity: Mutex<Option<(&'static str, i64)>>,
+    status_probe: tokio::sync::Mutex<()>,
+    mids: Mutex<HashSet<String>>,
+    feed: tokio::sync::Mutex<Option<Feed>>,
+    feed_live: AtomicBool,
+}
+
+impl BrocaSource {
+    /// Construct a session-bound source; route implementations must use this resolved
+    /// identity rather than accepting a second session in request bodies.
+    pub fn new(resolved: Resolved, route: Arc<dyn BrocaRoute>) -> Arc<Self> {
+        Arc::new(Self {
+            resolved: Mutex::new(resolved),
+            resolver: Mutex::new(None),
+            binding_refresh: tokio::sync::Mutex::new(()),
+            retired: AtomicBool::new(false),
+            route,
+            changes: watch::channel(0).0,
+            display: broadcast::channel(256).0,
+            display_targets: Mutex::new(Vec::new()),
+            live: watch::channel(false).0,
+            activity: Mutex::new(None),
+            status_probe: tokio::sync::Mutex::new(()),
+            mids: Mutex::new(HashSet::new()),
+            feed: tokio::sync::Mutex::new(None),
+            feed_live: AtomicBool::new(false),
+        })
+    }
+
+    pub fn feed_state(&self) -> watch::Receiver<bool> {
+        self.live.subscribe()
+    }
+
+    pub fn network(&self) -> super::resolve::Network {
+        self.resolved.lock().expect("Broca binding").network
+    }
+
+    fn attach_display(&self, session: &str, hub: &Arc<DisplayHub>) {
+        let mut targets = self.display_targets.lock().expect("Broca display targets");
+        let weak = Arc::downgrade(hub);
+        if !targets
+            .iter()
+            .any(|(name, target)| name == session && target.ptr_eq(&weak))
+        {
+            targets.push((session.into(), weak));
+            if self.activity_feed_live() {
+                hub.attach(session);
+            }
+        }
+    }
+
+    fn display_input(&self, input: DisplayInput) {
+        let _ = self.display.send(input.clone());
+        let mut targets = self.display_targets.lock().expect("Broca display targets");
+        targets.retain(|(session, target)| {
+            if let Some(hub) = target.upgrade() {
+                hub.ingest(session, input.clone());
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    pub async fn acquire(self: &Arc<Self>) -> Result<SubscriptionLease, ReadError> {
+        self.acquire_inner(None).await
+    }
+
+    async fn acquire_inner(
+        self: &Arc<Self>,
+        display: Option<(&str, &Arc<DisplayHub>)>,
+    ) -> Result<SubscriptionLease, ReadError> {
+        let mut feed = self.feed.lock().await;
+        if self.retired.load(Ordering::Acquire) {
+            return Err(ReadError::new(
+                "session_binding_changed",
+                format!(
+                    "Broca session {} has been retired",
+                    self.resolved
+                        .lock()
+                        .expect("Broca binding")
+                        .reference
+                        .session
+                ),
+            ));
+        }
+        let events = self.display.subscribe();
+        if let Some(current) = feed
+            .as_ref()
+            .filter(|current| !current.task.is_finished() && self.feed_live.load(Ordering::Acquire))
+        {
+            if let Some((session, hub)) = display {
+                self.attach_display(session, hub);
+            }
+            current.users.send_modify(|users| *users += 1);
+            return Ok(SubscriptionLease {
+                source: self.clone(),
+                users: current.users.clone(),
+                events,
+            });
+        }
+        if let Some(old) = feed.take() {
+            old.task.abort();
+        }
+        let stream = self.route.subscribe().await?;
+        // Attach before reading so control events committed during the cold read
+        // stay queued, rather than disappearing between the snapshot and attach.
+        self.snapshot().await?;
+        if let Some((session, hub)) = display {
+            self.attach_display(session, hub);
+        }
+        let (users, receiver) = watch::channel(1);
+        self.feed_live.store(true, Ordering::Release);
+        self.live.send_replace(true);
+        self.bump();
+        self.display_input(DisplayInput::Reset);
+        let task = tokio::spawn(pump(self.clone(), stream, receiver));
+        *feed = Some(Feed {
+            users: users.clone(),
+            task,
+        });
+        Ok(SubscriptionLease {
+            source: self.clone(),
+            users,
+            events,
+        })
+    }
+
+    fn bump(&self) {
+        self.changes
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
+    }
+
+    async fn refresh_binding(&self) -> Result<(), ReadError> {
+        // Serialize lookup and publication together; an older lookup completing late
+        // must not overwrite a newer network policy.
+        let _refresh = self.binding_refresh.lock().await;
+        let reference = self
+            .resolved
+            .lock()
+            .expect("Broca binding")
+            .reference
+            .clone();
+        if self.retired.load(Ordering::Acquire) {
+            return Err(ReadError::new(
+                "session_binding_changed",
+                format!("Broca session {} changed bind identity", reference.session),
+            ));
+        }
+        let resolver = self.resolver.lock().expect("Broca resolver").clone();
+        if let Some(resolver) = resolver {
+            let current = resolver.resolve(&reference).await?;
+            let mut old = self.resolved.lock().expect("Broca binding");
+            if old.project_root != current.project_root || old.harness != current.harness {
+                drop(old);
+                self.retired.store(true, Ordering::Release);
+                self.lost();
+                return Err(ReadError::new(
+                    "session_binding_changed",
+                    format!("Broca session {} changed bind identity", reference.session),
+                ));
+            }
+            // A watch can outlive a network-plan change. Refresh its recorded policy
+            // and invalidate cache tokens even when Broca's transcript did not change.
+            if old.network != current.network || old.network_history != current.network_history {
+                self.bump();
+            }
+            *old = current;
+        }
+        Ok(())
+    }
+
+    async fn retire(&self) {
+        self.retired.store(true, Ordering::Release);
+        let feed = self.feed.lock().await.take();
+        if let Some(feed) = feed {
+            feed.task.abort();
+            let _ = feed.task.await;
+        }
+        self.lost();
+    }
+
+    fn lost(&self) {
+        self.feed_live.store(false, Ordering::Release);
+        self.live.send_replace(false);
+        *self.activity.lock().expect("Broca activity") = None;
+        self.display_input(DisplayInput::Reset);
+        for (session, target) in self
+            .display_targets
+            .lock()
+            .expect("Broca display targets")
+            .drain(..)
+        {
+            if let Some(hub) = target.upgrade() {
+                hub.remove(&session);
+            }
+        }
+        self.bump();
+    }
+
+    async fn probe_activity(&self) {
+        let _probe = self.status_probe.lock().await;
+        if self.activity.lock().expect("Broca activity").is_some() {
+            return;
+        }
+        if let Ok(value) = self.route.read(ReadOp::Status, json!({})).await {
+            if let Some(activity) = activity_for(value["state"].as_str()) {
+                self.activity
+                    .lock()
+                    .expect("Broca activity")
+                    .get_or_insert((activity, now_ms()));
+            }
+        }
+    }
+
+    async fn read_head(&self) -> Result<Head, ReadError> {
+        let value = self.route.read(ReadOp::Head, json!({})).await?;
+        let history_version = value.get("history_version").and_then(Value::as_u64);
+        let lineage_id = value
+            .get("lineage_id")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        if history_version.is_none() && lineage_id.is_none() {
+            return Err(invalid(
+                "Broca session.head has no history counter or lineage",
+            ));
+        }
+        Ok(Head {
+            first_ordinal: value["first_ordinal"].as_u64(),
+            history_version,
+            lineage_id,
+            input: InputCapability {
+                attachments: match value["input"]["attachments"].as_str() {
+                    Some("yes") => Attachments::Yes,
+                    Some("no") => Attachments::No,
+                    _ => Attachments::Unknown,
+                },
+                mime_types: strings(&value["input"]["mime_types"]),
+                modalities: strings(&value["input"]["modalities"]),
+            },
+        })
+    }
+
+    async fn snapshot(&self) -> Result<Snapshot, ReadError> {
+        self.refresh_binding().await?;
+        let head = self.read_head().await?;
+        let mut entries = Vec::new();
+        let mut from = 0;
+        let mut lineage = None;
+        for page_index in 0..MAX_SOURCE_PAGES {
+            let value = self
+                .route
+                .read(
+                    ReadOp::Read,
+                    json!({"from_ordinal":from, "limit":SOURCE_PAGE_LIMIT, "max_bytes":2_097_152}),
+                )
+                .await?;
+            let page: RawPage =
+                serde_json::from_value(value).map_err(|error| invalid(error.to_string()))?;
+            if page.history_version.is_some() && page.history_version != head.history_version {
+                return Err(unstable());
+            }
+            if page_index == 0 {
+                lineage = page.lineage_id.clone();
+                if head.history_version.is_none() && lineage != head.lineage_id {
+                    return Err(unstable());
+                }
+            } else if page.lineage_id != lineage {
+                return Err(unstable());
+            }
+            entries.extend(page.messages);
+            if let Some(next) = page.next_from_ordinal {
+                if next <= from {
+                    return Err(invalid("Broca session.read repeated its cursor"));
+                }
+                from = next;
+                continue;
+            }
+            let after = self.read_head().await?;
+            if after.history_version != head.history_version
+                || (head.history_version.is_none() && after.lineage_id != head.lineage_id)
+            {
+                return Err(unstable());
+            }
+            let mut rows = broca_entries::rows(&entries, false)?;
+            // `session.read` runs forward, but guard malformed feeds before exposing anchors.
+            let mut seen = HashSet::new();
+            let mut last = None;
+            let mut numbered = false;
+            for row in &rows {
+                if !seen.insert(row.mid.clone())
+                    || (row.ordinal.is_none() && numbered)
+                    || row
+                        .ordinal
+                        .is_some_and(|ordinal| last.is_some_and(|previous| ordinal <= previous))
+                {
+                    return Err(invalid(
+                        "Broca session.read returned overlapping or unordered identities",
+                    ));
+                }
+                if let Some(ordinal) = row.ordinal {
+                    last = Some(ordinal);
+                    numbered = true;
+                }
+            }
+            *self.mids.lock().expect("Broca mids") = seen;
+            let resolved = self.resolved.lock().expect("Broca binding");
+            for row in &mut rows {
+                row.display["network"] = json!(resolved.network_at(row.written_at));
+            }
+            return Ok(Snapshot {
+                rows,
+                head,
+                entries,
+            });
+        }
+        Err(invalid("Broca transcript exceeds 64 source pages"))
+    }
+
+    fn observe(&self, envelope: Value) -> bool {
+        if self.retired.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(mut normalized) = normalize(envelope) else {
+            return false;
+        };
+        let event = &mut normalized["event"];
+        let name = event["type"].as_str().unwrap_or_default().to_string();
+        if matches!(name.as_str(), "text_delta" | "reasoning_delta") {
+            // Today's id is a provider id, not a transcript mid. Never infer a mapping
+            // from order, a run id, or an empty Gemini id. Deltas that explicitly carry
+            // the persisted transcript mid will not need this provider-id check.
+            let id = event
+                .get("mid")
+                .or_else(|| event.get("message_id"))
+                .or_else(|| event.get("messageId"))
+                .or_else(|| event.get("messageID"))
+                .and_then(Value::as_str);
+            let matches_mid =
+                id.is_some_and(|id| self.mids.lock().expect("Broca mids").contains(id));
+            if !matches_mid {
+                return true;
+            }
+            event["mid"] = json!(id);
+            if event.get("delta").is_none() {
+                event["delta"] = event["text"].clone();
+            }
+        }
+        if normalized["kind"] == "control" {
+            let activity = match name.as_str() {
+                "run_started" => Some("busy"),
+                "run_finished" => Some("idle"),
+                // A parked run still owns the turn and must not authorize an idle cache hit.
+                "run_paused" => Some("busy"),
+                _ => None,
+            };
+            if let Some(activity) = activity {
+                *self.activity.lock().expect("Broca activity") = Some((activity, now_ms()));
+            }
+            self.bump();
+        }
+        if let Some(input) = display_events::map(&normalized) {
+            self.display_input(input);
+        }
+        true
+    }
+}
+
+impl Drop for BrocaSource {
+    fn drop(&mut self) {
+        if let Some(feed) = self.feed.get_mut().take() {
+            feed.task.abort();
+        }
+    }
+}
+
+pub struct SubscriptionLease {
+    source: Arc<BrocaSource>,
+    users: watch::Sender<usize>,
+    pub events: broadcast::Receiver<DisplayInput>,
+}
+
+impl SubscriptionLease {
+    pub fn source(&self) -> &Arc<BrocaSource> {
+        &self.source
+    }
+}
+
+impl Drop for SubscriptionLease {
+    fn drop(&mut self) {
+        self.users.send_modify(|users| *users -= 1);
+    }
+}
+
+async fn pump(
+    source: Arc<BrocaSource>,
+    mut stream: Box<dyn EventStream>,
+    mut users: watch::Receiver<usize>,
+) {
+    let mut deadline = None;
+    loop {
+        let count = *users.borrow_and_update();
+        if count == 0 {
+            deadline.get_or_insert_with(|| tokio::time::Instant::now() + SUBSCRIPTION_LINGER);
+        } else {
+            deadline = None;
+        }
+        let linger_elapsed = tokio::select! {
+            biased;
+            changed = users.changed() => { if changed.is_ok() { continue; } else { false } }
+            _ = async { match deadline { Some(at) => tokio::time::sleep_until(at).await, None => std::future::pending().await } } => true,
+            event = stream.next() => match event {
+                Ok(Some(event)) => { if source.observe(event) { continue; } false },
+                Ok(None) | Err(_) => false,
+            }
+        };
+        // Serialize linger expiry with acquisition so a reconnect at the deadline
+        // cannot receive a lease for a feed that is already being detached.
+        let _feed = source.feed.lock().await;
+        if linger_elapsed && *users.borrow() != 0 {
+            continue;
+        }
+        source.lost();
+        break;
+    }
+}
+
+#[derive(Deserialize)]
+struct RawPage {
+    messages: Vec<Value>,
+    #[serde(default, alias = "nextFromOrdinal")]
+    next_from_ordinal: Option<u64>,
+    lineage_id: Option<String>,
+    history_version: Option<u64>,
+}
+
+struct Snapshot {
+    rows: Vec<Row>,
+    head: Head,
+    entries: Vec<Value>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Cursor {
+    mid: String,
+    after: bool,
+    history_version: Option<u64>,
+    lineage_id: Option<String>,
+}
+
+impl Snapshot {
+    fn position(&self, anchor: &Anchor) -> Result<usize, ReadError> {
+        match anchor {
+            Anchor::Newest => Ok(self.rows.len()),
+            Anchor::Mid(mid) => self
+                .rows
+                .iter()
+                .position(|row| &row.mid == mid)
+                .ok_or_else(expired),
+            Anchor::Ordinal(ordinal) => self
+                .rows
+                .iter()
+                .position(|row| row.ordinal == Some(*ordinal))
+                .ok_or_else(expired),
+            Anchor::Cursor(cursor) => {
+                let cursor: Cursor = serde_json::from_str(cursor).map_err(|_| expired())?;
+                if cursor.history_version != self.head.history_version
+                    || (cursor.history_version.is_none()
+                        && cursor.lineage_id != self.head.lineage_id)
+                {
+                    return Err(expired());
+                }
+                self.rows
+                    .iter()
+                    .position(|row| row.mid == cursor.mid)
+                    .ok_or_else(expired)
+            }
+        }
+    }
+
+    fn page(&self, mut start: usize, end: usize) -> HistoryPage {
+        if self.rows[start..end]
+            .iter()
+            .any(|row| row.ordinal.is_some())
+        {
+            // A history page must not mix unnumbered rows with numbered rows.
+            start += self.rows[start..end]
+                .iter()
+                .position(|row| row.ordinal.is_some())
+                .unwrap_or(0);
+        }
+        HistoryPage {
+            rows: self.rows[start..end].to_vec(),
+            older: (start > 0 && start < end).then(|| self.cursor(start, false)),
+            newer: (end < self.rows.len() && end > start).then(|| self.cursor(end - 1, true)),
+            history_version: self.head.history_version,
+            lineage_id: self.head.lineage_id.clone(),
+        }
+    }
+
+    fn cursor(&self, index: usize, after: bool) -> String {
+        serde_json::to_string(&Cursor {
+            mid: self.rows[index].mid.clone(),
+            after,
+            history_version: self.head.history_version,
+            lineage_id: self.head.lineage_id.clone(),
+        })
+        .expect("Broca cursor serializes")
+    }
+}
+
+#[async_trait]
+impl TranscriptSource for BrocaSource {
+    fn harness(&self) -> &'static str {
+        "broca"
+    }
+    async fn head(&self) -> Result<Head, ReadError> {
+        self.refresh_binding().await?;
+        self.probe_activity().await;
+        self.read_head().await
+    }
+    async fn newest(&self, limit: u32) -> Result<HistoryPage, ReadError> {
+        let snapshot = self.snapshot().await?;
+        Ok(snapshot.page(
+            snapshot.rows.len().saturating_sub(page_limit(limit)),
+            snapshot.rows.len(),
+        ))
+    }
+    async fn older(&self, anchor: &Anchor, limit: u32) -> Result<HistoryPage, ReadError> {
+        let snapshot = self.snapshot().await?;
+        let end = snapshot.position(anchor)?;
+        if let Anchor::Cursor(cursor) = anchor {
+            if serde_json::from_str::<Cursor>(cursor)
+                .map_err(|_| expired())?
+                .after
+            {
+                let start = end + 1;
+                return Ok(
+                    snapshot.page(start, (start + page_limit(limit)).min(snapshot.rows.len()))
+                );
+            }
+        }
+        Ok(snapshot.page(end.saturating_sub(page_limit(limit)), end))
+    }
+    async fn newer(&self, from_mid: &str, limit: u32) -> Result<HistoryPage, ReadError> {
+        let snapshot = self.snapshot().await?;
+        let start = snapshot.position(&Anchor::Mid(from_mid.into()))? + 1;
+        Ok(snapshot.page(start, (start + page_limit(limit)).min(snapshot.rows.len())))
+    }
+    async fn exact(&self, anchor: &Anchor) -> Result<Option<Row>, ReadError> {
+        let snapshot = self.snapshot().await?;
+        let index = snapshot.position(anchor)?;
+        if index == snapshot.entries.len() {
+            return Ok(None);
+        }
+        // Start result pairing at the selected message, as the full-message read
+        // does, so an older unanswered call cannot consume an id-less result.
+        let mut rows = broca_entries::rows(&snapshot.entries[index..], true)?;
+        let mut row = rows.remove(0);
+        if let Some(reason) = row
+            .display
+            .get("fullContentUnavailable")
+            .and_then(Value::as_str)
+        {
+            return Err(ReadError::new("full_content_unavailable", reason));
+        }
+        let resolved = self.resolved.lock().expect("Broca binding");
+        row.display["network"] = json!(resolved.network_at(row.written_at));
+        Ok(Some(row))
+    }
+    fn changes(&self) -> watch::Receiver<u64> {
+        self.changes.subscribe()
+    }
+    fn activity(&self) -> Option<(&'static str, i64)> {
+        *self.activity.lock().expect("Broca activity")
+    }
+    fn activity_feed_live(&self) -> bool {
+        self.feed_live.load(Ordering::Acquire)
+    }
+}
+
+fn normalize(mut envelope: Value) -> Option<Value> {
+    envelope.as_object()?;
+    if envelope.get("event").is_none() {
+        envelope["event"] = envelope["unit"].clone();
+    }
+    let event = &mut envelope["event"];
+    event.as_object()?;
+    let name = event
+        .get("type")
+        .or_else(|| event.get("kind"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    event["type"] = json!(match name {
+        "TextDelta" => "text_delta",
+        "ReasoningDelta" => "reasoning_delta",
+        "DisplayGap" => "display_gap",
+        "DisplayReset" => "display_reset",
+        "RunStarted" => "run_started",
+        "RunFinished" => "run_finished",
+        "RunPaused" => "run_paused",
+        other => other,
+    });
+    Some(envelope)
+}
+
+fn strings(value: &Value) -> Option<Vec<String>> {
+    value
+        .as_array()?
+        .iter()
+        .map(|item| item.as_str().map(str::to_string))
+        .collect()
+}
+fn activity_for(state: Option<&str>) -> Option<&'static str> {
+    match state {
+        Some("active" | "running" | "pending" | "queued" | "paused") => Some("busy"),
+        Some("idle" | "completed" | "interrupted" | "error" | "cancelled") => Some("idle"),
+        _ => None,
+    }
+}
+fn page_limit(limit: u32) -> usize {
+    limit.clamp(1, 100) as usize
+}
+fn now_ms() -> i64 {
+    crate::now().0.min(i64::MAX as u64) as i64
+}
+fn invalid(message: impl Into<String>) -> ReadError {
+    ReadError::new("invalid_provider_reply", message)
+}
+fn unstable() -> ReadError {
+    ReadError::new(
+        "observation_unstable",
+        "Broca history changed during session.read",
+    )
+}
+fn expired() -> ReadError {
+    ReadError::new("cursor_expired", "Broca transcript anchor no longer exists")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::resolve::{Entorhinal, Network, NetworkChange};
+    use super::*;
+    use std::sync::atomic::{AtomicU64, AtomicUsize};
+    use thalamus_app_reader::source::TranscriptReader;
+    use tokio::sync::mpsc;
+
+    struct FakeRoute {
+        entries: Mutex<Vec<Value>>,
+        calls: Mutex<Vec<Value>>,
+        senders: Mutex<Vec<mpsc::Sender<Result<Value, ReadError>>>>,
+        attaches: AtomicUsize,
+        detaches: Arc<AtomicUsize>,
+        history: AtomicU64,
+        lineage: Mutex<String>,
+        unavailable: AtomicBool,
+        stuck: AtomicBool,
+    }
+
+    fn entry(mid: &str, ordinal: Option<u64>, at: i64) -> Value {
+        json!({"mid":mid, "ordinal":ordinal, "created_at_ms":at, "message":{"role":"assistant", "content":[{"type":"text", "text":mid}]}})
+    }
+
+    fn resolved() -> Resolved {
+        Resolved {
+            reference: SessionRef {
+                runner: "broca".into(),
+                session: "alfonso:s1".into(),
+            },
+            harness: "broca".into(),
+            project_root: "/workspace/project".into(),
+            network: Network::No,
+            network_history: vec![
+                NetworkChange {
+                    network: Network::Yes,
+                    since_ms: 700,
+                },
+                NetworkChange {
+                    network: Network::No,
+                    since_ms: 710,
+                },
+            ],
+        }
+    }
+
+    impl FakeRoute {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                entries: Mutex::new(vec![
+                    entry("old-a", None, 699),
+                    entry("old-b", None, 700),
+                    entry("m20", Some(20), 705),
+                    entry("m21", Some(21), 710),
+                    entry("m22", Some(22), 720),
+                ]),
+                calls: Mutex::new(Vec::new()),
+                senders: Mutex::new(Vec::new()),
+                attaches: AtomicUsize::new(0),
+                detaches: Arc::new(AtomicUsize::new(0)),
+                history: AtomicU64::new(7),
+                lineage: Mutex::new("cut-a".into()),
+                unavailable: AtomicBool::new(false),
+                stuck: AtomicBool::new(false),
+            })
+        }
+        async fn emit(&self, value: Value) {
+            let sender = self.senders.lock().unwrap().last().unwrap().clone();
+            sender.send(Ok(value)).await.unwrap();
+        }
+    }
+
+    #[async_trait]
+    impl BrocaRoute for FakeRoute {
+        async fn read(&self, op: ReadOp, params: Value) -> Result<Value, ReadError> {
+            let request: Value = serde_json::from_slice(&body(op, params.clone())).unwrap();
+            self.calls.lock().unwrap().push(request.clone());
+            if self.unavailable.load(Ordering::Relaxed) {
+                return Err(ReadError::new("provider_unavailable", "Broca route lost"));
+            }
+            match request["method"].as_str().unwrap() {
+                "session.head" => Ok(
+                    json!({"first_ordinal":20, "history_version":self.history.load(Ordering::Relaxed), "lineage_id":*self.lineage.lock().unwrap(),
+                    "input":{"attachments":"yes", "modalities":["image", "pdf"]}}),
+                ),
+                "run.status" => Ok(json!({"state":"active"})),
+                "session.read" => {
+                    assert_eq!(params["max_bytes"], 2_097_152);
+                    assert!(params.get("session").is_none());
+                    let from = params["from_ordinal"].as_u64().unwrap();
+                    let entries = self.entries.lock().unwrap();
+                    let selected: Vec<_> = entries
+                        .iter()
+                        .filter(|entry| {
+                            entry["ordinal"]
+                                .as_u64()
+                                .map_or(from == 0, |ordinal| ordinal >= from)
+                        })
+                        .collect();
+                    let next = selected.get(2).and_then(|entry| entry["ordinal"].as_u64());
+                    Ok(
+                        json!({"messages":selected.into_iter().take(2).collect::<Vec<_>>(), "next_from_ordinal":if self.stuck.load(Ordering::Relaxed) { Some(from) } else { next },
+                        "history_version":self.history.load(Ordering::Relaxed), "lineage_id":*self.lineage.lock().unwrap()}),
+                    )
+                }
+                method => Err(ReadError::new(
+                    "scope_owner_mismatch",
+                    format!("observer cannot call {method}"),
+                )),
+            }
+        }
+        async fn subscribe(&self) -> Result<Box<dyn EventStream>, ReadError> {
+            self.attaches.fetch_add(1, Ordering::Relaxed);
+            let (sender, receiver) = mpsc::channel(16);
+            self.senders.lock().unwrap().push(sender);
+            Ok(Box::new(FakeEvents {
+                receiver,
+                detaches: self.detaches.clone(),
+            }))
+        }
+    }
+
+    struct FakeEvents {
+        receiver: mpsc::Receiver<Result<Value, ReadError>>,
+        detaches: Arc<AtomicUsize>,
+    }
+    #[async_trait]
+    impl EventStream for FakeEvents {
+        async fn next(&mut self) -> Result<Option<Value>, ReadError> {
+            self.receiver.recv().await.transpose()
+        }
+    }
+    impl Drop for FakeEvents {
+        fn drop(&mut self) {
+            self.detaches.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[tokio::test]
+    async fn newest_older_newer_and_exact_are_exclusive_across_the_boundary() {
+        let route = FakeRoute::new();
+        let source = BrocaSource::new(resolved(), route);
+        let newest = source.newest(2).await.unwrap();
+        assert_eq!(
+            newest
+                .rows
+                .iter()
+                .map(|row| row.mid.as_str())
+                .collect::<Vec<_>>(),
+            ["m21", "m22"]
+        );
+        let older = source
+            .older(&Anchor::Cursor(newest.older.unwrap()), 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            older
+                .rows
+                .iter()
+                .map(|row| row.mid.as_str())
+                .collect::<Vec<_>>(),
+            ["m20"]
+        );
+        let history = source
+            .older(&Anchor::Cursor(older.older.unwrap()), 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            history
+                .rows
+                .iter()
+                .map(|row| row.mid.as_str())
+                .collect::<Vec<_>>(),
+            ["old-a", "old-b"]
+        );
+        assert!(history.older.is_none());
+        assert_eq!(history.rows[0].display["network"], "unknown");
+        assert_eq!(history.rows[1].display["network"], "yes");
+        let delta = source.newer("m20", 1).await.unwrap();
+        assert_eq!(delta.rows[0].mid, "m21");
+        assert_eq!(delta.rows[0].display["network"], "no");
+        let continuation = source
+            .older(&Anchor::Cursor(delta.newer.unwrap()), 1)
+            .await
+            .unwrap();
+        assert_eq!(continuation.rows[0].mid, "m22");
+        assert!(continuation.newer.is_none());
+        assert!(source.newer("m22", 1).await.unwrap().rows.is_empty());
+        assert_eq!(
+            source
+                .exact(&Anchor::Ordinal(20))
+                .await
+                .unwrap()
+                .unwrap()
+                .mid,
+            "m20"
+        );
+        assert_eq!(
+            source
+                .older(&Anchor::Mid("old-a".into()), 1)
+                .await
+                .unwrap()
+                .rows
+                .len(),
+            0
+        );
+        assert_eq!(
+            source
+                .older(&Anchor::Mid("missing".into()), 1)
+                .await
+                .unwrap_err()
+                .code,
+            "cursor_expired"
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_page_body_uses_boundary_cursors_and_history_counter_for_claims() {
+        let route = FakeRoute::new();
+        let source = BrocaSource::new(resolved(), route.clone());
+        let reader = TranscriptReader::default();
+        let newest = reader
+            .read(Some(source.as_ref()), json!({"session":"s1", "limit":10}))
+            .await
+            .unwrap();
+        assert_eq!(newest["historyVersion"], 7);
+        assert_eq!(newest["version"], "history:7");
+        assert_eq!(newest["messages"].as_array().unwrap().len(), 3);
+        assert!(newest.get("nextBeforeOrdinal").is_none());
+        let history = reader
+            .read(
+                Some(source.as_ref()),
+                json!({"session":"s1", "beforeCursor":newest["nextBeforeCursor"], "limit":10}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(history["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(history["reachedStart"], true);
+        let claim = json!({"session":"s1", "limit":1, "claim":{"heldFloorMessageId":"m20", "sinceMessageId":"m21", "heldVersion":"history:7"}});
+        *route.lineage.lock().unwrap() = "cut-b".into();
+        let matched = reader
+            .read(Some(source.as_ref()), claim.clone())
+            .await
+            .unwrap();
+        assert_eq!(matched["claim"], "matched");
+        assert_eq!(matched["newTurns"][0]["messageId"], "m22");
+        route
+            .entries
+            .lock()
+            .unwrap()
+            .push(entry("m23", Some(23), 730));
+        let matched = reader
+            .read(Some(source.as_ref()), claim.clone())
+            .await
+            .unwrap();
+        assert_eq!(matched["newTurns"].as_array().unwrap().len(), 2);
+        route.history.store(8, Ordering::Relaxed);
+        let expired = reader.read(Some(source.as_ref()), claim).await.unwrap();
+        assert_eq!(expired["claim"], "cursor_expired");
+        assert_eq!(expired["historyVersion"], 8);
+    }
+
+    #[tokio::test]
+    async fn unmatched_provider_frames_are_dropped_without_guessing_a_mid() {
+        let route = FakeRoute::new();
+        let source = BrocaSource::new(resolved(), route.clone());
+        let mut lease = source.acquire().await.unwrap();
+        assert_eq!(lease.events.recv().await.unwrap(), DisplayInput::Reset);
+        for id in ["", "provider-message-id", "new-unpersisted-id"] {
+            route.emit(json!({"kind":"display", "event":{"type":"text_delta", "message_id":id, "text":"must not appear"}})).await;
+        }
+        route.emit(json!({"kind":"display", "event":{"type":"text_delta", "message_id":"m21", "text":"safe"}})).await;
+        assert_eq!(
+            lease.events.recv().await.unwrap(),
+            DisplayInput::Delta {
+                mid: "m21".into(),
+                text: "safe".into(),
+                part_type: thalamus_app_reader::display::DisplayPartType::Text
+            }
+        );
+        assert!(lease.events.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn transcript_and_display_watchers_share_one_feed_through_linger() {
+        let route = FakeRoute::new();
+        let source = BrocaSource::new(resolved(), route.clone());
+        let weak = Arc::downgrade(&source);
+        let a = source.acquire().await.unwrap();
+        let b = source.acquire().await.unwrap();
+        assert_eq!(route.attaches.load(Ordering::Relaxed), 1);
+        drop(a);
+        drop(b);
+        drop(source);
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(59)).await;
+        let source = weak.upgrade().expect("source stays alive through linger");
+        let c = source.acquire().await.unwrap();
+        assert_eq!(route.attaches.load(Ordering::Relaxed), 1);
+        drop(c);
+        tokio::task::yield_now().await;
+        let mut live = source.feed_state();
+        tokio::time::advance(SUBSCRIPTION_LINGER).await;
+        live.changed().await.unwrap();
+        assert!(!*live.borrow());
+        assert_eq!(route.detaches.load(Ordering::Relaxed), 1);
+        let _new = source.acquire().await.unwrap();
+        assert_eq!(route.attaches.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn route_loss_resets_display_wakes_history_and_invalidates_activity_tokens() {
+        let route = FakeRoute::new();
+        let source = BrocaSource::new(resolved(), route.clone());
+        let mut lease = source.acquire().await.unwrap();
+        lease.events.recv().await.unwrap();
+        let reader = TranscriptReader::default();
+        let initial = reader
+            .read(Some(source.as_ref()), json!({"session":"s1"}))
+            .await
+            .unwrap();
+        assert_eq!(initial["activity"], "busy");
+        let token = initial["activityToken"].clone();
+        let hit = reader
+            .read(
+                Some(source.as_ref()),
+                json!({"session":"s1", "activityToken":token}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hit["unchanged"], true);
+        let mut changes = source.changes();
+        let sender = route.senders.lock().unwrap().last().unwrap().clone();
+        sender
+            .send(Err(ReadError::new("provider_unavailable", "route closed")))
+            .await
+            .unwrap();
+        assert_eq!(lease.events.recv().await.unwrap(), DisplayInput::Reset);
+        changes.changed().await.unwrap();
+        assert!(!source.activity_feed_live());
+        assert_eq!(source.activity(), None);
+        let after = reader
+            .read(
+                Some(source.as_ref()),
+                json!({"session":"s1", "activityToken":token}),
+            )
+            .await
+            .unwrap();
+        assert!(after.get("unchanged").is_none());
+        route.unavailable.store(true, Ordering::Relaxed);
+        assert_eq!(
+            source.newest(10).await.unwrap_err().code,
+            "provider_unavailable"
+        );
+    }
+
+    #[tokio::test]
+    async fn controls_wake_history_update_activity_and_unknown_events_reset_display() {
+        let route = FakeRoute::new();
+        let source = BrocaSource::new(resolved(), route.clone());
+        let mut lease = source.acquire().await.unwrap();
+        lease.events.recv().await.unwrap();
+        let mut changes = source.changes();
+        route
+            .emit(json!({"kind":"control", "unit":{"type":"RunFinished", "run_id":"r1"}}))
+            .await;
+        assert_eq!(lease.events.recv().await.unwrap(), DisplayInput::TurnEnd);
+        changes.changed().await.unwrap();
+        assert_eq!(source.activity().unwrap().0, "idle");
+        route
+            .emit(json!({"kind":"display", "event":{"type":"future_display"}}))
+            .await;
+        assert_eq!(lease.events.recv().await.unwrap(), DisplayInput::Reset);
+        route
+            .emit(json!({"kind":"control", "unit":{"type":"RunStarted", "run_id":"r2"}}))
+            .await;
+        assert_eq!(lease.events.recv().await.unwrap(), DisplayInput::TurnStart);
+        assert_eq!(source.activity().unwrap().0, "busy");
+    }
+
+    #[tokio::test]
+    async fn owner_free_reads_never_open_or_acquire_the_session() {
+        let route = FakeRoute::new();
+        let source = BrocaSource::new(resolved(), route.clone());
+        source.head().await.unwrap();
+        source.newest(10).await.unwrap();
+        source.exact(&Anchor::Mid("m20".into())).await.unwrap();
+        let _lease = source.acquire().await.unwrap();
+        for request in route.calls.lock().unwrap().iter() {
+            assert!(matches!(
+                request["method"].as_str(),
+                Some("session.head" | "session.read" | "run.status")
+            ));
+            for forbidden in ["owner", "grant", "scope", "session", "run_id"] {
+                assert!(
+                    request["params"].get(forbidden).is_none(),
+                    "read must not claim {forbidden}"
+                );
+            }
+        }
+        let identity = resolved().identity();
+        assert_eq!(
+            serde_json::to_value(identity).unwrap()["session"],
+            "alfonso:s1"
+        );
+        assert_eq!(
+            serde_json::to_value(target(&resolved())).unwrap()["module_id"],
+            "broca"
+        );
+    }
+
+    #[tokio::test]
+    async fn source_cursors_survive_cuts_but_refuse_rewrites_and_stuck_raw_cursors() {
+        let route = FakeRoute::new();
+        let source = BrocaSource::new(resolved(), route.clone());
+        let cursor = source.newest(1).await.unwrap().older.unwrap();
+        *route.lineage.lock().unwrap() = "new-cut".into();
+        assert_eq!(
+            source
+                .older(&Anchor::Cursor(cursor.clone()), 1)
+                .await
+                .unwrap()
+                .rows[0]
+                .mid,
+            "m21"
+        );
+        route.history.store(8, Ordering::Relaxed);
+        assert_eq!(
+            source
+                .older(&Anchor::Cursor(cursor), 1)
+                .await
+                .unwrap_err()
+                .code,
+            "cursor_expired"
+        );
+        route.stuck.store(true, Ordering::Relaxed);
+        assert_eq!(
+            source.newest(1).await.unwrap_err().code,
+            "invalid_provider_reply"
+        );
+    }
+
+    #[tokio::test]
+    async fn exact_read_pairs_from_the_selected_message_and_names_missing_results() {
+        let route = FakeRoute::new();
+        let call = |mid: &str, ordinal: u64| json!({"mid":mid, "ordinal":ordinal, "message":{"role":"assistant", "content":[{"type":"tool_call", "name":"read", "input":{"path":"x"}}]}});
+        *route.entries.lock().unwrap() = vec![
+            call("m20", 20),
+            call("m21", 21),
+            json!({"mid":"m22", "ordinal":22, "message":{"role":"tool", "content":[{"type":"tool_result", "output":[{"type":"text", "text":"body"}]}]}}),
+        ];
+        let source = BrocaSource::new(resolved(), route.clone());
+        let row = source
+            .exact(&Anchor::Mid("m21".into()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.display["parts"][0]["arguments"], json!({"path":"x"}));
+        assert_eq!(row.display["parts"][0]["content"], "body");
+        route.entries.lock().unwrap().pop();
+        let error = source.exact(&Anchor::Mid("m21".into())).await.unwrap_err();
+        assert_eq!(error.code, "full_content_unavailable");
+        assert!(error.message.ends_with("for read"));
+    }
+
+    #[tokio::test]
+    async fn malformed_event_ends_the_feed_instead_of_leaving_activity_live() {
+        let route = FakeRoute::new();
+        let source = BrocaSource::new(resolved(), route.clone());
+        let mut lease = source.acquire().await.unwrap();
+        assert_eq!(lease.events.recv().await.unwrap(), DisplayInput::Reset);
+        route.emit(json!({"kind":"display", "event":[]})).await;
+        assert_eq!(lease.events.recv().await.unwrap(), DisplayInput::Reset);
+        assert!(!source.activity_feed_live());
+        assert_eq!(route.detaches.load(Ordering::Relaxed), 1);
+    }
+
+    struct Lookup;
+    #[async_trait]
+    impl Entorhinal for Lookup {
+        async fn request(&self, method: &str, params: Value) -> Result<Value, ReadError> {
+            assert_eq!(method, "agent.session_for_runner");
+            assert_eq!(params, json!({"runner":"broca", "session":"alfonso:s1"}));
+            Ok(
+                json!({"result":{"runner":"broca", "session":"alfonso:s1", "harness":"broca", "project_root":"/workspace/resolved-project",
+                "network":"yes", "network_history":[{"network":"yes", "since_ms":700}]}}),
+            )
+        }
+    }
+    #[tokio::test]
+    async fn resolved_identity_and_network_reach_the_source_without_owner_adoption() {
+        let resolved = Resolver::new(Arc::new(Lookup))
+            .resolve(&resolved().reference)
+            .await
+            .unwrap();
+        let identity = serde_json::to_value(resolved.identity()).unwrap();
+        assert_eq!(identity["project_root"], "/workspace/resolved-project");
+        assert_eq!(identity["harness"], "broca");
+        assert_eq!(identity["session"], "alfonso:s1");
+        let source = BrocaSource::new(resolved, FakeRoute::new());
+        assert_eq!(
+            source.newest(1).await.unwrap().rows[0].display["network"],
+            "yes"
+        );
+    }
+
+    struct Routes(Arc<FakeRoute>);
+    #[async_trait]
+    impl BrocaRoutes for Routes {
+        async fn open(&self, resolved: &Resolved) -> Result<Arc<dyn BrocaRoute>, ReadError> {
+            assert_eq!(
+                resolved.project_root,
+                std::path::PathBuf::from("/workspace/resolved-project")
+            );
+            assert_eq!(resolved.harness, "broca");
+            assert_eq!(resolved.reference.session, "alfonso:s1");
+            Ok(self.0.clone())
+        }
+    }
+
+    fn serving(route: Arc<FakeRoute>) -> (Arc<BrocaSources>, Arc<super::super::AppReader>) {
+        let sources = Arc::new(BrocaSources::new(
+            Arc::new(Resolver::new(Arc::new(Lookup))),
+            Arc::new(Routes(route)),
+        ));
+        let app = Arc::new(super::super::AppReader::new(sources.clone()));
+        (sources, app)
+    }
+
+    fn params() -> Value {
+        json!({"session":"alfonso:s1", "harness":"broca", "limit":3})
+    }
+
+    struct GatedConnector {
+        calls: AtomicUsize,
+        block: AtomicBool,
+        fail: AtomicBool,
+        started: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        sources: Arc<BrocaSources>,
+    }
+    #[async_trait]
+    impl SourceConnector for GatedConnector {
+        async fn connect(&self) -> Result<Arc<BrocaSources>, ReadError> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            if self.block.swap(false, Ordering::Relaxed) {
+                self.started.notify_one();
+                self.release.notified().await;
+            }
+            if self.fail.load(Ordering::Relaxed) {
+                Err(ReadError::new("connect_failed", "daemon unavailable"))
+            } else {
+                Ok(self.sources.clone())
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn lazy_consumers_share_failed_attempts_retry_and_cache_success() {
+        let (sources, _) = serving(FakeRoute::new());
+        let connector = Arc::new(GatedConnector {
+            calls: AtomicUsize::new(0),
+            block: AtomicBool::new(true),
+            fail: AtomicBool::new(true),
+            started: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+            sources,
+        });
+        let lazy = Arc::new(LazyBrocaSources::new(connector.clone()));
+        assert!(lazy.resolve("pi", Some("pi")).await.unwrap().is_none());
+        assert_eq!(connector.calls.load(Ordering::Relaxed), 0);
+        let first = {
+            let lazy = lazy.clone();
+            tokio::spawn(async move { lazy.connected().await })
+        };
+        connector.started.notified().await;
+        let second = {
+            let lazy = lazy.clone();
+            tokio::spawn(async move { lazy.connected().await })
+        };
+        tokio::task::yield_now().await;
+        assert_eq!(connector.calls.load(Ordering::Relaxed), 1);
+        connector.release.notify_one();
+        assert_eq!(
+            first.await.unwrap().err().unwrap().code,
+            "provider_unavailable"
+        );
+        assert_eq!(
+            second.await.unwrap().err().unwrap().code,
+            "provider_unavailable"
+        );
+        assert_eq!(connector.calls.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            lazy.connected().await.err().unwrap().code,
+            "provider_unavailable"
+        );
+        assert_eq!(connector.calls.load(Ordering::Relaxed), 2);
+        connector.fail.store(false, Ordering::Relaxed);
+        assert!(lazy
+            .resolve("alfonso:s1", Some("broca"))
+            .await
+            .unwrap()
+            .is_some());
+        assert!(lazy
+            .resolve("alfonso:s1", Some("broca"))
+            .await
+            .unwrap()
+            .is_some());
+        assert_eq!(connector.calls.load(Ordering::Relaxed), 3);
+    }
+
+    struct NetworkLookup(AtomicBool);
+    #[async_trait]
+    impl Entorhinal for NetworkLookup {
+        async fn request(&self, method: &str, params: Value) -> Result<Value, ReadError> {
+            let mut reply = Lookup.request(method, params).await?;
+            if self.0.load(Ordering::Relaxed) {
+                reply["result"]["network"] = json!("no");
+                reply["result"]["network_history"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"network":"no", "since_ms":710}));
+            }
+            Ok(reply)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_watched_source_refreshes_network_history_before_accepting_a_cache_token() {
+        let route = FakeRoute::new();
+        let lookup = Arc::new(NetworkLookup(AtomicBool::new(false)));
+        let sources = BrocaSources::new(
+            Arc::new(Resolver::new(lookup.clone())),
+            Arc::new(Routes(route)),
+        );
+        let source = sources.source(&resolved().reference).await.unwrap();
+        let _lease = source.acquire().await.unwrap();
+        let reader = TranscriptReader::default();
+        let first = reader.read(Some(source.as_ref()), params()).await.unwrap();
+        assert_eq!(first["messages"][2]["network"], "yes");
+        let token = first["activityToken"].clone();
+        lookup.0.store(true, Ordering::Relaxed);
+        let mut request = params();
+        request["activityToken"] = token.clone();
+        let next = reader.read(Some(source.as_ref()), request).await.unwrap();
+        assert!(next.get("unchanged").is_none());
+        assert_eq!(next["messages"][2]["network"], "no");
+        assert_ne!(next["activityToken"], token);
+    }
+
+    struct SerialLookup {
+        denied: AtomicBool,
+        block: AtomicBool,
+        started: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        inflight: AtomicUsize,
+        maximum: AtomicUsize,
+    }
+    #[async_trait]
+    impl Entorhinal for SerialLookup {
+        async fn request(&self, method: &str, params: Value) -> Result<Value, ReadError> {
+            let active = self.inflight.fetch_add(1, Ordering::Relaxed) + 1;
+            self.maximum.fetch_max(active, Ordering::Relaxed);
+            let denied = self.denied.load(Ordering::Relaxed);
+            let mut reply = Lookup.request(method, params).await?;
+            if self.block.swap(false, Ordering::Relaxed) {
+                self.started.notify_one();
+                self.release.notified().await;
+            }
+            if denied {
+                reply["result"]["network"] = json!("no");
+                reply["result"]["network_history"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"network":"no", "since_ms":710}));
+            }
+            self.inflight.fetch_sub(1, Ordering::Relaxed);
+            Ok(reply)
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_refreshes_cannot_publish_an_older_network_policy_last() {
+        let lookup = Arc::new(SerialLookup {
+            denied: AtomicBool::new(false),
+            block: AtomicBool::new(false),
+            started: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+            inflight: AtomicUsize::new(0),
+            maximum: AtomicUsize::new(0),
+        });
+        let sources = Arc::new(BrocaSources::new(
+            Arc::new(Resolver::new(lookup.clone())),
+            Arc::new(Routes(FakeRoute::new())),
+        ));
+        let source = sources.source(&resolved().reference).await.unwrap();
+        lookup.block.store(true, Ordering::Relaxed);
+        let first = {
+            let source = source.clone();
+            tokio::spawn(async move { source.head().await })
+        };
+        lookup.started.notified().await;
+        lookup.denied.store(true, Ordering::Relaxed);
+        let second = {
+            let sources = sources.clone();
+            tokio::spawn(async move { sources.source(&resolved().reference).await })
+        };
+        tokio::task::yield_now().await;
+        lookup.release.notify_one();
+        first.await.unwrap().unwrap();
+        second.await.unwrap().unwrap();
+        assert_eq!(lookup.maximum.load(Ordering::Relaxed), 1);
+        assert_eq!(source.network(), Network::No);
+    }
+
+    #[tokio::test]
+    async fn a_plain_read_starts_no_subscription() {
+        let route = FakeRoute::new();
+        let (sources, app) = serving(route.clone());
+        let page = app
+            .read(super::super::TRANSCRIPT_PAGE, params())
+            .await
+            .unwrap();
+        assert_eq!(page["messages"].as_array().unwrap().len(), 3);
+        assert_eq!(route.attaches.load(Ordering::Relaxed), 0);
+        assert!(app.display.projection("alfonso:s1").is_none());
+        assert!(
+            SourceResolver::resolve(sources.as_ref(), "not-broca", Some("opencode"))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            SourceResolver::resolve(sources.as_ref(), "not-broca", Some("pi"))
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    async fn open_watch(
+        connection: &mut super::super::Connection,
+        tx: &mpsc::Sender<subc_protocol::Frame>,
+        corr: u64,
+        method: &str,
+    ) {
+        use subc_protocol::{BindIdentity, Flags, Frame, FrameType, Principal, Priority};
+        let mut params = params();
+        if method == super::super::TRANSCRIPT_WATCH {
+            params["claim"] = json!({"heldFloorMessageId":"m20", "sinceMessageId":"m22", "heldVersion":"history:7"});
+        } else {
+            params.as_object_mut().unwrap().remove("limit");
+        }
+        let frame = Frame::build(
+            FrameType::Request,
+            Flags::new(false, Priority::Interactive, false),
+            1,
+            1,
+            corr,
+            json!({"method":method, "params":params})
+                .to_string()
+                .into_bytes(),
+        )
+        .unwrap();
+        let binding = (
+            Some(Principal::Reserved {
+                module_id: "callosum".into(),
+            }),
+            RouteTarget::ManagementSurface {
+                module_id: crate::MODULE_ID.into(),
+            },
+            None,
+            Some(BindIdentity::new(
+                "/workspace/device",
+                "fed-phone:test",
+                "caller",
+            )),
+        );
+        connection
+            .dispatch(frame, Some(binding), method.into(), params, tx)
+            .await
+            .unwrap();
+    }
+
+    async fn users(source: &BrocaSource, expected: usize) {
+        for _ in 0..1000 {
+            if source
+                .feed
+                .lock()
+                .await
+                .as_ref()
+                .is_some_and(|feed| *feed.users.borrow() == expected)
+            {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("upstream watcher count did not reach {expected}");
+    }
+
+    async fn ended(rx: &mut mpsc::Receiver<subc_protocol::Frame>, corr: u64) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let frame = rx.recv().await.unwrap();
+                if frame.header.corr == corr
+                    && frame.header.ty == subc_protocol::FrameType::StreamEnd
+                {
+                    break;
+                }
+                assert_ne!(
+                    frame.header.ty,
+                    subc_protocol::FrameType::Error,
+                    "{}",
+                    String::from_utf8_lossy(&frame.body)
+                );
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn serving_watch_leases_share_feed_cancel_linger_and_drop_on_route_close() {
+        let route = FakeRoute::new();
+        let (sources, app) = serving(route.clone());
+        let source = sources.source(&resolved().reference).await.unwrap();
+        let mut connection = super::super::Connection::new(app.clone());
+        let (tx, mut rx) = mpsc::channel(64);
+        open_watch(&mut connection, &tx, 1, super::super::TRANSCRIPT_WATCH).await;
+        open_watch(&mut connection, &tx, 2, super::super::DISPLAY_WATCH).await;
+        for _ in 0..1000 {
+            if source
+                .feed
+                .lock()
+                .await
+                .as_ref()
+                .is_some_and(|feed| *feed.users.borrow() == 2)
+            {
+                break;
+            }
+            if let Ok(frame) = rx.try_recv() {
+                assert_ne!(
+                    frame.header.ty,
+                    subc_protocol::FrameType::Error,
+                    "{}",
+                    String::from_utf8_lossy(&frame.body)
+                );
+            }
+            tokio::task::yield_now().await;
+        }
+        users(&source, 2).await;
+        assert_eq!(route.attaches.load(Ordering::Relaxed), 1);
+        assert!(app.display.projection("alfonso:s1").is_some());
+        connection.cancel((1, 1, 1));
+        ended(&mut rx, 1).await;
+        users(&source, 1).await;
+        connection.cancel((1, 1, 2));
+        ended(&mut rx, 2).await;
+        users(&source, 0).await;
+        tokio::task::yield_now().await;
+        let mut live = source.feed_state();
+        tokio::time::advance(SUBSCRIPTION_LINGER).await;
+        live.changed().await.unwrap();
+        assert_eq!(route.detaches.load(Ordering::Relaxed), 1);
+        assert!(app.display.projection("alfonso:s1").is_none());
+
+        open_watch(&mut connection, &tx, 3, super::super::DISPLAY_WATCH).await;
+        users(&source, 1).await;
+        assert_eq!(route.attaches.load(Ordering::Relaxed), 2);
+        connection.end_route(1, 1);
+        ended(&mut rx, 3).await;
+        users(&source, 0).await;
+        tokio::task::yield_now().await;
+        let mut live = source.feed_state();
+        tokio::time::advance(SUBSCRIPTION_LINGER).await;
+        live.changed().await.unwrap();
+        assert_eq!(route.detaches.load(Ordering::Relaxed), 2);
+        connection.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn provider_loss_ends_the_device_watch_and_a_new_watch_can_attach() {
+        let route = FakeRoute::new();
+        let (sources, app) = serving(route.clone());
+        let source = sources.source(&resolved().reference).await.unwrap();
+        let mut connection = super::super::Connection::new(app.clone());
+        let (tx, mut rx) = mpsc::channel(64);
+        open_watch(&mut connection, &tx, 1, super::super::DISPLAY_WATCH).await;
+        users(&source, 1).await;
+        let sender = route.senders.lock().unwrap().last().unwrap().clone();
+        sender
+            .send(Err(ReadError::new("provider_unavailable", "route gone")))
+            .await
+            .unwrap();
+        ended(&mut rx, 1).await;
+        users(&source, 0).await;
+        assert!(!source.activity_feed_live());
+        open_watch(&mut connection, &tx, 2, super::super::DISPLAY_WATCH).await;
+        users(&source, 1).await;
+        assert_eq!(route.attaches.load(Ordering::Relaxed), 2);
+        connection.cancel((1, 1, 2));
+        ended(&mut rx, 2).await;
+        connection.shutdown().await;
+    }
+
+    struct MovingLookup(AtomicBool);
+    #[async_trait]
+    impl Entorhinal for MovingLookup {
+        async fn request(&self, method: &str, params: Value) -> Result<Value, ReadError> {
+            let mut reply = Lookup.request(method, params).await?;
+            if self.0.load(Ordering::Relaxed) {
+                reply["result"]["project_root"] = json!("/workspace/moved");
+            }
+            Ok(reply)
+        }
+    }
+    struct MovingRoutes(Arc<FakeRoute>, Mutex<Vec<std::path::PathBuf>>);
+    #[async_trait]
+    impl BrocaRoutes for MovingRoutes {
+        async fn open(&self, resolved: &Resolved) -> Result<Arc<dyn BrocaRoute>, ReadError> {
+            self.1.lock().unwrap().push(resolved.project_root.clone());
+            Ok(self.0.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_moved_binding_retires_the_old_feed_before_attaching_its_replacement() {
+        let route = FakeRoute::new();
+        let lookup = Arc::new(MovingLookup(AtomicBool::new(false)));
+        let routes = Arc::new(MovingRoutes(route.clone(), Mutex::new(Vec::new())));
+        let sources = BrocaSources::new(Arc::new(Resolver::new(lookup.clone())), routes.clone());
+        let hub = Arc::new(DisplayHub::default());
+        let old = sources.source(&resolved().reference).await.unwrap();
+        let old_watch = sources
+            .watch("alfonso:s1", Some("broca"), hub.clone())
+            .await
+            .unwrap();
+        lookup.0.store(true, Ordering::Relaxed);
+        let new = sources.source(&resolved().reference).await.unwrap();
+        assert!(!Arc::ptr_eq(&old, &new));
+        assert!(!old.activity_feed_live());
+        assert_eq!(route.detaches.load(Ordering::Relaxed), 1);
+        assert!(!old.observe(json!({"kind":"control", "unit":{"type":"RunStarted"}})));
+        let _new_watch = sources
+            .watch("alfonso:s1", Some("broca"), hub.clone())
+            .await
+            .unwrap();
+        drop(old_watch);
+        assert!(hub.projection("alfonso:s1").is_some());
+        assert_eq!(
+            *routes.1.lock().unwrap(),
+            vec![
+                std::path::PathBuf::from("/workspace/resolved-project"),
+                std::path::PathBuf::from("/workspace/moved")
+            ]
+        );
+    }
+}

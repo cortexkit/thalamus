@@ -1,6 +1,8 @@
 //! App-facing reads share the page logic, but authorize from daemon route stamps.
 
+pub mod broca;
 pub mod display_hub;
+pub mod resolve;
 mod route;
 
 use std::{collections::BTreeMap, sync::Arc};
@@ -95,6 +97,28 @@ pub trait SourceResolver: Send + Sync {
         session: &str,
         harness: Option<&str>,
     ) -> Result<Option<Arc<dyn TranscriptSource>>, ReadError>;
+
+    async fn watch(
+        &self,
+        session: &str,
+        harness: Option<&str>,
+        _: Arc<display_hub::DisplayHub>,
+    ) -> Result<SourceWatch, ReadError> {
+        Ok(SourceWatch {
+            source: self.resolve(session, harness).await?,
+            lease: None,
+            live: None,
+        })
+    }
+}
+
+/// The lease keeps the source subscription active until the device watch ends.
+#[derive(Default)]
+pub struct SourceWatch {
+    pub source: Option<Arc<dyn TranscriptSource>>,
+    pub lease: Option<Box<dyn Send>>,
+    /// Feed loss ends the device watch so its next subscription can attach afresh.
+    pub live: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 struct UnwiredResolver;

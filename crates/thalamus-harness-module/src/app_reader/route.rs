@@ -56,6 +56,18 @@ async fn signalled(mut receiver: watch::Receiver<bool>) {
     }
 }
 
+async fn source_lost(receiver: Option<watch::Receiver<bool>>) {
+    let Some(mut receiver) = receiver else {
+        return std::future::pending().await;
+    };
+    loop {
+        let live = *receiver.borrow_and_update();
+        if !live || receiver.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
 impl Watch {
     async fn stop(&self) {
         tokio::select! {
@@ -103,22 +115,44 @@ pub(super) async fn serve(
     let ended = slot.ended();
     let cancelled = host.cancelled.clone();
     let work = async {
-        if method == DISPLAY_WATCH {
-            return display_watch::run(&host, host.params.clone())
-                .await
-                .map_err(|e| (e.code.to_owned(), e.message));
-        }
-        if thalamus_app_reader::page::PageRequest::parse(&host.params).is_ok() {
-            host.source = host
-                .app
-                .source(&host.params)
-                .await
+        let selection = if method == DISPLAY_WATCH {
+            let request = DisplayReadRequest::parse(&host.params)
                 .map_err(|e| (e.code.to_owned(), e.message))?;
-        }
-        match transcript_watch::run(&host, &host.params).await {
-            TranscriptWatchEnd::Streamed => Ok(()),
-            TranscriptWatchEnd::Error { code, message } => Err((code, message)),
-            TranscriptWatchEnd::Refused(e) => Err((e.code.to_owned(), e.message)),
+            let harness = thalamus_app_reader::page::optional_transcript_harness(&host.params)
+                .map_err(|e| (e.code.to_owned(), e.message))?;
+            Some((request.session.to_owned(), harness.map(str::to_string)))
+        } else {
+            thalamus_app_reader::page::PageRequest::parse(&host.params)
+                .ok()
+                .map(|request| (request.session_id, request.requested_harness))
+        };
+        let source_watch = if let Some((session, harness)) = selection {
+            host.app
+                .resolver
+                .watch(&session, harness.as_deref(), host.app.display.clone())
+                .await
+                .map_err(|e| (e.code.to_owned(), e.message))?
+        } else {
+            super::SourceWatch::default()
+        };
+        host.source = source_watch.source;
+        let _lease = source_watch.lease;
+        let running = async {
+            if method == DISPLAY_WATCH {
+                return display_watch::run(&host, host.params.clone())
+                    .await
+                    .map_err(|e| (e.code.to_owned(), e.message));
+            }
+            match transcript_watch::run(&host, &host.params).await {
+                TranscriptWatchEnd::Streamed => Ok(()),
+                TranscriptWatchEnd::Error { code, message } => Err((code, message)),
+                TranscriptWatchEnd::Refused(e) => Err((e.code.to_owned(), e.message)),
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = source_lost(source_watch.live) => Ok(()),
+            result = running => result,
         }
     };
     // Keep independent receivers: `work` may be borrowing the host mutably during resolution.

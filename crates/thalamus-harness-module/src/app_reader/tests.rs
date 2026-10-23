@@ -210,6 +210,78 @@ fn body(frame: &Frame) -> Value {
     serde_json::from_slice(&frame.body).unwrap()
 }
 
+#[derive(Default)]
+struct FailingConsumerConnect(AtomicUsize);
+
+#[async_trait]
+impl broca::SourceConnector for FailingConsumerConnect {
+    async fn connect(&self) -> Result<Arc<broca::BrocaSources>, ReadError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Err(ReadError::new(
+            "provider_unavailable",
+            "injected daemon consumer connect failure",
+        ))
+    }
+}
+
+#[tokio::test]
+async fn startup_serves_health_when_app_consumer_connect_fails_and_reads_retry() {
+    let connector = Arc::new(FailingConsumerConnect::default());
+    let resolver = Arc::new(broca::LazyBrocaSources::new(connector.clone()));
+    let (mut input, mut reader) = tokio::io::duplex(64 * 1024);
+    let (tx, mut output) = mpsc::channel(16);
+    let health = Arc::new(crate::health::Health::default());
+    health.connected(true);
+    let task = tokio::spawn(async move {
+        crate::wire::serve_with_lazy_app_reader(&mut reader, &tx, health, resolver).await
+    });
+    async fn next(output: &mut mpsc::Receiver<Frame>) -> Frame {
+        tokio::time::timeout(std::time::Duration::from_secs(3), output.recv())
+            .await
+            .expect("optional reader connectivity cannot stall serving")
+            .expect("optional reader connectivity cannot stop the module")
+    }
+    subc_transport::write_frame(
+        &mut input,
+        &frame(FrameType::Request, 0, 0, 1, json!({"op":"health.check"})),
+    )
+    .await
+    .unwrap();
+    let initial = next(&mut output).await;
+    assert_eq!(initial.header.ty, FrameType::Response);
+    assert_eq!(initial.header.corr, 1);
+    assert!(body(&initial)["status"].is_string());
+    assert_eq!(connector.0.load(Ordering::SeqCst), 0);
+    let binding = binding("fed-phone:test");
+    subc_transport::write_frame(&mut input, &frame(FrameType::Request, 0, 0, 2, json!({"op":"route.bind", "route_channel":7,
+        "epoch":1, "principal":binding.0, "target":binding.1, "scope":binding.2, "identity":binding.3}))).await.unwrap();
+    assert_eq!(next(&mut output).await.header.ty, FrameType::Response);
+    for corr in [3, 4] {
+        subc_transport::write_frame(&mut input, &frame(FrameType::Request, 7, 1, corr,
+            json!({"method":TRANSCRIPT_PAGE, "params":{"session":"alfonso:s1", "harness":"broca"}}))).await.unwrap();
+        let refused = next(&mut output).await;
+        assert_eq!(refused.header.ty, FrameType::Error);
+        assert_eq!(refused.header.corr, corr);
+        assert_eq!(body(&refused)["code"], "provider_unavailable");
+    }
+    assert_eq!(connector.0.load(Ordering::SeqCst), 2);
+    subc_transport::write_frame(
+        &mut input,
+        &frame(FrameType::Request, 0, 0, 5, json!({"op":"health.check"})),
+    )
+    .await
+    .unwrap();
+    let after = next(&mut output).await;
+    assert_eq!(after.header.ty, FrameType::Response);
+    assert_eq!(after.header.corr, 5);
+    assert_eq!(body(&after)["status"], body(&initial)["status"]);
+    assert_eq!(connector.0.load(Ordering::SeqCst), 2);
+    subc_transport::write_frame(&mut input, &frame(FrameType::Goodbye, 0, 0, 0, Value::Null))
+        .await
+        .unwrap();
+    task.await.unwrap().unwrap();
+}
+
 #[test]
 fn the_manifest_declares_every_watch_as_a_subscribable_stream() {
     let manifest = serde_json::to_value(crate::wire::manifest(None)).unwrap();

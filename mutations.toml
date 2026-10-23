@@ -16507,3 +16507,81 @@ expect_red = ["head_backup::tests::door_failure_tests::move_cover_timeout_is_log
 select = "expected"
 timeout_s = 120
 build_timeout_s = 1800
+
+# Broca app reads remain observations, with durable identities and named misses.
+[[control]]
+id = "app-broca-drop-unmatched-provider-frame"
+guards = "A provider message id that is not a persisted transcript mid never becomes live app text."
+file = "crates/thalamus-harness-module/src/app_reader/broca.rs"
+old = "if !matches_mid {"
+new = "if matches_mid && false { // NON-VACUITY BREAK: accept provider ids without a transcript match"
+test_file = "crates/thalamus-harness-module/src/app_reader/broca.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::broca::tests::unmatched_provider_frames_are_dropped_without_guessing_a_mid"]
+timeout_s = 120
+build_timeout_s = 600
+
+[[control]]
+id = "app-broca-owner-free-read-only"
+guards = "An app reader observes an existing session without opening it or acquiring authority over it."
+file = "crates/thalamus-harness-module/src/app_reader/broca.rs"
+old = 'Self::Head => "session.head",'
+new = 'Self::Head => "session.open", // NON-VACUITY BREAK: acquire a session during an owner-free read'
+test_file = "crates/thalamus-harness-module/src/app_reader/broca.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::broca::tests::owner_free_reads_never_open_or_acquire_the_session"]
+timeout_s = 120
+build_timeout_s = 600
+
+[[control]]
+id = "app-broca-unresolved-session-refused"
+guards = "A missing runner/session binding is refused by name instead of fabricating a bind identity."
+file = "crates/thalamus-harness-module/src/app_reader/resolve.rs"
+old = '        Err(unknown(reference))'
+new = '        resolved(reference.clone(), "broca".into(), Some("/".into()), Network::Unknown, Vec::new()) // NON-VACUITY BREAK: fabricate a project for a missing session'
+test_file = "crates/thalamus-harness-module/src/app_reader/resolve.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::resolve::tests::unresolved_session_is_refused_by_name"]
+timeout_s = 120
+build_timeout_s = 600
+
+[[control]]
+id = "app-broca-plain-read-does-not-subscribe"
+guards = "One-shot transcript reads never acquire the upstream watch lease or create a display projection."
+file = "crates/thalamus-harness-module/src/app_reader.rs"
+old = '        let source = self.source(&params).await?;'
+new = '''        let _watch = self.resolver.watch(params["session"].as_str().unwrap_or_default(), None, self.display.clone()).await?; // NON-VACUITY BREAK: subscribe during a plain read
+        let source = self.source(&params).await?;'''
+test_file = "crates/thalamus-harness-module/src/app_reader/broca.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::broca::tests::a_plain_read_starts_no_subscription"]
+timeout_s = 120
+build_timeout_s = 600
+
+[[control]]
+id = "app-broca-startup-does-not-connect"
+guards = "Optional app-reader consumer connectivity cannot stop module startup or inbound health replies."
+file = "crates/thalamus-harness-module/src/wire.rs"
+old = '            Arc::new(crate::app_reader::AppReader::new(app_resolver))'
+new = '''            app_resolver.connected().await.map_err(|error| error.message)?; // NON-VACUITY BREAK: connect optional readers before serving health
+            Arc::new(crate::app_reader::AppReader::new(app_resolver))'''
+test_file = "crates/thalamus-harness-module/src/app_reader/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::tests::startup_serves_health_when_app_consumer_connect_fails_and_reads_retry"]
+timeout_s = 120
+build_timeout_s = 600
