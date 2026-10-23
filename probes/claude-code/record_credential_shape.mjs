@@ -120,7 +120,11 @@ try {
   console.log(`${version}: recorded ${requests.length} requests; ${requests.filter(r => !r.body.system).length} without system (side requests)`)
 } finally {
   child.stdin.end()
-  try { process.kill(-child.pid, 'SIGTERM') } catch {}
+  // Only this spawned child, through the handle that reserves its pid while it runs. The
+  // process group is not signalled: the probe never created its other members.
+  if (child.exitCode === null && child.signalCode === null) {
+    try { child.kill('SIGTERM') } catch {}
+  }
   if (!exit) await new Promise(resolve => child.once('exit', resolve))
   lines.close()
   await provider.close()

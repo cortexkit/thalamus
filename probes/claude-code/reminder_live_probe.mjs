@@ -220,8 +220,13 @@ export async function run(args) {
   } catch (error) { report.error = String(error); report.passed = false }
   finally {
     for (const child of children.reverse()) {
-      try { process.kill(-child.pid, 'SIGKILL') } catch {}
-      if (child.exitCode === null && child.signalCode === null && !child.launchError) await new Promise((resolve) => child.once('exit', resolve))
+      // The ChildProcess handle reserves the pid until the exit is read back, so signalling
+      // through it reaches this child only. Its process group is not signalled: descendants
+      // were never created here, and after the exit comes back the pid may be someone else's.
+      if (child.exitCode === null && child.signalCode === null && !child.launchError) {
+        try { child.kill('SIGKILL') } catch {}
+        await new Promise((resolve) => child.once('exit', resolve))
+      }
     }
     await relay?.close()
     await fake?.close()

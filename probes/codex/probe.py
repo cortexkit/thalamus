@@ -159,32 +159,78 @@ class Processes:
         self.children.append(proc)
         return proc
 
-    @staticmethod
-    def signal_group(pid, signum):
-        try:
-            os.killpg(pid, signum)
-        except ProcessLookupError:
-            return
-        except PermissionError:
-            # macOS may deny a signal after the group exits; confirm absence rather than hide a live failure.
-            try:
-                os.killpg(pid, 0)
-            except ProcessLookupError:
-                return
-            raise
-
     def stop(self, proc):
+        """Stop one probe child through the handle this object still holds.
+
+        A Popen handle reserves its pid until the child is reaped, so signaling while it is
+        unreaped cannot reach a recycled pid. After a reap there is no reservation left, so
+        a child that outlived its timeout is reported instead of killed again by number.
+        Nothing here signals a process group: its other members were never created here.
+        """
         if proc.pid in self.stopped:
             return
-        # Kill the process group even if its leader exited, so MCP children cannot survive.
-        self.signal_group(proc.pid, signal.SIGTERM)
-        try:
-            proc.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            pass
-        self.signal_group(proc.pid, signal.SIGKILL)
-        proc.wait(timeout=5)
+        survived = False
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                # Still the same unreaped child, so escalating is still this child and only it.
+                proc.kill()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    survived = True
         self.stopped.add(proc.pid)
+        if survived:
+            print("codex probe child %d survived SIGKILL; reporting rather than signalling its "
+                  "group, whose members this probe did not create" % proc.pid, file=sys.stderr)
+
+    def close(self):
+        self.release.set()
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join()
+
+
+class Processes:
+    def __init__(self):
+        self.children = []
+        self.stopped = set()
+
+    def spawn(self, args, env, cwd, stderr):
+        proc = subprocess.Popen(args, env=env, cwd=cwd, stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=stderr, text=True,
+                                bufsize=1, start_new_session=True)
+        self.children.append(proc)
+        return proc
+
+    def stop(self, proc):
+        """Stop one probe child through the handle this object still holds.
+
+        A Popen handle reserves its pid until the child is reaped, so signaling while it is
+        unreaped cannot reach a recycled pid. After a reap there is no reservation left, so
+        a child that outlived its timeout is reported instead of killed again by number.
+        Nothing here signals a process group: its other members were never created here.
+        """
+        if proc.pid in self.stopped:
+            return
+        survived = False
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                # Still the same unreaped child, so escalating is still this child and only it.
+                proc.kill()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    survived = True
+        self.stopped.add(proc.pid)
+        if survived:
+            print("codex probe child %d survived SIGKILL; reporting rather than signalling its "
+                  "group, whose members this probe did not create" % proc.pid, file=sys.stderr)
 
     def close(self):
         for proc in reversed(self.children):
@@ -571,13 +617,9 @@ def run(args):
         provider.close()
         for f in files:
             f.close()
-        leftovers = []
-        for proc in processes.children:
-            try:
-                os.killpg(proc.pid, 0)
-                leftovers.append(proc.pid)
-            except ProcessLookupError:
-                pass
+        # Observation only. A child this object still holds, and has not reaped, can be asked
+        # whether it is running; nothing is signalled here.
+        leftovers = [proc.pid for proc in processes.children if proc.poll() is None]
         census: dict[str, Any] = {"available": False}
         try:
             ps = subprocess.run(["/bin/ps", "-axo", "pid=,ppid=,command="], capture_output=True,

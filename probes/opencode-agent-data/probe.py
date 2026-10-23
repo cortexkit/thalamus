@@ -205,7 +205,7 @@ def run(args):
         report["lease_before_crash"] = leases(host, sid)
         process = host.process
         assert process is not None
-        host.guard.signal_group(process, signal.SIGKILL)
+        host.guard.signal_member(process, signal.SIGKILL)
         process.wait(timeout=10)
         host.stop()
         events.close()

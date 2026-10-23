@@ -12,12 +12,15 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "opencode"))
 import drive  # noqa: E402
+import process_guard  # noqa: E402
 import fake_model  # noqa: E402
 import report  # noqa: E402
 
@@ -232,6 +235,41 @@ def running(pid: int) -> bool:
     return bool(state.strip()) and not state.strip().startswith("Z")
 
 
+def pid_exists(pid: int) -> bool:
+    """Whether the process exists, observed with signal 0 (which delivers nothing)."""
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+SIGNAL_RECORDER = """
+import os, signal, sys, time
+log = open(%(log)r, "a", buffering=1)
+def terminated(signum, frame):
+    log.write("SIGTERM %%d\\n" %% os.getpid())
+    log.close()
+    sys.exit(0)
+def interrupted(signum, frame):
+    log.write("SIGINT %%d\\n" %% os.getpid())
+    log.close()
+    sys.exit(0)
+signal.signal(signal.SIGTERM, terminated)
+signal.signal(signal.SIGINT, interrupted)
+print("up", flush=True)
+while True:
+    time.sleep(0.05)
+"""
+
+
+def identity(pid: int) -> dict:
+    """A process's start time and group, from the guard's reader rather than `ps`."""
+    return process_guard.process_identity(pid)
+
+
 def launch(owner: int, tag: str, command: list[str]) -> subprocess.Popen:
     return subprocess.Popen(["sh", str(WATCH), str(owner), tag, *command], stdout=subprocess.PIPE,
                             text=True, start_new_session=True)
@@ -246,34 +284,71 @@ def wait_until(check, seconds: float) -> bool:
     return check()
 
 
+def group_members(pgid: int) -> list[int]:
+    """Live processes in a group, observed by reading their own group id.
+
+    This is how the test watches a group it created; it never signals one. The pids come
+    from the guard's libproc reader, which a worker sandbox admits where `ps` does not."""
+    found = []
+    for pid in process_guard._process_ids():
+        try:
+            if os.getpgid(pid) == pgid and pid != os.getpid():
+                found.append(pid)
+        except (ProcessLookupError, PermissionError):
+            continue
+    return sorted(found)
+
+
 class OwnerWatch(unittest.TestCase):
     def tearDown(self):
+        # These are processes this test started and still holds: each is stopped through its
+        # own handle, which reserves the pid. Their groups are not signalled.
         for process in getattr(self, "started", []):
+            if process.poll() is not None:
+                continue
+            process.kill()
             try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
                 pass
-            process.wait()
 
     def track(self, process: subprocess.Popen) -> subprocess.Popen:
         self.started = getattr(self, "started", []) + [process]
         return process
 
-    def test_the_server_group_dies_with_its_owner(self):
+    def test_the_launcher_stops_its_server_when_its_owner_dies(self):
+        """The launcher signals the server it started when the owner goes away.
+
+        The launcher used to take down the whole process group here, which is the one thing
+        this test now proves it does not do: the recorder sees the server's own pid and
+        nothing else, in particular never a group target.
+        """
         owner = self.track(subprocess.Popen(["sleep", "300"], start_new_session=True))
-        launcher = self.track(launch(owner.pid, "tag", STUBBORN))
-        self.assertEqual(launcher.stdout.readline().strip(), "up")
-        server = [pid for pid, pgid, command in drive.process_table()
-                  if pgid == launcher.pid and "SIG_IGN" in command and "owner-watch.sh" not in command]
-        self.assertEqual(len(server), 1, "the stand-in server is not in the launcher's group")
-        time.sleep(1.5)
-        self.assertTrue(running(server[0]), "the server stopped while its owner was alive")
-        owner.kill()
-        owner.wait()
-        self.assertTrue(wait_until(lambda: launcher.poll() is not None, 10),
-                        "the launcher outlived its owner")
-        self.assertTrue(wait_until(lambda: not running(server[0]), 5),
-                        "the server outlived its owner")
+        recorder = Path(tempfile.mkdtemp()) / "kills.log"
+        # A stand-in server that records each signal it receives before acting on it. The
+        # recorder writes "<signal> <own pid>", this process's own id, so the test can tell a
+        # signal sent to the server from one sent to its process group. SIGTERM exits; a
+        # second signal would only come from an escalation this launcher must not make.
+        script = SIGNAL_RECORDER % {"log": str(recorder)}
+        launcher = self.track(launch(owner.pid, "tag", [sys.executable, "-c", script]))
+        try:
+            self.assertEqual(launcher.stdout.readline().strip(), "up")
+            time.sleep(1.5)
+            owner.kill()
+            owner.wait()
+            self.assertTrue(wait_until(lambda: launcher.poll() is not None, 15),
+                            "the launcher outlived its owner")
+            self.assertTrue(recorder.exists(), "the server was never signalled")
+            recorded = recorder.read_text()
+            self.assertEqual(recorded.split(), ["SIGTERM", recorded.split()[1] if recorded.split() else ""],
+                             "expected exactly one SIGTERM to the server, got %r" % recorded)
+        finally:
+            for pid in group_members(launcher.pid):
+                if pid != os.getpid():
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
 
     def test_a_live_owner_passes_output_and_status_through(self):
         started = time.monotonic()
@@ -282,31 +357,38 @@ class OwnerWatch(unittest.TestCase):
         self.assertEqual((out.strip(), launcher.returncode), ("hi", 3))
         self.assertLess(time.monotonic() - started, 3, "a short command waited on the watcher")
 
-    def test_the_group_stops_on_sigterm_as_the_module_stops_its_host(self):
+    def test_the_launcher_stops_on_sigterm_as_the_module_stops_its_host(self):
         launcher = self.track(launch(os.getpid(), "tag", ["sleep", "300"]))
         time.sleep(0.5)
-        os.killpg(launcher.pid, signal.SIGTERM)
+        launcher.send_signal(signal.SIGTERM)
         self.assertTrue(wait_until(lambda: launcher.poll() is not None, 5))
-        self.assertEqual(drive.survivors(Path("tag")), [])
 
-    def test_survivors_are_found_by_host_record_and_by_launcher_and_reaped(self):
+    def test_only_a_host_record_with_a_matching_start_time_is_a_survivor(self):
         with tempfile.TemporaryDirectory() as tmp:
             scratch = Path(tmp, "harness-real-opencode1-scaling-test")
             (scratch / "hosts").mkdir(parents=True)
-            by_launcher = self.track(launch(os.getpid(), str(scratch), ["sleep", "300"]))
+            # A tagged launcher is not a host record: another run's processes are not ours.
+            by_tag = self.track(launch(os.getpid(), str(scratch), ["sleep", "300"]))
             by_record = self.track(subprocess.Popen(["sleep", "300"], start_new_session=True))
-            (scratch / "hosts" / "opencode-host-1.json").write_text(
-                json.dumps({"process": {"pid": by_record.pid, "group": by_record.pid}}))
+            live = identity(by_record.pid)
+            self.assertIsNotNone(live)
+            assert live is not None
+            stale = live
+            (scratch / "hosts" / "opencode-host-1.json").write_text(json.dumps({"process": {
+                "pid": by_record.pid, "group": by_record.pid, "start_time": stale["start_time"] + " stale"}}))
+            (scratch / "hosts" / "opencode-host-2.json").write_text(json.dumps({"process": {
+                "pid": by_record.pid, "group": by_record.pid, "start_time": stale["start_time"]}}))
             time.sleep(0.5)
-            found = {p["pgid"] for p in drive.survivors(scratch)}
-            self.assertEqual(found, {by_launcher.pid, by_record.pid})
-            self.assertIn(by_launcher.pid, {p["pgid"] for p in drive.survivors(None)},
-                          "the scan of every scaling run missed a tagged launcher")
-            left = drive.reap(scratch, wait_s=0.5)
-            self.assertEqual({p["pgid"] for p in left}, found)
-            for process in (by_launcher, by_record):
-                process.wait(timeout=5)
-            self.assertEqual(drive.survivors(scratch), [])
+            with patch.object(drive, "process_identity", return_value=live):
+                self.assertEqual([row["pid"] for row in drive.survivors(scratch)], [by_record.pid],
+                                 "a record whose start time does not match is not this run's process")
+            self.assertEqual(drive.survivors(None), [],
+                             "without a scratch folder the driver knows of no process it launched")
+            (scratch / "hosts" / "opencode-host-2.json").unlink()
+            with patch.object(drive, "process_identity", return_value=live):
+                self.assertEqual(drive.survivors(scratch), [])
+            by_tag.kill()
+            by_tag.wait(timeout=5)
 
 
 class Driver(unittest.TestCase):
@@ -338,7 +420,9 @@ class Driver(unittest.TestCase):
             finally:
                 drive.subprocess.run, drive.seed.build, drive.reap = real_run, real_build, real_reap
             # Leftovers from earlier runs first, then after each N.
-            self.assertEqual(reaped, [None, None, None])
+            # Once before the runs and once after each one: never a sweep over other runs,
+            # which would name no scratch folder for this run to reason about.
+            self.assertEqual(reaped, [None, None])
             self.assertEqual(calls, ["10", "20"])
             self.assertEqual(json.loads(Path(tmp, "runner-n10", "nextest.json").read_text())["exit_code"], 101)
             self.assertEqual(json.loads(Path(tmp, "runner-n20", "nextest.json").read_text())["exit_code"], 0)

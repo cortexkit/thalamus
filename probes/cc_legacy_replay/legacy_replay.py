@@ -351,19 +351,24 @@ class Stack:
 
     def stop(self):
         if self.daemon is not None:
-            try:
-                os.killpg(self.daemon.pid, signal.SIGTERM)
-                self.daemon.wait(timeout=15)
-            except (ProcessLookupError, subprocess.TimeoutExpired):
+            # Only this run's own daemon child, through the handle that reserves its pid. Its
+            # process group is not signalled: the modules the daemon started were never
+            # created here, and none of them was recorded when it started.
+            if self.daemon.poll() is None:
                 try:
-                    os.killpg(self.daemon.pid, signal.SIGKILL)
-                    self.daemon.wait(timeout=5)
+                    self.daemon.terminate()
+                    self.daemon.wait(timeout=15)
                 except (ProcessLookupError, subprocess.TimeoutExpired):
-                    pass
-            self.stragglers = kill_stragglers(self.private)
+                    self.daemon.kill()
+                    try:
+                        self.daemon.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        log("%s: the private daemon survived SIGKILL" % self.label)
+            self.stragglers = find_stragglers(self.private)
             if self.stragglers:
-                log("%s: killed %d private process(es) left after the daemon stopped"
-                    % (self.label, self.stragglers))
+                log("%s: REPORTED %d private process(es) still running (not killed: their "
+                    "creation was never recorded); see the paths in the report"
+                    % (self.label, len(self.stragglers)))
             self.daemon_log.close()
         if self.upstream is not None:
             self.upstream.shutdown()
@@ -380,23 +385,31 @@ def check_port(what, port):
         raise RuntimeError("%s bound port %d, which belongs to the live stack" % (what, port))
 
 
-def kill_stragglers(private: Path):
-    """Modules the daemon spawned may sit in their own process groups. Anything still
-    running from this run's private bin directory is killed so no copy outlives the
-    run. Returns how many were found; a clean shutdown finds none."""
+def find_stragglers(private: Path):
+    """Processes whose command line mentions this run's private bin directory.
+
+    That is an observation, not ownership: a name in an argument is a string any program
+    may carry, the executable's real path is never read, and no start time is recorded. So
+    each match is reported with the evidence that could be gathered and left running; the
+    caller decides what to do. Returns an empty list for a clean shutdown, or None when the
+    lookup itself is unavailable.
+    """
     marker = str(private / "bin") + "/"
     try:
         found = subprocess.run(["pgrep", "-f", marker], capture_output=True, text=True).stdout.split()
     except OSError:
         log("pgrep unavailable; cannot check for leftover private processes")
         return None
-    pids = [int(pid) for pid in found if pid.isdigit() and int(pid) != os.getpid()]
-    for pid in pids:
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-    return len(pids)
+    evidence = []
+    for value in found:
+        if not value.isdigit():
+            continue
+        pid = int(value)
+        if pid <= 1 or pid == os.getpid():
+            continue
+        evidence.append({"pid": pid, "command_mentions": marker,
+                         "reason": "not signalled: no recorded creation identity and no executable check"})
+    return evidence
 
 
 # ---------------------------------------------------------------------------
@@ -448,7 +461,7 @@ def run_arm(args, captures, mc: Path, fixture, label):
                    "gateway_sha256": inputs["gateway"]["sha256"], "daemon_sha256": inputs["daemon"]["sha256"],
                    "context_limit_tokens": args.context_limit_tokens,
                    "exchange_join_mismatches": join_mismatches})
-    inputs["teardown_stragglers_killed"] = stack.stragglers
+    inputs["teardown_stragglers_reported"] = stack.stragglers
     report = rep.build_report(turns, final_status, stack.startup_status, rows, malformed, inputs)
     if join_mismatches:
         report["health"].append("decision_rows_not_joinable")

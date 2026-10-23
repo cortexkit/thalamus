@@ -15921,19 +15921,21 @@ build_timeout_s = 1800
 
 [[control]]
 id = "opencode-scaling-owner-watch-stops-orphaned-server"
-guards = "The scaling rig's OpenCode launcher stops the server and its process group once the test process that owns it has died, so a run killed at nextest's limit leaves no server running."
+guards = "The scaling rig's OpenCode launcher stops the server it started, by that server's own pid, once the test process that owns it has died, so a run killed at nextest's limit leaves no server running."
 file = "probes/opencode-scaling/owner-watch.sh"
-old = '''    kill -TERM "$child" 2>/dev/null
-    sleep 2
-    kill -KILL 0
-) &'''
-new = '''    : # NON-VACUITY BREAK: the owner's death stops nothing
-) &'''
+old = '''    while alive "$owner"; do
+        sleep 1
+    done
+    signal_child "$child" -TERM'''
+new = '''    while alive "$owner"; do
+        sleep 1
+    done
+    : # NON-VACUITY BREAK: the owner's death stops nothing'''
 test_file = "probes/opencode-scaling/test_rig.py"
 runner = "command"
 command = ["sh", "-c", "cd probes/opencode-scaling && exec python3 -m unittest \"$0\"", "{test}"]
 test_count_pattern = "Ran {count} test"
-expect_red = ["test_rig.OwnerWatch.test_the_server_group_dies_with_its_owner"]
+expect_red = ["test_rig.OwnerWatch.test_the_launcher_stops_its_server_when_its_owner_dies"]
 expect_message = "the launcher outlived its owner"
 
 # App transcript claims, page requests, activity-token handling, and session signals.

@@ -29,53 +29,90 @@ function writeLedger(entries) {
   fs.renameSync(temporary, ledgerPath);
   fs.chmodSync(ledgerPath, 0o600);
 }
+// One `ps` call gives the start time, the group and the command line of the same sample.
+// Three separate calls would describe three different moments and could mix up a process
+// that exited in between with whatever took its number.
 function identity(pid) {
-  const start = spawnSync("ps", ["-p", String(pid), "-o", "lstart="], { encoding: "utf8" });
-  const command = spawnSync("ps", ["-p", String(pid), "-o", "command="], { encoding: "utf8" });
-  const group = spawnSync("ps", ["-p", String(pid), "-o", "pgid="], { encoding: "utf8" });
-  if (start.status !== 0 || command.status !== 0 || group.status !== 0) return null;
-  const startTime = start.stdout.trim(), commandLine = command.stdout.trim(), pgid = Number(group.stdout.trim());
-  return startTime && commandLine && Number.isInteger(pgid) ? { start_time: startTime, command: commandLine, pgid } : null;
+  const wanted = Number(pid);
+  if (!Number.isInteger(wanted) || wanted <= 1) return null;
+  const row = spawnSync("ps", ["-p", String(wanted), "-o", "lstart=,pgid=,command="], { encoding: "utf8" });
+  if (row.status !== 0) return null;
+  const line = row.stdout.replace(/\s+$/, "");
+  if (!line.trim()) return null;
+  // lstart is fixed-width ("Wed Oct 23 10:15:04 2026"); the group and the command follow it.
+  const fields = /^(\w{3} \w{3} +\d+ \d\d:\d\d:\d\d \d{4})\s+(\d+)\s+(.*)$/.exec(line);
+  if (!fields) return null;
+  const pgid = Number(fields[2]);
+  if (!Number.isInteger(pgid) || pgid <= 1) return null;
+  return { start_time: fields[1].replace(/\s+/g, " "), command: fields[3], argv: splitCommand(fields[3]), pgid };
 }
-function commandPointsInto(commandLine, runtimeDir) {
-  const index = commandLine.indexOf(runtimeDir);
-  if (index < 0) return false;
-  const before = commandLine[index - 1] ?? " ", after = commandLine[index + runtimeDir.length] ?? " ";
-  return /[\s"'=]/.test(before) && /[\s"'\\/]/.test(after);
+function splitCommand(commandLine) {
+  return commandLine.trim().split(/\s+/);
+}
+// Where the process's code lives, not merely what its arguments mention. Only the
+// executable's own name and the directory it sits in count.
+function commandPointsInto(argv, runtimeDir) {
+  if (!argv || !argv.length) return false;
+  const resolved = path.resolve(runtimeDir);
+  const lexical = path.resolve(argv[0]);
+  const aliases = [lexical];
+  try { aliases.push(fs.realpathSync(lexical)); } catch {}
+  return aliases.some(alias => alias === resolved || alias.startsWith(resolved + path.sep));
 }
 function recordMatches(record) {
   const runtimeDir = path.resolve(record.runtime_dir ?? "");
   const relative = path.relative(runtime, runtimeDir);
-  if (!record.pid || !record.pgid || !record.start_time || !relative || relative === ".."
+  if (!record.pid || !record.start_time || !relative || relative === ".."
       || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return false;
+  // Group leadership is required: a host this probe started leads its own new session, so
+  // its group is its pid. A record naming any other group is refused.
+  if (Number(record.pgid) !== Number(record.pid)) return false;
+  // The live start time and the private executable must still match; the group is only
+  // reported, because a member of the group is not proof about its other members.
   const current = identity(record.pid);
-  return current && current.pgid === record.pgid && current.start_time === record.start_time
-    && commandPointsInto(current.command, runtimeDir);
+  return Boolean(current && current.start_time === record.start_time
+    && commandPointsInto(current.argv, runtimeDir));
 }
-function groupExists(pgid) {
-  try { process.kill(-pgid, 0); return true; }
+function processExists(pid) {
+  try { process.kill(pid, 0); return true; }
   catch (error) { if (error.code === "ESRCH") return false; if (error.code === "EPERM") return true; throw error; }
 }
-async function waitForGroupExit(pgid, milliseconds) {
+async function waitForProcessExit(pid, milliseconds) {
   const deadline = Date.now() + milliseconds;
   while (Date.now() < deadline) {
-    if (!groupExists(pgid)) return true;
+    if (!processExists(pid)) return true;
     await delay(50);
   }
-  return !groupExists(pgid);
+  return !processExists(pid);
 }
-async function terminateGroup(record) {
-  if (!recordMatches(record)) throw new Error("Refusing to signal an unverified private host process");
-  try { process.kill(-record.pgid, "SIGTERM"); } catch (error) { if (error.code !== "ESRCH") throw error; }
-  if (!await waitForGroupExit(record.pgid, 5000)) {
-    try { process.kill(-record.pgid, "SIGKILL"); } catch (error) { if (error.code !== "ESRCH") throw error; }
-    if (!await waitForGroupExit(record.pgid, 5000)) throw new Error(`Private host group ${record.pgid} survived SIGKILL`);
+// One process, signalled by its own pid, after the creation identity recorded when it
+// started has been re-read. Nothing here signals a process group: its other members were
+// started by the host, and none of them was recorded at launch. A child this driver still
+// holds is signalled through its handle, which reserves the pid until its exit is read.
+async function terminateProcess(record, child = null) {
+  const pid = Number(record.pid);
+  if (!Number.isInteger(pid) || pid <= 1) throw new Error("Refusing to signal a special process id");
+  if (child && child.exitCode === null && child.signalCode === null) {
+    child.kill("SIGTERM");
+  } else {
+    if (!recordMatches(record)) throw new Error("Refusing to signal an unverified private host process");
+    try { process.kill(pid, "SIGTERM"); } catch (error) { if (error.code !== "ESRCH") throw error; }
   }
+  if (await waitForProcessExit(pid, 5000)) return;
+  if (child && child.exitCode === null && child.signalCode === null) {
+    child.kill("SIGKILL");
+  } else {
+    // Escalation re-reads the identity first: a number that now belongs to something else
+    // is refused rather than killed.
+    if (!recordMatches(record)) throw new Error("Private host identity changed; refusing to escalate");
+    try { process.kill(pid, "SIGKILL"); } catch (error) { if (error.code !== "ESRCH") throw error; }
+  }
+  if (!await waitForProcessExit(pid, 5000)) throw new Error(`Private host process ${pid} survived SIGKILL`);
 }
 async function reapPreviousRun() {
   fs.mkdirSync(runtime, { recursive: true, mode: 0o700 });
   fs.chmodSync(runtime, 0o700);
-  for (const record of readLedger()) if (recordMatches(record)) await terminateGroup(record);
+  for (const record of readLedger()) if (recordMatches(record)) await terminateProcess(record);
   writeLedger([]);
 }
 async function reapOrphanedRun() {
@@ -88,7 +125,7 @@ async function reapOrphanedRun() {
     if (driver && driver.start_time === record.driver_start_time) {
       active.push(record);
     } else if (recordMatches(record)) {
-      await terminateGroup(record);
+      await terminateProcess(record);
     }
   }
   writeLedger(active);
@@ -181,17 +218,18 @@ if (command === "start") {
   if (!driverIdentity) throw new Error("Could not verify the question-surface driver identity");
   const child = spawn(binary, argv, { env, cwd: launch.cwd, stdio: ["ignore", log, log], detached: true });
   const identityAtStart = identity(child.pid);
-  if (!identityAtStart || identityAtStart.pgid !== child.pid || !commandPointsInto(identityAtStart.command, root)) {
-    try { process.kill(-child.pid, "SIGKILL"); } catch {}
+  if (!identityAtStart || identityAtStart.pgid !== child.pid || !commandPointsInto(identityAtStart.argv, root)) {
+    // The launch failed, but the child is still ours and unreaped: stop it by its own pid.
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
     throw new Error("Could not verify the private OpenCode process identity");
   }
   const record = { pid: child.pid, pgid: identityAtStart.pgid, start_time: identityAtStart.start_time, runtime_dir: root,
-    driver_pid: process.pid, driver_start_time: driverIdentity.start_time };
+    executable: identityAtStart.argv[0], driver_pid: process.pid, driver_start_time: driverIdentity.start_time };
   writeLedger([...readLedger(), record]);
   launch.pid = child.pid;
   json(path.join(root, "launch.json"), launch);
   const stopOnSignal = signum => {
-    void terminateGroup(record).catch(error => console.error("Private host cleanup failed:", error))
+    void terminateProcess(record).catch(error => console.error("Private host cleanup failed:", error))
       .finally(() => process.exit(128 + signum));
   };
   const onTerm = () => stopOnSignal(15), onInterrupt = () => stopOnSignal(2);
@@ -219,7 +257,7 @@ if (command === "start") {
   } catch (error) {
     process.off("SIGTERM", onTerm); process.off("SIGINT", onInterrupt);
     try {
-      if (recordMatches(record)) await terminateGroup(record);
+      if (recordMatches(record)) await terminateProcess(record);
       else if (child.exitCode === null && child.signalCode === null) throw new Error("Private host identity changed during startup");
     } finally { removeRecord(child.pid); }
     throw error;
@@ -229,13 +267,14 @@ if (command === "start") {
   if (new URL(launch.base).port === "9999") throw new Error("Refusing to attach to operator port 9999");
   const child = spawn(launch.binary, ["attach", launch.base, "--dir", launch.cwd, "--session", launch.sessionID],
     { env: launch.env, cwd: launch.cwd, stdio: "inherit", detached: true });
+  // The attach process is this driver's own child; it is stopped through its handle, which
+  // reserves the pid until its exit is read. Its group is not signalled.
   const stopAttach = signum => {
-    const pgid = child.pid;
-    try { process.kill(-pgid, "SIGTERM"); } catch {}
-    void waitForGroupExit(pgid, 5000).then(async stopped => {
-      if (!stopped) {
-        try { process.kill(-pgid, "SIGKILL"); } catch {}
-        await waitForGroupExit(pgid, 5000);
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+    void waitForProcessExit(child.pid, 5000).then(async stopped => {
+      if (!stopped && child.exitCode === null && child.signalCode === null) {
+        child.kill("SIGKILL");
+        await waitForProcessExit(child.pid, 5000);
       }
     }).finally(() => process.exit(128 + signum));
   };
@@ -263,7 +302,7 @@ if (command === "start") {
   } else if (action === "stop") {
     const record = readLedger().find(entry => entry.pid === launch.pid);
     if (!record) throw new Error("No recorded private host matches this launch");
-    await terminateGroup(record);
+    await terminateProcess(record);
     removeRecord(record.pid);
     result = { stopped: record.pid };
   }

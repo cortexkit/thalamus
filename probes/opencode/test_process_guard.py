@@ -1,4 +1,5 @@
 """Regression tests for private process-group cleanup and stale PID validation."""
+import io
 import json
 import os
 from pathlib import Path
@@ -9,8 +10,10 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import process_guard  # noqa: E402
 from process_guard import ProcessGroupManager, ensure_private_port, process_identity  # noqa: E402
 
 
@@ -27,6 +30,23 @@ def group_is_gone(pgid):
         return False
     except ProcessLookupError:
         return True
+
+
+def process_ids_in_group(pgid):
+    """The live processes in a group, by pid, so a test can watch them without signalling.
+
+    Signal 0 on a group observes without delivering anything (see group_is_gone); this is
+    the same observation limited to the group a fixture created."""
+    if group_is_gone(pgid):
+        return []
+    found = []
+    for pid in process_guard._process_ids():
+        try:
+            if os.getpgid(pid) == pgid and pid != os.getpid():
+                found.append(pid)
+        except (ProcessLookupError, PermissionError):
+            continue
+    return sorted(found)
 
 
 class ProcessGuardTests(unittest.TestCase):
@@ -99,16 +119,25 @@ class ProcessGuardTests(unittest.TestCase):
     def test_sigint_driver_stops_host_group(self):
         self.assert_driver_signal_stops_host_group(signal.SIGINT)
 
-    def plant_process(self, private_dir, runtime_dir, command_runtime=None):
+    def plant_process(self, private_dir, runtime_dir, command_runtime=None, executable=None):
+        """A process the reaper may adopt: started under a private executable name.
+
+        Only the executable's own path counts as proof that a run created a process, so a
+        planted process has to look like a private launcher: argv[0] is a path inside the
+        runtime directory and the interpreter it names is started through `executable`."""
         runtime_dir.mkdir(parents=True, exist_ok=True)
-        argv = child_command(command_runtime or runtime_dir)
-        child = subprocess.Popen(argv, start_new_session=True,
+        launcher = runtime_dir / (Path(executable or sys.executable).name)
+        if not launcher.exists():
+            launcher.symlink_to(executable or sys.executable)
+        argv = [str(launcher), "-c", CHILD, str(command_runtime or runtime_dir)]
+        child = subprocess.Popen(argv, executable=executable, start_new_session=True,
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         identity = process_identity(child.pid)
         self.assertIsNotNone(identity)
         assert identity is not None
         return child, {"pid": child.pid, "pgid": identity["pgid"], "start_time": identity["start_time"],
-                       "runtime_dir": str(runtime_dir)}
+                       "runtime_dir": str(runtime_dir), "origin": "external",
+                       "executable": identity["argv"][0]}
 
     def run_reaper(self, private_dir, records):
         ledger = private_dir / "host-process-ledger.json"
@@ -142,18 +171,40 @@ class ProcessGuardTests(unittest.TestCase):
             self.assertTrue(group_is_gone(record["pgid"]))
             manager.close()
 
-    def test_host_exit_stops_remaining_private_group_members(self):
+    def test_host_exit_reports_unproved_group_members_instead_of_killing_them(self):
+        # A host's child is found by a process-table scan. That proves nothing about the
+        # group it sits in, so the manager reports what it cannot prove and signals nothing.
         with tempfile.TemporaryDirectory(prefix="process-guard-descendant-") as folder:
             manager = ProcessGroupManager("descendant-test", private_dir=Path(folder) / "private")
             runtime = manager.new_runtime_dir()
-            launch_descendant = "import subprocess, sys, time; subprocess.Popen([sys.executable, '-c', %r, sys.argv[1]]); time.sleep(.1)" % CHILD
-            host = manager.start([sys.executable, "-c", launch_descendant, str(runtime)], runtime_dir=runtime,
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            launcher = runtime / "private-sleeper"
+            launcher.symlink_to(sys.executable)
+            launch_descendant = ("import subprocess, sys, time; subprocess.Popen([sys.argv[2], '300'], executable=sys.executable, "
+                                 "start_new_session=True); time.sleep(1.5)")
+            host = manager.start([sys.executable, "-c", launch_descendant, str(runtime), str(launcher)],
+                                 runtime_dir=runtime, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             pgid = host.pid
-            self.assertEqual(host.wait(timeout=2), 0)
-            manager.stop(host)
-            self.assertTrue(group_is_gone(pgid), "private child survived its leader")
-            manager.close()
+            try:
+                self.assertEqual(host.wait(timeout=5), 0)
+                with patch.object(process_guard, "_group_exists", return_value=True), \
+                     patch.object(process_guard, "_group_has_runtime_member", return_value=True), \
+                     patch.object(process_guard, "_terminate_record") as terminate, \
+                     patch.object(process_guard, "_signal_process") as signal_process, \
+                     patch.object(process_guard.os, "kill", wraps=os.kill) as kill, \
+                     patch.object(process_guard.os, "killpg", wraps=os.killpg) as killpg:
+                    manager.stop(host)
+                terminate.assert_not_called()
+                signal_process.assert_not_called()
+                kill.assert_not_called()
+                killpg.assert_not_called()
+                self.assertEqual([row["pid"] for row in manager.unproven], [pgid])
+            finally:
+                for pid in process_ids_in_group(pgid):
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                manager.close()
 
     def test_startup_reaper_resolves_runtime_symlink_and_spares_wrong_start_time(self):
         with tempfile.TemporaryDirectory(prefix="process-guard-reaper-") as folder:
@@ -188,9 +239,11 @@ class ProcessGuardTests(unittest.TestCase):
             manager.close()
             runtime = private_dir / "recorded-run"
             other_runtime = private_dir / "different-run"
-            child, record = self.plant_process(private_dir, runtime, other_runtime)
+            # The record names a runtime the process's own executable does not come from.
+            child, record = self.plant_process(private_dir, runtime)
+            record["runtime_dir"] = str(other_runtime)
             reaper = self.run_reaper(private_dir, record)
-            self.assertIsNone(child.poll(), "a PID whose command omits the runtime must not be signaled")
+            self.assertIsNone(child.poll(), "a PID whose executable is outside the recorded runtime must not be signaled")
             self.stop_planted_child(child)
             reaper.close()
 

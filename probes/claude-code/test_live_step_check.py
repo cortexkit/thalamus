@@ -336,14 +336,20 @@ class LiveStepCheck(unittest.TestCase):
             (root / '000-fwd-refusal.json').write_text('{"upstream_status":400}')
             child = Mock(pid=1234)
             child.wait.side_effect = [subprocess.TimeoutExpired('claude', 0.2), 0]
-            with patch('live_step_check.os.killpg') as kill:
+            with patch('live_step_check.os.killpg') as group, patch('live_step_check.os.kill') as kill:
                 self.assertEqual(check.wait_for_claude(child, root), 0)
+                group.assert_not_called()
                 kill.assert_not_called()
+                child.terminate.assert_not_called()
             (root / '000-resp-meta.json').write_text('{"status":400}')
             child.wait.side_effect = [subprocess.TimeoutExpired('claude', 0.2), -15]
-            with patch('live_step_check.os.killpg') as kill:
+            child.poll.return_value = None
+            with patch('live_step_check.os.killpg') as group, patch('live_step_check.os.kill') as kill:
                 self.assertEqual(check.wait_for_claude(child, root), -15)
-                kill.assert_called_once_with(1234, check.signal.SIGTERM)
+                # The CLI is stopped through the handle this probe holds; its group is left alone.
+                child.terminate.assert_called_once_with()
+                group.assert_not_called()
+                kill.assert_not_called()
 
 
 class DropCheck(unittest.TestCase):

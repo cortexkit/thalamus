@@ -265,7 +265,11 @@ def wait_for_claude(child, captures):
                 except (ValueError, KeyError):
                     pass
             if refused:
-                os.killpg(child.pid, signal.SIGTERM)
+                # This probe started `child` itself and still holds it, so the pid is reserved
+                # while it runs. Its group is not signalled: the CLI's own tool children were
+                # never created here.
+                if child.poll() is None:
+                    child.terminate()
                 return child.wait(timeout=10)
             if time.monotonic() >= deadline:
                 raise RuntimeError('claude_timeout')

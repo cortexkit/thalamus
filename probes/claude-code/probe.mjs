@@ -998,12 +998,29 @@ function alive(pid) {
     return false
   }
 }
+// The tool child this phase measures is FOUND, never owned: it comes from a process-table
+// scan by exact command text, which any of the operator's own `sleep <seconds>` commands
+// satisfies too. Each row records when it was seen, so a later observation can say whether
+// it is looking at the same process or at a number that was recycled. Nothing is ever
+// signalled from this list; survivors are reported.
+function toolRows(seconds) {
+  const now = Date.now()
+  return psTable()
+    .filter((p) => p.command === `sleep ${seconds}`)
+    .map((p) => ({ pid: p.pid, pgid: p.pgid, ppid: p.ppid, seen_at: now }))
+}
 async function startToolSleep(s, seconds) {
   const t = Date.now()
   s.push(userMessage(`PR_SLEEP MARK_BASH<<sleep ${seconds}; echo DONE>>`))
   await until(() => s.frames.some((f) => f.at >= t && f.m.type === 'assistant' && f.m.message.content.some((b) => b.name === 'Bash')), 20000)
-  const row = await until(() => psTable().find((p) => p.command === `sleep ${seconds}`), 5000, 100)
-  return row ?? null
+  return await until(() => toolRows(seconds)[0], 5000, 100) ?? null
+}
+// A child this phase spawned is signalled through its own ChildProcess handle while that
+// handle still holds it; a spawned child whose exit was already reported is not signalled
+// again, because its pid is no longer reserved and may belong to another process by then.
+function signalSpawned(spawned, signal) {
+  if (!spawned?.child || spawned.exit !== undefined) return false
+  try { spawned.child.kill(signal); return true } catch { return false }
 }
 
 PHASES.process = async function (ctx) {
@@ -1020,7 +1037,7 @@ PHASES.process = async function (ctx) {
   for (let p = sleepA; p && chain.length < 6; p = table.find((x) => x.pid === p.ppid)) chain.push({ pid: p.pid, pgid: p.pgid, command: p.command.slice(0, 60) })
   line('PROC_TREE', { claude: claudeRow && { pid: claudeRow.pid, pgid: claudeRow.pgid, ppid: claudeRow.ppid, is_probe_child: claudeRow.ppid === process.pid }, tool_chain: chain })
   check('TOOL_CHILD_IN_OWN_PROCESS_GROUP', sleepA !== null && sleepA.pgid !== claudeRow?.pgid, { sleep_pgid: sleepA?.pgid, claude_pgid: claudeRow?.pgid })
-  if (sleepA) leftovers.push(sleepA.pid)
+  if (sleepA) leftovers.push(sleepA)
   const c0 = Date.now()
   await a.close()
   const exitA = a.spawned.exit
@@ -1039,9 +1056,9 @@ PHASES.process = async function (ctx) {
 
   // SIGKILL the Claude Code child while a tool runs.
   const sleepB = await startToolSleep(r, 42)
-  if (sleepB) leftovers.push(sleepB.pid)
+  if (sleepB) leftovers.push(sleepB)
   const k0 = Date.now()
-  process.kill(r.spawned.pid, 'SIGKILL')
+  signalSpawned(r.spawned, 'SIGKILL')
   await until(() => r.done, 8000)
   await sleep(500)
   line('PROC_CHILD_KILLED', { iterator_done_ms: r.doneAt ? r.doneAt - k0 : null, iterator_error: r.error?.slice(0, 200) ?? null, results_after_kill: r.frames.filter((f) => f.at >= k0 && f.m.type === 'result').length, sleep_alive: sleepB ? alive(sleepB.pid) : null })
@@ -1060,14 +1077,17 @@ PHASES.process = async function (ctx) {
     runner.stdout.on('data', (d) => (runnerOut += d))
     const ready = await until(() => /RUNNER_READY (\d+)/.exec(runnerOut), 30000)
     const runnerClaude = ready ? Number(ready[1]) : null
-    const sleepC = tool ? psTable().find((p) => p.command === 'sleep 43') ?? null : null
-    if (sleepC) leftovers.push(sleepC.pid)
+    const sleepC = tool ? toolRows(43)[0] ?? null : null
+    if (sleepC) leftovers.push(sleepC)
     const o0 = Date.now()
-    runner.kill('SIGKILL')
+    if (runner.exitCode === null && runner.signalCode === null) runner.kill('SIGKILL')
     const goneAt = await until(() => runnerClaude !== null && !alive(runnerClaude) && Date.now(), tool ? 55000 : 10000, 100)
     const out = { tool, claude_pid: runnerClaude, claude_exit_ms: goneAt ? goneAt - o0 : null, sleep_alive_at_exit_or_timeout: sleepC ? alive(sleepC.pid) : null, model_requests_after_owner_death: mainRequests(provider).filter((x) => x.at >= o0).length }
     line(`PROC_OWNER_KILLED_${tool ? 'BUSY' : 'IDLE'}`, out)
-    if (runnerClaude && alive(runnerClaude)) process.kill(runnerClaude, 'SIGKILL')
+    // The Claude Code process this runner started is reported by the runner itself; a
+    // number parsed from its output carries no reservation once the runner has exited, so
+    // it is observed here and never signalled.
+    if (runnerClaude && alive(runnerClaude)) out.claude_survived_owner_death = true
     return out
   }
   const idleOwner = await ownerDeath(false)
@@ -1085,9 +1105,10 @@ PHASES.process = async function (ctx) {
   line('PROC_RESUME_UNKNOWN', { done: g.done, error: g.error?.slice(0, 200) ?? null, results: g.results().map((m) => `${m.subtype}:${(m.result ?? m.errors?.join(';') ?? '').slice(0, 80)}`), stderr: (g.spawned.stderr ?? '').slice(0, 200), requests: mainRequests(provider).filter((x) => x.at >= t).length })
   await g.close()
 
-  // Kill only the exact tool children this phase observed.
-  for (const pid of leftovers) if (alive(pid)) process.kill(pid, 'SIGKILL')
-  line('PROC_LEFTOVERS_KILLED', leftovers)
+  // Report the tool children still running. They were selected by command text, so this
+  // phase cannot prove it created them, and it does not signal them.
+  const survivors = leftovers.filter((row) => alive(row.pid))
+  line('PROC_LEFTOVERS_NOT_KILLED', { observed: leftovers, survivors })
 }
 
 async function runnerMain() {

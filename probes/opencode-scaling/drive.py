@@ -96,18 +96,26 @@ def http(url: str, method: str = "GET", body=None, auth: str | None = None, time
 
 
 def stop(process: subprocess.Popen | None) -> None:
-    """Stop a child started in its own process group, and everything it started."""
+    """Stop one child this driver started, through the handle that reserves its pid.
+
+    The process group is not signalled: its other members were started by the child, and
+    none of them was recorded when it started. A child that outlives a SIGKILL is reported
+    instead of being signalled again after its pid has been released by the reap.
+    """
     if process is None or process.poll() is not None:
         return
+    process.terminate()
     try:
-        os.killpg(process.pid, signal.SIGTERM)
         process.wait(timeout=15)
-    except (ProcessLookupError, subprocess.TimeoutExpired):
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    process.kill()
+    try:
         process.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        print(f"child {process.pid} survived SIGKILL; reporting it, not signalling its group",
+              file=sys.stderr)
 
 
 def profile_of(args, n: int) -> seed.Profile:
@@ -256,65 +264,96 @@ def runner_env(args, binary: Path, n: int) -> dict:
     return env
 
 
-# Every scaling test run keeps its private host under a scratch folder with this in its
-# name (crates/thalamus-harness-module/tests/support/scratch.rs names it), and starts the
-# host through owner-watch.sh with that folder on the command line.
-SCRATCH_MARK = "harness-real-opencode1-scaling-"
+def readable_identities(scratch_root: Path | None) -> dict[int, dict]:
+    """Processes in this run's host records whose creation identity can still be read.
+
+    A host record names a pid, a process group and a start time the module wrote when it
+    launched the host. Only a record whose live process still matches its own recorded
+    start time and leads the recorded group counts as proof; a record that cannot be read
+    is dropped. Without a scratch folder nothing is read at all: a scan of the table would
+    find other runs' hosts, and none of those was created by this driver.
+    """
+    if scratch_root is None:
+        return {}
+    proven = {}
+    for record in (scratch_root / "hosts").glob("*.json"):
+        try:
+            data = json.loads(record.read_text())
+            pid = int(data["process"]["pid"])
+            group = int(data["process"]["group"])
+            start = data["process"]["start_time"]
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if pid <= 1 or group != pid:
+            continue
+        identity = process_identity(pid)
+        if identity and identity["start_time"] == start and identity["pgid"] == pid:
+            proven[pid] = {"pid": pid, "pgid": group, "start_time": start,
+                           "command": str(data["process"].get("command") or "")[:300]}
+    return proven
 
 
-def process_table() -> list[tuple[int, int, str]]:
-    """(pid, process group, command line) of every process this user can see."""
-    out = subprocess.run(["ps", "-e", "-o", "pid=,pgid=,args="], capture_output=True, text=True,
-                         check=True).stdout
-    table = []
-    for line in out.splitlines():
-        fields = line.split(None, 2)
-        if len(fields) >= 2 and fields[0].isdigit() and fields[1].isdigit():
-            table.append((int(fields[0]), int(fields[1]), fields[2] if len(fields) == 3 else ""))
-    return table
+def process_identity(pid: int) -> dict | None:
+    """Start time and process group of `pid`, or None when it cannot be read.
+
+    `ps` reports both in one row, so the start time and the group belong to the same
+    observation rather than to two samples taken at different moments.
+    """
+    result = subprocess.run(["ps", "-p", str(pid), "-o", "lstart=,pgid="], capture_output=True, text=True)
+    if result.returncode != 0:
+        return None
+    line = result.stdout.strip()
+    if not line:
+        return None
+    start, _, group = line.rpartition(" ")
+    if not start or not group.isdigit():
+        return None
+    return {"start_time": " ".join(start.split()), "pgid": int(group)}
 
 
 def survivors(scratch_root: Path | None) -> list[dict]:
-    """Processes of the rig's private OpenCode servers that are still running.
+    """Processes this run launched that are still running, proven by a readable host record.
 
-    A server is found two ways: by the process group its host record names
-    (`<scratch>/hosts/*.json`, which the module writes before OpenCode serves), and by the
-    group of any owner-watch.sh launcher whose command line names the scratch folder. With
-    no scratch folder, any launcher from any scaling run counts."""
-    groups = set()
-    if scratch_root is not None:
-        for record in (scratch_root / "hosts").glob("*.json"):
-            try:
-                groups.add(int(json.loads(record.read_text())["process"]["group"]))
-            except (OSError, ValueError, KeyError, TypeError):
-                pass
-    mark = str(scratch_root) if scratch_root is not None else SCRATCH_MARK
-    table = process_table()
-    for _, pgid, command in table:
-        if "owner-watch.sh" in command and mark in command:
-            groups.add(pgid)
-    groups.discard(os.getpgrp())
-    return [{"pid": pid, "pgid": pgid, "command": command[:300]}
-            for pid, pgid, command in table if pgid in groups]
+    Every returned process matches a start time the module recorded when it launched that
+    host, so the driver knows it created it. Nothing is found by a name in a command line:
+    an argument is a string any program may carry, and other scaling runs' processes are
+    not this run's to stop.
+    """
+    return [dict(row, reason="recorded at launch, identity re-read now")
+            for row in readable_identities(scratch_root).values()]
 
 
 def reap(scratch_root: Path | None, wait_s: float = 15) -> list[dict]:
-    """Wait for the rig's servers to stop on their own, then kill any still running.
+    """Wait for this run's hosts to stop on their own, then signal the ones still proven.
 
     owner-watch.sh stops its server within about three seconds of its owner's death, so
-    anything left after `wait_s` outlived the run; it is killed and returned."""
+    anything left after `wait_s` outlived the run. Each survivor is signalled by its own
+    pid after its recorded start time was re-read, and never by process group. Whatever
+    cannot be proven is returned unsignalled so the run can report it.
+    """
     deadline = time.monotonic() + wait_s
     while True:
         left = survivors(scratch_root)
         if not left or time.monotonic() > deadline:
             break
         time.sleep(0.5)
-    for pgid in sorted({p["pgid"] for p in left}):
+    stopped = []
+    for row in left:
+        identity = process_identity(row["pid"])
+        if not identity or identity["start_time"] != row["start_time"]:
+            row["reason"] = "start time changed before the signal; left alone"
+            stopped.append(row)
+            continue
         try:
-            os.killpg(pgid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
+            os.kill(row["pid"], signal.SIGKILL)
+        except ProcessLookupError:
             pass
-    return left
+        stopped.append(row)
+    unproven = survivors(scratch_root) if scratch_root is not None else []
+    if unproven:
+        print(f"{len(unproven)} scaling processes could not be proven this run's; reporting them",
+              file=sys.stderr)
+    return stopped + [dict(row, reason="identity could not be proven; not signalled") for row in unproven]
 
 
 def run_runner(args, binary: Path, ns: list[int]) -> None:
@@ -326,10 +365,8 @@ def run_runner(args, binary: Path, ns: list[int]) -> None:
     nextest.json` and the next N still runs."""
     for n in ns:
         seed.build(binary, args.root, profile_of(args, n))
-    # A server left by an earlier killed run would share this machine with the new ones.
-    earlier = reap(None, wait_s=0)
-    if earlier:
-        print(f"killed {len(earlier)} processes left by an earlier scaling run", flush=True)
+    # A server left by an earlier killed run is not this run's to stop: the driver records
+    # what it launched, and nothing here searches the process table for other runs.
     for n in ns:
         print(f"runner run, N={n}", flush=True)
         folder = args.out / f"runner-n{n}"
@@ -341,15 +378,16 @@ def run_runner(args, binary: Path, ns: list[int]) -> None:
         meta = report.read_json(folder / "meta.json") or {}
         scratch = Path(meta["scratch_root"]) if meta.get("scratch_root") else None
         left = reap(scratch)
-        if scratch is not None and not left and scratch.is_dir():
+        if scratch is not None and not survivors(scratch) and scratch.is_dir():
             shutil.rmtree(scratch, ignore_errors=True)
         (folder / "nextest.json").write_text(json.dumps({
             "exit_code": result.returncode, "seconds": round(time.monotonic() - started, 1),
             "release": args.release, "scratch_root": str(scratch) if scratch else None,
             "survivors": left}, indent=2))
+        signalled = [row for row in left if "reason" not in row]
         if left:
-            print(f"runner run N={n}: {len(left)} processes of its OpenCode server outlived it "
-                  "and were killed", flush=True)
+            print(f"runner run N={n}: {len(left)} processes outlived it, "
+                  f"{len(signalled)} signalled after re-reading their recorded start time", flush=True)
         if result.returncode != 0:
             print(f"runner run N={n} failed (exit {result.returncode}); continuing", flush=True)
 

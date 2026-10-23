@@ -133,8 +133,13 @@ def process_identity(pid):
 
 
 def _group_exists(pgid):
+    """Observation only (signal 0, which delivers nothing). Existence is not authority."""
     try:
-        os.killpg(int(pgid), 0)
+        pgid = _positive_pid(pgid)
+    except (TypeError, ValueError):
+        return False
+    try:
+        os.killpg(pgid, 0)
         return True
     except ProcessLookupError:
         return False
@@ -192,65 +197,234 @@ def _process_ids():
     return [int(value) for value in result.stdout.split() if value.isdigit()]
 
 
+# A real process id is positive and is not the kernel's init. A zero target means this
+# process's own group and a negative one means another group, so neither may ever be
+# addressed as a recorded identity: checking here means no caller can accidentally name
+# the whole machine or its own group.
+def _positive_pid(value):
+    pid = int(value)
+    if pid <= 1:
+        raise ValueError("refusing process identity %d: only a real recorded process may be signalled" % pid)
+    return pid
+
+
+# Where a process's code lives, not merely what its arguments mention. An argument names
+# something the program was told about and any other program can carry the same one
+# (`--log=/private/run/out`), so ownership is decided on the executable name alone: the
+# name the process was started with, and where a symlink by that name really points.
+def _executable_paths(identity, pid=None):
+    """The executable this process was started with, plus the kernel's image for it.
+
+    An executable inside the private directory is proof that this run produced the process.
+    Only the executable counts: a path argument names something the program was told about,
+    and any other program can be handed the same argument.
+    """
+    names = [os.fspath(argument) for argument in identity.get("argv") or ()][:1]
+    if pid is not None:
+        running = _executable_path(pid)
+        if running:
+            names.insert(0, running)
+    return names
+
+
+def _named_inside(name, directory):
+    """The named path, and where it really points, both inside `directory`?"""
+    try:
+        candidate = Path(name)
+        lexical = Path(os.path.abspath(os.fspath(candidate)))
+        resolved = candidate.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return False
+    for alias in (lexical, resolved):
+        if alias == directory or directory in alias.parents:
+            return True
+    return False
+
+
+def _executable_inside(identity, directory, pid=None):
+    """True only when this process's own code sits inside `directory`.
+
+    This is proof that a process belongs to a private run when the manager did not spawn
+    it (an adopted process, or one read back from a ledger). Anything unreadable counts as
+    not inside: unknown is never ownership. A path argument never counts, only the image
+    the kernel runs and the name the process was started with.
+    """
+    try:
+        directory = Path(directory).resolve()
+    except (OSError, RuntimeError):
+        return False
+    names = _executable_paths(identity, pid)
+    if not names:
+        return False
+    return any(_named_inside(name, directory) for name in names)
+
+
+def _executable_path(pid):
+    """The image the kernel is running for `pid`, or None when it cannot be read.
+
+    Unknown is a refusal: a process this user may not inspect is not claimed by this run.
+    """
+    try:
+        return os.readlink("/proc/%d/exe" % int(pid))
+    except (OSError, ValueError):
+        pass
+    if platform.system() != "Darwin":
+        return None
+    try:
+        library = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+        query = library.proc_pidpath
+        query.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+        query.restype = ctypes.c_int
+        buffer = ctypes.create_string_buffer(4096)
+        if query(int(pid), buffer, len(buffer)) <= 0:
+            return None
+        return buffer.value.decode("utf-8", "replace") or None
+    except (OSError, ValueError):
+        return None
+
+
 def _group_has_runtime_member(pgid, runtime_dir):
+    """Report fetch-only: is any process in this group running code from this run?
+
+    The answer from a process-table scan is never authority to signal that group, because
+    a group holds members whose own creation the manager cannot prove."""
+    try:
+        pgid = _positive_pid(pgid)
+    except (TypeError, ValueError):
+        return False
     runtime_dir = Path(runtime_dir).resolve()
     for pid in _process_ids():
         try:
-            if os.getpgid(pid) != int(pgid):
+            if os.getpgid(pid) != pgid:
                 continue
         except (ProcessLookupError, PermissionError):
             continue
         identity = process_identity(pid)
-        if identity and identity["pgid"] == int(pgid) and _command_points_into(identity["argv"], runtime_dir):
+        if identity and identity["pgid"] == pgid and _executable_inside(identity, runtime_dir, pid):
             return True
     return False
 
 
 def _record_matches(record, private_dir):
+    """True when the live process is still exactly the one this record was made from.
+
+    A record may be kept because this manager spawned the process, or because the manager
+    adopted a process whose own code runs from inside this run's private directory. Either
+    way the pid, its start time, its group leadership and (for an adopted process) its
+    executable must still match. Anything unreadable is a refusal, never ownership."""
     try:
-        pid = int(record["pid"])
-        pgid = int(record["pgid"])
+        pid = _positive_pid(record["pid"])
+        start_time = record["start_time"]
+        origin = record["origin"]
         runtime_dir = Path(record["runtime_dir"]).resolve()
         private_dir = Path(private_dir).resolve()
+        if not isinstance(start_time, str) or not start_time or origin not in ("spawned", "external"):
+            return False
         if private_dir != runtime_dir and private_dir not in runtime_dir.parents:
             return False
-    except (KeyError, TypeError, ValueError, OSError):
+        # The group-leader requirement. A spawned host leads its own new session and an
+        # adopted process is required to as well, so the recorded group is the pid itself.
+        # A record naming any other group is refused rather than treated as close enough.
+        if _positive_pid(record["pgid"]) != pid:
+            return False
+    except (KeyError, TypeError, ValueError, OSError, RuntimeError):
         return False
     current = process_identity(pid)
-    return bool(current and current["pid"] == pid and current["pgid"] == pgid
-                and current["start_time"] == record.get("start_time")
-                and _command_points_into(current["argv"], runtime_dir))
+    if not current or current["start_time"] != start_time or current["pgid"] != pid:
+        return False
+    if origin == "external":
+        # An adopted process is proven by its own executable, read now and compared with
+        # the executable recorded when it was adopted; a different name is a different
+        # process, whatever its pid says.
+        executable = record.get("executable")
+        return bool(isinstance(executable, str) and executable
+                    and _executable_inside({"argv": [executable]}, runtime_dir, pid))
+    return True
 
 
-def _signal_group(pgid, sig):
+def _record_start(record):
+    """The record's own start time, or None when it cannot be read at all."""
     try:
-        os.killpg(int(pgid), sig)
+        return str(record["start_time"])
+    except (KeyError, TypeError):
+        return None
+
+
+def _signal_process(pid, sig, record=None, process=None):
+    """Send one signal to one proved process id.
+
+    A child object that this manager spawned and has not reaped reserves its pid, which
+    is why it can be signalled while it runs. A record from a ledger has no such
+    reservation, so its start time must be re-read immediately before the send; a
+    mismatch, or an unreadable identity, refuses instead of signalling. Only positive
+    process ids are addressed: groups are never signalled.
+    """
+    pid = _positive_pid(pid)
+    if process is not None:
+        try:
+            if process.poll() is not None:
+                return False
+            if process.pid != pid:
+                raise RuntimeError("process object does not belong to pid %d" % pid)
+            os.kill(pid, sig)
+            return True
+        except ProcessLookupError:
+            return False
+    if record is None:
+        raise RuntimeError("refusing to signal pid %d without a recorded creation identity" % pid)
+    current = process_identity(pid)
+    if not current or current["start_time"] != _record_start(record):
+        # No identity, or a different one: the pid is not this record's process any more.
+        return False
+    try:
+        os.kill(pid, sig)
     except ProcessLookupError:
-        pass
+        return False
+    return True
+
+
+def _wait_process_gone(pid, timeout):
+    """Poll for absence. Absence is not authority for anything; it only ends a wait."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if process_identity(pid) is None:
+            return True
+        time.sleep(0.05)
+    return process_identity(pid) is None
 
 
 def _terminate_record(record, process=None):
-    """Stop a previously verified process group and reap its direct child if owned."""
-    pgid = int(record["pgid"])
-    _signal_group(pgid, signal.SIGTERM)
+    """Stop one proved process: TERM, then KILL only if the same process is still there.
+
+    Nothing here addresses a process group, and a child whose pid this manager no longer
+    holds (already reaped) is never escalated by number alone.
+    """
+    pid = _positive_pid(record["pid"])
+    _signal_process(pid, signal.SIGTERM, record, process)
     term_deadline = time.monotonic() + TERM_TIMEOUT
     if process is not None:
         try:
             process.wait(timeout=TERM_TIMEOUT)
+            return
         except subprocess.TimeoutExpired:
             pass
-    if not _wait_group_gone(pgid, max(0.0, term_deadline - time.monotonic())):
-        _signal_group(pgid, signal.SIGKILL)
+    if _wait_process_gone(pid, max(0.0, term_deadline - time.monotonic())):
         if process is not None:
-            try:
-                process.wait(timeout=KILL_TIMEOUT)
-            except subprocess.TimeoutExpired:
-                _signal_group(pgid, signal.SIGKILL)
-                process.wait()
-        if not _wait_group_gone(pgid, KILL_TIMEOUT):
-            raise RuntimeError("private host process group %d survived SIGKILL" % pgid)
-    elif process is not None:
-        process.wait()
+            process.wait()
+        return
+    # Escalation re-reads the creation identity first: a pid that now belongs to another
+    # process is refused rather than killed.
+    if not _signal_process(pid, signal.SIGKILL, record, process):
+        if process is not None:
+            process.wait()
+        return
+    if process is not None:
+        try:
+            process.wait(timeout=KILL_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            process.wait()
+    elif not _wait_process_gone(pid, KILL_TIMEOUT):
+        raise RuntimeError("private host process %d survived SIGKILL" % pid)
 
 
 def _write_ledger(path, records):
@@ -312,6 +486,7 @@ class ProcessGroupManager:
                 self.processes = {}
                 self.external_processes = {}
                 self.stopped = set()
+                self.unproven = []
                 self.launching = 0
                 self.closed = True
                 return
@@ -319,6 +494,7 @@ class ProcessGroupManager:
         self.processes = {}
         self.external_processes = {}
         self.stopped = set()
+        self.unproven = []
         self.launching = 0
         self.closed = False
         try:
@@ -342,11 +518,26 @@ class ProcessGroupManager:
             return []
 
     def _reap_stale(self):
-        for record in self._read_ledger():
+        records = self._read_ledger()
+        kept = []
+        for record in records:
             if _record_matches(record, self.private_dir):
                 _terminate_record(record)
-            # Mismatched records are discarded without signaling: a PID alone is never identity.
+            else:
+                # Mismatched records are never signalled: a pid alone is not identity. What
+                # cannot be proven is reported next to the ledger instead of vanishing.
+                kept.append({"pid": record.get("pid") if isinstance(record, dict) else None,
+                             "reason": "creation identity could not be proven at this start"})
+        self._write_refused(kept)
         _write_ledger(self.ledger_path, [])
+
+    def _write_refused(self, refused):
+        path = self.private_dir / "host-process-refused.json"
+        try:
+            path.write_text(json.dumps(refused, separators=(",", ":")))
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
 
     def _save(self):
         records = [entry["record"] for entry in self.processes.values()]
@@ -354,27 +545,32 @@ class ProcessGroupManager:
         _write_ledger(self.ledger_path, records)
 
     def track_external(self, pid, runtime_dir):
+        """Adopt a process whose own code runs from this run's private directory.
+
+        Arguments are not ownership: a process that merely mentions the private path on
+        its command line may be any other program of the operator's. Only an executable
+        (or interpreter script) inside the private directory is evidence that this run
+        produced it, and the recorded start time then has to match before every signal.
+        """
+        pid = _positive_pid(pid)
         runtime_dir = Path(runtime_dir).resolve()
         if self.private_dir != runtime_dir and self.private_dir not in runtime_dir.parents:
             raise ValueError("external process runtime must be inside its private run directory")
         identity = process_identity(pid)
-        if not identity or not command_points_into_runtime(identity, runtime_dir):
-            raise RuntimeError("external process identity does not point into the private runtime")
-        record = {"pid": identity["pid"], "pgid": identity["pgid"], "start_time": identity["start_time"],
-                  "runtime_dir": str(runtime_dir)}
-        self.external_processes[record["pid"]] = record
+        if not identity or not _executable_inside(identity, runtime_dir, pid):
+            raise RuntimeError("external process %d does not run code from the private runtime" % pid)
+        record = {"pid": pid, "pgid": pid, "start_time": identity["start_time"],
+                  "runtime_dir": str(runtime_dir), "origin": "external",
+                  "executable": identity["argv"][0]}
+        self.external_processes[pid] = record
         self._save()
         return record
 
     def signal_external(self, pid, sig):
-        record = self.external_processes.get(int(pid))
+        record = self.external_processes.get(_positive_pid(pid))
         if record is None or not _record_matches(record, self.private_dir):
             raise RuntimeError("external process identity changed; refusing to signal it")
-        try:
-            os.kill(record["pid"], sig)
-        except ProcessLookupError:
-            return False
-        return True
+        return _signal_process(record["pid"], sig, record)
 
     def stop_external(self, pid):
         record = self.external_processes.get(int(pid))
@@ -385,11 +581,14 @@ class ProcessGroupManager:
         self.external_processes.pop(int(pid), None)
         self._save()
 
-    def signal_group(self, process, sig):
+    def signal_member(self, process, sig):
+        """Signal this manager's own unreaped child process, which reserves its pid."""
         entry = self.processes.get(process.pid)
-        if entry is None or process.poll() is not None or not _record_matches(entry["record"], self.private_dir):
-            raise RuntimeError("private host identity changed; refusing to signal its process group")
-        _signal_group(entry["record"]["pgid"], sig)
+        if entry is None or entry["process"] is not process:
+            raise RuntimeError("process is not registered for cleanup")
+        if not _signal_process(process.pid, sig, process=process):
+            raise RuntimeError("private host process is already gone")
+        return True
 
     def start(self, argv, *, runtime_dir, **kwargs):
         global _PENDING_SIGNAL
@@ -411,11 +610,13 @@ class ProcessGroupManager:
             process = subprocess.Popen(arguments, start_new_session=True, **kwargs)
             identity = process_identity(process.pid)
             if not identity or identity["pgid"] != process.pid or not _command_points_into(identity["argv"], runtime_dir):
-                _signal_group(process.pid, signal.SIGKILL)
+                # The failed launch is our own unreaped child: signal it by pid, never its group.
+                _signal_process(process.pid, signal.SIGKILL, process=process)
                 process.wait()
                 raise RuntimeError("could not verify the private host process identity")
             record = {"pid": identity["pid"], "pgid": identity["pgid"], "start_time": identity["start_time"],
-                      "runtime_dir": str(runtime_dir)}
+                      "runtime_dir": str(runtime_dir), "origin": "spawned",
+                      "executable": identity["argv"][0]}
             self.processes[process.pid] = {"process": process, "record": record}
             self._save()
         finally:
@@ -443,9 +644,14 @@ class ProcessGroupManager:
         if process.poll() is None and _record_matches(record, self.private_dir):
             _terminate_record(record, process)
         elif process.poll() is None:
-            raise RuntimeError("private host identity changed; refusing to signal its process group")
+            raise RuntimeError("private host identity changed; refusing to signal it")
         elif _group_exists(record["pgid"]) and _group_has_runtime_member(record["pgid"], record["runtime_dir"]):
-            _terminate_record(record, process)
+            # Report only. A group member's executable says the run produced something, but it
+            # says nothing about the other members, and none of them was recorded when it
+            # started, so a number this manager holds no reservation for is not signalled.
+            process.wait()
+            self.unproven.append({"pid": process.pid, "runtime_dir": record["runtime_dir"],
+                                  "reason": "group members were never recorded when they started"})
         else:
             process.wait()
         self.processes.pop(process.pid, None)
