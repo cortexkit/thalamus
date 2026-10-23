@@ -60,32 +60,90 @@ pub struct InputCapability {
     pub modalities: Option<Vec<String>>,
 }
 
+/// The reply member that says the runner's silence about a sender grant can't be
+/// read as "no grant". Every reply names it through this constant, so a change to
+/// the wire name the apps agree on is made here alone.
+pub const SENDER_UNKNOWN: &str = "senderUnknown";
+
+/// Whether the app may send to this session, as replies tell the phone. A reply
+/// carries exactly one of three forms, and never both members: `sender` (an
+/// object, never null), `senderUnknown: true`, or neither.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum SendGrant {
+    /// The runner reports this grant (`{modes, interrupt, owner?}`) for Thalamus,
+    /// the sender the app's messages go through, so the app may send. Holding a
+    /// JSON object rather than any value makes a `null` sender unrepresentable.
+    Granted(serde_json::Map<String, Value>),
+    /// The app may not send: the runner declares that it reports grants and
+    /// reports none for Thalamus, or Thalamus itself won't deliver the app's
+    /// messages to this session. It's the default, so a source with no send
+    /// path through Thalamus never claims one.
+    #[default]
+    MayNotSend,
+    /// Whether the app may send is unknown: for example, the head has no `sender`
+    /// and the runner doesn't declare `head_sender` (an older runner leaves the
+    /// member out because it doesn't know it), or its `role.describe` couldn't be read.
+    Unknown,
+}
+
+impl SendGrant {
+    fn write(&self, reply: &mut Value) {
+        match self {
+            Self::Granted(sender) => reply["sender"] = Value::Object(sender.clone()),
+            Self::MayNotSend => {}
+            Self::Unknown => reply[SENDER_UNKNOWN] = json!(true),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Head {
     /// The oldest assigned ordinal, if numbered history exists.
     pub first_ordinal: Option<u64>,
     /// Rises when already-served history is rewritten (an edit or a revert), never on
     /// an append, and never when compaction starts a new lineage at a summary cut,
-    /// since a cut leaves every stored message in place. Claims also bind the
-    /// lineage until sources expose an incarnation id that distinguishes a cut
-    /// from a recycled session key.
+    /// since a cut leaves every stored message in place. Without an `incarnation`,
+    /// claims also bind the lineage: the counter alone can't tell a cut from a
+    /// recycled session key that restarted at the same count.
     pub history_version: Option<u64>,
     /// Compatibility for sources that have not yet gained a history counter.
     pub lineage_id: Option<String>,
+    /// An opaque identity of the session's log: unchanged across cuts, reverts,
+    /// restarts, restores and moves, and new only when the log is created again.
+    /// When present, claims and cursors bind it instead of `lineage_id`, so a
+    /// compaction cut keeps a claim while a recreated log still expires it.
+    pub incarnation: Option<String>,
     /// A watermark derived only from durable source facts. Unlike a live-feed
     /// watermark, it can be revalidated by a head read after a source restart.
     pub activity_token: Option<String>,
     pub input: InputCapability,
+    /// What a send naming no model would use next, `{provider, model, variant?}`.
+    /// `None` means unknown.
+    pub model: Option<Value>,
+    /// The session's durable spend in the runner's own shape. `None` means unknown.
+    pub usage: Option<Value>,
+    pub sender: SendGrant,
 }
 
 impl Head {
     fn claim_version(&self) -> Option<String> {
         self.history_version
-            .map(|version| match &self.lineage_id {
-                Some(lineage) => format!("history:{version}:lineage:{lineage}"),
-                None => format!("history:{version}"),
+            .map(|version| match (&self.incarnation, &self.lineage_id) {
+                (Some(incarnation), _) => format!("history:{version}:incarnation:{incarnation}"),
+                (None, Some(lineage)) => format!("history:{version}:lineage:{lineage}"),
+                (None, None) => format!("history:{version}"),
             })
             .or_else(|| self.lineage_id.clone())
+    }
+
+    /// The session facts every newest page and every turn-carrying claim reply
+    /// repeats from the head read in the same request: the next send's model and
+    /// whether the app may send.
+    pub(crate) fn describe_session(&self, reply: &mut Value) {
+        if let Some(model) = &self.model {
+            reply["model"] = model.clone();
+        }
+        self.sender.write(reply);
     }
 }
 
@@ -338,6 +396,7 @@ impl TranscriptReader {
                                 },
                             );
                             decorate(&mut reply, &head, source);
+                            head.describe_session(&mut reply);
                             return Ok(reply);
                         }
                         Err(error)
@@ -427,7 +486,7 @@ impl TranscriptReader {
                 Ok(snapshot) => snapshot,
                 Err(_) => return Ok(claim::identity_unsupported_reply()),
             };
-            let reply = if native {
+            let mut reply = if native {
                 claim::runner_claim_reply(
                     &version,
                     true,
@@ -447,6 +506,9 @@ impl TranscriptReader {
                 )
             };
             self.record(&request.session_id, current);
+            // Every verdict that reaches here (matched, diverged or
+            // cursor_expired) carries turns; refusals returned above.
+            head.describe_session(&mut reply);
             reply
         } else {
             mapped["version"] = json!(version);
@@ -460,6 +522,11 @@ impl TranscriptReader {
                 ) {
                     self.record(&request.session_id, snapshot);
                 }
+            }
+            // Only the newest page describes the session: an older history page
+            // is a step back through the transcript, not a fresh look at it.
+            if newest_request {
+                head.describe_session(&mut mapped);
             }
             mapped
         };

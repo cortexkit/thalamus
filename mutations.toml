@@ -16517,9 +16517,9 @@ id = "app-transcript-history-rewrite-expires"
 guards = "Claims bind the history counter as well as the lineage, so a rewrite expires a claim even if lineage stays the same."
 file = "crates/thalamus-app-reader/src/source.rs"
 old = '''self.history_version
-            .map(|version| match &self.lineage_id {'''
+            .map(|version| match (&self.incarnation, &self.lineage_id) {'''
 new = '''None::<u64> // NON-VACUITY BREAK
-            .map(|version| match &self.lineage_id {'''
+            .map(|version| match (&self.incarnation, &self.lineage_id) {'''
 test_file = "crates/thalamus-app-reader/tests/transcript.rs"
 runner = "cargo"
 package = "thalamus-app-reader"
@@ -16864,11 +16864,151 @@ expect_red = ["app_reader::broca::tests::broca_written_at_reaches_page_history_f
 id = "broca-reader-incarnation-claim"
 guards = "A recycled session key cannot vouch for unrelated mids at the same history counter"
 file = "crates/thalamus-app-reader/src/source.rs"
-old = 'Some(lineage) => format!("history:{version}:lineage:{lineage}"),'
-new = 'Some(_lineage) => format!("history:{version}"), // NON-VACUITY BREAK'
+old = '(None, Some(lineage)) => format!("history:{version}:lineage:{lineage}"),'
+new = '(None, Some(_lineage)) => format!("history:{version}"), // NON-VACUITY BREAK'
 test_file = "crates/thalamus-harness-module/src/app_reader/broca.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
 target = "--lib"
 select = "expected"
 expect_red = ["app_reader::broca::tests::a_recycled_session_key_cannot_match_old_mids_at_history_zero"]
+
+# The apps' session facts from session.head: model, send grant, incarnation and session.details.
+
+[[control]]
+id = "app-reader-claim-verdicts-carry-model"
+guards = "Matched, diverged and cursor_expired claim replies carry the next send's model from the same request's head"
+file = "crates/thalamus-app-reader/src/source.rs"
+old = '''            // cursor_expired) carries turns; refusals returned above.
+            head.describe_session(&mut reply);'''
+new = '''            // cursor_expired) carries turns; refusals returned above.
+            head.describe_session(&mut reply); reply.as_object_mut().unwrap().remove("model"); // NON-VACUITY BREAK: drop model from claim replies'''
+test_file = "crates/thalamus-app-reader/src/details/tests.rs"
+runner = "cargo"
+package = "thalamus-app-reader"
+target = "--lib"
+select = "expected"
+expect_red = ["details::tests::every_described_reply_keeps_sender_an_object_or_absent_and_never_beside_the_flag"]
+
+[[control]]
+id = "broca-reader-matched-claim-carries-model"
+guards = "A native Broca claim that matches carries the next send's model"
+file = "crates/thalamus-app-reader/src/source.rs"
+old = '''                            decorate(&mut reply, &head, source);
+                            head.describe_session(&mut reply);
+                            return Ok(reply);'''
+new = '''                            decorate(&mut reply, &head, source);
+                            head.describe_session(&mut reply); reply.as_object_mut().unwrap().remove("model"); // NON-VACUITY BREAK: drop model from matched claims
+                            return Ok(reply);'''
+test_file = "crates/thalamus-harness-module/src/app_reader/broca/tests/session_facts.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::broca::tests::session_facts::model_rides_on_the_newest_page_and_turn_carrying_claims_only", "app_reader::broca::tests::session_facts::the_session_fact_samples_are_what_the_handlers_answer"]
+
+[[control]]
+id = "app-reader-details-reads-no-messages"
+guards = "session.details reads one runner head and never session.read"
+file = "crates/thalamus-app-reader/src/details.rs"
+old = "let head = source.head().await?;"
+new = "let head = source.head().await?; source.newest(1).await?; // NON-VACUITY BREAK: read messages too"
+test_file = "crates/thalamus-harness-module/src/app_reader/broca/tests/session_facts.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::broca::tests::session_facts::session_details_reads_one_head_and_no_messages"]
+
+[[control]]
+id = "app-reader-claims-bind-incarnation-not-lineage"
+guards = "With an incarnation on the head, a compaction cut's new lineage keeps a claim matched"
+file = "crates/thalamus-app-reader/src/source.rs"
+old = ".map(|version| match (&self.incarnation, &self.lineage_id) {"
+new = ".map(|version| match (&None::<String>, &self.lineage_id) { // NON-VACUITY BREAK: bind the lineage beside an incarnation"
+test_file = "crates/thalamus-harness-module/src/app_reader/broca/tests/session_facts.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::broca::tests::session_facts::a_compaction_cut_keeps_a_claim_and_cursor_when_the_head_carries_an_incarnation"]
+
+[[control]]
+id = "broca-reader-cursors-bind-incarnation-not-lineage"
+guards = "With an incarnation on the head, Broca history cursors survive a compaction cut"
+file = "crates/thalamus-harness-module/src/app_reader/broca.rs"
+old = "Some(incarnation) => (Some(incarnation.clone()), None),"
+new = "Some(incarnation) => (Some(incarnation.clone()), head.lineage_id.clone()), // NON-VACUITY BREAK: bind the lineage too"
+test_file = "crates/thalamus-harness-module/src/app_reader/broca/tests/session_facts.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::broca::tests::session_facts::a_compaction_cut_keeps_a_claim_and_cursor_when_the_head_carries_an_incarnation"]
+
+[[control]]
+id = "app-reader-recreated-log-expires-claims"
+guards = "A log created again under the same key, with a new incarnation at the same history counter, expires claims"
+file = "crates/thalamus-app-reader/src/source.rs"
+old = '(Some(incarnation), _) => format!("history:{version}:incarnation:{incarnation}"),'
+new = '(Some(_incarnation), _) => format!("history:{version}"), // NON-VACUITY BREAK: ignore the incarnation'
+test_file = "crates/thalamus-harness-module/src/app_reader/broca/tests/session_facts.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::broca::tests::session_facts::a_recreated_log_expires_claims_and_cursors_even_at_history_zero"]
+
+[[control]]
+id = "broca-reader-missing-sender-is-unknown"
+guards = "A head without sender, from a runner that does not declare head_sender, reads as senderUnknown, never as the app may not send"
+file = "crates/thalamus-harness-module/src/app_reader/broca.rs"
+old = '''        // `SenderGrant::Unknown`, and any outcome a later contract adds.
+        _ => SendGrant::Unknown,'''
+new = '''        // `SenderGrant::Unknown`, and any outcome a later contract adds.
+        _ => SendGrant::MayNotSend, // NON-VACUITY BREAK: read a missing sender as no grant'''
+test_file = "crates/thalamus-harness-module/src/app_reader/broca/tests/session_facts.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::broca::tests::session_facts::the_send_grant_is_the_runners_sender_unknown_without_one_and_absent_when_thalamus_refuses", "app_reader::broca::tests::session_facts::session_details_reads_one_head_and_no_messages", "app_reader::broca::tests::session_facts::the_session_fact_samples_are_what_the_handlers_answer"]
+
+[[control]]
+id = "broca-reader-no-grant-needs-head-sender"
+guards = "The contract's NoGrant, which tells the app it may not send, comes only from a runner that declares head_sender"
+file = "crates/thalamus-harness-module/src/app_reader/broca.rs"
+old = "match head.sender_grant(describe.unwrap_or(&no_groups)) {"
+new = "match head.sender_grant(&RoleDescribe::default().with_capabilities(vec![cortexkit_role_llm_runner::capabilities::HEAD_SENDER.into()])) { // NON-VACUITY BREAK: NoGrant without the group"
+test_file = "crates/thalamus-harness-module/src/app_reader/broca/tests/session_facts.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::broca::tests::session_facts::the_send_grant_is_the_runners_sender_unknown_without_one_and_absent_when_thalamus_refuses", "app_reader::broca::tests::session_facts::session_details_reads_one_head_and_no_messages", "app_reader::broca::tests::session_facts::the_session_fact_samples_are_what_the_handlers_answer"]
+
+[[control]]
+id = "broca-reader-describe-failure-is-unknown"
+guards = "A role.describe that cannot be read leaves a head without sender as senderUnknown, never as no grant"
+file = "crates/thalamus-harness-module/src/app_reader/broca.rs"
+old = "let no_groups = RoleDescribe::default();"
+new = "let no_groups = RoleDescribe::default().with_capabilities(vec![cortexkit_role_llm_runner::capabilities::HEAD_SENDER.into()]); // NON-VACUITY BREAK: a failed describe reads as declaring head_sender"
+test_file = "crates/thalamus-harness-module/src/app_reader/broca/tests/session_facts.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::broca::tests::session_facts::the_send_grant_is_the_runners_sender_unknown_without_one_and_absent_when_thalamus_refuses"]
+
+[[control]]
+id = "broca-reader-describe-is-cached"
+guards = "A session's role.describe is read once and reused until its route is lost, not on every read"
+file = "crates/thalamus-harness-module/src/app_reader/broca.rs"
+old = 'if let Some(describe) = self.describe.lock().expect("Broca describe").clone() {'
+new = 'if let Some(describe) = None::<Arc<RoleDescribe>> { // NON-VACUITY BREAK: describe on every read'
+test_file = "crates/thalamus-harness-module/src/app_reader/broca/tests/session_facts.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::broca::tests::session_facts::role_describe_is_read_once_per_session_and_again_after_its_route_is_lost"]

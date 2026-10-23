@@ -115,6 +115,7 @@ impl TranscriptSource for FakeSource {
                 mime_types: Some(vec!["image/png".into()]),
                 modalities: Some(vec!["image".into()]),
             },
+            ..Default::default()
         })
     }
     async fn newest(&self, limit: u32) -> Result<HistoryPage, ReadError> {

@@ -11,6 +11,10 @@ use std::{
 };
 
 use async_trait::async_trait;
+use cortexkit_role_llm_runner::{
+    describe::{check_describe, RoleDescribe},
+    read::SenderGrant,
+};
 use futures_util::future::{BoxFuture, FutureExt, Shared};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -24,7 +28,8 @@ use thalamus_app_reader::{
     broca_entries,
     display_events::{self, DisplayInput},
     source::{
-        Anchor, Attachments, Head, HistoryPage, InputCapability, ReadError, Row, TranscriptSource,
+        Anchor, Attachments, Head, HistoryPage, InputCapability, ReadError, Row, SendGrant,
+        TranscriptSource,
     },
 };
 use tokio::sync::{broadcast, watch};
@@ -195,6 +200,9 @@ pub enum ReadOp {
     Head,
     Read,
     Status,
+    /// Only to learn whether the runner declares `head_sender`, which decides what
+    /// a head without `sender` means for the app's send.
+    Describe,
 }
 
 impl ReadOp {
@@ -203,6 +211,7 @@ impl ReadOp {
             Self::Head => "session.head",
             Self::Read => "session.read",
             Self::Status => "run.status",
+            Self::Describe => "role.describe",
         }
     }
 }
@@ -433,9 +442,16 @@ pub struct BrocaSources {
     resolver: Arc<Resolver>,
     routes: Arc<dyn BrocaRoutes>,
     sources: tokio::sync::Mutex<HashMap<SessionRef, SourceSlot>>,
+    describes: Mutex<HashMap<SessionRef, DescribeSlot>>,
 }
 
 type SourceSlot = Arc<tokio::sync::Mutex<Weak<BrocaSource>>>;
+
+/// A session's successfully checked `role.describe` answer, cached and shared by
+/// every source built for the session until its route is lost or rebound. Two
+/// reads that miss the cache at once may each ask; either answer is kept. A plain read builds a fresh
+/// source each time, so the cache lives here rather than in the source.
+type DescribeSlot = Arc<Mutex<Option<Arc<RoleDescribe>>>>;
 
 impl BrocaSources {
     pub fn new(resolver: Arc<Resolver>, routes: Arc<dyn BrocaRoutes>) -> Self {
@@ -443,6 +459,7 @@ impl BrocaSources {
             resolver,
             routes,
             sources: tokio::sync::Mutex::new(HashMap::new()),
+            describes: Mutex::new(HashMap::new()),
         }
     }
 
@@ -529,7 +546,15 @@ impl BrocaSources {
         }
         let resolved = self.resolver.resolve(reference).await?;
         let route = self.routes.open(&resolved).await?;
-        let source = BrocaSource::new(resolved, route);
+        let sendable = self.routes.sender(&resolved).is_some();
+        let describe = self
+            .describes
+            .lock()
+            .expect("Broca describes")
+            .entry(reference.clone())
+            .or_default()
+            .clone();
+        let source = BrocaSource::with_send_path(resolved, route, sendable, describe);
         *source.resolver.lock().expect("Broca resolver") = Some(self.resolver.clone());
         *slot = Arc::downgrade(&source);
         Ok(source)
@@ -609,12 +634,27 @@ pub struct BrocaSource {
     mids: Mutex<HashSet<String>>,
     feed: tokio::sync::Mutex<Option<Feed>>,
     feed_live: AtomicBool,
+    /// Whether Thalamus has a send path to this session. Without one, the apps'
+    /// send refuses it, so replies say the app may not send whatever the runner grants.
+    sendable: bool,
+    describe: DescribeSlot,
 }
 
 impl BrocaSource {
     /// Construct a session-bound source; route implementations must use this resolved
     /// identity rather than accepting a second session in request bodies.
     pub fn new(resolved: Resolved, route: Arc<dyn BrocaRoute>) -> Arc<Self> {
+        Self::with_send_path(resolved, route, true, DescribeSlot::default())
+    }
+
+    /// [`BrocaSource::new`], stating whether Thalamus can send to the session, and
+    /// where its runner's `role.describe` answer is kept.
+    fn with_send_path(
+        resolved: Resolved,
+        route: Arc<dyn BrocaRoute>,
+        sendable: bool,
+        describe: DescribeSlot,
+    ) -> Arc<Self> {
         Arc::new(Self {
             resolved: Mutex::new(resolved),
             resolver: Mutex::new(None),
@@ -629,6 +669,8 @@ impl BrocaSource {
             mids: Mutex::new(HashSet::new()),
             feed: tokio::sync::Mutex::new(None),
             feed_live: AtomicBool::new(false),
+            sendable,
+            describe,
         })
     }
 
@@ -786,6 +828,9 @@ impl BrocaSource {
     }
 
     fn lost(&self) {
+        // The route this answer came from is gone; its replacement may describe
+        // itself differently.
+        *self.describe.lock().expect("Broca describe") = None;
         self.feed_live.store(false, Ordering::Release);
         self.live.send_replace(false);
         *self.activity.lock().expect("Broca activity") = None;
@@ -843,10 +888,25 @@ impl BrocaSource {
                 Sha256::digest(facts.to_string().as_bytes())
             ))
         };
+        // `role.describe` matters only when the head has no `sender` and Thalamus
+        // could send, so only that head asks for it.
+        let describe = if self.sendable && meta.sender.is_none() {
+            self.describe().await
+        } else {
+            None
+        };
+        let sender = send_grant(&meta, describe.as_deref(), !self.sendable);
+        // An identity outside the contract's 1 to 128 bytes is treated as unknown,
+        // so claims fall back to the lineage rather than binding a malformed value.
+        let incarnation = meta
+            .incarnation
+            .clone()
+            .filter(|_| meta.incarnation_valid());
         Ok(Head {
             first_ordinal: value["first_ordinal"].as_u64(),
             history_version,
             lineage_id,
+            incarnation,
             activity_token,
             input: InputCapability {
                 attachments: match value["input"]["attachments"].as_str() {
@@ -857,7 +917,31 @@ impl BrocaSource {
                 mime_types: strings(&value["input"]["mime_types"]),
                 modalities: strings(&value["input"]["modalities"]),
             },
+            model: meta
+                .model
+                .as_ref()
+                .map(|model| serde_json::to_value(model).expect("a head model serializes")),
+            // Counts past 2^53 - 1 can't reach the phone exactly, so such a total is
+            // left out as unknown rather than shown rounded.
+            usage: meta
+                .usage
+                .as_ref()
+                .filter(|usage| usage.consistent())
+                .map(|usage| serde_json::to_value(usage).expect("session usage serializes")),
+            sender,
         })
+    }
+
+    /// The runner's checked `role.describe`, cached. A failed or malformed answer
+    /// isn't kept, so the next read asks again; until then it reads as `None`.
+    async fn describe(&self) -> Option<Arc<RoleDescribe>> {
+        if let Some(describe) = self.describe.lock().expect("Broca describe").clone() {
+            return Some(describe);
+        }
+        let value = self.route.read(ReadOp::Describe, json!({})).await.ok()?;
+        let describe = Arc::new(check_describe(&value).ok()?);
+        *self.describe.lock().expect("Broca describe") = Some(describe.clone());
+        Some(describe)
     }
 
     async fn snapshot(&self) -> Result<Snapshot, ReadError> {
@@ -1058,7 +1142,20 @@ struct Cursor {
     mid: String,
     after: bool,
     history_version: Option<u64>,
+    /// Bound only when the head carries no `incarnation`; see [`log_identity`].
     lineage_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    incarnation: Option<String>,
+}
+
+/// What a cursor binds besides the history counter: the log's incarnation when the
+/// runner reports one, which a compaction cut keeps and a recreated log changes, and
+/// otherwise the lineage, which a cut also changes.
+fn log_identity(head: &Head) -> (Option<String>, Option<String>) {
+    match &head.incarnation {
+        Some(incarnation) => (Some(incarnation.clone()), None),
+        None => (None, head.lineage_id.clone()),
+    }
 }
 
 impl Snapshot {
@@ -1078,7 +1175,7 @@ impl Snapshot {
             Anchor::Cursor(cursor) => {
                 let cursor: Cursor = serde_json::from_str(cursor).map_err(|_| expired())?;
                 if cursor.history_version != self.head.history_version
-                    || cursor.lineage_id != self.head.lineage_id
+                    || (cursor.incarnation, cursor.lineage_id) != log_identity(&self.head)
                 {
                     return Err(expired());
                 }
@@ -1111,11 +1208,13 @@ impl Snapshot {
     }
 
     fn cursor(&self, index: usize, after: bool) -> String {
+        let (incarnation, lineage_id) = log_identity(&self.head);
         serde_json::to_string(&Cursor {
             mid: self.rows[index].mid.clone(),
             after,
             history_version: self.head.history_version,
-            lineage_id: self.head.lineage_id.clone(),
+            lineage_id,
+            incarnation,
         })
         .expect("Broca cursor serializes")
     }
@@ -1222,6 +1321,39 @@ fn strings(value: &Value) -> Option<Vec<String>> {
         .map(|item| item.as_str().map(str::to_string))
         .collect()
 }
+
+/// Decide what replies say about the app's send to this session. This is the one
+/// place that decides it.
+///
+/// Thalamus refusing sends to the session itself (`thalamus_refuses`) wins: the
+/// app may not send, whatever the runner grants. Otherwise the contract's
+/// `HeadMeta::sender_grant` reads the head against the runner's `role.describe`.
+/// Thalamus reads the head as itself, and it's the sender the app's messages go
+/// through, so the head's `sender` is the app's grant. A missing `sender` means no
+/// grant only when the runner declares the `head_sender` group. Without the
+/// group, an older runner's silence is unknown.
+///
+/// `describe` is `None` when the runner's `role.describe` couldn't be read. That
+/// leaves no group to read, so a missing `sender` stays unknown, never "no grant".
+pub(crate) fn send_grant(
+    head: &cortexkit_role_llm_runner::read::HeadMeta,
+    describe: Option<&RoleDescribe>,
+    thalamus_refuses: bool,
+) -> SendGrant {
+    if thalamus_refuses {
+        return SendGrant::MayNotSend;
+    }
+    let no_groups = RoleDescribe::default();
+    match head.sender_grant(describe.unwrap_or(&no_groups)) {
+        SenderGrant::Granted(sender) => match serde_json::to_value(sender) {
+            Ok(Value::Object(sender)) => SendGrant::Granted(sender),
+            _ => SendGrant::Unknown,
+        },
+        SenderGrant::NoGrant => SendGrant::MayNotSend,
+        // `SenderGrant::Unknown`, and any outcome a later contract adds.
+        _ => SendGrant::Unknown,
+    }
+}
 fn activity_for(state: Option<&str>) -> Option<&'static str> {
     match state {
         Some("active" | "running" | "pending" | "queued" | "paused") => Some("busy"),
@@ -1267,6 +1399,23 @@ mod tests {
         stuck: AtomicBool,
         updated_at: AtomicU64,
         run_state: Mutex<Value>,
+        /// Members merged into every `session.head` answer, such as `model` or `incarnation`.
+        head_extra: Mutex<serde_json::Map<String, Value>>,
+        /// The `role.describe` answer, or `None` to refuse the call.
+        describe: Mutex<Option<Value>>,
+    }
+
+    /// A `role.describe` answer that passes the contract's check, declaring `groups`.
+    fn describe_with(groups: &[&str]) -> Value {
+        use cortexkit_role_llm_runner::{describe::Major, ops, PROVIDES, REQUIRED_OPS};
+        let mut served: Vec<String> = REQUIRED_OPS.iter().map(|op| op.to_string()).collect();
+        served.push(ops::SESSION_HEAD.into());
+        serde_json::to_value(
+            RoleDescribe::new(vec![Major::new(PROVIDES, served, "alpha")], "fake-broca")
+                .with_capabilities(groups.iter().map(|group| group.to_string()).collect())
+                .with_session_capabilities_from("baseline"),
+        )
+        .unwrap()
     }
 
     fn entry(mid: &str, ordinal: Option<u64>, at: i64) -> Value {
@@ -1315,6 +1464,8 @@ mod tests {
                 stuck: AtomicBool::new(false),
                 updated_at: AtomicU64::new(730),
                 run_state: Mutex::new(json!({"run_id":"r1", "state":"active"})),
+                head_extra: Mutex::new(serde_json::Map::new()),
+                describe: Mutex::new(Some(describe_with(&[]))),
             })
         }
         async fn emit(&self, value: Value) {
@@ -1340,9 +1491,17 @@ mod tests {
                     if self.updated_at.load(Ordering::Relaxed) == u64::MAX {
                         head.as_object_mut().unwrap().remove("updated_at");
                     }
+                    for (key, value) in self.head_extra.lock().unwrap().iter() {
+                        head[key] = value.clone();
+                    }
                     Ok(head)
                 }
                 "run.status" => Ok(json!({"state":"active"})),
+                "role.describe" => {
+                    self.describe.lock().unwrap().clone().ok_or_else(|| {
+                        ReadError::new("provider_unavailable", "role.describe failed")
+                    })
+                }
                 "session.read" => {
                     assert_eq!(params["max_bytes"], 2_097_152);
                     assert!(params.get("session").is_none());
@@ -1658,9 +1817,11 @@ mod tests {
         source.exact(&Anchor::Mid("m20".into())).await.unwrap();
         let _lease = source.acquire().await.unwrap();
         for request in route.calls.lock().unwrap().iter() {
+            // `role.describe` is the one non-session read: it only tells what a
+            // head without `sender` means.
             assert!(matches!(
                 request["method"].as_str(),
-                Some("session.head" | "session.read" | "run.status")
+                Some("session.head" | "session.read" | "run.status" | "role.describe")
             ));
             for forbidden in ["owner", "grant", "scope", "session", "run_id"] {
                 assert!(
@@ -2428,4 +2589,6 @@ mod tests {
             ]
         );
     }
+
+    mod session_facts;
 }

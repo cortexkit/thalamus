@@ -377,6 +377,7 @@ fn the_manifest_declares_every_watch_as_a_subscribable_stream() {
     assert_eq!(manifest["operation_delivery"][DISPLAY_WATCH], "watch");
     assert!(manifest["operation_delivery"][TRANSCRIPT_PAGE].is_null());
     assert!(manifest["operation_delivery"][DISPLAY_READ].is_null());
+    assert!(manifest["operation_delivery"][DETAILS].is_null());
 }
 
 #[tokio::test]
@@ -444,7 +445,7 @@ async fn app_reads_admit_only_unscoped_callosum_routes() {
                     "{label} {method}: {}",
                     body(&reply)
                 );
-                if method.starts_with("session.transcript") {
+                if method.starts_with("session.transcript") || method == DETAILS {
                     assert!(h.resolver.source.reads.load(Ordering::SeqCst) > 0);
                 }
                 if method == SEND {

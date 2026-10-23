@@ -24,11 +24,13 @@ pub const TRANSCRIPT_PAGE: &str = "session.transcript_page";
 pub const TRANSCRIPT_WATCH: &str = "session.transcript_watch";
 pub const DISPLAY_READ: &str = "session.display_read";
 pub const DISPLAY_WATCH: &str = "session.display_watch";
-pub const METHODS: [&str; 4] = [
+pub const DETAILS: &str = thalamus_app_reader::details::OPERATION;
+pub const METHODS: [&str; 5] = [
     TRANSCRIPT_PAGE,
     TRANSCRIPT_WATCH,
     DISPLAY_READ,
     DISPLAY_WATCH,
+    DETAILS,
 ];
 /// The apps' send keeps core's operation name, so the apps change only the module
 /// they address.
@@ -216,6 +218,16 @@ impl AppReader {
                 request.read(self.display.projection(request.session).as_deref()),
             )
             .expect("display reply serializes"));
+        }
+        if method == DETAILS {
+            let request = thalamus_app_reader::details::DetailsRequest::parse(&params)?;
+            // The same resolver as the transcript reads, so a session they refuse
+            // is refused here too.
+            let source = self
+                .resolver
+                .resolve(&request.session, request.harness.as_deref())
+                .await?;
+            return thalamus_app_reader::details::read(source.as_deref(), &request).await;
         }
         // The reader owns typed claim refusals as well as malformed request errors.
         if PageRequest::parse(&params).is_err() {
