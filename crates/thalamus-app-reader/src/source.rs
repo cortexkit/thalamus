@@ -59,17 +59,25 @@ pub struct Head {
     pub first_ordinal: Option<u64>,
     /// Rises when already-served history is rewritten (an edit or a revert), never on
     /// an append, and never when compaction starts a new lineage at a summary cut,
-    /// since a cut leaves every stored message in place.
+    /// since a cut leaves every stored message in place. Claims also bind the
+    /// lineage until sources expose an incarnation id that distinguishes a cut
+    /// from a recycled session key.
     pub history_version: Option<u64>,
     /// Compatibility for sources that have not yet gained a history counter.
     pub lineage_id: Option<String>,
+    /// A watermark derived only from durable source facts. Unlike a live-feed
+    /// watermark, it can be revalidated by a head read after a source restart.
+    pub activity_token: Option<String>,
     pub input: InputCapability,
 }
 
 impl Head {
     fn claim_version(&self) -> Option<String> {
         self.history_version
-            .map(|version| format!("history:{version}"))
+            .map(|version| match &self.lineage_id {
+                Some(lineage) => format!("history:{version}:lineage:{lineage}"),
+                None => format!("history:{version}"),
+            })
             .or_else(|| self.lineage_id.clone())
     }
 }
@@ -138,8 +146,7 @@ pub struct HistoryPage {
 
 impl HistoryPage {
     fn agrees_with(&self, head: &Head) -> bool {
-        self.history_version == head.history_version
-            && (head.history_version.is_some() || self.lineage_id == head.lineage_id)
+        self.history_version == head.history_version && self.lineage_id == head.lineage_id
     }
 }
 
@@ -247,6 +254,14 @@ impl TranscriptReader {
                 .invalidate_transcript_activity_token(&request.session_id);
         }
         let newest_request = request.before_ordinal.is_none() && request.before_cursor.is_none();
+        if request.claim.is_none() && newest_request && request.activity_token.is_some() {
+            let head = source.head().await?;
+            if head.activity_token.is_some() && head.activity_token == request.activity_token {
+                let mut reply = json!({"unchanged": true, "activityToken": head.activity_token});
+                decorate(&mut reply, &head, source);
+                return Ok(reply);
+            }
+        }
         if request.claim.is_none()
             && newest_request
             && source.activity_feed_live()
@@ -376,6 +391,7 @@ impl TranscriptReader {
                 if revision != *events.borrow()
                     || !page.agrees_with(&head)
                     || head.claim_version() != after.claim_version()
+                    || head.activity_token != after.activity_token
                 {
                     self.activity.note_transcript_activity(&request.session_id);
                 }
@@ -441,11 +457,15 @@ impl TranscriptReader {
             mapped
         };
         if stable.activity_token.is_some() {
-            self.activity.attach_captured_transcript_activity_token(
-                &request.session_id,
-                stable.activity_token.as_deref(),
-                &mut reply,
-            );
+            if let Some(token) = head.activity_token.as_deref() {
+                reply["activityToken"] = json!(token);
+            } else {
+                self.activity.attach_captured_transcript_activity_token(
+                    &request.session_id,
+                    stable.activity_token.as_deref(),
+                    &mut reply,
+                );
+            }
         } else {
             self.activity
                 .attach_unstable_transcript_activity_discard(&request.session_id, &mut reply);

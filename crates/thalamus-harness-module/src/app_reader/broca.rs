@@ -14,6 +14,7 @@ use async_trait::async_trait;
 use futures_util::future::{BoxFuture, FutureExt, Shared};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use subc_client_rs::consumer::{
     CallError, CallOptions, ConsumerOptions, SubcConsumer, SubscribeOptions, Subscription,
 };
@@ -587,7 +588,6 @@ pub struct BrocaSource {
     display_targets: Mutex<Vec<(String, Weak<DisplayHub>)>>,
     live: watch::Sender<bool>,
     activity: Mutex<Option<(&'static str, i64)>>,
-    status_probe: tokio::sync::Mutex<()>,
     mids: Mutex<HashSet<String>>,
     feed: tokio::sync::Mutex<Option<Feed>>,
     feed_live: AtomicBool,
@@ -608,7 +608,6 @@ impl BrocaSource {
             display_targets: Mutex::new(Vec::new()),
             live: watch::channel(false).0,
             activity: Mutex::new(None),
-            status_probe: tokio::sync::Mutex::new(()),
             mids: Mutex::new(HashSet::new()),
             feed: tokio::sync::Mutex::new(None),
             feed_live: AtomicBool::new(false),
@@ -786,23 +785,10 @@ impl BrocaSource {
         self.bump();
     }
 
-    async fn probe_activity(&self) {
-        let _probe = self.status_probe.lock().await;
-        if self.activity.lock().expect("Broca activity").is_some() {
-            return;
-        }
-        if let Ok(value) = self.route.read(ReadOp::Status, json!({})).await {
-            if let Some(activity) = activity_for(value["state"].as_str()) {
-                self.activity
-                    .lock()
-                    .expect("Broca activity")
-                    .get_or_insert((activity, now_ms()));
-            }
-        }
-    }
-
     async fn read_head(&self) -> Result<Head, ReadError> {
         let value = self.route.read(ReadOp::Head, json!({})).await?;
+        let meta: cortexkit_role_llm_runner::read::HeadMeta =
+            serde_json::from_value(value.clone()).map_err(|error| invalid(error.to_string()))?;
         let history_version = value.get("history_version").and_then(Value::as_u64);
         let lineage_id = value
             .get("lineage_id")
@@ -813,10 +799,37 @@ impl BrocaSource {
                 "Broca session.head has no history counter or lineage",
             ));
         }
+        // `updated_at` is optional in the contract. Without it the session has no
+        // durable activity time to show, which is not a reason to refuse the read:
+        // the rows stay readable and only the activity time is left out.
+        let at = meta.updated_at.and_then(|at| i64::try_from(at).ok());
+        *self.activity.lock().expect("Broca activity") = at.and_then(|at| {
+            meta.last_run_state
+                .as_ref()
+                .and_then(|run| activity_for(Some(&run.state)))
+                .map(|activity| (activity, at))
+        });
+        // The contract's head is a durable snapshot, including the last run and
+        // transcript update time. Include rendering policy as well: changing it
+        // changes served rows even when the transcript itself is untouched.
+        let activity_token = {
+            let resolved = self.resolved.lock().expect("Broca binding");
+            let policy: Vec<_> = resolved
+                .network_history
+                .iter()
+                .map(|change| json!([change.since_ms, change.network]))
+                .collect();
+            let facts = json!([meta, resolved.reference.session, resolved.network, policy]);
+            Some(format!(
+                "broca-activity-{:x}",
+                Sha256::digest(facts.to_string().as_bytes())
+            ))
+        };
         Ok(Head {
             first_ordinal: value["first_ordinal"].as_u64(),
             history_version,
             lineage_id,
+            activity_token,
             input: InputCapability {
                 attachments: match value["input"]["attachments"].as_str() {
                     Some("yes") => Attachments::Yes,
@@ -850,7 +863,7 @@ impl BrocaSource {
             }
             if page_index == 0 {
                 lineage = page.lineage_id.clone();
-                if head.history_version.is_none() && lineage != head.lineage_id {
+                if lineage != head.lineage_id {
                     return Err(unstable());
                 }
             } else if page.lineage_id != lineage {
@@ -865,8 +878,7 @@ impl BrocaSource {
                 continue;
             }
             let after = self.read_head().await?;
-            if after.history_version != head.history_version
-                || (head.history_version.is_none() && after.lineage_id != head.lineage_id)
+            if after.history_version != head.history_version || after.lineage_id != head.lineage_id
             {
                 return Err(unstable());
             }
@@ -935,15 +947,10 @@ impl BrocaSource {
             }
         }
         if normalized["kind"] == "control" {
-            let activity = match name.as_str() {
-                "run_started" => Some("busy"),
-                "run_finished" => Some("idle"),
-                // A parked run still owns the turn and must not authorize an idle cache hit.
-                "run_paused" => Some("busy"),
-                _ => None,
-            };
-            if let Some(activity) = activity {
-                *self.activity.lock().expect("Broca activity") = Some((activity, now_ms()));
+            if matches!(name.as_str(), "run_started" | "run_finished" | "run_paused") {
+                // A control event wakes the reader; only the next durable head
+                // can supply a timestamp, never the wall clock of this observer.
+                *self.activity.lock().expect("Broca activity") = None;
             }
             self.bump();
         }
@@ -1053,8 +1060,7 @@ impl Snapshot {
             Anchor::Cursor(cursor) => {
                 let cursor: Cursor = serde_json::from_str(cursor).map_err(|_| expired())?;
                 if cursor.history_version != self.head.history_version
-                    || (cursor.history_version.is_none()
-                        && cursor.lineage_id != self.head.lineage_id)
+                    || cursor.lineage_id != self.head.lineage_id
                 {
                     return Err(expired());
                 }
@@ -1104,7 +1110,6 @@ impl TranscriptSource for BrocaSource {
     }
     async fn head(&self) -> Result<Head, ReadError> {
         self.refresh_binding().await?;
-        self.probe_activity().await;
         self.read_head().await
     }
     async fn newest(&self, limit: u32) -> Result<HistoryPage, ReadError> {
@@ -1209,9 +1214,6 @@ fn activity_for(state: Option<&str>) -> Option<&'static str> {
 fn page_limit(limit: u32) -> usize {
     limit.clamp(1, 100) as usize
 }
-fn now_ms() -> i64 {
-    crate::now().0.min(i64::MAX as u64) as i64
-}
 fn invalid(message: impl Into<String>) -> ReadError {
     ReadError::new("invalid_provider_reply", message)
 }
@@ -1243,6 +1245,8 @@ mod tests {
         lineage: Mutex<String>,
         unavailable: AtomicBool,
         stuck: AtomicBool,
+        updated_at: AtomicU64,
+        run_state: Mutex<Value>,
     }
 
     fn entry(mid: &str, ordinal: Option<u64>, at: i64) -> Value {
@@ -1289,6 +1293,8 @@ mod tests {
                 lineage: Mutex::new("cut-a".into()),
                 unavailable: AtomicBool::new(false),
                 stuck: AtomicBool::new(false),
+                updated_at: AtomicU64::new(730),
+                run_state: Mutex::new(json!({"run_id":"r1", "state":"active"})),
             })
         }
         async fn emit(&self, value: Value) {
@@ -1306,10 +1312,16 @@ mod tests {
                 return Err(ReadError::new("provider_unavailable", "Broca route lost"));
             }
             match request["method"].as_str().unwrap() {
-                "session.head" => Ok(
-                    json!({"first_ordinal":20, "history_version":self.history.load(Ordering::Relaxed), "lineage_id":*self.lineage.lock().unwrap(),
-                    "input":{"attachments":"yes", "modalities":["image", "pdf"]}}),
-                ),
+                "session.head" => {
+                    let mut head = json!({"first_ordinal":20, "history_version":self.history.load(Ordering::Relaxed), "lineage_id":*self.lineage.lock().unwrap(),
+                    "updated_at":self.updated_at.load(Ordering::Relaxed), "last_run_state":*self.run_state.lock().unwrap(),
+                    "input":{"attachments":"yes", "modalities":["image", "pdf"]}});
+                    // `u64::MAX` stands for a head that leaves the optional update time out.
+                    if self.updated_at.load(Ordering::Relaxed) == u64::MAX {
+                        head.as_object_mut().unwrap().remove("updated_at");
+                    }
+                    Ok(head)
+                }
                 "run.status" => Ok(json!({"state":"active"})),
                 "session.read" => {
                     assert_eq!(params["max_bytes"], 2_097_152);
@@ -1451,7 +1463,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(newest["historyVersion"], 7);
-        assert_eq!(newest["version"], "history:7");
+        assert_eq!(newest["version"], "history:7:lineage:cut-a");
         assert_eq!(newest["messages"].as_array().unwrap().len(), 3);
         assert!(newest.get("nextBeforeOrdinal").is_none());
         let history = reader
@@ -1463,8 +1475,14 @@ mod tests {
             .unwrap();
         assert_eq!(history["messages"].as_array().unwrap().len(), 2);
         assert_eq!(history["reachedStart"], true);
-        let claim = json!({"session":"s1", "limit":1, "claim":{"heldFloorMessageId":"m20", "sinceMessageId":"m21", "heldVersion":"history:7"}});
+        let mut claim = json!({"session":"s1", "limit":1, "claim":{"heldFloorMessageId":"m20", "sinceMessageId":"m21", "heldVersion":newest["version"]}});
         *route.lineage.lock().unwrap() = "cut-b".into();
+        let expired = reader
+            .read(Some(source.as_ref()), claim.clone())
+            .await
+            .unwrap();
+        assert_eq!(expired["claim"], "cursor_expired");
+        claim["claim"]["heldVersion"] = json!("history:7:lineage:cut-b");
         let matched = reader
             .read(Some(source.as_ref()), claim.clone())
             .await
@@ -1536,7 +1554,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn route_loss_resets_display_wakes_history_and_invalidates_activity_tokens() {
+    async fn route_loss_resets_display_and_revalidates_durable_activity_tokens() {
         let route = FakeRoute::new();
         let source = BrocaSource::new(resolved(), route.clone());
         let mut lease = source.acquire().await.unwrap();
@@ -1573,7 +1591,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(after.get("unchanged").is_none());
+        assert_eq!(after["unchanged"], true);
         route.unavailable.store(true, Ordering::Relaxed);
         assert_eq!(
             source.newest(10).await.unwrap_err().code,
@@ -1593,6 +1611,9 @@ mod tests {
             .await;
         assert_eq!(lease.events.recv().await.unwrap(), DisplayInput::TurnEnd);
         changes.changed().await.unwrap();
+        *route.run_state.lock().unwrap() = json!({"run_id":"r1", "state":"completed"});
+        route.updated_at.store(740, Ordering::Relaxed);
+        source.head().await.unwrap();
         assert_eq!(source.activity().unwrap().0, "idle");
         route
             .emit(json!({"kind":"display", "event":{"type":"future_display"}}))
@@ -1602,6 +1623,9 @@ mod tests {
             .emit(json!({"kind":"control", "unit":{"type":"RunStarted", "run_id":"r2"}}))
             .await;
         assert_eq!(lease.events.recv().await.unwrap(), DisplayInput::TurnStart);
+        *route.run_state.lock().unwrap() = json!({"run_id":"r2", "state":"active"});
+        route.updated_at.store(750, Ordering::Relaxed);
+        source.head().await.unwrap();
         assert_eq!(source.activity().unwrap().0, "busy");
     }
 
@@ -1637,7 +1661,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn source_cursors_survive_cuts_but_refuse_rewrites_and_stuck_raw_cursors() {
+    async fn source_cursors_refuse_lineage_changes_rewrites_and_stuck_raw_cursors() {
         let route = FakeRoute::new();
         let source = BrocaSource::new(resolved(), route.clone());
         let cursor = source.newest(1).await.unwrap().older.unwrap();
@@ -1646,10 +1670,9 @@ mod tests {
             source
                 .older(&Anchor::Cursor(cursor.clone()), 1)
                 .await
-                .unwrap()
-                .rows[0]
-                .mid,
-            "m21"
+                .unwrap_err()
+                .code,
+            "cursor_expired"
         );
         route.history.store(8, Ordering::Relaxed);
         assert_eq!(
@@ -1963,6 +1986,209 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn idle_activity_time_survives_source_rebuilds_and_advances_with_a_run() {
+        let route = FakeRoute::new();
+        *route.run_state.lock().unwrap() = json!({"run_id":"r1", "state":"completed"});
+        let (sources, _) = serving(route.clone());
+        let reader = TranscriptReader::default();
+        for _ in 0..2 {
+            let source = sources.source(&resolved().reference).await.unwrap();
+            let weak = Arc::downgrade(&source);
+            let reply = reader.read(Some(source.as_ref()), params()).await.unwrap();
+            assert_eq!(reply["activity"], "idle");
+            assert_eq!(reply["activityAtMs"], 730);
+            drop(source);
+            assert!(weak.upgrade().is_none());
+        }
+        *route.run_state.lock().unwrap() = json!({"run_id":"r2", "state":"active"});
+        route.updated_at.store(740, Ordering::Relaxed);
+        let source = sources.source(&resolved().reference).await.unwrap();
+        let reply = reader.read(Some(source.as_ref()), params()).await.unwrap();
+        assert_eq!(reply["activity"], "busy");
+        assert_eq!(reply["activityAtMs"], 740);
+        assert_eq!(route.attaches.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn a_head_without_an_update_time_still_reads_without_an_activity_time() {
+        let route = FakeRoute::new();
+        *route.run_state.lock().unwrap() = json!({"run_id":"r1", "state":"completed"});
+        route.updated_at.store(u64::MAX, Ordering::Relaxed);
+        let (sources, _) = serving(route.clone());
+        let reader = TranscriptReader::default();
+        let source = sources.source(&resolved().reference).await.unwrap();
+        let reply = reader.read(Some(source.as_ref()), params()).await.unwrap();
+        assert!(
+            reply["messages"]
+                .as_array()
+                .is_some_and(|rows| !rows.is_empty()),
+            "{reply}"
+        );
+        assert!(reply.get("activityAtMs").is_none(), "{reply}");
+    }
+
+    #[tokio::test]
+    async fn durable_tokens_survive_rebuilds_and_reader_restarts_but_not_a_run() {
+        let route = FakeRoute::new();
+        *route.run_state.lock().unwrap() = json!({"run_id":"r1", "state":"completed"});
+        let mut token = Value::Null;
+        for _ in 0..2 {
+            let (sources, app) = serving(route.clone());
+            let first = app
+                .read(super::super::TRANSCRIPT_PAGE, params())
+                .await
+                .unwrap();
+            assert!(first["activityToken"].is_string());
+            if !token.is_null() {
+                assert_eq!(first["activityToken"], token);
+            }
+            token = first["activityToken"].clone();
+            assert!(sources
+                .sources
+                .lock()
+                .await
+                .values()
+                .all(|slot| { slot.try_lock().unwrap().upgrade().is_none() }));
+            route.calls.lock().unwrap().clear();
+            let mut request = params();
+            request["activityToken"] = token.clone();
+            let hit = app
+                .read(super::super::TRANSCRIPT_PAGE, request)
+                .await
+                .unwrap();
+            assert_eq!(hit["unchanged"], true);
+            assert_eq!(hit["activityAtMs"], 730);
+            assert!(route
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|call| call["method"] != "session.read"));
+        }
+        *route.run_state.lock().unwrap() = json!({"run_id":"r2", "state":"active"});
+        route.updated_at.store(740, Ordering::Relaxed);
+        route
+            .entries
+            .lock()
+            .unwrap()
+            .push(entry("m23", Some(23), 740));
+        let (_, app) = serving(route.clone());
+        let mut request = params();
+        request["activityToken"] = token.clone();
+        let next = app
+            .read(super::super::TRANSCRIPT_PAGE, request)
+            .await
+            .unwrap();
+        assert!(next.get("unchanged").is_none());
+        assert_ne!(next["activityToken"], token);
+        assert_eq!(next["activityAtMs"], 740);
+        *route.lineage.lock().unwrap() = "replacement-lineage".into();
+        let replaced = app
+            .read(super::super::TRANSCRIPT_PAGE, params())
+            .await
+            .unwrap();
+        assert_ne!(replaced["activityToken"], next["activityToken"]);
+        assert_eq!(route.attaches.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn a_recycled_session_key_cannot_match_old_mids_at_history_zero() {
+        let route = FakeRoute::new();
+        route.history.store(0, Ordering::Relaxed);
+        *route.entries.lock().unwrap() = vec![entry("m0", Some(0), 700), entry("m1", Some(1), 710)];
+        let source = BrocaSource::new(resolved(), route.clone());
+        let reader = TranscriptReader::default();
+        let old = reader.read(Some(source.as_ref()), params()).await.unwrap();
+        let cursor = source.newest(1).await.unwrap().older.unwrap();
+        *route.lineage.lock().unwrap() = "new-incarnation".into();
+        route.entries.lock().unwrap()[0]["message"]["content"][0]["text"] =
+            json!("unrelated replacement");
+        let reply = reader.read(Some(source.as_ref()), json!({"session":"s1", "claim":{"heldFloorMessageId":"m0", "sinceMessageId":"m1", "heldVersion":old["version"]}})).await.unwrap();
+        assert_eq!(reply["claim"], "cursor_expired");
+        assert_ne!(reply["version"], old["version"]);
+        assert_eq!(
+            source
+                .older(&Anchor::Cursor(cursor), 1)
+                .await
+                .unwrap_err()
+                .code,
+            "cursor_expired"
+        );
+    }
+
+    #[tokio::test]
+    async fn broca_written_at_reaches_page_history_full_and_claim_rows() {
+        let route = FakeRoute::new();
+        {
+            let mut entries = route.entries.lock().unwrap();
+            for entry in entries.iter_mut() {
+                let at = entry
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("created_at_ms")
+                    .unwrap();
+                entry["written_at"] = at;
+            }
+            entries[2]["mid"] = json!("opaque-mid-not-ordinal-20");
+            entries[0]["message"] = json!({"role":42});
+        }
+        let source = BrocaSource::new(resolved(), route);
+        let reader = TranscriptReader::default();
+        let page = reader.read(Some(source.as_ref()), params()).await.unwrap();
+        assert_eq!(
+            page["messages"][0]["messageId"],
+            "opaque-mid-not-ordinal-20"
+        );
+        assert_eq!(page["messages"][0]["createdAtMs"], 705);
+        let history = reader
+            .read(
+                Some(source.as_ref()),
+                json!({"session":"s1", "beforeCursor":page["nextBeforeCursor"]}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(history["messages"][0]["createdAtMs"], 699);
+        assert_eq!(history["messages"][0]["unreadable"], true);
+        let full = reader
+            .read(
+                Some(source.as_ref()),
+                json!({"session":"s1", "messageOrdinal":20}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(full["messages"][0]["createdAtMs"], 705);
+        let delta = reader.read(Some(source.as_ref()), json!({"session":"s1", "claim":{"heldFloorMessageId":"opaque-mid-not-ordinal-20", "sinceMessageId":"m21", "heldVersion":page["version"]}})).await.unwrap();
+        assert_eq!(delta["newTurns"][0]["createdAtMs"], 720);
+    }
+
+    #[tokio::test]
+    async fn current_claim_matches_empty_while_current_activity_token_is_unchanged() {
+        let route = FakeRoute::new();
+        let (_, app) = serving(route);
+        let page = app
+            .read(super::super::TRANSCRIPT_PAGE, params())
+            .await
+            .unwrap();
+        let mut request = params();
+        request["activityToken"] = page["activityToken"].clone();
+        let hit = app
+            .read(super::super::TRANSCRIPT_PAGE, request)
+            .await
+            .unwrap();
+        assert_eq!(hit["unchanged"], true);
+        let mut request = params();
+        request["claim"] = json!({"heldFloorMessageId":"m20", "sinceMessageId":"m22", "heldVersion":page["version"]});
+        let matched = app
+            .read(super::super::TRANSCRIPT_PAGE, request)
+            .await
+            .unwrap();
+        assert_eq!(matched["claim"], "matched");
+        assert_eq!(matched["newTurns"], json!([]));
+        assert_eq!(matched["vouchedFromMessageId"], "m20");
+        assert!(matched.get("unchanged").is_none());
     }
 
     async fn open_watch(

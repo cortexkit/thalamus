@@ -107,6 +107,7 @@ impl TranscriptSource for FakeSource {
         }
         Ok(Head {
             first_ordinal: state.rows.iter().find_map(|row| row.ordinal),
+            activity_token: None,
             history_version: state.history_version,
             lineage_id: state.lineage.clone(),
             input: InputCapability {
@@ -431,7 +432,7 @@ async fn a_numbered_boundary_uses_a_cursor_even_when_the_page_ends_exactly_there
 }
 
 #[tokio::test]
-async fn a_cut_keeps_claims_matched_but_a_rewrite_expires_once() {
+async fn lineage_changes_and_history_rewrites_each_expire_claims() {
     let source = FakeSource::new("broca", 3, 4, true);
     let reader = TranscriptReader::default();
     let page = read(&reader, &source, json!({"session":"s"})).await;
@@ -439,14 +440,16 @@ async fn a_cut_keeps_claims_matched_but_a_rewrite_expires_once() {
     source.state.lock().unwrap().lineage = Some("after-context-cut".into());
     source.notify();
     let cut = read(&reader, &source, json!({"session":"s", "claim":held})).await;
-    assert_eq!(cut["claim"], "matched");
+    assert_eq!(cut["claim"], "cursor_expired");
     assert_eq!(cut["historyVersion"], page["historyVersion"]);
+    let mut held = held.as_object().unwrap().clone();
+    advance_claim(&mut held, &cut);
     source.state.lock().unwrap().history_version = Some(2);
     source.notify();
     let expired = read(&reader, &source, json!({"session":"s", "claim":held})).await;
     assert_eq!(expired["claim"], "cursor_expired");
     assert_eq!(expired["historyVersion"], 2);
-    let mut advanced = held.as_object().unwrap().clone();
+    let mut advanced = held;
     advance_claim(&mut advanced, &expired);
     let matched = read(&reader, &source, json!({"session":"s", "claim":advanced})).await;
     assert_eq!(matched["claim"], "matched");

@@ -215,6 +215,12 @@ records, including unknown outcomes, expire after 24 hours or at session end.
   external high-water sidecar prevents an older restored copy from reusing a version
   already served. Today compaction cuts do not start lineages; when they do, they
   must keep this version unchanged.
+  The app reader currently binds claims and cursors to both this counter and
+  `lineage_id`: a recycled Broca session key can restart at `m0` with a fresh
+  lineage and the same counter. Consequently a lineage change expires an app
+  claim even for a harmless compaction cut. Cut continuity is deferred until
+  `session.head` supplies a durable incarnation id that distinguishes a cut from
+  a recycled key; the history counter alone cannot make that distinction.
 - **User rows.** OpenCode 1 stores a user message before its parts, and a user row
   carries no completion time, so the runner takes a user row into the transcript only
   once it is complete: a row the runner delivered when it holds exactly the delivered

@@ -16483,19 +16483,19 @@ timeout_s = 120
 build_timeout_s = 600
 
 [[control]]
-id = "app-transcript-cut-preserves-history"
-guards = "Claims use the history counter when the source has one, and lineage_id otherwise, so a compaction cut that starts a new lineage does not invalidate a claim."
+id = "app-transcript-history-rewrite-expires"
+guards = "Claims bind the history counter as well as the lineage, so a rewrite expires a claim even if lineage stays the same."
 file = "crates/thalamus-app-reader/src/source.rs"
 old = '''self.history_version
-            .map(|version| format!("history:{version}"))'''
+            .map(|version| match &self.lineage_id {'''
 new = '''None::<u64> // NON-VACUITY BREAK
-            .map(|version| format!("history:{version}"))'''
+            .map(|version| match &self.lineage_id {'''
 test_file = "crates/thalamus-app-reader/tests/transcript.rs"
 runner = "cargo"
 package = "thalamus-app-reader"
 target = "--test transcript"
 select = "expected"
-expect_red = ["a_cut_keeps_claims_matched_but_a_rewrite_expires_once"]
+expect_red = ["lineage_changes_and_history_rewrites_each_expire_claims"]
 timeout_s = 120
 build_timeout_s = 600
 
@@ -16776,3 +16776,69 @@ select = "expected"
 expect_red = ["app_reader::tests::startup_serves_health_when_app_consumer_connect_fails_and_reads_retry"]
 timeout_s = 120
 build_timeout_s = 600
+
+[[control]]
+id = "broca-reader-durable-activity-time"
+guards = "Idle activity time comes from the durable head, not the observer clock"
+file = "crates/thalamus-harness-module/src/app_reader/broca.rs"
+old = '.map(|activity| (activity, at))'
+new = '.map(|activity| (activity, at.saturating_add(crate::now().0 as i64))) // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-module/src/app_reader/broca.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::broca::tests::idle_activity_time_survives_source_rebuilds_and_advances_with_a_run"]
+
+[[control]]
+id = "broca-reader-head-without-update-time-reads"
+guards = "A Broca head without its optional update time still reads, leaving only the activity time out"
+file = "crates/thalamus-harness-module/src/app_reader/broca.rs"
+old = 'let at = meta.updated_at.and_then(|at| i64::try_from(at).ok());'
+new = 'let at = Some(meta.updated_at.and_then(|at| i64::try_from(at).ok()).ok_or_else(|| invalid("no update time"))?); // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-module/src/app_reader/broca.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::broca::tests::a_head_without_an_update_time_still_reads_without_an_activity_time"]
+
+[[control]]
+id = "broca-reader-durable-activity-token"
+guards = "Unchanged durable facts give the same token after source and reader rebuilds"
+file = "crates/thalamus-harness-module/src/app_reader/broca.rs"
+old = 'Sha256::digest(facts.to_string().as_bytes())'
+new = 'Sha256::digest(format!("{}:{}", facts, uuid::Uuid::new_v4()).as_bytes()) /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/app_reader/broca.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::broca::tests::durable_tokens_survive_rebuilds_and_reader_restarts_but_not_a_run"]
+
+[[control]]
+id = "broca-reader-written-at"
+guards = "Broca's published written_at reaches served createdAtMs fields"
+file = "crates/thalamus-app-reader/src/broca_entries.rs"
+old = '''.or(message.entry.message.created_at_ms)
+            .or(message.entry.written_at),'''
+new = '''.or(message.entry.message.created_at_ms), // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-module/src/app_reader/broca.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::broca::tests::broca_written_at_reaches_page_history_full_and_claim_rows"]
+
+[[control]]
+id = "broca-reader-incarnation-claim"
+guards = "A recycled session key cannot vouch for unrelated mids at the same history counter"
+file = "crates/thalamus-app-reader/src/source.rs"
+old = 'Some(lineage) => format!("history:{version}:lineage:{lineage}"),'
+new = 'Some(_lineage) => format!("history:{version}"), // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-module/src/app_reader/broca.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::broca::tests::a_recycled_session_key_cannot_match_old_mids_at_history_zero"]

@@ -27,6 +27,8 @@ struct Entry {
         alias = "timestamp_ms"
     )]
     created_at_ms: Option<i64>,
+    #[serde(default)]
+    written_at: Option<i64>,
     #[serde(default, alias = "completedAtMs", alias = "completed_at")]
     completed_at_ms: Option<i64>,
     #[serde(default)]
@@ -374,7 +376,8 @@ fn project(
         written_at: message
             .entry
             .created_at_ms
-            .or(message.entry.message.created_at_ms),
+            .or(message.entry.message.created_at_ms)
+            .or(message.entry.written_at),
         display,
     }
 }
@@ -436,6 +439,7 @@ fn timestamp(raw: &Value) -> Option<i64> {
         "createdAt",
         "timestampMs",
         "timestamp_ms",
+        "written_at",
     ]
     .into_iter()
     .find_map(|key| raw.get(key).and_then(Value::as_i64))
