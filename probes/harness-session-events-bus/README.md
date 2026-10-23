@@ -62,14 +62,16 @@ from the supervised private generation, never from operator environment input.
 
 ## Dependency isolation and checks
 
-The first attempt added the kit as a module dev-dependency. That introduced
-subc-protocol 0.32, subc-client-rs 0.29, subc-control 0.31 and subc-transport 0.13
-alongside the workspace's older wire group; `probes/pin_reachability.py` refused
-the lock/daemon version mismatch. The ignored-test catalogue (which refuses
+The first attempt added the kit as a module dev-dependency. That introduced older
+wire crates alongside the workspace's wire group; `probes/pin_reachability.py`
+refused the lock/daemon version mismatch. The ignored-test catalogue (which refuses
 unregistered ignored tests) and latch audit (which inventories persistent verdict
-slots) passed. The test was
-therefore moved here with its own workspace and lockfile. The root workspace's
-pins, daemon revision and Cargo.lock are unchanged. The kit remains a versioned
+slots) passed. The test was therefore moved here with its own workspace and lockfile.
+This workspace links the same wire group as the root workspace, kept level with it
+so the two never disagree: subc-protocol 0.33, subc-client-rs 0.31, subc-control
+0.33, subc-transport 0.14 and subc-os 0.1.16, with the bus testkit at 0.2.0 because
+that is the release built on that group. The root workspace's pins, daemon revision
+and Cargo.lock are unchanged. The kit remains a versioned
 **dev-dependency**, only in this separate package; the harness module is consumed
 by path with the opt-in `test-support` feature. The old transport-only unit smoke
 was removed, not left as a second unregistered ignored test.
