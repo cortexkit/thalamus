@@ -89,6 +89,31 @@ impl Watch {
     }
 }
 
+/// Put each late send outcome for `session` on its transcript watch, as its own
+/// notice beside the claim replies: a worker steer that expired before a run took
+/// it is the app's only word that the message was never delivered. Never returns;
+/// the watch's own end stops it.
+async fn forward_late(
+    host: &Watch,
+    mut outcomes: tokio::sync::broadcast::Receiver<super::send::LateOutcome>,
+    session: &str,
+) -> std::convert::Infallible {
+    loop {
+        match outcomes.recv().await {
+            Ok(outcome) if outcome.session == session => {
+                let body = serde_json::to_vec(&outcome.notice).expect("a JSON value serializes");
+                if host.emit_body(body).await.is_err() {
+                    return std::future::pending().await;
+                }
+            }
+            Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                return std::future::pending().await
+            }
+        }
+    }
+}
+
 /// A stop interrupts source reads and stalled writes, not just the loop's idle wait.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn serve(
@@ -114,6 +139,9 @@ pub(super) async fn serve(
     };
     let ended = slot.ended();
     let cancelled = host.cancelled.clone();
+    // Subscribed before the watch starts, so an outcome settled while the session
+    // is still being resolved is not missed.
+    let late = host.app.sends.late_outcomes();
     let work = async {
         let selection = if method == DISPLAY_WATCH {
             let request = DisplayReadRequest::parse(&host.params)
@@ -126,6 +154,7 @@ pub(super) async fn serve(
                 .ok()
                 .map(|request| (request.session_id, request.requested_harness))
         };
+        let watched = selection.as_ref().map(|(session, _)| session.clone());
         let source_watch = if let Some((session, harness)) = selection {
             host.app
                 .resolver
@@ -149,10 +178,17 @@ pub(super) async fn serve(
                 TranscriptWatchEnd::Refused(e) => Err((e.code.to_owned(), e.message)),
             }
         };
+        let forwarding = async {
+            match (method == DISPLAY_WATCH, watched) {
+                (false, Some(session)) => forward_late(&host, late, &session).await,
+                _ => std::future::pending().await,
+            }
+        };
         tokio::select! {
             biased;
             _ = source_lost(source_watch.live) => Ok(()),
             result = running => result,
+            never = forwarding => match never {},
         }
     };
     // Keep independent receivers: `work` may be borrowing the host mutably during resolution.

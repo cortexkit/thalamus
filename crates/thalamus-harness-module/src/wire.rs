@@ -239,6 +239,8 @@ pub(crate) struct Opened {
     pub(crate) runner: Option<Arc<crate::runner::Runner>>,
     /// Session events and compaction notices share one renewable bus credential.
     pub(crate) bus: Arc<crate::session_events::live::LiveBus>,
+    /// Receipts that answer a repeated app send without sending it again.
+    pub(crate) app_sends: Arc<crate::app_reader::send_store::Receipts>,
     #[cfg(test)]
     pub(crate) scan_move: tokio::sync::watch::Receiver<bool>,
 }
@@ -340,11 +342,13 @@ pub(crate) fn open_runtime(
         }
         _ => None,
     };
+    let app_sends = crate::app_reader::send_store::Receipts::open(store.clone())?;
     Ok(Opened {
         manager,
         participant,
         runner,
         bus,
+        app_sends,
         #[cfg(test)]
         scan_move,
     })
@@ -469,7 +473,7 @@ async fn run_inner(
             )
         });
     let boot = tokio::task::spawn_blocking(move || open_ledger(&ack)).await?;
-    let (ledger, manager, door, participant, runner) = match boot {
+    let (ledger, manager, door, participant, runner, app_sends) = match boot {
         Ok((store, ledger, root)) => {
             let high_water = ledger
                 .lock()
@@ -497,6 +501,7 @@ async fn run_inner(
                 participant,
                 runner,
                 bus,
+                app_sends,
                 ..
             } = open_runtime(
                 runtime_config()?,
@@ -516,7 +521,14 @@ async fn run_inner(
                 events.start_with_bus(bus);
                 observe(events.clone());
             }
-            (Some(ledger), manager, door, participant, runner)
+            (
+                Some(ledger),
+                manager,
+                door,
+                participant,
+                runner,
+                Some(app_sends),
+            )
         }
         Err(e) => {
             health.storage(Some(e.to_string()));
@@ -525,6 +537,7 @@ async fn run_inner(
                 None,
                 Arc::new(thalamus_harness::agent_data::UnwiredDoor)
                     as Arc<dyn thalamus_harness::agent_data::Door + Send + Sync>,
+                None,
                 None,
                 None,
             )
@@ -561,7 +574,7 @@ async fn run_inner(
         Ok::<_, Error>(())
     });
     let result = tokio::select! {
-        result = serve_with_app_participant(&mut reader, &tx, ledger.clone(), health.clone(), manager.clone(), door, participant, runner.clone(), AppReaderInit::Lazy(app_resolver)) => result,
+        result = serve_with_app_participant(&mut reader, &tx, ledger.clone(), health.clone(), manager.clone(), door, participant, runner.clone(), AppReaderInit::Lazy(app_resolver, app_sends)) => result,
         result = &mut writer_task => match result { Ok(Ok(())) => Ok(()), Ok(Err(e)) => Err(e), Err(e) => Err(e.into()) },
     };
     if let Some(watcher) = backup_watcher {
@@ -717,7 +730,13 @@ async fn serve_with_participant<R: AsyncRead + Unpin>(
 
 enum AppReaderInit {
     Ready(Arc<crate::app_reader::AppReader>),
-    Lazy(Arc<crate::app_reader::broca::LazyBrocaSources>),
+    /// The daemon-backed reader and sender, with the store that keeps send receipts
+    /// (absent when the store could not be opened: sends then go unrecorded, and
+    /// only the runner's own key keeps a repeat from being delivered twice).
+    Lazy(
+        Arc<crate::app_reader::broca::LazyBrocaSources>,
+        Option<Arc<crate::app_reader::send_store::Receipts>>,
+    ),
 }
 
 #[cfg(test)]
@@ -736,7 +755,7 @@ pub(crate) async fn serve_with_lazy_app_reader<R: AsyncRead + Unpin>(
         Arc::new(thalamus_harness::agent_data::UnwiredDoor),
         None,
         None,
-        AppReaderInit::Lazy(app_resolver),
+        AppReaderInit::Lazy(app_resolver, None),
     )
     .await
 }
@@ -774,10 +793,23 @@ async fn serve_with_app_participant<R: AsyncRead + Unpin>(
     runner: Option<Arc<crate::runner::Runner>>,
     app: AppReaderInit,
 ) -> Result<(), Error> {
-    let app = match app {
-        AppReaderInit::Ready(app) => app,
-        AppReaderInit::Lazy(app_resolver) => {
-            Arc::new(crate::app_reader::AppReader::new(app_resolver))
+    let (app, background) = match app {
+        AppReaderInit::Ready(app) => (app, Vec::new()),
+        AppReaderInit::Lazy(app_resolver, receipts) => {
+            let sends = Arc::new(crate::app_reader::send::Sender::new(
+                app_resolver.clone(),
+                receipts,
+            ));
+            // Receipt pruning, and the sweep that resumes worker steers held when
+            // the module last stopped; both run in the background.
+            let background = sends.start();
+            (
+                Arc::new(crate::app_reader::AppReader::with_sender(
+                    app_resolver,
+                    sends,
+                )),
+                background,
+            )
         }
     };
     let mut app_connection = crate::app_reader::Connection::new(app);
@@ -1080,6 +1112,9 @@ async fn serve_with_app_participant<R: AsyncRead + Unpin>(
     }
     }.await;
     app_connection.shutdown().await;
+    for task in background {
+        task.abort();
+    }
     result
 }
 

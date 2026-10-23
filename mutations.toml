@@ -49,6 +49,83 @@ build_timeout_s = 600
 after = "FrameType::Goodbye => {"
 before = "FrameType::Push if frame.header.channel == 0 => {"
 
+# App sends: who may send, repeats, what a worker takes, and when its steer expires.
+
+[[control]]
+id = "app-send-admission-callosum-only"
+guards = "The apps' send admits only Callosum's unscoped routes; any other module is refused before the runner is reached."
+file = "crates/thalamus-harness-module/src/app_reader.rs"
+old = "if module_id == \"callosum\""
+new = "if module_id == \"callosum\" || method == SEND // NON-VACUITY BREAK: admit any module to the send"
+test_file = "crates/thalamus-harness-module/src/app_reader/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::tests::app_reads_admit_only_unscoped_callosum_routes"]
+timeout_s = 120
+build_timeout_s = 600
+
+[[control]]
+id = "app-send-repeat-answers-first-receipt"
+guards = "A repeat of an app message within 48 hours answers the first receipt as a duplicate and never reaches the runner."
+file = "crates/thalamus-harness-module/src/app_reader/send.rs"
+old = "if let Some(stored) = self.stored(&request.session, id)? {"
+new = "if let Some(stored) = self.stored(&request.session, id)?.filter(|_| false) { // NON-VACUITY BREAK: ignore stored receipts"
+test_file = "crates/thalamus-harness-module/src/app_reader/send/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::send::tests::a_repeat_within_48_hours_answers_the_first_receipt_and_never_reaches_the_runner"]
+timeout_s = 120
+build_timeout_s = 600
+
+[[control]]
+id = "app-send-worker-steer-only"
+guards = "A worker session takes only a steer from the apps: an interrupt is refused, never turned into a steer."
+file = "crates/thalamus-harness-module/src/app_reader/send.rs"
+old = "if worker && requested != Mode::Interrupt {"
+new = "if worker { // NON-VACUITY BREAK: steer a worker whatever mode was asked"
+test_file = "crates/thalamus-harness-module/src/app_reader/send/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::send::tests::a_worker_takes_only_a_steer_into_its_running_turn_that_expires_after_sixty_seconds"]
+timeout_s = 120
+build_timeout_s = 600
+
+[[control]]
+id = "app-send-worker-steer-expires"
+guards = "A worker steer from the apps carries an expiry sixty seconds out, so a run that ends first never receives it later."
+file = "crates/thalamus-harness-module/src/app_reader/send.rs"
+old = "DeliveryOrder::new(vec![Order::Steer]).with_expires_at_ms(expires.max(0) as u64),"
+new = "DeliveryOrder::new(vec![Order::Steer]), // NON-VACUITY BREAK: a worker steer that never expires"
+test_file = "crates/thalamus-harness-module/src/app_reader/send/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::send::tests::a_worker_takes_only_a_steer_into_its_running_turn_that_expires_after_sixty_seconds"]
+timeout_s = 120
+build_timeout_s = 600
+
+[[control]]
+id = "app-send-follow-resumes-on-start"
+guards = "A worker steer held when the module stopped is followed again on start, so its expiry is still reported and its receipt settled from send.status."
+file = "crates/thalamus-harness-module/src/app_reader/send.rs"
+old = "Some(sender) => sender.recover().await,"
+new = "Some(_sender) => {} // NON-VACUITY BREAK: never resume held steers on start"
+test_file = "crates/thalamus-harness-module/src/app_reader/send/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::send::tests::a_restart_during_the_follow_still_reports_the_expiry", "app_reader::send::tests::a_restart_after_the_deadline_settles_each_held_steer_from_send_status"]
+timeout_s = 180
+build_timeout_s = 600
+
 # App display mapping, pacing and byte-verbatim phone samples.
 
 [[control]]
@@ -16659,9 +16736,9 @@ build_timeout_s = 600
 id = "app-broca-startup-does-not-connect"
 guards = "Optional app-reader consumer connectivity cannot stop module startup or inbound health replies."
 file = "crates/thalamus-harness-module/src/wire.rs"
-old = '            Arc::new(crate::app_reader::AppReader::new(app_resolver))'
-new = '''            app_resolver.connected().await.map_err(|error| error.message)?; // NON-VACUITY BREAK: connect optional readers before serving health
-            Arc::new(crate::app_reader::AppReader::new(app_resolver))'''
+old = '            let background = sends.start();'
+new = '''            let background = sends.start();
+            app_resolver.connected().await.map_err(|error| error.message)?; // NON-VACUITY BREAK: connect optional readers before serving health'''
 test_file = "crates/thalamus-harness-module/src/app_reader/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-module"

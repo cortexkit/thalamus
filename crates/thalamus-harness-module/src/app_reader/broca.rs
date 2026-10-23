@@ -31,6 +31,7 @@ use tokio::sync::{broadcast, watch};
 use super::{
     display_hub::DisplayHub,
     resolve::{DaemonEntorhinal, Resolved, Resolver, SessionRef, BROCA_RUNNER_MODULE_ID},
+    send::{RunnerError, SendTarget, SendTargets},
     SourceResolver, SourceWatch,
 };
 
@@ -167,6 +168,13 @@ impl SourceResolver for LazyBrocaSources {
     }
 }
 
+#[async_trait]
+impl SendTargets for LazyBrocaSources {
+    async fn open(&self, session: &str) -> Result<Arc<dyn SendTarget>, ReadError> {
+        self.connected().await?.send_target(session).await
+    }
+}
+
 pub const SUBSCRIPTION_LINGER: Duration = Duration::from_secs(60);
 const SOURCE_PAGE_LIMIT: u32 = 100;
 const MAX_SOURCE_PAGES: usize = 64;
@@ -205,6 +213,12 @@ pub trait BrocaRoute: Send + Sync {
 #[async_trait]
 pub trait BrocaRoutes: Send + Sync {
     async fn open(&self, resolved: &Resolved) -> Result<Arc<dyn BrocaRoute>, ReadError>;
+
+    /// The session's send path, for the apps' send. Kept apart from [`BrocaRoute`],
+    /// whose calls are observation only.
+    fn sender(&self, _resolved: &Resolved) -> Option<Arc<dyn SendTarget>> {
+        None
+    }
 }
 
 struct DaemonRoutes {
@@ -223,6 +237,78 @@ impl BrocaRoutes for DaemonRoutes {
             resolved: resolved.clone(),
         }))
     }
+
+    fn sender(&self, resolved: &Resolved) -> Option<Arc<dyn SendTarget>> {
+        Some(Arc::new(DaemonSender {
+            calls: self.calls.clone(),
+            principal: self.principal.clone(),
+            resolved: resolved.clone(),
+        }))
+    }
+}
+
+/// Calls into one Broca session as `thalamus-harness`, the sender core's plans
+/// name. The route's attested principal, never a request field, is what Broca
+/// checks against the plan.
+struct DaemonSender {
+    calls: Arc<SubcConsumer>,
+    principal: ConsumerIdentity,
+    resolved: Resolved,
+}
+
+#[async_trait]
+impl SendTarget for DaemonSender {
+    fn reference(&self) -> &SessionRef {
+        &self.resolved.reference
+    }
+
+    async fn call(&self, method: &'static str, params: Value) -> Result<Value, RunnerError> {
+        let bytes = self
+            .calls
+            .call(
+                target(&self.resolved),
+                self.resolved.identity(),
+                json!({"method": method, "params": params})
+                    .to_string()
+                    .into_bytes(),
+                CallOptions {
+                    consumer_identity: Some(self.principal.clone()),
+                    role_versions: versions(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|error| match error {
+                CallError::Module(body) => RunnerError::Refused {
+                    code: body.code,
+                    message: body.message,
+                    detail: body.detail,
+                },
+                other => RunnerError::Unreachable(format!("Broca: {other}")),
+            })?;
+        let value: Value =
+            serde_json::from_slice(&bytes).map_err(|error| RunnerError::Refused {
+                code: "invalid_provider_reply".into(),
+                message: error.to_string(),
+                detail: None,
+            })?;
+        runner_result(value)
+    }
+}
+
+/// A runner reply is either a result or a refusal envelope `{code, message, detail?}`.
+pub(crate) fn runner_result(value: Value) -> Result<Value, RunnerError> {
+    if let Some(code) = value.get("code").and_then(Value::as_str) {
+        return Err(RunnerError::Refused {
+            code: code.into(),
+            message: value["message"].as_str().unwrap_or_default().into(),
+            detail: value
+                .get("detail")
+                .filter(|detail| !detail.is_null())
+                .cloned(),
+        });
+    }
+    Ok(value.get("result").cloned().unwrap_or(value))
 }
 
 struct DaemonRoute {
@@ -393,6 +479,20 @@ impl BrocaSources {
                 principal,
             }),
         ))
+    }
+
+    /// Resolve the app's session the way a read does, then open its send path.
+    pub async fn send_target(&self, session: &str) -> Result<Arc<dyn SendTarget>, ReadError> {
+        let resolved = self
+            .resolver
+            .resolve(&SessionRef {
+                runner: BROCA_RUNNER_MODULE_ID.into(),
+                session: session.into(),
+            })
+            .await?;
+        self.routes.sender(&resolved).ok_or_else(|| {
+            ReadError::new("provider_unavailable", "no Broca send path is connected")
+        })
     }
 
     pub async fn source(&self, reference: &SessionRef) -> Result<Arc<BrocaSource>, ReadError> {

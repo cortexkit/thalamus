@@ -95,6 +95,66 @@ impl SourceResolver for FakeResolver {
     }
 }
 
+/// A runner session behind the app send: a worker's (when `worker` is set), whose
+/// plan grants only steers, or a head's. A held steer expires once `expired` is set.
+#[derive(Default)]
+struct FakeSends {
+    opened: AtomicUsize,
+    calls: AtomicUsize,
+    worker: AtomicBool,
+    expired: AtomicBool,
+}
+
+struct FakeSendTarget(Arc<FakeSends>, resolve::SessionRef);
+
+#[async_trait]
+impl send::SendTarget for FakeSendTarget {
+    fn reference(&self) -> &resolve::SessionRef {
+        &self.1
+    }
+    async fn call(&self, method: &'static str, params: Value) -> Result<Value, send::RunnerError> {
+        self.0.calls.fetch_add(1, Ordering::SeqCst);
+        if method == "session.head" {
+            return Ok(json!({"last_run_state": {"run_id": "r1", "state": "active"}}));
+        }
+        let starts = params["delivery"]
+            .as_array()
+            .is_some_and(|modes| modes.contains(&json!("idle_start")));
+        if self.0.worker.load(Ordering::SeqCst) && starts {
+            return Err(send::RunnerError::Refused {
+                code: "invalid_params".into(),
+                message: "the session's plan does not let module thalamus-harness start runs"
+                    .into(),
+                detail: Some(json!({"field": "delivery"})),
+            });
+        }
+        if self.0.expired.load(Ordering::SeqCst) {
+            return Ok(json!({"state": "expired"}));
+        }
+        Ok(if starts {
+            json!({"state": "active", "run_id": "r1"})
+        } else {
+            json!({"state": "pending", "submission_id": "sub-1"})
+        })
+    }
+}
+
+struct SharedSends(Arc<FakeSends>);
+
+#[async_trait]
+impl send::SendTargets for SharedSends {
+    async fn open(&self, session: &str) -> Result<Arc<dyn send::SendTarget>, ReadError> {
+        self.0.opened.fetch_add(1, Ordering::SeqCst);
+        Ok(Arc::new(FakeSendTarget(
+            self.0.clone(),
+            resolve::SessionRef {
+                runner: "broca".into(),
+                session: session.into(),
+            },
+        )))
+    }
+}
+
 fn binding(harness: &str) -> RouteBinding {
     (
         Some(Principal::Reserved {
@@ -131,12 +191,15 @@ struct Harness {
     task: tokio::task::JoinHandle<Result<(), crate::Error>>,
     app: Arc<AppReader>,
     resolver: Arc<FakeResolver>,
+    sends: Arc<FakeSends>,
 }
 
 impl Harness {
     fn new() -> Self {
         let resolver = Arc::new(FakeResolver::default());
-        let app = Arc::new(AppReader::new(resolver.clone()));
+        let sends = Arc::new(FakeSends::default());
+        let sender = send::Sender::new(Arc::new(SharedSends(sends.clone())), None);
+        let app = Arc::new(AppReader::with_sender(resolver.clone(), Arc::new(sender)));
         let (input, mut reader) = tokio::io::duplex(1024 * 1024);
         let (tx, output) = mpsc::channel(256);
         let serving = app.clone();
@@ -149,6 +212,7 @@ impl Harness {
             task,
             app,
             resolver,
+            sends,
         }
     }
 
@@ -158,7 +222,10 @@ impl Harness {
             .unwrap();
     }
     async fn next(&mut self) -> Frame {
-        tokio::time::timeout(std::time::Duration::from_secs(3), self.output.recv())
+        self.next_within(3).await
+    }
+    async fn next_within(&mut self, seconds: u64) -> Frame {
+        tokio::time::timeout(std::time::Duration::from_secs(seconds), self.output.recv())
             .await
             .expect("the frame loop must reply or end the stream")
             .expect("egress remains open")
@@ -199,7 +266,9 @@ impl Harness {
 }
 
 fn params(method: &str, session: &str) -> Value {
-    if method == TRANSCRIPT_WATCH {
+    if method == SEND {
+        json!({"session":session, "text":"hello", "clientMessageId":"m1"})
+    } else if method == TRANSCRIPT_WATCH {
         json!({"session":session,"claim":{"heldFloorMessageId":"m1","sinceMessageId":"m1","heldVersion":"history:1"}})
     } else {
         json!({"session":session})
@@ -357,7 +426,7 @@ async fn app_reads_admit_only_unscoped_callosum_routes() {
     };
     cases.push(("wrong surface", service, false));
     for (label, b, allowed) in cases {
-        for method in METHODS {
+        for method in METHODS.into_iter().chain([SEND]) {
             let mut h = Harness::new();
             h.app.display.ingest("s", DisplayInput::TurnEnd);
             h.app.display.ingest("s", DisplayInput::Reset);
@@ -378,6 +447,10 @@ async fn app_reads_admit_only_unscoped_callosum_routes() {
                 if method.starts_with("session.transcript") {
                     assert!(h.resolver.source.reads.load(Ordering::SeqCst) > 0);
                 }
+                if method == SEND {
+                    assert_eq!(body(&reply)["result"]["ok"], true, "{label}");
+                    assert_eq!(h.sends.calls.load(Ordering::SeqCst), 1, "{label}");
+                }
             } else {
                 assert_eq!(reply.header.ty, FrameType::Error, "{label} {method}");
                 assert_eq!(
@@ -387,6 +460,9 @@ async fn app_reads_admit_only_unscoped_callosum_routes() {
                 );
                 assert_eq!(h.resolver.resolutions.load(Ordering::SeqCst), 0);
                 assert_eq!(h.resolver.source.reads.load(Ordering::SeqCst), 0);
+                // A refused send reaches neither the session lookup nor a runner.
+                assert_eq!(h.sends.opened.load(Ordering::SeqCst), 0, "{label}");
+                assert_eq!(h.sends.calls.load(Ordering::SeqCst), 0, "{label}");
             }
             h.finish().await;
         }
@@ -395,7 +471,7 @@ async fn app_reads_admit_only_unscoped_callosum_routes() {
 
 #[tokio::test]
 async fn refused_callers_cannot_probe_session_existence_or_request_validity() {
-    for method in METHODS {
+    for method in METHODS.into_iter().chain([SEND]) {
         let mut h = Harness::new();
         let mut b = binding("fed-phone:spoofed");
         b.0 = Some(Principal::Direct);
@@ -417,8 +493,61 @@ async fn refused_callers_cannot_probe_session_existence_or_request_validity() {
         assert_eq!(h.resolver.resolutions.load(Ordering::SeqCst), 0);
         assert_eq!(h.resolver.source.reads.load(Ordering::SeqCst), 0);
         assert_eq!(h.app.watches.open_count(), 0);
+        assert_eq!(h.sends.opened.load(Ordering::SeqCst), 0);
+        assert_eq!(h.sends.calls.load(Ordering::SeqCst), 0);
         h.finish().await;
     }
+}
+
+#[test]
+fn the_send_is_advertised_as_a_mutation_beside_the_reads() {
+    let manifest = serde_json::to_value(crate::wire::manifest(None)).unwrap();
+    let surface = manifest["provides"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|role| role["role"] == "management_surface")
+        .unwrap();
+    let send = surface["operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|op| op["name"] == SEND)
+        .expect("the send is advertised");
+    assert_eq!(send["kind"], "mutate");
+    assert!(manifest["operation_delivery"][SEND].is_null());
+}
+
+/// A worker steer no run takes expires, and the app's transcript watch on that
+/// session carries the late outcome as its own notice.
+#[tokio::test]
+async fn an_expired_worker_steer_is_reported_on_the_sessions_transcript_watch() {
+    let mut h = Harness::new();
+    h.sends.worker.store(true, Ordering::SeqCst);
+    h.bind(7, 1, binding("fed-phone:fp")).await;
+    h.request(TRANSCRIPT_WATCH, 1, params(TRANSCRIPT_WATCH, "s"))
+        .await;
+    assert_eq!(h.next().await.header.ty, FrameType::StreamData);
+    h.request(SEND, 2, params(SEND, "s")).await;
+    let receipt = h.next().await;
+    assert_eq!(receipt.header.ty, FrameType::Response);
+    assert_eq!(body(&receipt)["result"]["ok"], true);
+    h.sends.expired.store(true, Ordering::SeqCst);
+    let mut notice = None;
+    // The sender checks a held steer every five seconds.
+    for _ in 0..4 {
+        let frame = h.next_within(15).await;
+        if frame.header.corr == 1 && body(&frame).get("sendOutcome").is_some() {
+            notice = Some(body(&frame));
+            break;
+        }
+    }
+    let notice = notice.expect("the late outcome reaches the watch");
+    assert_eq!(notice["sendOutcome"]["code"], "steer_expired");
+    assert_eq!(notice["sendOutcome"]["clientMessageId"], "m1");
+    assert_eq!(notice["sendOutcome"]["session"], "s");
+    assert_eq!(notice["sendOutcome"]["terminal"], true);
+    h.finish().await;
 }
 
 #[tokio::test]

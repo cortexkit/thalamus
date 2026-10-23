@@ -4,6 +4,8 @@ pub mod broca;
 pub mod display_hub;
 pub mod resolve;
 mod route;
+pub mod send;
+pub mod send_store;
 
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -28,6 +30,9 @@ pub const METHODS: [&str; 4] = [
     DISPLAY_READ,
     DISPLAY_WATCH,
 ];
+/// The apps' send keeps core's operation name, so the apps change only the module
+/// they address.
+pub const SEND: &str = thalamus_app_reader::send::OPERATION;
 
 pub fn operations() -> Vec<ManagementOperation> {
     METHODS
@@ -37,6 +42,11 @@ pub fn operations() -> Vec<ManagementOperation> {
             kind: ManagementOperationKind::Query,
             description: None,
         })
+        .chain([ManagementOperation {
+            name: SEND.into(),
+            kind: ManagementOperationKind::Mutate,
+            description: None,
+        }])
         .collect()
 }
 
@@ -134,11 +144,24 @@ impl SourceResolver for UnwiredResolver {
     }
 }
 
+struct UnwiredTargets;
+
+#[async_trait]
+impl send::SendTargets for UnwiredTargets {
+    async fn open(&self, _: &str) -> Result<Arc<dyn send::SendTarget>, ReadError> {
+        Err(ReadError::new(
+            "provider_unavailable",
+            "no runner connection is configured for app sends",
+        ))
+    }
+}
+
 pub struct AppReader {
     resolver: Arc<dyn SourceResolver>,
     reader: TranscriptReader,
     pub display: Arc<display_hub::DisplayHub>,
     pub watches: Arc<WatchRegistry>,
+    pub sends: Arc<send::Sender>,
 }
 
 impl Default for AppReader {
@@ -149,11 +172,19 @@ impl Default for AppReader {
 
 impl AppReader {
     pub fn new(resolver: Arc<dyn SourceResolver>) -> Self {
+        Self::with_sender(
+            resolver,
+            Arc::new(send::Sender::new(Arc::new(UnwiredTargets), None)),
+        )
+    }
+
+    pub fn with_sender(resolver: Arc<dyn SourceResolver>, sends: Arc<send::Sender>) -> Self {
         Self {
             resolver,
             reader: TranscriptReader::default(),
             display: Arc::default(),
             watches: Arc::default(),
+            sends,
         }
     }
 
@@ -165,6 +196,13 @@ impl AppReader {
     }
 
     async fn read(&self, method: &str, params: Value) -> Result<Value, ReadError> {
+        if method == SEND {
+            return self
+                .sends
+                .send(params)
+                .await
+                .map_err(|refusal| ReadError::new(refusal.code, refusal.message));
+        }
         if method == DISPLAY_READ {
             let request = DisplayReadRequest::parse(&params)
                 .map_err(|e| ReadError::new(e.code, e.message))?;
@@ -186,7 +224,7 @@ impl AppReader {
 pub(crate) fn request(frame: &Frame) -> Option<(String, Value)> {
     let mut body: Value = serde_json::from_slice(&frame.body).ok()?;
     let method = body.get("method")?.as_str()?.to_owned();
-    if !METHODS.contains(&method.as_str()) {
+    if !METHODS.contains(&method.as_str()) && method != SEND {
         return None;
     }
     Some((
