@@ -16795,8 +16795,8 @@ build_timeout_s = 600
 id = "app-broca-startup-does-not-connect"
 guards = "Optional app-reader consumer connectivity cannot stop module startup or inbound health replies."
 file = "crates/thalamus-harness-module/src/wire.rs"
-old = '            let background = sends.start();'
-new = '''            let background = sends.start();
+old = '            let mut background = sends.start();'
+new = '''            let mut background = sends.start();
             app_resolver.connected().await.map_err(|error| error.message)?; // NON-VACUITY BREAK: connect optional readers before serving health'''
 test_file = "crates/thalamus-harness-module/src/app_reader/tests.rs"
 runner = "cargo"
@@ -17012,3 +17012,108 @@ package = "thalamus-harness-module"
 target = "--lib"
 select = "expected"
 expect_red = ["app_reader::broca::tests::session_facts::role_describe_is_read_once_per_session_and_again_after_its_route_is_lost"]
+
+[[control]]
+id = "upload-device-binding"
+guards = "Only the device that opened an upload may send, read, finish or abort it; any other fingerprint or a route without one is refused upload_not_yours."
+file = "crates/thalamus-harness-module/src/app_reader/uploads.rs"
+old = "if row.device != device {"
+new = "if false && row.device != device { // NON-VACUITY BREAK: let any caller touch the upload"
+test_file = "crates/thalamus-harness-module/src/app_reader/uploads/tests/ops.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::uploads::tests::ops::only_the_opening_device_may_touch_an_upload"]
+timeout_s = 120
+build_timeout_s = 600
+
+[[control]]
+id = "upload-overlap-compared"
+guards = "A piece overlapping the committed prefix is compared byte for byte; different bytes are refused chunk_mismatch and nothing moves."
+file = "crates/thalamus-harness-module/src/app_reader/uploads.rs"
+old = "if held != payload[..overlap] {"
+new = "if false && held != payload[..overlap] { // NON-VACUITY BREAK: accept any overlapping bytes"
+test_file = "crates/thalamus-harness-module/src/app_reader/uploads/tests/ops.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::uploads::tests::ops::overlapping_pieces_must_match_the_bytes_already_held"]
+timeout_s = 120
+build_timeout_s = 600
+
+[[control]]
+id = "upload-offset-gap"
+guards = "A piece starting past the committed prefix is refused offset_gap and never stored."
+file = "crates/thalamus-harness-module/src/app_reader/uploads.rs"
+old = "if offset > committed {"
+new = "if false && offset > committed { // NON-VACUITY BREAK: take a piece past the prefix"
+test_file = "crates/thalamus-harness-module/src/app_reader/uploads/tests/ops.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::uploads::tests::ops::a_piece_past_the_prefix_is_refused_and_never_stored"]
+timeout_s = 120
+build_timeout_s = 600
+
+[[control]]
+id = "upload-destination-never-follows-links"
+guards = "The destination folders are inspected without following links, so a symlinked .cortexkit, uploads or date folder is refused and nothing is written through it."
+file = "crates/thalamus-harness-module/src/app_reader/uploads/destination.rs"
+old = "match std::fs::symlink_metadata(path) {"
+new = "match std::fs::metadata(path) { // NON-VACUITY BREAK: follow links in the destination chain"
+test_file = "crates/thalamus-harness-module/src/app_reader/uploads/tests/ops.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::uploads::tests::ops::a_symlink_anywhere_in_the_destination_chain_is_refused"]
+timeout_s = 120
+build_timeout_s = 600
+
+[[control]]
+id = "upload-finish-checksum"
+guards = "Finish verifies the size and SHA-256 of the bytes in the destination and refuses checksum_mismatch, leaving no file behind."
+file = "crates/thalamus-harness-module/src/app_reader/uploads/destination.rs"
+old = "if size != request.size || sha256 != request.sha256 {"
+new = "if false && (size != request.size || sha256 != request.sha256) { // NON-VACUITY BREAK: skip the destination checksum"
+test_file = "crates/thalamus-harness-module/src/app_reader/uploads/tests/ops.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::uploads::tests::ops::finish_checks_the_size_and_checksum_and_leaves_nothing_on_a_mismatch"]
+timeout_s = 120
+build_timeout_s = 600
+
+[[control]]
+id = "upload-finish-idempotent"
+guards = "A repeated finish answers the recorded path and size, across restarts, for 30 days."
+file = "crates/thalamus-harness-module/src/app_reader/uploads.rs"
+old = "if let (State::Finished, Some(placed)) = (row.state, &row.placed) {"
+new = "if let (State::Expired, Some(placed)) = (row.state, &row.placed) { // NON-VACUITY BREAK: forget the recorded answer"
+test_file = "crates/thalamus-harness-module/src/app_reader/uploads/tests/ops.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::uploads::tests::ops::a_lost_finish_reply_is_answered_again_with_the_same_path"]
+timeout_s = 120
+build_timeout_s = 600
+
+[[control]]
+id = "upload-cleanup-spares-edited-files"
+guards = "After 30 days cleanup removes a finished file only while it is still exactly the file written; an edited file is left alone."
+file = "crates/thalamus-harness-module/src/app_reader/uploads.rs"
+old = "if unchanged(placed, row.size) {"
+new = "if true || unchanged(placed, row.size) { // NON-VACUITY BREAK: remove edited files too"
+test_file = "crates/thalamus-harness-module/src/app_reader/uploads/tests/ops.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::uploads::tests::ops::cleanup_removes_only_unchanged_files_after_thirty_days"]
+timeout_s = 120
+build_timeout_s = 600

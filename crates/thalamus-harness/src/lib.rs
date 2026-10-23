@@ -2,6 +2,7 @@
 //! `process_identity` reads and signals processes a host has already launched.
 pub mod background;
 pub mod contract;
+pub mod files;
 pub mod high_water;
 pub mod ledger;
 pub mod liveness;

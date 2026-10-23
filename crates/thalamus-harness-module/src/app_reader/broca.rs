@@ -165,6 +165,10 @@ impl SourceResolver for LazyBrocaSources {
         SourceResolver::resolve(self.connected().await?.as_ref(), session, harness).await
     }
 
+    async fn project_root(&self, session: &str) -> Result<std::path::PathBuf, ReadError> {
+        self.connected().await?.project_root(session).await
+    }
+
     async fn watch(
         &self,
         session: &str,
@@ -571,6 +575,17 @@ impl SourceResolver for BrocaSources {
             })
             .await?;
         Ok(())
+    }
+
+    async fn project_root(&self, session: &str) -> Result<std::path::PathBuf, ReadError> {
+        Ok(self
+            .resolver
+            .resolve(&SessionRef {
+                runner: BROCA_RUNNER_MODULE_ID.into(),
+                session: session.into(),
+            })
+            .await?
+            .project_root)
     }
 
     async fn resolve(
@@ -2411,7 +2426,7 @@ mod tests {
             )),
         );
         connection
-            .dispatch(frame, Some(binding), method.into(), params, tx)
+            .dispatch(frame, Some(binding), method.into(), params, None, tx)
             .await
             .unwrap();
     }

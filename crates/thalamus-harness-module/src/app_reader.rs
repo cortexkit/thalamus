@@ -6,8 +6,9 @@ pub mod resolve;
 mod route;
 pub mod send;
 pub mod send_store;
+pub mod uploads;
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
 use async_trait::async_trait;
 use serde_json::Value;
@@ -49,6 +50,7 @@ pub fn operations() -> Vec<ManagementOperation> {
             kind: ManagementOperationKind::Mutate,
             description: None,
         }])
+        .chain(uploads::operations())
         .collect()
 }
 
@@ -115,6 +117,16 @@ pub trait SourceResolver: Send + Sync {
         harness: Option<&str>,
     ) -> Result<Option<Arc<dyn TranscriptSource>>, ReadError>;
 
+    /// The session's project root, from its Entorhinal binding and never from the
+    /// caller, for placing uploads. A session held on another machine is refused
+    /// `session_on_other_machine`.
+    async fn project_root(&self, _session: &str) -> Result<PathBuf, ReadError> {
+        Err(ReadError::new(
+            "provider_unavailable",
+            "no session resolver is configured for uploads",
+        ))
+    }
+
     async fn watch(
         &self,
         session: &str,
@@ -169,6 +181,8 @@ pub struct AppReader {
     pub display: Arc<display_hub::DisplayHub>,
     pub watches: Arc<WatchRegistry>,
     pub sends: Arc<send::Sender>,
+    /// Absent when the module's store could not be opened: uploads are then refused.
+    pub uploads: Option<Arc<uploads::Uploads>>,
 }
 
 impl Default for AppReader {
@@ -192,7 +206,31 @@ impl AppReader {
             display: Arc::default(),
             watches: Arc::default(),
             sends,
+            uploads: None,
         }
+    }
+
+    pub fn with_uploads(mut self, uploads: Option<Arc<uploads::Uploads>>) -> Self {
+        self.uploads = uploads;
+        self
+    }
+
+    async fn upload(
+        &self,
+        caller: &Caller,
+        method: &str,
+        params: Value,
+        payload: Option<Vec<u8>>,
+    ) -> Result<Value, ReadError> {
+        let Some(uploads) = &self.uploads else {
+            return Err(ReadError::new(
+                "provider_unavailable",
+                "upload storage is unavailable",
+            ));
+        };
+        uploads
+            .serve(caller, method, params, payload, self.resolver.clone())
+            .await
     }
 
     async fn source(&self, params: &Value) -> Result<Option<Arc<dyn TranscriptSource>>, ReadError> {
@@ -238,19 +276,45 @@ impl AppReader {
     }
 }
 
+fn served(method: &str) -> bool {
+    METHODS.contains(&method) || method == SEND || uploads::METHODS.contains(&method)
+}
+
+/// An app operation a request frame carries: its method, its params, and for a
+/// framed request (`FLAG_BINARY`) the raw payload after the JSON head.
+pub(crate) struct AppRequest {
+    pub method: String,
+    pub params: Value,
+    pub payload: Option<Vec<u8>>,
+}
+
 /// Recognize names before inspecting params so admission cannot become a session-existence oracle.
-pub(crate) fn request(frame: &Frame) -> Option<(String, Value)> {
-    let mut body: Value = serde_json::from_slice(&frame.body).ok()?;
-    let method = body.get("method")?.as_str()?.to_owned();
-    if !METHODS.contains(&method.as_str()) && method != SEND {
+///
+/// A framed body is `u32 big-endian head length | JSON head | payload`; the head is the
+/// same `{method, params}` object an unframed request carries. The payload is moved
+/// out of `frame` rather than copied, so the frame kept for the reply holds only the
+/// head. A framed body that doesn't decode is not recognized here.
+pub(crate) fn request(frame: &mut Frame) -> Option<AppRequest> {
+    let (mut head, payload_len) = if frame.header.flags.is_binary() {
+        let (head, payload) = subc_protocol::framed_body::decode(&frame.body).ok()?;
+        (head, Some(payload.len()))
+    } else {
+        (serde_json::from_slice::<Value>(&frame.body).ok()?, None)
+    };
+    let method = head.get("method")?.as_str()?.to_owned();
+    if !served(&method) {
         return None;
     }
-    Some((
+    let params = head
+        .get_mut("params")
+        .map(Value::take)
+        .unwrap_or(Value::Null);
+    let payload = payload_len.map(|len| frame.body.split_off(frame.body.len() - len));
+    Some(AppRequest {
         method,
-        body.get_mut("params")
-            .map(Value::take)
-            .unwrap_or(Value::Null),
-    ))
+        params,
+        payload,
+    })
 }
 
 type Key = (u16, u32, u64);
@@ -272,19 +336,70 @@ impl Connection {
         }
     }
 
+    /// Serve one app request. `payload` is the raw bytes of a framed request,
+    /// which only an operation declaring a payload accepts.
     pub async fn dispatch(
         &mut self,
         frame: Frame,
         binding: Option<RouteBinding>,
         method: String,
         params: Value,
+        payload: Option<Vec<u8>>,
         tx: &mpsc::Sender<Frame>,
     ) -> Result<(), crate::Error> {
         while self.reads.try_join_next().is_some() {}
         while self.jobs.try_join_next().is_some() {}
         self.cancels.retain(|_, sender| sender.receiver_count() > 0);
-        if let Err(e) = admit(binding.as_ref(), &method) {
-            return crate::wire::send(tx, route::error(&frame, e.code, &e.message)?).await;
+        let caller = match admit(binding.as_ref(), &method) {
+            Ok(caller) => caller,
+            Err(e) => {
+                return crate::wire::send(tx, route::error(&frame, e.code, &e.message)?).await
+            }
+        };
+        if uploads::METHODS.contains(&method.as_str()) {
+            // The JSON head is held to the same 64 KiB as any app request; the
+            // payload is bounded by the operation's declaration instead.
+            if frame.body.len() > 4 + subc_protocol::framed_body::MAX_FRAMED_HEAD_BYTES {
+                return crate::wire::send(
+                    tx,
+                    route::error(&frame, "invalid_request", "request exceeds 64 KiB")?,
+                )
+                .await;
+            }
+            if self.reads.len() >= 64 {
+                return crate::wire::send(
+                    tx,
+                    route::error(&frame, "busy", "bounded app query queue full")?,
+                )
+                .await;
+            }
+            let app = self.app.clone();
+            let tx = tx.clone();
+            self.reads.spawn(async move {
+                let response = match app.upload(&caller, &method, params, payload).await {
+                    Ok(value) => route::frame(
+                        &frame,
+                        FrameType::Response,
+                        serde_json::to_vec(&serde_json::json!({"result": value})).unwrap(),
+                    ),
+                    Err(e) => route::read_error(&frame, &e),
+                };
+                if let Ok(response) = response {
+                    let _ = crate::wire::send(&tx, response).await;
+                }
+            });
+            return Ok(());
+        }
+        if payload.is_some() {
+            return crate::wire::send(
+                tx,
+                route::error(
+                    &frame,
+                    "invalid_request",
+                    &format!("{method} takes no payload"),
+                )?,
+            )
+            .await;
         }
         if frame.body.len() > 64 * 1024 {
             return crate::wire::send(

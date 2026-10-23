@@ -103,6 +103,8 @@ pub(crate) fn manifest_declaring(
                 .collect(),
         ))
         .operation_delivery(crate::app_reader::operation_delivery())
+        // Only `upload.chunk` takes a raw payload, up to 8 MiB per framed request.
+        .operation_payload(crate::app_reader::uploads::operation_payload())
         .provenance(Some(cli::provenance(nonce)))
         .build()
 }
@@ -241,6 +243,9 @@ pub(crate) struct Opened {
     pub(crate) bus: Arc<crate::session_events::live::LiveBus>,
     /// Receipts that answer a repeated app send without sending it again.
     pub(crate) app_sends: Arc<crate::app_reader::send_store::Receipts>,
+    /// The phone's file uploads: their rows in the store, their blobs in the data
+    /// directory.
+    pub(crate) uploads: Arc<crate::app_reader::uploads::Uploads>,
     #[cfg(test)]
     pub(crate) scan_move: tokio::sync::watch::Receiver<bool>,
 }
@@ -343,12 +348,14 @@ pub(crate) fn open_runtime(
         _ => None,
     };
     let app_sends = crate::app_reader::send_store::Receipts::open(store.clone())?;
+    let uploads = crate::app_reader::uploads::Uploads::open(store.clone(), root)?;
     Ok(Opened {
         manager,
         participant,
         runner,
         bus,
         app_sends,
+        uploads,
         #[cfg(test)]
         scan_move,
     })
@@ -473,7 +480,7 @@ async fn run_inner(
             )
         });
     let boot = tokio::task::spawn_blocking(move || open_ledger(&ack)).await?;
-    let (ledger, manager, door, participant, runner, app_sends) = match boot {
+    let (ledger, manager, door, participant, runner, app_sends, uploads) = match boot {
         Ok((store, ledger, root)) => {
             let high_water = ledger
                 .lock()
@@ -502,6 +509,7 @@ async fn run_inner(
                 runner,
                 bus,
                 app_sends,
+                uploads,
                 ..
             } = open_runtime(
                 runtime_config()?,
@@ -528,6 +536,7 @@ async fn run_inner(
                 participant,
                 runner,
                 Some(app_sends),
+                Some(uploads),
             )
         }
         Err(e) => {
@@ -537,6 +546,7 @@ async fn run_inner(
                 None,
                 Arc::new(thalamus_harness::agent_data::UnwiredDoor)
                     as Arc<dyn thalamus_harness::agent_data::Door + Send + Sync>,
+                None,
                 None,
                 None,
                 None,
@@ -574,7 +584,7 @@ async fn run_inner(
         Ok::<_, Error>(())
     });
     let result = tokio::select! {
-        result = serve_with_app_participant(&mut reader, &tx, ledger.clone(), health.clone(), manager.clone(), door, participant, runner.clone(), AppReaderInit::Lazy(app_resolver, app_sends)) => result,
+        result = serve_with_app_participant(&mut reader, &tx, ledger.clone(), health.clone(), manager.clone(), door, participant, runner.clone(), AppReaderInit::Lazy(app_resolver, app_sends, uploads)) => result,
         result = &mut writer_task => match result { Ok(Ok(())) => Ok(()), Ok(Err(e)) => Err(e), Err(e) => Err(e.into()) },
     };
     if let Some(watcher) = backup_watcher {
@@ -736,6 +746,7 @@ enum AppReaderInit {
     Lazy(
         Arc<crate::app_reader::broca::LazyBrocaSources>,
         Option<Arc<crate::app_reader::send_store::Receipts>>,
+        Option<Arc<crate::app_reader::uploads::Uploads>>,
     ),
 }
 
@@ -755,7 +766,7 @@ pub(crate) async fn serve_with_lazy_app_reader<R: AsyncRead + Unpin>(
         Arc::new(thalamus_harness::agent_data::UnwiredDoor),
         None,
         None,
-        AppReaderInit::Lazy(app_resolver, None),
+        AppReaderInit::Lazy(app_resolver, None, None),
     )
     .await
 }
@@ -795,19 +806,21 @@ async fn serve_with_app_participant<R: AsyncRead + Unpin>(
 ) -> Result<(), Error> {
     let (app, background) = match app {
         AppReaderInit::Ready(app) => (app, Vec::new()),
-        AppReaderInit::Lazy(app_resolver, receipts) => {
+        AppReaderInit::Lazy(app_resolver, receipts, uploads) => {
             let sends = Arc::new(crate::app_reader::send::Sender::new(
                 app_resolver.clone(),
                 receipts,
             ));
             // Receipt pruning, and the sweep that resumes worker steers held when
             // the module last stopped; both run in the background.
-            let background = sends.start();
+            let mut background = sends.start();
+            // Expired and finished uploads are cleaned up off the request path.
+            background.extend(uploads.as_ref().map(|uploads| uploads.start()));
             (
-                Arc::new(crate::app_reader::AppReader::with_sender(
-                    app_resolver,
-                    sends,
-                )),
+                Arc::new(
+                    crate::app_reader::AppReader::with_sender(app_resolver, sends)
+                        .with_uploads(uploads),
+                ),
                 background,
             )
         }
@@ -839,7 +852,7 @@ async fn serve_with_app_participant<R: AsyncRead + Unpin>(
     let mut closing = std::collections::BTreeSet::new();
     let result = async {
     loop {
-        let frame = match read_frame(reader).await? {
+        let mut frame = match read_frame(reader).await? {
             Some(frame) => frame,
             None => return Ok(()),
         };
@@ -941,7 +954,7 @@ async fn serve_with_app_participant<R: AsyncRead + Unpin>(
                 let binding = routes
                     .get(&(frame.header.channel, frame.header.epoch))
                     .cloned();
-                if let Some((method, params)) = crate::app_reader::request(&frame) {
+                if let Some(crate::app_reader::AppRequest { method, params, payload }) = crate::app_reader::request(&mut frame) {
                     let key = (frame.header.channel, frame.header.epoch);
                     let refusal = if closing.contains(&key) {
                         Some(("route_closing", "route admission is closed"))
@@ -955,7 +968,7 @@ async fn serve_with_app_participant<R: AsyncRead + Unpin>(
                     if let Some((code, message)) = refusal {
                         send(tx, error(&frame, code, message)?).await?;
                     } else {
-                        app_connection.dispatch(frame, binding, method, params, tx).await?;
+                        app_connection.dispatch(frame, binding, method, params, payload, tx).await?;
                     }
                     continue;
                 }
@@ -1090,12 +1103,17 @@ async fn serve_with_app_participant<R: AsyncRead + Unpin>(
                 }
                 // Every operation this module serves is matched above; anything else
                 // is refused.
-                let message = if frame.body.len() <= MAX_REQUEST_BYTES {
-                    "unknown management method"
+                let message = if frame.header.flags.is_binary() {
+                    match subc_protocol::framed_body::decode(&frame.body) {
+                        Err(error) => format!("malformed framed body: {error}"),
+                        Ok(_) => "unknown management method".into(),
+                    }
+                } else if frame.body.len() <= MAX_REQUEST_BYTES {
+                    "unknown management method".into()
                 } else {
-                    "request exceeds 64 KiB"
+                    "request exceeds 64 KiB".into()
                 };
-                send(tx, error(&frame, "invalid_request", message)?).await?;
+                send(tx, error(&frame, "invalid_request", &message)?).await?;
             }
             FrameType::Cancel => {
                 app_connection.cancel((frame.header.channel, frame.header.epoch, frame.header.corr));

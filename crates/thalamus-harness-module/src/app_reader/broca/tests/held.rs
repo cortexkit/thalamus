@@ -161,7 +161,7 @@ async fn operation(app: Arc<AppReader>, method: &str, session: &str) -> Frame {
     let (tx, mut rx) = mpsc::channel(16);
     let mut connection = Connection::new(app.clone());
     connection
-        .dispatch(request, Some(binding), method.into(), params, &tx)
+        .dispatch(request, Some(binding), method.into(), params, None, &tx)
         .await
         .unwrap();
     let reply = tokio::time::timeout(Duration::from_secs(3), rx.recv())
