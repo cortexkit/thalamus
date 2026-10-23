@@ -879,8 +879,8 @@ async fn native_owner_outage_never_changes_frozen_catalog() {
 async fn native_execution_honors_owner_deadline_not_fixed_budget() {
     let (_root, manager, owner, _, _) = native_fixture_with_clock(25, true).await;
     owner.mode.store(2, std::sync::atomic::Ordering::SeqCst);
-    // Start the real host process before pausing the shared bridge/execution clock.
-    tokio::time::pause();
+    // Keep the socket request and its guard on real time. A paused clock can skip
+    // straight to the guard while the runtime is waiting for loopback I/O.
     let reply = tokio::time::timeout(
         Duration::from_millis(500),
         native_http(
@@ -992,7 +992,8 @@ async fn provider_notice_is_current_locally_and_reaches_the_host() {
 async fn native_execution_outlives_gate_and_connection_budgets() {
     let (_root, manager, owner, _, _) = native_fixture_with_clock(3000, true).await;
     owner.mode.store(4, std::sync::atomic::Ordering::SeqCst);
-    tokio::time::pause();
+    // The bridge uses a real socket; paused time can expire its header deadline
+    // before the owner starts the deliberately slow execution.
     let reply = native_http(
         &manager,
         "/bridge/v2/native-tools/execute",

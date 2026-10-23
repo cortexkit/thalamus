@@ -8561,6 +8561,91 @@ timeout_s = 600
 build_timeout_s = 1800
 
 [[control]]
+id = "opencode-shim-held-step-real-socket-clock"
+guards = "The held-step test uses real time so socket readiness cannot race Tokio's auto-advancing header deadline. A delayed socket write with paused time must fail."
+edits = [
+  { file = "crates/thalamus-harness-module/src/bridge/shim/tests.rs", old = "#[tokio::test]\nasync fn a_runner_step_held_past_two_seconds_still_gets_its_reply() {", new = "#[tokio::test(start_paused = true)] // NON-VACUITY BREAK\nasync fn a_runner_step_held_past_two_seconds_still_gets_its_reply() {" },
+  { file = "crates/thalamus-harness-module/src/bridge.rs", old = "        let request = Request::builder()", new = '''        // NON-VACUITY BREAK: withhold the socket write for 50 ms of real time.
+        let (ready, delayed) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let _ = ready.send(());
+        });
+        delayed.await.unwrap();
+        let request = Request::builder()''' },
+]
+test_file = "crates/thalamus-harness-module/src/bridge/shim/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["bridge::shim::tests::a_runner_step_held_past_two_seconds_still_gets_its_reply"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "opencode-native-owner-deadline-real-socket-clock"
+guards = "The owner-deadline test uses real time so socket readiness cannot race its 500 ms guard. A delayed socket write with paused time must fail."
+edits = [
+  { file = "crates/thalamus-harness-module/src/opencode_tests.rs", old = "    let (_root, manager, owner, _, _) = native_fixture_with_clock(25, true).await;", new = "    let (_root, manager, owner, _, _) = native_fixture_with_clock(25, true).await;\n    tokio::time::pause(); // NON-VACUITY BREAK" },
+  { file = "crates/thalamus-harness-module/src/opencode_tests.rs", old = '''    let response = sender
+        .send_request(
+            hyper::Request::builder()
+                .method("POST")
+                .uri(path)''', new = '''    // NON-VACUITY BREAK: withhold the socket write for 50 ms of real time.
+    let (ready, delayed) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let _ = ready.send(());
+    });
+    delayed.await.unwrap();
+    let response = sender
+        .send_request(
+            hyper::Request::builder()
+                .method("POST")
+                .uri(path)''' },
+]
+test_file = "crates/thalamus-harness-module/src/opencode_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["opencode::tests::native_execution_honors_owner_deadline_not_fixed_budget"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "opencode-native-long-execution-real-socket-clock"
+guards = "The long-execution test uses real time so socket readiness cannot race the bridge header deadline. A delayed socket write with paused time must fail."
+edits = [
+  { file = "crates/thalamus-harness-module/src/opencode_tests.rs", old = "    let (_root, manager, owner, _, _) = native_fixture_with_clock(3000, true).await;", new = "    let (_root, manager, owner, _, _) = native_fixture_with_clock(3000, true).await;\n    tokio::time::pause(); // NON-VACUITY BREAK" },
+  { file = "crates/thalamus-harness-module/src/opencode_tests.rs", old = '''    let response = sender
+        .send_request(
+            hyper::Request::builder()
+                .method("POST")
+                .uri(path)''', new = '''    // NON-VACUITY BREAK: withhold the socket write for 50 ms of real time.
+    let (ready, delayed) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let _ = ready.send(());
+    });
+    delayed.await.unwrap();
+    let response = sender
+        .send_request(
+            hyper::Request::builder()
+                .method("POST")
+                .uri(path)''' },
+]
+test_file = "crates/thalamus-harness-module/src/opencode_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["opencode::tests::native_execution_outlives_gate_and_connection_budgets"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
 id = "opencode-async-compaction-setup-names-host-model"
 guards = "Setup is never sent with a placeholder model: without the send's model or the host's default it is refused by name."
 file = "crates/thalamus-harness-module/src/runner/compaction.rs"

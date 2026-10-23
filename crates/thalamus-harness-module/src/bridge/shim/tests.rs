@@ -679,10 +679,12 @@ async fn a_step_reply_carries_the_run_limits_and_a_step_past_the_limit_is_refuse
     );
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_runner_step_held_past_two_seconds_still_gets_its_reply() {
     // A step may wait for a compaction ride or a ceiling hold; the bridge must not cut
     // the plugin's connection while it waits.
+    // Keep real time: paused Tokio time can expire the header deadline while the
+    // loopback socket is waiting for the OS, before the step hook is even reached.
     let (bridge, launch, _) = managed_with_clock("shim-step-held", true).await;
     launch.set_runner_session(Some("runner-ref"));
     let steps = Arc::new(ScriptedSteps::default());
