@@ -202,8 +202,8 @@ For the current checkout that entry is:
 {"path":"/Users/sampleuser/Work/Projects/CortexKit/subconscious","mode":"read","sibling":true}
 ```
 
-From the Thalamus checkout, use the AFT `functions.bash` tool exposed to engineering
-agents. Set its `runon` option to `"linux,16c,net"` (the remote target) and `wait` to
+From the Thalamus checkout, run it through the agent `bash` tool, which can send a command
+to the build server. Set its `runon` option to `"linux,16c,net"` (the remote target) and `wait` to
 `true` (wait for completion), with `timeout: 5400000` for the full suite. Supply
 this shell command in its `command` field (the fetch needs network; the tests use
 fake models):
