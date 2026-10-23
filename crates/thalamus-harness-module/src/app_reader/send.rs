@@ -92,6 +92,11 @@ pub trait SendTarget: Send + Sync {
 /// Resolution of the app's `session` to the runner session that hosts it.
 #[async_trait]
 pub trait SendTargets: Send + Sync {
+    /// Recheck placement before replaying a receipt without opening the runner.
+    async fn validate(&self, _session: &str) -> Result<(), thalamus_app_reader::source::ReadError> {
+        Ok(())
+    }
+
     /// `Err` with `session_unknown` for a session no runner is registered for;
     /// any other error means the lookup itself failed.
     async fn open(
@@ -218,6 +223,14 @@ impl Sender {
         };
         if let Some(id) = request.client_message_id.as_deref() {
             if let Some(stored) = self.stored(&request.session, id)? {
+                self.targets
+                    .validate(&request.session)
+                    .await
+                    .map_err(|error| SendRefusal {
+                        code: error.code,
+                        message: error.message,
+                        detail: error.detail,
+                    })?;
                 if stored.digest != digest || stored.mode != requested.as_str() {
                     return Err(conflict());
                 }
@@ -229,6 +242,13 @@ impl Sender {
 
         let target = match self.targets.open(&request.session).await {
             Ok(target) => target,
+            Err(error) if error.code == "session_on_other_machine" => {
+                return Err(SendRefusal {
+                    code: error.code,
+                    message: error.message,
+                    detail: error.detail,
+                });
+            }
             Err(error) if error.code == "session_unknown" => {
                 return Err(SendRefusal::new(
                     codes::NOT_FOUND,
@@ -236,6 +256,17 @@ impl Sender {
                 ))
             }
             Err(error) if error.code == "invalid_provider_reply" => {
+                if error
+                    .detail
+                    .as_ref()
+                    .is_some_and(|detail| detail["field"] == "heldOn")
+                {
+                    return Err(SendRefusal {
+                        code: error.code,
+                        message: error.message,
+                        detail: error.detail,
+                    });
+                }
                 // The reader answers a session another harness hosts this way:
                 // Thalamus does not send to it on this path yet.
                 return Err(SendRefusal::new("provider_unavailable", error.message));

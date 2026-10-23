@@ -1,6 +1,36 @@
 # Each control injects an independent regression; never apply these edits to production.
 
 [[control]]
+id = "app-reader-refuses-held-session"
+guards = "A session whose history is held on another machine refuses app reads and watches before a runner route opens."
+file = "crates/thalamus-harness-module/src/app_reader/resolve.rs"
+old = "if let Some(machine_id) = held_on {"
+new = "if let Some(machine_id) = held_on.filter(|_| false) { // NON-VACUITY BREAK: ignore remote session placement"
+test_file = "crates/thalamus-harness-module/src/app_reader/broca/tests/held.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::broca::tests::held::held_session_refuses_reads_and_watches_before_opening_routes"]
+timeout_s = 120
+build_timeout_s = 600
+
+[[control]]
+id = "app-send-refuses-held-session"
+guards = "A send to a session held on another machine is a named refusal, never a not-sent receipt."
+file = "crates/thalamus-harness-module/src/app_reader/send.rs"
+old = "Err(error) if error.code == \"session_on_other_machine\" => {"
+new = "Err(error) if error.code == \"ignored_remote_placement\" => { // NON-VACUITY BREAK: ignore the held-session send refusal"
+test_file = "crates/thalamus-harness-module/src/app_reader/broca/tests/held.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::broca::tests::held::held_session_refuses_send_before_opening_routes_or_recording_receipts"]
+timeout_s = 120
+build_timeout_s = 600
+
+[[control]]
 id = "app-reader-admission-rejects-scoped-carriers"
 guards = "Even a daemon-attested Callosum route cannot use the app reads with a scope stamp."
 file = "crates/thalamus-harness-module/src/app_reader.rs"

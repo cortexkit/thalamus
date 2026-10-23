@@ -25,6 +25,7 @@ pub const ENQUEUE_SEND_ID_MAX_CHARS: usize = 128;
 pub struct SendRefusal {
     pub code: &'static str,
     pub message: String,
+    pub detail: Option<Value>,
 }
 
 impl SendRefusal {
@@ -32,6 +33,7 @@ impl SendRefusal {
         Self {
             code,
             message: message.into(),
+            detail: None,
         }
     }
 

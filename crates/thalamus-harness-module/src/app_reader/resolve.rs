@@ -129,6 +129,8 @@ struct RunnerBinding {
     network: Network,
     #[serde(default)]
     network_history: Vec<NetworkChange>,
+    #[serde(rename = "heldOn")]
+    held_on: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -148,6 +150,8 @@ struct RefBinding {
     harness: String,
     session_id: String,
     project_root: Option<PathBuf>,
+    #[serde(rename = "heldOn")]
+    held_on: Option<String>,
 }
 
 pub struct Resolver {
@@ -182,6 +186,7 @@ impl Resolver {
                 binding.project_root,
                 binding.network,
                 binding.network_history,
+                binding.held_on,
             );
         }
 
@@ -224,6 +229,7 @@ impl Resolver {
                     binding.project_root,
                     Network::Unknown,
                     Vec::new(),
+                    binding.held_on,
                 );
             }
         }
@@ -237,7 +243,16 @@ fn resolved(
     root: Option<PathBuf>,
     network: Network,
     network_history: Vec<NetworkChange>,
+    held_on: Option<String>,
 ) -> Result<Resolved, ReadError> {
+    // Opening the same name locally would expose an empty history or start a new conversation.
+    if let Some(machine_id) = held_on {
+        return Err(ReadError::new(
+            "session_on_other_machine",
+            "session data is held on another machine",
+        )
+        .with_detail(json!({"machine_id": machine_id})));
+    }
     let project_root = root.filter(|root| root.is_absolute()).ok_or_else(|| {
         ReadError::new(
             "session_unknown",
@@ -283,6 +298,16 @@ fn decode<T: DeserializeOwned>(reply: Value) -> Result<Option<T>, ReadError> {
     let result = reply
         .get("result")
         .ok_or_else(|| invalid(format!("entorhinal refusal or malformed reply: {reply}")))?;
+    // Keep malformed placement distinct from an unsupported harness in the send adapter.
+    if let Some(held_on) = result.get("heldOn").filter(|value| !value.is_null()) {
+        if !held_on
+            .as_str()
+            .is_some_and(|machine_id| !machine_id.trim().is_empty())
+        {
+            return Err(invalid("entorhinal heldOn must name a machine")
+                .with_detail(json!({"field":"heldOn"})));
+        }
+    }
     serde_json::from_value(result.clone())
         .map(Some)
         .map_err(|error| invalid(format!("entorhinal result: {error}")))
@@ -300,6 +325,26 @@ mod tests {
         include_str!("../../tests/fixtures/entorhinal-agent-sessions-v1/for-session.json");
     const REFERENCE: &str =
         include_str!("../../tests/fixtures/entorhinal-agent-sessions-v1/session-for-ref.json");
+
+    #[test]
+    fn published_placement_samples_keep_their_checksums() {
+        for (bytes, checksum) in [
+            (
+                include_str!(
+                    "../../tests/fixtures/entorhinal-agent-sessions-v1/sessions-held-on.json"
+                ),
+                "17df474000ecbd7c148a30c358b101cb947919073159f7f2941fff369b19e174",
+            ),
+            (
+                include_str!(
+                    "../../tests/fixtures/entorhinal-agent-sessions-v1/sessions-open.json"
+                ),
+                "01d785e934526b457d9f958ac94d8a0829526729e0f418e114ea8faab3a86af7",
+            ),
+        ] {
+            assert_eq!(format!("{:x}", Sha256::digest(bytes.as_bytes())), checksum);
+        }
+    }
 
     #[test]
     fn published_lookup_samples_decode_and_keep_their_checksums() {

@@ -145,6 +145,10 @@ impl SourceConnector for LiveConnector {
 
 #[async_trait]
 impl SourceResolver for LazyBrocaSources {
+    async fn validate_session(&self, session: &str) -> Result<(), ReadError> {
+        self.connected().await?.validate_session(session).await
+    }
+
     async fn resolve(
         &self,
         session: &str,
@@ -171,6 +175,10 @@ impl SourceResolver for LazyBrocaSources {
 
 #[async_trait]
 impl SendTargets for LazyBrocaSources {
+    async fn validate(&self, session: &str) -> Result<(), ReadError> {
+        self.connected().await?.validate_session(session).await
+    }
+
     async fn open(&self, session: &str) -> Result<Arc<dyn SendTarget>, ReadError> {
         self.connected().await?.send_target(session).await
     }
@@ -530,6 +538,16 @@ impl BrocaSources {
 
 #[async_trait]
 impl SourceResolver for BrocaSources {
+    async fn validate_session(&self, session: &str) -> Result<(), ReadError> {
+        self.resolver
+            .resolve(&SessionRef {
+                runner: BROCA_RUNNER_MODULE_ID.into(),
+                session: session.into(),
+            })
+            .await?;
+        Ok(())
+    }
+
     async fn resolve(
         &self,
         session: &str,
@@ -1229,6 +1247,8 @@ fn expired() -> ReadError {
 
 #[cfg(test)]
 mod tests {
+    mod held;
+
     use super::super::resolve::{Entorhinal, Network, NetworkChange};
     use super::*;
     use std::sync::atomic::{AtomicU64, AtomicUsize};

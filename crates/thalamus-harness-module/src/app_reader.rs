@@ -102,6 +102,11 @@ pub fn admit(binding: Option<&RouteBinding>, method: &str) -> Result<Caller, Rea
 /// Resolution is deliberately separate from authorization: refused callers never reach a source.
 #[async_trait]
 pub trait SourceResolver: Send + Sync {
+    /// Check placement for a cached read without opening a transcript route.
+    async fn validate_session(&self, _session: &str) -> Result<(), ReadError> {
+        Ok(())
+    }
+
     async fn resolve(
         &self,
         session: &str,
@@ -197,15 +202,16 @@ impl AppReader {
 
     async fn read(&self, method: &str, params: Value) -> Result<Value, ReadError> {
         if method == SEND {
-            return self
-                .sends
-                .send(params)
-                .await
-                .map_err(|refusal| ReadError::new(refusal.code, refusal.message));
+            return self.sends.send(params).await.map_err(|refusal| ReadError {
+                code: refusal.code,
+                message: refusal.message,
+                detail: refusal.detail,
+            });
         }
         if method == DISPLAY_READ {
             let request = DisplayReadRequest::parse(&params)
                 .map_err(|e| ReadError::new(e.code, e.message))?;
+            self.resolver.validate_session(request.session).await?;
             return Ok(serde_json::to_value(
                 request.read(self.display.projection(request.session).as_deref()),
             )
@@ -293,7 +299,7 @@ impl Connection {
                         FrameType::Response,
                         serde_json::to_vec(&serde_json::json!({"result": value})).unwrap(),
                     ),
-                    Err(e) => route::error(&frame, e.code, &e.message),
+                    Err(e) => route::read_error(&frame, &e),
                 };
                 if let Ok(response) = response {
                     let _ = crate::wire::send(&tx, response).await;

@@ -21,6 +21,7 @@ use crate::page::{self, PageRequest};
 pub struct ReadError {
     pub code: &'static str,
     pub message: String,
+    pub detail: Option<Value>,
 }
 
 impl ReadError {
@@ -28,7 +29,13 @@ impl ReadError {
         Self {
             code,
             message: message.into(),
+            detail: None,
         }
+    }
+
+    pub fn with_detail(mut self, detail: Value) -> Self {
+        self.detail = Some(detail);
+        self
     }
 }
 

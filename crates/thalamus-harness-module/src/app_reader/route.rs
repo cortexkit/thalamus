@@ -33,6 +33,23 @@ pub(super) fn error(request: &Frame, code: &str, message: &str) -> Result<Frame,
     )
 }
 
+pub(super) fn read_error(request: &Frame, error: &ReadError) -> Result<Frame, crate::Error> {
+    detailed_error(request, error.code, &error.message, error.detail.as_ref())
+}
+
+fn detailed_error(
+    request: &Frame,
+    code: &str,
+    message: &str,
+    detail: Option<&Value>,
+) -> Result<Frame, crate::Error> {
+    let mut body = serde_json::json!({"code": code, "message": message});
+    if let Some(detail) = detail {
+        body["detail"] = detail.clone();
+    }
+    frame(request, FrameType::Error, serde_json::to_vec(&body)?)
+}
+
 struct Watch {
     app: Arc<AppReader>,
     binding: Option<RouteBinding>,
@@ -145,9 +162,9 @@ pub(super) async fn serve(
     let work = async {
         let selection = if method == DISPLAY_WATCH {
             let request = DisplayReadRequest::parse(&host.params)
-                .map_err(|e| (e.code.to_owned(), e.message))?;
+                .map_err(|e| (e.code.to_owned(), e.message, None))?;
             let harness = thalamus_app_reader::page::optional_transcript_harness(&host.params)
-                .map_err(|e| (e.code.to_owned(), e.message))?;
+                .map_err(|e| (e.code.to_owned(), e.message, None))?;
             Some((request.session.to_owned(), harness.map(str::to_string)))
         } else {
             thalamus_app_reader::page::PageRequest::parse(&host.params)
@@ -160,7 +177,7 @@ pub(super) async fn serve(
                 .resolver
                 .watch(&session, harness.as_deref(), host.app.display.clone())
                 .await
-                .map_err(|e| (e.code.to_owned(), e.message))?
+                .map_err(|e| (e.code.to_owned(), e.message, e.detail))?
         } else {
             super::SourceWatch::default()
         };
@@ -170,12 +187,12 @@ pub(super) async fn serve(
             if method == DISPLAY_WATCH {
                 return display_watch::run(&host, host.params.clone())
                     .await
-                    .map_err(|e| (e.code.to_owned(), e.message));
+                    .map_err(|e| (e.code.to_owned(), e.message, None));
             }
             match transcript_watch::run(&host, &host.params).await {
                 TranscriptWatchEnd::Streamed => Ok(()),
-                TranscriptWatchEnd::Error { code, message } => Err((code, message)),
-                TranscriptWatchEnd::Refused(e) => Err((e.code.to_owned(), e.message)),
+                TranscriptWatchEnd::Error { code, message } => Err((code, message, None)),
+                TranscriptWatchEnd::Refused(e) => Err((e.code.to_owned(), e.message, e.detail)),
             }
         };
         let forwarding = async {
@@ -200,7 +217,9 @@ pub(super) async fn serve(
     };
     let terminal = match result {
         Ok(()) => frame(&host.request, FrameType::StreamEnd, Vec::new()),
-        Err((code, message)) => error(&host.request, &code, &message),
+        Err((code, message, detail)) => {
+            detailed_error(&host.request, &code, &message, detail.as_ref())
+        }
     };
     if let Ok(terminal) = terminal {
         let _ = crate::wire::send(&host.tx, terminal).await;
