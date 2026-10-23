@@ -19,7 +19,10 @@
 //! other adapter deliveries start runs except steers and no-reply notices.
 //! This is a local plugin/module convention, not authentication: another client
 //! able to choose ids could forge it. Module-launched hosts are sealed from that.
-use super::{DeliveryClass, DeliveryId, DeliveryOrigin, DeliveryRequest, HostDeliveryMetadata, MessageId, RunnerError, Timestamp, Value};
+use super::{
+    DeliveryClass, DeliveryId, DeliveryOrigin, DeliveryRequest, HostDeliveryMetadata, MessageId,
+    RunnerError, Timestamp, Value,
+};
 use rand::RngCore;
 use std::sync::Mutex;
 
@@ -30,13 +33,21 @@ const START: &str = "_thalamus_v1_s";
 const JOIN: &str = "_thalamus_v1_j";
 
 pub(super) fn run_start(id: &str) -> Option<bool> {
-    let (base,start)=if let Some(base)=id.strip_suffix(START) {(base,true)} else if let Some(base)=id.strip_suffix(JOIN) {(base,false)} else {return None};
+    let (base, start) = if let Some(base) = id.strip_suffix(START) {
+        (base, true)
+    } else {
+        (id.strip_suffix(JOIN)?, false)
+    };
     (base.starts_with("msg_") && stamp(base).is_some()).then_some(start)
 }
 fn starts_run(request: &DeliveryRequest) -> bool {
     if request.delivery_id.0.starts_with("llmr:") {
-        if request.delivery_id.0.ends_with(":start") {return true;}
-        if request.delivery_id.0.ends_with(":join") {return false;}
+        if request.delivery_id.0.ends_with(":start") {
+            return true;
+        }
+        if request.delivery_id.0.ends_with(":join") {
+            return false;
+        }
     }
     request.origin != DeliveryOrigin::SystemNotice && request.class != DeliveryClass::Steer
 }
@@ -69,7 +80,11 @@ impl NativeIds {
         let part = self.next(now, None)?;
         Ok(HostDeliveryMetadata {
             encoding: ENCODING.into(),
-            message_id: MessageId(format!("{}{}",render("msg",message),if start {START} else {JOIN})),
+            message_id: MessageId(format!(
+                "{}{}",
+                render("msg", message),
+                if start { START } else { JOIN }
+            )),
             part_id: render("prt", part),
         })
     }
@@ -101,7 +116,10 @@ pub(super) fn allocate(
         .allocate(&request.delivery_id, now, observed, starts_run(request))
 }
 fn stamp(id: &str) -> Option<u64> {
-    let id=id.strip_suffix(START).or_else(||id.strip_suffix(JOIN)).unwrap_or(id);
+    let id = id
+        .strip_suffix(START)
+        .or_else(|| id.strip_suffix(JOIN))
+        .unwrap_or(id);
     let tail = id
         .strip_prefix("msg_")
         .or_else(|| id.strip_prefix("prt_"))?;
@@ -129,12 +147,23 @@ mod tests {
     use super::*;
     #[test]
     fn run_markers_do_not_change_order_between_distinct_native_bases() {
-        let bases=["msg_000000064001aaaaaaaaaaaaaa","msg_000000064001AAAAAAAAAAAAAA","msg_00000006400200000000000000","msg_000000064000zzzzzzzzzzzzzz"];
-        for base in bases { for other in bases { if base!=other { for suffix in [START,JOIN] {
-            let marked=format!("{base}{suffix}");
-            assert_eq!(marked.as_str().cmp(other),base.cmp(other));
-            assert_eq!(stamp(&marked),stamp(base));
-        } } } }
+        let bases = [
+            "msg_000000064001aaaaaaaaaaaaaa",
+            "msg_000000064001AAAAAAAAAAAAAA",
+            "msg_00000006400200000000000000",
+            "msg_000000064000zzzzzzzzzzzzzz",
+        ];
+        for base in bases {
+            for other in bases {
+                if base != other {
+                    for suffix in [START, JOIN] {
+                        let marked = format!("{base}{suffix}");
+                        assert_eq!(marked.as_str().cmp(other), base.cmp(other));
+                        assert_eq!(stamp(&marked), stamp(base));
+                    }
+                }
+            }
+        }
     }
     #[test]
     fn native_layout_and_monotonic_counter_survive_repeated_and_backwards_clock() {
@@ -154,8 +183,8 @@ mod tests {
         assert_eq!(stamp(&b.message_id.0), Some(0x64003));
         assert_eq!(stamp(&c.message_id.0), Some(0x64005));
         assert_eq!(a.message_id.0.len(), 44);
-        assert_eq!(run_start(&a.message_id.0),Some(true));
-        assert_eq!(run_start(&c.message_id.0),Some(false));
+        assert_eq!(run_start(&a.message_id.0), Some(true));
+        assert_eq!(run_start(&c.message_id.0), Some(false));
         assert_eq!(a.part_id.len(), 30);
     }
     #[test]

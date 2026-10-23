@@ -69,7 +69,7 @@ impl Runner {
             saved
         } else {
             let status = self.read_status(&handle).await?;
-        let history = self.read_recent(&handle).await?;
+            let history = self.read_recent(&handle).await?;
             let mut baseline: Vec<String> = history
                 .iter()
                 .filter(|row| row["info"]["role"] == "assistant")

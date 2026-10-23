@@ -184,7 +184,26 @@ LOCAL_CAPACITY = {
     "thalamus-harness-module opencode_rows::tests::scan_cache::scan_table_move_time_and_peak_disk_at_production_size",
 }
 
-REGISTERED = CORPUS_REPLAYS | LOCAL_HOST_BINARY | LOCAL_BENCHMARKS | LOCAL_CAPACITY
+# pending S6: shim resync batch becomes a lineage change
+PENDING_SHIM_RESYNC = {
+    "thalamus-harness-module runner::tests::compaction_cost::cold_paths_rebuild_every_entry_deliberately",
+    "thalamus-harness-module runner::tests::compaction_counters::compaction_costs_at_20000",
+    "thalamus-harness-module runner::tests::user_commands::policy::user_command_policy_is_plan_derived_and_survives_recovery_and_lineage_replacement",
+    "thalamus-harness-module runner::tests::part_identity::computed_identity_survives_filtered_sibling_and_reopen",
+    "thalamus-harness-module runner::tests::compaction_tests::native_marker_is_written_only_after_its_covering_view_applies",
+    "thalamus-harness-module runner::tests::compaction_tests::history_version_rises_on_resync_not_appends",
+    "thalamus-harness-module runner::tests::compaction_tests::host_edit_recomputes_numbers_on_a_new_lineage_and_announces_descent",
+    "thalamus-harness-module runner::tests::tool_result_sends::a_landing_that_renumbers_shown_parts_moves_the_session_to_a_new_lineage",
+    "thalamus-harness-module runner::tests::tool_result_sends::a_call_finishing_later_renumbers_only_on_a_new_lineage",
+    "thalamus-harness-module runner::tests::tool_result_sends::a_revert_while_idle_is_read_at_once_with_new_numbers_on_a_new_lineage",
+    "thalamus-harness-module runner::tests::tool_result_sends::tool_result_replay_maps_native_id_after_sibling_reorder",
+    "thalamus-harness-module runner::tests::projections::lineage_change_byte_cap_and_frame_refusals_match_the_full_readers",
+    "thalamus-harness-module runner::tests::entry_authority::lineage_transition_reopens_with_prefix_tags_and_reclaims_old_bodies",
+    "thalamus-harness-module runner::tests::compaction_source::store_reads_match_the_complete_list_across_a_host_edit_a_crash_cut_and_a_native_cut",
+    "thalamus-harness-module runner::tests::upgrade::reads_freeze_finished_entries_and_change_lineage_on_host_edits",
+}
+
+REGISTERED = CORPUS_REPLAYS | LOCAL_HOST_BINARY | LOCAL_BENCHMARKS | LOCAL_CAPACITY | PENDING_SHIM_RESYNC
 
 
 def listed(run_ignored: str) -> set[str]:

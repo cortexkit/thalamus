@@ -25,7 +25,7 @@ pub(crate) struct OrderedSend {
     pub tool_result_passed: bool,
     #[serde(default)]
     pub offered: bool,
-    #[serde(default,skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proof_error: Option<Value>,
     #[serde(default)]
     pub proof_id: String,

@@ -288,10 +288,11 @@ async fn undispatched_call_is_dropped_from_reads_and_every_later_model_view() {
         .await
         .unwrap();
     assert!(calls["calls"].as_array().unwrap().is_empty());
-    let crate::compaction::service::StepOutcome::Send(view) =
-        f.runner.compaction_hold(&session_ref).await
-    else {
-        panic!("step refused")
+    use crate::bridge::shim_v4::WindowIngest;
+    let view = f.runner.hold(&session_ref, 0).await.unwrap();
+    let view = crate::compaction::service::Rendered {
+        version: view["view"]["view_version"].as_u64().unwrap(),
+        edits: serde_json::from_value(view["view"]["edits"].clone()).unwrap(),
     };
     assert!(
         matches!(&view.edits[..], [crate::bridge::shim::Edit::RemoveMessage { mid }] if mid == "msg_cut")
@@ -299,10 +300,10 @@ async fn undispatched_call_is_dropped_from_reads_and_every_later_model_view() {
     let replay = serde_json::to_string(&view.edits).unwrap();
     f.restart();
     f.runner.set_compaction(compaction);
-    let crate::compaction::service::StepOutcome::Send(next) =
-        f.runner.compaction_hold(&session_ref).await
-    else {
-        panic!("step refused")
+    let next = f.runner.hold(&session_ref, 0).await.unwrap();
+    let next = crate::compaction::service::Rendered {
+        version: next["view"]["view_version"].as_u64().unwrap(),
+        edits: serde_json::from_value(next["view"]["edits"].clone()).unwrap(),
     };
     assert_eq!(serde_json::to_string(&next.edits).unwrap(), replay);
     assert_eq!(next.version, view.version);
@@ -903,7 +904,7 @@ async fn completed_tool_calls_and_page_cursors_survive_a_crash_seal() {
         .call(&owner(), "session.send", send("hello", "completed-calls"))
         .await
         .unwrap();
-    let imported = json!({"info":{"id":"msg_imported_pending", "role":"assistant", "finish":"tool-calls", "time":{"created":1,"completed":2}},
+    let imported = json!({"info":{"id":"msg_imported_pending", "role":"assistant", "parentID":"unowned-import", "finish":"tool-calls", "time":{"created":1,"completed":2}},
         "parts":[{"id":"part_pending", "type":"tool", "callID":"never_dispatched_import", "tool":"read", "state":{"status":"pending","input":{}}}]}).to_string();
     let host = f.host.only();
     f.host
@@ -1011,7 +1012,7 @@ async fn unmappable_tool_call_positions_refuse_lineage_changed_instead_of_an_emp
         })
         .unwrap();
     let host = f.host.only();
-    f.host.sessions.lock().unwrap().get_mut(&host).unwrap().rows.insert(0,
+    f.host.sessions.lock().unwrap().get_mut(&host).unwrap().rows.push(
         json!({"info":{"id":"drop-unmapped", "role":"assistant", "finish":"tool-calls", "time":{"created":1,"completed":2}},
             "parts":[{"type":"tool","tool":"read","callID":"pending-unmapped","state":{"status":"pending","input":{}}}]}).to_string());
     forget_hosts(&f.host);

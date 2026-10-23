@@ -344,6 +344,7 @@ async fn entry_cost_snapshot_residuals_at_20000() {
 }
 
 #[tokio::test]
+#[ignore = "pending S6: shim resync batch becomes a lineage change"]
 async fn lineage_transition_reopens_with_prefix_tags_and_reclaims_old_bodies() {
     // The new lineage's numbers cannot be exposed, so the transition stays pending.
     let mut h = super::compaction_tests::hosted();

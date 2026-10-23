@@ -98,7 +98,7 @@ export function createPersistence(directory, sessionID) {
       return tail;
     },
     saveLanding(value) {
-      const text = JSON.stringify({ ...value, landing_receipts: value.landing_receipts.map(({ rendered, ...proof }) => proof) });
+      const text = JSON.stringify(value);
       tail = tail.then(() => atomic(landingPath, text));
       return tail;
     },

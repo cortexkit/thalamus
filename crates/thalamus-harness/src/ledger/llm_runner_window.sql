@@ -45,6 +45,8 @@ WHERE json_extract(summary, '$.state') IN ('active', 'pending');
 CREATE INDEX harness_runner_send_order ON harness_runner_send(session_ref, seq);
 CREATE INDEX harness_runner_run_order ON harness_runner_run(session_ref, seq);
 CREATE INDEX harness_runner_entry_origin_order ON harness_runner_entry(session_ref, lineage, origin, ordinal);
+CREATE INDEX harness_runner_unowned_mid ON harness_runner_entry(session_ref, lineage, mid) WHERE run_id IS NULL;
+CREATE INDEX harness_runner_unowned_parent ON harness_runner_entry(session_ref, lineage, parent_mid) WHERE run_id IS NULL;
 CREATE INDEX harness_runner_landing_mid ON harness_runner_send(session_ref, json_extract(record,'$.ordered.tool_result.mid'))
 WHERE json_extract(record,'$.ordered.tool_result') IS NOT NULL;
 CREATE INDEX harness_runner_send_proof ON harness_runner_send(session_ref, json_extract(record,'$.ordered.proof_id'))
@@ -68,6 +70,10 @@ CREATE TABLE harness_runner_call (
 CREATE INDEX harness_runner_call_identity ON harness_runner_call(session_ref, run_id, tool_call_id, position);
 CREATE INDEX harness_runner_call_live ON harness_runner_call(session_ref, run_id)
 WHERE outcome IN ('pending','indeterminate');
+CREATE TABLE harness_runner_native_pending (
+    session_ref TEXT NOT NULL, mid TEXT NOT NULL,
+    PRIMARY KEY(session_ref, mid)
+) WITHOUT ROWID;
 CREATE TABLE harness_runner_run_steer (
     session_ref TEXT NOT NULL, run_id TEXT NOT NULL, seq INTEGER NOT NULL, send_id TEXT NOT NULL,
     PRIMARY KEY(session_ref, run_id, send_id)

@@ -97,12 +97,22 @@ pub trait Host: Send + Sync {
         stamp: Option<&subc_protocol::scope::ScopeStamp>,
     ) -> Result<Launched, Value>;
     async fn deliver(&self, key: &str, request: DeliveryRequest) -> Result<Receipt, DeliverError>;
-    async fn prepare_ids(&self, key: &str, request: DeliveryRequest) -> Result<Receipt, DeliverError>;
+    async fn prepare_ids(
+        &self,
+        key: &str,
+        request: DeliveryRequest,
+    ) -> Result<Receipt, DeliverError>;
     async fn interrupt(&self, key: &str, session: &SessionId) -> Result<(), InterruptError>;
     /// One native message, without reading the session's message list.
-    async fn message(&self, key: &str, session: &SessionId, mid: &str) -> Result<Option<Box<RawValue>>, ReadError>;
+    async fn message(
+        &self,
+        key: &str,
+        session: &SessionId,
+        mid: &str,
+    ) -> Result<Option<Box<RawValue>>, ReadError>;
     /// The newest native messages, used only to recover an unfinished crash tail.
-    async fn newest(&self, key: &str, session: &SessionId) -> Result<Vec<Box<RawValue>>, ReadError>;
+    async fn newest(&self, key: &str, session: &SessionId)
+        -> Result<Vec<Box<RawValue>>, ReadError>;
     /// A bounded host page and whether another older row exists. No history is cached.
     async fn history_page(
         &self,
@@ -207,16 +217,29 @@ impl Host for crate::opencode::Manager {
     async fn deliver(&self, key: &str, request: DeliveryRequest) -> Result<Receipt, DeliverError> {
         crate::opencode::Manager::deliver(self, key, request).await
     }
-    async fn prepare_ids(&self, key: &str, request: DeliveryRequest) -> Result<Receipt, DeliverError> {
+    async fn prepare_ids(
+        &self,
+        key: &str,
+        request: DeliveryRequest,
+    ) -> Result<Receipt, DeliverError> {
         self.prepare_steer(key, request).await
     }
     async fn interrupt(&self, key: &str, session: &SessionId) -> Result<(), InterruptError> {
         crate::opencode::Manager::interrupt(self, key, session).await
     }
-    async fn message(&self, key: &str, session: &SessionId, mid: &str) -> Result<Option<Box<RawValue>>, ReadError> {
+    async fn message(
+        &self,
+        key: &str,
+        session: &SessionId,
+        mid: &str,
+    ) -> Result<Option<Box<RawValue>>, ReadError> {
         self.raw_message(key, session, mid).await
     }
-    async fn newest(&self, key: &str, session: &SessionId) -> Result<Vec<Box<RawValue>>, ReadError> {
+    async fn newest(
+        &self,
+        key: &str,
+        session: &SessionId,
+    ) -> Result<Vec<Box<RawValue>>, ReadError> {
         self.raw_newest(key, session).await
     }
     async fn history_page(

@@ -90,7 +90,6 @@ fn history_confirms(receipt: &Receipt, native_id: &str, rows: &[Row]) -> bool {
     })
 }
 
-
 /// One open `session.subscribe`: the session it follows, the last event it served, and
 /// the session's change signal.
 #[derive(Clone, Debug)]
@@ -176,8 +175,15 @@ impl Runner {
     pub(super) async fn observe_locked(&self, session_ref: &str) {
         match self.observe_inner(session_ref, false).await {
             Ok(host_state) => {
-                if let Ok(Some(error)) = self.store.read(session_ref, |tx| Ok(tx.transport()?.1["ingest_error"].as_str().map(str::to_owned))) {
-                    self.observation_errors.lock().unwrap_or_else(|p| p.into_inner()).insert(session_ref.into(), error);
+                if let Ok(Some(error)) = self.store.read(session_ref, |tx| {
+                    Ok(tx.transport()?.1["ingest_error"]
+                        .as_str()
+                        .map(str::to_owned))
+                }) {
+                    self.observation_errors
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(session_ref.into(), error);
                     return;
                 }
                 self.observation_errors
@@ -546,8 +552,25 @@ impl Runner {
         };
         let mut sends: Vec<SendRecord> = self.store.read(session_ref, |tx| tx.live_sends())?;
         let mut runs: Vec<RunRecord> = self.store.read(session_ref, |tx| tx.live_runs())?;
+        for send in &sends {
+            let ids = self
+                .ledger
+                .lock()
+                .map_err(|_| "ledger mutex poisoned")?
+                .record(&DeliveryId(send.delivery_id.clone()))?
+                .and_then(|receipt| receipt.host_metadata);
+            if let Some(ids) = ids {
+                self.store.write(session_ref, |tx| {
+                    tx.attribute_receipt(&session.lineage, &ids.message_id.0, &send.run_id, None)
+                })?;
+            }
+        }
         let open_tools = self.store.snapshot(session_ref, |tx| {
-            for run in runs.iter().filter(|run| run.state == "active") { if tx.has_open_calls(&run.run_id)? { return Ok(true); } }
+            for run in runs.iter().filter(|run| run.state == "active") {
+                if tx.has_open_calls(&run.run_id)? {
+                    return Ok(true);
+                }
+            }
             Ok(false)
         })?;
         let active_before: BTreeSet<_> = runs
@@ -594,7 +617,15 @@ impl Runner {
         // Receipt reconciliation reads only the message named by an uncertain handoff.
         // A failed point read is not evidence that the handoff did not land.
         let mut point_read = false;
-        let live_rows = Some(parse_rows(self.store.snapshot(session_ref, |tx| tx.newest_assistant(&session.lineage))?.into_iter().map(|entry| serde_json::value::RawValue::from_string(entry.raw).expect("stored JSON")).collect()));
+        let live_rows = Some(parse_rows(
+            self.store
+                .snapshot(session_ref, |tx| tx.newest_assistant(&session.lineage))?
+                .into_iter()
+                .map(|entry| {
+                    serde_json::value::RawValue::from_string(entry.raw).expect("stored JSON")
+                })
+                .collect(),
+        ));
         for (index, send) in sends.iter_mut().enumerate() {
             if send.lineage != session.lineage || send.state != SendState::Accepted {
                 continue;
@@ -604,7 +635,13 @@ impl Runner {
             }) {
                 continue;
             }
-            if send.ordered.as_ref().is_some_and(|order| order.withdraw_requested) { continue; }
+            if send
+                .ordered
+                .as_ref()
+                .is_some_and(|order| order.withdraw_requested)
+            {
+                continue;
+            }
             if let Some(ordered) = send.ordered.as_mut().filter(|_| send.delivery.is_empty()) {
                 if ordered.expires_at_ms.is_some_and(|at| now >= at) {
                     send.state = SendState::Expired;
@@ -617,8 +654,16 @@ impl Runner {
                     continue;
                 }
                 let busy = state != host::HostState::Idle;
-                if ordered.staged && !ordered.tool_result_passed && ordered.modes.first() == Some(&cortexkit_role_llm_runner::delivery_order::Mode::ToolResult) { continue; }
-                let tool_due = busy && !ordered.tool_result_passed && (live_rows.as_deref().is_some_and(super::tool_result::due) || open_tools);
+                if ordered.staged
+                    && !ordered.tool_result_passed
+                    && ordered.modes.first()
+                        == Some(&cortexkit_role_llm_runner::delivery_order::Mode::ToolResult)
+                {
+                    continue;
+                }
+                let tool_due = busy
+                    && !ordered.tool_result_passed
+                    && (live_rows.as_deref().is_some_and(super::tool_result::due) || open_tools);
                 let Some(mode) = super::delivery::choose(ordered, busy, tool_due) else {
                     continue;
                 };
@@ -646,7 +691,9 @@ impl Runner {
                 .into();
                 if let Some(active) = active.filter(|_| send.delivery == "steer") {
                     send.run_id = active.run_id.clone();
-                    if let Some(base)=send.delivery_id.strip_suffix(":start") {send.delivery_id=format!("{base}:join");}
+                    if let Some(base) = send.delivery_id.strip_suffix(":start") {
+                        send.delivery_id = format!("{base}:join");
+                    }
                     active.steers.push(send.send_id.clone());
                     changed_runs.insert(active.run_id.clone());
                 } else {
@@ -682,12 +729,23 @@ impl Runner {
                 })?;
                 changed_sends.push(index);
             }
-            if send.delivery == "steer" && send.ordered.as_ref().is_some_and(|order| !order.staged) {
-                if let Some(request) = send.prompt.as_deref().and_then(|prompt| Self::delivery_request(&session, send, prompt)) {
+            if send.delivery == "steer" && send.ordered.as_ref().is_some_and(|order| !order.staged)
+            {
+                if let Some(request) = send
+                    .prompt
+                    .as_deref()
+                    .and_then(|prompt| Self::delivery_request(&session, send, prompt))
+                {
                     if let Ok(receipt) = self.host.prepare_ids(&session.key, request).await {
-                        if let Some(ids)=receipt.host_metadata {
+                        if let Some(ids) = receipt.host_metadata {
                             let delivery=send.ordered.as_ref().and_then(|order| order.landed_as).map(|mode| serde_json::to_string(&cortexkit_role_llm_runner::delivery_order::EntryDelivery::new(mode)).expect("delivery JSON"));
-                            self.store.write(session_ref,|tx| tx.bind_mid_owner(&ids.message_id.0,&send.run_id,delivery.as_deref()))?;
+                            self.store.write(session_ref, |tx| {
+                                tx.bind_mid_owner(
+                                    &ids.message_id.0,
+                                    &send.run_id,
+                                    delivery.as_deref(),
+                                )
+                            })?;
                             self.store.window_changed(session_ref);
                         }
                     }
@@ -746,7 +804,11 @@ impl Runner {
             }
             // A queued send waits in the ledger while a turn runs; offer it again once
             // the host is idle. The ledger keeps the handoff idempotent.
-            if receipt.state == ReceiptState::Accepted && (state == host::HostState::Idle || (send.delivery == "steer" && send.ordered.as_ref().is_some_and(|order| order.staged))) {
+            if receipt.state == ReceiptState::Accepted
+                && (state == host::HostState::Idle
+                    || (send.delivery == "steer"
+                        && send.ordered.as_ref().is_some_and(|order| order.staged)))
+            {
                 let _ = self
                     .host
                     .deliver(&session.key, receipt.request.clone())
@@ -758,9 +820,22 @@ impl Runner {
                 .map_err(|_| "ledger mutex poisoned")?
                 .record(&DeliveryId(send.delivery_id.clone()))?
                 .unwrap_or(receipt);
-            if let Some(ids)=&receipt.host_metadata {
-                let delivery=send.ordered.as_ref().and_then(|order| order.landed_as).map(|mode| serde_json::to_string(&cortexkit_role_llm_runner::delivery_order::EntryDelivery::new(mode)).expect("delivery JSON"));
-                self.store.write(session_ref,|tx| tx.bind_mid_owner(&ids.message_id.0,&send.run_id,delivery.as_deref()))?;
+            if let Some(ids) = &receipt.host_metadata {
+                let delivery =
+                    send.ordered
+                        .as_ref()
+                        .and_then(|order| order.landed_as)
+                        .map(|mode| {
+                            serde_json::to_string(
+                                &cortexkit_role_llm_runner::delivery_order::EntryDelivery::new(
+                                    mode,
+                                ),
+                            )
+                            .expect("delivery JSON")
+                        });
+                self.store.write(session_ref, |tx| {
+                    tx.bind_mid_owner(&ids.message_id.0, &send.run_id, delivery.as_deref())
+                })?;
             }
             if receipt.state == ReceiptState::Accepted && state == host::HostState::Ended {
                 receipt = self
@@ -789,18 +864,30 @@ impl Runner {
                 let mut evidence = None;
                 let mut absent = false;
                 if let Some(ids) = &receipt.host_metadata {
-                    evidence = self.store.snapshot(session_ref, |tx| {
-                        tx.entry_by_mid(&session.lineage, &ids.message_id.0)
-                    })?.map(|entry| serde_json::value::RawValue::from_string(entry.raw).expect("stored JSON"));
+                    evidence = self
+                        .store
+                        .snapshot(session_ref, |tx| {
+                            tx.entry_by_mid(&session.lineage, &ids.message_id.0)
+                        })?
+                        .map(|entry| {
+                            serde_json::value::RawValue::from_string(entry.raw)
+                                .expect("stored JSON")
+                        });
                     if evidence.is_none() && !point_read {
                         point_read = true;
-                        if let Ok(row) = self.host.message(&session.key, &host.id, &ids.message_id.0).await {
+                        if let Ok(row) = self
+                            .host
+                            .message(&session.key, &host.id, &ids.message_id.0)
+                            .await
+                        {
                             absent = row.is_none();
                             evidence = row;
                         }
                     }
                 }
-                let landed = evidence.is_some_and(|row| history_confirms(&receipt, &host.native_id.0, &parse_rows(vec![row])));
+                let landed = evidence.is_some_and(|row| {
+                    history_confirms(&receipt, &host.native_id.0, &parse_rows(vec![row]))
+                });
                 let resolved = if landed {
                     Some(ReceiptState::Landed {
                         via: LandedVia::Native,
@@ -861,29 +948,74 @@ impl Runner {
             // The first input must be available before the shim opens its initial
             // view. A confirmed handoff gives its exact id; one point read can
             // ingest it without waiting for a transform that needs that view.
-            if matches!(receipt.state, ReceiptState::Landed { .. }) && !point_read && send.first
-                && runs.iter().any(|run| run.run_id == send.run_id && run.send_id == send.send_id && run.state == "pending")
-                && self.store.snapshot(session_ref,|tx|tx.entry_catalog(&session.lineage))?.entry_count==0
+            if matches!(receipt.state, ReceiptState::Landed { .. })
+                && !point_read
+                && send.first
+                && runs.iter().any(|run| {
+                    run.run_id == send.run_id
+                        && run.send_id == send.send_id
+                        && run.state == "pending"
+                })
+                && self
+                    .store
+                    .snapshot(session_ref, |tx| tx.entry_catalog(&session.lineage))?
+                    .entry_count
+                    == 0
             {
                 if let Some(ids) = &receipt.host_metadata {
-                    if self.store.snapshot(session_ref, |tx| tx.message_assignment(&ids.message_id.0))?.is_none() {
+                    if self
+                        .store
+                        .snapshot(session_ref, |tx| tx.message_assignment(&ids.message_id.0))?
+                        .is_none()
+                    {
                         point_read = true;
-                        if let Ok(Some(raw)) = self.host.message(&session.key, &host.id, &ids.message_id.0).await {
-                            if history_confirms(&receipt, &host.native_id.0, &parse_rows(vec![raw.clone()])) {
+                        if let Ok(Some(raw)) = self
+                            .host
+                            .message(&session.key, &host.id, &ids.message_id.0)
+                            .await
+                        {
+                            if history_confirms(
+                                &receipt,
+                                &host.native_id.0,
+                                &parse_rows(vec![raw.clone()]),
+                            ) {
                                 let value: Value = serde_json::from_str(raw.get())?;
                                 let delivery=send.ordered.as_ref().and_then(|order| order.landed_as).map(|mode| serde_json::to_string(&cortexkit_role_llm_runner::delivery_order::EntryDelivery::new(mode)).expect("delivery JSON"));
                                 let assigned = self.store.write(session_ref, |tx| {
-                                    let assigned=tx.ingest_window(&session, &[store::window::WindowInput { entry: store::transcript::NewEntry { raw: raw.get(), written_at: super::read::written_at(&value["info"]["time"], now), run_id: Some(&send.run_id), delivered_as: delivery.as_deref(), tag_rendered: session.render_tags }, tags: &[] }], None)?;
-                                    let (_,mut state)=tx.transport()?;
-                                    state["lineage"]=json!(session.lineage);
-                                    state["last_user_mid"]=json!(ids.message_id.0);
-                                    state["last_user_run"]=json!(send.run_id);
-                                    state["last_native_user_mid"]=json!(ids.message_id.0);
-                                    state["native_unlimited"]=json!(false);
+                                    let assigned = tx.ingest_window(
+                                        &session,
+                                        &[store::window::WindowInput {
+                                            entry: store::transcript::NewEntry {
+                                                raw: raw.get(),
+                                                written_at: super::read::written_at(
+                                                    &value["info"]["time"],
+                                                    now,
+                                                ),
+                                                run_id: Some(&send.run_id),
+                                                delivered_as: delivery.as_deref(),
+                                                tag_rendered: session.render_tags,
+                                            },
+                                            tags: &[],
+                                        }],
+                                        None,
+                                    )?;
+                                    tx.bind_mid_owner(
+                                        &ids.message_id.0,
+                                        &send.run_id,
+                                        delivery.as_deref(),
+                                    )?;
+                                    let (_, mut state) = tx.transport()?;
+                                    state["lineage"] = json!(session.lineage);
+                                    state["last_user_mid"] = json!(ids.message_id.0);
+                                    state["last_user_run"] = json!(send.run_id);
+                                    state["last_native_user_mid"] = json!(ids.message_id.0);
+                                    state["native_unlimited"] = json!(false);
                                     tx.put_transport(&state)?;
                                     Ok(assigned)
                                 })?;
-                                if let Some(entry) = assigned.first() { events.push(json!({"event":"message","ordinal":entry.ordinal,"mid":entry.mid,"role":"user"})); }
+                                if let Some(entry) = assigned.first() {
+                                    events.push(json!({"event":"message","ordinal":entry.ordinal,"mid":entry.mid,"role":"user"}));
+                                }
                             }
                         }
                     }
@@ -907,7 +1039,18 @@ impl Runner {
                 && send.delivery == "steer"
                 && matches!(receipt.state, ReceiptState::Landed { .. })
             {
-                let ended=runs.iter().find(|r| r.run_id==send.run_id).map(|run| run.terminal()).or_else(|| self.store.read(session_ref,|tx| tx.run_state::<RunRecord>(&send.run_id)).ok().flatten().map(|run| run.terminal())).unwrap_or(false);
+                let ended = runs
+                    .iter()
+                    .find(|r| r.run_id == send.run_id)
+                    .map(|run| run.terminal())
+                    .or_else(|| {
+                        self.store
+                            .read(session_ref, |tx| tx.run_state::<RunRecord>(&send.run_id))
+                            .ok()
+                            .flatten()
+                            .map(|run| run.terminal())
+                    })
+                    .unwrap_or(false);
                 if ended {
                     // The native row exists, but its run ended without a committed
                     // model step carrying it. Keep the delivery result final as `unknown`.
@@ -965,23 +1108,33 @@ impl Runner {
         }
         // Run summaries are folded as batches append. Observation needs only each
         // open run's newest assistant, not the messages that preceded it.
-        let (rows, attribution, completed_steps, starts) = self.store.snapshot(session_ref, |tx| {
-            let mut rows = Vec::new();
-            let mut attribution = Vec::new();
-            let mut steps = BTreeMap::new();
-            let mut starts = Vec::new();
-            for run in runs.iter().filter(|r| r.lineage == session.lineage) {
-                let Some(facts) = tx.run_facts(&session.lineage, &run.run_id)? else { continue };
-                steps.insert(run.run_id.clone(), facts.completed_steps);
-                if let Some(start) = facts.start { starts.push((run.run_id.clone(), start)); }
-                if run.state != "active" { continue; }
-                if let Some(entry) = tx.last_assistant_of_run(&session.lineage, &run.run_id)? {
-                    rows.extend(parse_rows(vec![serde_json::value::RawValue::from_string(entry.raw).expect("stored JSON")]));
-                    attribution.push(Some(run.run_id.clone()));
+        let (rows, attribution, completed_steps, starts) =
+            self.store.snapshot(session_ref, |tx| {
+                let mut rows = Vec::new();
+                let mut attribution = Vec::new();
+                let mut steps = BTreeMap::new();
+                let mut starts = Vec::new();
+                for run in runs.iter().filter(|r| r.lineage == session.lineage) {
+                    let Some(facts) = tx.run_facts(&session.lineage, &run.run_id)? else {
+                        continue;
+                    };
+                    steps.insert(run.run_id.clone(), facts.completed_steps);
+                    if let Some(start) = facts.start {
+                        starts.push((run.run_id.clone(), start));
+                    }
+                    if run.state != "active" {
+                        continue;
+                    }
+                    if let Some(entry) = tx.last_assistant_of_run(&session.lineage, &run.run_id)? {
+                        rows.extend(parse_rows(vec![serde_json::value::RawValue::from_string(
+                            entry.raw,
+                        )
+                        .expect("stored JSON")]));
+                        attribution.push(Some(run.run_id.clone()));
+                    }
                 }
-            }
-            Ok((Some(rows), Some(attribution), steps, starts))
-        })?;
+                Ok((Some(rows), Some(attribution), steps, starts))
+            })?;
         let max_steps = super::run_params::of_session(&session.frozen).max_steps;
         for run in runs
             .iter_mut()
@@ -1012,7 +1165,10 @@ impl Runner {
                     .filter(|(_, a)| a.as_deref() == Some(run.run_id.as_str()))
                     .map(|(r, _)| r)
                     .collect();
-                if max_steps.is_some_and(|max| completed_steps.get(&run.run_id).copied().unwrap_or(0) >= max) && super::run_params::reached(Some(1), &mine) {
+                if max_steps.is_some_and(|max| {
+                    completed_steps.get(&run.run_id).copied().unwrap_or(0) >= max
+                }) && super::run_params::reached(Some(1), &mine)
+                {
                     // The run's last allowed step asked for more: it ends here, before
                     // OpenCode sends another request, with that step's calls (blocked
                     // before execution) sealed in this same commit.
@@ -1031,7 +1187,10 @@ impl Runner {
                         // `unknown`, say) and will start another step. The run completes
                         // here, with the finished step as its answer, before the next
                         // step is sent.
-                        None if max_steps.is_some_and(|max| completed_steps.get(&run.run_id).copied().unwrap_or(0) >= max) && super::run_params::answered_at_limit(Some(1), &mine) => {
+                        None if max_steps.is_some_and(|max| {
+                            completed_steps.get(&run.run_id).copied().unwrap_or(0) >= max
+                        }) && super::run_params::answered_at_limit(Some(1), &mine) =>
+                        {
                             Some(("completed".to_owned(), None))
                         }
                         // The shim refused the model step and the host went idle without
@@ -1086,10 +1245,31 @@ impl Runner {
                     .push(json!({"event": "run_ended", "run_id": run.run_id, "state": run.state}));
             }
         }
+        for (index, send) in sends.iter_mut().enumerate() {
+            if send.delivery != "steer"
+                || send.ordered.is_none()
+                || send.delivered.as_ref().is_some_and(|d| d.r#as != "pending")
+                || !runs
+                    .iter()
+                    .any(|run| run.run_id == send.run_id && run.terminal())
+            {
+                continue;
+            }
+            let landed = self
+                .ledger
+                .lock()
+                .map_err(|_| "ledger mutex poisoned")?
+                .record(&DeliveryId(send.delivery_id.clone()))?
+                .is_some_and(|receipt| matches!(receipt.state, ReceiptState::Landed { .. }));
+            if landed {
+                send.delivered = Some(Delivered::new("unknown"));
+                changed_sends.push(index);
+                events.push(json!({"event":"delivered","send_id":send.send_id,"as":"unknown"}));
+            }
+        }
         #[cfg(feature = "runner-crash-hooks")]
         let terminal_written = events.iter().any(|e| e["event"] == "run_ended");
         self.store.write(session_ref, |tx| {
-
             tx.put_session(&session, now)?;
             for index in &changed_sends {
                 tx.put_send(&sends[*index].send_id, &sends[*index])?;
@@ -1130,7 +1310,10 @@ impl Runner {
         }) {
             return None;
         }
-        let sends: Vec<SendRecord> = self.store.snapshot(session_ref, |tx| tx.live_sends()).ok()?;
+        let sends: Vec<SendRecord> = self
+            .store
+            .snapshot(session_ref, |tx| tx.live_sends())
+            .ok()?;
         if sends.iter().any(|s| {
             s.lineage == session.lineage
                 && s.state == SendState::Accepted

@@ -43,9 +43,6 @@ pub(super) struct Row {
     /// OpenCode's native compaction record: a summary or the user message carrying a
     /// `compaction` part.
     pub marker: bool,
-    /// A send the runner delivered with a tool result: its own entry, which the host
-    /// never stored.
-    pub delivered: bool,
     pub text: Vec<String>,
     pub tool_calls: Vec<String>,
 }
@@ -66,7 +63,6 @@ pub(super) fn parse_rows(raw: Vec<Box<RawValue>>) -> Vec<Row> {
                 completed: info["time"]["completed"].is_number(),
                 summary: info["summary"] == true,
                 marker: crate::compaction::opencode::marker(&value),
-                delivered: crate::compaction::opencode::delivered_send(&value),
                 text: parts
                     .iter()
                     .filter(|p| p["type"] == "text")

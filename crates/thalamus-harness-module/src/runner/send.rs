@@ -278,68 +278,6 @@ impl Runner {
         self.recorded_reply(&session_ref, &send.send_id)
     }
 
-    /// Confirm only native steers present in the model step that is being committed.
-    /// A readable host row alone is not a step receipt: OpenCode writes it even while
-    /// an earlier tool call is still held.
-    pub(super) async fn confirm_ordered_steers(
-        &self,
-        session_ref: &str,
-        message_ids: &[String],
-    ) -> Result<(), Error> {
-        let _guard = self.lock(session_ref).await;
-        let (session, sends) = self.store.snapshot(session_ref, |tx| {
-            Ok((tx.session::<SessionRecord>()?, tx.sends::<SendRecord>()?))
-        })?;
-        let Some(session) = session.filter(|s| s.expired_at.is_none()) else {
-            return Ok(());
-        };
-        let visible: std::collections::BTreeSet<&str> =
-            message_ids.iter().map(String::as_str).collect();
-        let mut changed = Vec::new();
-        for mut send in sends {
-            if send.lineage != session.lineage
-                || send.state != SendState::Accepted
-                || send.ordered.is_none()
-                || send.delivery != "steer"
-                || send
-                    .delivered
-                    .as_ref()
-                    .is_some_and(|d| d.r#as != delivered_as::PENDING)
-            {
-                continue;
-            }
-            let receipt = self
-                .ledger
-                .lock()
-                .map_err(|_| "ledger mutex poisoned")?
-                .record(&DeliveryId(send.delivery_id.clone()))?;
-            let Some(receipt) = receipt.filter(|r| matches!(r.state, ReceiptState::Landed { .. }))
-            else {
-                continue;
-            };
-            let Some(metadata) = receipt.host_metadata else {
-                continue;
-            };
-            if !visible.contains(metadata.message_id.0.as_str()) {
-                continue;
-            }
-            send.delivered =
-                Some(Delivered::new(delivered_as::STEP).with_ref(metadata.message_id.0));
-            send.reconcile_deadline_ms = None;
-            changed.push(send);
-        }
-        if !changed.is_empty() {
-            self.store.write(session_ref, |tx| {
-                for send in &changed {
-                    tx.put_send(&send.send_id, send)?;
-                    tx.event(json!({"event":"delivered", "send_id":send.send_id, "as":"step", "ref":send.delivered.as_ref().and_then(|d| d.r#ref.as_ref())}));
-                }
-                Ok(())
-            })?;
-        }
-        Ok(())
-    }
-
     pub(super) fn submission_id(send: &SendRecord) -> String {
         send.send_id.clone()
     }
@@ -363,7 +301,14 @@ impl Runner {
                 .delivered
                 .as_ref()
                 .is_none_or(|d| d.r#as == delivered_as::PENDING);
-        if send.ordered.is_some() && (send.delivery.is_empty() || awaiting_ordered_steer) {
+        if send.ordered.is_some()
+            && ((send.delivery.is_empty()
+                && send
+                    .delivered
+                    .as_ref()
+                    .is_none_or(|d| d.r#as == delivered_as::PENDING))
+                || awaiting_ordered_steer)
+        {
             let mut reply = json!({"state": "pending", "submission_id": Self::submission_id(send)});
             if send.first {
                 reply["baseline"] = json!(session.baseline);
@@ -968,9 +913,16 @@ impl Runner {
                 short(&format!("{session_ref}:{}:{send_id}", session.lineage))
             ),
         };
-        let delivery_id=format!("{DELIVERY_PREFIX}{session_ref}:{}:{}:{}",session.lineage_no,short(&send_id),if joins {"join"} else {"start"});
-        let mut ordered=ordered;
-        if let Some(order)=ordered.as_mut() {order.proof_id=format!("landing_{}",short(&delivery_id));}
+        let delivery_id = format!(
+            "{DELIVERY_PREFIX}{session_ref}:{}:{}:{}",
+            session.lineage_no,
+            short(&send_id),
+            if joins { "join" } else { "start" }
+        );
+        let mut ordered = ordered;
+        if let Some(order) = ordered.as_mut() {
+            order.proof_id = format!("landing_{}", short(&delivery_id));
+        }
         let send = SendRecord {
             directives: directives.clone(),
             send_id: send_id.clone(),
@@ -1235,21 +1187,44 @@ impl Runner {
         if send.delivered.as_ref().is_some_and(|d| d.is_delivered()) {
             return Ok(json!("already_started"));
         }
-        if send.delivered.as_ref().is_some_and(|d| d.r#as != "pending") { return Ok(json!("not_pending")); }
-        if send.ordered.as_ref().is_some_and(|o| o.offered) && matches!(send.delivery.as_str(), "" | "steer") {
+        if send.delivered.as_ref().is_some_and(|d| d.r#as != "pending") {
+            return Ok(json!("not_pending"));
+        }
+        if send.ordered.as_ref().is_some_and(|o| o.offered)
+            && matches!(send.delivery.as_str(), "" | "steer")
+        {
             let mut changes = self.store.changes(&session_ref);
-            send.ordered.as_mut().expect("ordered send").withdraw_requested = true;
-            self.store.write(&session_ref, |tx| { tx.put_send(&send.send_id, &send)?; tx.event(json!({"event":"withdraw_requested","send_id":send.send_id})); Ok(()) })?;
+            send.ordered
+                .as_mut()
+                .expect("ordered send")
+                .withdraw_requested = true;
+            self.store.write(&session_ref, |tx| {
+                tx.put_send(&send.send_id, &send)?;
+                tx.event(json!({"event":"withdraw_requested","send_id":send.send_id}));
+                Ok(())
+            })?;
             self.store.window_changed(&session_ref);
             drop(_guard);
             return tokio::time::timeout(std::time::Duration::from_secs(30), async {
                 loop {
-                    let record: SendRecord = self.store.read(&session_ref, |tx| tx.send(&send.send_id))?.ok_or_else(|| Refusal::transient("send record missing"))?;
-                    if record.state == SendState::Retracted { return Ok(json!("retracted")); }
-                    if record.delivered.as_ref().is_some_and(|d| d.is_delivered()) { return Ok(json!("already_started")); }
-                    changes.changed().await.map_err(|_| Refusal::transient("runner unavailable"))?;
+                    let record: SendRecord = self
+                        .store
+                        .read(&session_ref, |tx| tx.send(&send.send_id))?
+                        .ok_or_else(|| Refusal::transient("send record missing"))?;
+                    if record.state == SendState::Retracted {
+                        return Ok(json!("retracted"));
+                    }
+                    if record.delivered.as_ref().is_some_and(|d| d.is_delivered()) {
+                        return Ok(json!("already_started"));
+                    }
+                    changes
+                        .changed()
+                        .await
+                        .map_err(|_| Refusal::transient("runner unavailable"))?;
                 }
-            }).await.map_err(|_| Refusal::transient("withdrawal acknowledgement unavailable"))?;
+            })
+            .await
+            .map_err(|_| Refusal::transient("withdrawal acknowledgement unavailable"))?;
         }
         // The ledger decides between the retraction and the host handoff: whichever moves
         // the receipt out of `accepted` first wins, so a send is never both.

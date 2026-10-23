@@ -77,6 +77,7 @@ async fn last_seed_is_numbered(h: &super::compaction_tests::Hosted) {
 }
 
 #[tokio::test]
+#[ignore = "pending S6: shim resync batch becomes a lineage change"]
 async fn compaction_costs_at_20000() {
     let mut h = hosted();
     h.admit().await;

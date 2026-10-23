@@ -92,6 +92,7 @@ export function createQueue({ client, acknowledge = () => {}, push = () => {}, c
             const message = entry.message ?? entry;
             const raw = serialize(message);
             const item = { mid: entry.mid ?? message.info.id,
+              ...(entry.point_read === true ? { point_read: true } : {}),
               digest: entry.digest ?? createHash("sha256").update(raw).digest("hex"),
               tags: entry.tags ?? [],
               ...(typeof entry.tag_rendered === "boolean" ? { tag_rendered: entry.tag_rendered } : {}), message };

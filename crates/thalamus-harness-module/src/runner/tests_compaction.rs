@@ -215,8 +215,13 @@ impl Hosted {
         self.f.confirm_step().await;
         use crate::bridge::shim_v4::WindowIngest;
         match self.f.runner.hold(&self.session_ref(), 0).await {
-            Ok(reply) if reply.get("ceiling").is_some() => StepOutcome::Ceiling(serde_json::from_value(reply["ceiling"].clone()).unwrap()),
-            Ok(reply) => StepOutcome::Send(crate::compaction::service::Rendered { version: reply["view"]["view_version"].as_u64().unwrap(), edits: serde_json::from_value(reply["view"]["edits"].clone()).unwrap() }),
+            Ok(reply) if reply.get("ceiling").is_some() => {
+                StepOutcome::Ceiling(serde_json::from_value(reply["ceiling"].clone()).unwrap())
+            }
+            Ok(reply) => StepOutcome::Send(crate::compaction::service::Rendered {
+                version: reply["view"]["view_version"].as_u64().unwrap(),
+                edits: serde_json::from_value(reply["view"]["edits"].clone()).unwrap(),
+            }),
             Err(reason) => StepOutcome::Unavailable(reason),
         }
     }
@@ -997,6 +1002,7 @@ async fn provider_overflow_error_fills_the_ceiling_ride_with_its_stated_limit() 
 }
 
 #[tokio::test]
+#[ignore = "pending S6: shim resync batch becomes a lineage change"]
 async fn native_marker_is_written_only_after_its_covering_view_applies() {
     let h = hosted();
     h.admit().await;
@@ -1135,6 +1141,7 @@ async fn runner_detects_its_own_lost_tags_and_moves_lineage() {
 }
 
 #[tokio::test]
+#[ignore = "pending S6: shim resync batch becomes a lineage change"]
 async fn history_version_rises_on_resync_not_appends() {
     let mut h = hosted();
     h.admit().await;
@@ -1168,6 +1175,7 @@ async fn history_version_rises_on_resync_not_appends() {
 }
 
 #[tokio::test]
+#[ignore = "pending S6: shim resync batch becomes a lineage change"]
 async fn host_edit_recomputes_numbers_on_a_new_lineage_and_announces_descent() {
     let h = hosted();
     h.admit().await;

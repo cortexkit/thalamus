@@ -64,6 +64,40 @@ fn parse(raw: &str) -> rusqlite::Result<serde_json::Value> {
 }
 
 impl Tx<'_> {
+    /// A receipt can arrive after an unowned input was ingested. Repair only that
+    /// input and its direct replies; leave unrelated messages unassigned.
+    pub(crate) fn attribute_receipt(
+        &self,
+        lineage: &str,
+        mid: &str,
+        run: &str,
+        delivered: Option<&str>,
+    ) -> rusqlite::Result<()> {
+        let mut query = self.tx.prepare(&format!("SELECT {COLUMNS} FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND (mid=?3 OR parent_mid=?3) AND run_id IS NULL ORDER BY ordinal"))?;
+        let entries = query
+            .query_map(params![self.session_ref, lineage, mid], extract)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut summary = self.run_facts(lineage, run)?.unwrap_or_default();
+        let rebuild = summary
+            .through
+            .is_some_and(|through| entries[0].ordinal <= through);
+        for entry in &entries {
+            self.tx.execute("UPDATE harness_runner_entry SET run_id=?4,delivered_as=CASE WHEN mid=?3 THEN ?5 ELSE delivered_as END WHERE session_ref=?1 AND lineage=?2 AND ordinal=?6", params![self.session_ref,lineage,mid,run,delivered,entry.ordinal])?;
+            summary.fold(entry.ordinal, facts(&parse(&entry.raw)?));
+        }
+        self.bind_mid_owner(mid, run, delivered)?;
+        if rebuild {
+            self.reproject_runs(lineage, [run])?;
+        } else {
+            self.put_run_facts(lineage, run, &summary)?;
+        }
+        self.tx.execute("UPDATE harness_runner_lineage SET latest_attributed_run=(SELECT run_id FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND run_id IS NOT NULL ORDER BY ordinal DESC LIMIT 1) WHERE session_ref=?1 AND lineage=?2",params![self.session_ref,lineage])?;
+        Ok(())
+    }
+
     pub(crate) fn run_facts(
         &self,
         lineage: &str,
@@ -262,6 +296,7 @@ impl Tx<'_> {
 
     /// An entry's ordinal and whether the runner wrote it (a send delivered with a tool
     /// result) rather than the host.
+    #[cfg(test)]
     pub(crate) fn entry_place(
         &self,
         lineage: &str,

@@ -433,20 +433,21 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
             staged: (step.staged ?? []).filter((id) => !native.has(id) || state.durableNativeStages.has(id)),
             steers: (step.steers ?? []).filter((id) => durableSteers.has(id)),
             landings: (step.landings ?? []).filter((receipt) => durable.has(receipt.id)) }));
+          const control = { included_through_mid: null, staged,
+            steers: [...durableSteers], landings: state.durableReceipts, withdrawn, live: state.live, passed: state.window.passed };
+          const extra = staged.length || durableSteers.size || state.durableReceipts.length || withdrawn.length || state.live || control.passed.length ? [control] : [];
           const replay = () => {
             const input = state.window.replay();
             const messages = new Map(input.messages.map((m) => [m.mid, m]));
             for (const [mid, message] of state.pendingMessages) if (!messages.has(mid)) messages.set(mid, message);
             return { lineage: state.window.lineage,
               messages: [...messages.values()].filter((message) => !uncommittedNative.has(message.mid)),
-              steps: [...evidence(input.steps), { included_through_mid: null, staged,
-                steers: [...durableSteers], landings: state.durableReceipts, withdrawn, live: state.live, passed: state.window.passed }], ...(refusal ? { refusal } : {}) };
+              steps: [...evidence(input.steps), ...extra], ...(refusal ? { refusal } : {}) };
           };
           const messages = [...(batch.messages ?? [])];
           for (const [mid, entry] of state.pendingMessages) if (!state.queuedEvents.has(mid)) { messages.push(entry); state.queuedEvents.add(mid); }
           state.connection.enqueue({ lineage: state.window.lineage, messages: messages.filter((message) => !uncommittedNative.has(message.mid)),
-            steps: [...evidence(batch.steps ?? []), { included_through_mid: null, staged,
-              steers: [...durableSteers], landings: state.durableReceipts, withdrawn, live: state.live, passed: state.window.passed }], ...(refusal ? { refusal } : {}), replay });
+            steps: [...evidence(batch.steps ?? []), ...extra], ...(refusal ? { refusal } : {}), replay });
         };
         const push = (change) => {
           if (state.deleted) return;
@@ -527,6 +528,12 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
        if (state.error) throw state.error;
        if (!state.window) throw failure("invalid_reply");
         if (state.refusal) throw failure(state.refusal.reason);
+        const assistant = messages.at(-1);
+        if (assistant?.info?.role === "assistant" && typeof assistant.info.time?.completed !== "number") {
+          // OpenCode creates the assistant before the first transform. Its initial
+          // info event can precede this connection, but the request retains it.
+          state.observed = { info: assistant.info, parts: assistant.parts.map((part) => ({ ...part })) };
+        }
         if (!refusal) await state.window.before(messages, (model) => rides.before({ settings, sessionID, model, push: (change) => state.window.push(change) }));
         const batch = refusal ? { lineage: state.window.lineage, messages: [], steps: [], refusal } : state.window.step(messages, (frame) => stepBudget(state, frame));
         if (batch.landing_changed) {
@@ -640,9 +647,9 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
         else state.observed.info = info;
         if (typeof info.time?.completed === "number") {
           state.live = null;
-          // The final answer never reaches another transform. Queue the assembled
-          // message here, after OpenCode has published its finished parts.
-          state.pendingMessages.set(info.id, { mid: info.id, message: state.observed, tags: [], tag_rendered: state.window.renderTags });
+          // The final answer never reaches another transform. Request an exact
+          // host read, since event delivery can race the last tool-part update.
+          state.pendingMessages.set(info.id, { mid: info.id, point_read: true, message: { info, parts: [] }, tags: [], tag_rendered: state.window.renderTags });
           state.enqueue();
         }
       } else if (type === "message.part.updated" && state.observed?.info.id === part?.messageID) {

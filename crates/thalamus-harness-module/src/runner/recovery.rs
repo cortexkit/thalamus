@@ -233,7 +233,7 @@ impl Runner {
         let Some(host) = &session.host else {
             return Ok(());
         };
-        let rows = match self.host.newest(&session.key, &host.id).await {
+        let mut rows = match self.host.newest(&session.key, &host.id).await {
             Ok(rows) => rows,
             Err(_) if session.ended_reason.is_some() => return Ok(()),
             Err(
@@ -261,6 +261,26 @@ impl Runner {
             }
             Err(_) => return Err(Failure::transient("recovery_history_unavailable").into()),
         };
+        // A pending call may precede the newest page. Its stored message ID lets
+        // recovery fetch it directly without walking older host history.
+        let pending = self.store.read(session_ref, |tx| tx.pending_call_mids())?;
+        for mid in pending {
+            if rows.iter().any(|raw| {
+                serde_json::from_str::<Value>(raw.get())
+                    .ok()
+                    .is_some_and(|value| value["info"]["id"] == mid)
+            }) {
+                continue;
+            }
+            if let Some(raw) = self
+                .host
+                .message(&session.key, &host.id, &mid)
+                .await
+                .map_err(|_| Failure::transient("recovery_message_unavailable"))?
+            {
+                rows.push(raw);
+            }
+        }
         let crash_edits = self.store.read(session_ref, |tx| tx.crash_edits())?;
         let dropped: Vec<super::store::transcript::CrashEdit> = rows
             .iter()
@@ -465,6 +485,9 @@ impl Runner {
                 tx.put_send(&send.send_id, &send)?;
             }
             tx.put_crash_edits(&session.lineage, &dropped)?;
+            for edit in &dropped {
+                tx.forget_pending_native(&edit.mid)?;
+            }
             tx.put_transcript(session, &snapshot, &kept_attribution, &runs, None)?;
             tx.put_session(session, now)?;
             tx.event(json!({"event":"lineage_changed", "lineage_id":session.lineage}));

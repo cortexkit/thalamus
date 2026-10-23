@@ -82,9 +82,15 @@ impl Totals {
             host_rows_read: moved(self.host_rows_read, before.host_rows_read),
             host_bytes_read: moved(self.host_bytes_read, before.host_bytes_read),
             shim_sync_calls: moved(self.shim_sync_calls, before.shim_sync_calls),
-            metadata_decoded: std::array::from_fn(|i| moved(self.metadata_decoded[i], before.metadata_decoded[i])),
-            metadata_encoded: std::array::from_fn(|i| moved(self.metadata_encoded[i], before.metadata_encoded[i])),
-            metadata_written: std::array::from_fn(|i| moved(self.metadata_written[i], before.metadata_written[i])),
+            metadata_decoded: std::array::from_fn(|i| {
+                moved(self.metadata_decoded[i], before.metadata_decoded[i])
+            }),
+            metadata_encoded: std::array::from_fn(|i| {
+                moved(self.metadata_encoded[i], before.metadata_encoded[i])
+            }),
+            metadata_written: std::array::from_fn(|i| {
+                moved(self.metadata_written[i], before.metadata_written[i])
+            }),
             view_decoded_bytes: moved(self.view_decoded_bytes, before.view_decoded_bytes),
             view_encoded_bytes: moved(self.view_encoded_bytes, before.view_encoded_bytes),
         }
@@ -152,9 +158,9 @@ const ZERO: Totals = Totals {
     host_rows_read: 0,
     host_bytes_read: 0,
     shim_sync_calls: 0,
-    metadata_decoded: [0;3],
-    metadata_encoded: [0;3],
-    metadata_written: [0;3],
+    metadata_decoded: [0; 3],
+    metadata_encoded: [0; 3],
+    metadata_written: [0; 3],
     view_decoded_bytes: 0,
     view_encoded_bytes: 0,
 };
@@ -280,15 +286,6 @@ pub(crate) fn snapshot() -> Vec<StepRecord> {
 /// Add work to the module's totals; does nothing unless a test is recording.
 pub(crate) fn add(f: impl FnOnce(&mut Totals)) {
     GLOBAL.add(f)
-}
-
-/// Count one read of a host's message history that returned `rows`.
-pub(crate) fn history_read(rows: &[Box<serde_json::value::RawValue>]) {
-    GLOBAL.add(|totals| {
-        totals.host_history_reads += 1;
-        totals.host_rows_read += rows.len() as u64;
-        totals.host_bytes_read += rows.iter().map(|row| row.get().len() as u64).sum::<u64>();
-    });
 }
 
 /// See [`Recorder::record_step`].

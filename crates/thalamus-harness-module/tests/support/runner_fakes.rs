@@ -396,7 +396,12 @@ impl FakeHost {
             .lock()
             .unwrap()
             .keys()
-            .last()
+            .max_by_key(|id| {
+                id.rsplit('-')
+                    .next()
+                    .and_then(|number| number.parse::<u64>().ok())
+                    .unwrap_or(0)
+            })
             .cloned()
             .unwrap()
     }
@@ -518,9 +523,15 @@ impl Host for FakeHost {
             let mut sessions = self.sessions.lock().unwrap();
             // A relaunch resumes the same native history in a new host session.
             let rows = sessions
-                .values()
-                .find(|s| s.native == native)
-                .map(|s| s.rows.clone())
+                .iter()
+                .filter(|(_, s)| s.native == native)
+                .max_by_key(|(id, _)| {
+                    id.rsplit('-')
+                        .next()
+                        .and_then(|number| number.parse::<u64>().ok())
+                        .unwrap_or(0)
+                })
+                .map(|(_, s)| s.rows.clone())
                 .unwrap_or_default();
             sessions.insert(
                 id.clone(),
@@ -592,15 +603,17 @@ impl Host for FakeHost {
         if request.class == DeliveryClass::Queue && s.busy {
             return Ok(receipt);
         }
-        let metadata = receipt.host_metadata.clone().unwrap_or_else(|| HostDeliveryMetadata { encoding: "fake".into(), message_id: MessageId(format!("msg_{n:04}")), part_id: format!("prt_{n}") });
+        let metadata = receipt
+            .host_metadata
+            .clone()
+            .unwrap_or_else(|| HostDeliveryMetadata {
+                encoding: "fake".into(),
+                message_id: MessageId(format!("msg_{n:04}")),
+                part_id: format!("prt_{n}"),
+            });
         let message = metadata.message_id.clone();
         let mut ledger = self.ledger.lock().unwrap();
-        ledger
-            .bind_host_metadata(
-                &id,
-                metadata.clone(),
-            )
-            .unwrap();
+        ledger.bind_host_metadata(&id, metadata.clone()).unwrap();
         ledger
             .transition(&id, ReceiptState::HandedToHost, now)
             .unwrap();
@@ -642,13 +655,33 @@ impl Host for FakeHost {
         Ok(landed)
     }
 
-    async fn prepare_ids(&self, key: &str, request: DeliveryRequest) -> Result<Receipt, DeliverError> {
-        if self.keys.lock().unwrap().get(key) != Some(&request.session.0) { return Err(DeliverError::NotAdmitted); }
+    async fn prepare_ids(
+        &self,
+        key: &str,
+        request: DeliveryRequest,
+    ) -> Result<Receipt, DeliverError> {
+        if self.keys.lock().unwrap().get(key) != Some(&request.session.0) {
+            return Err(DeliverError::NotAdmitted);
+        }
         let n = self.tick();
         let mut ledger = self.ledger.lock().unwrap();
-        let receipt = ledger.accept(request, Timestamp(n)).map_err(|_| DeliverError::TransportUnavailable)?.receipt;
-        if receipt.host_metadata.is_some() || receipt.state != ReceiptState::Accepted { return Ok(receipt); }
-        ledger.bind_host_metadata(&receipt.request.delivery_id, HostDeliveryMetadata { encoding:"fake".into(), message_id: MessageId(format!("msg_{n:04}")), part_id:format!("prt_{n}") }).map_err(|_| DeliverError::TransportUnavailable)
+        let receipt = ledger
+            .accept(request, Timestamp(n))
+            .map_err(|_| DeliverError::TransportUnavailable)?
+            .receipt;
+        if receipt.host_metadata.is_some() || receipt.state != ReceiptState::Accepted {
+            return Ok(receipt);
+        }
+        ledger
+            .bind_host_metadata(
+                &receipt.request.delivery_id,
+                HostDeliveryMetadata {
+                    encoding: "fake".into(),
+                    message_id: MessageId(format!("msg_{n:04}")),
+                    part_id: format!("prt_{n}"),
+                },
+            )
+            .map_err(|_| DeliverError::TransportUnavailable)
     }
 
     async fn interrupt(&self, _key: &str, session: &SessionId) -> Result<(), InterruptError> {
@@ -669,7 +702,11 @@ impl Host for FakeHost {
         Ok(())
     }
 
-    async fn newest(&self, key: &str, session: &SessionId) -> Result<Vec<Box<RawValue>>, ReadError> {
+    async fn newest(
+        &self,
+        key: &str,
+        session: &SessionId,
+    ) -> Result<Vec<Box<RawValue>>, ReadError> {
         self.history_reads
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if let Some(error) = self.fail_next_rows.lock().unwrap().take() {
@@ -680,15 +717,30 @@ impl Host for FakeHost {
         }
         let sessions = self.sessions.lock().unwrap();
         let s = sessions.get(&session.0).ok_or(ReadError::NotAdmitted)?;
-        Ok(s.rows.iter().skip(s.rows.len().saturating_sub(2)).map(|r| RawValue::from_string(r.clone()).unwrap()).collect())
+        Ok(s.rows
+            .iter()
+            .skip(s.rows.len().saturating_sub(2))
+            .map(|r| RawValue::from_string(r.clone()).unwrap())
+            .collect())
     }
 
-    async fn message(&self, key: &str, session: &SessionId, mid: &str) -> Result<Option<Box<RawValue>>, ReadError> {
-        self.point_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        if self.keys.lock().unwrap().get(key) != Some(&session.0) { return Err(ReadError::NotAdmitted); }
+    async fn message(
+        &self,
+        key: &str,
+        session: &SessionId,
+        mid: &str,
+    ) -> Result<Option<Box<RawValue>>, ReadError> {
+        self.point_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.keys.lock().unwrap().get(key) != Some(&session.0) {
+            return Err(ReadError::NotAdmitted);
+        }
         let sessions = self.sessions.lock().unwrap();
         let s = sessions.get(&session.0).ok_or(ReadError::NotAdmitted)?;
-        Ok(s.rows.iter().find(|row| serde_json::from_str::<Value>(row).unwrap()["info"]["id"] == mid).map(|r| RawValue::from_string(r.clone()).unwrap()))
+        Ok(s.rows
+            .iter()
+            .find(|row| serde_json::from_str::<Value>(row).unwrap()["info"]["id"] == mid)
+            .map(|r| RawValue::from_string(r.clone()).unwrap()))
     }
 
     async fn state(

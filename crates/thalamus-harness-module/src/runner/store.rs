@@ -203,7 +203,10 @@ impl Tx<'_> {
                 |r| r.get::<_, String>(0),
             )
             .optional()?
-            .map(|t| { records::decoded(records::Kind::Send); decode(&t) })
+            .map(|t| {
+                records::decoded(records::Kind::Send);
+                decode(&t)
+            })
             .transpose()
     }
     pub fn put_send<T: Serialize>(&self, send_id: &str, record: &T) -> rusqlite::Result<()> {
@@ -386,18 +389,6 @@ fn system_state(
         _ => None,
     };
     Ok((session, prefix))
-}
-
-fn rows<T: DeserializeOwned>(
-    tx: &Transaction<'_>,
-    sql: &str,
-    key: &str,
-) -> rusqlite::Result<Vec<T>> {
-    let mut query = tx.prepare(sql)?;
-    let texts = query
-        .query_map([key], |r| r.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    texts.iter().map(|t| decode(t)).collect()
 }
 
 impl Store {

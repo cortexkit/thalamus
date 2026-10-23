@@ -810,11 +810,22 @@ mod tests {
         async fn deliver(&self, _: &str, _: DeliveryRequest) -> Result<Receipt, DeliverError> {
             panic!("history cannot deliver")
         }
+        async fn prepare_ids(&self, _: &str, _: DeliveryRequest) -> Result<Receipt, DeliverError> {
+            panic!("history cannot reserve deliveries")
+        }
         async fn interrupt(&self, _: &str, _: &SessionId) -> Result<(), InterruptError> {
             panic!("history cannot interrupt")
         }
-        async fn rows(&self, _: &str, _: &SessionId) -> Result<Vec<Box<RawValue>>, ReadError> {
-            panic!("history cannot read a whole list")
+        async fn message(
+            &self,
+            _: &str,
+            _: &SessionId,
+            _: &str,
+        ) -> Result<Option<Box<RawValue>>, ReadError> {
+            panic!("history cannot reconcile messages")
+        }
+        async fn newest(&self, _: &str, _: &SessionId) -> Result<Vec<Box<RawValue>>, ReadError> {
+            panic!("history cannot reconcile the tail")
         }
         async fn state(
             &self,

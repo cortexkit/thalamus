@@ -488,6 +488,7 @@ impl Runner {
     /// Move the session to a new lineage, keeping its stored entries, because a number
     /// a part already showed is about to change: within one lineage a number names one
     /// part, so a renumbering is only ever exposed on a new lineage.
+    #[cfg(test)]
     pub(super) fn renumber_lineage(
         &self,
         session_ref: &str,
@@ -1073,10 +1074,7 @@ impl crate::bridge::shim::StepHook for Steps {
     fn enforces_run_limits(&self) -> bool {
         self.0.strong_count() > 0
     }
-    async fn hold(
-        &self,
-        session_ref: &str,
-    ) -> Result<crate::bridge::shim::View, &'static str> {
+    async fn hold(&self, session_ref: &str) -> Result<crate::bridge::shim::View, &'static str> {
         let runner = self.0.upgrade().ok_or("runner_gone")?;
         match runner.compaction_hold(session_ref).await {
             StepOutcome::Send(rendered) => Ok((rendered.version, Arc::new(rendered.edits))),

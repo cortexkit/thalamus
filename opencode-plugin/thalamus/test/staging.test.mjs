@@ -250,11 +250,25 @@ test("event_driven_final_message_is_queued_without_another_transform", async () 
   shim.event({ type: "message.updated", properties: { info } }, "session");
   shim.event({ type: "message.part.updated", properties: { part: { id: "text", messageID: "final", type: "text", text: "final bytes" } } }, "session");
   shim.event({ type: "message.updated", properties: { info: { ...info, finish: "stop", time: { created: 2, completed: 3 } } } }, "session");
-  const message = queued.at(-1).messages.find((m) => m.mid === "final").message;
-  assert.equal(message.parts[0].text, "final bytes");
-  assert.equal(message.info.finish, "stop");
+  const message = queued.at(-1).messages.find((m) => m.mid === "final");
+  assert.equal(message.point_read, true);
+  assert.equal(message.message.info.finish, "stop");
   observers.acknowledge({ accepted: true, assigned: [{ mid: "final", ordinal: 1 }] });
   assert.ok(!queued.at(-1).replay().messages.some((m) => m.mid === "final"));
+});
+
+test("held_call_is_reported_when_its_info_event_precedes_the_connection", async () => {
+  const queued = [];
+  const shim = createShim({ connect: () => ({ open: async () => initial(), enqueue: (batch) => queued.push(batch), resync() {}, close() {} }) });
+  const info = { id: "held", sessionID: "session", role: "assistant", parentID: "u1", time: { created: 2 } };
+  shim.event({ type: "message.updated", properties: { info } }, "session");
+  await shim.step({}, "session", [user(), { info, parts: [] }]);
+  const part = { id: "call", messageID: "held", sessionID: "session", type: "tool", tool: "read", callID: "native-call", state: { status: "running", input: { path: "/x" } } };
+  shim.event({ type: "message.part.updated", properties: { part } }, "session");
+  const live = queued.at(-1).steps.find((step) => step.live)?.live;
+  assert.equal(live.info.id, "held");
+  assert.deepEqual(live.parts[0].state, { status: "running", input: { path: "/x" } });
+  assert.equal(live.parts[0].callID, "native-call");
 });
 
 test("landing_evidence_is_not_published_until_the_history_write_is_durable", async () => {

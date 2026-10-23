@@ -125,14 +125,29 @@ async fn send_status_writes_and_dispatches_nothing_even_when_work_is_ready() {
 async fn send_status_unconfirmed_steer_keeps_unknown_and_the_joined_run() {
     let mut f = fixture();
     let params = queue_steer(&f).await;
-    let joined = f
-        .call(&owner(), "session.send", send("next", "next"))
-        .await
-        .unwrap();
+    let request = json!({"method":"session.send","params":send("next", "next")});
+    let joined: Value = serde_json::from_str(
+        &f.runner
+            .dispatch(&owner(), request.to_string().as_bytes())
+            .await
+            .unwrap(),
+    )
+    .unwrap();
     *f.host.defer_next_landing.lock().unwrap() = true;
     *f.host.defer_next_user_write.lock().unwrap() = true;
     let session_ref = owner().session_ref().unwrap();
     f.runner.observe_locked(&session_ref).await;
+    let (_, offered) = f.runner.window_state(&session_ref, None).unwrap();
+    f.batch(vec![crate::bridge::shim_v4::Step {
+        staged: offered.fields["pending_steers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value["id"].as_str().unwrap().to_owned())
+            .collect(),
+        ..Default::default()
+    }])
+    .await;
     f.clock
         .fetch_add(DELIVERY_RECONCILE_WAIT_MS, Ordering::SeqCst);
     f.runner.observe_locked(&session_ref).await;
@@ -477,8 +492,8 @@ async fn ordered_steer_written_but_never_carried_by_a_model_step_stays_unknown_a
     f.host
         .answer(&f.host.only(), "ended without the steer", None);
     let session_ref = owner().session_ref().unwrap();
-    f.runner.observe_locked(&session_ref).await;
-    f.runner.observe_locked(&session_ref).await;
+    f.observe(&session_ref).await;
+    f.observe(&session_ref).await;
     let unknown = status(&f, "not-in-a-step").await;
     assert_eq!(unknown["delivered"], json!({"as":"unknown"}));
     assert_eq!(unknown["run_id"], first["run_id"]);

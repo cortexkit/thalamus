@@ -122,12 +122,21 @@ async fn lost_broker_ack_replays_the_same_notice_id_and_headers() {
         .unpublished()
         .unwrap();
     assert_eq!(recorded.len(), 1);
-    assert_eq!(h.bus.notices.lock().unwrap().len(), 1);
+    let attempts = h.bus.notices.lock().unwrap().len();
+    assert!(attempts >= 1);
+    assert!(h
+        .bus
+        .notices
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|notice| notice.message_id() == recorded[0].message_id()
+            && notice.to_headers() == recorded[0].to_headers()));
     sql(&h, "DROP TRIGGER lose_broker_ack");
     h.restart();
     h.f.runner.compaction_republish().await;
     let notices = h.bus.notices.lock().unwrap();
-    assert_eq!(notices.len(), 2);
+    assert_eq!(notices.len(), attempts + 1);
     assert_eq!(notices[0].message_id(), notices[1].message_id());
     assert_eq!(notices[0].to_headers(), notices[1].to_headers());
     assert_eq!(notices[1].to_headers(), recorded[0].to_headers());

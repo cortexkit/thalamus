@@ -1,8 +1,8 @@
 //! Transcript-body counters for `session.read`, `run.status`, `run.result` and
 //! tool-result landing over 20,000 stored entries, read through the real dispatch path.
 //!
-//! Each dispatch still pays the full-history observation (and its tag catch-up) before
-//! it reads. The counters of one observation that finds nothing new are taken first,
+//! Each dispatch pays a bounded observation and tag catch-up before it reads.
+//! The counters of one observation that finds nothing new are taken first,
 //! so each operation's own reads are what it adds on top of that.
 use super::super::store::entries::{take_visits, EntryInput, SourceCheckpoint, Visits};
 use super::*;
@@ -22,6 +22,7 @@ fn seed(f: &Fixture, count: usize) {
         .store
         .write(&key, |tx| {
             let start = tx.entry_catalog(&session.lineage)?.entry_count as usize;
+            let owner = tx.newest_entry_run(&session.lineage)?.flatten();
             for ordinal in start..count {
                 let mid = format!("seed-{ordinal}");
                 let text = "x".repeat(match ordinal % 100 {
@@ -42,7 +43,7 @@ fn seed(f: &Fixture, count: usize) {
                         origin: "host",
                         host_semantic_digest: "seed",
                         entry_digest: "seed",
-                        run_id: None,
+                        run_id: owner.as_deref(),
                         delivered_as: None,
                         anchor_mid: None,
                         tag_rendered: false,

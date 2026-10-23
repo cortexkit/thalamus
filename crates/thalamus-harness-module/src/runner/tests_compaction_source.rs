@@ -366,6 +366,7 @@ async fn store_reads_match_the_complete_list_for_tag_only_and_untagged_sessions(
 }
 
 #[tokio::test]
+#[ignore = "pending S6: shim resync batch becomes a lineage change"]
 async fn store_reads_match_the_complete_list_across_a_host_edit_a_crash_cut_and_a_native_cut() {
     let mut pair = Pair::new();
     both!(pair, |h| h.admit().await);

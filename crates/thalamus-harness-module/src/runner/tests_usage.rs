@@ -326,6 +326,7 @@ struct StoredPage {
 }
 
 async fn stored_page(f: &Fixture) -> StoredPage {
+    f.batch(vec![]).await;
     let request = json!({"method":"session.read", "params":{"from_ordinal":0}}).to_string();
     let reply = f
         .runner

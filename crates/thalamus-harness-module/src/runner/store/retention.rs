@@ -5,6 +5,7 @@ const CONTENT_TABLES: &[&str] = &[
     "harness_runner_window_transport",
     "harness_runner_window_view",
     "harness_runner_mid_owner",
+    "harness_runner_native_pending",
     "harness_runner_call",
     "harness_runner_run_steer",
     "harness_runner_call_cursor",

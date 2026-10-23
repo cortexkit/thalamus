@@ -34,14 +34,14 @@ mod tool_result_sends;
 mod upgrade;
 #[path = "tests_usage.rs"]
 mod usage_and_tool_calls;
-#[path = "tests_window_events.rs"]
-mod window_events;
 #[path = "tests_user_commands.rs"]
 mod user_commands;
+#[path = "tests_window_events.rs"]
+mod window_events;
 
 use super::*;
-use sha2::Digest;
 use fakes::*;
+use sha2::Digest;
 use std::sync::atomic::{AtomicU64, Ordering};
 use subc_protocol::scope::ScopeKind;
 
@@ -94,32 +94,143 @@ fn runner_on(
 
 impl Fixture {
     pub async fn observe(&self, session_ref: &str) {
-        self.batch_for(session_ref, vec![]).await;
+        if !self.batch_for(session_ref, vec![]).await {
+            self.runner.observe(session_ref).await;
+        }
     }
-    pub async fn step_limits(&self, session_ref: &str) -> Result<crate::bridge::shim::StepLimits, &'static str> {
+    pub async fn step_limits(
+        &self,
+        session_ref: &str,
+    ) -> Result<crate::bridge::shim::StepLimits, &'static str> {
         self.batch_for(session_ref, vec![]).await;
-        self.runner.step_limits(session_ref).await
+        let (_, state) = self.runner.window_state(session_ref, None)?;
+        let limits = &state.fields["limits"];
+        if limits["max_steps"]
+            .as_u64()
+            .is_some_and(|max| limits["completed_steps"].as_u64().unwrap_or(0) >= max)
+        {
+            let session = self.runner.session(session_ref).unwrap().unwrap();
+            if let Some(host) = session.host {
+                host::Host::interrupt(self.host.as_ref(), &session.key, &host.id)
+                    .await
+                    .unwrap();
+            }
+            return Err("max_steps");
+        }
+        Ok(crate::bridge::shim::StepLimits {
+            max_output_tokens: state.fields["limits"]["max_output_tokens"].as_u64(),
+            final_step: state.fields["limits"]["final_step"] == true,
+        })
     }
     pub async fn batch(&self, steps: Vec<crate::bridge::shim_v4::Step>) {
         self.batch_for(&owner().session_ref().unwrap(), steps).await;
     }
-    pub async fn batch_for(&self, session_ref: &str, mut steps: Vec<crate::bridge::shim_v4::Step>) {
+    pub async fn batch_for(
+        &self,
+        session_ref: &str,
+        mut steps: Vec<crate::bridge::shim_v4::Step>,
+    ) -> bool {
         use crate::bridge::shim_v4::{Batch, Message, WindowIngest};
-        let Ok(Some(session)) = self.runner.session(session_ref) else { return };
-        if self.runner.store.snapshot(session_ref, |tx| tx.window_session_is_legacy()).unwrap() { return; }
-        let Some(host) = &session.host else { return };
-        let rows = self.host.sessions.lock().unwrap().get(&host.id.0).map(|s| s.rows.clone()).unwrap_or_default();
-        let live = rows.iter().rev().filter_map(|raw| serde_json::from_str::<Value>(raw).ok()).find(|message| message["info"]["role"] == "assistant" && !message["info"]["time"]["completed"].is_number());
-        if let Some(live) = live { steps.push(crate::bridge::shim_v4::Step { live: Some(live), ..Default::default() }); }
-        let messages = rows.into_iter().filter_map(|raw| {
-            let message: Value = serde_json::from_str(&raw).unwrap();
-            if message["info"]["role"] == "assistant" && !message["info"]["time"]["completed"].is_number() { return None; }
-            if !message["parts"].as_array().is_some_and(|parts| !parts.is_empty()) && message["info"]["role"] == "user" { return None; }
-            if crate::compaction::opencode::marker(&message) { return None; }
-            if self.runner.store.snapshot(session_ref, |tx| tx.message_assignment(message["info"]["id"].as_str().unwrap_or_default())).ok().flatten().is_some() { return None; }
-            Some(Message { mid: message["info"]["id"].as_str().unwrap_or_default().into(), digest: store::transcript::digest(&message), message, tags: vec![], tag_rendered: None })
-        }).collect();
-        let _ = self.runner.batch(session_ref, Batch { lineage: session.lineage, base: None, messages, steps, refusal: None, resync: None }).await;
+        let Ok(Some(session)) = self.runner.session(session_ref) else {
+            return false;
+        };
+        if self
+            .runner
+            .store
+            .snapshot(session_ref, |tx| tx.window_session_is_legacy())
+            .unwrap()
+        {
+            return false;
+        }
+        let Some(host) = &session.host else {
+            return false;
+        };
+        let rows = self
+            .host
+            .sessions
+            .lock()
+            .unwrap()
+            .get(&host.id.0)
+            .map(|s| s.rows.clone())
+            .unwrap_or_default();
+        let live = rows
+            .iter()
+            .rev()
+            .filter_map(|raw| serde_json::from_str::<Value>(raw).ok())
+            .find(|message| {
+                message["info"]["role"] == "assistant"
+                    && !message["info"]["time"]["completed"].is_number()
+            });
+        if let Some(live) = live {
+            steps.push(crate::bridge::shim_v4::Step {
+                live: Some(live),
+                ..Default::default()
+            });
+        }
+        let messages: Vec<_> = rows
+            .into_iter()
+            .take_while(|raw| {
+                let message: Value = serde_json::from_str(raw).unwrap();
+                message["info"]["role"] != "assistant"
+                    || message["info"]["time"]["completed"].is_number()
+            })
+            .filter_map(|raw| {
+                let message: Value = serde_json::from_str(&raw).unwrap();
+                if message["info"]["role"] == "assistant"
+                    && !message["info"]["time"]["completed"].is_number()
+                {
+                    return None;
+                }
+                if !message["parts"]
+                    .as_array()
+                    .is_some_and(|parts| !parts.is_empty())
+                    && message["info"]["role"] == "user"
+                {
+                    return None;
+                }
+                if crate::compaction::opencode::marker(&message) {
+                    return None;
+                }
+                if self
+                    .runner
+                    .store
+                    .snapshot(session_ref, |tx| {
+                        tx.message_assignment(message["info"]["id"].as_str().unwrap_or_default())
+                    })
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {
+                    return None;
+                }
+                Some(Message {
+                    point_read: false,
+                    mid: message["info"]["id"].as_str().unwrap_or_default().into(),
+                    digest: store::transcript::digest(&message),
+                    message,
+                    tags: vec![],
+                    tag_rendered: None,
+                })
+            })
+            .collect();
+        if messages.is_empty() && steps.is_empty() {
+            return false;
+        }
+        let _ = self
+            .runner
+            .batch(
+                session_ref,
+                Batch {
+                    lineage: session.lineage,
+                    base: None,
+                    messages,
+                    steps,
+                    refusal: None,
+                    resync: None,
+                },
+            )
+            .await;
+        true
     }
     pub fn history(&self) -> Vec<String> {
         let session_ref = owner().session_ref().unwrap();
@@ -163,28 +274,138 @@ impl Fixture {
         self.model_input(Some(ids.to_vec())).await;
     }
     async fn model_input(&self, ids: Option<Vec<String>>) {
-        use crate::bridge::shim_v4::{WindowIngest, Step, AppliedLanding};
+        use crate::bridge::shim_v4::{AppliedLanding, Step};
         self.batch(vec![]).await;
-        let state = self.runner.open(&owner().session_ref().unwrap()).await.unwrap();
+        let session_ref = owner().session_ref().unwrap();
+        if self
+            .runner
+            .store
+            .read(&session_ref, |tx| tx.live_sends::<SendRecord>())
+            .unwrap()
+            .is_empty()
+        {
+            return;
+        }
+        let (_, state) = self.runner.window_state(&session_ref, None).unwrap();
+        if ["pending_landings", "pending_steers"]
+            .into_iter()
+            .all(|key| state.fields[key].as_array().is_none_or(Vec::is_empty))
+        {
+            return;
+        }
         let render_tags = state.render_tags;
         let session_ref = owner().session_ref().unwrap();
         let record = self.runner.session(&session_ref).unwrap().unwrap();
-        let source = self.runner.compaction_source(&session_ref, &record).unwrap();
-        let highest = self.runner.compaction().and_then(|c| c.numbering(&super::compaction::lineage_of(&session_ref, &record, source.as_ref()), true).unwrap()).map_or(0, |n| n.highest());
-        let pending = state.fields.get("pending_landings").and_then(Value::as_array).cloned().unwrap_or_default();
-        let steers = state.fields.get("pending_steers").and_then(Value::as_array).cloned().unwrap_or_default();
-        let staged: Vec<String> = pending.iter().chain(&steers).filter_map(|p| p["id"].as_str().map(str::to_owned)).collect();
-        self.batch(vec![Step { staged, ..Step::default() }]).await;
+        let source = self
+            .runner
+            .compaction_source(&session_ref, &record)
+            .unwrap();
+        let highest = self
+            .runner
+            .compaction()
+            .and_then(|c| {
+                c.numbering(
+                    &super::compaction::lineage_of(&session_ref, &record, source.as_ref()),
+                    true,
+                )
+                .unwrap_or(None)
+            })
+            .map_or(0, |n| n.highest());
+        let pending = state
+            .fields
+            .get("pending_landings")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let steers = state
+            .fields
+            .get("pending_steers")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let staged: Vec<String> = pending
+            .iter()
+            .chain(&steers)
+            .filter_map(|p| p["id"].as_str().map(str::to_owned))
+            .collect();
+        self.batch(vec![Step {
+            staged,
+            ..Step::default()
+        }])
+        .await;
         let ids = ids.unwrap_or_else(|| self.step_message_ids());
-        let carrier = self.host.session(|s| s.rows.iter().rev().filter_map(|raw| serde_json::from_str::<Value>(raw).ok()).find(|v| ids.iter().any(|id| v["info"]["id"] == *id) && super::tool_result::carrier(v).is_some()));
-        let passed = if carrier.is_none() { pending.iter().filter(|p| p["fallback"] == true).map(|p| p["id"].as_str().unwrap().to_owned()).collect() } else { vec![] };
-        let landings = carrier.into_iter().flat_map(|carrier| {
-            let (mid, part, call_key) = super::tool_result::carrier(&carrier).unwrap();
-            pending.iter().enumerate().map(move |(index,p)| { let tag = render_tags.then_some(highest + index as u64 + 1); AppliedLanding { id:p["id"].as_str().unwrap().into(), slot:p["slot"].as_str().unwrap().into(), mid:mid.clone(), part, call_key:call_key.clone(), tag, rendered_sha256:format!("{:x}",sha2::Sha256::digest(format!("\n\n{}{}",tag.map(|n| format!("§{n}§ ")).unwrap_or_default(),p["text"].as_str().unwrap()).as_bytes())) } })
-        }).collect();
-        let steers = steers.iter().filter(|p| ids.iter().any(|id| p["mid"] == *id)).map(|p| p["id"].as_str().unwrap().into()).collect();
-        let through = self.host.session(|s| s.rows.iter().rev().filter_map(|raw| serde_json::from_str::<Value>(raw).ok()).find(|v| ids.iter().any(|id| v["info"]["id"] == *id) && (v["info"]["role"] == "user" || v["info"]["time"]["completed"].is_number())).and_then(|v| v["info"]["id"].as_str().map(str::to_owned)));
-        self.batch(vec![Step { included_through_mid: through, landings, steers, passed, ..Step::default() }]).await;
+        let carrier = self.host.session(|s| {
+            s.rows
+                .iter()
+                .rev()
+                .filter_map(|raw| serde_json::from_str::<Value>(raw).ok())
+                .find(|v| {
+                    ids.iter().any(|id| v["info"]["id"] == *id)
+                        && super::tool_result::carrier(v).is_some()
+                })
+        });
+        let passed = if carrier.is_none() {
+            pending
+                .iter()
+                .filter(|p| p["fallback"] == true)
+                .map(|p| p["id"].as_str().unwrap().to_owned())
+                .collect()
+        } else {
+            vec![]
+        };
+        let landings = carrier
+            .into_iter()
+            .flat_map(|carrier| {
+                let (mid, part, call_key) = super::tool_result::carrier(&carrier).unwrap();
+                pending.iter().enumerate().map(move |(index, p)| {
+                    let tag = render_tags.then_some(highest + index as u64 + 1);
+                    AppliedLanding {
+                        id: p["id"].as_str().unwrap().into(),
+                        slot: p["slot"].as_str().unwrap().into(),
+                        mid: mid.clone(),
+                        part,
+                        call_key: call_key.clone(),
+                        tag,
+                        rendered_sha256: format!(
+                            "{:x}",
+                            sha2::Sha256::digest(
+                                format!(
+                                    "\n\n{}{}",
+                                    tag.map(|n| format!("§{n}§ ")).unwrap_or_default(),
+                                    p["text"].as_str().unwrap()
+                                )
+                                .as_bytes()
+                            )
+                        ),
+                    }
+                })
+            })
+            .collect();
+        let steers = steers
+            .iter()
+            .filter(|p| ids.iter().any(|id| p["mid"] == *id))
+            .map(|p| p["id"].as_str().unwrap().into())
+            .collect();
+        let through = self.host.session(|s| {
+            s.rows
+                .iter()
+                .rev()
+                .filter_map(|raw| serde_json::from_str::<Value>(raw).ok())
+                .find(|v| {
+                    ids.iter().any(|id| v["info"]["id"] == *id)
+                        && (v["info"]["role"] == "user"
+                            || v["info"]["time"]["completed"].is_number())
+                })
+                .and_then(|v| v["info"]["id"].as_str().map(str::to_owned))
+        });
+        self.batch(vec![Step {
+            included_through_mid: through,
+            landings,
+            steers,
+            passed,
+            ..Step::default()
+        }])
+        .await;
     }
 
     /// The same store, ledger and host under a new runner, as after a module restart.
@@ -204,21 +425,78 @@ impl Fixture {
         params: Value,
     ) -> Result<Value, Refusal> {
         if let Ok(session_ref) = binding.session_ref() {
-            if let Some(session) = self.runner.session(&session_ref).ok().flatten().filter(|s| s.owner.admits(binding) && s.expired_at.is_none()) {
-                let may_observe = if method == "send.status" { false } else if method == "session.send" {
-                    params.as_object().is_some_and(|object| super::run_params::check_follow(object, &session.frozen).is_ok()
-                        && super::run_params::parse(object).is_ok_and(|limits| super::run_params::check_support(&limits, Some(&session.frozen), host::Host::run_limit_support(self.host.as_ref())).is_ok()))
-                } else { true };
-                if may_observe { self.batch_for(&session_ref, vec![]).await; }
+            if let Some(session) = self
+                .runner
+                .session(&session_ref)
+                .ok()
+                .flatten()
+                .filter(|s| s.owner.admits(binding) && s.expired_at.is_none())
+            {
+                let may_observe = if method == "send.status" {
+                    false
+                } else if method == "session.send" {
+                    params.as_object().is_some_and(|object| {
+                        super::run_params::check_follow(object, &session.frozen).is_ok()
+                            && super::run_params::parse(object).is_ok_and(|limits| {
+                                super::run_params::check_support(
+                                    &limits,
+                                    Some(&session.frozen),
+                                    host::Host::run_limit_support(self.host.as_ref()),
+                                )
+                                .is_ok()
+                            })
+                    })
+                } else {
+                    true
+                };
+                if may_observe {
+                    self.batch_for(&session_ref, vec![]).await;
+                }
             }
         }
         let body = json!({"method": method, "params": params}).to_string();
-        let reply = self.runner
-            .dispatch(binding, body.as_bytes())
-            .await
-            .map(|text| serde_json::from_str(&text).unwrap());
+        let dispatch = self.runner.dispatch(binding, body.as_bytes());
+        tokio::pin!(dispatch);
+        let result = if method == "session.retract" {
+            let session_ref = binding.session_ref().unwrap();
+            let mut changes = self.runner.store.changes(&session_ref);
+            tokio::select! {
+                result = &mut dispatch => result,
+                _ = changes.changed() => {
+                    // A watch consumer withdraws a previously offered landing
+                    // before the management request can answer it as retracted.
+                    if let Ok((_, state)) = self.runner.window_state(&session_ref,None) {
+                        let withdrawn = state.fields["withdrawals"].as_array().into_iter().flatten().filter_map(|offer|offer["id"].as_str().map(str::to_owned)).collect();
+                        self.batch_for(&session_ref, vec![crate::bridge::shim_v4::Step { withdrawn, ..Default::default() }]).await;
+                    }
+                    dispatch.await
+                }
+            }
+        } else {
+            dispatch.await
+        };
+        let reply = result.map(|text| serde_json::from_str(&text).unwrap());
         if method == "session.send" && reply.is_ok() {
-            if let Ok(session_ref) = binding.session_ref() { self.batch_for(&session_ref, vec![]).await; }
+            if let Ok(session_ref) = binding.session_ref() {
+                // A connected plugin stages watch offers independently of model
+                // requests. Emulate that acknowledgement, not a step receipt.
+                if let Ok((_, state)) = self.runner.window_state(&session_ref, None) {
+                    let staged = ["pending_steers"]
+                        .into_iter()
+                        .flat_map(|key| state.fields[key].as_array().into_iter().flatten())
+                        .filter_map(|offer| offer["id"].as_str().map(str::to_owned))
+                        .collect();
+                    self.batch_for(
+                        &session_ref,
+                        vec![crate::bridge::shim_v4::Step {
+                            staged,
+                            ..Default::default()
+                        }],
+                    )
+                    .await;
+                }
+                self.batch_for(&session_ref, vec![]).await;
+            }
         }
         reply
     }

@@ -122,6 +122,7 @@ async fn provider_reads_only(harness: &str) {
     let h = compaction_tests::hosted();
     let reply = h.admit().await;
     let binding = provider(harness);
+    h.f.observe(&h.session_ref()).await;
     let page =
         h.f.call(&binding, "session.read", json!({"from_ordinal": 0}))
             .await

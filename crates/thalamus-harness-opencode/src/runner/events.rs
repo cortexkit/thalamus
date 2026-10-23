@@ -47,8 +47,12 @@ impl Runner {
         let lock = self.session(handle)?;
         {
             let state = lock.lock().await;
-            if state.checkpoint.handle != *handle { return Err(RunnerError::NotAdmitted); }
-            if state.checkpoint.status == SessionStatus::Closed { return Ok(SessionStatus::Closed); }
+            if state.checkpoint.handle != *handle {
+                return Err(RunnerError::NotAdmitted);
+            }
+            if state.checkpoint.status == SessionStatus::Closed {
+                return Ok(SessionStatus::Closed);
+            }
         }
         self.read_status(handle).await
     }
@@ -82,14 +86,30 @@ impl Runner {
         }
         self.read_history(handle).await
     }
-    pub(super) async fn read_recent(&self, handle: &SessionHandle) -> Result<Vec<Value>, RunnerError> {
-        let rows: Vec<Box<serde_json::value::RawValue>> = self.newest_raw(handle).await.map_err(|_| RunnerError::Transport)?;
-        if rows.len() > 2 { return Err(RunnerError::InvalidResponse); }
-        rows.into_iter().map(|raw| {
-            let row: Value = serde_json::from_str(raw.get()).map_err(|_| RunnerError::InvalidResponse)?;
-            if !row["info"]["id"].is_string() || row["info"]["sessionID"] != handle.native_id.0 || !row["parts"].is_array() { return Err(RunnerError::InvalidResponse); }
-            Ok(row)
-        }).collect()
+    pub(super) async fn read_recent(
+        &self,
+        handle: &SessionHandle,
+    ) -> Result<Vec<Value>, RunnerError> {
+        let rows: Vec<Box<serde_json::value::RawValue>> = self
+            .newest_raw(handle)
+            .await
+            .map_err(|_| RunnerError::Transport)?;
+        if rows.len() > 2 {
+            return Err(RunnerError::InvalidResponse);
+        }
+        rows.into_iter()
+            .map(|raw| {
+                let row: Value =
+                    serde_json::from_str(raw.get()).map_err(|_| RunnerError::InvalidResponse)?;
+                if !row["info"]["id"].is_string()
+                    || row["info"]["sessionID"] != handle.native_id.0
+                    || !row["parts"].is_array()
+                {
+                    return Err(RunnerError::InvalidResponse);
+                }
+                Ok(row)
+            })
+            .collect()
     }
     pub(super) async fn read_history(
         &self,
@@ -117,17 +137,51 @@ impl Runner {
         Ok(rows.clone())
     }
     /// Read one native message, preserving the host's JSON bytes.
-    pub async fn newest_raw(&self, handle: &SessionHandle) -> Result<Vec<Box<serde_json::value::RawValue>>, thalamus_harness::read_surface::ReadError> {
+    pub async fn newest_raw(
+        &self,
+        handle: &SessionHandle,
+    ) -> Result<Vec<Box<serde_json::value::RawValue>>, thalamus_harness::read_surface::ReadError>
+    {
         use thalamus_harness::read_surface::ReadError;
-        let bytes = self.inner.http.raw_json(&format!("/session/{}/message?limit=2", http::segment(&handle.native_id.0)), self.inner.options.http_timeout).await.map_err(|_| ReadError::TransportUnavailable)?.ok_or(ReadError::SessionGone)?;
+        let bytes = self
+            .inner
+            .http
+            .raw_json(
+                &format!(
+                    "/session/{}/message?limit=2",
+                    http::segment(&handle.native_id.0)
+                ),
+                self.inner.options.http_timeout,
+            )
+            .await
+            .map_err(|_| ReadError::TransportUnavailable)?
+            .ok_or(ReadError::SessionGone)?;
         serde_json::from_slice(&bytes).map_err(|_| ReadError::TransportUnavailable)
     }
     /// Read one native message, preserving the host's JSON bytes.
-    pub async fn message_raw(&self, handle: &SessionHandle, mid: &str) -> Result<Option<Box<serde_json::value::RawValue>>, thalamus_harness::read_surface::ReadError> {
+    pub async fn message_raw(
+        &self,
+        handle: &SessionHandle,
+        mid: &str,
+    ) -> Result<Option<Box<serde_json::value::RawValue>>, thalamus_harness::read_surface::ReadError>
+    {
         use thalamus_harness::read_surface::ReadError;
-        self.inner.http.raw_json(&format!("/session/{}/message/{}", http::segment(&handle.native_id.0), http::segment(mid)), self.inner.options.http_timeout).await
+        self.inner
+            .http
+            .raw_json(
+                &format!(
+                    "/session/{}/message/{}",
+                    http::segment(&handle.native_id.0),
+                    http::segment(mid)
+                ),
+                self.inner.options.http_timeout,
+            )
+            .await
             .map_err(|_| ReadError::TransportUnavailable)?
-            .map(|bytes| serde_json::from_slice(&bytes).map_err(|_| ReadError::TransportUnavailable)).transpose()
+            .map(|bytes| {
+                serde_json::from_slice(&bytes).map_err(|_| ReadError::TransportUnavailable)
+            })
+            .transpose()
     }
     pub(super) async fn read_status(
         &self,
