@@ -463,7 +463,7 @@ async fn user_commands_hour_timeout_end_and_uncertain_forward_never_retry() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn user_commands_unanswered_reservations_replay_unknown_after_timeout_or_crash() {
     for crash in [false, true] {
         let mut f = fixture();

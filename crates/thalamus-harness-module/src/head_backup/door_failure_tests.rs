@@ -38,6 +38,7 @@ struct ScriptedTransport {
     script: Mutex<Option<Script>>,
     admits: Arc<Mutex<usize>>,
     deadlines: Arc<Mutex<Vec<(String, Duration)>>>,
+    clock: Arc<Mutex<std::time::Instant>>,
 }
 impl Transport for ScriptedTransport {
     fn send(
@@ -76,8 +77,9 @@ impl Transport for ScriptedTransport {
         let Some(script) = self.script.lock().unwrap().take() else {
             return forward();
         };
-        // Long enough that a dropped elapsed time cannot read as zero.
-        std::thread::sleep(Duration::from_millis(5));
+        // Advance the same monotonic clock the client measures around this call,
+        // so losing elapsed time is detectable without delaying the transport.
+        *self.clock.lock().unwrap() += Duration::from_millis(5);
         match script {
             Script::Call {
                 error,
@@ -202,13 +204,19 @@ impl Harness {
             .unwrap();
         let admits = Arc::new(Mutex::new(0));
         let deadlines = Arc::new(Mutex::new(Vec::new()));
-        let door = EngramDoor::new(LiveClient::with_transport(ScriptedTransport {
-            inner: f.fake.client(),
-            scripted,
-            script: Mutex::new(script),
-            admits: admits.clone(),
-            deadlines: deadlines.clone(),
-        }));
+        let clock = Arc::new(Mutex::new(std::time::Instant::now()));
+        let read_clock = clock.clone();
+        let door = EngramDoor::new(
+            LiveClient::with_transport(ScriptedTransport {
+                inner: f.fake.client(),
+                scripted,
+                script: Mutex::new(script),
+                admits: admits.clone(),
+                deadlines: deadlines.clone(),
+                clock,
+            })
+            .with_clock(Arc::new(move || *read_clock.lock().unwrap())),
+        );
         Self {
             f,
             door,

@@ -35,6 +35,11 @@ panic = "unwind"
 [profile.dev]
 panic = "unwind"
 
+# Large unit-test fixtures spend most of their time in hashing, JSON and SQLite.
+# Optimise dependencies without slowing rebuilds of the workspace crates we edit.
+[profile.dev.package."*"]
+opt-level = 2
+
 [workspace.dependencies]
 # Sibling contract crates are git-rev dependencies pinned to a specific pushed
 # commit, not local relative paths. Relative `../sibling` paths only resolve when

@@ -248,8 +248,16 @@ mod tests {
         let dir = scratch("idempotent");
         assert_eq!(write(&dir).unwrap(), WriteOutcome::Written);
         let path = dir.join(FILE_NAME);
+        // A known old timestamp makes even an in-place rewrite distinguishable,
+        // without depending on the filesystem clock's resolution.
+        std::fs::File::open(&path)
+            .unwrap()
+            .set_times(
+                std::fs::FileTimes::new()
+                    .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1)),
+            )
+            .unwrap();
         let first = std::fs::metadata(&path).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(20));
         assert_eq!(write(&dir).unwrap(), WriteOutcome::Unchanged);
         let second = std::fs::metadata(&path).unwrap();
         use std::os::unix::fs::MetadataExt;

@@ -651,6 +651,19 @@ async fn native_fixture(
     SessionHandle,
     SharedLedger,
 ) {
+    native_fixture_with_clock(budget_ms, false).await
+}
+
+async fn native_fixture_with_clock(
+    budget_ms: u64,
+    local_clock: bool,
+) -> (
+    Scratch,
+    Managed,
+    Arc<crate::native_tools::tests::FakeAft>,
+    SessionHandle,
+    SharedLedger,
+) {
     let root = Scratch(scratch::scratch("fake-native-tools"));
     let (_store, ledger) = open(&root.0.join("ledger.db"));
     let health = Arc::new(Health::default());
@@ -661,6 +674,9 @@ async fn native_fixture(
         health,
     )
     .unwrap();
+    if local_clock {
+        instance.bridge = Bridge::on_test_runtime(instance.health.clone(), None).unwrap();
+    }
     let owner = crate::native_tools::tests::FakeAft::new(budget_ms);
     instance.config.native_tools.enabled = true;
     instance.native_provider = Some(owner.clone());
@@ -861,8 +877,10 @@ async fn native_owner_outage_never_changes_frozen_catalog() {
 
 #[tokio::test]
 async fn native_execution_honors_owner_deadline_not_fixed_budget() {
-    let (_root, manager, owner, _, _) = native_fixture(25).await;
+    let (_root, manager, owner, _, _) = native_fixture_with_clock(25, true).await;
     owner.mode.store(2, std::sync::atomic::Ordering::SeqCst);
+    // Start the real host process before pausing the shared bridge/execution clock.
+    tokio::time::pause();
     let reply = tokio::time::timeout(
         Duration::from_millis(500),
         native_http(
@@ -972,8 +990,9 @@ async fn provider_notice_is_current_locally_and_reaches_the_host() {
 
 #[tokio::test]
 async fn native_execution_outlives_gate_and_connection_budgets() {
-    let (_root, manager, owner, _, _) = native_fixture(3000).await;
+    let (_root, manager, owner, _, _) = native_fixture_with_clock(3000, true).await;
     owner.mode.store(4, std::sync::atomic::Ordering::SeqCst);
+    tokio::time::pause();
     let reply = native_http(
         &manager,
         "/bridge/v2/native-tools/execute",

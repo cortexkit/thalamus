@@ -245,11 +245,39 @@ impl Bridge {
     ) -> Result<Self, Error> {
         Self::with_routes(health, routes, ui, None)
     }
+    /// Serve on the test's runtime so its paused clock controls connection and
+    /// handler deadlines together, rather than only the HTTP client's timers.
+    #[cfg(test)]
+    pub(crate) fn on_test_runtime(
+        health: Arc<Health>,
+        store: Option<Arc<cortexkit_store::SqliteStore>>,
+    ) -> Result<Self, Error> {
+        let routes = crate::mc_ui::route::Routes::configured(
+            &crate::mc_ui::route::Config::default(),
+            false,
+        )?;
+        Self::with_executor(
+            health,
+            routes,
+            None,
+            store,
+            Some(tokio::runtime::Handle::current()),
+        )
+    }
     fn with_routes(
         health: Arc<Health>,
         ui_routes: Arc<crate::mc_ui::route::Routes>,
         ui: Option<Arc<crate::mc_ui::Workers>>,
         shim_store: Option<Arc<cortexkit_store::SqliteStore>>,
+    ) -> Result<Self, Error> {
+        Self::with_executor(health, ui_routes, ui, shim_store, None)
+    }
+    fn with_executor(
+        health: Arc<Health>,
+        ui_routes: Arc<crate::mc_ui::route::Routes>,
+        ui: Option<Arc<crate::mc_ui::Workers>>,
+        shim_store: Option<Arc<cortexkit_store::SqliteStore>>,
+        executor: Option<tokio::runtime::Handle>,
     ) -> Result<Self, Error> {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
         listener.set_nonblocking(true)?;
@@ -265,61 +293,73 @@ impl Bridge {
         });
         let (stop, stopped) = oneshot::channel();
         let shared = state.clone();
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()?;
-        let thread = std::thread::Builder::new().name("harness-bridge".into()).spawn(move || {
-            runtime.block_on(async move {
-                let Ok(listener) = tokio::net::TcpListener::from_std(listener) else { return; };
-                let worker_health = shared.health.clone();
-                let worker = tokio::spawn(async move {
-                    while let Some((runner, session, event)) = rx.recv().await {
-                        if runner.observe(&session, event).await.is_err() {
-                            worker_health.observation(Some("observation reconciliation failed".into()));
-                        }
-                    }
-                });
-                let mut connections = tokio::task::JoinSet::new();
-                tokio::pin!(stopped);
-                loop {
-                    tokio::select! {
-                        _ = &mut stopped => break,
-                        Some(_) = connections.join_next(), if !connections.is_empty() => {},
-                         accepted = listener.accept(), if connections.len() < 64 => {
-                             let Ok((stream, _)) = accepted else { break; };
-                             let state = shared.clone();
-            // Native tool calls, UI routes and a runner-managed session's model steps (a
-            // step may wait for a compaction ride or a ceiling hold) hold a request for
-            // as long as their own budget allows, so their connections are not cut at
-            // two seconds.
-            let native = state.launches.lock().ok().is_some_and(|launches| launches.values().any(|launch| launch.lock().ok().is_some_and(|s| s.native_tools.is_some() || s.ui_route.is_some() || s.runner_managed)));
-                             connections.spawn(async move {
-                                let service = service_fn(move |request| exchange(state.clone(), request));
-                                 let mut builder = hyper::server::conn::http1::Builder::new();
-                                 if native {
-                                     builder.timer(hyper_util::rt::TokioTimer::new()).header_read_timeout(Duration::from_secs(2)).keep_alive(false);
-                                 }
-                                 let connection = builder.serve_connection(TokioIo::new(stream), service);
-                                 // Gate/body budgets stay bounded in exchange. Execution
-                                 // has the owner's budget and may hold a connection for minutes.
-                                 if native { let _ = connection.await; }
-                                 else { let _ = tokio::time::timeout(Duration::from_secs(2), connection).await; }
-                            });
-                        }
+        let serve = async move {
+            let Ok(listener) = tokio::net::TcpListener::from_std(listener) else {
+                return;
+            };
+            let worker_health = shared.health.clone();
+            let worker = tokio::spawn(async move {
+                while let Some((runner, session, event)) = rx.recv().await {
+                    if runner.observe(&session, event).await.is_err() {
+                        worker_health.observation(Some("observation reconciliation failed".into()));
                     }
                 }
-                worker.abort();
-                connections.abort_all();
-                while connections.join_next().await.is_some() {}
-                let _ = worker.await;
             });
-        })?;
+            let mut connections = tokio::task::JoinSet::new();
+            tokio::pin!(stopped);
+            loop {
+                tokio::select! {
+                                _ = &mut stopped => break,
+                                Some(_) = connections.join_next(), if !connections.is_empty() => {},
+                                 accepted = listener.accept(), if connections.len() < 64 => {
+                                     let Ok((stream, _)) = accepted else { break; };
+                                     let state = shared.clone();
+                // Native tools, UI routes and model steps use their own operation budgets.
+                // A model step may wait for an updated compacted context, so the ordinary
+                // two-second overall connection timeout must not cut it short. The header
+                // read below still has its separate two-second timeout.
+                    let native = state.launches.lock().ok().is_some_and(|launches| launches.values().any(|launch| launch.lock().ok().is_some_and(|s| s.native_tools.is_some() || s.ui_route.is_some() || s.runner_managed)));
+                                     connections.spawn(async move {
+                                        let service = service_fn(move |request| exchange(state.clone(), request));
+                                         let mut builder = hyper::server::conn::http1::Builder::new();
+                                         if native {
+                                             builder.timer(hyper_util::rt::TokioTimer::new()).header_read_timeout(Duration::from_secs(2)).keep_alive(false);
+                                         }
+                                         let connection = builder.serve_connection(TokioIo::new(stream), service);
+                                      // Request checks and body reads remain bounded in exchange.
+                                      // Execution uses the selected tool's reply deadline and may take minutes.
+                                         if native { let _ = connection.await; }
+                                         else { let _ = tokio::time::timeout(Duration::from_secs(2), connection).await; }
+                                    });
+                                }
+                            }
+            }
+            worker.abort();
+            connections.abort_all();
+            while connections.join_next().await.is_some() {}
+            let _ = worker.await;
+        };
+        let thread = if let Some(executor) = executor {
+            executor.spawn(serve);
+            None
+        } else {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()?;
+            Some(
+                std::thread::Builder::new()
+                    .name("harness-bridge".into())
+                    .spawn(move || {
+                        runtime.block_on(serve);
+                    })?,
+            )
+        };
         Ok(Self {
             url,
             state,
             stop: Some(stop),
-            thread: Some(thread),
+            thread,
         })
     }
     pub fn launch(&self) -> Result<Launch, Error> {

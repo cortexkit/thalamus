@@ -69,7 +69,7 @@ async fn a_full_start_records_exactly_the_reported_chains() {
 
     let (store, ledger, data_root) = wire::open_ledger(&ack(&root.join("store.db"))).unwrap();
     let high_water = ledger.lock().unwrap().high_water().unwrap();
-    let opened = wire::open_runtime(
+    let mut opened = wire::open_runtime(
         (Ok(config), Some(rows), Some(backup)),
         &store,
         &ledger,
@@ -88,15 +88,17 @@ async fn a_full_start_records_exactly_the_reported_chains() {
 
     // The scan cache's one-time move runs on its own thread after opening.
     let participant = opened.participant.as_ref().unwrap();
-    let waited = std::time::Instant::now();
-    while participant.scan_phase() != Some(crate::opencode_rows::scan_file::Phase::Ready) {
-        assert!(
-            waited.elapsed() < Duration::from_secs(60),
-            "scan cache move did not finish: {:?}",
-            participant.scan_phase()
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        opened.scan_move.wait_for(|done| *done),
+    )
+    .await
+    .expect("scan cache move did not finish")
+    .unwrap();
+    assert_eq!(
+        participant.scan_phase(),
+        Some(crate::opencode_rows::scan_file::Phase::Ready)
+    );
     let recorded: std::collections::BTreeMap<String, u32> = store
         .with_read(|conn| {
             conn.prepare(

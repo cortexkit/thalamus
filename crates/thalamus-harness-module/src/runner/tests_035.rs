@@ -363,7 +363,7 @@ async fn max_steps_with_trailing_wake_reports_no_directive() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn blocked_shutdown_sealing_still_tears_down_hosts_and_recovers_as_crash() {
     let mut f = fixture();
     let run = start(&f, None).await;

@@ -230,6 +230,8 @@ pub(crate) struct Opened {
     pub(crate) runner: Option<Arc<crate::runner::Runner>>,
     /// Session events and compaction notices share one renewable bus credential.
     pub(crate) bus: Arc<crate::session_events::live::LiveBus>,
+    #[cfg(test)]
+    pub(crate) scan_move: tokio::sync::watch::Receiver<bool>,
 }
 
 /// Everything a start opens after the ledger: the agent-data participant and head
@@ -281,9 +283,17 @@ pub(crate) fn open_runtime(
     if let (Some(participant), Some(source)) = (&participant, head_source) {
         participant.set_head_source(source);
     }
+    #[cfg(test)]
+    let (scan_done, scan_move) = tokio::sync::watch::channel(false);
     if let Some(participant) = &participant {
         let health = health.clone();
-        participant.start_scan_move(move |reason| health.scan_cache(reason))?;
+        participant.start_scan_move(move |reason| {
+            #[cfg(test)]
+            if reason.as_deref() != Some("scan_cache_moving") {
+                let _ = scan_done.send(true);
+            }
+            health.scan_cache(reason);
+        })?;
     }
     let manager = configure_opencode(
         config,
@@ -326,6 +336,8 @@ pub(crate) fn open_runtime(
         participant,
         runner,
         bus,
+        #[cfg(test)]
+        scan_move,
     })
 }
 
@@ -466,6 +478,7 @@ async fn run_inner(
                 participant,
                 runner,
                 bus,
+                ..
             } = open_runtime(
                 runtime_config()?,
                 &store,

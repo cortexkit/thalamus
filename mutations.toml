@@ -16462,3 +16462,48 @@ runner = "cargo"
 package = "thalamus-harness-module"
 target = "--lib"
 expect_red = ["runner::tests::compaction_tests::missing_scope_fields_fall_back_to_bind_project_root"]
+
+[[control]]
+id = "harness-bridge-refusal-reads-upload-before-response"
+guards = "Every bridge refusal waits for the withheld upload and then returns a complete HTTP reply."
+file = "crates/thalamus-harness-module/src/bridge/upload.rs"
+old = "if let Some(body) = self.body.take() {"
+new = "if let Some(body) = self.body.take().filter(|_| false) { // NON-VACUITY BREAK: omit the refused upload drain"
+test_file = "crates/thalamus-harness-module/src/bridge/upload/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["bridge::upload::tests::refusals_read_upload_before_response"]
+select = "expected"
+timeout_s = 120
+build_timeout_s = 1800
+
+[[control]]
+id = "harness-native-execution-outlives-connection-budget"
+guards = "Native tool execution may outlive the bridge connection's ordinary two-second budget."
+file = "crates/thalamus-harness-module/src/bridge.rs"
+old = "if native { let _ = connection.await; }"
+new = "if native { let _ = tokio::time::timeout(Duration::from_secs(2), connection).await; } // NON-VACUITY BREAK: cut native execution at the ordinary connection budget"
+test_file = "crates/thalamus-harness-module/src/opencode_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["opencode::tests::native_execution_outlives_gate_and_connection_budgets"]
+select = "expected"
+timeout_s = 120
+build_timeout_s = 1800
+
+[[control]]
+id = "harness-session-door-failure-measures-elapsed-time"
+guards = "The session-door failure log measures the time spent in transport, rather than reporting zero."
+file = "crates/thalamus-harness-module/src/engram_door/live.rs"
+old = "u64::try_from(self.now().duration_since(started).as_millis()).unwrap_or(u64::MAX);"
+new = "0; // NON-VACUITY BREAK: discard transport elapsed time"
+test_file = "crates/thalamus-harness-module/src/head_backup/door_failure_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::door_failure_tests::move_cover_timeout_is_logged_with_its_method_deadline_and_elapsed_time"]
+select = "expected"
+timeout_s = 120
+build_timeout_s = 1800

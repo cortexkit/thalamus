@@ -787,6 +787,9 @@ async fn dispatcher_exports_different_sessions_during_a_slow_move_but_serializes
             waiting
                 .recv_timeout(std::time::Duration::from_secs(5))
                 .unwrap();
+            let locks = crate::agent_data::locks::for_store(&source.store);
+            let (acquired, acquisitions) = std::sync::mpsc::channel();
+            *locks.acquisitions.lock().unwrap() = Some(acquired);
             let (same_tx, same_rx) = std::sync::mpsc::channel();
             let plain_ref = plain.as_ref();
             let same = scope.spawn(move || {
@@ -803,7 +806,14 @@ async fn dispatcher_exports_different_sessions_during_a_slow_move_but_serializes
                 result
             });
             let other_proceeded = other_rx.recv_timeout(std::time::Duration::from_secs(3));
-            let same_waited = same_rx.recv_timeout(std::time::Duration::from_millis(100));
+            let same_blocked = loop {
+                match acquisitions.recv_timeout(std::time::Duration::from_secs(3)) {
+                    Ok((reference, blocked)) if reference == a.r#ref => break blocked,
+                    Ok(_) => continue,
+                    Err(_) => break false,
+                }
+            };
+            let same_waited = same_rx.try_recv().is_err();
             release.send(()).unwrap();
             let first = first.join().unwrap();
             let same = same.join().unwrap();
@@ -813,7 +823,7 @@ async fn dispatcher_exports_different_sessions_during_a_slow_move_but_serializes
                 "different-session move waited behind an unrelated door upload"
             );
             assert!(
-                matches!(same_waited, Err(std::sync::mpsc::RecvTimeoutError::Timeout)),
+                same_blocked && same_waited,
                 "same-session Export crossed its in-flight upload"
             );
             first.unwrap();

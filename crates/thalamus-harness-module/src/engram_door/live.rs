@@ -118,6 +118,8 @@ impl Transport for SubcTransport {
 
 pub struct LiveClient<T = SubcTransport> {
     transport: T,
+    #[cfg(test)]
+    clock: Option<Arc<dyn Fn() -> Instant + Send + Sync>>,
 }
 impl LiveClient<SubcTransport> {
     pub fn new(
@@ -143,7 +145,23 @@ impl LiveClient<SubcTransport> {
 }
 impl<T: Transport> LiveClient<T> {
     pub fn with_transport(transport: T) -> Self {
-        Self { transport }
+        Self {
+            transport,
+            #[cfg(test)]
+            clock: None,
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn with_clock(mut self, clock: Arc<dyn Fn() -> Instant + Send + Sync>) -> Self {
+        self.clock = Some(clock);
+        self
+    }
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(clock) = &self.clock {
+            return clock();
+        }
+        Instant::now()
     }
     fn invoke(&self, method: &str, params: &Value) -> Result<Value, DoorError> {
         let body =
@@ -164,10 +182,11 @@ impl<T: Transport> LiveClient<T> {
 }
 impl<T: Transport> Client for LiveClient<T> {
     fn call(&self, method: &str, params: Value) -> Result<Value, DoorError> {
-        let started = Instant::now();
+        let started = self.now();
         let mut result = self.invoke(method, &params);
         if let Err(error) = &mut result {
-            let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let elapsed_ms =
+                u64::try_from(self.now().duration_since(started).as_millis()).unwrap_or(u64::MAX);
             if let Some(cause) = error.cause.as_mut() {
                 cause.elapsed_ms = elapsed_ms;
             }

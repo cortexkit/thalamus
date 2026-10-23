@@ -38,10 +38,18 @@ fn after(cursor: &Value) -> Value {
 
 /// A bridge with a fresh journal and one admitted runner-managed session.
 async fn managed(name: &str) -> (Bridge, Launch, Arc<SqliteStore>) {
+    managed_with_clock(name, false).await
+}
+
+async fn managed_with_clock(name: &str, local_clock: bool) -> (Bridge, Launch, Arc<SqliteStore>) {
     let path = crate::tests::scratch::scratch(name).join("store.sqlite");
     let (store, _) = crate::tests::open(&path);
-    let bridge =
-        Bridge::with_shim_store_for_tests(Arc::new(Health::default()), store.clone()).unwrap();
+    let bridge = if local_clock {
+        Bridge::on_test_runtime(Arc::new(Health::default()), Some(store.clone()))
+    } else {
+        Bridge::with_shim_store_for_tests(Arc::new(Health::default()), store.clone())
+    }
+    .unwrap();
     let launch = bridge.launch().unwrap();
     launch.set_runner_managed(true);
     let (status, reply) = post(
@@ -671,11 +679,11 @@ async fn a_step_reply_carries_the_run_limits_and_a_step_past_the_limit_is_refuse
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_runner_step_held_past_two_seconds_still_gets_its_reply() {
     // A step may wait for a compaction ride or a ceiling hold; the bridge must not cut
     // the plugin's connection while it waits.
-    let (bridge, launch, _) = managed("shim-step-held").await;
+    let (bridge, launch, _) = managed_with_clock("shim-step-held", true).await;
     launch.set_runner_session(Some("runner-ref"));
     let steps = Arc::new(ScriptedSteps::default());
     *steps.delay.lock().unwrap() = Some(std::time::Duration::from_millis(2_500));
