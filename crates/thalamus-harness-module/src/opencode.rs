@@ -341,6 +341,12 @@ impl Manager {
         self.config.native_tools.enabled = true;
         self.native_provider = Some(provider);
     }
+    pub(crate) fn set_runner(&self, runner: &Arc<crate::runner::Runner>) {
+        self.bridge.set_runner(runner);
+    }
+    pub(crate) async fn drain_runner_bridge(&self) {
+        self.bridge.drain().await;
+    }
     pub fn set_step_hook(&self, steps: Arc<dyn crate::bridge::shim::StepHook>) {
         self.bridge.set_step_hook(steps);
     }

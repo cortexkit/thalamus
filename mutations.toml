@@ -16793,3 +16793,94 @@ select = "expected"
 expect_red = ["runner::history::tests::older_entries_carry_no_invented_ordinal"]
 timeout_s = 600
 build_timeout_s = 1800
+
+[[control]]
+id = "runner-plugin-window-attachment"
+guards = "The production runner attachment serves the real plugin's asynchronous window lane."
+file = "crates/thalamus-harness-module/src/bridge.rs"
+old = "        self.set_window_ingest(Arc::new(Arc::downgrade(runner)));"
+new = "        // NON-VACUITY BREAK: leave the window lane unattached."
+test_file = "crates/thalamus-harness-module/src/runner/tests_plugin_contract.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::plugin_contract::real_plugin_accepts_the_runner_window_open_and_watch_contract"]
+timeout_s = 60
+build_timeout_s = 1800
+
+[[control]]
+id = "runner-plugin-window-weak-ownership"
+guards = "An installed bridge cannot retain the runner and its private-host manager."
+file = "crates/thalamus-harness-module/src/bridge.rs"
+old = "        self.set_window_ingest(Arc::new(Arc::downgrade(runner)));"
+new = "        self.set_window_ingest(runner.clone()); // NON-VACUITY BREAK: retain the runner and manager."
+test_file = "crates/thalamus-harness-module/src/runner/tests_plugin_contract.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::plugin_contract::dropping_the_runner_releases_its_manager_with_the_bridge_installed"]
+timeout_s = 60
+build_timeout_s = 1800
+
+[[control]]
+id = "runner-plugin-window-weak-ownership-live"
+guards = "Real OpenCode watches cannot keep the runner manager alive after its owner drops the runner."
+file = "crates/thalamus-harness-module/src/bridge.rs"
+old = "        self.set_window_ingest(Arc::new(Arc::downgrade(runner)));"
+new = "        self.set_window_ingest(runner.clone()); // NON-VACUITY BREAK: retain the runner and manager."
+test_file = "crates/thalamus-harness-module/src/runner/real_system_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+ignored = "only"
+select = "expected"
+expect_red = ["runner::real_system_tests::real_opencode1_frozen_system_and_fail_closed"]
+timeout_s = 120
+build_timeout_s = 1800
+
+[[control]]
+id = "runner-plugin-window-null-cap-contract"
+guards = "The real plugin accepts the real runner's explicit null output cap."
+file = "opencode-plugin/thalamus/shim/index.mjs"
+old = "  const cap = value.max_output_tokens ?? undefined;"
+new = "  const cap = value.max_output_tokens; // NON-VACUITY BREAK: reject the uncapped runner reply."
+test_file = "crates/thalamus-harness-module/src/runner/tests_plugin_contract.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::plugin_contract::real_plugin_accepts_the_runner_window_open_and_watch_contract"]
+timeout_s = 60
+build_timeout_s = 1800
+
+[[control]]
+id = "runner-plugin-window-false-final-contract"
+guards = "The real plugin accepts the real runner's explicit non-final step flag."
+file = "opencode-plugin/thalamus/shim/index.mjs"
+old = '  if (last !== undefined && typeof last !== "boolean") throw failure("invalid_reply");'
+new = '  if (last !== undefined && last !== true) throw failure("invalid_reply"); // NON-VACUITY BREAK: reject the non-final runner reply.'
+test_file = "crates/thalamus-harness-module/src/runner/tests_plugin_contract.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::plugin_contract::real_plugin_accepts_the_runner_window_open_and_watch_contract"]
+timeout_s = 60
+build_timeout_s = 1800
+
+[[control]]
+id = "runner-plugin-window-drain-waits"
+guards = "Draining the bridge waits for admitted ingests to commit before releasing their owners."
+file = "crates/thalamus-harness-module/src/bridge/shim_v4/drain.rs"
+old = '            if self.counts.lock().expect("window activity lock").active == 0 {'
+new = '            if true { // NON-VACUITY BREAK: return before admitted ingests finish.'
+test_file = "crates/thalamus-harness-module/src/bridge/shim_v4.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["bridge::shim_v4::tests::drain_refuses_new_requests_and_waits_for_an_admitted_ingest"]
+timeout_s = 60
+build_timeout_s = 1800

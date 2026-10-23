@@ -124,10 +124,7 @@ fn start_compaction(
     )?;
     restore_runner_sessions(runner, store, &high_water, compaction)?;
     runner.spawn_view_consumer(bus);
-    manager.set_window_ingest(runner.clone());
-    manager.set_step_hook(Arc::new(crate::runner::compaction::Steps(Arc::downgrade(
-        runner,
-    ))));
+    manager.set_runner(runner);
     Ok(())
 }
 
@@ -522,18 +519,39 @@ async fn run_inner(
         result = serve_with_participant(&mut reader, &tx, ledger.clone(), health.clone(), manager.clone(), door, participant, runner.clone()) => result,
         result = &mut writer_task => match result { Ok(Ok(())) => Ok(()), Ok(Err(e)) => Err(e), Err(e) => Err(e.into()) },
     };
+    let stop_deadline = tokio::time::Instant::now() + Duration::from_secs(25);
     if let Some(watcher) = backup_watcher {
         watcher.shutdown().await;
     }
     if let Some(watcher) = watcher {
         watcher.abort();
     }
-    shutdown_with_hosts(runner.as_deref(), async {
+    if let Some(manager) = &manager {
+        // Reserve the runner's five-second sealing budget within the daemon's stop
+        // budget. OPEN, BATCH, and CHUNK have no request timeout and can remain active;
+        // this timeout stops waiting, not their work. An unfinished durable runner
+        // write follows the existing crash-recovery path at the next start.
+        if tokio::time::timeout_at(
+            stop_deadline - Duration::from_secs(5),
+            manager.drain_runner_bridge(),
+        )
+        .await
+        .is_err()
+        {
+            tracing::warn!(target: "runner", reason = "bridge_drain_budget_exhausted", "window ingest did not drain before shutdown sealing");
+        }
+    }
+    let shutdown = shutdown_with_hosts(runner.as_deref(), async {
         if let Some(manager) = manager {
             manager.shutdown().await;
         }
-    })
-    .await;
+    });
+    if tokio::time::timeout_at(stop_deadline, shutdown)
+        .await
+        .is_err()
+    {
+        tracing::warn!(target: "runner", reason = "host_shutdown_budget_exhausted", "shutdown sealing or host teardown exhausted the stop budget");
+    }
     health.connected(false);
     writer_task.abort();
     if let Some(ledger) = ledger {

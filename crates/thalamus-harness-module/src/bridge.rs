@@ -189,6 +189,19 @@ pub struct Bridge {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 impl Bridge {
+    /// Stop admitting window work and wait for admitted ingests before sealing runs.
+    pub async fn drain(&self) {
+        self.state.shim_v4.drain().await;
+    }
+
+    /// Attach both managed-session lanes together: the system hook and the async window
+    /// transport must address the same runner, including after a runner is reopened.
+    pub(crate) fn set_runner(&self, runner: &Arc<crate::runner::Runner>) {
+        self.set_window_ingest(Arc::new(Arc::downgrade(runner)));
+        self.set_step_hook(Arc::new(crate::runner::compaction::Steps(Arc::downgrade(
+            runner,
+        ))));
+    }
     pub fn set_window_ingest(&self, ingest: Arc<dyn shim_v4::WindowIngest>) {
         self.state.shim_v4.set_ingest(ingest);
     }

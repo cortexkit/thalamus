@@ -1,13 +1,95 @@
 //! The durable window transport adapter. Rendering and ingest happen outside the
 //! model hook; a watcher wakes on committed runner or compaction changes.
 use super::{store, Runner, SessionRecord};
-use crate::bridge::shim_v4::{Assigned, Batch, OpenState, WatchState, WindowIngest};
+use crate::bridge::shim_v4::{Assigned, Batch, OpenState, RewriteRide, WatchState, WindowIngest};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
 const UNREADABLE: &str = "window_unreadable";
 
+// A manager owns its bridge and a runner owns its manager. The bridge must not
+// complete that ownership cycle; only an in-flight ingest may retain the runner.
+#[async_trait]
+impl WindowIngest for std::sync::Weak<Runner> {
+    async fn open(&self, session: &str) -> Result<OpenState, &'static str> {
+        self.upgrade()
+            .ok_or("shim_unavailable")?
+            .open(session)
+            .await
+    }
+
+    async fn batch(&self, session: &str, batch: Batch) -> Result<Vec<Assigned>, &'static str> {
+        self.upgrade()
+            .ok_or("shim_unavailable")?
+            .batch(session, batch)
+            .await
+    }
+
+    async fn refuse_message(
+        &self,
+        session: &str,
+        mid: &str,
+        reason: &'static str,
+    ) -> Result<(), &'static str> {
+        self.upgrade()
+            .ok_or("shim_unavailable")?
+            .refuse_message(session, mid, reason)
+            .await
+    }
+
+    async fn watch(&self, session: &str, after_seq: u64) -> Result<WatchState, &'static str> {
+        let mut changes = self
+            .upgrade()
+            .ok_or("shim_unavailable")?
+            .store
+            .changes(session);
+        loop {
+            let update = self
+                .upgrade()
+                .ok_or("shim_unavailable")?
+                .window_update(session, after_seq)
+                .await?;
+            if let Some(update) = update {
+                return Ok(update);
+            }
+            changes.changed().await.map_err(|_| "runner_gone")?;
+        }
+    }
+
+    async fn ride(&self, session: &str, request: RewriteRide) -> Result<Value, &'static str> {
+        self.upgrade()
+            .ok_or("shim_unavailable")?
+            .ride(session, request)
+            .await
+    }
+}
+
 impl Runner {
+    /// Read the current watch answer separately from waiting for a change: no strong
+    /// Runner reference may be retained across the idle wait by the bridge adapter.
+    async fn window_update(
+        &self,
+        session: &str,
+        after_seq: u64,
+    ) -> Result<Option<WatchState>, &'static str> {
+        let lineage_changed = self
+            .store
+            .snapshot(session, |tx| {
+                let record: SessionRecord = tx.session()?.ok_or(rusqlite::Error::InvalidQuery)?;
+                Ok(tx.transport()?.1["lineage"] != record.lineage)
+            })
+            .map_err(|_| UNREADABLE)?;
+        if lineage_changed {
+            self.prepare_window(session).await?;
+        }
+        let (seq, state) = self.window_state(session)?;
+        Ok((seq > after_seq).then_some(WatchState {
+            seq,
+            render_tags: state.render_tags,
+            fields: state.fields,
+        }))
+    }
+
     /// Prepare a replacement render when a view is committed or a lineage moves.
     /// Batches do not call this: ordinary appends reuse the shim's rendered prefix.
     pub(super) async fn prepare_window(&self, session_ref: &str) -> Result<(), &'static str> {
@@ -278,24 +360,8 @@ impl WindowIngest for Runner {
     async fn watch(&self, session: &str, after_seq: u64) -> Result<WatchState, &'static str> {
         let mut changes = self.store.changes(session);
         loop {
-            let lineage_changed = self
-                .store
-                .snapshot(session, |tx| {
-                    let record: SessionRecord =
-                        tx.session()?.ok_or(rusqlite::Error::InvalidQuery)?;
-                    Ok(tx.transport()?.1["lineage"] != record.lineage)
-                })
-                .map_err(|_| UNREADABLE)?;
-            if lineage_changed {
-                self.prepare_window(session).await?;
-            }
-            let (seq, state) = self.window_state(session)?;
-            if seq > after_seq {
-                return Ok(WatchState {
-                    seq,
-                    render_tags: state.render_tags,
-                    fields: state.fields,
-                });
+            if let Some(update) = self.window_update(session, after_seq).await? {
+                return Ok(update);
             }
             changes.changed().await.map_err(|_| "runner_gone")?;
         }

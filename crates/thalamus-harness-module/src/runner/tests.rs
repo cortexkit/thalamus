@@ -14,6 +14,8 @@ mod crash_points;
 mod entry_authority;
 #[path = "../../tests/support/runner_fakes.rs"]
 pub(super) mod fakes;
+#[path = "tests_plugin_contract.rs"]
+mod plugin_contract;
 #[path = "tests_recovery.rs"]
 mod recovery;
 #[path = "tests_retention.rs"]
@@ -1156,6 +1158,7 @@ async fn real_opencode1_llm_runner_session() {
         None,
     )
     .unwrap();
+    manager.set_runner(&runner);
     let _watcher = runner.spawn_watcher();
     let project = root.join("project");
     std::fs::create_dir_all(&project).unwrap();

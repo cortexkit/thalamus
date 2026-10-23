@@ -14,7 +14,11 @@ mod route;
 #[ignore = "requires private pinned CK_SUBC_BIN, THALAMUS_SUBCONSCIOUS_ROOT and stock THALAMUS_OPENCODE_BIN; see README"]
 async fn real_runner_conformance() {
     let subject = rig::Subject::new();
-    let scratch = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".scratch");
+    // Remote checkouts may belong to another user. The daemon requires a trusted,
+    // owner-controlled path for its connection file, including the ancestors.
+    let scratch = std::env::var_os("THALAMUS_CONFORMANCE_SCRATCH")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".scratch"));
     rig::private_dir(&scratch).unwrap();
     let root = tempfile::Builder::new()
         .prefix("run-")

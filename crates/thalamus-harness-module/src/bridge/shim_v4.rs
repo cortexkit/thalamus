@@ -30,6 +30,8 @@ const MAX_UPLOADS: usize = 128;
 const UPLOAD_TTL: Duration = Duration::from_secs(300);
 pub const WATCH_TIMEOUT: Duration = Duration::from_secs(25);
 
+mod drain;
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Assigned {
     pub mid: String,
@@ -152,8 +154,12 @@ impl Drop for Upload {
 pub struct Transport {
     ingest: RwLock<Option<Arc<dyn WindowIngest>>>,
     uploads: Mutex<BTreeMap<String, Upload>>,
+    activity: drain::Activity,
 }
 impl Transport {
+    pub(super) async fn drain(&self) {
+        self.activity.drain().await;
+    }
     pub fn set_ingest(&self, ingest: Arc<dyn WindowIngest>) {
         *self.ingest.write().expect("window ingest lock") = Some(ingest);
     }
@@ -316,6 +322,7 @@ impl Transport {
         path: &str,
         value: Value,
     ) -> Result<Value, &'static str> {
+        let _request = self.activity.enter()?;
         let ingest = self.ingest()?;
         match path {
             OPEN => {
@@ -375,9 +382,13 @@ impl Transport {
             }
             WATCH => {
                 let after = value["after_seq"].as_u64().ok_or("invalid_request")?;
-                match tokio::time::timeout(WATCH_TIMEOUT, ingest.watch(session, after)).await {
-                    Ok(result) => serde_json::to_value(result?).map_err(|_| "shim_unavailable"),
-                    Err(_) => Ok(json!({"seq":after})),
+                tokio::select! {
+                    biased;
+                    _ = self.activity.stopped() => Err("shim_unavailable"),
+                    result = tokio::time::timeout(WATCH_TIMEOUT, ingest.watch(session, after)) => match result {
+                        Ok(result) => serde_json::to_value(result?).map_err(|_| "shim_unavailable"),
+                        Err(_) => Ok(json!({"seq":after})),
+                    },
                 }
             }
             RIDE => {
@@ -549,6 +560,10 @@ mod tests {
         seq: AtomicU64,
         changed: Notify,
         rides: Mutex<Vec<RewriteRide>>,
+        opens: AtomicU64,
+        hold_open: AtomicBool,
+        opening: Notify,
+        release_open: Notify,
     }
     #[async_trait]
     impl WindowIngest for Fake {
@@ -562,6 +577,11 @@ mod tests {
             )
         }
         async fn open(&self, _: &str) -> Result<OpenState, &'static str> {
+            self.opens.fetch_add(1, Ordering::SeqCst);
+            self.opening.notify_one();
+            if self.hold_open.load(Ordering::SeqCst) {
+                self.release_open.notified().await;
+            }
             Ok(OpenState {
                 render_tags: self.render_tags.load(Ordering::SeqCst),
                 fields: serde_json::from_value(json!({"lineage":"lineage","first_ordinal":0,"cut":null,"acked":null,
@@ -639,6 +659,56 @@ mod tests {
         let fake = Arc::new(Fake::default());
         transport.set_ingest(fake.clone());
         (transport, fake)
+    }
+
+    #[tokio::test]
+    async fn drain_refuses_new_requests_and_waits_for_an_admitted_ingest() {
+        use std::{future::Future, task::Poll};
+        let (transport, fake) = fixture();
+        fake.hold_open.store(true, Ordering::SeqCst);
+        let request = {
+            let transport = transport.clone();
+            tokio::spawn(async move { transport.request("session", OPEN, json!({})).await })
+        };
+        fake.opening.notified().await;
+        let draining = transport.drain();
+        tokio::pin!(draining);
+        std::future::poll_fn(|cx| {
+            assert!(
+                draining.as_mut().poll(cx).is_pending(),
+                "drain skipped an admitted ingest"
+            );
+            Poll::Ready(())
+        })
+        .await;
+        assert_eq!(
+            transport.request("session", OPEN, json!({})).await,
+            Err("shim_unavailable")
+        );
+        assert_eq!(
+            fake.opens.load(Ordering::SeqCst),
+            1,
+            "a new request reached ingest after the drain"
+        );
+        fake.release_open.notify_one();
+        assert_eq!(request.await.unwrap().unwrap()["lineage"], "lineage");
+        draining.await;
+        transport.drain().await;
+    }
+
+    #[tokio::test]
+    async fn drain_wakes_idle_watches_without_waiting_for_the_long_poll_timeout() {
+        use std::{future::Future, task::Poll};
+        let (transport, _) = fixture();
+        let request = transport.request("session", WATCH, json!({"after_seq":0}));
+        tokio::pin!(request);
+        std::future::poll_fn(|cx| {
+            assert!(request.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        let (reply, ()) = tokio::join!(request, transport.drain());
+        assert_eq!(reply, Err("shim_unavailable"));
     }
     fn chunk(
         id: &str,

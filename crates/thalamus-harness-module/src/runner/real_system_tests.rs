@@ -191,6 +191,7 @@ async fn real_opencode1_frozen_system_and_fail_closed() {
         None,
     )
     .unwrap();
+    manager.set_runner(&runner);
     let mut binding = owner();
     binding.identity = BindIdentity::new(&project, "opencode", "system-proof");
     turn(&runner, &binding, "first", true).await;
@@ -307,6 +308,7 @@ async fn real_opencode1_frozen_system_and_fail_closed() {
         None,
     )
     .unwrap();
+    manager.set_runner(&runner);
     turn(&runner, &binding, "third", false).await;
     let third = http(
         &format!("http://127.0.0.1:{port}/"),
@@ -355,6 +357,7 @@ async fn real_opencode1_frozen_system_and_fail_closed() {
         texts[3], planless_frozen,
         "plan-less request changed the host bytes"
     );
+    manager.drain_runner_bridge().await;
     drop(runner);
     Arc::get_mut(&mut manager)
         .expect("only the test owns the manager")
@@ -509,48 +512,15 @@ async fn real_opencode1_run_limits_reach_the_provider_request() {
     .unwrap();
     manager.serve_native_tools_from(Arc::new(super::tests::fakes::ProviderHandle(plans.clone())));
     let manager = Arc::new(manager);
-    let runner = Arc::new(
-        Runner::new(
-            store.clone().clone(),
-            crate::high_water::test_handle(&store.clone()),
-            ledger,
-            manager.clone(),
-            Some(Arc::new(super::tests::fakes::ProviderHandle(plans))),
-        )
-        .unwrap(),
-    );
-    // The module installs the runner's step hook with its compaction service. These
-    // sessions have no compaction provider, so the hook here answers the run limits from
-    // the runner and sends the history unchanged.
-    struct Limits(std::sync::Weak<Runner>);
-    #[async_trait::async_trait]
-    impl crate::bridge::shim::StepHook for Limits {
-        async fn run_limits(
-            &self,
-            session_ref: &str,
-        ) -> Result<crate::bridge::shim::StepLimits, &'static str> {
-            self.0
-                .upgrade()
-                .ok_or("runner_gone")?
-                .step_limits(session_ref)
-                .await
-        }
-        async fn step(
-            &self,
-            _: &str,
-            _: &[String],
-        ) -> Result<crate::bridge::shim::View, &'static str> {
-            Ok((0, Arc::new(vec![])))
-        }
-        fn enforces_run_limits(&self) -> bool {
-            true
-        }
-        fn limits(&self, _: &str, _: Option<u64>, _: Option<u64>) {}
-        fn budget_ms(&self, _: &str) -> u64 {
-            30_000
-        }
-    }
-    manager.set_step_hook(Arc::new(Limits(Arc::downgrade(&runner))));
+    let runner = Runner::new(
+        store.clone(),
+        crate::high_water::test_handle(&store),
+        ledger,
+        manager.clone(),
+        Some(Arc::new(super::tests::fakes::ProviderHandle(plans))),
+    )
+    .unwrap();
+    manager.set_runner(&runner);
     let session = |name: &str| {
         let mut binding = owner();
         binding.identity = BindIdentity::new(&project, "opencode", name);
@@ -881,6 +851,7 @@ async fn real_opencode1_session_is_sealed_from_its_repository() {
         Some(Arc::new(super::tests::fakes::ProviderHandle(plans.clone()))),
     )
     .unwrap();
+    manager.set_runner(&runner);
     let mut binding = owner();
     binding.identity = BindIdentity::new(&repo, "opencode", "sealed-repository");
     let mut first = json!({"prompt":"TOOL_TURN run the probe tool", "send_id":"a"});
@@ -1123,6 +1094,7 @@ async fn real_opencode1_large_module_tool_result_is_not_truncated() {
         Some(Arc::new(super::tests::fakes::ProviderHandle(plans.clone()))),
     )
     .unwrap();
+    manager.set_runner(&runner);
     let mut binding = owner();
     binding.identity = BindIdentity::new(&root, "opencode", "large-tool-result");
     let mut request =
