@@ -130,13 +130,16 @@ export function complete(message) {
 }
 
 // The run limits a step reply carries: the output cap for this step's model request,
-// and whether this is the run's last allowed step. Absent means no limits.
+// and whether this is the run's last allowed step. Absent means no limits. The module
+// always sends both members on open, as `max_output_tokens: null` when there is no cap
+// and `final_step: false` when the step isn't the last, so null and false are valid.
 function runLimitsOf(value) {
   if (value === undefined) return null;
   if (!value || typeof value !== "object" || Array.isArray(value)) throw failure("invalid_reply");
-  const { max_output_tokens: cap, final_step: last } = value;
+  const cap = value.max_output_tokens ?? undefined;
+  const last = value.final_step;
   if (cap !== undefined && (!Number.isSafeInteger(cap) || cap <= 0)) throw failure("invalid_reply");
-  if (last !== undefined && last !== true) throw failure("invalid_reply");
+  if (last !== undefined && typeof last !== "boolean") throw failure("invalid_reply");
   return { maxOutputTokens: cap, finalStep: last === true };
 }
 
