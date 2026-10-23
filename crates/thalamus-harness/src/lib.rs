@@ -10,6 +10,8 @@ pub mod mcp_front;
 pub mod process_identity;
 pub mod read_surface;
 pub mod session_events;
+#[cfg(all(unix, feature = "test-support"))]
+pub mod test_support;
 
 pub use contract::*;
 pub use ledger::{Ledger, LedgerError, LedgerRefusal};

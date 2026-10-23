@@ -3513,9 +3513,9 @@ expect_message = "fixture exec must succeed while an unrelated fork is paused"
 [[control]]
 id = "pi-host-fixture-writer-is-not-in-the-test-runner"
 guards = "An executable fixture remains launchable while a concurrent fork waits to exec; CLOEXEC alone does not release an inherited writer before exec"
-file = "crates/thalamus-harness-pi/src/host/tests.rs"
+file = "crates/thalamus-harness/src/test_support.rs"
 old = '''    before_write();
-    let status = Command::new("/bin/sh")
+    let status = std::process::Command::new("/bin/sh")
         .args([
             "-c",
             "umask 077; printf '%s' \"$2\" > \"$1\"",
@@ -3526,9 +3526,9 @@ old = '''    before_write();
         .status()
         .unwrap();
     assert!(status.success(), "fixture writer failed: {status}");'''
-new = '''    let mut file = fs::File::create(path).unwrap(); // NON-VACUITY BREAK
+new = '''    let mut file = std::fs::File::create(path).unwrap(); // NON-VACUITY BREAK
     before_write();
-    file.write_all(script.as_bytes()).unwrap();
+    std::io::Write::write_all(&mut file, script.as_bytes()).unwrap();
     drop(file);'''
 test_file = "crates/thalamus-harness-pi/src/host/tests.rs"
 runner = "cargo"
@@ -3571,7 +3571,7 @@ expect_message = "fixture exec must succeed while an unrelated fork is paused"
 [[control]]
 id = "harness-module-fixture-writer-is-not-in-the-test-runner"
 guards = "The module test runner never owns executable fixture descriptors that a concurrent fork could inherit before exec"
-file = "crates/thalamus-harness-module/tests/fixtures/executable.rs"
+file = "crates/thalamus-harness/src/test_support.rs"
 old = '''    before_write();
     let status = std::process::Command::new("/bin/sh")
         .args([
@@ -3596,6 +3596,35 @@ platforms = ["linux"]
 select = "expected"
 expect_red = ["opencode::tests::lanes::fixture_executable_writer_is_not_owned_by_the_test_runner"]
 expect_message = "test runner owns an executable fixture descriptor"
+
+[[control]]
+id = "codex-host-fixture-writer-is-not-in-the-test-runner"
+guards = "A Codex executable fixture remains launchable while a concurrent fork waits to exec, with no writer inherited from the test runner"
+file = "crates/thalamus-harness/src/test_support.rs"
+old = '''    before_write();
+    let status = std::process::Command::new("/bin/sh")
+        .args([
+            "-c",
+            "umask 077; printf '%s' \"$2\" > \"$1\"",
+            "fixture-writer",
+        ])
+        .arg(path)
+        .arg(script)
+        .status()
+        .unwrap();
+    assert!(status.success(), "fixture writer failed: {status}");'''
+new = '''    let mut file = std::fs::File::create(path).unwrap(); // NON-VACUITY BREAK
+    before_write();
+    std::io::Write::write_all(&mut file, script.as_bytes()).unwrap();
+    drop(file);'''
+test_file = "crates/thalamus-harness-codex/src/host/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-codex"
+target = "--lib"
+platforms = ["linux"]
+select = "expected"
+expect_red = ["host::tests::fixture_executable_is_not_busy_while_an_unrelated_child_waits_to_exec"]
+expect_message = "fixture exec must succeed while an unrelated fork is paused"
 
 [[control]]
 id = "registered-provider-request-holds-until-init-admission"

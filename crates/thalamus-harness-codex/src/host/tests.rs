@@ -12,6 +12,61 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[cfg(unix)]
+use thalamus_harness::test_support::write_fixture_executable;
+
+#[test]
+#[cfg(target_os = "linux")]
+fn fixture_executable_is_not_busy_while_an_unrelated_child_waits_to_exec() {
+    use std::io;
+    use std::os::unix::process::CommandExt;
+    let scratch = tempfile::tempdir().unwrap();
+    let executable = scratch.path().join("fixture");
+    std::thread::scope(|scope| {
+        let mut paused_child = None;
+        write_fixture_executable(&executable, "#!/bin/sh\nexit 0\n", || {
+            use std::os::fd::AsRawFd;
+            let (mut ready, notify) = io::pipe().unwrap();
+            let (resume, release) = io::pipe().unwrap();
+            let release_fd = release.as_raw_fd();
+            let child = scope.spawn(move || {
+                let notify_fd = notify.as_raw_fd();
+                let resume_fd = resume.as_raw_fd();
+                let mut command = Command::new("/bin/true");
+                // Only async-signal-safe syscalls run between fork and exec. Closing
+                // the parent's release pipe lets this child exec even if the test panics.
+                unsafe {
+                    command.pre_exec(move || {
+                        libc::close(release_fd);
+                        if libc::write(notify_fd, b"x".as_ptr().cast(), 1) != 1 {
+                            return Err(io::Error::last_os_error());
+                        }
+                        let mut byte = 0u8;
+                        while libc::read(resume_fd, (&mut byte as *mut u8).cast(), 1) < 0 {
+                            let error = io::Error::last_os_error();
+                            if error.kind() != io::ErrorKind::Interrupted {
+                                return Err(error);
+                            }
+                        }
+                        Ok(())
+                    });
+                }
+                assert!(command.status().unwrap().success());
+            });
+            paused_child = Some((release, child));
+            io::Read::read_exact(&mut ready, &mut [0u8]).unwrap();
+        });
+        // Keep the unrelated child before exec until the newly written fixture has run.
+        // Closing the parent's writer alone would not close that child's inherited copy.
+        let status = Command::new(&executable).status();
+        assert!(
+            status.as_ref().is_ok_and(|status| status.success()),
+            "fixture exec must succeed while an unrelated fork is paused: {status:?}"
+        );
+        drop(paused_child);
+    });
+}
+
+#[cfg(unix)]
 struct GroupCleanup(u32);
 #[cfg(unix)]
 impl Drop for GroupCleanup {
@@ -71,7 +126,6 @@ fn owner_drop_kills_a_live_group() {
 #[cfg(unix)]
 #[test]
 fn failed_initialize_and_deadline_clean_up_groups() {
-    use std::os::unix::fs::PermissionsExt;
     for malformed in [true, false] {
         let temp = tempfile::tempdir_in("/tmp").unwrap();
         let root = temp.path().join("sealed");
@@ -88,8 +142,7 @@ fn failed_initialize_and_deadline_clean_up_groups() {
         } else {
             ":"
         };
-        std::fs::write(&script, format!("#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'codex-cli 0.144.0'; sleep 0.02; exit; fi\necho $$ > '{}'\nread line\n{reply}\nsleep 30\n", pid_file.display())).unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        write_fixture_executable(&script, &format!("#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'codex-cli 0.144.0'; sleep 0.02; exit; fi\necho $$ > '{}'\nread line\n{reply}\nsleep 30\n", pid_file.display()), || {});
         let result = Host::launch(
             &script,
             config,
@@ -333,7 +386,6 @@ fn real_codex_private_host() {
 #[cfg(unix)]
 #[test]
 fn launch_refuses_poisoned_effective_layers() {
-    use std::os::unix::fs::PermissionsExt;
     let poisons: Value =
         serde_json::from_str(include_str!("../../fixtures/audit-poisons.json")).unwrap();
     for poison in poisons["poisons"]
@@ -388,8 +440,7 @@ for line in sys.stdin:
 "#,
             fixture = fixture.display().to_string()
         );
-        std::fs::write(&binary, script).unwrap();
-        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        write_fixture_executable(&binary, &script, || {});
         let launched = Host::launch(
             &binary,
             config,
@@ -410,7 +461,6 @@ for line in sys.stdin:
 /// (`effective-clean.json`), pointed at this sealed root.
 #[cfg(unix)]
 fn scripted_host(temp: &Path, results: Value, errors: Value, exit_on: &str) -> Host {
-    use std::os::unix::fs::PermissionsExt;
     let config = SealedConfig::create(
         &temp.join("sealed"),
         "http://127.0.0.1:41234/v1",
@@ -451,8 +501,7 @@ for line in sys.stdin:
 "#,
         fixture = fixture.display().to_string()
     );
-    std::fs::write(&binary, script).unwrap();
-    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+    write_fixture_executable(&binary, &script, || {});
     Host::launch(
         &binary,
         config,
