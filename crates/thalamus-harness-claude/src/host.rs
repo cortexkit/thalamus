@@ -127,8 +127,9 @@ fn current_uid() -> Result<u32, HostError> {
 fn read_identity(pid: u32) -> Result<Option<ProcessIdentity>, HostError> {
     Ok(identity::read_identity(pid)?)
 }
+#[cfg(all(test, target_os = "linux"))]
 fn signal_checked(recorded: &ProcessIdentity, signal: i32) -> Result<bool, HostError> {
-    Ok(identity::signal_checked(recorded, signal)?)
+    Ok(identity::signal_process(recorded, signal)?)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -153,6 +154,9 @@ pub struct HostChild {
     pub stdout: ChildStdout,
     pub exit: ExitFuture,
     pub record: ProcessRecord,
+    /// The only authority to signal Claude Code's process group; it lapses when the child is
+    /// reaped, which happens only at the end of [`stop`] or [`stop_process`].
+    pub group: identity::OwnedProcessGroup,
 }
 
 struct Prepared {
@@ -261,7 +265,7 @@ fn validate(plan: &LaunchPlan) -> Result<(), HostError> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 fn prepare(plan: &LaunchPlan) -> Result<Prepared, HostError> {
     prepare_with_config(plan, None)
 }
@@ -430,9 +434,8 @@ async fn spawn(prepared: Prepared) -> Result<HostChild, HostError> {
         .envs(&prepared.env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .process_group(0);
-    let mut child = command.spawn()?;
+        .stderr(Stdio::null());
+    let mut child = identity::OwnedAsyncChild::spawn(&mut command)?;
     let pid = child.id().ok_or(HostError::ChildExited)?;
     let process = match read_identity(pid) {
         Ok(Some(process)) if process.group == process.pid => process,
@@ -460,10 +463,13 @@ async fn spawn(prepared: Prepared) -> Result<HostChild, HostError> {
     let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
         return Err(abandon(child, HostError::ChildExited).await);
     };
-    // The waiter is independent of the exit future: dropping a caller's stream still reaps
-    // the child. An owner crash leaves the durable record for the next startup sweep.
+    // The waiter is independent of the exit future: dropping a caller's stream still removes
+    // the record once the child exits. It only observes the exit; the stop reaps the child
+    // after its last group signal. An owner crash leaves the durable record for the next
+    // startup sweep to report.
+    let group = child.group();
     let waiter = tokio::spawn(async move {
-        let status = child.wait().await?;
+        let status = child.wait_for_exit().await?;
         remove_record(&path).map_err(io::Error::other)?;
         Ok(status)
     });
@@ -473,31 +479,35 @@ async fn spawn(prepared: Prepared) -> Result<HostChild, HostError> {
         stdout,
         exit,
         record,
+        group,
     })
 }
 
-async fn abandon(mut child: tokio::process::Child, error: HostError) -> HostError {
-    let Some(pid) = child.id() else { return error };
+/// Stops a child that was never admitted: stdin close, TERM, then KILL to its group, and only
+/// then the reap. The child is still unreaped throughout, so its group number is still ours
+/// even if the initial kernel identity read failed.
+async fn abandon(mut child: identity::OwnedAsyncChild, error: HostError) -> HostError {
+    let group = child.group();
     drop(child.stdin.take());
-    if tokio::time::timeout(STDIN_GRACE, child.wait())
+    if tokio::time::timeout(STDIN_GRACE, child.wait_for_exit())
         .await
-        .is_ok()
+        .is_err()
     {
-        return error;
+        let _ = signal_group(&group, identity::TERM);
+        if tokio::time::timeout(TERM_GRACE, child.wait_for_exit())
+            .await
+            .is_err()
+        {
+            let _ = signal_group(&group, identity::KILL);
+        }
     }
-    // This child is still owned and unreaped, so its PID cannot have been reused even if
-    // the initial kernel identity read failed. It was spawned as its own group leader.
-    unsafe {
-        libc::kill(-(pid as i32), identity::TERM);
-    }
-    if tokio::time::timeout(TERM_GRACE, child.wait()).await.is_ok() {
-        return error;
-    }
-    unsafe {
-        libc::kill(-(pid as i32), identity::KILL);
-    }
+    let _ = signal_group(&group, identity::KILL);
     let _ = child.wait().await;
     error
+}
+
+fn signal_group(group: &identity::OwnedProcessGroup, signal: i32) -> Result<bool, HostError> {
+    Ok(identity::signal_owned_group(group, signal)?)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -516,37 +526,46 @@ pub async fn stop(child: HostChild) -> Result<StopStep, HostError> {
         stdout,
         exit,
         record,
+        group,
     } = child;
     drop(stdin);
     drop(stdout);
-    let step = tokio::task::spawn_blocking(move || stop_recorded(&record.process, true))
+    let step = tokio::task::spawn_blocking(move || stop_recorded(&group, &record, true))
         .await
         .map_err(|e| HostError::Worker(e.to_string()))??;
     exit.await?;
     Ok(step)
 }
 
-fn stop_recorded(process: &ProcessIdentity, stdin_closed: bool) -> Result<StopStep, HostError> {
-    stop_ladder(
-        process.pid,
+/// The ladder for this module's own child: every group signal goes through the launch's
+/// authority, which re-checks the leader's identity and lapses once the leader is reaped. The
+/// last step KILLs whatever is left of the group, and only then is the leader reaped.
+fn stop_recorded(
+    group: &identity::OwnedProcessGroup,
+    record: &ProcessRecord,
+    stdin_closed: bool,
+) -> Result<StopStep, HostError> {
+    let step = stop_ladder(
+        record.process.pid,
         stdin_closed,
-        || match read_identity(process.pid)? {
-            Some(current) if current != *process => Err(HostError::IdentityMismatch(process.pid)),
-            current => Ok(current.is_some()),
-        },
-        |signal| signal_checked(process, signal),
+        || Ok(group.peek_exit()?.is_none()),
+        |signal| signal_group(group, signal),
         STDIN_GRACE,
         TERM_GRACE,
-    )
+    )?;
+    signal_group(group, identity::KILL)?;
+    group.reap()?;
+    Ok(step)
 }
 
-/// The session actor owns standard input and output. After cancelling that actor,
-/// check the recorded process identity and stop it with EOF, then TERM, then KILL.
+/// The session actor owns standard input and output. After cancelling that actor, stop the
+/// child with EOF, then TERM, then KILL, through the launch's group authority.
 pub async fn stop_process(
+    group: identity::OwnedProcessGroup,
     record: ProcessRecord,
     stdin_closed: bool,
 ) -> Result<StopStep, HostError> {
-    tokio::task::spawn_blocking(move || stop_recorded(&record.process, stdin_closed))
+    tokio::task::spawn_blocking(move || stop_recorded(&group, &record, stdin_closed))
         .await
         .map_err(|e| HostError::Worker(e.to_string()))?
 }
@@ -598,7 +617,10 @@ fn wait_gone(
 
 #[derive(Default, Debug)]
 pub struct SweepReport {
-    pub reaped: usize,
+    /// Children launched by an earlier module instance whose owner is gone. Recovery has no
+    /// launch authority over them, so they are reported and left running with their records.
+    pub orphans: Vec<identity::RecoveryReport>,
+    /// Records whose process no longer exists, deleted.
     pub removed: usize,
     /// Unsafe or unreadable records are retained, never used as signalling authority.
     pub refused: Vec<PathBuf>,
@@ -687,14 +709,11 @@ fn sweep_sync(inventory_dir: &Path) -> Result<SweepReport, HostError> {
             }
             _ => {}
         }
-        // A dead owner has already closed stdin, but a busy Claude Code can survive EOF.
-        // TERM must stop that orphan before the session can be resumed by a new owner.
-        if stop_recorded(&record.process, false).is_err() {
-            report.refused.push(path);
-            continue;
-        }
-        remove_record(&path)?;
-        report.reaped += 1;
+        // The owner is gone, and with it the unreaped child that was the only authority to
+        // signal this host's group. Report it; a person can stop it from the kept record.
+        report
+            .orphans
+            .push(identity::report_recovery(MODULE, &path, &record.process));
     }
     Ok(report)
 }

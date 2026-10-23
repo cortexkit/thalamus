@@ -5,6 +5,7 @@
 //! `mcp__thalamus`, then adds one file in the private workspace with `apply_patch`. Ignored
 //! in CI, which has no Codex: run it by hand with `THALAMUS_CODEX_BIN` naming the pinned
 //! executable. It fails when that is unset rather than passing without Codex.
+#![cfg(target_os = "linux")]
 use super::*;
 use crate::config::SealedConfig;
 use crate::host::Host;

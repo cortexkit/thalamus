@@ -137,11 +137,10 @@ async fn run_provider() {
 struct Daemon(tokio::process::Child, PathBuf);
 impl Drop for Daemon {
     fn drop(&mut self) {
-        if let Some(pid) = self.0.id() {
-            let _ = std::process::Command::new("/bin/kill")
-                .args(["-TERM", &format!("-{pid}")])
-                .status();
-        }
+        let _ = thalamus_harness_module::process_identity::signal_tokio_child(
+            &mut self.0,
+            libc::SIGTERM,
+        );
         eprintln!(
             "runner-read daemon evidence retained at {}",
             self.1.display()

@@ -1,4 +1,4 @@
-#![cfg(unix)]
+#![cfg(target_os = "linux")]
 #[path = "support/crash.rs"]
 mod crash;
 #[path = "support/model.rs"]

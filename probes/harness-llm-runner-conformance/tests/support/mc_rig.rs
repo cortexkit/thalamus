@@ -141,6 +141,7 @@ pub struct BusEvent {
 pub struct Rig {
     pub root: PathBuf,
     pub bus: BusServer,
+    pub bus_identity: thalamus_harness_module::process_identity::ProcessIdentity,
     daemon: Mutex<Option<Child>>,
     signer: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// Process ids of modules the daemon spawned, recorded while it lives, so their
@@ -243,6 +244,9 @@ impl Rig {
             .expect("private NATS bus (needs nats-server >= 2.10)");
         let rig = Arc::new(Self {
             root: root.into(),
+            bus_identity: thalamus_harness_module::process_identity::read_identity(bus.pid())
+                .unwrap()
+                .expect("newly launched bus identity"),
             bus,
             daemon: Mutex::new(None),
             signer: Mutex::new(None),
@@ -288,7 +292,41 @@ impl Rig {
                 "native_tools": {"enabled": true, "connection_file": self.connection_file(), "project_root": self.project()}
             }),
         );
-        let mut harness = Module::new("thalamus-harness", &self.inputs.harness);
+        let wrapper = root.join("harness-launch.py");
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import ctypes, json, os, pathlib, struct, subprocess, sys
+child = subprocess.Popen([{program}] + sys.argv[1:], close_fds=False)
+# Record the child the way process_identity reads it, while it cannot have been reaped.
+if sys.platform == 'darwin':
+    # proc_pidinfo(PROC_PIDTBSDINFO) fills the 136-byte struct proc_bsdinfo.
+    info = ctypes.create_string_buffer(136)
+    read = ctypes.CDLL('/usr/lib/libSystem.B.dylib').proc_pidinfo(child.pid, 3, ctypes.c_uint64(0), info, 136)
+    pid, uid = struct.unpack_from('=I4xI', info.raw, 12)
+    group, = struct.unpack_from('=I', info.raw, 100)
+    seconds, micros = struct.unpack_from('=QQ', info.raw, 120)
+    if read != 136 or pid != child.pid:
+        sys.exit('cannot read the harness module identity')
+    identity = dict(pid=child.pid, group=group, uid=uid, start='%d:%d' % (seconds, micros))
+else:
+    stat = pathlib.Path('/proc/%d/stat' % child.pid).read_text()
+    fields = stat[stat.rfind(')') + 2:].split()
+    boot = pathlib.Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+    identity = dict(pid=child.pid, group=int(fields[2]), uid=os.geteuid(), start=boot + ':' + fields[19])
+pending = pathlib.Path({ledger} + '.pending')
+pending.write_text(json.dumps(identity))
+pending.chmod(0o600)
+pending.replace({ledger})
+status = child.wait()
+sys.exit(status if status >= 0 else 128 - status)
+"#,
+            program = serde_json::to_string(&self.inputs.harness).unwrap(),
+            ledger = serde_json::to_string(&root.join("harness-creation.json")).unwrap()
+        );
+        std::fs::write(&wrapper, script).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut harness = Module::new("thalamus-harness", &wrapper);
         harness.reserved = true;
         harness.env.insert(
             "THALAMUS_HARNESS_CONFIG".into(),
@@ -400,28 +438,22 @@ impl Rig {
         }
     }
 
-    /// The running process of the module `id`.
-    pub fn module_pid(&self, id: &str) -> Option<i32> {
-        children(&self.root)
-            .into_iter()
-            .find(|(module, _)| module == id)
-            .map(|(_, pid)| pid)
-    }
-
     /// Kill the harness module and wait for the daemon to start it again. Returns
     /// the old and new process ids.
     pub async fn restart_harness(&self) -> (i32, i32) {
         self.record_modules();
-        let old = self
-            .module_pid("thalamus-harness")
-            .expect("harness module is running");
-        unsafe {
-            libc::kill(old, libc::SIGKILL);
-        }
+        let old_identity = self.harness_creation();
+        let old = old_identity.pid as i32;
+        assert!(thalamus_harness_module::process_identity::signal_process(
+            &old_identity,
+            libc::SIGKILL
+        )
+        .unwrap());
         let new = tokio::time::timeout(Duration::from_secs(90), async {
             loop {
-                if let Some(pid) = self.module_pid("thalamus-harness").filter(|p| *p != old) {
-                    return pid;
+                let new = self.harness_creation();
+                if new != old_identity {
+                    return new.pid as i32;
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
@@ -430,6 +462,14 @@ impl Rig {
         .expect("the daemon did not restart the harness module");
         self.record_modules();
         (old, new)
+    }
+
+    fn harness_creation(&self) -> thalamus_harness_module::process_identity::ProcessIdentity {
+        serde_json::from_slice(
+            &std::fs::read(self.root.join("harness-creation.json"))
+                .expect("launch wrapper records its child"),
+        )
+        .unwrap()
     }
 
     /// The owner's daemon-issued consumer identity.
@@ -680,8 +720,9 @@ impl Rig {
             .collect()
     }
 
-    /// Stop everything this rig started: the observer, the signer, the daemon's
-    /// process group, every module group recorded, and the harness's OpenCode servers.
+    /// Stop what this rig can prove it started: the observer, the signer, the daemon it
+    /// spawned, and the harness module whose creation the launch wrapper recorded. Other module
+    /// processes the daemon started are reported, not signalled.
     pub fn stop(&self) {
         self.record_modules();
         if let Some(observer) = self
@@ -696,20 +737,23 @@ impl Rig {
             signer.abort();
         }
         if let Some(mut daemon) = self.daemon.lock().unwrap_or_else(|p| p.into_inner()).take() {
-            unsafe {
-                libc::kill(-(daemon.id() as i32), libc::SIGKILL);
-            }
+            let _ = daemon.kill();
             let _ = daemon.wait();
         }
-        for pid in std::mem::take(&mut *self.modules.lock().unwrap_or_else(|p| p.into_inner())) {
-            unsafe {
-                libc::kill(-pid, libc::SIGKILL);
-                libc::kill(pid, libc::SIGKILL);
+        if let Ok(bytes) = std::fs::read(self.root.join("harness-creation.json")) {
+            if let Ok(identity) = serde_json::from_slice(&bytes) {
+                let _ = thalamus_harness_module::process_identity::signal_process(
+                    &identity,
+                    libc::SIGKILL,
+                );
             }
         }
+        for pid in std::mem::take(&mut *self.modules.lock().unwrap_or_else(|p| p.into_inner())) {
+            eprintln!("module process {pid} started by the daemon may be left running; it is not signalled");
+        }
         // OpenCode servers run in their own process groups and outlive a killed
-        // harness. The harness's own inventory sweep stops only identity-matching
-        // servers whose owner is gone.
+        // harness. The harness's own inventory sweep removes records of servers that
+        // are gone and reports live ones whose owner is gone; it signals none.
         let data = self.root.join("data");
         let _ = std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()

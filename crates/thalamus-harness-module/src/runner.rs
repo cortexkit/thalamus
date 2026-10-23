@@ -35,6 +35,8 @@ pub(crate) mod store;
 #[cfg(test)]
 mod system_tests;
 #[cfg(test)]
+mod test_steps;
+#[cfg(test)]
 mod tests;
 mod tool_calls;
 mod tool_result;

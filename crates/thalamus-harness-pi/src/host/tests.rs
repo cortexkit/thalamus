@@ -1,3 +1,4 @@
+#![cfg(target_os = "linux")]
 use super::*;
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
@@ -248,7 +249,7 @@ impl Drop for TestHost {
     fn drop(&mut self) {
         if !self.0.stopped {
             self.0.stopped = true;
-            if stop_recorded(&self.0.record, Some(&self.0.stdin)).is_ok() {
+            if stop_recorded(&self.0.group, &self.0.record, Some(&self.0.stdin)).is_ok() {
                 let _ = remove_record(&self.0.record_path);
             }
         }
@@ -655,6 +656,7 @@ async fn stop_ladder_closes_stdin_first_and_never_signals_a_cooperative_child() 
         .await
         .unwrap();
     let pid = host.record().process.pid;
+    let group = host.group.clone();
     fixture.captured(pid).await;
     let stop_requested = host.stop_requested();
     assert!(!stop_requested.load(std::sync::atomic::Ordering::SeqCst));
@@ -668,6 +670,28 @@ async fn stop_ladder_closes_stdin_first_and_never_signals_a_cooperative_child() 
     assert_eq!(report.step, StopStep::StdinClosed);
     assert_eq!(report.exit.and_then(|e| e.code), Some(0));
     assert_eq!(stdio.exit.await.code, Some(0));
+    assert_group_signals_precede_reap(&group);
+}
+
+/// Every group signal reached the kernel while Pi was still unreaped, and the stop ended
+/// with the reap: a signal attempted after the reap shows up as `RefusedAfterReap`.
+fn assert_group_signals_precede_reap(group: &identity::OwnedProcessGroup) {
+    let journal = group.journal();
+    assert_eq!(
+        journal.last(),
+        Some(&identity::GroupEvent::Reaped),
+        "the stop must end with the reap: {journal:?}"
+    );
+    assert!(
+        journal[..journal.len() - 1]
+            .iter()
+            .all(|event| matches!(event, identity::GroupEvent::Signalled(_))),
+        "every group signal must come before the reap: {journal:?}"
+    );
+    assert!(
+        journal.contains(&identity::GroupEvent::Signalled(identity::KILL)),
+        "the stop must end the group with KILL: {journal:?}"
+    );
 }
 
 #[tokio::test]
@@ -700,6 +724,7 @@ async fn stop_ladder_kills_only_after_stdin_and_sigterm_are_ignored() {
         .await
         .unwrap();
     let pid = host.record().process.pid;
+    let group = host.group.clone();
     fixture.captured(pid).await;
     let started = Instant::now();
     let report = host.shutdown().await.unwrap();
@@ -707,6 +732,16 @@ async fn stop_ladder_kills_only_after_stdin_and_sigterm_are_ignored() {
         fixture.events(pid),
         vec!["eof", "term"],
         "{SKIPPED_STEP}: SIGKILL came before stdin close and SIGTERM had their chance"
+    );
+    assert_group_signals_precede_reap(&group);
+    assert_eq!(
+        group.journal(),
+        [
+            identity::GroupEvent::Signalled(identity::TERM),
+            identity::GroupEvent::Signalled(identity::KILL),
+            identity::GroupEvent::Signalled(identity::KILL),
+            identity::GroupEvent::Reaped
+        ]
     );
     assert!(started.elapsed() >= STDIN_GRACE + TERM_GRACE);
     assert_eq!(report.step, StopStep::Killed);
@@ -760,11 +795,6 @@ async fn identity_checked_signal_refuses_reused_pid() {
             Err(HostError::IdentityMismatch(_))
         ),
         "reused PID must refuse signalling"
-    );
-    assert_eq!(
-        stop_recorded(&stale, None).unwrap(),
-        StopStep::AlreadyGone,
-        "the recorded process is gone; the PID's new owner is not a target"
     );
     assert!(
         unrelated.0.try_wait().unwrap().is_none(),
@@ -874,7 +904,7 @@ async fn invalid_launch_is_refused_before_anything_is_created() {
 }
 
 #[tokio::test]
-async fn sweep_reaps_orphans_removes_gone_and_keeps_live_owner() {
+async fn sweep_reports_orphans_removes_gone_and_keeps_live_owner() {
     let fixture = Fixture::new(serde_json::json!({}));
     let (mut host, _stdio) = fixture
         .start(SessionStart::Open(new_session_id()))
@@ -882,7 +912,7 @@ async fn sweep_reaps_orphans_removes_gone_and_keeps_live_owner() {
         .unwrap();
     let first = sweep(fixture.config.inventory_dir.clone()).await.unwrap();
     assert_eq!(
-        (first.reaped, first.removed, first.refused.len()),
+        (first.orphans.len(), first.removed, first.refused.len()),
         (0, 0, 0)
     );
     assert!(read_identity(host.record().process.pid).unwrap().is_some());
@@ -892,22 +922,24 @@ async fn sweep_reaps_orphans_removes_gone_and_keeps_live_owner() {
     let path = host.record_path().to_path_buf();
     record.owner.start += "-dead-owner";
     fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+    // A dead owner's child is reported with its live identity and left running: recovery has
+    // no launch authority, so it never signals.
     let report = sweep(fixture.config.inventory_dir.clone()).await.unwrap();
     assert_eq!(
-        (report.reaped, report.removed, report.refused.len()),
+        (report.orphans.len(), report.removed, report.refused.len()),
         (1, 0, 0)
     );
-    // The owner was gone, so the sweep had no stdin to close and began at SIGTERM.
-    assert_eq!(
-        fixture.events(record.process.pid),
-        vec!["term"],
-        "{SKIPPED_STEP}: the sweep begins at SIGTERM"
+    assert!(report.orphans[0].alive, "{:?}", report.orphans);
+    assert!(
+        fixture.events(record.process.pid).is_empty(),
+        "recovery signalled the orphaned child"
     );
+    assert!(path.exists(), "the record is the evidence and must stay");
     host.shutdown().await.unwrap();
     fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
     let report = sweep(fixture.config.inventory_dir.clone()).await.unwrap();
     assert_eq!(
-        (report.reaped, report.removed, report.refused.len()),
+        (report.orphans.len(), report.removed, report.refused.len()),
         (0, 1, 0)
     );
     assert!(!path.exists());
@@ -932,9 +964,9 @@ async fn sweep_never_reaps_foreign_record() {
         .join(format!("{RECORD_PREFIX}{}.json", foreign.launch));
     fs::write(&path, serde_json::to_vec(&foreign).unwrap()).unwrap();
     let report = sweep(fixture.config.inventory_dir.clone()).await.unwrap();
-    assert_eq!(
-        report.reaped, 0,
-        "foreign record must not grant kill authority"
+    assert!(
+        report.orphans.is_empty(),
+        "foreign record must not be treated as ours"
     );
     assert_eq!(report.refused, vec![path.clone()]);
     assert!(
@@ -946,7 +978,7 @@ async fn sweep_never_reaps_foreign_record() {
 }
 
 #[tokio::test]
-async fn startup_sweeps_previous_dead_owner_before_launch() {
+async fn startup_sweep_reports_previous_dead_owner_without_signalling() {
     let fixture = Fixture::new(serde_json::json!({}));
     let (mut previous, _previous_stdio) = fixture
         .start(SessionStart::Open(new_session_id()))
@@ -962,12 +994,19 @@ async fn startup_sweeps_previous_dead_owner_before_launch() {
         )
         .await
         .unwrap();
-    assert!(read_identity(record.process.pid).unwrap().is_none());
+    assert_eq!(
+        read_identity(record.process.pid).unwrap().as_ref(),
+        Some(&record.process),
+        "startup recovery signalled a child it did not launch"
+    );
     assert!(
         next.record_path().exists(),
         "record must be durable before start returns"
     );
-    assert_eq!(fixture.records(), vec![next.record_path().to_path_buf()]);
+    assert_eq!(fixture.records().len(), 2);
+    assert!(identity::recovery_snapshot()
+        .iter()
+        .any(|orphan| orphan.recorded == record.process && orphan.alive));
     previous.shutdown().await.unwrap();
     next.shutdown().await.unwrap();
 }
@@ -1041,16 +1080,31 @@ async fn wait_tool_child(pi: u32) -> u32 {
     .expect("Pi never started the long tool")
 }
 
-/// Kills a leftover tool child by its exact PID if an assertion fails before Pi reaps it.
+/// Reports tool processes still running when the live test ends. Pi started them, not this
+/// test, and a matching command line and parent prove nothing once the PID may have been
+/// reused, so they are never signalled.
 struct ToolGuard(Vec<u32>);
 impl Drop for ToolGuard {
     fn drop(&mut self) {
         for pid in &self.0 {
             if let Ok(Some(identity)) = read_identity(*pid) {
-                unsafe { libc::kill(identity.pid as i32, libc::SIGKILL) };
+                eprintln!("tool process {identity:?} left running");
             }
         }
     }
+}
+
+/// A tool PID remembered from an earlier listing may by now belong to another process. The
+/// guard must leave that process running.
+#[test]
+fn tool_guard_leaves_a_reused_pid_running() {
+    let mut unrelated = ChildGuard::new();
+    drop(ToolGuard(vec![unrelated.0.id()]));
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        unrelated.0.try_wait().unwrap().is_none(),
+        "the tool guard signalled a process it did not create"
+    );
 }
 
 type Lines = tokio::io::Lines<BufReader<tokio::process::ChildStdout>>;
@@ -1333,7 +1387,7 @@ async fn real_pi_private_host() {
     // The dead owner's record is all that remains, and its process is gone.
     let report = sweep(fixture.config.inventory_dir.clone()).await.unwrap();
     assert_eq!(
-        (report.reaped, report.removed, report.refused.len()),
+        (report.orphans.len(), report.removed, report.refused.len()),
         (0, 1, 0)
     );
     assert!(fixture.records().is_empty());

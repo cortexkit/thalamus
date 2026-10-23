@@ -1,3 +1,4 @@
+#![cfg(target_os = "linux")]
 use super::*;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
@@ -340,7 +341,7 @@ async fn identity_checked_shutdown_refuses_reused_pid() {
     let mut stale = host.record().unwrap().clone();
     stale.process = unrelated.identity();
     stale.process.start = host.record().unwrap().process.start.clone() + "-previous-process";
-    let result = terminate(&stale, || unrelated.0.try_wait().map(|_| ()));
+    let result = signal_checked(&stale.process, identity::TERM);
     assert!(
         matches!(result, Err(HostError::IdentityMismatch(_))),
         "reused PID must refuse signalling"
@@ -363,11 +364,34 @@ async fn shutdown_escalates_after_term_grace() {
     let fixture = Fixture::new(serde_json::json!({"ignore_term": true}));
     let mut host = start(fixture.config.clone()).await.unwrap();
     let pid = host.record().unwrap().process.pid;
+    let group = host.process.as_ref().unwrap().child.group();
     let started = Instant::now();
     host.shutdown().await.unwrap();
     assert!(started.elapsed() >= SHUTDOWN_GRACE);
     assert!(read_identity(pid).unwrap().is_none());
     assert!(fixture.records().is_empty());
+    assert_group_signals_precede_reap(&group);
+}
+
+/// Every group signal reached the kernel while the leader was still unreaped, and the stop
+/// ended with the reap: a signal attempted after the reap shows up as `RefusedAfterReap`.
+fn assert_group_signals_precede_reap(group: &identity::OwnedProcessGroup) {
+    let journal = group.journal();
+    assert_eq!(
+        journal.last(),
+        Some(&identity::GroupEvent::Reaped),
+        "the stop must end with the reap: {journal:?}"
+    );
+    assert!(
+        journal[..journal.len() - 1]
+            .iter()
+            .all(|event| matches!(event, identity::GroupEvent::Signalled(_))),
+        "every group signal must come before the reap: {journal:?}"
+    );
+    assert!(
+        journal.contains(&identity::GroupEvent::Signalled(identity::KILL)),
+        "the stop must end the group with KILL: {journal:?}"
+    );
 }
 
 #[tokio::test]
@@ -387,12 +411,12 @@ async fn drop_cleans_up_owned_server() {
 }
 
 #[tokio::test]
-async fn sweep_reaps_orphans_removes_gone_and_keeps_live_owner() {
+async fn sweep_reports_orphans_removes_gone_and_keeps_live_owner() {
     let fixture = Fixture::new(serde_json::json!({}));
     let mut host = start(fixture.config.clone()).await.unwrap();
     let first = sweep(fixture.config.inventory_dir.clone()).await.unwrap();
     assert_eq!(
-        (first.reaped, first.removed, first.refused.len()),
+        (first.orphans.len(), first.removed, first.refused.len()),
         (0, 0, 0)
     );
     assert!(read_identity(host.record().unwrap().process.pid)
@@ -402,16 +426,26 @@ async fn sweep_reaps_orphans_removes_gone_and_keeps_live_owner() {
     let path = host.record_path().unwrap().to_path_buf();
     record.owner.start += "-dead-owner";
     fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+    // A dead owner's host is reported with its live identity and left running: recovery has
+    // no launch authority, so it never signals.
     let report = sweep(fixture.config.inventory_dir.clone()).await.unwrap();
     assert_eq!(
-        (report.reaped, report.removed, report.refused.len()),
+        (report.orphans.len(), report.removed, report.refused.len()),
         (1, 0, 0)
     );
+    assert!(report.orphans[0].alive, "{:?}", report.orphans);
+    assert_eq!(report.orphans[0].recorded, record.process);
+    assert_eq!(
+        read_identity(record.process.pid).unwrap().as_ref(),
+        Some(&record.process),
+        "recovery signalled the orphaned host"
+    );
+    assert!(path.exists(), "the record is the evidence and must stay");
     host.shutdown().await.unwrap();
     fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
     let report = sweep(fixture.config.inventory_dir.clone()).await.unwrap();
     assert_eq!(
-        (report.reaped, report.removed, report.refused.len()),
+        (report.orphans.len(), report.removed, report.refused.len()),
         (0, 1, 0)
     );
     assert!(!path.exists());
@@ -433,9 +467,9 @@ async fn sweep_never_reaps_foreign_record() {
         .join(format!("{RECORD_PREFIX}{}.json", foreign.launch));
     fs::write(&path, serde_json::to_vec(&foreign).unwrap()).unwrap();
     let report = sweep(fixture.config.inventory_dir.clone()).await.unwrap();
-    assert_eq!(
-        report.reaped, 0,
-        "foreign record must not grant kill authority"
+    assert!(
+        report.orphans.is_empty(),
+        "foreign record must not be treated as ours"
     );
     assert_eq!(report.refused, vec![path.clone()]);
     assert!(
@@ -461,7 +495,7 @@ async fn sweep_retains_reused_identity_and_malformed_records() {
         .join("opencode-host-malformed.json");
     fs::write(&malformed, b"not json").unwrap();
     let report = sweep(fixture.config.inventory_dir.clone()).await.unwrap();
-    assert_eq!(report.reaped, 0);
+    assert!(report.orphans.is_empty());
     assert_eq!(report.refused.len(), 2);
     assert!(read_identity(host.record().unwrap().process.pid)
         .unwrap()
@@ -671,7 +705,7 @@ async fn existing_state_directory_is_never_reused() {
 }
 
 #[tokio::test]
-async fn startup_sweeps_previous_dead_owner_before_admission() {
+async fn startup_sweep_reports_previous_dead_owner_without_signalling() {
     let fixture = Fixture::new(serde_json::json!({}));
     let mut previous = start(fixture.config.clone()).await.unwrap();
     let mut record = previous.record().unwrap().clone();
@@ -684,9 +718,16 @@ async fn startup_sweeps_previous_dead_owner_before_admission() {
     let mut config = fixture.config.clone();
     config.state_dir = fixture.scratch.path().join("next-launch");
     let mut next = start(config).await.unwrap();
-    assert!(read_identity(record.process.pid).unwrap().is_none());
+    assert_eq!(
+        read_identity(record.process.pid).unwrap().as_ref(),
+        Some(&record.process),
+        "startup recovery signalled a host it did not launch"
+    );
     assert_ne!(record.process, next.record().unwrap().process);
-    assert_eq!(fixture.records().len(), 1);
+    assert_eq!(fixture.records().len(), 2);
+    assert!(identity::recovery_snapshot()
+        .iter()
+        .any(|orphan| orphan.recorded == record.process && orphan.alive));
     previous.shutdown().await.unwrap();
     next.shutdown().await.unwrap();
 }
@@ -1141,10 +1182,14 @@ async fn bridge_token_reaches_bridge_only_through_inherited_fd() {
     }
 }
 
+/// A tool OpenCode 2 starts in a new group of its own escapes the server's group. The host
+/// found it by scanning the process table and did not create it, so the KILL escalation reports
+/// it and leaves it running; the fixture tool ends by itself.
 #[tokio::test]
-async fn kill_escalation_reaps_detached_tool_groups() {
+async fn kill_escalation_reports_detached_tool_groups_without_signalling_them() {
     let fixture = Fixture::new(serde_json::json!({"ignore_term": true, "tool_group": true}));
     let mut host = start(fixture.config.clone()).await.unwrap();
+    let group = host.process.as_ref().unwrap().child.group();
     let pid_file = fixture.state_file("tool.pid");
     let tool: u32 = fs::read_to_string(&pid_file)
         .unwrap()
@@ -1153,16 +1198,13 @@ async fn kill_escalation_reaps_detached_tool_groups() {
         .unwrap();
     let identity = read_identity(tool).unwrap().unwrap();
     assert_eq!(identity.group, tool, "fixture tool must lead its own group");
-    let emergency = EmergencySignal(identity);
     host.shutdown().await.unwrap();
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while read_identity(tool).unwrap().is_some() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("detached tool group outlived the server's SIGKILL");
-    drop(emergency);
+    assert_eq!(
+        read_identity(tool).unwrap(),
+        Some(identity),
+        "the server's stop signalled a detached tool group it did not create"
+    );
+    assert_group_signals_precede_reap(&group);
 }
 
 #[tokio::test]
@@ -1181,7 +1223,7 @@ async fn sweep_reads_schema_one_and_two_records_only() {
         fs::write(&path, serde_json::to_vec(&malformed).unwrap()).unwrap();
         let report = sweep(fixture.config.inventory_dir.clone()).await.unwrap();
         assert_eq!(
-            (report.reaped, report.refused.len()),
+            (report.orphans.len(), report.refused.len()),
             (0, 1),
             "schema {schema} with lane {lane:?} must be refused"
         );
@@ -1192,8 +1234,8 @@ async fn sweep_reads_schema_one_and_two_records_only() {
     legacy.as_object_mut().unwrap().remove("lane");
     fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
     let report = sweep(fixture.config.inventory_dir.clone()).await.unwrap();
-    assert_eq!((report.reaped, report.refused.len()), (1, 0));
-    assert!(read_identity(record.process.pid).unwrap().is_none());
+    assert_eq!((report.orphans.len(), report.refused.len()), (1, 0));
+    assert!(read_identity(record.process.pid).unwrap().is_some());
     host.shutdown().await.unwrap();
 }
 
@@ -1717,23 +1759,42 @@ fn marker_processes() -> Vec<u32> {
         .collect()
 }
 
+/// Reports tool processes still running when the live test ends. OpenCode started them, not
+/// this test, and a matching command line proves nothing about who did, so they are never
+/// signalled.
 struct MarkerCleanup;
 impl Drop for MarkerCleanup {
     fn drop(&mut self) {
-        // Only processes this test started carry the marker; leave nothing behind on failure.
         for pid in marker_processes() {
-            if let Ok(Some(identity)) = read_identity(pid) {
-                if identity.uid == current_uid().unwrap() {
-                    unsafe { libc::kill(pid as i32, libc::SIGKILL) };
-                }
-            }
+            eprintln!("tool process {pid} with the rig's command line left running");
         }
     }
 }
 
+/// Another of the user's processes can run exactly the rig's tool command. The cleanup must
+/// leave it running.
+#[test]
+fn marker_cleanup_leaves_an_unrelated_same_user_sleep_running() {
+    let mut unrelated = ChildGuard(Command::new("sleep").arg("61.25").spawn().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !marker_processes().contains(&unrelated.0.id()) {
+        assert!(
+            Instant::now() < deadline,
+            "the stand-in never matched the tool marker"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(MarkerCleanup);
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        unrelated.0.try_wait().unwrap().is_none(),
+        "the marker cleanup signalled a process it did not create"
+    );
+}
+
 #[tokio::test]
 #[ignore = "requires THALAMUS_OPENCODE2_BIN (private 2.0.26); local live proof with the loopback rig"]
-async fn real_opencode2_kill_escalation_reaps_tool_groups() {
+async fn real_opencode2_kill_escalation_reports_tool_groups() {
     let before = operator_listener();
     assert!(
         marker_processes().is_empty(),
@@ -1773,21 +1834,17 @@ async fn real_opencode2_kill_escalation_reaps_tool_groups() {
     }
     // A stopped server cannot act on SIGTERM, which forces the SIGKILL escalation path that
     // measurement showed orphaning 2.x tool groups.
-    assert_eq!(unsafe { libc::kill(server.pid as i32, libc::SIGSTOP) }, 0);
+    assert!(identity::signal_process(&server, libc::SIGSTOP).unwrap());
     host.shutdown().await.unwrap();
     assert!(read_identity(server.pid).unwrap().is_none());
-    let left = tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            let left = marker_processes();
-            if left.is_empty() {
-                return left;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await;
+    // The tools escaped the server's group and were not created by this module, so the KILL
+    // escalation reports them and leaves them running; the scripted sleep ends by itself.
+    let left = marker_processes();
     eprintln!("KILL_ESCALATION tools={tools:?} left_after={left:?}");
-    assert!(left.is_ok(), "tool processes outlived the server's SIGKILL");
+    assert!(
+        tools.iter().all(|tool| left.contains(tool)),
+        "the server's stop signalled tool groups it did not create"
+    );
     assert_eq!(operator_listener(), before, "operator port 9999 changed");
 }
 

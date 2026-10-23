@@ -103,23 +103,19 @@ impl Drop for Instance {
         // Let the daemon stop its modules before killing anything: an ordinary
         // handle drop exercises planned shutdown, not crash recovery.
         if self.planned_stop {
-            unsafe {
-                libc::kill(daemon.id() as i32, libc::SIGTERM);
-            }
+            let _ = thalamus_harness_module::process_identity::signal_child(daemon, libc::SIGTERM);
             let deadline = std::time::Instant::now() + Duration::from_secs(20);
             while matches!(daemon.try_wait(), Ok(None)) && std::time::Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(20));
             }
         }
         if matches!(daemon.try_wait(), Ok(None)) {
-            unsafe {
-                libc::kill(-(daemon.id() as i32), libc::SIGKILL);
-            }
+            let _ = daemon.kill();
         }
         let _ = daemon.wait();
         // OpenCode servers run in their own process groups and outlive a killed
-        // harness. Reap them with the harness's own inventory sweep, which only
-        // terminates identity-matching servers whose owning harness is gone.
+        // harness. The harness's own inventory sweep removes records of servers that
+        // are gone and reports live ones whose owning harness is gone; it signals none.
         let data = self.root.join("data");
         let _ = std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -477,8 +473,12 @@ impl Harness for Subject {
             },
         };
         // Stop supervision first so it cannot race the test's same-root restart.
-        crash::signal(handle.daemon.lock().unwrap().id() as i32, libc::SIGSTOP)?;
-        crash::signal(pid, libc::SIGKILL)?;
+        thalamus_harness_module::process_identity::signal_child(
+            &mut handle.daemon.lock().unwrap(),
+            libc::SIGSTOP,
+        )
+        .map_err(error)?;
+        crash::signal(&pid, libc::SIGKILL)?;
         handle.planned_stop = false;
         drop(handle);
         Ok(KillReport {

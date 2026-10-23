@@ -31,7 +31,11 @@ impl Fixture {
         // Keep writable executable descriptors out of the test runner: another test's
         // fork can inherit one before exec, and Linux then refuses to run this shim
         // with "text file busy" (ETXTBSY).
-        host::tests::write_fixture_executable(&bin.join("node"), &node, before_node_write);
+        thalamus_harness::test_support::write_fixture_executable(
+            &bin.join("node"),
+            &node,
+            before_node_write,
+        );
         let extension = root.join("extension.mjs");
         fs::write(&extension, "export default () => {};\n").unwrap();
         let config = host::HostConfig {

@@ -1736,7 +1736,7 @@ async fn read_status_reports_observed_host_exit_without_inventing_usage() {
             .process
             .clone()
     };
-    thalamus_harness::process_identity::signal_checked(
+    thalamus_harness::process_identity::signal_process(
         &process,
         thalamus_harness::process_identity::KILL,
     )

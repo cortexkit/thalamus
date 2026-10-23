@@ -124,10 +124,10 @@ fn out_of_range_pid_is_refused() {
     ));
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
 struct ChildGuard(std::process::Child);
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -135,7 +135,7 @@ impl Drop for ChildGuard {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
 #[test]
 fn signal_refuses_reused_pid() {
     use std::os::unix::process::CommandExt;
@@ -156,7 +156,7 @@ fn signal_refuses_reused_pid() {
     stale.start.push_str("-previous-process");
     assert!(
         matches!(
-            signal_checked(&stale, TERM),
+            signal_process(&stale, TERM),
             Err(IdentityError::Mismatch(_))
         ),
         "a reused PID must refuse signalling"
@@ -170,11 +170,11 @@ fn signal_refuses_reused_pid() {
     let mut wrong_group = live.clone();
     wrong_group.group += 1;
     assert!(matches!(
-        signal_checked(&wrong_group, KILL),
+        signal_process(&wrong_group, KILL),
         Err(IdentityError::Mismatch(_))
     ));
 
-    assert!(signal_checked(&live, KILL).unwrap());
+    assert!(signal_process(&live, KILL).unwrap());
     child.0.wait().unwrap();
 }
 
@@ -192,33 +192,225 @@ fn start_stamps_order_only_within_one_boot() {
     assert!(!started_after("garbage", "100:0"));
 }
 
-/// A child that has exited but is not yet reaped keeps its group number reserved. macOS answers
-/// a signal to that zombie-only group with EPERM and Linux with success; either way the owner's
-/// signal must report the group as handled, never as an error that aborts its stop path.
+fn task(pid: u32, group: u32, start: &str) -> ProcessIdentity {
+    ProcessIdentity {
+        pid,
+        start: start.into(),
+        group,
+        uid: 501,
+    }
+}
+
+/// Every `(target, signal)` a decision function passed to its kernel sink.
+type Sent = RefCell<Vec<(i32, i32)>>;
+
+fn recorder(sent: &Sent) -> impl FnOnce(i32, i32) -> io::Result<bool> + '_ {
+    move |target, signal| {
+        sent.borrow_mut().push((target, signal));
+        Ok(true)
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
-fn zombie_only_group_signal_is_not_an_error() {
-    use std::os::unix::process::CommandExt;
-    let mut child = std::process::Command::new("/usr/bin/true")
-        .process_group(0)
-        .spawn()
-        .unwrap();
-    let group = child.id();
-    // Wait for the exit without reaping, so the leader stays a zombie that holds its group.
-    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-    let waited = unsafe {
-        libc::waitid(
-            libc::P_PID,
-            group as libc::id_t,
-            &mut info,
-            libc::WEXITED | libc::WNOWAIT,
-        )
-    };
-    assert_eq!(waited, 0, "waitid: {}", io::Error::last_os_error());
-    signal_owned_group(group, libc::SIGKILL).expect("a zombie-only group is not a signal error");
-    child.wait().unwrap();
+fn special_targets_never_reach_the_kernel() {
+    // 0 is the caller's own group, 1 is init, -1 is every process the caller may signal, and
+    // i32::MIN cannot be negated. None of them may reach kill(2).
+    let mut calls = Vec::new();
+    let mut accepted = Vec::new();
+    for target in [0, 1, -1, i32::MIN] {
+        let sent = dispatch_with(target, KILL, |target, signal| {
+            calls.push((target, signal));
+            0
+        });
+        if sent.is_ok() {
+            accepted.push(target);
+        }
+    }
     assert!(
-        !signal_owned_group(group, libc::SIGKILL).unwrap(),
-        "a reaped group is gone"
+        calls.is_empty(),
+        "special targets were dispatched: {calls:?}"
     );
+    assert!(
+        accepted.is_empty(),
+        "special targets were accepted: {accepted:?}"
+    );
+}
+
+/// The group API once took a plain group number and turned 1 into kill(-1, SIGKILL). The
+/// launch-only capability's decision refuses a leader at PID 1, and one past `i32::MAX` that
+/// would wrap to -1, before anything is sent.
+#[test]
+fn group_one_and_overflow_never_become_kill_minus_one() {
+    for (pid, group) in [(1, 1), (0, 0), (u32::MAX, u32::MAX), (4100, 1)] {
+        let sent = Sent::default();
+        let leader = task(pid, group, "boot:100");
+        let refused = owned::signal_group_with(
+            &leader,
+            false,
+            KILL,
+            501,
+            |_| Ok(Some(leader.clone())),
+            recorder(&sent),
+        );
+        assert!(
+            matches!(refused, Err(IdentityError::Mismatch(_))),
+            "leader {pid} group {group}: {refused:?}"
+        );
+        assert!(
+            sent.borrow().is_empty(),
+            "leader {pid} group {group} was signalled"
+        );
+    }
+}
+
+/// A recorded identity signals that one process: a group member whose identity nobody checked
+/// is never reached through it.
+#[test]
+fn recorded_identity_signals_only_its_own_process() {
+    let leader = task(4100, 4100, "boot:100");
+    let sent = Sent::default();
+    assert!(signal_process_with(
+        &leader,
+        KILL,
+        501,
+        |_| Ok(Some(leader.clone())),
+        recorder(&sent)
+    )
+    .unwrap());
+    assert_eq!(*sent.borrow(), [(4100, KILL)]);
+}
+
+/// A process listing or a crash file can name a PID the kernel has since given to another
+/// process. A different start time at the recorded PID refuses before anything is sent.
+#[test]
+fn recorded_start_mismatch_refuses_before_signal() {
+    let recorded = task(4400, 4400, "boot:100");
+    let replacement = task(4400, 4400, "boot:999");
+    let sent = Sent::default();
+    let refused = signal_process_with(
+        &recorded,
+        KILL,
+        501,
+        |_| Ok(Some(replacement.clone())),
+        recorder(&sent),
+    );
+    assert!(
+        matches!(refused, Err(IdentityError::Mismatch(4400))),
+        "a reused PID must refuse signalling: {refused:?}"
+    );
+    let refused = owned::signal_group_with(
+        &recorded,
+        false,
+        KILL,
+        501,
+        |_| Ok(Some(replacement.clone())),
+        recorder(&sent),
+    );
+    assert!(
+        matches!(refused, Err(IdentityError::Mismatch(4400))),
+        "a reused leader PID must refuse group signalling: {refused:?}"
+    );
+    assert!(sent.borrow().is_empty(), "a reused PID was signalled");
+}
+
+/// PID 0 and wrapped PIDs never become a positive-PID signal either.
+#[test]
+fn recorded_special_pid_is_refused_without_dispatch() {
+    for pid in [0, 1, u32::MAX, i32::MAX as u32 + 1] {
+        let recorded = task(pid, pid, "boot:100");
+        let sent = Sent::default();
+        let refused = signal_process_with(
+            &recorded,
+            KILL,
+            501,
+            |_| Ok(Some(recorded.clone())),
+            recorder(&sent),
+        );
+        assert!(matches!(refused, Err(IdentityError::Mismatch(_))), "{pid}");
+        assert!(sent.borrow().is_empty(), "{pid} was signalled");
+    }
+}
+
+/// Once the leader is reaped its group number may belong to anyone, so the capability grants
+/// nothing: no identity read, no signal.
+#[test]
+fn reaped_leader_grants_no_group_signal() {
+    let leader = task(4100, 4100, "boot:100");
+    let sent = Sent::default();
+    let refused = owned::signal_group_with(
+        &leader,
+        true,
+        KILL,
+        501,
+        |_| panic!("a reaped leader must not even be looked up"),
+        recorder(&sent),
+    );
+    assert!(!refused.unwrap());
+    assert!(
+        sent.borrow().is_empty(),
+        "a reaped leader's group was signalled"
+    );
+}
+
+/// A leader that has exited but is not yet reaped reads as gone, yet it still reserves its group
+/// number: a supervisor's stop ladder may still signal its remaining members.
+#[test]
+fn unreaped_exited_leader_still_signals_its_group() {
+    let leader = task(4100, 4100, "boot:100");
+    let sent = Sent::default();
+    assert!(
+        owned::signal_group_with(&leader, false, TERM, 501, |_| Ok(None), recorder(&sent)).unwrap()
+    );
+    assert_eq!(*sent.borrow(), [(-4100, TERM)]);
+}
+
+#[test]
+fn recovery_reports_whether_the_recorded_host_is_alive() {
+    let recorded = task(4100, 4100, "boot:100");
+    let path = std::path::Path::new("/nonexistent/inventory.json");
+    let alive = recovery::observe("opencode", path, &recorded, |_| Ok(Some(recorded.clone())));
+    assert!(alive.alive);
+    let reused = recovery::observe("opencode", path, &recorded, |_| {
+        Ok(Some(task(4100, 4100, "boot:999")))
+    });
+    assert!(!reused.alive);
+    assert_eq!(reused.current.unwrap().start, "boot:999");
+    let gone = recovery::observe("opencode", path, &recorded, |_| Ok(None));
+    assert!(!gone.alive && gone.current.is_none() && gone.age_seconds.is_none());
+}
+
+/// A real session leader: the group can be signalled while the leader is unreaped and never
+/// after, and the journal shows that order.
+#[cfg(target_os = "linux")]
+#[test]
+fn owned_group_refuses_signals_after_reap() {
+    let mut child = OwnedChild::spawn(std::process::Command::new("sleep").arg("30")).unwrap();
+    let group = child.group();
+    assert_eq!(group.identity().group, group.identity().pid);
+    assert!(signal_owned_group(&group, TERM).unwrap());
+    child.wait().unwrap();
+    assert!(!signal_owned_group(&group, KILL).unwrap());
+    assert_eq!(
+        group.journal(),
+        [
+            GroupEvent::Signalled(TERM),
+            GroupEvent::Reaped,
+            GroupEvent::RefusedAfterReap(KILL)
+        ]
+    );
+}
+
+/// A group whose members have all exited while its leader is still unreaped: macOS answers a
+/// signal to it with EPERM. That means nothing is left to signal, never an error that aborts a
+/// host's stop path.
+#[cfg(target_os = "macos")]
+#[test]
+fn zombie_only_group_signal_is_not_an_error() {
+    let sent = dispatch_with(-4100, KILL, |_, _| {
+        // SAFETY: __error returns this thread's errno slot.
+        unsafe { *libc::__error() = libc::EPERM };
+        -1
+    });
+    assert!(!sent.expect("a zombie-only group is not a signal error"));
 }

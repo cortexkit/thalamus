@@ -1484,7 +1484,7 @@ expect_message = "daemon EOF must be a successful exit"
 id = "opencode-host-signals-recheck-identity"
 guards = "A reused PID or group never grants signalling authority over another process"
 file = "crates/thalamus-harness/src/process_identity.rs"
-old = '''    let Some(current) = read_identity(recorded.pid)? else {
+old = '''    let Some(current) = read(recorded.pid)? else {
         return Ok(false);
     };'''
 new = '''    let current = recorded.clone(); // NON-VACUITY BREAK: skip the kernel identity re-check'''
@@ -1492,7 +1492,7 @@ test_file = "crates/thalamus-harness-opencode/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-opencode"
 target = "--lib"
-platforms = ["linux", "macos"]
+platforms = ["linux"]
 expect_red = ["host::tests::identity_checked_shutdown_refuses_reused_pid"]
 expect_message = "reused PID must refuse signalling"
 
@@ -1506,13 +1506,13 @@ test_file = "crates/thalamus-harness-opencode/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-opencode"
 target = "--lib"
-platforms = ["linux", "macos"]
+platforms = ["linux"]
 expect_red = ["host::tests::unaccepted_version_is_refused_and_stopped", "host::tests::version_output_selects_lane_only_in_its_measured_form"]
 expect_message = "unaccepted version must be refused, not admitted"
 
 [[control]]
 id = "opencode-host-sweep-foreign-record"
-guards = "A foreign module's record cannot authorize orphan reaping even with a matching kernel identity"
+guards = "A foreign module's record is never treated as one of our leftover hosts, even with a matching kernel identity"
 file = "crates/thalamus-harness-opencode/src/host.rs"
 old = "if !is_our_record(&path, &record) {"
 new = "if false && !is_our_record(&path, &record) { // NON-VACUITY BREAK"
@@ -1520,21 +1520,21 @@ test_file = "crates/thalamus-harness-opencode/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-opencode"
 target = "--lib"
-platforms = ["linux", "macos"]
+platforms = ["linux"]
 expect_red = ["host::tests::sweep_never_reaps_foreign_record"]
-expect_message = "foreign record must not grant kill authority"
+expect_message = "foreign record must not be treated as ours"
 
 [[control]]
 id = "opencode-host-uninventoried-child-cleanup"
 guards = "An initial identity-read failure kills and reaps the still-owned unreaped child instead of leaking it"
 file = "crates/thalamus-harness-opencode/src/host.rs"
-old = "thalamus_harness::process_identity::signal_owned_group(child.id(), libc::SIGKILL)?;"
+old = "signal_group(&child.group(), identity::KILL)?;"
 new = "// NON-VACUITY BREAK: omit the owned child's group kill"
 test_file = "crates/thalamus-harness-opencode/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-opencode"
 target = "--lib"
-platforms = ["linux", "macos"]
+platforms = ["linux"]
 expect_red = ["host::tests::initial_identity_read_failure_kills_and_reaps_child"]
 expect_message = "initial identity failure must kill and reap the owned child"
 
@@ -1548,7 +1548,7 @@ test_file = "crates/thalamus-harness-opencode/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-opencode"
 target = "--lib"
-platforms = ["linux", "macos"]
+platforms = ["linux"]
 expect_red = ["host::tests::every_opencode_config_dir_of_a_v1_launch_is_seeded"]
 expect_message = "node_modules is missing"
 
@@ -1562,9 +1562,24 @@ test_file = "crates/thalamus-harness-opencode/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-opencode"
 target = "--lib"
-platforms = ["linux", "macos"]
-expect_red = ["host::tests::private_hosts_of_both_lanes_never_load_project_config_or_external_skills", "host::tests::every_opencode_config_dir_of_a_v1_launch_is_seeded", "host::tests::v2_launch_uses_api_info_and_pins_environment_and_config"]
+platforms = ["linux"]
+select = "expected"
+expect_red = ["host::tests::private_hosts_of_both_lanes_never_load_project_config_or_external_skills"]
 expect_message = "launch is missing OPENCODE_DISABLE_PROJECT_CONFIG"
+
+[[control]]
+id = "opencode-host-seals-project-config-launch-shape"
+guards = "A private host started with OpenCode's project configuration on also has the wrong launch shape: the v1 launch seeds the working directory's .opencode folder as a configuration folder, and the v2 launch environment loses its pinned project-config switch"
+file = "crates/thalamus-harness-opencode/src/host.rs"
+old = '.env("OPENCODE_DISABLE_PROJECT_CONFIG", "true")'
+new = '.env("THALAMUS_MUTANT_PROJECT_CONFIG", "true") // NON-VACUITY BREAK: project config left on'
+test_file = "crates/thalamus-harness-opencode/src/host/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-opencode"
+target = "--lib"
+platforms = ["linux"]
+select = "expected"
+expect_red = ["host::tests::every_opencode_config_dir_of_a_v1_launch_is_seeded", "host::tests::v2_launch_uses_api_info_and_pins_environment_and_config"]
 
 [[control]]
 id = "opencode-host-seals-external-skills"
@@ -1576,7 +1591,7 @@ test_file = "crates/thalamus-harness-opencode/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-opencode"
 target = "--lib"
-platforms = ["linux", "macos"]
+platforms = ["linux"]
 expect_red = ["host::tests::private_hosts_of_both_lanes_never_load_project_config_or_external_skills"]
 expect_message = "launch is missing OPENCODE_DISABLE_EXTERNAL_SKILLS"
 
@@ -1590,7 +1605,7 @@ test_file = "crates/thalamus-harness-opencode/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-opencode"
 target = "--lib"
-platforms = ["linux", "macos"]
+platforms = ["linux"]
 expect_red = ["host::tests::config_directories_drop_project_dirs_when_project_config_is_off", "host::tests::every_opencode_config_dir_of_a_v1_launch_is_seeded"]
 
 [[control]]
@@ -1631,7 +1646,7 @@ test_file = "crates/thalamus-harness-opencode/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-opencode"
 target = "--lib"
-platforms = ["linux", "macos"]
+platforms = ["linux"]
 expect_red = ["host::tests::session_folder_is_its_own_project_root_and_survives_a_relaunch"]
 
 [[control]]
@@ -1739,7 +1754,7 @@ test_file = "crates/thalamus-harness-opencode/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-opencode"
 target = "--lib"
-platforms = ["linux", "macos"]
+platforms = ["linux"]
 expect_red = ["host::tests::startup_log_is_capped_and_redacts_credentials"]
 expect_message = "startup log must be capped at one MiB"
 
@@ -1753,7 +1768,7 @@ test_file = "crates/thalamus-harness-opencode/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-opencode"
 target = "--lib"
-platforms = ["linux", "macos"]
+platforms = ["linux"]
 expect_red = ["host::tests::startup_log_is_capped_and_redacts_credentials"]
 expect_message = "startup log leaked the launch password"
 
@@ -2167,7 +2182,7 @@ test_file = "crates/thalamus-harness-opencode/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-opencode"
 target = "--lib"
-platforms = ["linux", "macos"]
+platforms = ["linux"]
 select = "expected"
 expect_red = ["host::tests::server_version_must_match_probed_executable"]
 expect_message = "a server reporting another version than its executable must be refused"
@@ -2185,7 +2200,7 @@ test_file = "crates/thalamus-harness-opencode/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-opencode"
 target = "--lib"
-platforms = ["linux", "macos"]
+platforms = ["linux"]
 select = "expected"
 expect_red = ["host::tests::v2_bridge_that_appears_late_is_awaited_before_ready"]
 expect_message = "host reported ready before the bridge plugin was active"
@@ -2203,25 +2218,10 @@ test_file = "crates/thalamus-harness-opencode/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-opencode"
 target = "--lib"
-platforms = ["linux", "macos"]
+platforms = ["linux"]
 select = "expected"
 expect_red = ["host::tests::bridge_token_reaches_bridge_only_through_inherited_fd"]
 expect_message = "a tool shell can read the bridge token"
-
-[[control]]
-id = "opencode-host-kill-escalation-reaps-tool-groups"
-guards = "SIGKILL escalation also kills the server's detached tool process groups instead of orphaning them"
-file = "crates/thalamus-harness-opencode/src/host.rs"
-old = "let _ = signal_checked(tool, identity::KILL);"
-new = "let _ = (tool, identity::KILL); // NON-VACUITY BREAK: skip the detached tool groups"
-test_file = "crates/thalamus-harness-opencode/src/host/tests.rs"
-runner = "cargo"
-package = "thalamus-harness-opencode"
-target = "--lib"
-platforms = ["linux", "macos"]
-select = "expected"
-expect_red = ["host::tests::kill_escalation_reaps_detached_tool_groups"]
-expect_message = "detached tool group outlived the server's SIGKILL"
 
 [[control]]
 id = "opencode-bridge-token-descriptor-closed-after-read"
@@ -2304,7 +2304,7 @@ test_file = "crates/thalamus-harness-pi/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-pi"
 target = "--lib"
-platforms = ["linux", "macos"]
+platforms = ["linux"]
 expect_red = ["host::tests::bridge_token_is_not_in_child_environment", "host::tests::environment_is_built_from_scratch"]
 expect_message = "bridge token in child environment"
 
@@ -2318,7 +2318,7 @@ test_file = "crates/thalamus-harness-pi/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-pi"
 target = "--lib"
-platforms = ["linux", "macos"]
+platforms = ["linux"]
 expect_red = ["host::tests::bridge_token_fd_is_not_left_open_in_the_module"]
 expect_message = "the module kept a descriptor for the token pipe"
 
@@ -2332,8 +2332,8 @@ test_file = "crates/thalamus-harness-pi/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-pi"
 target = "--lib"
-platforms = ["linux", "macos"]
-expect_red = ["host::tests::stop_ladder_kills_only_after_stdin_and_sigterm_are_ignored", "host::tests::stop_ladder_sends_sigterm_when_stdin_close_is_ignored", "host::tests::sweep_reaps_orphans_removes_gone_and_keeps_live_owner"]
+platforms = ["linux"]
+expect_red = ["host::tests::stop_ladder_kills_only_after_stdin_and_sigterm_are_ignored", "host::tests::stop_ladder_sends_sigterm_when_stdin_close_is_ignored"]
 expect_message = "stop ladder skipped a step"
 
 [[control]]
@@ -2349,8 +2349,8 @@ test_file = "crates/thalamus-harness-pi/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-pi"
 target = "--lib"
-platforms = ["linux", "macos"]
-expect_red = ["host::tests::dropping_the_host_stops_the_child", "host::tests::record_is_durable_before_start_returns", "host::tests::stop_ladder_closes_stdin_first_and_never_signals_a_cooperative_child", "host::tests::stop_ladder_kills_only_after_stdin_and_sigterm_are_ignored", "host::tests::stop_ladder_sends_sigterm_when_stdin_close_is_ignored", "host::tests::sweep_reaps_orphans_removes_gone_and_keeps_live_owner"]
+platforms = ["linux"]
+expect_red = ["host::tests::dropping_the_host_stops_the_child", "host::tests::record_is_durable_before_start_returns", "host::tests::stop_ladder_closes_stdin_first_and_never_signals_a_cooperative_child", "host::tests::stop_ladder_kills_only_after_stdin_and_sigterm_are_ignored", "host::tests::stop_ladder_sends_sigterm_when_stdin_close_is_ignored"]
 expect_message = "stop ladder skipped a step"
 
 [[control]]
@@ -2363,7 +2363,7 @@ test_file = "crates/thalamus-harness-pi/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-pi"
 target = "--lib"
-platforms = ["linux", "macos"]
+platforms = ["linux"]
 expect_red = ["host::tests::version_gate_accepts_only_measured_versions_with_private_env"]
 expect_message = "unaccepted version must be refused before spawn"
 
@@ -2377,7 +2377,7 @@ test_file = "crates/thalamus-harness-pi/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-pi"
 target = "--lib"
-platforms = ["linux", "macos"]
+platforms = ["linux"]
 expect_red = ["host::tests::version_gate_accepts_only_measured_versions_with_private_env"]
 expect_message = "unaccepted version must be refused before spawn: \"1.1.0\""
 
@@ -2391,7 +2391,7 @@ test_file = "crates/thalamus-harness-pi/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-pi"
 target = "--lib"
-platforms = ["linux", "macos"]
+platforms = ["linux"]
 expect_red = ["host::tests::resume_refuses_missing_session_file"]
 expect_message = "resume without a session file must refuse"
 
@@ -2408,7 +2408,7 @@ test_file = "crates/thalamus-harness-pi/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-pi"
 target = "--lib"
-platforms = ["linux", "macos"]
+platforms = ["linux"]
 expect_red = ["host::tests::environment_is_built_from_scratch"]
 expect_message = "Pi inherited or lost an environment variable"
 
@@ -2422,15 +2422,15 @@ test_file = "crates/thalamus-harness-pi/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-pi"
 target = "--lib"
-platforms = ["linux", "macos"]
-expect_red = ["host::tests::record_is_durable_before_start_returns", "host::tests::startup_sweeps_previous_dead_owner_before_launch"]
+platforms = ["linux"]
+expect_red = ["host::tests::record_is_durable_before_start_returns", "host::tests::startup_sweep_reports_previous_dead_owner_without_signalling"]
 expect_message = "record must be durable before start returns"
 
 [[control]]
 id = "pi-host-signals-recheck-identity"
 guards = "A reused PID or group never grants signalling authority over another process"
 file = "crates/thalamus-harness/src/process_identity.rs"
-old = '''    let Some(current) = read_identity(recorded.pid)? else {
+old = '''    let Some(current) = read(recorded.pid)? else {
         return Ok(false);
     };'''
 new = '''    let current = recorded.clone(); // NON-VACUITY BREAK: skip the kernel identity re-check'''
@@ -2438,13 +2438,13 @@ test_file = "crates/thalamus-harness-pi/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-pi"
 target = "--lib"
-platforms = ["linux", "macos"]
+platforms = ["linux"]
 expect_red = ["host::tests::identity_checked_signal_refuses_reused_pid"]
 expect_message = "reused PID must refuse signalling"
 
 [[control]]
 id = "pi-host-sweep-foreign-record"
-guards = "A foreign module's record cannot authorize stopping a process, even with a matching kernel identity"
+guards = "A foreign module's record is never treated as one of our leftover hosts, even with a matching kernel identity"
 file = "crates/thalamus-harness-pi/src/host.rs"
 old = "if !is_our_record(&path, &record) {"
 new = "if false && !is_our_record(&path, &record) { // NON-VACUITY BREAK"
@@ -2452,9 +2452,9 @@ test_file = "crates/thalamus-harness-pi/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-pi"
 target = "--lib"
-platforms = ["linux", "macos"]
+platforms = ["linux"]
 expect_red = ["host::tests::sweep_never_reaps_foreign_record"]
-expect_message = "foreign record must not grant kill authority"
+expect_message = "foreign record must not be treated as ours"
 
 [[control]]
 id = "pi-runner-never-sends-bare-steer"
@@ -2692,7 +2692,7 @@ test_file = "crates/thalamus-harness-claude/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-claude"
 target = "--lib"
-platforms = ["linux", "macos"]
+platforms = ["linux"]
 expect_red = ["host::tests::private_environment_is_an_allowlist_and_scrubs_tools"]
 expect_message = "launch env must contain only the explicit private allowlist, including scrub"
 
@@ -2706,7 +2706,7 @@ test_file = "crates/thalamus-harness-claude/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-claude"
 target = "--lib"
-platforms = ["linux", "macos"]
+platforms = ["linux"]
 # The break also changes the exact argv and the durable record, so two other host tests
 # fail collaterally with their own messages; only the credential test names the guard.
 expect_red = ["host::tests::credentials_are_only_in_private_config_not_argv_or_records"]
@@ -2722,23 +2722,9 @@ test_file = "crates/thalamus-harness-claude/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-claude"
 target = "--lib"
-platforms = ["linux", "macos"]
+platforms = ["linux"]
 expect_red = ["host::tests::stop_ladder_closes_stdin_then_terms_then_kills"]
 expect_message = "stop ladder must send TERM before KILL"
-
-[[control]]
-id = "claude-host-sweep-busy-dead-owner"
-guards = "Startup stops a busy Claude orphan that survived the module owner's death before allowing resume"
-file = "crates/thalamus-harness-claude/src/host.rs"
-old = '''        if stop_recorded(&record.process, false).is_err() {'''
-new = '''        if true { // NON-VACUITY BREAK: skip the dead owner's orphan'''
-test_file = "crates/thalamus-harness-claude/src/host/tests.rs"
-runner = "cargo"
-package = "thalamus-harness-claude"
-target = "--lib"
-platforms = ["linux", "macos"]
-expect_red = ["host::tests::sweep_reaps_busy_dead_owner_orphan"]
-expect_message = "sweep must stop a busy orphan even though its owner is dead"
 
 [[control]]
 id = "claude-protocol-unknown-types-stay-opaque"
@@ -3151,14 +3137,14 @@ expect_message = "creation admission never opened the session: not_admitted"
 id = "process-identity-signal-compares-start"
 guards = "A live process at a recorded PID but with another kernel start stamp never inherits signalling authority"
 file = "crates/thalamus-harness/src/process_identity.rs"
-old = "if *current != *recorded ||"
-new = "if (ProcessIdentity { start: recorded.start.clone(), ..current.clone() }) != *recorded /* NON-VACUITY BREAK: ignore the start stamp */ ||"
+old = "if *recorded != current || recorded.uid != uid {"
+new = "if (ProcessIdentity { start: recorded.start.clone(), ..current.clone() }) != *recorded /* NON-VACUITY BREAK: ignore the start stamp */ || recorded.uid != uid {"
 test_file = "crates/thalamus-harness/src/process_identity/tests.rs"
 runner = "cargo"
 package = "thalamus-harness"
 target = "--lib"
-platforms = ["linux", "macos"]
-expect_red = ["process_identity::tests::signal_refuses_reused_pid"]
+platforms = ["linux"]
+expect_red = ["process_identity::tests::recorded_start_mismatch_refuses_before_signal", "process_identity::tests::signal_refuses_reused_pid"]
 expect_message = "a reused PID must refuse signalling"
 
 [[control]]
@@ -3179,7 +3165,7 @@ expect_message = "an exiting task's identity must keep its effective user, not t
 id = "claude-host-signals-recheck-identity"
 guards = "A reused PID never grants the Claude Code host signalling authority over another process"
 file = "crates/thalamus-harness/src/process_identity.rs"
-old = '''    let Some(current) = read_identity(recorded.pid)? else {
+old = '''    let Some(current) = read(recorded.pid)? else {
         return Ok(false);
     };'''
 new = '''    let current = recorded.clone(); // NON-VACUITY BREAK: skip the kernel identity re-check'''
@@ -3187,7 +3173,7 @@ test_file = "crates/thalamus-harness-claude/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-claude"
 target = "--lib"
-platforms = ["linux", "macos"]
+platforms = ["linux"]
 expect_red = ["host::tests::identity_checked_signals_refuse_reused_pid"]
 expect_message = "assertion failed: matches!"
 
@@ -3507,7 +3493,7 @@ test_file = "crates/thalamus-harness-claude/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-claude"
 target = "--lib"
-platforms = ["linux", "macos"]
+platforms = ["linux"]
 select = "expected"
 expect_red = ["host::tests::private_environment_is_an_allowlist_and_scrubs_tools"]
 
@@ -5974,8 +5960,8 @@ build_timeout_s = 1800
 id = "codex-stop-skips-final-group-kill"
 guards = "The stop ladder kills the entire reserved process group even when the leader already exited."
 file = "crates/thalamus-harness-codex/src/host.rs"
-old = 'let kill = reserved_group_signal(self.identity.group, identity::KILL);'
-new = 'let kill: Result<()> = Ok(()); /* NON-VACUITY BREAK */'
+old = 'identity::signal_owned_group(&group, identity::KILL).map_err(|e| e.to_string())?;'
+new = '/* NON-VACUITY BREAK: skip the final group kill */'
 test_file = "crates/thalamus-harness-codex/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-codex"
@@ -10387,7 +10373,11 @@ expect_red = ["supervised::tests::binding_drift_refuses_before_restart_probe"]
 id = "pi-supervised-node-fixture-writer-is-not-in-the-test-runner"
 guards = "The supervised node shim can execute while an unrelated test's fork is still before exec"
 file = "crates/thalamus-harness-pi/src/supervised/tests.rs"
-old = 'host::tests::write_fixture_executable(&bin.join("node"), &node, before_node_write);'
+old = '''thalamus_harness::test_support::write_fixture_executable(
+            &bin.join("node"),
+            &node,
+            before_node_write,
+        );'''
 new = '''let mut writer = File::create(bin.join("node")).unwrap(); // NON-VACUITY BREAK
         before_node_write();
         writer.write_all(node.as_bytes()).unwrap();
@@ -17211,3 +17201,104 @@ select = "expected"
 expect_red = ["head_backup::tests::door_failure_tests::old_lumped_lease_pause_rechecks_offsets_and_resumes_next_real_batch"]
 timeout_s = 600
 build_timeout_s = 1800
+
+[[control]]
+id = "process-identity-sink-refuses-special-targets"
+guards = "The one kill(2) sink refuses 0, 1, -1 and i32::MIN, so no caller can signal its own group, init or every process it may signal"
+file = "crates/thalamus-harness/src/process_identity.rs"
+old = "    if target.unsigned_abs() <= 1 || target == i32::MIN {"
+new = "    if target == i32::MIN { // NON-VACUITY BREAK: let 0, 1 and -1 reach kill(2)"
+test_file = "crates/thalamus-harness/src/process_identity/tests.rs"
+runner = "cargo"
+package = "thalamus-harness"
+target = "--lib"
+select = "expected"
+platforms = ["linux", "macos"]
+expect_red = ["process_identity::tests::special_targets_never_reach_the_kernel"]
+expect_message = "special targets were dispatched"
+
+[[control]]
+id = "process-identity-group-signal-rechecks-leader-start"
+guards = "A group signal through the launch capability re-reads the leader and refuses when the process at its PID has another start time"
+file = "crates/thalamus-harness/src/process_identity/owned.rs"
+old = "        verify_recorded(identity, &current, uid)?;"
+new = "        let _ = &current; // NON-VACUITY BREAK: skip the leader's start-time recheck"
+test_file = "crates/thalamus-harness/src/process_identity/tests.rs"
+runner = "cargo"
+package = "thalamus-harness"
+target = "--lib"
+select = "expected"
+platforms = ["linux", "macos"]
+expect_red = ["process_identity::tests::recorded_start_mismatch_refuses_before_signal"]
+expect_message = "a reused leader PID must refuse group signalling"
+
+[[control]]
+id = "process-identity-reaped-leader-grants-nothing"
+guards = "Group-signal authority exists only in the launch's capability while its leader is unreaped; a reaped leader's group number grants nothing"
+file = "crates/thalamus-harness/src/process_identity/owned.rs"
+old = '''    if reaped {
+        return Ok(false);
+    }'''
+new = '''    let _ = reaped; // NON-VACUITY BREAK: a reaped leader's group number still grants a signal'''
+test_file = "crates/thalamus-harness/src/process_identity/tests.rs"
+runner = "cargo"
+package = "thalamus-harness"
+target = "--lib"
+select = "expected"
+platforms = ["linux", "macos"]
+expect_red = ["process_identity::tests::reaped_leader_grants_no_group_signal"]
+expect_message = "a reaped leader must not even be looked up"
+
+[[control]]
+id = "pi-host-stop-reaps-only-after-group-kill"
+guards = "Pi's stop ends with KILL to its group and only then reaps the leader, so no group signal follows the reap"
+file = "crates/thalamus-harness-pi/src/host.rs"
+old = '''    signal_group(group, identity::KILL)?;
+    group.reap()?;
+    Ok(())'''
+new = '''    group.reap()?; // NON-VACUITY BREAK: reap before the final group signal
+    signal_group(group, identity::KILL)?;
+    Ok(())'''
+test_file = "crates/thalamus-harness-pi/src/host/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-pi"
+target = "--lib"
+select = "expected"
+platforms = ["linux"]
+expect_red = ["host::tests::stop_ladder_closes_stdin_first_and_never_signals_a_cooperative_child", "host::tests::stop_ladder_kills_only_after_stdin_and_sigterm_are_ignored"]
+expect_message = "the stop must end with the reap"
+
+[[control]]
+id = "opencode-host-kill-escalation-reports-tool-groups"
+guards = "SIGKILL escalation reports the server's detached tool groups, which it found by scanning and did not create, and never signals them"
+file = "crates/thalamus-harness-opencode/src/host.rs"
+old = "    for tool in &tools {"
+new = "    for tool in &tools { let _ = identity::signal_process(tool, identity::KILL); // NON-VACUITY BREAK: kill what the scan found"
+test_file = "crates/thalamus-harness-opencode/src/host/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-opencode"
+target = "--lib"
+select = "expected"
+platforms = ["linux"]
+expect_red = ["host::tests::kill_escalation_reports_detached_tool_groups_without_signalling_them"]
+expect_message = "the server's stop signalled a detached tool group it did not create"
+
+[[control]]
+id = "claude-host-recovery-never-signals"
+guards = "Startup recovery reports a dead owner's Claude Code host and keeps its record; with no unreaped child it has no authority to signal it"
+file = "crates/thalamus-harness-claude/src/host.rs"
+old = '''        report
+            .orphans
+            .push(identity::report_recovery(MODULE, &path, &record.process));'''
+new = '''        let _ = identity::signal_process(&record.process, identity::KILL); // NON-VACUITY BREAK: recovery signals the orphan
+        report
+            .orphans
+            .push(identity::report_recovery(MODULE, &path, &record.process));'''
+test_file = "crates/thalamus-harness-claude/src/host/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-claude"
+target = "--lib"
+select = "expected"
+platforms = ["linux"]
+expect_red = ["host::tests::sweep_reports_busy_dead_owner_orphan_without_signalling"]
+expect_message = "recovery signalled the orphan"

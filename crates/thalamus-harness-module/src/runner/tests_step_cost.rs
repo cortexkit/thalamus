@@ -51,7 +51,7 @@ async fn a_model_step_through_the_bridge_records_the_runner_work_it_caused() {
         f.store.clone(),
     )
     .unwrap();
-    bridge.set_step_hook(super::super::scaling_tests::production_steps(
+    bridge.set_step_hook(super::super::test_steps::production_steps(
         &f.runner, &f.store,
     ));
     let launch = bridge.launch().unwrap();
@@ -158,7 +158,7 @@ async fn runner_bridge(f: &Fixture, session_ref: &str) -> (Bridge, crate::bridge
         f.store.clone(),
     )
     .unwrap();
-    bridge.set_step_hook(super::super::scaling_tests::production_steps(
+    bridge.set_step_hook(super::super::test_steps::production_steps(
         &f.runner, &f.store,
     ));
     let launch = bridge.launch().unwrap();

@@ -1,3 +1,4 @@
+#![cfg(target_os = "linux")]
 use super::*;
 use std::io::BufRead;
 
@@ -67,22 +68,12 @@ fn fixture_executable_is_not_busy_while_an_unrelated_child_waits_to_exec() {
 }
 
 #[cfg(unix)]
-struct GroupCleanup(u32);
-#[cfg(unix)]
-impl Drop for GroupCleanup {
-    fn drop(&mut self) {
-        let _ = reserved_group_signal(self.0, identity::KILL);
-    }
-}
-
-#[cfg(unix)]
 #[test]
 fn stop_kills_descendants_after_leader_exit() {
     let mut cmd = Command::new("/bin/sh");
     cmd.args(["-c", "trap '' TERM; sleep 30 & echo $!; sleep 0.2"])
         .stdout(Stdio::piped());
     let mut owner = GroupOwner::spawn(&mut cmd).unwrap();
-    let _cleanup = GroupCleanup(owner.identity.group);
     let mut stdout = BufReader::new(owner.child.stdout.take().unwrap());
     let mut line = String::new();
     stdout.read_line(&mut line).unwrap();
@@ -101,7 +92,20 @@ fn stop_kills_descendants_after_leader_exit() {
             .is_none(),
         "leader did not exit"
     );
+    // Noticing the exit must not reap the leader: the stop still needs its group.
+    let _ = owner.exit_reason();
+    let group = owner.child.group();
     owner.stop().unwrap();
+    let journal = group.journal();
+    assert_eq!(
+        journal,
+        [
+            identity::GroupEvent::Signalled(identity::TERM),
+            identity::GroupEvent::Signalled(identity::KILL),
+            identity::GroupEvent::Reaped
+        ],
+        "every group signal must come before the reap"
+    );
     let deadline = Instant::now() + Duration::from_secs(2);
     while identity::read_identity(child).unwrap().is_some() && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(10));
@@ -374,7 +378,6 @@ fn real_codex_private_host() {
     provider.hold.store(false, Ordering::SeqCst);
     host.stop().unwrap();
     assert!(identity::read_identity(id.pid).unwrap().is_none());
-    assert!(reserved_group_signal(id.group, 0).is_ok());
     #[cfg(unix)]
     assert_eq!(
         unsafe { libc::kill(-(id.group as i32), 0) },

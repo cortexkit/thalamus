@@ -1,9 +1,14 @@
 //! Kernel process identity and identity-checked signalling, shared by every host adapter.
 //!
-//! A host records the identity of each process it launches (PID, kernel start stamp, process
-//! group and owning user) and re-reads that identity immediately before every signal. A PID the
-//! kernel has handed to a different process therefore never inherits signalling authority from
-//! a stale record.
+//! Signalling follows one rule: signal only what you can prove you created. A host signals its
+//! own process group only through [`OwnedProcessGroup`], which only a launch creates and which
+//! stops granting anything once the leader is reaped. A test that recorded a process's identity
+//! (PID, kernel start stamp, process group and owning user) when it created that process may
+//! signal that one process through [`signal_process`], which re-reads the identity immediately
+//! before the signal, so a PID the kernel has handed to a different process never inherits
+//! authority from a stale record. Records read back after a restart are reported, never
+//! signalled (see `recovery`). Every signal passes one sink that refuses the special targets 0,
+//! 1 and -1.
 //!
 //! On Linux the owner is the task's effective uid from `/proc/<pid>/status`, never the owner of
 //! the `/proc/<pid>/stat` file, because Linux reports root as that file's owner while a task is
@@ -12,9 +17,9 @@
 //! The OpenCode, Pi and Claude Code hosts each used to carry their own copy of this code, in a
 //! `src/host/identity.rs` file that was removed when this shared module replaced them. Where
 //! each part came from:
-//! - the record type, `current_uid`, the macOS `proc_pidinfo` read, `signal_checked` and the
-//!   detached tool-group scan (`child_group_leaders`, `started_after`, `candidate_children`)
-//!   are the OpenCode host's;
+//! - the record type, `current_uid`, the macOS `proc_pidinfo` read and the detached tool-group
+//!   scan (`child_group_leaders`, `started_after`, `candidate_children`) are the OpenCode
+//!   host's;
 //! - the Linux `/proc` read is the Claude Code host's: it takes the owner from
 //!   `/proc/<pid>/status`, treats ESRCH as "gone", and re-reads the stat file after the owner.
 //!   The OpenCode and Pi copies took the owner of the `/proc/<pid>/stat` file instead, and so
@@ -40,6 +45,11 @@ pub struct ProcessIdentity {
     pub group: u32,
     pub uid: u32,
 }
+
+mod owned;
+mod recovery;
+pub use owned::{GroupEvent, OwnedAsyncChild, OwnedChild, OwnedProcessGroup};
+pub use recovery::{recovery_snapshot, report_recovery, RecoveryReport};
 
 /// Why an identity could not be read or does not grant signalling authority. Each host maps
 /// these onto its own error type's variants of the same names.
@@ -98,7 +108,7 @@ pub fn read_identity(pid: u32) -> Result<Option<ProcessIdentity>, IdentityError>
 
 /// A process identity together with its current parent PID.
 fn read_process(pid: u32) -> Result<Option<(ProcessIdentity, u32)>, IdentityError> {
-    if pid == 0 || pid > i32::MAX as u32 {
+    if pid <= 1 || pid > i32::MAX as u32 {
         return Err(IdentityError::Mismatch(pid));
     }
     #[cfg(target_os = "linux")]
@@ -149,41 +159,113 @@ fn read_process(pid: u32) -> Result<Option<(ProcessIdentity, u32)>, IdentityErro
     }
 }
 
-/// Signals the recorded process group only while the live process at the recorded PID is still
-/// the recorded one. Returns `false` when the process is already gone.
-///
-/// The group is private to the recorded leader. If that leader disappeared, group ownership
-/// is ambiguous, so neither descendants nor a reused group number may be signalled.
-pub fn signal_checked(recorded: &ProcessIdentity, signal: i32) -> Result<bool, IdentityError> {
-    let Some(current) = read_identity(recorded.pid)? else {
-        return Ok(false);
-    };
-    verify_recorded(recorded, &current, current_uid()?)?;
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        Ok(signal_owned_group(recorded.group, signal)?)
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = signal;
-        Err(IdentityError::UnsupportedPlatform)
-    }
-}
-
-/// Signals a process group that this user's own child leads. `Ok(false)` means no member was
-/// left to signal.
+/// Signals the process group `group` leads, through the launch-only capability. `Ok(false)`
+/// means nothing was left to signal: the leader was already reaped, or no group member can still
+/// receive a signal.
 ///
 /// Besides ESRCH (the group no longer exists), macOS answers EPERM when every member of the
 /// group has exited but the leader is not yet reaped, which is exactly the state an owner
 /// keeps on purpose so the PID and group number can't be reused. A group of our own processes
 /// can't otherwise refuse us, so on macOS EPERM also means nothing is left. Linux signals a
 /// zombie-only group successfully, so it never takes that branch.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub fn signal_owned_group(group: u32, signal: i32) -> io::Result<bool> {
-    if group == 0 || group > i32::MAX as u32 {
-        return Err(io::Error::other("invalid process group"));
+pub fn signal_owned_group(group: &OwnedProcessGroup, signal: i32) -> Result<bool, IdentityError> {
+    group.signal(signal)
+}
+
+/// Signals one process, never its group, and only while the process at the recorded PID still
+/// has the recorded start time, group and user. `Ok(false)` means no signal was delivered:
+/// the process is gone (or, on macOS, refused it as a zombie would).
+///
+/// This is for a test or fixture that recorded the identity when it created the process. An
+/// identity found by looking at the process table, or read back by a later module instance,
+/// is not proof of creation and must not be passed here.
+pub fn signal_process(recorded: &ProcessIdentity, signal: i32) -> Result<bool, IdentityError> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        signal_process_with(recorded, signal, current_uid()?, read_identity, dispatch)
     }
-    if unsafe { libc::kill(-(group as i32), signal) } == 0 {
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (recorded, signal);
+        Err(IdentityError::UnsupportedPlatform)
+    }
+}
+
+/// The single-process decision of [`signal_process`], with the identity read and the kernel
+/// call passed in so tests can drive it with recording fakes.
+fn signal_process_with(
+    recorded: &ProcessIdentity,
+    signal: i32,
+    uid: u32,
+    read: impl FnOnce(u32) -> Result<Option<ProcessIdentity>, IdentityError>,
+    send: impl FnOnce(i32, i32) -> io::Result<bool>,
+) -> Result<bool, IdentityError> {
+    let target = positive_target(recorded.pid)?;
+    let Some(current) = read(recorded.pid)? else {
+        return Ok(false);
+    };
+    if *recorded != current || recorded.uid != uid {
+        return Err(IdentityError::Mismatch(recorded.pid));
+    }
+    Ok(send(target, signal)?)
+}
+
+/// A PID as a positive `kill` target: 0 means the caller's own process group, 1 is init, and
+/// a value past `i32::MAX` wraps to a negative number, which names a group or, at -1, every
+/// process the caller may signal.
+fn positive_target(pid: u32) -> Result<i32, IdentityError> {
+    match i32::try_from(pid) {
+        Ok(target) if target > 1 => Ok(target),
+        _ => Err(IdentityError::Mismatch(pid)),
+    }
+}
+
+/// Signals a test's own child, never its group, and nothing once it has been reaped.
+pub fn signal_child(child: &mut std::process::Child, signal: i32) -> Result<bool, IdentityError> {
+    if child.try_wait()?.is_some() {
+        return Ok(false);
+    }
+    // The child is unreaped, so the identity read here is the child's own.
+    let Some(recorded) = read_identity(child.id())? else {
+        return Ok(false);
+    };
+    signal_process(&recorded, signal)
+}
+
+/// [`signal_child`] for a Tokio child.
+pub fn signal_tokio_child(
+    child: &mut tokio::process::Child,
+    signal: i32,
+) -> Result<bool, IdentityError> {
+    if child.try_wait()?.is_some() {
+        return Ok(false);
+    }
+    let Some(pid) = child.id() else {
+        return Ok(false);
+    };
+    let Some(recorded) = read_identity(pid)? else {
+        return Ok(false);
+    };
+    signal_process(&recorded, signal)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn dispatch(target: i32, signal: i32) -> io::Result<bool> {
+    // SAFETY: kill takes plain integers; `dispatch_with` has refused the special targets.
+    dispatch_with(target, signal, |target, signal| unsafe {
+        libc::kill(target, signal)
+    })
+}
+
+/// The one place a signal reaches the kernel. It refuses every target that is not one process
+/// or one group: 0 (the caller's own group), 1 and -1 (init, and every process the caller may
+/// signal), and `i32::MIN`, whose negation overflows.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn dispatch_with(target: i32, signal: i32, send: impl FnOnce(i32, i32) -> i32) -> io::Result<bool> {
+    if target.unsigned_abs() <= 1 || target == i32::MIN {
+        return Err(io::Error::other(format!("refused signal target {target}")));
+    }
+    if send(target, signal) == 0 {
         return Ok(true);
     }
     let error = io::Error::last_os_error();
@@ -195,15 +277,23 @@ pub fn signal_owned_group(group: u32, signal: i32) -> io::Result<bool> {
     }
 }
 
-/// The compare that grants signalling authority: the live identity must equal the record in
-/// every field (a different start stamp at the same PID is a reused PID), the record must name
-/// a group leader, and the process must belong to the user doing the signalling.
+/// The compare a group leader must pass: the live identity must equal the record in every field
+/// (a different start stamp at the same PID is a reused PID), the record must name a group
+/// leader above PID 1 that fits a signed PID, and the process must belong to the user doing
+/// the signalling.
 fn verify_recorded(
     recorded: &ProcessIdentity,
     current: &ProcessIdentity,
     uid: u32,
 ) -> Result<(), IdentityError> {
-    if *current != *recorded || recorded.group != recorded.pid || recorded.uid != uid {
+    if recorded.pid <= 1
+        || recorded.pid > i32::MAX as u32
+        || recorded.group <= 1
+        || recorded.group > i32::MAX as u32
+        || *current != *recorded
+        || recorded.group != recorded.pid
+        || recorded.uid != uid
+    {
         return Err(IdentityError::Mismatch(recorded.pid));
     }
     Ok(())
@@ -233,10 +323,11 @@ fn started_after(child: &str, parent: &str) -> bool {
 }
 
 /// The parent's direct children that lead their own process group. A host whose tools run
-/// detached in new groups (OpenCode 2 starts each shell tool that way) needs these, because
-/// killing the parent's group alone leaves those tools running under PID 1. Only children of
-/// the identity-checked, still-alive parent qualify, started after it and owned by this user;
-/// the parent's group itself is excluded.
+/// detached in new groups (OpenCode 2 starts each shell tool that way) leaves those tools
+/// running when its own group is killed. They were found by scanning the process table, not
+/// created by us, so they are only ever reported, never signalled. A candidate qualifies when
+/// its parent PID is the parent's, it started after the parent, it belongs to this user and it
+/// leads a group other than the parent's; the parent's own live identity is not re-read here.
 pub fn child_group_leaders(
     parent: &ProcessIdentity,
 ) -> Result<Vec<ProcessIdentity>, IdentityError> {
