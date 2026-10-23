@@ -12,7 +12,7 @@ path = "src/bin/scope-owner-fixture.rs"
 
 [dependencies]
 thalamus-core = { path = "../../crates/thalamus-core" }
-subc-protocol = "=0.32.11"
+subc-protocol = "=0.32.12"
 subc-transport = "=0.13.0"
 subc-os = "=0.1.16"
 serde = "1"
@@ -21,11 +21,11 @@ cortexkit-store = "=0.4.1"
 tempfile = "3"
 libc = "0.2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time", "io-util", "signal"] }
-subc-client-rs = "=0.30.11"
+subc-client-rs = "=0.30.13"
 async-trait = "0.1"
 cortexkit-role-compaction-provider = "=0.6.0"
 cortexkit-role-llm-runner = "=0.6.2"
-cortexkit-role-tool-provider = "=0.10.1"
+cortexkit-role-tool-provider = "=0.10.6"
 cortexkit-bus-testkit = "=0.1.2"
 
 [dev-dependencies]

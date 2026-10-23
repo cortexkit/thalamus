@@ -17,10 +17,10 @@ path = "src/provider.rs"
 
 [dependencies]
 thalamus-harness-module = { path = "../../crates/thalamus-harness-module", features = ["test-support", "runner-crash-hooks"] }
-subc-protocol = "=0.32.11"
+subc-protocol = "=0.32.12"
 subc-transport = "=0.13.0"
 subc-os = "0.1.15"
-cortexkit-role-tool-provider = "=0.10.1"
+cortexkit-role-tool-provider = "=0.10.6"
 serde_json = "1"
 tracing = "0.1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
@@ -38,7 +38,7 @@ tiny_http = "0.12"
 rusqlite = { version = "0.32", features = ["bundled"] }
 # The live compaction probe's private bus and its observer.
 cortexkit-bus-testkit = "=0.1.2"
-subc-client-rs = "=0.30.11"
+subc-client-rs = "=0.30.13"
 async-nats = "=0.50.0"
 nkeys = "=0.4.5"
 futures-util = "0.3"
