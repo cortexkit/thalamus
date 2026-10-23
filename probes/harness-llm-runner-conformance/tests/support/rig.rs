@@ -72,6 +72,16 @@ fn append(path: &Path) -> Result<std::fs::File, HarnessError> {
         .open(path)
         .map_err(error)
 }
+fn progress(event: &str, detail: &str) {
+    if std::env::var_os("THALAMUS_CONFORMANCE_PROGRESS").is_some() {
+        let seconds = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        eprintln!("KIT_PROGRESS unix_seconds={seconds} {event} {detail}");
+    }
+}
+
 async fn wait_file(path: &Path) -> Result<(), HarnessError> {
     tokio::time::timeout(Duration::from_secs(60), async {
         while !path.exists() {
@@ -424,7 +434,13 @@ impl Harness for Subject {
         .collect()
     }
     async fn spawn(&self, root: &Path) -> Result<Instance, HarnessError> {
-        self.launch(root).await
+        progress("SPAWN_START", &root.display().to_string());
+        let result = self.launch(root).await;
+        progress(
+            "SPAWN_END",
+            &format!("{} ok={}", root.display(), result.is_ok()),
+        );
+        result
     }
     async fn route(
         &self,
@@ -434,6 +450,7 @@ impl Harness for Subject {
         self.bound(handle, "management", stamp).await
     }
     async fn restart(&self, root: &Path) -> Result<Instance, HarnessError> {
+        progress("RESTART", &root.display().to_string());
         for name in ["arm", "reached", "reached.pending"] {
             match std::fs::remove_file(root.join("crash").join(name)) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(error(e)),
@@ -705,6 +722,7 @@ impl LlmRunnerSubject for Subject {
             .collect()
     }
     async fn install_script(&self, session: &str, script: Script) -> Result<(), HarnessError> {
+        progress("SESSION_SCRIPT", session);
         model::install(&self.model.shared, session, script);
         Ok(())
     }
