@@ -211,17 +211,23 @@ class LiveStepCheck(unittest.TestCase):
             bundle.write_text('{}')
             db = root / 'fixture.db'
             sqlite3.connect(db).close()
+            # The private daemon always runs the event bus: the gateway learns that a view is
+            # ready only from the bus, so a replay without it can't exercise the async lane.
             args = argparse.Namespace(daemon=source, mc=source, gateway=source,
                 mc_store=db, bundle=bundle, repo=check.REPO, control=source,
-                context_limit_tokens=22000, hook_tee=True)
+                context_limit_tokens=22000, hook_tee=True, bus=source, bus_launcher=source)
             for upstream in (None, '127.0.0.1:9999'):
                 private = root / ('live' if upstream is None else 'fake')
                 (private / 'runtime').mkdir(parents=True)
                 (private / 'runtime/subc-connection.json').write_text('{}')
-                with patch('replay.subprocess.Popen'), patch('replay.subprocess.check_output',
-                        side_effect=[b'{}', b'{"claude_code":{}}']):
+                # The replay refuses a Magic Context that doesn't describe the Claude Code
+                # message format, so the stand-in describe answer names it.
+                with patch('replay.subprocess.Popen') as popen, patch('replay.subprocess.check_output',
+                        side_effect=[b'{}', b'{"serializer_profiles":["anthropic-messages"]}']):
+                    popen.return_value.stdout.readline.return_value = b'{"ckbus_env":{"CKBUS_TEST":"1"}}'
                     check.start_private_daemon(private, args, upstream, [])
                 config = json.loads((private / 'config/cortexkit/subc.jsonc').read_text())
+                self.assertEqual(config['modules']['ckbus']['env'], {'CKBUS_TEST': '1'})
                 env = config['modules']['thalamus']['env']
                 self.assertEqual(env['AIPROXY_CONTEXT_LIMIT_TOKENS'], '22000')
                 self.assertEqual(env['THALAMUS_HOOK_TEE'], str(private / 'hooks.jsonl'))
