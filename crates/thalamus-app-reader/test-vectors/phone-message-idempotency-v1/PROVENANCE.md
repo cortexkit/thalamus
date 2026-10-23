@@ -4,7 +4,9 @@ Every other file in this directory was copied byte for byte from the Prefrontal
 repository, `test-vectors/phone-message-idempotency-v1/` at commit
 `6b36afc1456483b0f94ea87769526ac92276fdc6`, when Prefrontal core still served
 `session.enqueue_user_message` to the Alfonso apps. `README.md` is core's own
-description of them, and `SHA256SUMS` is core's manifest; the tests in
+description of them, unchanged. Where it calls wake-digest turns undecorated, it means
+the user turns core writes itself to wake an agent with a digest of its notices: they
+come from no app, so they carry no client message id. `SHA256SUMS` is core's manifest; the tests in
 `crates/thalamus-app-reader/src/send/tests.rs` check each JSON file against it.
 
 Thalamus now serves the same operation, in
