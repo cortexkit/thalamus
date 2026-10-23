@@ -16762,3 +16762,34 @@ select = "expected"
 expect_red = ["runner::tests::recovery::a_session_recovery_store_error_does_not_abort_other_sessions_or_control"]
 timeout_s = 600
 build_timeout_s = 1800
+
+# OpenCode on-demand history: bounded host reads and no invented runner ordinals for pre-adoption host history.
+[[control]]
+id = "opencode-history-bounded-http-page"
+guards = "A page of 50 older messages reads one bounded HTTP page, not the full 150,000-message host history."
+file = "crates/thalamus-harness-opencode/src/runner/pages.rs"
+old = "    let request_limit = limit + 1;"
+new = "    let request_limit = 0; // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-opencode/src/runner/pages.rs"
+runner = "cargo"
+package = "thalamus-harness-opencode"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::read_surface::pages::tests::history_page_reads_one_page"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "opencode-history-no-invented-ordinals"
+guards = "Serving pre-adoption host history never invents runner ordinals."
+file = "crates/thalamus-harness-module/src/runner/history.rs"
+old = "        entry.ordinal = assigned.map(|a| a.ordinal);"
+new = "        entry.ordinal = assigned.map(|a| a.ordinal).or(Some(0)); // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-module/src/runner/history.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::history::tests::older_entries_carry_no_invented_ordinal"]
+timeout_s = 600
+build_timeout_s = 1800

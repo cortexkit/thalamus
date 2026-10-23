@@ -15,6 +15,7 @@ import sys
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import urllib.request
+import urllib.parse
 import uuid
 import threading
 
@@ -126,11 +127,35 @@ def plugin_listing():
 auth = "Basic " + base64.b64encode(("opencode:" + password).encode()).decode()
 
 
+def message_page(messages, query):
+    """Match the host's (created time, id) order so cursor fences and page limits
+    select the same rows as the real server, rather than accepting a full list.
+    """
+    limit = int(query.get("limit", ["0"])[0])
+    before = query.get("before", [None])[0]
+    if limit < 0 or (before is not None and "limit" not in query):
+        raise ValueError("invalid page limit")
+    ordered = sorted(messages, key=lambda row: (row["info"]["time"]["created"], row["info"]["id"]))
+    if limit == 0:
+        return ordered, None
+    if before is not None:
+        fence = json.loads(base64.urlsafe_b64decode(before + "=" * (-len(before) % 4)))
+        ordered = [row for row in ordered if (row["info"]["time"]["created"], row["info"]["id"]) < (fence["time"], fence["id"])]
+    if len(ordered) <= limit:
+        return ordered, None
+    page = ordered[-limit:]
+    first = page[0]["info"]
+    cursor = base64.urlsafe_b64encode(json.dumps({"id": first["id"], "time": first["time"]["created"]}).encode()).decode().rstrip("=")
+    return page, cursor
+
+
 class Health(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
 
     def do_GET(self):
+        target = urllib.parse.urlsplit(self.path)
+        next_cursor = None
         if v2 and self.path == "/global/health":
             # OpenCode 2 serves its web app here, with no credentials and no JSON.
             body = b"<!doctype html><title>OpenCode</title>"
@@ -155,10 +180,16 @@ class Health(BaseHTTPRequestHandler):
             body = status
         elif self.path == "/session/ses_fake":
             body = {"id": "ses_fake"}
-        elif self.path == "/session/ses_fake/message":
-            body = rows
-        elif self.path.startswith("/session/ses_fake/message/"):
-            body = next((row for row in rows if row["info"]["id"] == self.path.split("/")[-1]), None)
+        elif target.path == "/session/ses_fake/message":
+            try:
+                body, next_cursor = message_page(rows, urllib.parse.parse_qs(target.query))
+            except (ValueError, KeyError, TypeError):
+                self.send_response(400)
+                self.end_headers()
+                return
+        elif target.path.startswith("/session/ses_fake/message/"):
+            mid = urllib.parse.unquote(target.path.split("/")[-1])
+            body = next((row for row in rows if row["info"]["id"] == mid), None)
             if body is None:
                 self.send_response(404)
                 self.end_headers()
@@ -171,6 +202,8 @@ class Health(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        if next_cursor is not None:
+            self.send_header("X-Next-Cursor", next_cursor)
         self.end_headers()
         self.wfile.write(body)
 
@@ -199,7 +232,8 @@ class Health(BaseHTTPRequestHandler):
             if not body.get("noReply"):
                 status["ses_fake"] = {"type": "busy"}
                 def finish():
-                    rows.append({"info": {"id": "msg_answer_" + message, "sessionID": "ses_fake", "role": "assistant", "parentID": message, "finish": "stop"}, "parts": []})
+                    now = int(time.time()*1000)
+                    rows.append({"info": {"id": "msg_answer_" + message, "sessionID": "ses_fake", "role": "assistant", "parentID": message, "time": {"created": now, "completed": now}, "finish": "stop"}, "parts": []})
                     status.clear()
                 threading.Timer(0.1, finish).start()
             self.send_response(204 if self.path.endswith("prompt_async") else 200)

@@ -100,6 +100,25 @@ pub trait Host: Send + Sync {
     async fn interrupt(&self, key: &str, session: &SessionId) -> Result<(), InterruptError>;
     /// The host's message rows in order, each exactly as the host stored it.
     async fn rows(&self, key: &str, session: &SessionId) -> Result<Vec<Box<RawValue>>, ReadError>;
+    /// A bounded host page and whether another older row exists. No history is cached.
+    async fn history_page(
+        &self,
+        _key: &str,
+        _session: &SessionId,
+        _before: Option<&str>,
+        _limit: usize,
+    ) -> Result<(Vec<Box<RawValue>>, bool), ReadError> {
+        Err(ReadError::Unsupported)
+    }
+    /// Resolve a history anchor without loading its neighbours.
+    async fn history_message(
+        &self,
+        _key: &str,
+        _session: &SessionId,
+        _mid: &str,
+    ) -> Result<Option<Box<RawValue>>, ReadError> {
+        Err(ReadError::Unsupported)
+    }
     async fn state(
         &self,
         key: &str,
@@ -190,6 +209,23 @@ impl Host for crate::opencode::Manager {
     }
     async fn rows(&self, key: &str, session: &SessionId) -> Result<Vec<Box<RawValue>>, ReadError> {
         self.raw_history(key, session).await
+    }
+    async fn history_page(
+        &self,
+        key: &str,
+        session: &SessionId,
+        before: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<Box<RawValue>>, bool), ReadError> {
+        crate::opencode::Manager::history_page(self, key, session, before, limit).await
+    }
+    async fn history_message(
+        &self,
+        key: &str,
+        session: &SessionId,
+        mid: &str,
+    ) -> Result<Option<Box<RawValue>>, ReadError> {
+        crate::opencode::Manager::history_message(self, key, session, mid).await
     }
     async fn state(
         &self,

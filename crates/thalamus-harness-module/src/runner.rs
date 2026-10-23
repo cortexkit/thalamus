@@ -19,6 +19,7 @@ pub(crate) mod crash_hook;
 mod delivery;
 mod directives;
 mod events;
+mod history;
 pub mod host;
 pub(crate) mod media;
 pub mod plan;
@@ -129,6 +130,8 @@ fn wake_on_outcome(wake: Arc<tokio::sync::Notify>) -> thalamus_harness::ledger::
 /// The capability groups this runner declares.
 pub const GROUPS: &[&str] = &[
     groups::TRANSCRIPT_READS,
+    groups::HOST_HISTORY,
+    groups::HISTORY_DISPLAY,
     groups::RUN_OPS,
     groups::RUN_STATUS,
     groups::RUN_CANCEL,
@@ -157,6 +160,7 @@ pub const OPS: &[&str] = &[
     ops::SESSION_SEND,
     ops::SEND_STATUS,
     ops::SESSION_READ,
+    ops::SESSION_HISTORY,
     ops::SESSION_HEAD,
     ops::RUN_RESULT,
     ops::RUN_STATUS,
@@ -692,6 +696,7 @@ impl Runner {
             ops::RUN_TOOL_CALLS => text(self.tool_calls(binding, &params).await?),
             ops::SESSION_HEAD => text(self.head(binding, &params).await?),
             ops::SESSION_READ => self.read(binding, &params).await,
+            ops::SESSION_HISTORY => self.history(binding, &params).await,
             ops::SESSION_RESOLVE => text(self.resolve(binding, &params).await?),
             DELETE_EXTENSION => text(self.delete(binding).await?),
             // Subscriptions stream; the wire serves them through `subscribe`.

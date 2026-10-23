@@ -384,6 +384,45 @@ impl Manager {
     pub fn native_tools_enabled(&self) -> bool {
         self.config.native_tools.enabled
     }
+    pub(crate) async fn history_page(
+        &self,
+        caller: &str,
+        session: &SessionId,
+        before: Option<&str>,
+        limit: usize,
+    ) -> Result<
+        (Vec<Box<serde_json::value::RawValue>>, bool),
+        thalamus_harness::read_surface::ReadError,
+    > {
+        use thalamus_harness::read_surface::ReadError;
+        let owned = self.slot(caller).await;
+        let slot = owned.lock().await;
+        let live = slot
+            .as_ref()
+            .filter(|live| live.session.id == *session)
+            .ok_or(ReadError::NotAdmitted)?;
+        live.runner
+            .0
+            .history_page(&live.session, before, limit)
+            .await
+    }
+
+    pub(crate) async fn history_message(
+        &self,
+        caller: &str,
+        session: &SessionId,
+        mid: &str,
+    ) -> Result<Option<Box<serde_json::value::RawValue>>, thalamus_harness::read_surface::ReadError>
+    {
+        use thalamus_harness::read_surface::ReadError;
+        let owned = self.slot(caller).await;
+        let slot = owned.lock().await;
+        let live = slot
+            .as_ref()
+            .filter(|live| live.session.id == *session)
+            .ok_or(ReadError::NotAdmitted)?;
+        live.runner.0.history_message(&live.session, mid).await
+    }
     pub(crate) async fn native_registrations(
         &self,
         caller: &str,
