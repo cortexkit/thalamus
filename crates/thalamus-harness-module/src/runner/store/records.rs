@@ -1,0 +1,200 @@
+//! Bounded live metadata reads and independently updated call records. Explicit
+//! run readers may hydrate a run's history; model-step observation never does.
+use super::{decode, encode, params, OptionalExtension, Tx};
+use serde::{de::DeserializeOwned, Serialize};
+use serde_json::{json, Value};
+
+#[derive(Clone, Copy)]
+pub(super) enum Kind { Send = 0, Run = 1, Call = 2 }
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Cost {
+    /// Array order is send, run, call.
+    pub decoded: [u64; 3],
+    pub encoded: [u64; 3],
+    pub written: [u64; 3],
+    pub view_decoded_bytes: u64,
+    pub view_encoded_bytes: u64,
+}
+#[cfg(test)]
+thread_local! { static COST: std::cell::Cell<Cost> = const { std::cell::Cell::new(Cost { decoded:[0;3],encoded:[0;3],written:[0;3],view_decoded_bytes:0,view_encoded_bytes:0 }) }; }
+#[cfg(test)]
+pub(crate) fn take_cost() -> Cost { COST.replace(Cost::default()) }
+
+pub(super) fn decoded(kind: Kind) {
+    #[cfg(test)] {
+        COST.with(|cell| { let mut cost=cell.get(); cost.decoded[kind as usize]+=1; cell.set(cost); });
+        crate::step_cost::add(|cost| cost.metadata_decoded[kind as usize]+=1);
+    }
+    #[cfg(not(test))] let _ = kind;
+}
+pub(super) fn encoded(kind: Kind) {
+    #[cfg(test)] {
+        COST.with(|cell| { let mut cost=cell.get(); cost.encoded[kind as usize]+=1; cell.set(cost); });
+        crate::step_cost::add(|cost| cost.metadata_encoded[kind as usize]+=1);
+    }
+    #[cfg(not(test))] let _ = kind;
+}
+pub(super) fn written(kind: Kind) {
+    #[cfg(test)] {
+        COST.with(|cell| { let mut cost=cell.get(); cost.written[kind as usize]+=1; cell.set(cost); });
+        crate::step_cost::add(|cost| cost.metadata_written[kind as usize]+=1);
+    }
+    #[cfg(not(test))] let _ = kind;
+}
+fn parse<T: DeserializeOwned>(raw: &str, kind: Kind) -> rusqlite::Result<T> { decoded(kind); decode(raw) }
+
+pub(super) fn view_decoded(bytes: usize) {
+    #[cfg(test)] {
+        COST.with(|cell| { let mut cost=cell.get(); cost.view_decoded_bytes+=bytes as u64; cell.set(cost); });
+        crate::step_cost::add(|cost| cost.view_decoded_bytes+=bytes as u64);
+    }
+    #[cfg(not(test))] let _ = bytes;
+}
+pub(super) fn view_encoded(bytes: usize) {
+    #[cfg(test)] {
+        COST.with(|cell| { let mut cost=cell.get(); cost.view_encoded_bytes+=bytes as u64; cell.set(cost); });
+        crate::step_cost::add(|cost| cost.view_encoded_bytes+=bytes as u64);
+    }
+    #[cfg(not(test))] let _ = bytes;
+}
+
+impl Tx<'_> {
+    pub(super) fn all_runs<T: DeserializeOwned>(&self, calls: bool) -> rusqlite::Result<Vec<T>> {
+        let ids=self.tx.prepare("SELECT run_id FROM harness_runner_run WHERE session_ref=?1 ORDER BY seq")?.query_map([self.session_ref],|row| row.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        ids.iter().map(|id| self.load_run(id,calls)?.ok_or(rusqlite::Error::InvalidQuery)).collect()
+    }
+
+    fn store_payload(&self, id: &str, mut value: Value) -> rusqlite::Result<()> {
+        let object=value.as_object_mut().ok_or(rusqlite::Error::InvalidQuery)?;
+        object.remove("calls"); object.remove("steers"); object.remove("call_cursors");
+        object.insert("calls_external".into(),json!(true));
+        encoded(Kind::Run);
+        let raw=encode(&value)?;
+        self.tx.execute("INSERT INTO harness_runner_run(session_ref,run_id,seq,record,summary) VALUES (?1,?2,COALESCE((SELECT seq FROM harness_runner_run WHERE session_ref=?1 AND run_id=?2),(SELECT COALESCE(MAX(seq),0)+1 FROM harness_runner_run WHERE session_ref=?1)),?3,?3) ON CONFLICT(session_ref,run_id) DO UPDATE SET record=excluded.record,summary=excluded.summary",params![self.session_ref,id,raw])?;
+        written(Kind::Run);
+        Ok(())
+    }
+
+    pub(crate) fn put_run_state(&self, id: &str, run: &crate::runner::RunRecord) -> rusqlite::Result<()> {
+        debug_assert!(run.calls.is_empty(),"live run state must not hydrate calls");
+        self.store_payload(id,serde_json::to_value(run).map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?)?;
+        for send in &run.steers { self.join_run(id,send)?; }
+        Ok(())
+    }
+
+    /// An explicit reader or recovery rewrite may replace the run's complete call
+    /// list. Live ingestion uses `upsert_call` instead of this operation.
+    pub(super) fn store_run<T: Serialize>(&self, id: &str, record: &T) -> rusqlite::Result<()> {
+        let value=serde_json::to_value(record).map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        let header=Value::Object(value.as_object().ok_or(rusqlite::Error::InvalidQuery)?.iter().filter(|(key,_)| !matches!(key.as_str(),"calls"|"call_cursors"|"steers")).map(|(key,value)| (key.clone(),value.clone())).collect());
+        self.store_payload(id,header)?;
+        if let Some(calls)=value["calls"].as_array() {
+            let old=self.tx.prepare("SELECT slot,native_mid FROM harness_runner_call WHERE session_ref=?1 AND run_id=?2")?.query_map(params![self.session_ref,id],|row| Ok((row.get::<_,usize>(0)?,row.get::<_,String>(1)?)))?.collect::<rusqlite::Result<std::collections::BTreeMap<_,_>>>()?;
+            let removed=self.tx.execute("DELETE FROM harness_runner_call WHERE session_ref=?1 AND run_id=?2",params![self.session_ref,id])?;
+            for _ in 0..removed {written(Kind::Call);}
+            for (slot,call) in calls.iter().enumerate() {
+                let mid=self.tx.query_row("SELECT mid FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3",params![self.session_ref,value["lineage"].as_str(),call["ordinal"].as_u64()],|row| row.get::<_,String>(0)).optional()?.or_else(|| old.get(&slot).cloned()).unwrap_or_else(|| format!("legacy:{id}:{slot}"));
+                let position=call["position"].as_u64().unwrap_or(slot as u64);
+                encoded(Kind::Call);
+                self.tx.execute("INSERT INTO harness_runner_call(session_ref,run_id,slot,native_mid,position,tool_call_id,outcome,record) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",params![self.session_ref,id,slot,mid,position,call["tool_call_id"].as_str().unwrap_or_default(),call["outcome"].as_str().unwrap_or("pending"),encode(call)?])?;
+                written(Kind::Call);
+            }
+        }
+        if let Some(steers)=value["steers"].as_array() {
+            let removed=self.tx.execute("DELETE FROM harness_runner_run_steer WHERE session_ref=?1 AND run_id=?2",params![self.session_ref,id])?;
+            for _ in 0..removed {written(Kind::Run);}
+            for send in steers.iter().filter_map(Value::as_str) { self.join_run(id,send)?; }
+        }
+        if let Some(cursors)=value["call_cursors"].as_object() {
+            let removed=self.tx.execute("DELETE FROM harness_runner_call_cursor WHERE session_ref=?1 AND run_id=?2",params![self.session_ref,id])?;
+            for _ in 0..removed {written(Kind::Call);}
+            for (cursor,offset) in cursors {
+                self.tx.execute("INSERT INTO harness_runner_call_cursor(session_ref,run_id,cursor,offset) VALUES (?1,?2,?3,?4)",params![self.session_ref,id,cursor,offset.as_u64()])?;
+                written(Kind::Call);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn has_open_calls(&self, id: &str) -> rusqlite::Result<bool> {
+        self.tx.query_row("SELECT EXISTS(SELECT 1 FROM harness_runner_call WHERE session_ref=?1 AND run_id=?2 AND outcome IN ('pending','indeterminate'))",params![self.session_ref,id],|row| row.get(0))
+    }
+
+    pub(crate) fn upsert_call(&self, id: &str, mid: &str, call: &cortexkit_role_llm_runner::tool_calls::RunToolCall) -> rusqlite::Result<bool> {
+        let position=call.position.unwrap_or(0);
+        let old=self.tx.query_row("SELECT slot,outcome FROM harness_runner_call WHERE session_ref=?1 AND run_id=?2 AND native_mid=?3 AND position=?4",params![self.session_ref,id,mid,position],|row| Ok((row.get::<_,u64>(0)?,row.get::<_,String>(1)?))).optional()?;
+        if old.is_some() { decoded(Kind::Call); }
+        let slot=match &old { Some((slot,_)) => *slot, None => self.tx.query_row("SELECT COALESCE(MAX(slot)+1,0) FROM harness_runner_call WHERE session_ref=?1 AND run_id=?2",params![self.session_ref,id],|row| row.get(0))? };
+        encoded(Kind::Call);
+        self.tx.execute("INSERT INTO harness_runner_call(session_ref,run_id,slot,native_mid,position,tool_call_id,outcome,record) VALUES (?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(session_ref,run_id,slot) DO UPDATE SET native_mid=excluded.native_mid,position=excluded.position,tool_call_id=excluded.tool_call_id,outcome=excluded.outcome,record=excluded.record",params![self.session_ref,id,slot,mid,position,call.tool_call_id,call.outcome,encode(call)?])?;
+        written(Kind::Call);
+        Ok(!matches!(call.outcome.as_str(),"pending"|"indeterminate") && old.is_none_or(|(_,outcome)| matches!(outcome.as_str(),"pending"|"indeterminate")))
+    }
+    pub(super) fn record_rows<T: DeserializeOwned>(&self, sql: &str, kind: Kind) -> rusqlite::Result<Vec<T>> {
+        let mut query=self.tx.prepare(sql)?;
+        let raw=query.query_map([self.session_ref],|row| row.get::<_,String>(0))?;
+        raw.map(|raw| parse(&raw?,kind)).collect()
+    }
+    pub(crate) fn live_sends<T: DeserializeOwned>(&self) -> rusqlite::Result<Vec<T>> {
+        self.record_rows("SELECT record FROM harness_runner_send WHERE session_ref=?1 AND json_extract(record,'$.lineage')=(SELECT json_extract(record,'$.lineage') FROM harness_runner_session WHERE session_ref=?1) AND json_extract(record,'$.state')='accepted' AND (COALESCE(json_extract(record,'$.delivered.as'),'pending')='pending' OR json_extract(record,'$.reconcile_deadline_ms') IS NOT NULL) ORDER BY seq",Kind::Send)
+    }
+    pub(crate) fn send_by_proof<T: DeserializeOwned>(&self, proof: &str) -> rusqlite::Result<Option<T>> {
+        self.tx.query_row("SELECT record FROM harness_runner_send WHERE session_ref=?1 AND json_extract(record,'$.ordered.proof_id')=?2 AND json_extract(record,'$.ordered.proof_id') IS NOT NULL",params![self.session_ref,proof],|row|row.get::<_,String>(0)).optional()?.map(|raw|parse(&raw,Kind::Send)).transpose()
+    }
+    pub(crate) fn live_runs<T: DeserializeOwned>(&self) -> rusqlite::Result<Vec<T>> {
+        self.record_rows("SELECT summary FROM harness_runner_run WHERE session_ref=?1 AND json_extract(summary,'$.lineage')=(SELECT json_extract(record,'$.lineage') FROM harness_runner_session WHERE session_ref=?1) AND json_extract(summary,'$.state') IN ('active','pending') ORDER BY seq",Kind::Run)
+    }
+    pub(crate) fn run_state<T: DeserializeOwned>(&self, id: &str) -> rusqlite::Result<Option<T>> {
+        self.tx.query_row("SELECT summary FROM harness_runner_run WHERE session_ref=?1 AND run_id=?2",params![self.session_ref,id],|row| row.get::<_,String>(0)).optional()?.map(|raw| parse(&raw,Kind::Run)).transpose()
+    }
+    pub(crate) fn mid_owner(&self, mid: &str) -> rusqlite::Result<Option<(String, Option<String>)>> {
+        self.tx.query_row("SELECT run_id,delivered_as FROM harness_runner_mid_owner WHERE session_ref=?1 AND mid=?2",params![self.session_ref,mid],|row| Ok((row.get(0)?,row.get(1)?))).optional()
+    }
+    pub(crate) fn newest_host_entry(&self, lineage: &str) -> rusqlite::Result<Option<super::entries::Entry>> {
+        self.tx.query_row(&format!("SELECT {} FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND origin='host' ORDER BY ordinal DESC LIMIT 1",super::entries::COLUMNS),params![self.session_ref,lineage],super::entries::extract).optional()
+    }
+    pub(crate) fn owned_ranges(&self, lineage: &str) -> rusqlite::Result<Vec<(u64,u64)>> {
+        let mut query=self.tx.prepare("SELECT ordinal FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND origin='runner' ORDER BY ordinal")?;
+        let mut ranges:Vec<(u64,u64)>=Vec::new();
+        for ordinal in query.query_map(params![self.session_ref,lineage],|row| row.get::<_,u64>(0))? {
+            let ordinal=ordinal?;
+            if let Some(last)=ranges.last_mut().filter(|last| last.1==ordinal) {last.1+=1;} else {ranges.push((ordinal,ordinal+1));}
+        }
+        Ok(ranges)
+    }
+    pub(crate) fn bind_mid_owner(&self, mid: &str, run: &str, delivered: Option<&str>) -> rusqlite::Result<()> {
+        self.tx.execute("INSERT INTO harness_runner_mid_owner(session_ref,mid,run_id,delivered_as) VALUES (?1,?2,?3,?4) ON CONFLICT(session_ref,mid) DO UPDATE SET run_id=excluded.run_id,delivered_as=COALESCE(excluded.delivered_as,delivered_as)",params![self.session_ref,mid,run,delivered])?;
+        let (_,mut state)=self.transport()?;
+        if state["last_user_mid"]==mid && state["last_user_run"]!=run { state["last_user_run"]=json!(run); self.put_transport(&state)?; }
+        Ok(())
+    }
+    pub(crate) fn window_landings(&self, lineage: &str) -> rusqlite::Result<Vec<crate::runner::SendRecord>> {
+        let mut query=self.tx.prepare("SELECT s.record FROM harness_runner_entry e CROSS JOIN harness_runner_send s INDEXED BY harness_runner_landing_mid WHERE e.session_ref=?1 AND e.lineage=?2 AND e.origin='host' AND s.session_ref=e.session_ref AND json_extract(s.record,'$.ordered.tool_result.mid')=e.mid AND json_extract(s.record,'$.ordered.tool_result') IS NOT NULL ORDER BY s.seq")?;
+        let records=query.query_map(params![self.session_ref,lineage],|row| row.get::<_,String>(0))?.map(|raw| parse(&raw?,Kind::Send)).collect();
+        records
+    }
+    fn members(&self, id: &str) -> rusqlite::Result<Vec<String>> {
+        self.tx.prepare("SELECT send_id FROM harness_runner_run_steer WHERE session_ref=?1 AND run_id=?2 ORDER BY seq")?.query_map(params![self.session_ref,id],|row| { decoded(Kind::Run); row.get(0) })?.collect()
+    }
+    pub(crate) fn join_run(&self, id: &str, send: &str) -> rusqlite::Result<()> {
+        if self.tx.execute("INSERT OR IGNORE INTO harness_runner_run_steer(session_ref,run_id,seq,send_id) SELECT ?1,?2,COALESCE(MAX(seq)+1,0),?3 FROM harness_runner_run_steer WHERE session_ref=?1 AND run_id=?2",params![self.session_ref,id,send])? > 0 { written(Kind::Run); }
+        Ok(())
+    }
+    pub(super) fn load_run<T: DeserializeOwned>(&self, id: &str, calls: bool) -> rusqlite::Result<Option<T>> {
+        let column=if calls { "record" } else { "summary" };
+        let raw=self.tx.query_row(&format!("SELECT {column} FROM harness_runner_run WHERE session_ref=?1 AND run_id=?2"),params![self.session_ref,id],|row| row.get::<_,String>(0)).optional()?;
+        let Some(raw)=raw else { return Ok(None) };
+        let mut value: Value=parse(&raw,Kind::Run)?;
+        value["steers"]=json!(self.members(id)?);
+        if calls && value["calls_external"]==true {
+            let mut query=self.tx.prepare("SELECT record FROM harness_runner_call WHERE session_ref=?1 AND run_id=?2 ORDER BY slot")?;
+            let records=query.query_map(params![self.session_ref,id],|row| row.get::<_,String>(0))?.map(|raw| parse::<Value>(&raw?,Kind::Call)).collect::<rusqlite::Result<Vec<_>>>()?;
+            value["calls"]=json!(records);
+            let cursors=self.tx.prepare("SELECT cursor,offset FROM harness_runner_call_cursor WHERE session_ref=?1 AND run_id=?2")?.query_map(params![self.session_ref,id],|row| { decoded(Kind::Call); Ok((row.get::<_,String>(0)?,row.get::<_,usize>(1)?)) })?.collect::<rusqlite::Result<std::collections::BTreeMap<_,_>>>()?;
+            value["call_cursors"]=json!(cursors);
+        }
+        serde_json::from_value(value).map(Some).map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
+    }
+}

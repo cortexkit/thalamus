@@ -289,7 +289,7 @@ async fn entry_cost_snapshot_residuals_at_20000() {
     h.admit().await;
     h.read().await;
     seed(&h.f, 20_000, true);
-    h.f.runner.observe(&h.session_ref()).await;
+    h.f.observe(&h.session_ref()).await;
     h.compaction()
         .limits(&h.session_ref(), Some(1_000_000_000), Some(4096));
     assert!(matches!(h.step().await, StepOutcome::Send(_)));
@@ -320,7 +320,7 @@ async fn entry_cost_snapshot_residuals_at_20000() {
     assert!(numbered["messages"][0]["tags"][0]["tag"].is_string());
     take_visits();
     h.f.host.push_raw(&json!({"info":{"id":"cost-new","role":"assistant","time":{"created":20001,"completed":20001},"finish":"stop"},"parts":[{"id":"cost-new-part","type":"text","text":"new entry"}]}).to_string());
-    h.f.runner.observe(&h.session_ref()).await;
+    h.f.observe(&h.session_ref()).await;
     let writes = take_visits();
     let session = h.f.runner.session(&h.session_ref()).unwrap().unwrap();
     let catalog =
@@ -335,7 +335,7 @@ async fn entry_cost_snapshot_residuals_at_20000() {
         "append rewrote old bodies: {writes:?}"
     );
     eprintln!("ENTRY_COST append rows=20000 {writes:?}");
-    h.f.runner.observe(&h.session_ref()).await;
+    h.f.observe(&h.session_ref()).await;
     assert_eq!(
         take_visits().written_rows,
         0,

@@ -155,6 +155,12 @@ export function connect(settings, sessionID, { push = () => {}, acknowledge = ()
   }
   return {
     open,
+    async hold(estimate, budget) {
+      const deadline = performance.now() + budget;
+      await within(queue.idle(), deadline, () => performance.now());
+      const request = { ...envelope(), estimate };
+      return shimExchange(settings, "/bridge/v4/shim/hold", request, JSON.stringify(request), deadline, undefined, { signal: lifetime.signal });
+    },
     enqueue(batch) { queue.enqueue(batch); },
     resync(report) { queue.resync(report); },
     close() {

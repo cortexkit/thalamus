@@ -28,6 +28,7 @@ pub(crate) mod compaction_facts;
 pub(crate) mod entries;
 pub(crate) mod media;
 pub(crate) mod projections;
+pub(crate) mod records;
 pub(crate) mod transcript;
 pub(crate) mod window;
 
@@ -202,7 +203,7 @@ impl Tx<'_> {
                 |r| r.get::<_, String>(0),
             )
             .optional()?
-            .map(|t| decode(&t))
+            .map(|t| { records::decoded(records::Kind::Send); decode(&t) })
             .transpose()
     }
     pub fn put_send<T: Serialize>(&self, send_id: &str, record: &T) -> rusqlite::Result<()> {
@@ -212,11 +213,13 @@ impl Tx<'_> {
             [self.session_ref, send_id],
             |r| r.get(0),
         )?;
+        records::encoded(records::Kind::Send);
         self.tx.execute(
             "INSERT INTO harness_runner_send(session_ref,send_id,seq,record) VALUES (?1,?2,?3,?4)
              ON CONFLICT(session_ref,send_id) DO UPDATE SET record=excluded.record",
             params![self.session_ref, send_id, seq, encode(record)?],
         )?;
+        records::written(records::Kind::Send);
         Ok(())
     }
     /// Only the `delivered` member of one send record, without decoding the rest of it
@@ -229,7 +232,7 @@ impl Tx<'_> {
             .query_row(
                 "SELECT json_extract(record, '$.delivered') FROM harness_runner_send WHERE session_ref=?1 AND send_id=?2",
                 [self.session_ref, send_id],
-                |r| r.get::<_, Option<String>>(0),
+                |r| { records::decoded(records::Kind::Send); r.get::<_, Option<String>>(0) },
             )
             .optional()?
             .flatten()
@@ -237,71 +240,27 @@ impl Tx<'_> {
             .transpose()
     }
     pub fn sends<T: DeserializeOwned>(&self) -> rusqlite::Result<Vec<T>> {
-        rows(
-            self.tx,
+        self.record_rows(
             "SELECT record FROM harness_runner_send WHERE session_ref=?1 ORDER BY seq",
-            self.session_ref,
+            records::Kind::Send,
         )
     }
     pub fn run<T: DeserializeOwned>(&self, run_id: &str) -> rusqlite::Result<Option<T>> {
-        self.tx
-            .query_row(
-                "SELECT record FROM harness_runner_run WHERE session_ref=?1 AND run_id=?2",
-                [self.session_ref, run_id],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()?
-            .map(|t| decode(&t))
-            .transpose()
+        self.load_run(run_id, true)
     }
     pub fn put_run<T: Serialize>(&self, run_id: &str, record: &T) -> rusqlite::Result<()> {
-        let seq: i64 = self.tx.query_row(
-            "SELECT COALESCE((SELECT seq FROM harness_runner_run WHERE session_ref=?1 AND run_id=?2),
-                    (SELECT COALESCE(MAX(seq),0)+1 FROM harness_runner_run WHERE session_ref=?1))",
-            [self.session_ref, run_id],
-            |r| r.get(0),
-        )?;
-        // The summary is the record without its tool calls: status, result and page
-        // readers need the run's state, never every call it made.
-        let mut summary = serde_json::to_value(record)
-            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-        if let Some(fields) = summary.as_object_mut() {
-            fields.remove("calls");
-            fields.remove("call_cursors");
-        }
-        self.tx.execute(
-            "INSERT INTO harness_runner_run(session_ref,run_id,seq,record,summary) VALUES (?1,?2,?3,?4,?5)
-             ON CONFLICT(session_ref,run_id) DO UPDATE SET record=excluded.record, summary=excluded.summary",
-            params![self.session_ref, run_id, seq, encode(record)?, summary.to_string()],
-        )?;
-        Ok(())
+        self.store_run(run_id, record)
     }
     /// One run's record without its tool calls, as [`Tx::put_run`] stored it.
     pub fn run_summary<T: DeserializeOwned>(&self, run_id: &str) -> rusqlite::Result<Option<T>> {
-        self.tx
-            .query_row(
-                "SELECT summary FROM harness_runner_run WHERE session_ref=?1 AND run_id=?2",
-                [self.session_ref, run_id],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()?
-            .map(|t| decode(&t))
-            .transpose()
+        self.load_run(run_id, false)
     }
     /// Every run's record without its tool calls, oldest first.
     pub fn run_summaries<T: DeserializeOwned>(&self) -> rusqlite::Result<Vec<T>> {
-        rows(
-            self.tx,
-            "SELECT summary FROM harness_runner_run WHERE session_ref=?1 ORDER BY seq",
-            self.session_ref,
-        )
+        self.all_runs(false)
     }
     pub fn runs<T: DeserializeOwned>(&self) -> rusqlite::Result<Vec<T>> {
-        rows(
-            self.tx,
-            "SELECT record FROM harness_runner_run WHERE session_ref=?1 ORDER BY seq",
-            self.session_ref,
-        )
+        self.all_runs(true)
     }
     pub fn adopt<T: DeserializeOwned>(&self, send_id: &str) -> rusqlite::Result<Option<T>> {
         self.tx

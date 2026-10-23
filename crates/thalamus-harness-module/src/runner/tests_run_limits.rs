@@ -105,7 +105,7 @@ async fn max_steps_ends_the_run_at_the_step_past_its_limit_with_the_calls_never_
     // The first step is the run's last allowed one: it carries the cap and the flag that
     // blocks its tool calls.
     assert_eq!(
-        f.runner.step_limits(&session_ref).await,
+        f.step_limits(&session_ref).await,
         Ok(crate::bridge::shim::StepLimits {
             max_output_tokens: Some(300),
             final_step: true
@@ -116,7 +116,7 @@ async fn max_steps_ends_the_run_at_the_step_past_its_limit_with_the_calls_never_
     let parent = user_row(&f);
     f.host.push_raw(&blocked_step("msg_step1", &parent));
     assert_eq!(
-        f.runner.step_limits(&session_ref).await,
+        f.step_limits(&session_ref).await,
         Err("max_steps"),
         "the step past the limit was not refused"
     );
@@ -137,7 +137,7 @@ async fn max_steps_ends_the_run_at_the_step_past_its_limit_with_the_calls_never_
     assert_eq!(calls["calls"][0]["outcome"], "not_executed", "{calls}");
     assert!(calls["calls"][0].get("dispatched_to").is_none(), "{calls}");
     // The aborted step OpenCode records afterwards never reopens or changes the run.
-    assert_eq!(f.runner.step_limits(&session_ref).await, Err("max_steps"));
+    assert_eq!(f.step_limits(&session_ref).await, Err("max_steps"));
     let status = f
         .call(&owner(), "run.status", json!({"run_id": run_id}))
         .await
@@ -153,7 +153,7 @@ async fn a_run_inside_its_step_limit_keeps_going_and_one_that_answers_completes(
     let reply = f.call(&owner(), "session.send", params).await.unwrap();
     let run_id = reply["run_id"].as_str().unwrap().to_owned();
     let session_ref = owner().session_ref().unwrap();
-    let first = f.runner.step_limits(&session_ref).await.unwrap();
+    let first = f.step_limits(&session_ref).await.unwrap();
     assert!(
         !first.final_step,
         "the first of two steps blocked its tools"
@@ -165,7 +165,7 @@ async fn a_run_inside_its_step_limit_keeps_going_and_one_that_answers_completes(
             "parts": [{"id": "p1", "type": "tool", "callID": "call_1", "tool": "read", "state": {"status": "completed", "input": {}, "output": "ok", "time": {"start": 5, "end": 6}}}]})
         .to_string(),
     );
-    assert!(f.runner.step_limits(&session_ref).await.unwrap().final_step);
+    assert!(f.step_limits(&session_ref).await.unwrap().final_step);
     let status = f
         .call(&owner(), "run.status", json!({"run_id": run_id}))
         .await
@@ -174,6 +174,7 @@ async fn a_run_inside_its_step_limit_keeps_going_and_one_that_answers_completes(
     // The last step answers in full: the run completes, not `max_steps`.
     let id = f.host.only();
     f.host.answer(&id, "done", None);
+    f.batch(vec![]).await;
     let status = settle(&f.runner, &owner(), &json!(run_id), 5).await;
     assert_eq!(status["state"], "completed", "{status}");
     assert_eq!(f.host.session(|s| s.interrupts), 0);
@@ -199,7 +200,7 @@ async fn a_last_step_reported_unknown_without_a_tool_call_completes_the_run_with
         .unwrap();
     let run_id = reply["run_id"].as_str().unwrap().to_owned();
     let session_ref = owner().session_ref().unwrap();
-    assert!(f.runner.step_limits(&session_ref).await.unwrap().final_step);
+    assert!(f.step_limits(&session_ref).await.unwrap().final_step);
     let parent = user_row(&f);
     f.host.push_raw(&step_row(
         "msg_step1",
@@ -210,7 +211,7 @@ async fn a_last_step_reported_unknown_without_a_tool_call_completes_the_run_with
     // OpenCode loops after an `unknown` finish, so a second step reaches the runner. The
     // run has already completed at its limit, so that step is refused and never sent.
     assert_eq!(
-        f.runner.step_limits(&session_ref).await,
+        f.step_limits(&session_ref).await,
         Err("max_steps"),
         "the step past the limit was not refused"
     );
@@ -231,7 +232,7 @@ async fn a_last_step_reported_unknown_without_a_tool_call_completes_the_run_with
             "time": {"created": 7, "completed": 8}}, "parts": []})
         .to_string(),
     );
-    assert_eq!(f.runner.step_limits(&session_ref).await, Err("max_steps"));
+    assert_eq!(f.step_limits(&session_ref).await, Err("max_steps"));
     let result = f
         .call(&owner(), "run.result", json!({"run_id": run_id}))
         .await
@@ -252,7 +253,7 @@ async fn a_last_step_reported_stop_with_a_tool_call_ends_the_run_max_steps() {
         .unwrap();
     let run_id = reply["run_id"].as_str().unwrap().to_owned();
     let session_ref = owner().session_ref().unwrap();
-    assert!(f.runner.step_limits(&session_ref).await.unwrap().final_step);
+    assert!(f.step_limits(&session_ref).await.unwrap().final_step);
     let parent = user_row(&f);
     f.host.push_raw(&step_row(
         "msg_step1",
@@ -264,7 +265,7 @@ async fn a_last_step_reported_stop_with_a_tool_call_ends_the_run_max_steps() {
                 "state": {"status": "error", "input": {"command": "true"}, "error": "THALAMUS_TOOL_NOT_EXECUTED: max_steps", "time": {"start": 5, "end": 6}}}
         ]),
     ));
-    assert_eq!(f.runner.step_limits(&session_ref).await, Err("max_steps"));
+    assert_eq!(f.step_limits(&session_ref).await, Err("max_steps"));
     let result = f
         .call(&owner(), "run.result", json!({"run_id": run_id}))
         .await
@@ -285,7 +286,7 @@ async fn a_last_step_whose_only_tool_ran_at_the_provider_completes_the_run() {
         .unwrap();
     let run_id = reply["run_id"].as_str().unwrap().to_owned();
     let session_ref = owner().session_ref().unwrap();
-    f.runner.step_limits(&session_ref).await.unwrap();
+    f.step_limits(&session_ref).await.unwrap();
     let parent = user_row(&f);
     f.host.push_raw(&step_row(
         "msg_step1",
@@ -297,7 +298,7 @@ async fn a_last_step_whose_only_tool_ran_at_the_provider_completes_the_run() {
             {"id": "p2", "type": "text", "text": "searched"}
         ]),
     ));
-    assert_eq!(f.runner.step_limits(&session_ref).await, Err("max_steps"));
+    assert_eq!(f.step_limits(&session_ref).await, Err("max_steps"));
     let result = f
         .call(&owner(), "run.result", json!({"run_id": run_id}))
         .await

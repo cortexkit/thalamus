@@ -212,10 +212,13 @@ impl Hosted {
         }
     }
     pub async fn step(&self) -> StepOutcome {
-        self.f
-            .runner
-            .compaction_step(&self.session_ref(), &self.f.step_message_ids())
-            .await
+        self.f.confirm_step().await;
+        use crate::bridge::shim_v4::WindowIngest;
+        match self.f.runner.hold(&self.session_ref(), 0).await {
+            Ok(reply) if reply.get("ceiling").is_some() => StepOutcome::Ceiling(serde_json::from_value(reply["ceiling"].clone()).unwrap()),
+            Ok(reply) => StepOutcome::Send(crate::compaction::service::Rendered { version: reply["view"]["view_version"].as_u64().unwrap(), edits: serde_json::from_value(reply["view"]["edits"].clone()).unwrap() }),
+            Err(reason) => StepOutcome::Unavailable(reason),
+        }
     }
 }
 

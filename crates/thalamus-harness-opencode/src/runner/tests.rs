@@ -70,6 +70,7 @@ async fn serve(
         "Basic b3BlbmNvZGU6c2VjcmV0"
     );
     let path = request.uri().path().to_owned();
+    let query = request.uri().query().map(str::to_owned);
     let method = request.method().as_str().to_owned();
     let bytes = request.into_body().collect().await.unwrap().to_bytes();
     let body: Value = if bytes.is_empty() {
@@ -79,7 +80,7 @@ async fn serve(
     };
     let (delay, mode) = {
         let mut s = state.lock().unwrap();
-        s.calls.push(format!("{method} {path}"));
+        s.calls.push(format!("{method} {path}{}", query.as_ref().map(|q| format!("?{q}")).unwrap_or_default()));
         let exact = method == "GET" && path.starts_with("/session/ses_mock/message/");
         if exact {
             s.exact_reads += 1;
@@ -173,6 +174,11 @@ async fn serve(
                     row["info"]["id"].as_str().unwrap().to_owned(),
                 )
             });
+            if let Some(query) = &query {
+                assert_eq!(query, "limit=2", "unexpected runner list query");
+                rows = rows.into_iter().rev().take(2).collect();
+                rows.reverse();
+            }
             reply(200, json!(rows))
         }
         ("POST", "/session/ses_mock/abort") => {
@@ -451,7 +457,7 @@ impl Fixture {
     fn bind_ids(&self, request: &DeliveryRequest) -> HostDeliveryMetadata {
         let mut ledger = self.ledger.lock().unwrap();
         ledger.accept(request.clone(), self.clock.now()).unwrap();
-        let ids = ids::allocate(&request.delivery_id, self.clock.now(), &[]).unwrap();
+        let ids = ids::allocate(request, self.clock.now(), &[]).unwrap();
         ledger
             .bind_host_metadata(&request.delivery_id, ids.clone())
             .unwrap();
@@ -893,7 +899,7 @@ async fn stream_drop_reconciles_status_history_and_unresolved_ids_before_queue()
     assert!(calls.iter().any(|path| path == "GET /session/status"));
     assert!(calls
         .iter()
-        .any(|path| path == "GET /session/ses_mock/message"));
+        .any(|path| path == "GET /session/ses_mock/message?limit=2"));
     assert_eq!(f.receipt("active").state, ReceiptState::OutcomeUnknown);
     f.mock.state.lock().unwrap().hide_row = false;
     f.runner.reconcile(&f.handle).await.unwrap();
@@ -1487,7 +1493,7 @@ async fn version_one_receipts_upgrade_without_changing_states() {
     let bound = upgraded
         .bind_host_metadata(
             &legacy.request.delivery_id,
-            ids::allocate(&legacy.request.delivery_id, f.clock.now(), &[]).unwrap(),
+            ids::allocate(&legacy.request, f.clock.now(), &[]).unwrap(),
         )
         .unwrap();
     assert_eq!(bound.state, ReceiptState::Accepted);
@@ -1734,4 +1740,39 @@ async fn runner_cannot_admit_a_session_without_recorded_plugin_admission() {
         "session admitted without plugin admission"
     );
     assert!(fixture.mock.state.lock().unwrap().writes.is_empty());
+}
+
+#[tokio::test]
+async fn steady_step_reads_no_host_history() {
+    let f = Fixture::new().await;
+    {
+        let mut state = f.mock.state.lock().unwrap();
+        for index in 0..20_000 {
+            let id = format!("old-{index:05}");
+            state.rows.insert(id.clone(), json!({"info":{"id":id,"sessionID":"ses_mock","role":"user","time":{"created":index}},"parts":[{"type":"text","text":"old bytes"}]}));
+        }
+        state.calls.clear();
+    }
+    for _ in 0..3 { assert_eq!(f.runner.model_state(&f.handle).await.unwrap(),SessionStatus::Idle); }
+    let state = f.mock.state.lock().unwrap();
+    assert_eq!(state.calls.iter().filter(|call| call.starts_with("GET /session/ses_mock/message")).count(),0,"model-state polling read message history: {:?}",state.calls);
+    assert_eq!(state.calls.len(),3);
+}
+
+#[tokio::test]
+async fn reserved_native_ids_survive_maintenance_and_post_only_when_released() {
+    let f = Fixture::new().await;
+    let request = f.request("staged",DeliveryClass::Steer,DeliveryOrigin::Person);
+    let prepared = f.runner.prepare_ids(&f.handle,request.clone()).await.unwrap();
+    let ids = prepared.host_metadata.clone().expect("reserved native ids");
+    assert_eq!(prepared.state,ReceiptState::Accepted);
+    assert_eq!(f.writes(),0);
+    f.runner.reconcile(&f.handle).await.unwrap();
+    assert_eq!(f.writes(),0,"maintenance bypassed staging");
+    let retry = f.runner.prepare_ids(&f.handle,request.clone()).await.unwrap();
+    assert_eq!(retry.host_metadata,Some(ids.clone()));
+    let delivered = f.runner.submit(&f.handle,request).await.unwrap();
+    assert!(matches!(delivered.state,ReceiptState::Landed { .. }));
+    assert_eq!(delivered.host_metadata,Some(ids));
+    assert_eq!(f.writes(),1);
 }

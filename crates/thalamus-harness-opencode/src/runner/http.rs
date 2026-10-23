@@ -102,7 +102,7 @@ impl Http {
                 return Err(RunnerError::InvalidResponse);
             }
             Ok(Some(
-                Limited::new(response.into_body(), 8 * 1024 * 1024)
+                Limited::new(response.into_body(), 2 * 256 * 1024 * 1024 + 1024 * 1024)
                     .collect()
                     .await
                     .map_err(|_| RunnerError::Transport)?

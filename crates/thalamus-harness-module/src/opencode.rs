@@ -1038,6 +1038,18 @@ impl Manager {
             })?;
         runner.submit(&session, request).await
     }
+    pub(crate) async fn prepare_steer(&self, caller: &str, request: DeliveryRequest) -> Result<Receipt, DeliverError> {
+        let (runner, session) = self.access(caller, &request.session).await.map_err(|error| match error {
+            Refusal::NotAdmitted => DeliverError::NotAdmitted,
+            Refusal::HostUnavailable | Refusal::SessionGone => DeliverError::SessionGone,
+            _ => DeliverError::TransportUnavailable,
+        })?;
+        runner.0.prepare_ids(&session, request).await.map_err(|error| match error {
+            runner::RunnerError::NotAdmitted => DeliverError::NotAdmitted,
+            runner::RunnerError::Gone => DeliverError::SessionGone,
+            _ => DeliverError::TransportUnavailable,
+        })
+    }
     pub async fn interrupt(&self, caller: &str, session: &SessionId) -> Result<(), InterruptError> {
         let (runner, session) =
             self.access(caller, session)
@@ -1122,13 +1134,32 @@ impl Manager {
             .await?)
     }
 
-    /// The OpenCode message rows of `caller`'s session, each exactly as the host returned
-    /// it. Like `read`, it answers only for the session `caller` opened and still holds.
-    pub(crate) async fn raw_history(
+    /// One native message of the session the caller opened and still holds.
+    pub(crate) async fn runner_state(&self, caller: &str, session: &SessionId) -> Result<thalamus_harness_opencode::runner::SessionStatus, thalamus_harness::read_surface::ReadError> {
+        use thalamus_harness::read_surface::ReadError;
+        let owned = self.slot(caller).await;
+        let slot = owned.lock().await;
+        let live = slot.as_ref().filter(|live| live.session.id == *session).ok_or(ReadError::NotAdmitted)?;
+        if live.host.exit_reason().await.is_some() { return Ok(thalamus_harness_opencode::runner::SessionStatus::Closed); }
+        live.runner.0.model_state(&live.session).await.map_err(|_| ReadError::TransportUnavailable)
+    }
+
+    /// The bounded recovery tail of the session the caller still holds.
+    pub(crate) async fn raw_newest(&self, caller: &str, session: &SessionId) -> Result<Vec<Box<serde_json::value::RawValue>>, thalamus_harness::read_surface::ReadError> {
+        use thalamus_harness::read_surface::ReadError;
+        let owned = self.slot(caller).await;
+        let slot = owned.lock().await;
+        let live = slot.as_ref().filter(|live| live.session.id == *session).ok_or(ReadError::NotAdmitted)?;
+        live.runner.newest_raw(&live.session).await
+    }
+
+    /// One native message of the session the caller opened and still holds.
+    pub(crate) async fn raw_message(
         &self,
         caller: &str,
         session: &SessionId,
-    ) -> Result<Vec<Box<serde_json::value::RawValue>>, thalamus_harness::read_surface::ReadError>
+        mid: &str,
+    ) -> Result<Option<Box<serde_json::value::RawValue>>, thalamus_harness::read_surface::ReadError>
     {
         use thalamus_harness::read_surface::ReadError;
         let owned = self.slot(caller).await;
@@ -1137,7 +1168,7 @@ impl Manager {
             .as_ref()
             .filter(|live| live.session.id == *session)
             .ok_or(ReadError::NotAdmitted)?;
-        live.runner.history_raw(&live.session).await
+        live.runner.message_raw(&live.session, mid).await
     }
 
     /// The host's current state for the session `caller` opened and still holds. A host

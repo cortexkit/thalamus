@@ -68,7 +68,7 @@ async fn seeded(count: usize) -> Hosted {
     h.admit().await;
     h.read().await;
     seed(&h.f, count);
-    h.f.runner.observe(&h.session_ref()).await;
+    h.f.observe(&h.session_ref()).await;
     h.compaction()
         .limits(&h.session_ref(), Some(1_000_000_000), Some(4096));
     h
@@ -77,7 +77,7 @@ async fn seeded(count: usize) -> Hosted {
 /// One observation that finds nothing new: what every step pays before compaction.
 async fn observation(h: &Hosted) -> Visits {
     take_visits();
-    h.f.runner.observe(&h.session_ref()).await;
+    h.f.observe(&h.session_ref()).await;
     let visits = take_visits();
     assert_eq!(
         visits.written_rows, 0,
@@ -157,7 +157,7 @@ async fn warm_step_reads_only_suffix_and_view_witnesses() {
     );
     // One appended entry: the step reads it and nothing else.
     append(&h, "cost-new");
-    h.f.runner.observe(&key).await;
+    h.f.observe(&key).await;
     let noop = observation(&h).await;
     let edits = sent(h.step().await);
     let warm = take_visits();
@@ -242,7 +242,7 @@ async fn warm_step_reads_only_suffix_and_view_witnesses() {
     let applied = take_visits();
     assert_eq!(beyond(&applied, &noop).1, COUNT + 1);
     append(&h, "cost-later");
-    h.f.runner.observe(&key).await;
+    h.f.observe(&key).await;
     let noop = observation(&h).await;
     let edits = sent(h.step().await);
     let warm = take_visits();
@@ -267,7 +267,7 @@ async fn observation_tags_and_announces_only_new_entries() {
     let noop = observation(&h).await;
     append(&h, "cost-new");
     let notices = h.bus.notices.lock().unwrap().len();
-    h.f.runner.observe(&key).await;
+    h.f.observe(&key).await;
     let caught_up = take_visits();
     let page =
         h.f.call(
@@ -320,7 +320,7 @@ async fn cold_paths_rebuild_every_entry_deliberately() {
         row["parts"][0]["text"] = json!("edited");
         s.rows[at] = row.to_string();
     }
-    h.f.runner.observe(&key).await;
+    h.f.observe(&key).await;
     let noop = observation(&h).await;
     sent(h.step().await);
     let cold = take_visits();
@@ -361,7 +361,7 @@ async fn crash_cut_recovery_reads_no_compaction_history() {
         h.f.host
             .session(|s| serde_json::from_str::<Value>(&s.rows[0]).unwrap()["info"]["id"].clone());
     h.f.host.push_raw(&json!({"info":{"id":"msg_cut","role":"assistant","parentID":parent,"finish":"tool-calls","time":{"created":12,"completed":13}},"parts":[{"id":"prt_cut","type":"tool","callID":"never_dispatched","tool":"read","state":{"status":"pending","input":{}}}]}).to_string());
-    h.f.runner.observe(&key).await;
+    h.f.observe(&key).await;
     forget_hosts(&h.f.host);
     h.restart();
     take_visits();

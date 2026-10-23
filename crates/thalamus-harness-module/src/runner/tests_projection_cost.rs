@@ -68,9 +68,9 @@ async fn projection_reader_costs_at_20000() {
     seed(&h.f, 20_000);
     let key = h.session_ref();
     // The first observation attributes the seeded rows to the first run and tags them.
-    h.f.runner.observe(&key).await;
+    h.f.observe(&key).await;
     take_visits();
-    h.f.runner.observe(&key).await;
+    h.f.observe(&key).await;
     let observe = take_visits();
     report("observe_noop", &observe);
     bounded(
@@ -166,7 +166,7 @@ async fn projection_reader_costs_at_20000() {
         rows[at] = json!({"info": {"id": "t1", "role": "assistant", "parentID": parent, "finish": "tool-calls", "time": {"created": 5, "completed": 6}}, "parts": [tool("completed")]}).to_string();
         rows.push(json!({"info": {"id": "t2", "role": "assistant", "parentID": parent, "time": {"created": 7}}, "parts": []}).to_string());
     }
-    h.f.runner.observe(&key).await;
+    h.f.observe(&key).await;
     let count = |h: &super::compaction_tests::Hosted| {
         let session = h.f.runner.session(&key).unwrap().unwrap();
         h.f.runner

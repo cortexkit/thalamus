@@ -607,7 +607,7 @@ impl Runner {
     /// The model-step boundary for a runner-managed shim step. The session lock is
     /// held only to bring the transcript up to date; a ceiling hold waits without it,
     /// so reads and status calls continue during the hold.
-    pub async fn compaction_step(&self, session_ref: &str, message_ids: &[String]) -> StepOutcome {
+    pub async fn compaction_hold(&self, session_ref: &str) -> StepOutcome {
         // OpenCode records nothing for a model step the shim refused, so its run would
         // stay active. The refusal is recorded with the run the step belongs to, for the
         // next observation to end that run and no other. The inner step records
@@ -615,49 +615,9 @@ impl Runner {
         // plugin's connection closed during a hold, or the module stopped) is dropped
         // mid-way and never returns.
         let mut run_id = None;
-        let mut outcome = self
+        let outcome = self
             .compaction_step_inner(session_ref, &mut run_id, None)
             .await;
-        if let StepOutcome::Send(rendered) = outcome {
-            // Sends riding this step's tool results, and every earlier one replayed.
-            outcome = match self.tool_result_step(session_ref, rendered).await {
-                Ok(Some(rendered)) => StepOutcome::Send(rendered),
-                // The landing moved the session to a new lineage, because a send landed
-                // inside numbered history: the view rendered before it shows the old
-                // numbers, so the step is rendered again on the new lineage.
-                Ok(None) => match self
-                    .compaction_step_inner(session_ref, &mut run_id, None)
-                    .await
-                {
-                    StepOutcome::Send(rendered) => {
-                        match self.tool_result_step(session_ref, rendered).await {
-                            Ok(Some(rendered)) => StepOutcome::Send(rendered),
-                            Ok(None) => StepOutcome::Unavailable("tag_renumbering_repeated"),
-                            Err(reason) => StepOutcome::Unavailable(reason),
-                        }
-                    }
-                    other => other,
-                },
-                Err(reason) => StepOutcome::Unavailable(reason),
-            };
-        }
-        if let StepOutcome::Send(rendered) = &mut outcome {
-            if let Ok(Some(_session)) = self.session(session_ref) {
-                let edits = match self.store.read(session_ref, |tx| tx.crash_edits()) {
-                    Ok(edits) => edits,
-                    Err(_) => return StepOutcome::Unavailable("crash_edits_unreadable"),
-                };
-                super::recovery::hide_dropped(&edits, rendered);
-            } else {
-                return StepOutcome::Unavailable("session_unreadable");
-            }
-        }
-        if matches!(outcome, StepOutcome::Send(_)) {
-            if let Err(error) = self.confirm_ordered_steers(session_ref, message_ids).await {
-                tracing::warn!(target: "runner", reason = "steer_step_unrecorded", error = %error, "model step refused");
-                outcome = StepOutcome::Unavailable("steer_step_unrecorded");
-            }
-        }
         if let (Some(compaction), Some(run_id)) = (self.compaction(), run_id) {
             let refused = match &outcome {
                 StepOutcome::Unavailable(reason) => Some(StepRefusal {
@@ -1113,13 +1073,12 @@ impl crate::bridge::shim::StepHook for Steps {
     fn enforces_run_limits(&self) -> bool {
         self.0.strong_count() > 0
     }
-    async fn step(
+    async fn hold(
         &self,
         session_ref: &str,
-        message_ids: &[String],
     ) -> Result<crate::bridge::shim::View, &'static str> {
         let runner = self.0.upgrade().ok_or("runner_gone")?;
-        match runner.compaction_step(session_ref, message_ids).await {
+        match runner.compaction_hold(session_ref).await {
             StepOutcome::Send(rendered) => Ok((rendered.version, Arc::new(rendered.edits))),
             StepOutcome::Ceiling(_) => Err("context_ceiling"),
             StepOutcome::Unavailable(reason) => Err(reason),

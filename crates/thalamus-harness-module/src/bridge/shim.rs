@@ -154,8 +154,8 @@ pub trait StepHook: Send + Sync {
     fn enforces_run_limits(&self) -> bool {
         false
     }
-    /// IDs of every input message in this model request, including unfinished trailing messages.
-    async fn step(&self, session_ref: &str, message_ids: &[String]) -> Result<View, &'static str>;
+    /// The only model-input wait: a context-ceiling hold.
+    async fn hold(&self, session_ref: &str) -> Result<View, &'static str>;
     /// Record a local refusal that arrived from the host shim without ingesting its messages.
     async fn refuse_step(
         &self,
@@ -671,7 +671,7 @@ pub(super) async fn exchange(
                         let stepped = match steps.run_limits(session_ref).await {
                             Ok(found) => {
                                 limits = found;
-                                steps.step(session_ref, &message_ids).await
+                                steps.hold(session_ref).await
                             }
                             Err(reason) => Err(reason),
                         };

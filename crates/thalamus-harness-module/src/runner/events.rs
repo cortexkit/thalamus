@@ -6,7 +6,7 @@
 //! run starts, run ends and new messages, each with its stream event in the same
 //! transaction. It runs after every mutating op, before every read, and from the
 //! watcher whenever a receipt changes or a second passes with work outstanding.
-use super::read::{attribute, outcome, parse_rows, Row};
+use super::read::{outcome, parse_rows, Row};
 use super::send::delivered_for;
 use super::*;
 use cortexkit_role_llm_runner::subscribe::{kinds, SubscribeFrom};
@@ -90,119 +90,6 @@ fn history_confirms(receipt: &Receipt, native_id: &str, rows: &[Row]) -> bool {
     })
 }
 
-/// Whether a user row is completely written, so its first-seen bytes are final.
-///
-/// OpenCode 1.18.35 writes a user message as two kinds of record: the message first,
-/// then each part (`createUserMessage`, packages/opencode/src/session/prompt.ts:1046-1047,
-/// each a separate `MessageUpdated` / `PartUpdated` event, session/session.ts:629-643).
-/// A history read between them returns the message with none or only some of its parts,
-/// and user rows carry no completion time. A row is taken as complete when:
-/// - the runner delivered it, and it holds exactly the delivered part, byte for byte
-///   (the same check that confirms a landing);
-/// - an assistant row answers it: OpenCode writes the parts before its loop starts the
-///   step that answers them;
-/// - or it is not the runner's, has parts, and the host is idle, so nothing is still
-///   writing it.
-fn user_row_complete(
-    row: &Row,
-    rows: &[Row],
-    receipts: &BTreeMap<String, Receipt>,
-    native_id: &str,
-    state: host::HostState,
-) -> bool {
-    if rows
-        .iter()
-        .any(|r| r.role == "assistant" && r.parent.as_deref() == Some(row.id.as_str()))
-    {
-        return true;
-    }
-    if let Some(receipt) = receipts.get(&row.id) {
-        return history_confirms(receipt, native_id, std::slice::from_ref(row));
-    }
-    let value: Value = serde_json::from_str(row.raw.get()).unwrap_or(Value::Null);
-    state == host::HostState::Idle && value["parts"].as_array().is_some_and(|p| !p.is_empty())
-}
-
-/// Test-only record of what made the runner start a new lineage: the first stored row
-/// that no longer matches the host, with its first-seen and current bytes summarised.
-#[cfg(test)]
-pub(crate) mod lineage_diagnostics {
-    use super::*;
-    use sha2::Digest;
-    use std::sync::Mutex;
-
-    static CHANGES: Mutex<Vec<(String, Value)>> = Mutex::new(Vec::new());
-
-    fn summary(value: &Value) -> Value {
-        let text = value.to_string();
-        json!({
-            "len": text.len(),
-            "sha256": format!("{:x}", sha2::Sha256::digest(text.as_bytes())),
-            "parts": value["parts"].as_array().map(Vec::len),
-        })
-    }
-
-    /// The JSON paths (keys, and part indexes) whose values differ between two rows.
-    fn differing(old: &Value, new: &Value, path: String, out: &mut Vec<String>) {
-        match (old, new) {
-            (Value::Object(a), Value::Object(b)) => {
-                let keys: BTreeSet<&String> = a.keys().chain(b.keys()).collect();
-                for key in keys {
-                    let (x, y) = (
-                        a.get(key).unwrap_or(&Value::Null),
-                        b.get(key).unwrap_or(&Value::Null),
-                    );
-                    if x != y {
-                        differing(x, y, format!("{path}.{key}"), out);
-                    }
-                }
-            }
-            (Value::Array(a), Value::Array(b)) if a.len() == b.len() => {
-                for (i, (x, y)) in a.iter().zip(b).enumerate() {
-                    if x != y {
-                        differing(x, y, format!("{path}[{i}]"), out);
-                    }
-                }
-            }
-            _ => out.push(path),
-        }
-    }
-
-    pub(crate) fn record(session_ref: &str, stored: &[Value], finished: &[&Row]) {
-        for (index, old) in stored.iter().enumerate() {
-            let new = finished
-                .get(index)
-                .map(|row| serde_json::from_str::<Value>(row.raw.get()).unwrap_or(Value::Null));
-            let Some(new) = new else {
-                CHANGES.lock().unwrap().push((
-                    session_ref.to_owned(),
-                    json!({"index": index, "mid": old["info"]["id"], "first_seen": summary(old), "current": null}),
-                ));
-                return;
-            };
-            if old["info"]["id"] != new["info"]["id"] || old["parts"] != new["parts"] {
-                let mut keys = Vec::new();
-                differing(old, &new, String::new(), &mut keys);
-                CHANGES.lock().unwrap().push((
-                    session_ref.to_owned(),
-                    json!({"index": index, "mid": old["info"]["id"], "current_mid": new["info"]["id"], "role": old["info"]["role"], "first_seen": summary(old), "current": summary(&new), "differing": keys}),
-                ));
-                return;
-            }
-        }
-    }
-
-    /// Every lineage change recorded for `session_ref`.
-    pub(crate) fn of(session_ref: &str) -> Vec<Value> {
-        CHANGES
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(s, _)| s == session_ref)
-            .map(|(_, v)| v.clone())
-            .collect()
-    }
-}
 
 /// One open `session.subscribe`: the session it follows, the last event it served, and
 /// the session's change signal.
@@ -289,6 +176,10 @@ impl Runner {
     pub(super) async fn observe_locked(&self, session_ref: &str) {
         match self.observe_inner(session_ref, false).await {
             Ok(host_state) => {
+                if let Ok(Some(error)) = self.store.read(session_ref, |tx| Ok(tx.transport()?.1["ingest_error"].as_str().map(str::to_owned))) {
+                    self.observation_errors.lock().unwrap_or_else(|p| p.into_inner()).insert(session_ref.into(), error);
+                    return;
+                }
                 self.observation_errors
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
@@ -613,14 +504,7 @@ impl Runner {
         if session.expired_at.is_some() {
             return Ok(host::HostState::Unknown);
         }
-        // Compare OpenCode's whole history with the stored entries on every observation:
-        // nothing yet proves that OpenCode left the earlier messages unchanged. Reading
-        // only new messages needs such a proof first, for example OpenCode's own durable
-        // record of message changes.
-        let mut snapshot = self.store.snapshot(session_ref, |tx| {
-            tx.temporary_full_snapshot(&session.lineage)
-        })?;
-        let mut crash_edits = self.store.read(session_ref, |tx| tx.crash_edits())?;
+
         let Some(host) = session.host.clone() else {
             return Ok(host::HostState::Unknown);
         };
@@ -660,24 +544,17 @@ impl Runner {
             Err(thalamus_harness::read_surface::ReadError::NotAdmitted) => host::HostState::Ended,
             Err(_) => host::HostState::Unknown,
         };
-        let mut sends: Vec<SendRecord> = self.store.read(session_ref, |tx| tx.sends())?;
-        let mut runs: Vec<RunRecord> = self.store.read(session_ref, |tx| tx.runs())?;
+        let mut sends: Vec<SendRecord> = self.store.read(session_ref, |tx| tx.live_sends())?;
+        let mut runs: Vec<RunRecord> = self.store.read(session_ref, |tx| tx.live_runs())?;
+        let open_tools = self.store.snapshot(session_ref, |tx| {
+            for run in runs.iter().filter(|run| run.state == "active") { if tx.has_open_calls(&run.run_id)? { return Ok(true); } }
+            Ok(false)
+        })?;
         let active_before: BTreeSet<_> = runs
             .iter()
             .filter(|r| r.state == "active")
             .map(|r| r.run_id.clone())
             .collect();
-        #[cfg(feature = "runner-crash-hooks")]
-        let closed_calls = |runs: &[RunRecord]| {
-            runs.iter()
-                .flat_map(|r| &r.calls)
-                // A call with a result: neither unfinished in a finished row nor
-                // still running in the row the host is writing.
-                .filter(|c| c.outcome != "pending" && c.outcome != "indeterminate")
-                .count()
-        };
-        #[cfg(feature = "runner-crash-hooks")]
-        let closed_before = closed_calls(&runs);
         let mut events = Vec::new();
         let mut changed_sends = Vec::new();
         let mut changed_runs = BTreeSet::new();
@@ -714,35 +591,10 @@ impl Runner {
             )
         });
         let mut refusal_reported = false;
-        // Even an ended host may expose its persisted history. A failed read is not
-        // an empty history and cannot prove that an uncertain POST never landed.
-        let native_rows = match self.host.rows(&session.key, &host.id).await {
-            Ok(rows) => {
-                // Test builds count this whole-history read for the scaling benchmark.
-                #[cfg(test)]
-                crate::step_cost::history_read(&rows);
-                Some(rows)
-            }
-            // Permanent relaunch refusal marks the session ended. Its durable transcript
-            // remains readable, and its active runs must still be interrupted.
-            Err(_) if session.ended_reason.is_some() => None,
-            Err(_) => {
-                return Err(super::recovery::Failure::transient("host_history_unavailable").into())
-            }
-        };
-        let live_rows = if let Some(native_rows) = native_rows {
-            if !crash_edits.is_empty() {
-                self.store
-                    .write(session_ref, |tx| tx.refresh_crash_positions(&native_rows))?;
-                crash_edits = self.store.read(session_ref, |tx| tx.crash_edits())?;
-            }
-            Some(parse_rows(super::recovery::visible_rows(
-                &crash_edits,
-                native_rows,
-            )))
-        } else {
-            None
-        };
+        // Receipt reconciliation reads only the message named by an uncertain handoff.
+        // A failed point read is not evidence that the handoff did not land.
+        let mut point_read = false;
+        let live_rows = Some(parse_rows(self.store.snapshot(session_ref, |tx| tx.newest_assistant(&session.lineage))?.into_iter().map(|entry| serde_json::value::RawValue::from_string(entry.raw).expect("stored JSON")).collect()));
         for (index, send) in sends.iter_mut().enumerate() {
             if send.lineage != session.lineage || send.state != SendState::Accepted {
                 continue;
@@ -752,6 +604,7 @@ impl Runner {
             }) {
                 continue;
             }
+            if send.ordered.as_ref().is_some_and(|order| order.withdraw_requested) { continue; }
             if let Some(ordered) = send.ordered.as_mut().filter(|_| send.delivery.is_empty()) {
                 if ordered.expires_at_ms.is_some_and(|at| now >= at) {
                     send.state = SendState::Expired;
@@ -764,7 +617,8 @@ impl Runner {
                     continue;
                 }
                 let busy = state != host::HostState::Idle;
-                let tool_due = busy && live_rows.as_deref().is_some_and(super::tool_result::due);
+                if ordered.staged && !ordered.tool_result_passed && ordered.modes.first() == Some(&cortexkit_role_llm_runner::delivery_order::Mode::ToolResult) { continue; }
+                let tool_due = busy && !ordered.tool_result_passed && (live_rows.as_deref().is_some_and(super::tool_result::due) || open_tools);
                 let Some(mode) = super::delivery::choose(ordered, busy, tool_due) else {
                     continue;
                 };
@@ -792,6 +646,7 @@ impl Runner {
                 .into();
                 if let Some(active) = active.filter(|_| send.delivery == "steer") {
                     send.run_id = active.run_id.clone();
+                    if let Some(base)=send.delivery_id.strip_suffix(":start") {send.delivery_id=format!("{base}:join");}
                     active.steers.push(send.send_id.clone());
                     changed_runs.insert(active.run_id.clone());
                 } else {
@@ -821,11 +676,23 @@ impl Runner {
                 self.store.write(session_ref, |tx| {
                     tx.put_send(&send.send_id, send)?;
                     for run in runs.iter().filter(|r| changed_runs.contains(&r.run_id)) {
-                        tx.put_run(&run.run_id, run)?;
+                        tx.put_run_state(&run.run_id, run)?;
                     }
                     Ok(())
                 })?;
                 changed_sends.push(index);
+            }
+            if send.delivery == "steer" && send.ordered.as_ref().is_some_and(|order| !order.staged) {
+                if let Some(request) = send.prompt.as_deref().and_then(|prompt| Self::delivery_request(&session, send, prompt)) {
+                    if let Ok(receipt) = self.host.prepare_ids(&session.key, request).await {
+                        if let Some(ids)=receipt.host_metadata {
+                            let delivery=send.ordered.as_ref().and_then(|order| order.landed_as).map(|mode| serde_json::to_string(&cortexkit_role_llm_runner::delivery_order::EntryDelivery::new(mode)).expect("delivery JSON"));
+                            self.store.write(session_ref,|tx| tx.bind_mid_owner(&ids.message_id.0,&send.run_id,delivery.as_deref()))?;
+                            self.store.window_changed(session_ref);
+                        }
+                    }
+                }
+                continue;
             }
             let receipt = self
                 .ledger
@@ -879,7 +746,7 @@ impl Runner {
             }
             // A queued send waits in the ledger while a turn runs; offer it again once
             // the host is idle. The ledger keeps the handoff idempotent.
-            if receipt.state == ReceiptState::Accepted && state == host::HostState::Idle {
+            if receipt.state == ReceiptState::Accepted && (state == host::HostState::Idle || (send.delivery == "steer" && send.ordered.as_ref().is_some_and(|order| order.staged))) {
                 let _ = self
                     .host
                     .deliver(&session.key, receipt.request.clone())
@@ -891,6 +758,10 @@ impl Runner {
                 .map_err(|_| "ledger mutex poisoned")?
                 .record(&DeliveryId(send.delivery_id.clone()))?
                 .unwrap_or(receipt);
+            if let Some(ids)=&receipt.host_metadata {
+                let delivery=send.ordered.as_ref().and_then(|order| order.landed_as).map(|mode| serde_json::to_string(&cortexkit_role_llm_runner::delivery_order::EntryDelivery::new(mode)).expect("delivery JSON"));
+                self.store.write(session_ref,|tx| tx.bind_mid_owner(&ids.message_id.0,&send.run_id,delivery.as_deref()))?;
+            }
             if receipt.state == ReceiptState::Accepted && state == host::HostState::Ended {
                 receipt = self
                     .ledger
@@ -915,15 +786,21 @@ impl Runner {
                         deadline
                     }
                 };
-                let landed = live_rows
-                    .as_ref()
-                    .is_some_and(|rows| history_confirms(&receipt, &host.native_id.0, rows));
-                let absent = live_rows.as_ref().is_some_and(|rows| {
-                    receipt
-                        .host_metadata
-                        .as_ref()
-                        .is_some_and(|ids| !rows.iter().any(|row| row.id == ids.message_id.0))
-                });
+                let mut evidence = None;
+                let mut absent = false;
+                if let Some(ids) = &receipt.host_metadata {
+                    evidence = self.store.snapshot(session_ref, |tx| {
+                        tx.entry_by_mid(&session.lineage, &ids.message_id.0)
+                    })?.map(|entry| serde_json::value::RawValue::from_string(entry.raw).expect("stored JSON"));
+                    if evidence.is_none() && !point_read {
+                        point_read = true;
+                        if let Ok(row) = self.host.message(&session.key, &host.id, &ids.message_id.0).await {
+                            absent = row.is_none();
+                            evidence = row;
+                        }
+                    }
+                }
+                let landed = evidence.is_some_and(|row| history_confirms(&receipt, &host.native_id.0, &parse_rows(vec![row])));
                 let resolved = if landed {
                     Some(ReceiptState::Landed {
                         via: LandedVia::Native,
@@ -981,6 +858,37 @@ impl Runner {
             if send.reconcile_deadline_ms.take().is_some() {
                 changed_sends.push(index);
             }
+            // The first input must be available before the shim opens its initial
+            // view. A confirmed handoff gives its exact id; one point read can
+            // ingest it without waiting for a transform that needs that view.
+            if matches!(receipt.state, ReceiptState::Landed { .. }) && !point_read && send.first
+                && runs.iter().any(|run| run.run_id == send.run_id && run.send_id == send.send_id && run.state == "pending")
+                && self.store.snapshot(session_ref,|tx|tx.entry_catalog(&session.lineage))?.entry_count==0
+            {
+                if let Some(ids) = &receipt.host_metadata {
+                    if self.store.snapshot(session_ref, |tx| tx.message_assignment(&ids.message_id.0))?.is_none() {
+                        point_read = true;
+                        if let Ok(Some(raw)) = self.host.message(&session.key, &host.id, &ids.message_id.0).await {
+                            if history_confirms(&receipt, &host.native_id.0, &parse_rows(vec![raw.clone()])) {
+                                let value: Value = serde_json::from_str(raw.get())?;
+                                let delivery=send.ordered.as_ref().and_then(|order| order.landed_as).map(|mode| serde_json::to_string(&cortexkit_role_llm_runner::delivery_order::EntryDelivery::new(mode)).expect("delivery JSON"));
+                                let assigned = self.store.write(session_ref, |tx| {
+                                    let assigned=tx.ingest_window(&session, &[store::window::WindowInput { entry: store::transcript::NewEntry { raw: raw.get(), written_at: super::read::written_at(&value["info"]["time"], now), run_id: Some(&send.run_id), delivered_as: delivery.as_deref(), tag_rendered: session.render_tags }, tags: &[] }], None)?;
+                                    let (_,mut state)=tx.transport()?;
+                                    state["lineage"]=json!(session.lineage);
+                                    state["last_user_mid"]=json!(ids.message_id.0);
+                                    state["last_user_run"]=json!(send.run_id);
+                                    state["last_native_user_mid"]=json!(ids.message_id.0);
+                                    state["native_unlimited"]=json!(false);
+                                    tx.put_transport(&state)?;
+                                    Ok(assigned)
+                                })?;
+                                if let Some(entry) = assigned.first() { events.push(json!({"event":"message","ordinal":entry.ordinal,"mid":entry.mid,"role":"user"})); }
+                            }
+                        }
+                    }
+                }
+            }
             if matches!(receipt.state, ReceiptState::Landed { .. })
                 && send.delivered.as_ref().is_some_and(|d| d.r#as == "unknown")
             {
@@ -999,7 +907,8 @@ impl Runner {
                 && send.delivery == "steer"
                 && matches!(receipt.state, ReceiptState::Landed { .. })
             {
-                if runs.iter().any(|r| r.run_id == send.run_id && r.terminal()) {
+                let ended=runs.iter().find(|r| r.run_id==send.run_id).map(|run| run.terminal()).or_else(|| self.store.read(session_ref,|tx| tx.run_state::<RunRecord>(&send.run_id)).ok().flatten().map(|run| run.terminal())).unwrap_or(false);
+                if ended {
                     // The native row exists, but its run ended without a committed
                     // model step carrying it. Keep the delivery result final as `unknown`.
                     send.delivered = Some(Delivered::new("unknown"));
@@ -1054,191 +963,25 @@ impl Runner {
                 }
             }
         }
-        if let Some(rows) = &live_rows {
-            // The receipts of this lineage's deliveries, by the host message id each
-            // was written under, to tell when a delivered user row is complete.
-            let receipts: BTreeMap<String, Receipt> = {
-                let ledger = self.ledger.lock().map_err(|_| "ledger mutex poisoned")?;
-                sends
-                    .iter()
-                    .filter(|s| s.lineage == session.lineage)
-                    .filter_map(|s| ledger.record(&DeliveryId(s.delivery_id.clone())).ok()?)
-                    .filter_map(|r| Some((r.host_metadata.as_ref()?.message_id.0.clone(), r)))
-                    .collect()
-            };
-            // OpenCode's native compaction records are host bookkeeping the runner
-            // writes; they are never transcript entries.
-            let finished: Vec<_> = rows
-                .iter()
-                .filter(|r| !r.summary && !r.marker)
-                .take_while(|r| match r.role.as_str() {
-                    "assistant" => r.completed,
-                    "user" => user_row_complete(r, rows, &receipts, &host.native_id.0, state),
-                    _ => true,
-                })
-                .collect();
-            // The history holds the host's finished rows in order, with the runner's own
-            // entries for sends delivered with a tool result between them; only the
-            // host's rows are compared with what the host holds now.
-            let stored: Vec<Value> = snapshot
-                .history
-                .iter()
-                .map(|stored| serde_json::from_str(stored).unwrap_or(Value::Null))
-                .filter(|old| !crate::compaction::opencode::delivered_send(old))
-                .collect();
-            let changed = stored.iter().enumerate().any(|(i, old)| {
-                let Some(row) = finished.get(i) else {
-                    return true;
-                };
-                let new: Value = serde_json::from_str(row.raw.get()).unwrap_or(Value::Null);
-                old["info"]["id"] != new["info"]["id"] || old["parts"] != new["parts"]
-            });
-            let host_rows = if changed { 0 } else { stored.len() };
-            #[cfg(test)]
-            if changed {
-                lineage_diagnostics::record(session_ref, &stored, &finished);
-            }
-            if changed {
-                // An edit or revert that reaches the model starts a new lineage;
-                // already returned bytes must never change under an old cursor.
-                session.lineage_generation += 1;
-                let old = std::mem::replace(
-                    &mut session.lineage,
-                    super::compaction::lineage_id(session_ref, session.lineage_generation),
-                );
-                snapshot.history.clear();
-                snapshot.written_at.clear();
-                for (index, send) in sends
-                    .iter_mut()
-                    .enumerate()
-                    .filter(|(_, s)| s.lineage == old)
-                {
-                    send.lineage = session.lineage.clone();
-                    changed_sends.push(index);
-                }
-                for run in runs.iter_mut().filter(|r| r.lineage == old) {
-                    run.lineage = session.lineage.clone();
-                    run.calls.clear();
-                    run.call_cursors.clear();
-                    changed_runs.insert(run.run_id.clone());
-                }
-                events.push(json!({"event": "lineage_changed", "lineage_id": session.lineage}));
-            }
-            for row in finished.iter().skip(host_rows) {
-                events.push(json!({"event": "message", "ordinal": snapshot.history.len(), "mid": row.id, "role": row.role}));
-                snapshot.history.push(row.raw.get().to_owned());
-                snapshot
-                    .written_at
-                    .push(super::read::written_at(&row.time, now));
-                // When a new lineage re-ingests the host's rows, each send's own entry
-                // goes right after the host row whose tool result carried it.
-                for landing in super::tool_result::entries_after(
-                    &sends,
-                    &session.lineage,
-                    &row.id,
-                    &snapshot.history,
-                ) {
-                    events.push(json!({"event": "message", "ordinal": snapshot.history.len(), "mid": landing.entry_mid, "role": "user"}));
-                    snapshot.history.push(landing.entry.clone());
-                    snapshot.written_at.push(landing.at);
+        // Run summaries are folded as batches append. Observation needs only each
+        // open run's newest assistant, not the messages that preceded it.
+        let (rows, attribution, completed_steps, starts) = self.store.snapshot(session_ref, |tx| {
+            let mut rows = Vec::new();
+            let mut attribution = Vec::new();
+            let mut steps = BTreeMap::new();
+            let mut starts = Vec::new();
+            for run in runs.iter().filter(|r| r.lineage == session.lineage) {
+                let Some(facts) = tx.run_facts(&session.lineage, &run.run_id)? else { continue };
+                steps.insert(run.run_id.clone(), facts.completed_steps);
+                if let Some(start) = facts.start { starts.push((run.run_id.clone(), start)); }
+                if run.state != "active" { continue; }
+                if let Some(entry) = tx.last_assistant_of_run(&session.lineage, &run.run_id)? {
+                    rows.extend(parse_rows(vec![serde_json::value::RawValue::from_string(entry.raw).expect("stored JSON")]));
+                    attribution.push(Some(run.run_id.clone()));
                 }
             }
-        }
-        let rows = Some(parse_rows(
-            snapshot
-                .history
-                .iter()
-                .map(|s| {
-                    serde_json::value::RawValue::from_string(s.clone()).expect("ingested JSON")
-                })
-                .collect(),
-        ));
-        // Decide which active runs have ended, from the host's own rows.
-        let messages = {
-            let ledger = self.ledger.lock().map_err(|_| "ledger mutex poisoned")?;
-            let mut messages = BTreeMap::new();
-            for send in sends.iter().filter(|s| s.lineage == session.lineage) {
-                if let Ok(Some(receipt)) = ledger.record(&DeliveryId(send.delivery_id.clone())) {
-                    if let Some(metadata) = receipt.host_metadata {
-                        messages.insert(metadata.message_id.0, send.run_id.clone());
-                    }
-                }
-            }
-            for (send, landing) in super::tool_result::landings(&sends, &session.lineage) {
-                messages.insert(landing.entry_mid.clone(), send.run_id.clone());
-            }
-            messages
-        };
-        let attribution = rows.as_ref().map(|rows| attribute(rows, &messages));
-        // How each delivered send appears on a page, kept on its entry so a page read
-        // needs no sends or receipts of its own.
-        let deliveries = self.entry_deliveries(&sends)?;
-        if let (Some(rows), Some(attribution)) = (&rows, &attribution) {
-            // The assistant row the host is still writing comes right after the ingested
-            // history (ingestion stops at it), so it will take the next ordinal. A call
-            // the host is running sits there until its step finishes.
-            let unfinished = live_rows.as_ref().and_then(|live| {
-                live.iter()
-                    .filter(|r| !r.summary && !r.marker)
-                    .nth(rows.iter().filter(|r| !r.delivered).count())
-                    .filter(|r| r.role == "assistant" && !r.completed)
-            });
-            // Its run, by the rule `attribute` applies to an assistant row: its parent
-            // user row's run, or with no parent the run of the latest user row.
-            let unfinished_run = unfinished.and_then(|row| match &row.parent {
-                Some(parent) => messages.get(parent).cloned(),
-                None => rows
-                    .iter()
-                    .zip(attribution)
-                    .rev()
-                    .find(|(r, _)| r.role == "user")
-                    .and_then(|(_, run)| run.clone()),
-            });
-            for run in runs
-                .iter_mut()
-                .filter(|r| r.lineage == session.lineage && !r.calls_lineage_changed)
-            {
-                let mut calls: Vec<_> = rows
-                    .iter()
-                    .zip(attribution)
-                    .enumerate()
-                    .filter(|(_, (_, a))| a.as_deref() == Some(&run.run_id))
-                    .flat_map(|(ordinal, (row, _))| {
-                        super::tool_calls::calls(row, ordinal as u64, &session.registrations)
-                    })
-                    .collect();
-                if let Some(row) =
-                    unfinished.filter(|_| unfinished_run.as_ref() == Some(&run.run_id))
-                {
-                    calls.extend(super::tool_calls::unfinished_calls(
-                        row,
-                        rows.len() as u64,
-                        &session.registrations,
-                    ));
-                }
-                // A listed call stays listed (§6.3). When the host's rows could not be
-                // read, the calls listed from its unfinished row are kept as they were.
-                if live_rows.is_none() && run.calls.len() > calls.len() {
-                    calls.extend(run.calls[calls.len()..].iter().cloned());
-                }
-                if run.calls != calls {
-                    run.calls = calls;
-                    changed_runs.insert(run.run_id.clone());
-                }
-            }
-        }
-        let starts: Vec<(String, usize)> = match (&rows, &attribution) {
-            (Some(rows), Some(_)) => runs
-                .iter()
-                .filter_map(|r| {
-                    let id = r.start_message.as_ref()?;
-                    rows.iter()
-                        .position(|row| &row.id == id)
-                        .map(|i| (r.run_id.clone(), i))
-                })
-                .collect(),
-            _ => vec![],
-        };
+            Ok((Some(rows), Some(attribution), steps, starts))
+        })?;
         let max_steps = super::run_params::of_session(&session.frozen).max_steps;
         for run in runs
             .iter_mut()
@@ -1269,7 +1012,7 @@ impl Runner {
                     .filter(|(_, a)| a.as_deref() == Some(run.run_id.as_str()))
                     .map(|(r, _)| r)
                     .collect();
-                if super::run_params::reached(max_steps, &mine) {
+                if max_steps.is_some_and(|max| completed_steps.get(&run.run_id).copied().unwrap_or(0) >= max) && super::run_params::reached(Some(1), &mine) {
                     // The run's last allowed step asked for more: it ends here, before
                     // OpenCode sends another request, with that step's calls (blocked
                     // before execution) sealed in this same commit.
@@ -1288,7 +1031,7 @@ impl Runner {
                         // `unknown`, say) and will start another step. The run completes
                         // here, with the finished step as its answer, before the next
                         // step is sent.
-                        None if super::run_params::answered_at_limit(max_steps, &mine) => {
+                        None if max_steps.is_some_and(|max| completed_steps.get(&run.run_id).copied().unwrap_or(0) >= max) && super::run_params::answered_at_limit(Some(1), &mine) => {
                             Some(("completed".to_owned(), None))
                         }
                         // The shim refused the model step and the host went idle without
@@ -1343,43 +1086,16 @@ impl Runner {
                     .push(json!({"event": "run_ended", "run_id": run.run_id, "state": run.state}));
             }
         }
-        if events.is_empty() && changed_sends.is_empty() && changed_runs.is_empty() {
-            let unchanged = self
-                .store
-                .read(session_ref, |tx| tx.session::<SessionRecord>())?;
-            // Stored attributions and deliveries must also match what the receipts say
-            // now: a receipt can arrive after its message was stored.
-            let projected = snapshot.entries.iter().enumerate().all(|(ordinal, entry)| {
-                attribution
-                    .as_ref()
-                    .is_none_or(|a| a.get(ordinal).is_some_and(|run| *run == entry.run_id))
-                    && entry.delivered_as.as_ref() == deliveries.get(&entry.mid)
-            });
-            if unchanged.as_ref().is_some_and(|u| {
-                snapshot.entries.len() == snapshot.history.len()
-                    && projected
-                    && u.launches == session.launches
-                    && u.ended_reason == session.ended_reason
-            }) {
-                return Ok(state);
-            }
-        }
         #[cfg(feature = "runner-crash-hooks")]
         let terminal_written = events.iter().any(|e| e["event"] == "run_ended");
         self.store.write(session_ref, |tx| {
-            tx.put_transcript(
-                &session,
-                &snapshot,
-                attribution.as_deref().unwrap_or_default(),
-                &runs,
-                Some(&deliveries),
-            )?;
+
             tx.put_session(&session, now)?;
             for index in &changed_sends {
                 tx.put_send(&sends[*index].send_id, &sends[*index])?;
             }
             for run in runs.iter().filter(|r| changed_runs.contains(&r.run_id)) {
-                tx.put_run(&run.run_id, run)?;
+                tx.put_run_state(&run.run_id, run)?;
             }
             for event in events {
                 tx.event(event);
@@ -1397,9 +1113,6 @@ impl Runner {
         // the host, so one transaction can carry both when the host finished quickly.
         #[cfg(feature = "runner-crash-hooks")]
         {
-            if closed_calls(&runs) > closed_before {
-                super::crash_hook::reached(cortexkit_role_llm_runner::points::TOOL_RESULT_RECORDED);
-            }
             if terminal_written {
                 super::crash_hook::reached(cortexkit_role_llm_runner::points::TERMINAL);
             }
@@ -1411,13 +1124,13 @@ impl Runner {
     /// while a run has not ended. `None` while it has not expired.
     pub(super) fn expiry(&self, session_ref: &str, session: &SessionRecord) -> Option<u64> {
         let seconds = session.retention?;
-        let runs: Vec<RunRecord> = self.store.snapshot(session_ref, |tx| tx.runs()).ok()?;
+        let runs: Vec<RunRecord> = self.store.snapshot(session_ref, |tx| tx.live_runs()).ok()?;
         if runs.iter().any(|r| {
             r.lineage == session.lineage && matches!(r.state.as_str(), "pending" | "active")
         }) {
             return None;
         }
-        let sends: Vec<SendRecord> = self.store.snapshot(session_ref, |tx| tx.sends()).ok()?;
+        let sends: Vec<SendRecord> = self.store.snapshot(session_ref, |tx| tx.live_sends()).ok()?;
         if sends.iter().any(|s| {
             s.lineage == session.lineage
                 && s.state == SendState::Accepted
@@ -1508,8 +1221,8 @@ impl Runner {
             let outstanding = self
                 .store
                 .snapshot(&session_ref, |tx| {
-                    let runs: Vec<RunRecord> = tx.runs()?;
-                    let sends: Vec<SendRecord> = tx.sends()?;
+                    let runs: Vec<RunRecord> = tx.live_runs()?;
+                    let sends: Vec<SendRecord> = tx.live_sends()?;
                     Ok(runs
                         .iter()
                         .any(|r| r.lineage == session.lineage && !r.terminal())

@@ -285,19 +285,7 @@ async fn real_opencode1_frozen_system_and_fail_closed() {
         .iter()
         .filter_map(system)
         .collect();
-    // When the runner moves the session to a new lineage (history line), it freezes
-    // OpenCode's system prompt again, now carrying the changed global AGENTS.md, and this
-    // test fails. Print every lineage change so far, with the row that caused it.
-    let changes = super::events::lineage_diagnostics::of(&binding.session_ref().unwrap());
-    eprintln!(
-        "LINEAGE_CHANGES {}",
-        serde_json::to_string(&changes).unwrap()
-    );
-    assert_eq!(
-        texts,
-        [expected.as_str(), expected.as_str()],
-        "lineage changes: {changes:?}"
-    );
+    assert_eq!(texts, [expected.as_str(), expected.as_str()]);
     drop(runner);
     manager.reopen_runner_system_store();
     runner = Runner::new(

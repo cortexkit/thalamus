@@ -1,4 +1,5 @@
 import { digest } from "./digest.mjs";
+import { createHash } from "node:crypto";
 import { compile, render } from "./view.mjs";
 import { ordinalMap, ordinalRanges } from "./persist.mjs";
 import { createCost } from "./cost.mjs";
@@ -9,6 +10,8 @@ const finished = (message) => message?.info?.role === "user" || typeof message?.
 const midOf = (message) => message?.info?.id;
 const lastPart = (message) => message?.parts?.at(-1)?.id ?? null;
 const invalid = () => Object.assign(new Error("invalid_window"), { code: "invalid_window" });
+const bytes = (text) => Buffer.byteLength(text ?? "");
+const messageChars = (message) => message.parts.reduce((sum, part) => sum + (part.type === "text" || part.type === "reasoning" ? bytes(part.text) : part.type === "tool" ? bytes(JSON.stringify(part.state?.input ?? null)) + bytes(part.state?.output) : part.type === "file" ? bytes(part.url) : 0), 0);
 
 // Counter storage is deliberately injected: the host can collect just the hook's
 // work separately from acknowledgement, watch rendering and transport draining.
@@ -38,6 +41,17 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
   function rememberModel(message) {
     if (message?.info?.role === "user") latestModel = requestModel(message.info) ?? latestModel;
   }
+  let receipts = initial?.landing_receipts ?? [];
+  let templates = new Map((initial?.landing_templates ?? []).map((landing) => [landing.id, landing]));
+  let desired = (initial?.staged_landings ?? []).map((id) => templates.get(id)).filter(Boolean);
+  let staged = desired.filter((landing) => ![...receipts, ...(initial?.steer_receipts ?? [])].some((receipt) => receipt.slot === landing.slot));
+  let stagedSteers = (initial?.staged_steers ?? []).filter((steer) => ![...receipts, ...(initial?.steer_receipts ?? [])].some((receipt) => receipt.slot === steer.slot));
+  let steerReceipts = initial?.steer_receipts ?? [];
+  let nativeWithdrawals = [];
+  let withdrawn = [];
+  let passed = new Set();
+  let lastTail = [];
+  let ownedRanges = initial?.owned_ranges ?? [];
 
   function metadata(value, previous = {}) {
     const next = { ...previous, ...value };
@@ -48,7 +62,14 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
     if (typeof next.render_tags !== "boolean") throw invalid();
     if (!Number.isSafeInteger(next.checkpoint) || next.checkpoint < 0) throw invalid();
     next.view ??= { view_version: 0, edits: [] };
-    next.compiled = compile(next.view.view_version, next.view.edits);
+    if (!Object.hasOwn(value, "view") && previous.compiled) {
+      next.compiled = previous.compiled;
+      next.landed = previous.landed;
+    } else {
+      const landed = (edit) => edit.op === "append" && edit.field === "output";
+      next.compiled = compile(next.view.view_version, next.view.edits.filter((edit) => !landed(edit)));
+      next.landed = compile(next.view.view_version, next.view.edits.filter(landed));
+    }
     return next;
   }
 
@@ -57,6 +78,11 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
     lineage: state.lineage, first_ordinal: state.first_ordinal, cut: state.cut ?? null,
     checkpoint: state.checkpoint, view: state.view, ordinals: ordinalRanges(map),
     render_tags: state.render_tags, tag_rendered: [...bits],
+    limits: state.limits ?? {}, native_run_ids: state.native_run_ids ?? false,
+    native_unlimited: state.native_unlimited ?? false, owned_ranges: ownedRanges,
+    landing_receipts: receipts,
+    staged_steers: stagedSteers, steer_receipts: steerReceipts,
+    landing_templates: [...templates.values()], staged_landings: desired.map((landing) => landing.id),
   });
 
   function freeze(message) {
@@ -70,8 +96,15 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
     // Every counted part advances numbering. Historical bits select cleaning;
     // the session's current policy separately controls visible number prefixes.
     const parts = [];
-    for (const message of messages) for (const part of message.parts) {
-      parts.push({ mid: midOf(message), role: message.info.role, part, tagRendered: bits.get(midOf(message)) ?? state.render_tags });
+    const extra = new Map();
+    for (const message of messages) {
+      for (const part of message.parts) parts.push({ mid: midOf(message), role: message.info.role, part, tagRendered: bits.get(midOf(message)) ?? state.render_tags });
+      const count = (state.landed.parts.get(midOf(message)) ?? []).filter((edit) => typeof message.parts[edit.part]?.state?.output === "string").length;
+      extra.set(midOf(message), count);
+      // A reminder has its own user entry even though its text reaches OpenCode
+      // inside a tool result. Reserve that entry's counted part before the next
+      // message so rebuilding a view never reuses its number.
+      for (let index = 0; index < count; index++) parts.push({ mid: `${midOf(message)}:landing:${index}`, role: "user", part: { id: "text", type: "text", text: "landing" }, tagRendered: false });
     }
     cost.tagged.increment(parts.length);
     const numbers = numberParts(checkpoint, cutMid, parts);
@@ -99,6 +132,10 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
         else rendered.push(part);
       }
       tags.set(midOf(message), messageTags);
+      for (let index = 0; index < extra.get(midOf(message)); index++) {
+        const n = numbers[offset++];
+        if (n !== null) highest = Math.max(highest, n);
+      }
       return { ...message, parts: rendered };
     });
     return { output, highest, tags };
@@ -108,20 +145,30 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
     cost.prefixRenders.increment();
     const visible = source.filter((message) => !hiddenMarker(message, state));
     try {
-      const tagged = tag(render(visible, state.compiled, map), state.checkpoint, state.cut?.first_mid ?? null, state, bits);
-      return { ...state, prefix: tagged.output, highest: tagged.highest, tags: tagged.tags };
+      const tagged = appendLandings(tag(render(visible, state.compiled, map), state.checkpoint, state.cut?.first_mid ?? null, state, bits), state, map);
+      return { ...state, prefix: tagged.output, chars: tagged.output.reduce((sum, message) => sum + messageChars(message), 0), highest: tagged.highest, tags: tagged.tags };
     } catch (error) {
       if (error.code === "cut_missing") resync({ lineage: state.lineage, cut: state.cut, reason: "cut_missing", messages: source });
       throw error;
     }
   }
 
+  function appendLandings(tagged, state = current, map = ordinals) {
+    // Clean model-authored text before adding module-authored reminders. Cleaning
+    // the combined string would corrupt literal tag references in the reminder.
+    tagged.output = render(tagged.output, state.landed, map);
+    return tagged;
+  }
+
   function recoverCursor(state, source = raw, indexes = positions, map = ordinals) {
     const through = indexes.get(state.acked?.mid);
     if (through !== undefined) {
       let ordinal = state.acked.ordinal;
+      let owned = ownedRanges.length - 1;
       for (let index = through; index >= 0; index--) {
-        if (!hiddenMarker(source[index], state) && ordinal >= state.first_ordinal) map.set(midOf(source[index]), ordinal--);
+        while (owned >= 0 && ownedRanges[owned][0] > ordinal) owned--;
+        while (owned >= 0 && ordinal >= ownedRanges[owned][0] && ordinal < ownedRanges[owned][1]) { ordinal = ownedRanges[owned--][0] - 1; }
+        if (!hiddenMarker(source[index], state) && !state.compiled.removedMessages.has(midOf(source[index])) && ordinal >= state.first_ordinal) map.set(midOf(source[index]), ordinal--);
       }
     }
     let cursor = null;
@@ -186,7 +233,7 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
     const added = [];
     for (const message of messages) {
       const mid = midOf(message);
-      if (hiddenMarker(message, current) || ordinals.has(mid) || entries.has(mid)) continue;
+      if (hiddenMarker(message, current) || current.compiled.removedMessages.has(mid) || ordinals.has(mid) || entries.has(mid)) continue;
       const entry = { mid, message, tag_rendered: tagRendered.get(mid), tags: tags.get(mid) ?? [] };
       entries.set(mid, entry);
       unacknowledged.push(entry);
@@ -202,9 +249,59 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
     return { messages: unacknowledged, steps };
   }
 
-  function push(change, { save = true } = {}) {
+  function activateLandings(incoming) {
+    const spent = new Set([...receipts, ...steerReceipts].map((receipt) => receipt.slot));
+    const ids = new Set(incoming.map((landing) => landing.id));
+    passed = new Set([...passed].filter((id) => ids.has(id)));
+    staged = incoming.filter((landing) => !spent.has(landing.slot) && !passed.has(landing.id));
+  }
+  function push(change, { save = true, stage = true } = {}) {
     if (deleted) return;
     const prior = pending ?? current;
+    if (Array.isArray(change.owned_ranges)) {
+      let end = -1;
+      for (const range of change.owned_ranges) {
+        if (!Array.isArray(range) || range.length !== 2 || !Number.isSafeInteger(range[0]) || !Number.isSafeInteger(range[1]) || range[0] < 0 || range[0] >= range[1] || range[0] < end) throw invalid();
+        end = range[1];
+      }
+      ownedRanges = change.owned_ranges;
+    }
+    if (Array.isArray(change.pending_landings)) {
+      for (const landing of change.pending_landings) {
+        if (typeof landing.id !== "string" || typeof landing.slot !== "string" || typeof landing.text !== "string") throw invalid();
+        const old = templates.get(landing.id);
+        if (old && (old.text !== landing.text || old.slot !== landing.slot)) throw invalid();
+        templates.set(landing.id, landing);
+      }
+      desired = change.pending_landings;
+      if (stage) activateLandings(desired);
+    }
+    const rode = new Set([...receipts, ...steerReceipts].map((receipt) => receipt.id));
+    const spentSlots = new Set([...receipts, ...steerReceipts].map((receipt) => receipt.slot));
+    if (Array.isArray(change.pending_steers)) stagedSteers = change.pending_steers.filter((steer) => !rode.has(steer.id) && !spentSlots.has(steer.slot));
+    if (Array.isArray(change.withdrawals)) {
+      const requests = change.withdrawals.map((value) => typeof value === "string" ? { id: value } : value);
+      withdrawn = requests.filter((request) => !rode.has(request.id)).map((request) => request.id);
+      nativeWithdrawals = requests.filter((request) => typeof request.mid === "string" && !rode.has(request.id));
+      staged = staged.filter((landing) => !withdrawn.includes(landing.id));
+      stagedSteers = stagedSteers.filter((steer) => !withdrawn.includes(steer.id));
+    }
+    if (change.view) {
+      const visible = new Set(steerReceipts.map((receipt) => receipt.mid));
+      change = { ...change, view: { ...change.view, edits: change.view.edits.filter((edit) => !(edit.op === "remove_message" && visible.has(edit.mid))) } };
+    }
+    if (Array.isArray(change.confirmed_landings)) {
+      receipts = receipts.filter((receipt) => !change.confirmed_landings.includes(receipt.id));
+    }
+    if (Array.isArray(change.confirmed_steers)) steerReceipts = steerReceipts.filter((receipt) => !change.confirmed_steers.includes(receipt.id));
+    if (change.view && receipts.length) {
+      const edits = [...change.view.edits];
+      for (const receipt of receipts) {
+        if (!edits.some((edit) => edit.op === "append" && edit.mid === receipt.mid && edit.part === receipt.part && edit.text === receipt.rendered)) edits.push({ op: "append", mid: receipt.mid, part: receipt.part, field: "output", text: receipt.rendered });
+      }
+      const version = JSON.stringify(edits) === JSON.stringify(prior.view.edits) ? prior.view.view_version : Math.max(2 ** 52, prior.view.view_version + 1);
+      change = { ...change, view: { view_version: version, edits } };
+    }
     const state = metadata(change, prior);
     const changed = state.lineage !== prior.lineage || state.cut?.mid !== prior.cut?.mid || state.cut?.summary_mid !== prior.cut?.summary_mid || state.cut?.first_mid !== prior.cut?.first_mid || state.cut?.digest !== prior.cut?.digest || state.view.view_version !== prior.view.view_version;
     if (changed || state.render_tags !== prior.render_tags) {
@@ -291,12 +388,32 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
   }
 
   return {
-    push, acknowledge,
+    push, acknowledge, activateLandings,
     replay,
     snapshot: () => snapshot(pending ?? current, pending?.frame.ordinals ?? ordinals, pending?.frame.tagRendered ?? tagRendered),
     get view() { return current.view; },
+    get lineage() { return current.lineage; },
+    get renderTags() { return current.render_tags; },
     get prefix() { return current.prefix ?? null; },
     get acked() { return current.acked ?? null; },
+    get staged() { return [...staged.map((landing) => landing.id), ...stagedSteers.map((steer) => steer.id)]; },
+    get desiredLandings() { return desired; },
+    get stagedSteers() { return stagedSteers; },
+    get steerReceipts() { return steerReceipts; },
+    get nativeWithdrawals() { return nativeWithdrawals; },
+    get controlVersion() { return (pending ?? current).view.view_version; },
+    get receipts() { return receipts; },
+    get landingState() { return { lineage: current.lineage, landing_receipts: receipts, steer_receipts: steerReceipts }; },
+    get withdrawn() { return withdrawn; },
+    get passed() { return [...passed]; },
+    refresh(messages) {
+      const source = [...raw, ...lastTail];
+      const batch = this.step(source);
+      let at = 0;
+      for (const message of source) messages[at++] = message;
+      messages.length = at;
+      return batch;
+    },
     remove(mid) {
       const position = positions.get(mid);
       if (position !== undefined && position <= current.end) {
@@ -309,7 +426,7 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
       prepared = prepare(messages);
       await hook(latestModel);
     },
-    step(messages) {
+    step(messages, beforeSend = null) {
       if (deleted || !Array.isArray(messages)) throw invalid();
       let phase = prepared?.messages === messages ? prepared : prepare(messages);
       prepared = null;
@@ -322,6 +439,15 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
         rememberAll = true;
         reason ??= phase.reason;
       }
+      if (beforeSend) {
+        const map = ordinals;
+        const users = [];
+        const candidates = phase.rebuild ? messages : [...phase.suffix, ...messages.slice(phase.split)];
+        for (const message of candidates) {
+          if (message?.info?.role === "user" && !hiddenMarker(message, current) && !current.compiled.removedMessages.has(midOf(message)) && !message.parts?.some((part) => part.type === "compaction")) users.push(midOf(message));
+        }
+        beforeSend({ users, input: messages, ordinalOf: (mid) => map.get(mid), hidden: (mid) => current.compiled.removedMessages.has(mid) });
+      }
       let added = [];
       if (phase.rebuild) {
         current = build(current);
@@ -330,15 +456,44 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
       if (reason) resync({ lineage: current.lineage, cut: current.cut, reason, messages: raw });
       const { suffix, split } = phase;
       const visible = suffix.filter((message) => !hiddenMarker(message, current));
-      const tagged = tag(render(visible, suffixView(visible), ordinals), current.highest);
+      const tagged = appendLandings(tag(render(visible, suffixView(visible), ordinals), current.highest));
+      const applied = [];
+      // A staged send can use only a fresh result-bearing request. The suffix is
+      // the new input, so a result sent before staging cannot receive a late edit.
+      const carrier = tagged.output.findLast((message) => message.info?.role === "assistant" && message.parts.some((part) => part.type === "tool" && part.state?.status === "completed" && typeof part.state.output === "string"));
+      if (carrier && staged.length) {
+        const part = carrier.parts.findLastIndex((part) => part.type === "tool" && part.state?.status === "completed" && typeof part.state.output === "string");
+        const edits = [...current.view.edits];
+        for (const landing of staged) {
+          const number = ++tagged.highest;
+          const receipt = { id: landing.id, slot: landing.slot, mid: carrier.info.id, part,
+            call_key: carrier.parts[part].id ?? carrier.parts[part].callID,
+            ...(current.render_tags ? { tag: number } : {}), rendered: `\n\n${current.render_tags ? `§${number}§ ` : ""}${landing.text}` };
+          receipt.rendered_sha256 = createHash("sha256").update(receipt.rendered).digest("hex");
+          carrier.parts[part] = { ...carrier.parts[part], state: { ...carrier.parts[part].state, output: carrier.parts[part].state.output + receipt.rendered } };
+          edits.push({ op: "append", mid: receipt.mid, part, field: "output", text: receipt.rendered });
+          applied.push(receipt);
+          receipts.push(receipt);
+        }
+        staged = [];
+        current.view = { view_version: Math.max(2 ** 52, current.view.view_version + 1), edits };
+        const prepared = metadata({ view: current.view }, current);
+        current.compiled = prepared.compiled;
+        current.landed = prepared.landed;
+      } else if (!carrier) {
+        for (const landing of staged) if (landing.fallback) passed.add(landing.id);
+        staged = staged.filter((landing) => !passed.has(landing.id));
+      }
       for (const message of tagged.output) current.prefix.push(message);
+      current.chars += tagged.output.reduce((sum, message) => sum + messageChars(message), 0);
       current.highest = tagged.highest;
       for (const entry of remember(suffix, tagged.tags)) added.push(entry);
       sentry(current);
       const unfinished = messages.slice(split);
+      lastTail = unfinished;
       for (const message of unfinished) freeze(message);
       const visibleTail = unfinished.filter((message) => !hiddenMarker(message, current));
-      const tail = tag(render(visibleTail, suffixView(), ordinals), current.highest);
+      const tail = appendLandings(tag(render(visibleTail, suffixView(), ordinals), current.highest));
       // Retain the newest raw pointers before the host array is overwritten. This
       // updates only message references; it does not copy message contents.
       for (let index = 0; index < raw.length; index++) raw[index] = messages[index];
@@ -349,10 +504,16 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
       for (const message of tail.output) messages[index++] = message;
       messages.length = index;
       const through = midOf(raw.at(-1)) ?? null;
-      const confirmation = { included_through_mid: through };
-      steps.push(confirmation);
+      const carried = stagedSteers.filter((steer) => !steerReceipts.some((receipt) => receipt.id === steer.id) && positions.has(steer.mid) && positions.get(steer.mid) <= current.end && !current.compiled.removedMessages.has(steer.mid));
+      for (const steer of carried) steerReceipts.push({ id: steer.id, slot: steer.slot, mid: steer.mid });
+      stagedSteers = stagedSteers.filter((steer) => !carried.some((receipt) => receipt.id === steer.id));
+      const confirmation = { included_through_mid: through, landings: receipts, staged: this.staged,
+        passed: this.passed,
+        steers: steerReceipts.map((steer) => steer.id) };
+      steps = [confirmation];
       return { lineage: current.lineage, base: current.acked ? { mid: current.acked.mid, ordinal: current.acked.ordinal } : null,
-        messages: added, steps: [confirmation], replay };
+        messages: added, steps: [confirmation], replay, landing_changed: applied.length > 0 || carried.length > 0,
+        estimate: Math.ceil((current.chars + tail.output.reduce((sum, message) => sum + messageChars(message), 0)) / 4) };
     },
   };
 }

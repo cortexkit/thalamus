@@ -37,6 +37,25 @@ pub struct Assigned {
     pub mid: String,
     pub ordinal: u64,
 }
+#[derive(Debug, Default, Serialize)]
+pub struct BatchAck {
+    pub assigned: Vec<Assigned>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub acknowledged_proofs: Vec<ProofAck>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub acknowledged_withdrawals: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
+}
+#[derive(Debug, Serialize)]
+pub struct ProofAck {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entry: Option<Assigned>,
+}
+impl From<Vec<Assigned>> for BatchAck {
+    fn from(assigned: Vec<Assigned>) -> Self { Self { assigned, ..Self::default() } }
+}
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Tag {
     pub part_id: String,
@@ -51,9 +70,31 @@ pub struct Message {
     pub tags: Vec<Tag>,
     pub message: Value,
 }
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Default, Deserialize, Serialize)]
 pub struct Step {
     pub included_through_mid: Option<String>,
+    #[serde(default)]
+    pub staged: Vec<String>,
+    #[serde(default)]
+    pub landings: Vec<AppliedLanding>,
+    #[serde(default)]
+    pub steers: Vec<String>,
+    #[serde(default)]
+    pub withdrawn: Vec<String>,
+    #[serde(default)]
+    pub live: Option<Value>,
+    #[serde(default)]
+    pub passed: Vec<String>,
+}
+#[derive(Debug, Deserialize, Serialize)]
+pub struct AppliedLanding {
+    pub id: String,
+    pub slot: String,
+    pub mid: String,
+    pub part: u32,
+    pub call_key: String,
+    pub rendered_sha256: String,
+    pub tag: Option<u64>,
 }
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Refusal {
@@ -99,12 +140,13 @@ pub struct WatchState {
 /// at the latest head. A lineage mismatch is refused as `reopen`.
 #[async_trait]
 pub trait WindowIngest: Send + Sync {
+    async fn hold(&self, _session: &str, _estimate: u64) -> Result<Value, &'static str> { Err("hold_unsupported") }
     /// Return the current lineage and first ordinal, the cut (window-start
     /// marker), acknowledged cursor, view (ordinal-keyed edits), run limits,
     /// ceiling (context-size hold policy), cache_ttl and step_budget_ms. The
     /// required render_tags value comes from the session's committed record.
     async fn open(&self, session: &str) -> Result<OpenState, &'static str>;
-    async fn batch(&self, session: &str, batch: Batch) -> Result<Vec<Assigned>, &'static str>;
+    async fn batch(&self, session: &str, batch: Batch) -> Result<BatchAck, &'static str>;
     /// Durably end the active run with this reason and block later steps while mid
     /// survives. Only a revert removing mid may clear the refusal. Return only
     /// after the commit; transport must not acknowledge a merely queued refusal.
@@ -357,8 +399,10 @@ impl Transport {
                 })
                 .await
                 .map_err(|_| "shim_unavailable")??;
-                let assigned = ingest.batch(session, batch).await?;
-                Ok(json!({"accepted":true,"assigned":assigned}))
+                let ack = ingest.batch(session, batch).await?;
+                let mut reply=serde_json::to_value(ack).map_err(|_| "shim_unavailable")?;
+                reply["accepted"]=json!(true);
+                Ok(reply)
             }
             CHUNK => {
                 let mid = value["mid"]
@@ -415,6 +459,7 @@ impl Transport {
                     _ => Ok(json!({"nothing":true})),
                 }
             }
+            "/bridge/v4/shim/hold" => ingest.hold(session, value["estimate"].as_u64().ok_or("invalid_estimate")?).await,
             _ => Err("unknown_route"),
         }
     }
@@ -588,7 +633,7 @@ mod tests {
                     "view":null,"limits":{},"ceiling":null,"cache_ttl":null,"step_budget_ms":300000})).unwrap(),
             })
         }
-        async fn batch(&self, _: &str, batch: Batch) -> Result<Vec<Assigned>, &'static str> {
+        async fn batch(&self, _: &str, batch: Batch) -> Result<BatchAck, &'static str> {
             if self
                 .refused
                 .lock()
@@ -623,7 +668,7 @@ mod tests {
             self.committed.store(true, Ordering::SeqCst);
             self.seq.fetch_add(1, Ordering::SeqCst);
             self.changed.notify_one();
-            Ok(assigned)
+            Ok(assigned.into())
         }
         async fn refuse_message(
             &self,

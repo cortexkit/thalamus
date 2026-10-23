@@ -69,7 +69,7 @@ impl Runner {
             saved
         } else {
             let status = self.read_status(&handle).await?;
-            let history = self.read_history(&handle).await?;
+        let history = self.read_recent(&handle).await?;
             let mut baseline: Vec<String> = history
                 .iter()
                 .filter(|row| row["info"]["role"] == "assistant")
@@ -79,6 +79,7 @@ impl Runner {
                 baseline.pop();
             }
             Checkpoint {
+                reserved_deliveries: Default::default(),
                 handle: handle.clone(),
                 sequence: self
                     .inner

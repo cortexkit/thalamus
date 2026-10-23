@@ -444,18 +444,9 @@ async fn ordered_steer_host_row_while_a_tool_is_held_is_not_a_model_step_receipt
             .into_iter()
             .filter(|mid| mid != &message_id)
             .collect();
-    let step = crate::runner::compaction::Steps(Arc::downgrade(&h.f.runner));
-    assert!(
-        crate::bridge::shim::StepHook::step(&step, &session_ref, &without_steer)
-            .await
-            .is_ok()
-    );
+    h.f.confirm_input(&without_steer).await;
     assert_eq!(status(&h.f, "native-steer").await["state"], "pending");
-    assert!(
-        crate::bridge::shim::StepHook::step(&step, &session_ref, &h.f.step_message_ids())
-            .await
-            .is_ok()
-    );
+    h.f.confirm_input(&h.f.step_message_ids()).await;
     let delivered = status(&h.f, "native-steer").await;
     assert_eq!(
         delivered["delivered"],

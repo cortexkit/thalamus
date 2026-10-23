@@ -16,6 +16,19 @@ pub(crate) struct OrderedSend {
     /// exact bytes appended to it, replayed on every later request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_result: Option<super::tool_result::Landing>,
+    /// The shim has installed this pending send, but no model input has carried it.
+    #[serde(default)]
+    pub staged: bool,
+    #[serde(default)]
+    pub withdraw_requested: bool,
+    #[serde(default)]
+    pub tool_result_passed: bool,
+    #[serde(default)]
+    pub offered: bool,
+    #[serde(default,skip_serializing_if = "Option::is_none")]
+    pub proof_error: Option<Value>,
+    #[serde(default)]
+    pub proof_id: String,
 }
 
 pub(super) fn declared_modes(
@@ -141,6 +154,12 @@ pub(super) fn prepare(
             expires_at_ms,
             landed_as: None,
             tool_result: None,
+            staged: false,
+            withdraw_requested: false,
+            tool_result_passed: false,
+            offered: false,
+            proof_error: None,
+            proof_id: String::new(),
         })
     } else {
         None

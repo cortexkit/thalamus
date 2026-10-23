@@ -1,0 +1,194 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+if [[ $# -lt 2 || $# -gt 3 || $(uname -s) != Linux ]]; then
+    echo "Usage (Linux only): $0 SUBCONSCIOUS_REPOSITORY OPENCODE_BINARY [DAEMON_PIN]" >&2
+    exit 2
+fi
+root="$(cd "$(dirname "$0")/../.." && pwd)"
+cd "$root"
+repository="$(cd "$1" && pwd)"
+THALAMUS_OPENCODE_BIN="$(realpath "$2")"
+export THALAMUS_OPENCODE_BIN
+pin="$(python3 - "$root/Cargo.toml" <<'PY'
+import sys, tomllib
+with open(sys.argv[1], 'rb') as f:
+    print(tomllib.load(f)['workspace']['metadata']['subc-test-daemon']['rev'])
+PY
+)"
+if [[ ${3:-$pin} != "$pin" ]]; then
+    echo "Requested daemon pin $3 disagrees with Cargo.toml: $pin" >&2
+    exit 2
+fi
+[[ $(git -C "$repository" rev-parse "$pin^{commit}") == "$pin" ]]
+[[ $("$THALAMUS_OPENCODE_BIN" --version) == 1.18.35 ]]
+export RUSTC_WRAPPER='' CARGO_BUILD_RUSTC_WRAPPER=''
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target/linux-kit}"
+mkdir -p "$CARGO_TARGET_DIR"
+CARGO_TARGET_DIR="$(cd "$CARGO_TARGET_DIR" && pwd)"
+jobs=${LINUX_KIT_JOBS:-16}
+evidence="${LINUX_KIT_EVIDENCE:-$root/.cortexkit/internal-docs/investigations/linux-kit-$(date -u +%Y%m%dT%H%M%SZ)-$$}"
+mkdir -p "$evidence"
+evidence="$(cd "$evidence" && pwd)"
+export CONFORMANCE_REPORT="$evidence/kit-report.txt"
+work="$(mktemp -d "${TMPDIR:?}/linux-kit.XXXXXX")"
+monitor_pid=''
+cleanup() {
+    if [[ -n $monitor_pid ]]; then
+        kill "$monitor_pid" 2>/dev/null || true
+        wait "$monitor_pid" 2>/dev/null || true
+    fi
+    rm -rf "$work"
+}
+trap cleanup EXIT
+export THALAMUS_CONFORMANCE_SCRATCH="$work/scratch"
+export THALAMUS_CONFORMANCE_PROGRESS=1
+sub="$work/sub"
+mkdir -p "$sub"
+git -C "$repository" archive "$pin" | tar -x -C "$sub"
+# The adapter checks Git HEAD as well as source contents. A private Git directory
+# borrows read-only objects without changing the attached repository's HEAD.
+git -C "$sub" init --quiet
+git -C "$repository" rev-parse --path-format=absolute --git-path objects > "$sub/.git/objects/info/alternates"
+git -C "$sub" update-ref --no-deref HEAD "$pin"
+export THALAMUS_SUBCONSCIOUS_ROOT="$sub"
+{
+    printf 'Runner revision: '; git rev-parse HEAD
+    printf 'Daemon revision: '; git -C "$sub" rev-parse HEAD
+    printf 'OpenCode: '; "$THALAMUS_OPENCODE_BIN" --version
+    sha256sum "$THALAMUS_OPENCODE_BIN"
+    rustc --version
+    cargo --version
+    python3 --version
+    uname -sm
+} | tee "$evidence/versions.txt"
+echo "Evidence: $evidence"
+cargo build --locked --manifest-path "$sub/Cargo.toml" --bin ck-subc \
+    --target-dir "$CARGO_TARGET_DIR/daemon-$pin" -j "$jobs" \
+    --message-format=json-render-diagnostics > "$evidence/daemon-build.jsonl" \
+    2> >(tee "$evidence/daemon-build.log" >&2)
+CK_SUBC_BIN="$(python3 - "$evidence/daemon-build.jsonl" <<'PY'
+import json, sys
+with open(sys.argv[1]) as f:
+    print(next(m['executable'] for m in map(json.loads, f)
+               if m.get('reason') == 'compiler-artifact'
+               and m.get('target', {}).get('name') == 'ck-subc' and m.get('executable')))
+PY
+)"
+export CK_SUBC_BIN
+probe="$root/probes/harness-llm-runner-conformance"
+python3 - "$THALAMUS_CONFORMANCE_SCRATCH" "$work/before.json" <<'PY'
+import json, pathlib, sys
+pathlib.Path(sys.argv[2]).write_text(json.dumps([str(p) for p in pathlib.Path(sys.argv[1]).glob('run-*')]))
+PY
+{
+exec python3 -u - "$THALAMUS_CONFORMANCE_SCRATCH" "$evidence/inflight" "$work/monitor.stop" "$evidence/host-samples.jsonl" <<'PY'
+import datetime, json, pathlib, shutil, sys, time
+scratch, destination, stop, samples = map(pathlib.Path, sys.argv[1:])
+start = time.monotonic()
+last_dump = 0
+last_sample = -30
+while not stop.exists():
+    elapsed = int(time.monotonic() - start)
+    stamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    print(f'KIT_HEARTBEAT {stamp} elapsed={elapsed}s (published kit has no per-case observer)')
+    if elapsed - last_sample >= 30:
+        last_sample = elapsed
+        hosts = []
+        for proc in pathlib.Path('/proc').iterdir():
+            if not proc.name.isdigit():
+                continue
+            try:
+                argv = (proc / 'cmdline').read_bytes().split(b'\0')
+                if not argv or pathlib.Path(argv[0].decode()).name != 'opencode' or b'serve' not in argv:
+                    continue
+                env = (proc / 'environ').read_bytes().split(b'\0')
+                owned = any(str(scratch).encode() + b'/' in value for value in env)
+                hosts.append({'pid': int(proc.name), 'owned_by_run': owned})
+            except (FileNotFoundError, ProcessLookupError, PermissionError):
+                pass
+        sample = {'timestamp': stamp, 'elapsed_seconds': elapsed, 'live': len(hosts),
+                  'owned_by_run': sum(h['owned_by_run'] for h in hosts), 'hosts': hosts}
+        with samples.open('a') as f:
+            f.write(json.dumps(sample) + '\n')
+        print('KIT_HOST_SAMPLE ' + json.dumps(sample))
+    logs = []
+    for p in scratch.rglob('*'):
+        try:
+            if not p.is_file() or p.is_symlink():
+                continue
+            # These are live snapshots, not transactionally consistent databases.
+            if p.suffix not in ('.log', '.stderr', '.json'):
+                continue
+            if p.suffix == '.json' and p.stat().st_size > 5_000_000:
+                continue
+            target = destination / p.relative_to(scratch)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(p, target)
+            if p.suffix in ('.log', '.stderr'):
+                logs.append(p)
+        except (FileNotFoundError, PermissionError):
+            pass
+    if elapsed - last_dump >= 180:
+        last_dump = elapsed
+        try:
+            for p in sorted(logs, key=lambda p: p.stat().st_mtime)[-3:]:
+                print(f'KIT_LOG_TAIL {stamp} {p.relative_to(scratch)}')
+                print('\n'.join(p.read_bytes()[-12000:].decode(errors='replace').splitlines()[-30:]))
+        except FileNotFoundError:
+            pass
+    sys.stdout.flush()
+    time.sleep(15)
+PY
+} > >(tee "$evidence/heartbeat.log") 2>&1 &
+monitor_pid=$!
+set +e
+cargo test --locked --manifest-path "$probe/Cargo.toml" -j "$jobs" \
+    --test live real_runner_conformance -- --ignored --exact --nocapture \
+    2>&1 | tee "$evidence/kit.log"
+kit_status=${PIPESTATUS[0]}
+touch "$work/monitor.stop"
+wait "$monitor_pid"
+monitor_pid=''
+python3 - "$CONFORMANCE_REPORT" "$evidence/counts.json" "$evidence/host-samples.jsonl" <<'PY'
+import collections, json, pathlib, sys
+report = pathlib.Path(sys.argv[1])
+if not report.is_file():
+    sys.exit('Kit did not produce a report; see kit.log')
+counts = collections.Counter(line.split()[0] for line in report.read_text().splitlines() if line.strip())
+counts = {key: counts[key] for key in ('PASS', 'FAIL', 'SKIP', 'N/A')}
+pathlib.Path(sys.argv[2]).write_text(json.dumps(counts, indent=2) + '\n')
+print('Kit: ' + ', '.join(f'{n} {key}' for key, n in counts.items()))
+samples = [json.loads(line) for line in pathlib.Path(sys.argv[3]).read_text().splitlines()]
+peak = max((sample['owned_by_run'] for sample in samples), default=0)
+print(f'Host sampling: {len(samples)} samples, peak {peak} run-owned opencode serve processes')
+if peak == 0:
+    sys.exit('Host sampler matched no run-owned server; its counts cannot be trusted')
+if not sum(counts.values()) or counts['FAIL']:
+    sys.exit(1)
+PY
+counts_status=$?
+set -e
+# Only move scratch created by this invocation; never remove another run's data.
+python3 - "$THALAMUS_CONFORMANCE_SCRATCH" "$work/before.json" "$evidence" <<'PY'
+import json, pathlib, shutil, sys
+before = set(json.loads(pathlib.Path(sys.argv[2]).read_text()))
+for p in pathlib.Path(sys.argv[1]).glob('run-*'):
+    if str(p) not in before:
+        shutil.move(str(p), str(pathlib.Path(sys.argv[3]) / p.name))
+PY
+set +e
+# The scaling benchmark needs its own driver and is not a conformance test.
+cargo test --locked -p thalamus-harness-module --lib -j "$jobs" -- \
+    real_opencode real_private_host_delete_after_shutdown --ignored --nocapture \
+    --test-threads=1 --skip real_opencode1_scaling_step_cost \
+    2>&1 | tee "$evidence/real-opencode.log"
+real_status=${PIPESTATUS[0]}
+set -e
+printf 'Exit statuses: kit=%s counts=%s real-OpenCode=%s\n' \
+    "$kit_status" "$counts_status" "$real_status" | tee "$evidence/status.txt"
+echo "Evidence retained under $evidence (copy it out before an ephemeral job is removed)."
+if (( kit_status != 0 || counts_status != 0 || real_status != 0 )); then
+    exit 1
+fi

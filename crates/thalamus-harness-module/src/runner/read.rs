@@ -170,6 +170,9 @@ pub(super) struct Entry<'a> {
 #[derive(Clone, Debug, Deserialize)]
 pub(super) struct RunMeta {
     pub run_id: String,
+    /// Native input that owns the run's pushed step checkpoint.
+    #[serde(default)]
+    pub start_message: Option<String>,
     pub lineage: String,
     pub state: String,
     #[serde(default)]

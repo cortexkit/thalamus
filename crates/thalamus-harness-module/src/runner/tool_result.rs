@@ -26,6 +26,8 @@
 use super::*;
 use crate::bridge::shim::{Edit, Field, InsertPosition};
 use crate::compaction::opencode::DELIVERED_SEND;
+use std::collections::BTreeSet;
+use sha2::Digest;
 use cortexkit_role_llm_runner::{
     delivery_order::{Boundary, EntryDelivery, Mode},
     send::delivered_as,
@@ -36,6 +38,14 @@ pub(super) const SEPARATOR: &str = "\n\n";
 /// Views carrying tool-result appends get versions from this bit up, so no such view
 /// shares a version with a view of the compaction engine's (which count up from 0).
 const APPEND_VERSION_BIT: u64 = 1 << 52;
+
+pub(super) fn proof_id(send: &SendRecord) -> Option<&str> { send.ordered.as_ref().map(|order|order.proof_id.as_str()).filter(|id|!id.is_empty()) }
+fn has_proof(send: &SendRecord, id: &str) -> bool {proof_id(send)==Some(id)}
+pub(super) fn slot(send: &SendRecord) -> Option<String> {
+    let order=send.ordered.as_ref()?;
+    let key=json!([order.sender,order.dedupe_key.as_deref().unwrap_or(&send.send_id)]).to_string();
+    Some(format!("slot_{:x}",sha2::Sha256::digest(key.as_bytes())))
+}
 
 /// How a send went out with a tool result, decided once at the step that sent it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -177,7 +187,7 @@ pub(super) fn entries_after<'a>(
 }
 
 /// The `append` edits that replay every delivered send of the lineage.
-fn appends(sends: &[SendRecord], lineage: &str, tx: &store::Tx<'_>) -> rusqlite::Result<Vec<Edit>> {
+pub(super) fn appends(sends: &[SendRecord], lineage: &str, tx: &store::Tx<'_>) -> rusqlite::Result<Vec<Edit>> {
     landings(sends, lineage)
         .into_iter()
         .map(|(_, landing)| {
@@ -273,6 +283,148 @@ pub(super) fn version(edits: &[Edit]) -> u64 {
 }
 
 impl Runner {
+    /// Commit the shim's staging acknowledgements and the exact edits it rendered.
+    /// A planned append is not a receipt: only persisted model-input evidence is.
+    pub(super) fn window_step_evidence(&self, tx: &mut store::Tx<'_>, session: &SessionRecord, steps: &[crate::bridge::shim_v4::Step], native_steers: &BTreeMap<String, String>, now: u64) -> rusqlite::Result<bool> {
+        let mut sends: Vec<SendRecord> = tx.live_sends()?;
+        let mut known: BTreeSet<_> = sends.iter().filter_map(|send|proof_id(send).map(str::to_owned)).collect();
+        for id in steps.iter().flat_map(|step| step.staged.iter().chain(&step.steers).chain(&step.withdrawn).chain(&step.passed).chain(step.landings.iter().map(|landing| &landing.id))) {
+            if known.insert(id.clone()) { if let Some(send)=tx.send_by_proof(id)? {sends.push(send);} }
+        }
+        let mut changed = BTreeSet::new();
+        let mut landed = false;
+        let mut masks = Vec::new();
+        let rode: BTreeSet<String> = steps.iter().flat_map(|step| step.steers.iter().chain(step.landings.iter().map(|landing| &landing.id))).cloned().collect();
+        for step in steps {
+            for id in &step.passed {
+                if let Some((index, send)) = sends.iter_mut().enumerate().find(|(_, send)| has_proof(send,id) && send.state == SendState::Accepted && send.delivery.is_empty()) {
+                    if let Some(order) = send.ordered.as_mut() { order.tool_result_passed = true; order.staged = false; }
+                    changed.insert(index);
+                }
+            }
+            for applied in &step.landings {
+                let Some(index) = sends.iter().position(|s| has_proof(s,&applied.id) && s.lineage == session.lineage) else { continue };
+                let send_id=sends[index].send_id.clone();
+                if sends[index].ordered.as_ref().is_some_and(|o| o.tool_result.is_some()) { continue; }
+                let Some(text) = sends[index].prompt.clone() else { continue };
+                let prefix = match applied.tag { Some(n) if n > 0 && n < (1 << 53) => format!("§{n}§ "), Some(_) => return Err(rusqlite::Error::InvalidQuery), None => String::new() };
+                if slot(&sends[index]).as_deref() != Some(applied.slot.as_str()) { return Err(rusqlite::Error::InvalidQuery); }
+                let rendered=format!("{SEPARATOR}{prefix}{text}");
+                let expected=format!("{:x}",sha2::Sha256::digest(rendered.as_bytes()));
+                if applied.rendered_sha256 != expected {
+                    let send=&mut sends[index];
+                    send.delivered=Some(Delivered::new(delivered_as::UNKNOWN));
+                    if let Some(order)=send.ordered.as_mut() {order.proof_error=Some(json!({"reason":"landing_digest_mismatch","expected":expected,"actual":applied.rendered_sha256}));}
+                    changed.insert(index);
+                    let (_,mut state)=tx.transport()?;
+                    state["refusal"]=json!({"reason":"landing_digest_mismatch","id":applied.id});
+                    tx.put_transport(&state)?;
+                    tx.event(json!({"event":"delivered","send_id":send_id,"proof_id":applied.id,"as":"unknown","reason":"landing_digest_mismatch","expected_digest":expected,"actual_digest":applied.rendered_sha256}));
+                    tracing::warn!(target:"runner",reason="landing_digest_mismatch",send_id=%applied.id,expected_digest=%expected,actual_digest=%applied.rendered_sha256,"landing proof differs from durable rendered bytes");
+                    continue;
+                }
+                let carrier = tx.entry_by_mid(&session.lineage, &applied.mid)?.ok_or(rusqlite::Error::InvalidQuery)?;
+                let value: Value = serde_json::from_str(&carrier.raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
+                let part = &value["parts"][applied.part as usize];
+                if part["type"] != "tool" || part["id"].as_str().or_else(|| part["callID"].as_str()) != Some(applied.call_key.as_str()) { return Err(rusqlite::Error::InvalidQuery); }
+                let entry_mid = entry_mid(&send_id);
+                let native = session.host.as_ref().map(|h| h.native_id.0.as_str()).unwrap_or("");
+                let entry = entry(&send_id, native, &entry_mid, &applied.call_key, &text, now);
+                let owner = carrier.run_id.clone().unwrap_or_else(|| sends[index].run_id.clone());
+                let delivered_as = serde_json::to_string(&EntryDelivery::new(Mode::ToolResult).with_call_key(&applied.call_key)).expect("delivery JSON");
+                let ordinal = tx.append_transcript(session, &[store::transcript::NewEntry { raw: &entry, written_at: now, run_id: Some(&owner), delivered_as: Some(&delivered_as), tag_rendered: false }])?;
+                tx.event(json!({"event":"message","ordinal":ordinal,"mid":entry_mid,"role":"user"}));
+                if tx.run_state::<RunRecord>(&owner)?.is_some() { tx.join_run(&owner,&send_id)?; }
+                tx.bind_mid_owner(&entry_mid,&owner,Some(&delivered_as))?;
+                let (_,mut state)=tx.transport()?;
+                state["last_user_mid"]=json!(entry_mid);
+                state["last_user_run"]=json!(owner);
+                tx.put_transport(&state)?;
+                for (other, send) in sends.iter_mut().enumerate() {
+                    if other != index && slot(send).as_deref() == Some(applied.slot.as_str()) && send.delivered.as_ref().is_none_or(|d| d.r#as == "pending") {
+                        send.state = SendState::Superseded;
+                        if let Some(mid) = native_steers.get(&send.send_id) { masks.push(mid.clone()); }
+                        changed.insert(other);
+                    }
+                }
+                let send = &mut sends[index];
+                send.state = SendState::Accepted;
+                send.run_id = owner;
+                send.delivery = "tool_result".into();
+                send.prompt = None;
+                send.delivered = Some(Delivered::new(delivered_as::STEP).with_ref(&applied.call_key));
+                if send.ordered.as_ref().is_some_and(|order|!order.staged) {tx.event(json!({"event":"send_staged","send_id":send_id,"proof_id":applied.id}));}
+                if let Some(order) = send.ordered.as_mut() {
+                    order.staged = true;
+                    order.withdraw_requested = false;
+                    order.tool_result = Some(Landing { mid: applied.mid.clone(), part: applied.part, call_key: applied.call_key.clone(), rendered, entry_mid, entry, at: now });
+                    order.landed_as = Some(Mode::ToolResult);
+                }
+                changed.insert(index);
+                landed = true;
+                tx.event(json!({"event":"delivered","send_id":send_id,"proof_id":applied.id,"as":"step","ref":applied.call_key}));
+            }
+            for id in &step.staged {
+                let Some(index) = sends.iter().position(|s| has_proof(s,id) && s.state == SendState::Accepted) else { continue };
+                if sends[index].ordered.as_ref().is_some_and(|o| o.staged || o.withdraw_requested) { continue; }
+                let key = slot(&sends[index]);
+                if sends.iter().any(|send| !has_proof(send,id) && proof_id(send).is_some_and(|id|rode.contains(id)) && key.is_some() && slot(send) == key) {
+                    sends[index].state = SendState::Superseded;
+                    changed.insert(index);
+                    continue;
+                }
+                if let Some(order) = sends[index].ordered.as_mut() { order.staged = true; }
+                changed.insert(index);
+                for (other, send) in sends.iter_mut().enumerate() {
+                    if other != index && send.state == SendState::Accepted && key.is_some() && slot(send) == key && send.delivered.as_ref().is_none_or(|d| d.r#as == "pending") {
+                        send.state = SendState::Superseded;
+                        if let Some(mid) = native_steers.get(&send.send_id) { masks.push(mid.clone()); }
+                        changed.insert(other);
+                    }
+                }
+                tx.event(json!({"event":"send_staged","send_id":sends[index].send_id,"proof_id":id}));
+            }
+            for id in &step.withdrawn {
+                if rode.contains(id) { continue; }
+                if let Some((index, send)) = sends.iter_mut().enumerate().find(|(_, s)| has_proof(s,id) && s.state == SendState::Accepted && s.ordered.as_ref().is_some_and(|o| o.withdraw_requested) && !s.delivered.as_ref().is_some_and(|d| d.is_delivered())) {
+                    send.state = SendState::Retracted;
+                    if let Some(mid) = native_steers.get(&send.send_id) { masks.push(mid.clone()); }
+                    changed.insert(index);
+                    tx.event(json!({"event":"retracted","submission_id":send.send_id,"proof_id":id}));
+                }
+            }
+            for id in &step.steers {
+                let Some(index) = sends.iter().position(|s| has_proof(s,id) && s.delivery == "steer" && s.state == SendState::Accepted && s.delivered.as_ref().is_none_or(|d| d.r#as == "pending")) else { continue };
+                let Some(mid) = native_steers.get(&sends[index].send_id) else { continue };
+                let Some(assignment) = tx.message_assignment(mid)? else { continue };
+                if let Some(through) = step.included_through_mid.as_deref().map(|mid| tx.message_assignment(mid)).transpose()?.flatten() {
+                    if assignment.ordinal > through.ordinal { continue; }
+                }
+                let key = slot(&sends[index]);
+                for (other, send) in sends.iter_mut().enumerate() {
+                    if other != index && key.is_some() && slot(send) == key && send.state == SendState::Accepted && send.delivered.as_ref().is_none_or(|d| d.r#as == "pending") {
+                        send.state = SendState::Superseded;
+                        if let Some(mid) = native_steers.get(&send.send_id) { masks.push(mid.clone()); }
+                        changed.insert(other);
+                    }
+                }
+                let send = &mut sends[index];
+                send.delivered = Some(Delivered::new(delivered_as::STEP).with_ref(mid));
+                if let Some(order) = send.ordered.as_mut() { landed |= order.withdraw_requested; order.withdraw_requested = false; }
+                changed.insert(index);
+                tx.event(json!({"event":"delivered","send_id":send.send_id,"proof_id":id,"as":"step"}));
+            }
+        }
+        if !masks.is_empty() {
+            masks.sort(); masks.dedup();
+            let edits: Vec<_> = masks.into_iter().map(|mid| store::transcript::CrashEdit { mid, part_key:"*".into(), content_digest:None, native_position:None }).collect();
+            tx.put_crash_edits(&session.lineage, &edits)?;
+            landed = true;
+        }
+        for index in changed { tx.put_send(&sends[index].send_id, &sends[index])?; }
+        Ok(landed)
+    }
+
     /// The model-step boundary for tool results. Lands every held send this step's
     /// fresh tool result can carry, durably, then adds the appends of every send the
     /// lineage delivered that way to the engine's view. An `Err` refuses the step: a

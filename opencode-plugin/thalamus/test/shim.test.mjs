@@ -37,6 +37,9 @@ async function shimModule(t, { maxBody = 1_048_576, other } = {}) {
   const limits = new Map();
   const prefixes = new Map();
   const batchWaiters = [];
+  const watchers = [];
+  const watchWaiters = [];
+  let watchSeq = 0;
   let fault = null;
   const stateOf = (id) => {
     if (!sessions.has(id)) sessions.set(id, { messages: [], cursor: { last_mid: null, last_digest: null } });
@@ -47,7 +50,11 @@ async function shimModule(t, { maxBody = 1_048_576, other } = {}) {
     if (other && !request.url.startsWith("/bridge/v3/") && !request.url.startsWith("/bridge/v4/")) return other(request, response, body);
     if (fault) return fault(request, response, body);
     if (request.url.startsWith("/bridge/v4/")) {
-      if (request.url.includes("/watch?")) return;
+      if (request.url.includes("/watch?")) {
+        watchers.push({ response, request: Object.fromEntries(new URL(request.url, "http://test").searchParams) });
+        for (const wake of watchWaiters.splice(0)) wake();
+        return;
+      }
       const reply = { protocol_version: 4, request_id: body.request_id };
       const state = stateOf(body.session_id);
       if (request.url.endsWith("/open")) {
@@ -98,6 +105,13 @@ async function shimModule(t, { maxBody = 1_048_576, other } = {}) {
     ...service, requests, sessions, views, limits,
     settings: { origin: service.url, token: "private-test-token" },
     steps: () => requests.filter((r) => r.path === STEP),
+    async pushLimits(value) {
+      while (!watchers.length) await new Promise((resolve) => watchWaiters.push(resolve));
+      const watcher = watchers.shift();
+      limits.set(SESSION, value);
+      json(watcher.response, { protocol_version: 4, request_id: watcher.request.request_id, seq: ++watchSeq, limits: value });
+      while (!watchers.length) await new Promise((resolve) => watchWaiters.push(resolve));
+    },
     handshakes: () => requests.filter((r) => r.path === HANDSHAKE),
     async batches(count) {
       while (requests.filter((r) => r.path === "/bridge/v4/shim/batch").length < count) {
@@ -868,14 +882,14 @@ test("runner final step refuses its tool calls with the never-executed result", 
   await b.hooks["experimental.chat.messages.transform"]({}, { messages: history(["m1"]) });
   await call();
   assert.equal(gates(), 1, "a step without limits did not reach the module's tool gate");
-  module.limits.set(SESSION, { final_step: true });
+  await module.pushLimits({ final_step: true });
   await b.hooks["experimental.chat.messages.transform"]({}, { messages: history(["m1", "m2"]) });
   // OpenCode calls tool.execute.before inside the tool's execute, before it runs: the
   // refusal there is the call's never-executed result, and no gate request is made.
   await assert.rejects(call(), { message: `${NOT_EXECUTED}: max_steps`, code: NOT_EXECUTED });
   assert.equal(gates(), 1, "a blocked call still asked the module's tool gate");
   // A later step without the flag lets tools run again.
-  module.limits.delete(SESSION);
+  await module.pushLimits({});
   await b.hooks["experimental.chat.messages.transform"]({}, { messages: history(["m1", "m2", "m3"]) });
   await call();
   assert.equal(gates(), 2);
@@ -1435,11 +1449,29 @@ test("crash edits remove messages and parts in cached prefixes, suffixes and rep
     assert.equal(messages[1].parts[0].text, "§2§ sealed");
   }
   window.push({view: { view_version: 10, edits: [
-    { op: "replace", from: 0, to: 2, messages: windowHistory(["m0", "m1"]) }, ...edits,
+    // Hidden messages never enter a batch, so the first retained message owns
+    // ordinal zero. Replace that entry without consuming the next retained one.
+    { op: "replace", from: 0, to: 1, messages: windowHistory(["m0", "m1"]) }, ...edits,
   ] }});
   const messages = windowHistory(["m0", "m1", "m2", "m3"]);
   window.step(messages);
   assert.deepEqual(messages.map((m) => [m.info.id, m.parts.map((p) => p.id)]), [
     ["m1", ["m1-text"]], ["m3", ["recovered", "m3-reason"]],
   ]);
+});
+
+
+test("v4 initial open accepts absent or null caps and a false final-step default", async (t) => {
+  for (const limits of [{ final_step: false }, { max_output_tokens: null, final_step: false }]) {
+    const queued = [];
+    const shim = createShim({ connect: () => ({
+      open: async () => ({ ...windowInitial(), render_tags: false, limits }),
+      enqueue: (batch) => queued.push(batch), resync() {}, close() {},
+      ride: async () => ({ nothing: true }),
+    }) });
+    t.after(() => shim.forget(SESSION));
+    await shim.step({}, SESSION, history(["m1"]));
+    assert.equal(queued.length, 1, "the first model input was refused");
+    assert.equal(shim.toolRefusal(SESSION), null);
+  }
 });

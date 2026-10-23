@@ -328,6 +328,7 @@ pub struct FakeHost {
     pub fail_next_rows: Mutex<Option<ReadError>>,
     pub refuse_delete: Mutex<bool>,
     pub history_reads: std::sync::atomic::AtomicUsize,
+    pub point_reads: std::sync::atomic::AtomicUsize,
     pub next: Mutex<u64>,
     pub defer_next_landing: Mutex<bool>,
     pub defer_next_user_write: Mutex<bool>,
@@ -368,6 +369,7 @@ impl FakeHost {
             fail_next_rows: Mutex::default(),
             refuse_delete: Mutex::new(false),
             history_reads: std::sync::atomic::AtomicUsize::new(0),
+            point_reads: std::sync::atomic::AtomicUsize::new(0),
             next: Mutex::new(0),
             defer_next_landing: Mutex::new(false),
             defer_next_user_write: Mutex::new(false),
@@ -590,16 +592,13 @@ impl Host for FakeHost {
         if request.class == DeliveryClass::Queue && s.busy {
             return Ok(receipt);
         }
-        let message = MessageId(format!("msg_{n:04}"));
+        let metadata = receipt.host_metadata.clone().unwrap_or_else(|| HostDeliveryMetadata { encoding: "fake".into(), message_id: MessageId(format!("msg_{n:04}")), part_id: format!("prt_{n}") });
+        let message = metadata.message_id.clone();
         let mut ledger = self.ledger.lock().unwrap();
         ledger
             .bind_host_metadata(
                 &id,
-                HostDeliveryMetadata {
-                    encoding: "fake".into(),
-                    message_id: message.clone(),
-                    part_id: format!("prt_{n}"),
-                },
+                metadata.clone(),
             )
             .unwrap();
         ledger
@@ -620,7 +619,7 @@ impl Host for FakeHost {
         } else {
             ledger.transition(&id, outcome, now).unwrap()
         };
-        let mut row = json!({"info": {"id": message.0, "sessionID": s.native, "role": "user", "time": {"created": n}}, "parts": [{"id": format!("prt_{n}"), "messageID":message.0, "sessionID":s.native, "type": "text", "text": request.text}]});
+        let mut row = json!({"info": {"id": message.0, "sessionID": s.native, "role": "user", "time": {"created": n}}, "parts": [{"id": metadata.part_id, "messageID":message.0, "sessionID":s.native, "type": "text", "text": request.text}]});
         if let Some(model) = &s.model {
             row["info"]["agent"] = json!("build");
             row["info"]["model"] = json!({"providerID": model.provider, "modelID": model.id});
@@ -643,6 +642,15 @@ impl Host for FakeHost {
         Ok(landed)
     }
 
+    async fn prepare_ids(&self, key: &str, request: DeliveryRequest) -> Result<Receipt, DeliverError> {
+        if self.keys.lock().unwrap().get(key) != Some(&request.session.0) { return Err(DeliverError::NotAdmitted); }
+        let n = self.tick();
+        let mut ledger = self.ledger.lock().unwrap();
+        let receipt = ledger.accept(request, Timestamp(n)).map_err(|_| DeliverError::TransportUnavailable)?.receipt;
+        if receipt.host_metadata.is_some() || receipt.state != ReceiptState::Accepted { return Ok(receipt); }
+        ledger.bind_host_metadata(&receipt.request.delivery_id, HostDeliveryMetadata { encoding:"fake".into(), message_id: MessageId(format!("msg_{n:04}")), part_id:format!("prt_{n}") }).map_err(|_| DeliverError::TransportUnavailable)
+    }
+
     async fn interrupt(&self, _key: &str, session: &SessionId) -> Result<(), InterruptError> {
         let n = self.tick();
         let mut sessions = self.sessions.lock().unwrap();
@@ -661,7 +669,7 @@ impl Host for FakeHost {
         Ok(())
     }
 
-    async fn rows(&self, key: &str, session: &SessionId) -> Result<Vec<Box<RawValue>>, ReadError> {
+    async fn newest(&self, key: &str, session: &SessionId) -> Result<Vec<Box<RawValue>>, ReadError> {
         self.history_reads
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if let Some(error) = self.fail_next_rows.lock().unwrap().take() {
@@ -672,10 +680,15 @@ impl Host for FakeHost {
         }
         let sessions = self.sessions.lock().unwrap();
         let s = sessions.get(&session.0).ok_or(ReadError::NotAdmitted)?;
-        Ok(s.rows
-            .iter()
-            .map(|r| RawValue::from_string(r.clone()).unwrap())
-            .collect())
+        Ok(s.rows.iter().skip(s.rows.len().saturating_sub(2)).map(|r| RawValue::from_string(r.clone()).unwrap()).collect())
+    }
+
+    async fn message(&self, key: &str, session: &SessionId, mid: &str) -> Result<Option<Box<RawValue>>, ReadError> {
+        self.point_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.keys.lock().unwrap().get(key) != Some(&session.0) { return Err(ReadError::NotAdmitted); }
+        let sessions = self.sessions.lock().unwrap();
+        let s = sessions.get(&session.0).ok_or(ReadError::NotAdmitted)?;
+        Ok(s.rows.iter().find(|row| serde_json::from_str::<Value>(row).unwrap()["info"]["id"] == mid).map(|r| RawValue::from_string(r.clone()).unwrap()))
     }
 
     async fn state(

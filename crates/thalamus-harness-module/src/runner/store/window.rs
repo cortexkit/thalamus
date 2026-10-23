@@ -43,6 +43,9 @@ pub(crate) struct WindowHead {
 }
 
 impl Tx<'_> {
+    pub(crate) fn last_assistant_of_run(&self, lineage: &str, run: &str) -> rusqlite::Result<Option<super::entries::Entry>> {
+        self.tx.query_row(&format!("SELECT {} FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND run_id=?3 AND role='assistant' ORDER BY ordinal DESC LIMIT 1", super::entries::COLUMNS), params![self.session_ref,lineage,run], super::entries::extract).optional()
+    }
     pub(crate) fn window_is_open(&self) -> rusqlite::Result<bool> {
         self.tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM harness_runner_window_transport WHERE session_ref=?1)",
@@ -142,6 +145,9 @@ impl Tx<'_> {
         }
         for (mid, value, input) in messages {
             let mid = mid.as_str();
+            if crash_edits.iter().any(|edit| edit.mid == mid) {
+                self.refresh_crash_positions(&[serde_json::value::RawValue::from_string(input.entry.raw.to_owned()).map_err(|_| rusqlite::Error::InvalidQuery)?])?;
+            }
             if let Some(existing) = self.message_assignment(mid)? {
                 assigned.push(existing);
                 continue;
@@ -214,7 +220,7 @@ impl Tx<'_> {
 impl Tx<'_> {
     pub(crate) fn refuse_window(&mut self, reason: &str, now: u64) -> rusqlite::Result<()> {
         let session: SessionRecord = self.session()?.ok_or(rusqlite::Error::InvalidQuery)?;
-        let mut runs = self.runs::<crate::runner::RunRecord>()?;
+        let mut runs = self.live_runs::<crate::runner::RunRecord>()?;
         if let Some(run) = runs
             .iter_mut()
             .rev()
@@ -223,7 +229,7 @@ impl Tx<'_> {
             run.state = "interrupted".into();
             run.reason = Some(reason.to_owned());
             run.ended_at = Some(now);
-            self.put_run(&run.run_id, run)?;
+            self.put_run_state(&run.run_id, run)?;
             self.event(
                 json!({"event":"run_ended","run_id":run.run_id,"state":run.state,"reason":reason}),
             );
@@ -250,6 +256,7 @@ impl Tx<'_> {
     }
 
     pub(crate) fn put_transport(&self, value: &Value) -> rusqlite::Result<u64> {
+        if value.get("view").is_some() { return Err(rusqlite::Error::InvalidQuery); }
         let (seq, prior) = self.transport()?;
         if prior == *value {
             return Ok(seq);
@@ -260,6 +267,44 @@ impl Tx<'_> {
             params![self.session_ref, seq, value.to_string()],
         )?;
         Ok(seq)
+    }
+
+    /// The large immutable render is separate from frequently changing evidence.
+    /// Batch writers use only `transport`; open and changed-view watch replies use
+    /// this row outside the ingest transaction.
+    pub(crate) fn stored_view(&self, lineage: &str) -> rusqlite::Result<Option<Value>> {
+        let raw=self.tx.query_row("SELECT record FROM harness_runner_window_view WHERE session_ref=?1 AND lineage=?2",params![self.session_ref,lineage],|row| row.get::<_,String>(0)).optional()?;
+        raw.map(|raw| {
+            super::records::view_decoded(raw.len());
+            serde_json::from_str(&raw).map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
+        }).transpose()
+    }
+
+    pub(crate) fn put_view(&self, lineage: &str, view: &Value) -> rusqlite::Result<u64> {
+        let raw=view.to_string();
+        super::records::view_encoded(raw.len());
+        let prior=self.tx.query_row("SELECT lineage,seq,record FROM harness_runner_window_view WHERE session_ref=?1",[self.session_ref],|row| Ok((row.get::<_,String>(0)?,row.get::<_,u64>(1)?,row.get::<_,String>(2)?))).optional()?;
+        if let Some((prior_lineage,seq,prior))=prior {
+            super::records::view_decoded(prior.len());
+            if prior_lineage==lineage && prior==raw { return Ok(seq); }
+        }
+        let (seq,mut state)=self.transport()?;
+        let next=seq.checked_add(1).ok_or(rusqlite::Error::InvalidQuery)?;
+        state["view_seq"]=serde_json::json!(next);
+        state["view_version"]=view["view_version"].clone();
+        let seq=self.put_transport(&state)?;
+        self.tx.execute("INSERT INTO harness_runner_window_view(session_ref,lineage,seq,record) VALUES (?1,?2,?3,?4) ON CONFLICT(session_ref) DO UPDATE SET lineage=excluded.lineage,seq=excluded.seq,record=excluded.record",params![self.session_ref,lineage,seq,raw])?;
+        Ok(seq)
+    }
+
+    pub(crate) fn view_for_send(&self, lineage: &str, after_seq: Option<u64>) -> rusqlite::Result<Option<Value>> {
+        let (_,state)=self.transport()?;
+        let view_seq=state["view_seq"].as_u64().unwrap_or(0);
+        if after_seq.is_some_and(|after| view_seq<=after) { return Ok(None); }
+        let view=self.stored_view(lineage)?.ok_or(rusqlite::Error::InvalidQuery)?;
+        #[cfg(test)]
+        super::records::view_encoded(view.to_string().len());
+        Ok(Some(view))
     }
 }
 

@@ -2,7 +2,7 @@
 //! tested against an in-memory host. [`Manager`](crate::opencode::Manager) implements it
 //! with the existing private-host manager: launch through `open_managed` (bootstrap,
 //! native tools, durable open records), delivery and interrupt through the receipt
-//! ledger paths, and history as the host's raw message rows.
+//! ledger paths, and named-message reads for uncertain handoffs.
 use crate::management::{Bootstrap, OpenModel, OpenParams, SessionScope};
 use crate::native_tools::{Registration, Selection};
 use async_trait::async_trait;
@@ -11,7 +11,7 @@ use serde_json::{json, value::RawValue, Value};
 use thalamus_harness::{
     contract::*,
     ledger::{DeliveryRequest, Receipt},
-    read_surface::{ReadError, State, Usage},
+    read_surface::{ReadError, Usage},
 };
 
 /// Everything one host launch needs. It is stored with the session so a module restart
@@ -97,9 +97,12 @@ pub trait Host: Send + Sync {
         stamp: Option<&subc_protocol::scope::ScopeStamp>,
     ) -> Result<Launched, Value>;
     async fn deliver(&self, key: &str, request: DeliveryRequest) -> Result<Receipt, DeliverError>;
+    async fn prepare_ids(&self, key: &str, request: DeliveryRequest) -> Result<Receipt, DeliverError>;
     async fn interrupt(&self, key: &str, session: &SessionId) -> Result<(), InterruptError>;
-    /// The host's message rows in order, each exactly as the host stored it.
-    async fn rows(&self, key: &str, session: &SessionId) -> Result<Vec<Box<RawValue>>, ReadError>;
+    /// One native message, without reading the session's message list.
+    async fn message(&self, key: &str, session: &SessionId, mid: &str) -> Result<Option<Box<RawValue>>, ReadError>;
+    /// The newest native messages, used only to recover an unfinished crash tail.
+    async fn newest(&self, key: &str, session: &SessionId) -> Result<Vec<Box<RawValue>>, ReadError>;
     /// A bounded host page and whether another older row exists. No history is cached.
     async fn history_page(
         &self,
@@ -204,11 +207,17 @@ impl Host for crate::opencode::Manager {
     async fn deliver(&self, key: &str, request: DeliveryRequest) -> Result<Receipt, DeliverError> {
         crate::opencode::Manager::deliver(self, key, request).await
     }
+    async fn prepare_ids(&self, key: &str, request: DeliveryRequest) -> Result<Receipt, DeliverError> {
+        self.prepare_steer(key, request).await
+    }
     async fn interrupt(&self, key: &str, session: &SessionId) -> Result<(), InterruptError> {
         crate::opencode::Manager::interrupt(self, key, session).await
     }
-    async fn rows(&self, key: &str, session: &SessionId) -> Result<Vec<Box<RawValue>>, ReadError> {
-        self.raw_history(key, session).await
+    async fn message(&self, key: &str, session: &SessionId, mid: &str) -> Result<Option<Box<RawValue>>, ReadError> {
+        self.raw_message(key, session, mid).await
+    }
+    async fn newest(&self, key: &str, session: &SessionId) -> Result<Vec<Box<RawValue>>, ReadError> {
+        self.raw_newest(key, session).await
     }
     async fn history_page(
         &self,
@@ -232,14 +241,14 @@ impl Host for crate::opencode::Manager {
         key: &str,
         session: &SessionId,
     ) -> Result<(HostState, Option<Usage>), ReadError> {
-        let status = self.status(key, session).await?;
-        let state = match status.state {
-            State::Idle => HostState::Idle,
-            State::Busy => HostState::Busy,
-            State::Ended | State::Closed => HostState::Ended,
-            State::Open => HostState::Unknown,
+        let status = self.runner_state(key, session).await?;
+        let state = match status {
+            thalamus_harness_opencode::runner::SessionStatus::Idle => HostState::Idle,
+            thalamus_harness_opencode::runner::SessionStatus::Busy => HostState::Busy,
+            thalamus_harness_opencode::runner::SessionStatus::Closed => HostState::Ended,
+            _ => HostState::Unknown,
         };
-        Ok((state, status.usage_total))
+        Ok((state, None))
     }
     async fn delete(&self, key: &str, session: &SessionId) -> bool {
         crate::opencode::Manager::delete(self, key, session).await["ok"] == true

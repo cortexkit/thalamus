@@ -76,6 +76,7 @@ impl Tx<'_> {
                  FROM harness_runner_run_summary WHERE session_ref=?1 AND lineage=?2 AND run_id=?3",
                 params![self.session_ref, lineage, run_id],
                 |r| {
+                    super::records::decoded(super::records::Kind::Run);
                     let usage: String = r.get(5)?;
                     Ok(RunFacts {
                         start: r.get(0)?,
@@ -92,6 +93,7 @@ impl Tx<'_> {
     }
 
     fn put_run_facts(&self, lineage: &str, run_id: &str, facts: &RunFacts) -> rusqlite::Result<()> {
+        super::records::encoded(super::records::Kind::Run);
         #[cfg(test)]
         visit(|v| v.projection_writes += 1);
         // `state` is a column of the original schema that nothing reads: a run's state
@@ -118,6 +120,7 @@ impl Tx<'_> {
                 facts.through
             ],
         )?;
+        super::records::written(super::records::Kind::Run);
         Ok(())
     }
 

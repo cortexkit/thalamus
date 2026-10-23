@@ -345,9 +345,9 @@ async fn a_descriptors_page_of_a_long_image_session_reads_no_entry_body() {
     let key = h.session_ref();
     // Observation still reads the whole lineage on every dispatch; its own reads are
     // measured first so the page's are what it adds on top.
-    h.f.runner.observe(&key).await;
+    h.f.observe(&key).await;
     take_visits();
-    h.f.runner.observe(&key).await;
+    h.f.observe(&key).await;
     let observe = take_visits();
     let described = page(
         &h,
@@ -394,9 +394,9 @@ async fn an_entry_stored_without_a_record_gets_one_computed_once_from_its_body()
         .with_conn(|c| c.execute("DELETE FROM harness_runner_entry_media", []))
         .unwrap();
     let key = h.session_ref();
-    h.f.runner.observe(&key).await;
+    h.f.observe(&key).await;
     take_visits();
-    h.f.runner.observe(&key).await;
+    h.f.observe(&key).await;
     let observe = take_visits();
     let backfilled = page(&h, json!({"from_ordinal":0,"media":"descriptors"})).await;
     let backfill = take_visits();

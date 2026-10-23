@@ -244,7 +244,7 @@ impl Runner {
                     let Some(run_id) = tx.newest_entry_run(&session.lineage)?.flatten() else {
                         return Ok((None, 0));
                     };
-                    let run: Option<super::read::RunMeta> = tx.run_summary(&run_id)?;
+                    let run: Option<super::read::RunMeta> = tx.run_state(&run_id)?;
                     let steps = tx
                         .run_facts(&session.lineage, &run_id)?
                         .map_or(0, |facts| facts.completed_steps);

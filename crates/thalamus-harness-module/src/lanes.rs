@@ -44,21 +44,11 @@ impl Runner {
     ) -> Result<Vec<Value>, runner::RunnerError> {
         self.0.history(session).await
     }
-    /// The host rows exactly as the host sent them.
-    pub async fn history_raw(
-        &self,
-        session: &SessionHandle,
-    ) -> Result<Vec<Box<serde_json::value::RawValue>>, thalamus_harness::read_surface::ReadError>
-    {
-        use thalamus_harness::read_surface::ReadError;
-        self.0
-            .history_raw(session)
-            .await
-            .map_err(|error| match error {
-                runner::RunnerError::NotAdmitted => ReadError::NotAdmitted,
-                runner::RunnerError::Gone => ReadError::SessionGone,
-                _ => ReadError::TransportUnavailable,
-            })
+    pub async fn newest_raw(&self, session: &SessionHandle) -> Result<Vec<Box<serde_json::value::RawValue>>, thalamus_harness::read_surface::ReadError> {
+        self.0.newest_raw(session).await
+    }
+    pub async fn message_raw(&self, session: &SessionHandle, mid: &str) -> Result<Option<Box<serde_json::value::RawValue>>, thalamus_harness::read_surface::ReadError> {
+        self.0.message_raw(session, mid).await
     }
     pub async fn submit(
         &self,

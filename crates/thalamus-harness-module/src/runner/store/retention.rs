@@ -3,6 +3,11 @@ use super::*;
 
 const CONTENT_TABLES: &[&str] = &[
     "harness_runner_window_transport",
+    "harness_runner_window_view",
+    "harness_runner_mid_owner",
+    "harness_runner_call",
+    "harness_runner_run_steer",
+    "harness_runner_call_cursor",
     "harness_runner_system",
     "harness_runner_run",
     "harness_runner_event",
@@ -99,7 +104,8 @@ impl Tx<'_> {
             let old_lineage = match table {
                 "runner_tag_message" => format!(" OR EXISTS(SELECT 1 FROM harness_runner_tombstone WHERE session_ref=NEW.{key} AND lineage=NEW.lineage)"),
                 "harness_runner_send" | "harness_runner_run" | "harness_runner_landing_intent" => format!(" OR EXISTS(SELECT 1 FROM harness_runner_tombstone WHERE session_ref=NEW.{key} AND lineage=json_extract(NEW.record,'$.lineage'))"),
-                "harness_runner_entry" | "harness_runner_entry_media" | "harness_runner_entry_part" | "harness_runner_lineage" | "harness_runner_run_summary" | "harness_runner_entry_fact" => format!(" OR EXISTS(SELECT 1 FROM harness_runner_tombstone WHERE session_ref=NEW.{key} AND lineage=NEW.lineage)"),
+                "harness_runner_entry" | "harness_runner_entry_media" | "harness_runner_entry_part" | "harness_runner_lineage" | "harness_runner_run_summary" | "harness_runner_entry_fact" | "harness_runner_window_view" => format!(" OR EXISTS(SELECT 1 FROM harness_runner_tombstone WHERE session_ref=NEW.{key} AND lineage=NEW.lineage)"),
+                "harness_runner_call" | "harness_runner_run_steer" | "harness_runner_call_cursor" | "harness_runner_mid_owner" => format!(" OR NOT EXISTS(SELECT 1 FROM harness_runner_run r WHERE r.session_ref=NEW.{key} AND r.run_id=NEW.run_id) OR EXISTS(SELECT 1 FROM harness_runner_run r JOIN harness_runner_tombstone t ON t.session_ref=r.session_ref AND t.lineage=json_extract(r.record,'$.lineage') WHERE r.session_ref=NEW.{key} AND r.run_id=NEW.run_id)"),
                 "harness_runner_transition" => format!(" OR EXISTS(SELECT 1 FROM harness_runner_tombstone WHERE session_ref=NEW.{key} AND lineage=NEW.new_lineage)"),
                 "harness_compaction_state" => format!(" OR EXISTS(SELECT 1 FROM harness_runner_tombstone WHERE session_ref=NEW.{key} AND lineage=json_extract(NEW.state,'$.lineage'))"),
                 _ => String::new(),

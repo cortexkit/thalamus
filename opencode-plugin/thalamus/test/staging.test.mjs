@@ -1,0 +1,295 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createWindow } from "../shim/window.mjs";
+import { createPersistence } from "../shim/persist.mjs";
+import { createShim, nativeRunKind, NOT_EXECUTED } from "../shim/index.mjs";
+
+const initial = () => ({ lineage: "lineage", first_ordinal: 0, checkpoint: 0, render_tags: false, view: { view_version: 0, edits: [] }, acked: null });
+const user = () => ({ info: { id: "u1", role: "user", sessionID: "session", time: { created: 1 } }, parts: [{ id: "p1", type: "text", text: "hello" }] });
+const tool = (id = "a1") => ({ info: { id, role: "assistant", sessionID: "session", parentID: "u1", finish: "tool-calls", time: { created: 2, completed: 3 } }, parts: [{ id: `part-${id}`, type: "tool", callID: `call-${id}`, state: { status: "completed", input: {}, output: "tool bytes" } }] });
+const landing = (id = "send", text = "reminder\n\n§literal§ 🦀") => ({ id, slot: "sender:dedupe", text });
+function window() {
+  const value = createWindow({ initial: initial() });
+  value.step([user()]);
+  value.acknowledge({ accepted: true, assigned: [{ mid: "u1", ordinal: 0 }] });
+  return value;
+}
+const output = (messages, id = "a1") => messages.find((m) => m.info.id === id).parts[0].state.output;
+const nativeSteer = (id = "steer") => ({ id, slot: "sender:dedupe", mid: `native-${id}` });
+const nativeRow = (id = "steer") => ({ info: { ...user().info, id: `native-${id}` }, parts: [{ id: `native-${id}-text`, type: "text", text: `reminder ${id}` }] });
+const runId = (number, kind = "s") => `msg_${number.toString(16).padStart(12, "0")}${"A".repeat(14)}_thalamus_v1_${kind}`;
+const runUser = (mid) => ({ ...user(), info: { ...user().info, id: mid } });
+function budgetShim(limits) {
+  let observer;
+  const shim = createShim({ connect: (_settings, _session, hooks) => {
+    observer = hooks;
+    return { open: async () => ({ ...initial(), native_run_ids: true, limits }), enqueue() {}, resync() {}, close() {} };
+  } });
+  return { shim, push: (change) => observer.push(change) };
+}
+
+test("native_run_markers_preserve_the_complete_native_ordering_prefix", () => {
+  const bases = ["msg_000000064001aaaaaaaaaaaaaa", "msg_000000064001AAAAAAAAAAAAAA", "msg_00000006400200000000000000", "msg_000000064000zzzzzzzzzzzzzz"];
+  for (const base of bases) for (const other of bases) if (base !== other) for (const kind of ["s", "j"]) {
+    const marked = `${base}_thalamus_v1_${kind}`;
+    assert.equal(marked < other, base < other);
+    assert.equal(nativeRunKind(marked), kind === "s" ? "start" : "join");
+  }
+  assert.equal(nativeRunKind(bases[0]), null);
+});
+
+test("a_join_marker_keeps_the_current_runs_budget", async () => {
+  const a = runId(1);
+  const { shim } = budgetShim({ max_steps: 2, run_id: "A", start_mid: a, completed_steps: 0 });
+  await shim.step({}, "session", [runUser(a)]);
+  assert.equal(shim.toolRefusal("session"), null);
+  await shim.step({}, "session", [runUser(a), tool(), runUser(runId(2, "j"))]);
+  assert.equal(shim.toolRefusal("session").code, NOT_EXECUTED);
+});
+
+test("a_start_marker_resets_the_budget_before_a_delayed_limits_push", async () => {
+  const a = runId(1), b = runId(2);
+  const { shim } = budgetShim({ max_steps: 2, run_id: "A", start_mid: a, completed_steps: 0 });
+  await shim.step({}, "session", [runUser(a)]);
+  await shim.step({}, "session", [runUser(a), tool(), runUser(b)]);
+  assert.equal(shim.toolRefusal("session"), null, "the new run inherited A's final step");
+});
+
+test("a_checkpoint_never_merges_across_different_start_mids", async () => {
+  const a = runId(1), b = runId(2);
+  const { shim, push } = budgetShim({ max_steps: 4, run_id: "A", start_mid: a, completed_steps: 2, completed_through_ordinal: 0 });
+  await shim.step({}, "session", [runUser(a)]);
+  await shim.step({}, "session", [runUser(a), tool(), runUser(b)]);
+  push({ limits: { max_steps: 4, run_id: "A", start_mid: a, completed_steps: 3, completed_through_ordinal: 1 } });
+  await shim.step({}, "session", [runUser(a), tool(), runUser(b), tool("b1")]);
+  assert.equal(shim.toolRefusal("session"), null, "A's checkpoint consumed B's budget");
+});
+
+test("an_unmarked_native_user_never_inherits_an_exhausted_runner_budget", async () => {
+  const a = runId(1);
+  const { shim } = budgetShim({ max_steps: 1, max_output_tokens: 300, run_id: "A", start_mid: a, completed_steps: 0 });
+  await shim.step({}, "session", [runUser(a)]);
+  assert.equal(shim.toolRefusal("session").code, NOT_EXECUTED);
+  await shim.step({}, "session", [runUser(a), tool(), runUser("native-other-client")]);
+  assert.equal(shim.toolRefusal("session"), null);
+  await shim.step({}, "session", [runUser(a), tool(), runUser("native-other-client"), tool("native-more")]);
+  assert.equal(shim.toolRefusal("session"), null);
+});
+
+test("tool_result_landing_confirmed_by_next_batch", () => {
+  const w = window();
+  const send = landing();
+  w.push({ pending_landings: [send] });
+  assert.deepEqual(w.staged, [send.id]);
+  assert.deepEqual(w.receipts, [], "staging was mistaken for delivery");
+  const request = [user(), tool()];
+  const batch = w.step(request);
+  assert.equal(output(request), "tool bytes\n\n" + send.text, "rendered template bytes were changed");
+  assert.deepEqual(batch.steps[0].landings.map((l) => l.id), [send.id]);
+  assert.equal(batch.steps[0].landings[0].rendered, "\n\n" + send.text);
+});
+
+test("a_late_landing_waits_for_a_fresh_tool_result", () => {
+  const w = window();
+  w.step([user(), tool()]);
+  w.push({ pending_landings: [landing()] });
+  const old = [user(), tool()];
+  assert.deepEqual(w.step(old).steps[0].landings, []);
+  assert.equal(output(old), "tool bytes");
+  const next = [user(), tool(), tool("a2")];
+  assert.equal(w.step(next).steps[0].landings[0].mid, "a2");
+  assert.equal(output(next), "tool bytes");
+  assert.equal(output(next, "a2"), "tool bytes\n\n" + landing().text);
+});
+
+test("a_tagged_landing_keeps_literal_template_bytes_and_reserves_its_number_on_restart", () => {
+  const w = createWindow({ initial: { ...initial(), render_tags: true } });
+  w.step([user()]);
+  w.push({ pending_landings: [landing("send", "keep §77§ verbatim")] });
+  const request = [user(), tool()];
+  w.step(request);
+  assert.equal(output(request), "§2§ tool bytes\n\n§3§ keep §77§ verbatim");
+  const restarted = createWindow({ initial: w.snapshot() });
+  const nextUser = { ...user(), info: { ...user().info, id: "u2" }, parts: [{ id: "u2-text", type: "text", text: "next" }] };
+  const next = [user(), tool(), nextUser];
+  restarted.step(next);
+  assert.equal(output(next), "§2§ tool bytes\n\n§3§ keep §77§ verbatim");
+  assert.equal(next.at(-1).parts[0].text, "§4§ next");
+});
+
+test("a_staged_landing_without_a_result_can_fall_through_without_a_receipt", () => {
+  const w = window();
+  w.push({ pending_landings: [{ ...landing(), fallback: true }] });
+  const step = w.step([user()]);
+  assert.deepEqual(step.steps[0].passed, ["send"]);
+  assert.deepEqual(step.steps[0].landings, []);
+  assert.deepEqual(w.staged, []);
+});
+
+test("a_fast_tool_before_native_steer_staging_cannot_carry_that_steer", () => {
+  const w = window();
+  const early = [user(), tool()];
+  assert.deepEqual(w.step(early).steps[0].steers, []);
+  w.push({ pending_steers: [nativeSteer()] });
+  assert.deepEqual(w.staged, ["steer"]);
+  const next = [user(), tool(), nativeRow()];
+  assert.deepEqual(w.step(next).steps[0].steers, ["steer"]);
+  assert.equal(next.at(-1).parts[0].text, "reminder steer");
+});
+
+for (const staged of [false, true]) test(`native_steer_retract_${staged ? "after_post" : "before_staging"}_is_hidden_from_requests_and_batches`, () => {
+  const w = window();
+  if (staged) w.push({ pending_steers: [nativeSteer()] });
+  w.push({ pending_steers: [], withdrawals: [{ id: "steer", mid: "native-steer" }],
+    view: { view_version: 1, edits: [{ op: "remove_message", mid: "native-steer" }] } });
+  const request = [user(), tool(), ...(staged ? [nativeRow()] : [])];
+  const batch = w.step(request);
+  assert.ok(!request.some((message) => message.info.id === "native-steer"));
+  assert.ok(!batch.messages.some((message) => message.mid === "native-steer"));
+  assert.deepEqual(batch.steps[0].steers, []);
+  assert.deepEqual(w.withdrawn, ["steer"]);
+});
+
+test("native_steer_retract_racing_render_keeps_the_earlier_delivery", () => {
+  const w = window();
+  w.push({ pending_steers: [nativeSteer()] });
+  w.step([user(), tool(), nativeRow()]);
+  w.push({ pending_steers: [], withdrawals: [{ id: "steer", mid: "native-steer" }],
+    view: { view_version: 1, edits: [{ op: "remove_message", mid: "native-steer" }] } });
+  const request = [user(), tool(), nativeRow()];
+  assert.deepEqual(w.step(request).steps[0].steers, ["steer"]);
+  assert.deepEqual(w.withdrawn, []);
+  assert.equal(request.at(-1).parts[0].text, "reminder steer");
+});
+
+test("native_steer_dedupe_swap_hides_the_old_row_and_carries_only_the_replacement", () => {
+  const w = window();
+  w.push({ pending_steers: [nativeSteer("old")] });
+  w.push({ pending_steers: [nativeSteer("new")], view: { view_version: 1, edits: [{ op: "remove_message", mid: "native-old" }] } });
+  assert.deepEqual(w.staged, ["new"]);
+  const request = [user(), tool(), nativeRow("old"), nativeRow("new")];
+  const batch = w.step(request);
+  assert.ok(!request.some((message) => message.info.id === "native-old"));
+  assert.ok(!batch.messages.some((message) => message.mid === "native-old"));
+  assert.deepEqual(batch.steps[0].steers, ["new"]);
+});
+
+test("native_steer_crash_between_post_and_evidence_preserves_the_earlier_delivery", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "shim-native-steer-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const persistence = createPersistence(directory, "session");
+  const w = window();
+  w.push({ pending_steers: [nativeSteer()] });
+  await persistence.save(w.snapshot());
+  w.step([user(), tool(), nativeRow()]);
+  await persistence.saveLanding(w.landingState);
+  const restarted = createWindow({ initial: await createPersistence(directory, "session").load() });
+  restarted.push({ pending_steers: [], withdrawals: [{ id: "steer", mid: "native-steer" }],
+    view: { view_version: 1, edits: [{ op: "remove_message", mid: "native-steer" }] } });
+  const request = [user(), tool(), nativeRow()];
+  assert.deepEqual(restarted.step(request).steps[0].steers, ["steer"]);
+  assert.deepEqual(restarted.withdrawn, []);
+  assert.equal(request.at(-1).parts[0].text, "reminder steer");
+});
+
+for (const staged of [false, true]) test(`a_dedupe_swap_${staged ? "after" : "before"}_staging_lands_exactly_once`, () => {
+  const w = window();
+  if (staged) w.push({ pending_landings: [landing("old", "old reminder")] });
+  w.push({ pending_landings: [landing("new", "new reminder")] });
+  const request = [user(), tool()];
+  const batch = w.step(request);
+  assert.equal(output(request), "tool bytes\n\nnew reminder");
+  assert.deepEqual(batch.steps[0].landings.map((l) => l.id), ["new"]);
+});
+
+test("retract_racing_render_either_withdraws_or_reports_the_persisted_landing", () => {
+  for (const rendered of [false, true]) {
+    const w = window();
+    w.push({ pending_landings: [landing()] });
+    if (rendered) w.step([user(), tool()]);
+    w.push({ pending_landings: [], withdrawals: ["send"] });
+    assert.deepEqual(w.withdrawn, rendered ? [] : ["send"]);
+    assert.deepEqual(w.receipts.map((l) => l.id), rendered ? ["send"] : []);
+    const request = [user(), tool()];
+    w.step(request);
+    assert.equal(output(request), "tool bytes" + (rendered ? "\n\n" + landing().text : ""));
+  }
+});
+
+test("a_crash_after_render_before_evidence_replays_exactly_one_landing_after_restart", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "shim-landing-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const persistence = createPersistence(directory, "session");
+  const w = window();
+  await persistence.save(w.snapshot());
+  w.push({ pending_landings: [landing("old")] });
+  w.step([user(), tool()]);
+  await persistence.saveLanding(w.landingState);
+  // No batch acknowledgement occurs before the process disappears.
+  const restarted = createWindow({ initial: await createPersistence(directory, "session").load() });
+  restarted.push({ pending_landings: [landing("new", "replacement")], view: initial().view });
+  const request = [user(), tool(), tool("a2")];
+  const batch = restarted.step(request);
+  assert.equal(output(request), "tool bytes\n\n" + landing().text);
+  assert.equal(output(request, "a2"), "tool bytes");
+  assert.deepEqual(batch.steps[0].landings.map((l) => l.id), ["old"]);
+});
+
+test("event_driven_final_message_is_queued_without_another_transform", async () => {
+  const queued = [];
+  let observers;
+  const shim = createShim({ connect: (_settings, _session, hooks) => {
+    observers = hooks;
+    return { open: async () => initial(), enqueue: (batch) => queued.push(batch), resync() {}, close() {} };
+  } });
+  await shim.step({}, "session", [user()]);
+  const info = { id: "final", sessionID: "session", role: "assistant", parentID: "u1", time: { created: 2 } };
+  shim.event({ type: "message.updated", properties: { info } }, "session");
+  shim.event({ type: "message.part.updated", properties: { part: { id: "text", messageID: "final", type: "text", text: "final bytes" } } }, "session");
+  shim.event({ type: "message.updated", properties: { info: { ...info, finish: "stop", time: { created: 2, completed: 3 } } } }, "session");
+  const message = queued.at(-1).messages.find((m) => m.mid === "final").message;
+  assert.equal(message.parts[0].text, "final bytes");
+  assert.equal(message.info.finish, "stop");
+  observers.acknowledge({ accepted: true, assigned: [{ mid: "final", ordinal: 1 }] });
+  assert.ok(!queued.at(-1).replay().messages.some((m) => m.mid === "final"));
+});
+
+test("landing_evidence_is_not_published_until_the_history_write_is_durable", async () => {
+  let releaseWrite, startedWrite, observer;
+  const writing = new Promise((resolve) => { startedWrite = resolve; });
+  const persisted = new Promise((resolve) => { releaseWrite = resolve; });
+  const queued = [];
+  const shim = createShim({ stateDirectory: "/private/test", persistence: () => ({ load: async () => null, save: async () => {}, saveLanding: () => { startedWrite(); return persisted; }, flush: async () => {} }), connect: (_settings, _session, hooks) => {
+    observer = hooks;
+    return { open: async () => initial(), enqueue: (batch) => queued.push(batch), resync() {}, close() {} };
+  } });
+  await shim.step({}, "session", [user()]);
+  observer.push({ pending_landings: [landing("old")] });
+  const sending = shim.step({}, "session", [user(), tool()]);
+  await writing;
+  observer.push({ pending_landings: [landing("new", "replacement")] });
+  assert.ok(queued.every((batch) => batch.steps.every((step) => !(step.landings?.length))), "watch published a receipt before fsync");
+  assert.ok(queued.at(-1).replay().steps.every((step) => !(step.landings?.length)), "overflow replay published a receipt before fsync");
+  releaseWrite();
+  await sending;
+  assert.deepEqual(queued.at(-1).steps.flatMap((step) => step.landings ?? []).map((receipt) => receipt.id), ["old", "old"]);
+});
+
+test("landing_persistence_latency", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "shim-landing-cost-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const persistence = createPersistence(directory, "session");
+  const value = { lineage: "lineage", landing_receipts: [{ id: "send", slot: "dedupe", mid: "a1", part: 0, call_key: "call", rendered: "x".repeat(16384) }] };
+  const samples = [];
+  for (let index = 0; index < 100; index++) {
+    const start = performance.now();
+    await persistence.saveLanding(value);
+    samples.push(performance.now() - start);
+  }
+  samples.sort((a, b) => a - b);
+  t.diagnostic(`landing fsync+rename: n=100 p50=${samples[49].toFixed(3)}ms p99=${samples[98].toFixed(3)}ms max=${samples[99].toFixed(3)}ms`);
+  assert.equal(samples.length, 100);
+});

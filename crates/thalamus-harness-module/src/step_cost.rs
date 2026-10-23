@@ -50,6 +50,12 @@ pub(crate) struct Totals {
     pub host_bytes_read: u64,
     /// Calls from the model-step hook that wait for the module's reply.
     pub shim_sync_calls: u64,
+    /// Send, run, and call records touched at the metadata store seams.
+    pub metadata_decoded: [u64; 3],
+    pub metadata_encoded: [u64; 3],
+    pub metadata_written: [u64; 3],
+    pub view_decoded_bytes: u64,
+    pub view_encoded_bytes: u64,
 }
 
 impl Totals {
@@ -76,6 +82,11 @@ impl Totals {
             host_rows_read: moved(self.host_rows_read, before.host_rows_read),
             host_bytes_read: moved(self.host_bytes_read, before.host_bytes_read),
             shim_sync_calls: moved(self.shim_sync_calls, before.shim_sync_calls),
+            metadata_decoded: std::array::from_fn(|i| moved(self.metadata_decoded[i], before.metadata_decoded[i])),
+            metadata_encoded: std::array::from_fn(|i| moved(self.metadata_encoded[i], before.metadata_encoded[i])),
+            metadata_written: std::array::from_fn(|i| moved(self.metadata_written[i], before.metadata_written[i])),
+            view_decoded_bytes: moved(self.view_decoded_bytes, before.view_decoded_bytes),
+            view_encoded_bytes: moved(self.view_encoded_bytes, before.view_encoded_bytes),
         }
     }
 
@@ -141,6 +152,11 @@ const ZERO: Totals = Totals {
     host_rows_read: 0,
     host_bytes_read: 0,
     shim_sync_calls: 0,
+    metadata_decoded: [0;3],
+    metadata_encoded: [0;3],
+    metadata_written: [0;3],
+    view_decoded_bytes: 0,
+    view_encoded_bytes: 0,
 };
 
 static GLOBAL: Recorder = Recorder::new();

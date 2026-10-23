@@ -233,13 +233,8 @@ impl Runner {
         let Some(host) = &session.host else {
             return Ok(());
         };
-        let rows = match self.host.rows(&session.key, &host.id).await {
-            Ok(rows) => {
-                // Test builds count this whole-history read for the scaling benchmark.
-                #[cfg(test)]
-                crate::step_cost::history_read(&rows);
-                rows
-            }
+        let rows = match self.host.newest(&session.key, &host.id).await {
+            Ok(rows) => rows,
             Err(_) if session.ended_reason.is_some() => return Ok(()),
             Err(
                 error @ (thalamus_harness::read_surface::ReadError::SessionGone
@@ -327,7 +322,13 @@ impl Runner {
         // stored tool-call positions are remapped against both. That exceptional rewrite
         // reads the whole lineage once; recovery without a cut never reads it.
         let mut snapshot = self.store.snapshot(session_ref, |tx| {
-            tx.temporary_full_snapshot(&session.lineage)
+            let page = tx.full_entry_snapshot(&session.lineage)?;
+            Ok(super::store::transcript::FullSnapshot {
+                history: page.entries.iter().map(|e| e.raw.clone()).collect(),
+                written_at: page.entries.iter().map(|e| e.written_at).collect(),
+                entries: page.entries,
+                lineage: session.lineage.clone(),
+            })
         })?;
         let pending_mids: std::collections::BTreeSet<_> =
             dropped.iter().map(|edit| edit.mid.as_str()).collect();

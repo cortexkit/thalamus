@@ -83,10 +83,10 @@ async fn compaction_costs_at_20000() {
     h.read().await;
     seed(&h.f, ROWS);
     let key = h.session_ref();
-    h.f.runner.observe(&key).await;
+    h.f.observe(&key).await;
     h.compaction().limits(&key, Some(1_000_000_000), Some(4096));
     take_visits();
-    h.f.runner.observe(&key).await;
+    h.f.observe(&key).await;
     eprintln!("COMPACTION_COST observe_noop {:?}", take_visits());
     sent(h.step().await);
     eprintln!("COMPACTION_COST step_first {:?}", take_visits());
@@ -96,7 +96,7 @@ async fn compaction_costs_at_20000() {
     eprintln!("COMPACTION_COST step_warm {:?}", take_visits());
     last_seed_is_numbered(&h).await;
     h.f.host.push_raw(&json!({"info":{"id":"cost-new","role":"assistant","time":{"created":30001,"completed":30001},"finish":"stop"},"parts":[{"id":"cost-new-part","type":"text","text":"new entry"}]}).to_string());
-    h.f.runner.observe(&key).await;
+    h.f.observe(&key).await;
     eprintln!("COMPACTION_COST observe_append {:?}", take_visits());
     sent(h.step().await);
     eprintln!("COMPACTION_COST step_after_append {:?}", take_visits());

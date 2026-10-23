@@ -187,7 +187,7 @@ async fn tool_result_intent_retries_tag_entry_and_delivery_cuts_without_acknowle
         .unwrap();
         set_row(&h, 1, &tool_step("a1", &parent, "c1", true));
         h.f.host.push_raw(&next_step("a2", &parent).to_string());
-        h.f.runner.observe(&h.session_ref()).await;
+        h.f.observe(&h.session_ref()).await;
         let sql = match cut {
             "tag" => "CREATE TRIGGER fail_landing BEFORE UPDATE ON runner_tag_session BEGIN SELECT RAISE(ABORT,'tag cut'); END;",
             "entry" => "CREATE TRIGGER fail_landing BEFORE INSERT ON harness_runner_entry WHEN NEW.origin='runner' BEGIN SELECT RAISE(ABORT,'entry cut'); END;",
@@ -534,7 +534,7 @@ async fn a_landing_that_renumbers_shown_parts_moves_the_session_to_a_new_lineage
     .unwrap();
     set_row(&h, 1, &call_then_text(&parent, true));
     h.f.host.push_raw(&next_step("a2", &parent).to_string());
-    h.f.runner.observe(&h.session_ref()).await;
+    h.f.observe(&h.session_ref()).await;
     let before = h.read().await;
     assert_eq!(tag_of(&before, "a1", 0).as_deref(), Some("§2§"));
     assert_eq!(tag_of(&before, "a1", 1).as_deref(), Some("§3§"));
@@ -585,7 +585,7 @@ async fn a_failed_tool_result_is_numbered_rendered_and_resolved() {
     h.f.host
         .push_raw(&step_with_call(&parent, failed).to_string());
     h.f.host.push_raw(&next_step("a2", &parent).to_string());
-    h.f.runner.observe(&h.session_ref()).await;
+    h.f.observe(&h.session_ref()).await;
     let page = h.read().await;
     assert_eq!(tag_of(&page, "a1", 0).as_deref(), Some("§2§"));
     assert_eq!(tag_of(&page, "a1", 1).as_deref(), Some("§3§"));
@@ -622,7 +622,7 @@ async fn a_call_finishing_later_renumbers_only_on_a_new_lineage() {
     let running = json!({"status": "running", "input": {}, "time": {"start": 5}});
     h.f.host
         .push_raw(&step_with_call(&parent, running).to_string());
-    h.f.runner.observe(&h.session_ref()).await;
+    h.f.observe(&h.session_ref()).await;
     let before = h.read().await;
     assert_eq!(
         tag_of(&before, "a1", 0),
@@ -633,7 +633,7 @@ async fn a_call_finishing_later_renumbers_only_on_a_new_lineage() {
     let done = json!({"status": "completed", "input": {}, "output": "contents",
         "title": "read", "metadata": {}, "time": {"start": 5, "end": 6}});
     set_row(&h, 1, &step_with_call(&parent, done));
-    h.f.runner.observe(&h.session_ref()).await;
+    h.f.observe(&h.session_ref()).await;
     let waiting =
         h.f.call(&owner(), "session.read", json!({}))
             .await
@@ -669,7 +669,7 @@ async fn a_revert_while_idle_is_read_at_once_with_new_numbers_on_a_new_lineage()
         "finish": "stop", "time": {"created": 8, "completed": 9}},
         "parts": [{"id": "a2-text", "type": "text", "text": "later"}]});
     h.f.host.push_raw(&later.to_string());
-    h.f.runner.observe(&h.session_ref()).await;
+    h.f.observe(&h.session_ref()).await;
     let before = h.read().await;
     let answer = h.f.host.session(|s| {
         serde_json::from_str::<Value>(&s.rows[1]).unwrap()["info"]["id"]
@@ -688,7 +688,7 @@ async fn a_revert_while_idle_is_read_at_once_with_new_numbers_on_a_new_lineage()
         .unwrap()
         .rows
         .remove(1);
-    h.f.runner.observe(&h.session_ref()).await;
+    h.f.observe(&h.session_ref()).await;
     let after = h.read().await;
     assert_ne!(
         after["lineage_id"], before["lineage_id"],

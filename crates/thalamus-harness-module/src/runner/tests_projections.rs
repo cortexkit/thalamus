@@ -449,7 +449,7 @@ fn same(new: Result<String, Refusal>, old: Result<String, Refusal>, what: &str) 
 /// Observe, then compare every page shape, and every run's status and result, with the
 /// full-history readers.
 async fn assert_parity(f: &Fixture, what: &str) {
-    f.runner.observe(&key()).await;
+    f.observe(&key()).await;
     let session = current(f);
     let (rows, _) = full_rows(f, &session);
     assert!(!rows.is_empty(), "{what}: nothing to compare");
@@ -742,7 +742,7 @@ async fn a_late_receipt_moves_stored_entries_and_rebuilds_only_their_run() {
         .unwrap();
     let host = f.host.only();
     f.host.answer(&host, "first answer", None);
-    f.runner.observe(&key()).await;
+    f.observe(&key()).await;
     // The host turns busy before the next send reaches it: the queued send waits in the
     // ledger with no message id yet.
     f.host.sessions.lock().unwrap().get_mut(&host).unwrap().busy = true;
@@ -764,7 +764,7 @@ async fn a_late_receipt_moves_stored_entries_and_rebuilds_only_their_run() {
         ("openai", "gpt-5", None),
         "late",
     ));
-    f.runner.observe(&key()).await;
+    f.observe(&key()).await;
     assert_eq!(attribution_by_mid(&f)["late-user"], None);
     assert_eq!(second["state"], "pending", "{second}");
     let delivery: SendRecord = f
@@ -799,7 +799,7 @@ async fn a_late_receipt_moves_stored_entries_and_rebuilds_only_their_run() {
         )
         .unwrap();
     take_visits();
-    f.runner.observe(&key()).await;
+    f.observe(&key()).await;
     let visits = take_visits();
     assert_eq!(
         visits.written_rows, 0,
@@ -957,10 +957,10 @@ async fn seeded(sentinels: &[usize]) -> (Fixture, String) {
         .await
         .unwrap();
     f.host.answer(&f.host.only(), "first answer", None);
-    f.runner.observe(&key()).await;
+    f.observe(&key()).await;
     let run = first["run_id"].as_str().unwrap().to_owned();
     seed(&f, 1_000, &run, sentinels);
-    f.runner.observe(&key()).await;
+    f.observe(&key()).await;
     (f, run)
 }
 
@@ -1076,7 +1076,7 @@ async fn run_summary_readers_visit_no_transcript_body() {
     assert_eq!((visits.rebuild_rows, visits.written_rows), (0, 0));
 
     // Through dispatch, status adds nothing to what the observation before it reads.
-    f.runner.observe(&key()).await;
+    f.observe(&key()).await;
     let observe = take_visits();
     let dispatched = f
         .call(&owner(), "run.status", json!({"run_id": run}))
@@ -1212,7 +1212,7 @@ async fn tool_result_landing_reads_only_carrier_and_new_entries() {
         json!({"info": {"id": "a1", "role": "assistant", "parentID": parent, "finish": "tool-calls", "time": {"created": 5, "completed": 6}}, "parts": [{"id": "a1-text", "type": "text", "text": "checking"}, tool("c1", "completed")]}),
     );
     f.host.push_raw(&json!({"info": {"id": "a2", "role": "assistant", "parentID": parent, "time": {"created": 7}}, "parts": []}).to_string());
-    f.runner.observe(&key()).await;
+    f.observe(&key()).await;
     let lineage = current(&f).lineage;
     let carrier_ordinal = f
         .runner
@@ -1270,7 +1270,7 @@ async fn tool_result_landing_reads_only_carrier_and_new_entries() {
         "a2",
         json!({"info": {"id": "a2", "role": "assistant", "parentID": parent, "finish": "stop", "time": {"created": 7, "completed": 8}}, "parts": [{"id": "a2-text", "type": "text", "text": "done"}]}),
     );
-    f.runner.observe(&key()).await;
+    f.observe(&key()).await;
     let own = entry["mid"].as_str().unwrap().to_owned();
     let own_ordinal = f
         .runner
@@ -1401,9 +1401,9 @@ async fn step_limits_count_steps_from_the_run_summary() {
         .unwrap()
         .to_owned();
     seed(&f, 999, &run, &[1, 2, 500, 997]);
-    f.runner.observe(&key()).await;
+    f.observe(&key()).await;
     take_visits();
-    f.runner.observe(&key()).await;
+    f.observe(&key()).await;
     let observe = take_visits();
     // 998 finished steps: the next one is not yet the last allowed.
     assert!(!f.runner.step_limits(&key()).await.unwrap().final_step);
@@ -1428,7 +1428,7 @@ async fn the_run_summary_column_carries_no_tool_calls() {
         .await
         .unwrap();
     f.host.answer(&f.host.only(), "answer", Some("call-1"));
-    f.runner.observe(&key()).await;
+    f.observe(&key()).await;
     let run_id = first["run_id"].as_str().unwrap();
     let (record, summary): (String, String) = f
         .store

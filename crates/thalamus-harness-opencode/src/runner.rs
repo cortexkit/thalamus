@@ -22,6 +22,8 @@ mod http;
 mod ids;
 mod read_surface;
 pub use events::EventStamp;
+/// Private run ownership encoded after the native id's ordering prefix.
+pub fn native_run_start(mid: &str) -> Option<bool> { ids::run_start(mid) }
 #[cfg(test)]
 mod tests;
 
@@ -147,6 +149,8 @@ struct Checkpoint {
     epoch_parent: Option<String>,
     #[serde(default)]
     epoch_announced: bool,
+    #[serde(default)]
+    reserved_deliveries: std::collections::BTreeSet<String>,
 }
 struct Session {
     checkpoint: Checkpoint,
@@ -386,7 +390,25 @@ impl Runner {
         ) {
             return Ok(admission.receipt);
         }
+        if state.checkpoint.reserved_deliveries.remove(&admission.receipt.request.delivery_id.0) { self.save(&state)?; }
         self.drive(&mut state, admission.receipt).await
+    }
+
+    /// Reserve immutable native ids without handing the prompt to OpenCode. The
+    /// checkpoint prevents maintenance or restart from bypassing shim staging.
+    pub async fn prepare_ids(&self, handle: &SessionHandle, request: DeliveryRequest) -> Result<Receipt, RunnerError> {
+        let session = self.session(handle)?;
+        let mut state = session.lock().await;
+        if state.checkpoint.handle != *handle || state.checkpoint.status == SessionStatus::Closed || request.session != handle.id { return Err(RunnerError::NotAdmitted); }
+        state.checkpoint.reserved_deliveries.insert(request.delivery_id.0.clone());
+        self.save(&state)?;
+        let mut receipt = self.inner.ledger.lock().unwrap_or_else(|p| p.into_inner()).accept(request, self.inner.clock.now())?.receipt;
+        if receipt.state == ReceiptState::Accepted && receipt.host_metadata.is_none() {
+            let recent = self.read_recent(handle).await?;
+            let metadata = ids::allocate(&receipt.request, self.inner.clock.now(), &recent)?;
+            receipt = self.inner.ledger.lock().unwrap_or_else(|p| p.into_inner()).bind_host_metadata(&receipt.request.delivery_id, metadata)?;
+        }
+        Ok(receipt)
     }
     async fn drive(
         &self,
@@ -402,6 +424,7 @@ impl Runner {
         if receipt.state != ReceiptState::Accepted {
             return Ok(receipt);
         }
+        if state.checkpoint.reserved_deliveries.contains(&receipt.request.delivery_id.0) { return Ok(receipt); }
         if self.inner.clock.now().0 > receipt.hold_deadline.0 {
             return self.transition(
                 &receipt.request.delivery_id,
@@ -425,12 +448,12 @@ impl Runner {
             return Ok(held);
         }
         if receipt.host_metadata.is_none() {
-            let history = match self.read_history(&state.checkpoint.handle).await {
+            let history = match self.read_recent(&state.checkpoint.handle).await {
                 Ok(history) => history,
                 Err(_) => return Ok(receipt),
             };
             let metadata = ids::allocate(
-                &receipt.request.delivery_id,
+                &receipt.request,
                 self.inner.clock.now(),
                 &history,
             )?;

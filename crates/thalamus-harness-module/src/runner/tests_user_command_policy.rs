@@ -20,7 +20,7 @@ async fn user_command_policy_is_plan_derived_and_survives_recovery_and_lineage_r
         assert_eq!(marker(&f).as_deref(), Some(expected));
         f.host.answer(&f.host.only(), "done", None);
         let key = owner().session_ref().unwrap();
-        f.runner.observe(&key).await;
+        f.observe(&key).await;
         let before = marker(&f);
         let lineage = f.runner.session(&key).unwrap().unwrap().lineage;
         {
@@ -30,7 +30,7 @@ async fn user_command_policy_is_plan_derived_and_survives_recovery_and_lineage_r
             message["parts"][0]["text"] = json!("a real native edit starts another lineage");
             session.rows[0] = message.to_string();
         }
-        f.runner.observe(&key).await;
+        f.observe(&key).await;
         assert_ne!(f.runner.session(&key).unwrap().unwrap().lineage, lineage);
         assert_eq!(
             marker(&f),
@@ -63,7 +63,7 @@ async fn user_command_missing_policy_refuses_before_and_after_recovery_without_w
     install(&f);
     admit(&f, plan(&["magic-context"], None)).await.unwrap();
     f.host.answer(&f.host.only(), "done", None);
-    f.runner.observe(&owner().session_ref().unwrap()).await;
+    f.observe(&owner().session_ref().unwrap()).await;
     f.store
         .with_conn(|conn| {
             conn.execute(

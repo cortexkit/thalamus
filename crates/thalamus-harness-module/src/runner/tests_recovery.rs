@@ -184,7 +184,7 @@ async fn refused_readmission_names_the_session_failure_and_records_the_run_crash
     );
     assert!(matches!(
         f.runner
-            .compaction_step(&owner().session_ref().unwrap(), &[])
+            .compaction_hold(&owner().session_ref().unwrap())
             .await,
         crate::compaction::service::StepOutcome::Unavailable("session_ended")
     ));
@@ -289,7 +289,7 @@ async fn undispatched_call_is_dropped_from_reads_and_every_later_model_view() {
         .unwrap();
     assert!(calls["calls"].as_array().unwrap().is_empty());
     let crate::compaction::service::StepOutcome::Send(view) =
-        f.runner.compaction_step(&session_ref, &[]).await
+        f.runner.compaction_hold(&session_ref).await
     else {
         panic!("step refused")
     };
@@ -300,7 +300,7 @@ async fn undispatched_call_is_dropped_from_reads_and_every_later_model_view() {
     f.restart();
     f.runner.set_compaction(compaction);
     let crate::compaction::service::StepOutcome::Send(next) =
-        f.runner.compaction_step(&session_ref, &[]).await
+        f.runner.compaction_hold(&session_ref).await
     else {
         panic!("step refused")
     };
@@ -1106,7 +1106,7 @@ async fn a_transient_observation_relaunch_does_not_retire_the_session() {
     forget_hosts(&f.host);
     *f.host.refuse.lock().unwrap() = Some(json!({"error":"transport_unavailable"}));
     let key = owner().session_ref().unwrap();
-    f.runner.observe(&key).await;
+    f.observe(&key).await;
     assert!(f
         .runner
         .session(&key)
