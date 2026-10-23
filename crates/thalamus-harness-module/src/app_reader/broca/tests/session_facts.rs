@@ -495,7 +495,13 @@ async fn samples() -> Vec<(&'static str, Value)> {
 /// their `SHA256SUMS` there instead of comparing.
 #[tokio::test]
 async fn the_session_fact_samples_are_what_the_handlers_answer() {
-    let samples = samples().await;
+    // The set was recorded before rows carried part identities. Those members are
+    // additive, so without them the replies must still be the recorded bytes; the
+    // `phone-reader-broca-v2-keys` set pins the members themselves.
+    let mut samples = samples().await;
+    for (_, reply) in &mut samples {
+        thalamus_app_reader::broca_entries::without_part_identity(reply);
+    }
     for (name, reply) in &samples {
         assert_send_members(name, reply);
     }

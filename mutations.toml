@@ -17317,3 +17317,50 @@ select = "expected"
 platforms = ["linux"]
 expect_red = ["host::tests::sweep_reports_busy_dead_owner_orphan_without_signalling"]
 expect_message = "recovery signalled the orphan"
+
+# Part identities on the apps' transcript rows: partKey, partIndex and callId.
+
+[[control]]
+id = "app-reader-part-index-is-the-stored-position"
+guards = "A display part's partIndex is its block's position in the stored message, never its position in the row."
+file = "crates/thalamus-app-reader/src/broca_entries.rs"
+old = "value[PART_INDEX] = json!(stored);"
+new = "value[PART_INDEX] = json!(parts.len()); // NON-VACUITY BREAK: number parts by row position"
+test_file = "crates/thalamus-app-reader/src/broca_entries.rs"
+runner = "cargo"
+package = "thalamus-app-reader"
+target = "--lib"
+select = "expected"
+expect_red = ["broca_entries::tests::part_identity_names_the_stored_block_not_the_row_position", "broca_entries::tests::runner_parts_cap_arguments_drop_result_bodies_and_name_unknown_raw_kinds", "broca_entries::tests::unified_runner_projection_carries_reasoning_tool_file_and_injected_parts"]
+timeout_s = 120
+build_timeout_s = 600
+
+[[control]]
+id = "app-reader-tool-parts-carry-call-id"
+guards = "Every tool part carries its stored tool_call_id as callId, so a dropped tool result can land on its call."
+file = "crates/thalamus-app-reader/src/broca_entries.rs"
+old = "value[CALL_ID] = json!(id);"
+new = "let _ = id; // NON-VACUITY BREAK: drop callId from tool parts"
+test_file = "crates/thalamus-app-reader/src/broca_entries.rs"
+runner = "cargo"
+package = "thalamus-app-reader"
+target = "--lib"
+select = "expected"
+expect_red = ["broca_entries::tests::part_identity_names_the_stored_block_not_the_row_position", "broca_entries::tests::a_tool_result_in_a_later_message_lands_on_its_call_by_call_id", "broca_entries::tests::broca_tool_call_page_vector_matches_opencode_shape_without_result_bodies"]
+timeout_s = 120
+build_timeout_s = 600
+
+[[control]]
+id = "app-reader-watch-notices-carry-part-keys"
+guards = "Transcript watch notices carry the same part identities as page reads and claim replies."
+file = "crates/thalamus-app-reader/src/transcript_watch.rs"
+old = 'reply["answers"] = Value::Object(claim.clone());'
+new = 'reply["answers"] = Value::Object(claim.clone()); for turn in reply["newTurns"].as_array_mut().into_iter().flatten() { for part in turn["parts"].as_array_mut().into_iter().flatten() { part.as_object_mut().map(|part| part.remove("partKey")); } } // NON-VACUITY BREAK: watch notices lose partKey'
+test_file = "crates/thalamus-harness-module/src/app_reader/broca/tests/part_keys.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::broca::tests::part_keys::page_claim_and_watch_serve_the_same_part_identities", "app_reader::broca::tests::part_keys::the_part_key_samples_are_what_the_handlers_answer"]
+timeout_s = 600
+build_timeout_s = 1800

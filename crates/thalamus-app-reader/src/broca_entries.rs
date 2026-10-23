@@ -3,6 +3,23 @@
 //! Anthropic/OpenCode projections do not cover Broca entries.
 //! Ported from prefrontal-core at a13318fba1581db2776e91f4954744f35dbbbef6
 //! (`llm_runner_consumer::{mod,runtime,full_message}`), without runner dependencies.
+//!
+//! Every display part built from a stored content block carries that block's
+//! identity, so a consumer such as Magic Context can mark parts on the phone's
+//! transcript without relying on the display order:
+//! - `partKey`: the runner's own key for the block in its `session.read` entries.
+//!   For Broca (and the Claude Code gateway, which Broca serves) that is the
+//!   block's index in the stored message's `content`, written as a decimal string
+//!   so the member has one type across runners (OpenCode's keys are `prt_…` ids).
+//! - `partIndex`: the block's index in the stored message's `content`, counting
+//!   every stored block, including the ones no display part shows.
+//! - `callId`: on tool parts and `toolCalls` entries, the stored block's
+//!   `tool_call_id`.
+//!
+//! A member is left out when the stored message has no value for it: the
+//! placeholder row for an unreadable entry has no stored block, so its part
+//! carries neither key, and a tool block without a `tool_call_id` has no
+//! `callId`.
 
 use std::collections::{HashMap, VecDeque};
 
@@ -12,6 +29,13 @@ use serde_json::{json, Value};
 use crate::source::{ReadError, Row};
 
 const ARGUMENT_BYTES: usize = 2_048;
+
+/// The runner's key for a stored content block.
+pub const PART_KEY: &str = "partKey";
+/// A stored content block's position in its message, counting from 0.
+pub const PART_INDEX: &str = "partIndex";
+/// The stored call id of a tool call, or of the call a tool result answers.
+pub const CALL_ID: &str = "callId";
 
 #[derive(Deserialize)]
 struct Entry {
@@ -61,14 +85,24 @@ enum Part {
     Injected(String),
     Call { name: String, input: Value },
     Result { content: Value, is_error: bool },
-    File { index: usize, raw: Value },
+    File { raw: Value },
     Unknown(Value),
+}
+
+/// A decoded content block and where it sits in the stored message. Some stored
+/// blocks decode to nothing (encrypted reasoning, turn ends), so the position in
+/// `Parsed::parts` is not the stored position.
+struct Decoded {
+    /// The block's index in the stored message's `content`.
+    stored: usize,
+    /// The stored `tool_call_id`, kept for tool calls and results only.
+    call_id: Option<String>,
+    part: Part,
 }
 
 struct Parsed {
     entry: Entry,
-    parts: Vec<Part>,
-    ids: HashMap<usize, String>,
+    parts: Vec<Decoded>,
 }
 
 /// Decode a complete observed range before selecting app pages, so a tool result
@@ -80,22 +114,24 @@ pub fn rows(entries: &[Value], full: bool) -> Result<Vec<Row>, ReadError> {
         match serde_json::from_value::<Entry>(raw.clone()) {
             Ok(entry) if !entry.mid.is_empty() => {
                 let mut parts = Vec::new();
-                let mut ids = HashMap::new();
-                for (part_index, value) in entry.message.content.iter().cloned().enumerate() {
+                for (stored, value) in entry.message.content.iter().cloned().enumerate() {
                     let call_id = tool_call_id(&value);
-                    if let Some(part) = decode_part(value, part_index) {
-                        if matches!(part, Part::Call { .. } | Part::Result { .. }) {
-                            if let Some(id) = call_id {
-                                ids.insert(parts.len(), id);
-                            }
-                        }
-                        parts.push(part);
+                    if let Some(part) = decode_part(value) {
+                        let call_id = call_id
+                            .filter(|_| matches!(part, Part::Call { .. } | Part::Result { .. }));
+                        parts.push(Decoded {
+                            stored,
+                            call_id,
+                            part,
+                        });
                     }
                 }
-                parsed.push(Some(Parsed { entry, parts, ids }));
+                parsed.push(Some(Parsed { entry, parts }));
             }
             _ => {
                 // A broken payload must remain visible, but an identity cannot be invented.
+                // Its placeholder part stands for no stored block, so it carries no
+                // `partKey` or `partIndex`.
                 let mid = raw["mid"]
                     .as_str()
                     .filter(|mid| !mid.is_empty())
@@ -131,6 +167,40 @@ pub fn rows(entries: &[Value], full: bool) -> Result<Vec<Row>, ReadError> {
         .collect())
 }
 
+/// Remove the part identity members (`partKey`, `partIndex`, `callId`) from every
+/// row under `value`, giving the bytes a reader served before it carried them.
+/// File parts keep `partIndex`, which they carried before the other parts did.
+/// Tests use this to hold new replies to sample sets recorded without the members.
+pub fn without_part_identity(value: &mut Value) {
+    match value {
+        Value::Object(object) => {
+            if let Some(Value::Array(parts)) = object.get_mut("parts") {
+                for part in parts.iter_mut().filter_map(Value::as_object_mut) {
+                    part.remove(PART_KEY);
+                    part.remove(CALL_ID);
+                    if part.get("type").and_then(Value::as_str) != Some("file") {
+                        part.remove(PART_INDEX);
+                    }
+                }
+            }
+            if let Some(Value::Array(calls)) = object.get_mut("toolCalls") {
+                for call in calls.iter_mut().filter_map(Value::as_object_mut) {
+                    call.remove(CALL_ID);
+                }
+            }
+            // Rows sit under `messages`, `newTurns` or a `resync` page. A part's own
+            // members (a tool's arguments, say) are message content, not rows.
+            for (key, child) in object.iter_mut() {
+                if key != "parts" && key != "toolCalls" {
+                    without_part_identity(child);
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(without_part_identity),
+        _ => {}
+    }
+}
+
 fn tool_call_id(value: &Value) -> Option<String> {
     value
         .get("tool_call_id")
@@ -140,7 +210,7 @@ fn tool_call_id(value: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
-fn decode_part(value: Value, index: usize) -> Option<Part> {
+fn decode_part(value: Value) -> Option<Part> {
     let text_part = |text: String| {
         if text.trim_start().starts_with("<system-reminder>") {
             Part::Injected(text)
@@ -175,7 +245,6 @@ fn decode_part(value: Value, index: usize) -> Option<Part> {
                         .unwrap_or_else(|| body(&Value::Object(map.clone()))),
                 ),
                 Some("file" | "artifact") => Part::File {
-                    index,
                     raw: Value::Object(map),
                 },
                 Some("tool_call") => Part::Call {
@@ -221,9 +290,9 @@ fn tool_outcomes(messages: &[Option<Parsed>], full: bool) -> HashMap<(usize, usi
         .enumerate()
         .filter_map(|(i, m)| m.as_ref().map(|m| (i, m)))
     {
-        for (part_index, part) in message.parts.iter().enumerate() {
-            let id = message.ids.get(&part_index).map(String::as_str);
-            match part {
+        for (part_index, decoded) in message.parts.iter().enumerate() {
+            let id = decoded.call_id.as_deref();
+            match &decoded.part {
                 Part::Call { .. } => unanswered.push_back((index, part_index, id)),
                 Part::Result { content, is_error } => {
                     let slot = match id {
@@ -267,7 +336,7 @@ fn project(
     let text = message
         .parts
         .iter()
-        .filter_map(|part| match part {
+        .filter_map(|decoded| match &decoded.part {
             Part::Text(text) | Part::Injected(text) => Some(text.as_str()),
             _ => None,
         })
@@ -276,8 +345,9 @@ fn project(
     let mut calls = Vec::new();
     let mut summaries = Vec::new();
     let mut incomplete = Vec::new();
-    for (part_index, part) in message.parts.iter().enumerate() {
-        let value = match part {
+    for (part_index, decoded) in message.parts.iter().enumerate() {
+        let stored = decoded.stored;
+        let mut value = match &decoded.part {
             Part::Text(text) => json!({"type":"text", "text":text}),
             Part::Reasoning(text) => json!({"type":"reasoning", "text":text}),
             Part::Injected(text) => json!({"type":"injected", "text":text}),
@@ -317,6 +387,9 @@ fn project(
                 } else if full {
                     incomplete.push(name.to_string());
                 }
+                if let Some(id) = &decoded.call_id {
+                    call[CALL_ID] = json!(id);
+                }
                 calls.push(call);
                 summaries.push(name.to_string());
                 value
@@ -326,9 +399,15 @@ fn project(
             }
             Part::Result { .. } => continue,
             Part::File { .. } | Part::Unknown(_) if full => continue,
-            Part::File { index, raw } => file_part(*index, raw),
+            Part::File { raw } => file_part(stored, raw),
             Part::Unknown(raw) => json!({"type":"text", "text":body(raw)}),
         };
+        // The stored block's identity, never the part's position in this row.
+        value[PART_KEY] = json!(stored.to_string());
+        value[PART_INDEX] = json!(stored);
+        if let Some(id) = &decoded.call_id {
+            value[CALL_ID] = json!(id);
+        }
         parts.push(value);
     }
     let files: Vec<Value> = parts
@@ -336,10 +415,10 @@ fn project(
         .filter(|part| part["type"] == "file")
         .map(|part| {
             let mut descriptor = part.clone();
-            descriptor
-                .as_object_mut()
-                .expect("file object")
-                .remove("type");
+            let descriptor_fields = descriptor.as_object_mut().expect("file object");
+            descriptor_fields.remove("type");
+            // `files` already named each file's `partIndex`; it stays as it was.
+            descriptor_fields.remove(PART_KEY);
             descriptor
         })
         .collect();
@@ -499,8 +578,13 @@ mod tests {
                 value
             })
             .collect();
-        assert_eq!(json!(actual), vector["reply"]["messages"]);
-        let serialized = json!(actual).to_string();
+        // The vector predates the part identity members, which are additive: without
+        // them the page is exactly the pinned one.
+        let mut actual = json!(actual);
+        assert_eq!(actual[1]["parts"][1][CALL_ID], "call_read_1");
+        without_part_identity(&mut actual);
+        assert_eq!(actual, vector["reply"]["messages"]);
+        let serialized = actual.to_string();
         assert!(!serialized.contains("RESULT-BODY"));
         assert!(!serialized.contains("\"content\""));
     }
@@ -560,7 +644,8 @@ mod tests {
         assert_eq!(turn["toolCalls"][0]["arguments"], parts[0]["arguments"]);
         assert_eq!(
             parts[1],
-            json!({"type":"text", "text":"{\"trace\":\"opaque\",\"type\":\"provider_trace\"}"})
+            json!({"type":"text", "text":"{\"trace\":\"opaque\",\"type\":\"provider_trace\"}",
+                PART_KEY:"3", PART_INDEX:3})
         );
         assert!(!turn.to_string().contains(&large_body));
     }
@@ -651,5 +736,126 @@ mod tests {
             .as_str()
             .unwrap()
             .ends_with("for read"));
+    }
+
+    /// (row position, `partKey`, `partIndex`, `callId`) for each display part.
+    fn identities(display: &Value) -> Vec<(usize, Value, Value, Value)> {
+        display["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .map(|(at, part)| {
+                (
+                    at,
+                    part[PART_KEY].clone(),
+                    part[PART_INDEX].clone(),
+                    part[CALL_ID].clone(),
+                )
+            })
+            .collect()
+    }
+
+    /// Encrypted reasoning and a turn end are stored but never shown, and a page read
+    /// folds a tool result into its call (a full read shows it as its own part), so
+    /// shown parts sit earlier in the row than in the stored message. The
+    /// identities follow the stored message.
+    #[test]
+    fn part_identity_names_the_stored_block_not_the_row_position() {
+        let content = json!([
+            {"type":"redacted_reasoning", "data":"encrypted"},
+            {"type":"reasoning", "text":"check the year"},
+            {"type":"text", "text":""},
+            {"type":"tool_call", "tool_call_id":"call_a", "name":"bash", "input":{"command":"date"}},
+            {"type":"tool_result", "tool_call_id":"call_a", "content":"2026\n"},
+            {"type":"turn_end"},
+            {"type":"text", "text":"It is 2026."},
+            {"type":"tool_call", "name":"read", "input":{"filePath":"x"}},
+            {"type":"file", "mime":"image/png", "filename":"proof.png"},
+        ]);
+        let page = rows(&[entry(content.clone())], false).unwrap();
+        let display = &page[0].display;
+        let null = Value::Null;
+        assert_eq!(
+            identities(display),
+            [
+                (0, json!("1"), json!(1), null.clone()),
+                (1, json!("2"), json!(2), null.clone()),
+                (2, json!("3"), json!(3), json!("call_a")),
+                (3, json!("6"), json!(6), null.clone()),
+                // A call stored without an id has no `callId`, never an invented one.
+                (4, json!("7"), json!(7), null.clone()),
+                (5, json!("8"), json!(8), null.clone()),
+            ]
+        );
+        assert_eq!(display["parts"][2]["outputBytes"], 5);
+        assert_eq!(display["toolCalls"][0][CALL_ID], "call_a");
+        assert!(display["toolCalls"][1].get(CALL_ID).is_none());
+        // `files` keeps the shape it had: a `partIndex` and no `partKey`.
+        assert_eq!(
+            display["files"],
+            json!([{"partIndex":8, "mime":"image/png", "filename":"proof.png"}])
+        );
+
+        // The full read shows the result as its own part, which lands on its call.
+        let full = rows(&[entry(content)], true).unwrap();
+        assert_eq!(
+            identities(&full[0].display),
+            [
+                (0, json!("1"), json!(1), null.clone()),
+                (1, json!("2"), json!(2), null.clone()),
+                (2, json!("3"), json!(3), json!("call_a")),
+                (3, json!("4"), json!(4), json!("call_a")),
+                (4, json!("6"), json!(6), null.clone()),
+                (5, json!("7"), json!(7), null.clone()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_tool_result_in_a_later_message_lands_on_its_call_by_call_id() {
+        let call = entry(json!([
+            {"type":"text", "text":"Looking."},
+            {"type":"tool_call", "tool_call_id":"call_b", "name":"read", "input":{}},
+        ]));
+        let result = json!({"mid":"m13", "ordinal":13, "message":{"role":"tool", "content":[
+            {"type":"tool_result", "tool_call_id":"call_b", "output":"ok"}]}});
+        let page = rows(&[call, result], false).unwrap();
+        let tool = &page[0].display["parts"][1];
+        assert_eq!(
+            (&tool[CALL_ID], &tool[PART_KEY], &tool[PART_INDEX]),
+            (&json!("call_b"), &json!("1"), &json!(1))
+        );
+        assert_eq!(page[0].display["toolCalls"][0][CALL_ID], "call_b");
+        assert_eq!(page[1].display["parts"], json!([]));
+    }
+
+    #[test]
+    fn the_unreadable_placeholder_part_carries_no_part_identity() {
+        let broken = json!({"mid":"broken", "ordinal":13, "message":{"content":false}});
+        let page = rows(&[broken], false).unwrap();
+        let part = &page[0].display["parts"][0];
+        assert_eq!(part["text"], "[Unreadable transcript entry]");
+        for member in [PART_KEY, PART_INDEX, CALL_ID] {
+            assert!(part.get(member).is_none(), "{member}: {part}");
+        }
+    }
+
+    #[test]
+    fn removing_part_identity_leaves_file_indexes_and_tool_arguments_alone() {
+        let mut reply = json!({"messages":[{"parts":[
+            {"type":"text", "text":"a", PART_KEY:"0", PART_INDEX:0},
+            {"type":"file", PART_KEY:"1", PART_INDEX:1},
+            {"type":"tool", CALL_ID:"c", "arguments":{"parts":[{PART_KEY:"kept"}]}},
+        ], "toolCalls":[{"name":"read", CALL_ID:"c"}]}]});
+        without_part_identity(&mut reply);
+        assert_eq!(
+            reply,
+            json!({"messages":[{"parts":[
+                {"type":"text", "text":"a"},
+                {"type":"file", PART_INDEX:1},
+                {"type":"tool", "arguments":{"parts":[{PART_KEY:"kept"}]}},
+            ], "toolCalls":[{"name":"read"}]}]})
+        );
     }
 }

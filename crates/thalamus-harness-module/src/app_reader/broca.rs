@@ -2605,5 +2605,6 @@ mod tests {
         );
     }
 
+    mod part_keys;
     mod session_facts;
 }
