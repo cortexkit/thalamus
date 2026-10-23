@@ -292,6 +292,16 @@ pub struct Binding {
     pub role_versions: Option<BTreeMap<String, String>>,
 }
 impl Binding {
+    /// The scope owner chooses the session folder. Older daemons omit it, so their
+    /// routes keep using the bound project root.
+    pub fn project_root(&self) -> &std::path::Path {
+        self.stamp
+            .as_ref()
+            .and_then(|stamp| stamp.workdir.as_deref())
+            .map(std::path::Path::new)
+            .unwrap_or(&self.identity.project_root)
+    }
+
     /// A compaction provider binds `runner` and names the session by the same
     /// `(project_root, session)`; the session itself is keyed under `opencode`.
     ///
@@ -305,7 +315,7 @@ impl Binding {
         };
         Ok(cortexkit_role_llm_runner::session_ref(
             harness,
-            &canonical_root(&self.identity.project_root)?,
+            &canonical_root(self.project_root())?,
             &self.identity.session,
         ))
     }
@@ -435,6 +445,14 @@ pub(crate) struct SessionRecord {
     /// transient failure such as a startup timeout leaves it unset, and recovery retries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_reason: Option<String>,
+}
+impl SessionRecord {
+    fn project_id(&self) -> Option<&str> {
+        self.launch
+            .scope
+            .as_ref()
+            .and_then(|scope| scope.project_id.as_deref())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

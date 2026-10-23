@@ -62,9 +62,9 @@ pub(crate) fn manifest_declaring(
         .trust_tier(Some(TrustTier::FirstParty))
         .capabilities(Some(CapabilityDeclarations {
             provides: if declare_agent_data {
-                vec![cortexkit_role_agent_data::PROVIDES.into(), subc_protocol::scope::FLOW_SCOPES_CAPABILITY.into()]
+                vec![cortexkit_role_agent_data::PROVIDES.into(), subc_protocol::scope::FLOW_SCOPES_CAPABILITY.into(), subc_protocol::scope::SCOPE_WORKDIR_CAPABILITY.into()]
             } else {
-                vec![subc_protocol::scope::FLOW_SCOPES_CAPABILITY.into()]
+                vec![subc_protocol::scope::FLOW_SCOPES_CAPABILITY.into(), subc_protocol::scope::SCOPE_WORKDIR_CAPABILITY.into()]
             },
             requires: vec![],
             must_never_reach: vec![],

@@ -4,7 +4,9 @@
 (`cortexkit-role-llm-runner` **=0.5.2**, published on crates.io) for sessions it runs in a private OpenCode 1
 host. A consumer drives these sessions exactly as it drives any other runner: every op
 is a `{method, params}` request on a session-bound management route to
-`thalamus-harness`. The session is the route bind's `(harness, project_root, session)`.
+`thalamus-harness`. The session is `(harness, project_root, session)`: the harness and
+session come from the route bind, while the project root is the scope stamp's
+`workdir` when present, otherwise the bind's `project_root`.
 It is keyed by its `session_ref` (contract §14.1). The user-command invoke/status
 requests explicitly repeat that reference (§9.10); it must match the bound route
 and cannot select another session.
@@ -63,6 +65,15 @@ records, including unknown outcomes, expire after 24 hours or at session end.
   the agent, the deny rules and the disabled built-ins, plus the frozen
   plan's tools as native-tool registrations, each named by its provider module. The
   admission reply carries the baseline. The bind's `harness` must be `opencode`.
+- **Session project.** The module declares `scope-workdir/v1`. A daemon that supports
+  it stamps the scope owner's canonical `workdir` and optional opaque `project_id`.
+  The stamped folder wins over the route's root for admission, runner references,
+  tool routes and Magic Context's Setup binding. A missing stamp or a stamp without
+  `workdir` retains the bind-root behavior, including on older daemons. The optional
+  stamped project ID is persisted with the launch scope and accompanies outgoing
+  native-tool, compaction and MC UI project binds as attribution; it changes neither
+  `session_ref` nor delivery authority. The module does not infer a project ID from
+  the folder or trust a caller-supplied bind ID in place of the stamp.
 - **System text.** Runner system text is not a private-host `instructions` file.
   The module composes the host's own system text, frozen on the lineage's first
   conversation request, then exactly `"\n\n"`, then the admitted plan's system
@@ -95,12 +106,12 @@ records, including unknown outcomes, expire after 24 hours or at session end.
     the working directory and workspace root. Before the runner freezes the host text,
     it replaces every occurrence of the folder's path, both as the module created it and
     as the filesystem resolves it (`/var` and `/private/var` on macOS), with the plan's
-    root, the bind identity's `project_root`; a path below the folder becomes the same
+    root selected at admission; a path below the folder becomes the same
     path below the root. The block's exact `Is directory a git repo: yes|no` line, when
     present, reports whether the root is a git repository, found as OpenCode finds one.
     Nothing else in the text changes, and every later request replays the frozen bytes.
-  - *Roots stay the plan's.* The session is still named by the bind identity's project
-    root: the ledger, `session_ref`, agent data, session events, Magic Context's binding,
+  - *Roots stay the plan's.* The session is still named by the project root selected
+    at admission: the ledger, `session_ref`, agent data, session events, Magic Context's binding,
     restart recovery and the plan's tool routes all use it, never OpenCode's session
     directory. The plugin's Magic Context lane checks a session against the host's
     session folder, and takes the project from the module's binding.

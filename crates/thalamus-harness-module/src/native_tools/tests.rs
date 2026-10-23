@@ -253,6 +253,27 @@ fn scoped_route_open_preserves_core_selector_and_host_identity() {
     assert_eq!(body["consumer_identity"]["module_id"], crate::MODULE_ID);
 }
 
+#[test]
+fn project_attribution_does_not_change_scope_authority() {
+    let original = scope();
+    let mut attributed = original.clone();
+    attributed.project_id = Some("opaque-project".into());
+    assert_eq!(original.selector(), attributed.selector());
+    assert_eq!(original.ledger_id(), attributed.ledger_id());
+    let body = subc_route::open_body(
+        std::path::Path::new("/project"),
+        "tools",
+        Some("ses_host"),
+        Some(&attributed),
+        ConsumerIdentity {
+            module_id: crate::MODULE_ID.into(),
+            launch_nonce: "test".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(body["identity"]["project_id"], "opaque-project");
+}
+
 #[tokio::test]
 async fn correlated_drain_frames_settle_every_held_request() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();

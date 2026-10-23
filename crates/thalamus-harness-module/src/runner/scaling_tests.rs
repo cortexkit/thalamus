@@ -104,7 +104,7 @@ pub(super) fn production_steps(
     }
     struct NoRoutes;
     impl crate::compaction::service::Routes for NoRoutes {
-        fn client(&self, _: &str, _: &str) -> Client {
+        fn client(&self, _: &str, _: crate::compaction::service::Project<'_>) -> Client {
             Client::new(Arc::new(NoProvider))
         }
     }

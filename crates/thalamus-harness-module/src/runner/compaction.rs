@@ -6,8 +6,8 @@ use super::*;
 use crate::compaction::{
     opencode::WrittenMarker,
     service::{
-        Lineage, LostFloors, SetupFailure, SetupInput, StepInput, StepOutcome, StepRefusal,
-        Transition,
+        Lineage, LostFloors, Project, SetupFailure, SetupInput, StepInput, StepOutcome,
+        StepRefusal, Transition,
     },
     source::EntrySource,
 };
@@ -290,7 +290,10 @@ impl Runner {
                 SetupInput {
                     session_ref,
                     session: &session.session,
-                    project_root: &project_root,
+                    project: Project {
+                        root: &project_root,
+                        id: session.project_id(),
+                    },
                     model: &model,
                     variant: session.launch.variant.as_deref(),
                     // The runner mints the lineage at admission and its reads report it
@@ -794,7 +797,10 @@ impl Runner {
             .step(
                 StepInput {
                     lin: lineage_of(session_ref, &session, source.as_ref()),
-                    project_root: &project_root,
+                    project: Project {
+                        root: &project_root,
+                        id: session.project_id(),
+                    },
                 },
                 &mut record,
             )
@@ -997,7 +1003,10 @@ impl Runner {
                         Some((
                             lineage_of(&session_ref, session, source.as_ref()),
                             provider.as_str(),
-                            &project_root,
+                            Project {
+                                root: &project_root,
+                                id: session.project_id(),
+                            },
                         )),
                     )
                     .await

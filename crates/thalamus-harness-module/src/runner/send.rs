@@ -608,8 +608,9 @@ impl Runner {
             owner: stamp.owner.clone(),
             scope_ref: stamp.scope_ref.clone(),
             epoch: stamp.scope_epoch,
+            project_id: stamp.project_id.clone(),
         });
-        let project_root = binding.identity.project_root.to_string_lossy().into_owned();
+        let project_root = binding.project_root().to_string_lossy().into_owned();
         let previous = self
             .store
             .read(session_ref, |tx| tx.session::<SessionRecord>())?;

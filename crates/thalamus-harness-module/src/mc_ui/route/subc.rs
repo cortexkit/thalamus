@@ -29,8 +29,10 @@ pub(super) fn open_body(
     session: &str,
     nonce: &str,
 ) -> serde_json::Value {
+    let mut binding = BindIdentity::new(root.to_path_buf(), harness, session);
+    binding.project_id = scope.project_id.clone();
     json!({"op":"route.open", "target":RouteTarget::ToolProvider { module_id:"magic-context".into() },
-        "identity":BindIdentity::new(root.to_path_buf(), harness, session),
+        "identity":binding,
         "consumer_identity":{"module_id":crate::MODULE_ID,"launch_nonce":nonce},
         "scope":scope.selector(), "role_versions":{"tool-provider":"v1"}})
 }

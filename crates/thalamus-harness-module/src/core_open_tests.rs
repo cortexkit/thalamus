@@ -67,6 +67,27 @@ async fn scope_epoch_rotation_keeps_the_same_host() {
 }
 
 #[tokio::test]
+async fn scope_project_attribution_keeps_the_same_open_identity() {
+    let root = Scratch(scratch::scratch("core-project-attribution"));
+    let (_, manager) = manager(&root.0, fake_config(&root.0, true));
+    let mut params = params(&root.0);
+    params.scope = Some(
+        serde_json::from_value(
+            json!({"owner":"reserved:prefrontal-core","ref":"worker","epoch":1}),
+        )
+        .unwrap(),
+    );
+    let first = manager.open_managed(OWNER, &params, None).await.unwrap();
+    assert_eq!(first["ok"], true, "{first}");
+    params.scope.as_mut().unwrap().project_id = Some("opaque-project".into());
+    assert_eq!(
+        manager.open_managed(OWNER, &params, None).await.unwrap(),
+        first
+    );
+    assert_eq!(hosts(&manager).await, 1);
+}
+
+#[tokio::test]
 async fn open_retry_does_not_start_a_second_host() {
     let root = Scratch(scratch::scratch("core-retry"));
     let (ledger, manager) = manager(&root.0, fake_config(&root.0, true));

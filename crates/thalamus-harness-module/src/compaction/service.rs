@@ -222,9 +222,16 @@ pub struct MarkerRecord {
     pub written: WrittenMarker,
 }
 
+/// Session project attribution travels with its folder on every provider bind.
+#[derive(Clone, Copy)]
+pub struct Project<'a> {
+    pub root: &'a str,
+    pub id: Option<&'a str>,
+}
+
 /// The provider route a session's provider is reached on.
 pub trait Routes: Send + Sync {
-    fn client(&self, provider: &str, project_root: &str) -> Client;
+    fn client(&self, provider: &str, project: Project<'_>) -> Client;
 }
 
 /// What a model step renders: the shim's view version and the edits it applies.
@@ -322,7 +329,7 @@ fn store_error(error: impl std::fmt::Display) -> crate::Error {
 pub struct SetupInput<'a> {
     pub session_ref: &'a str,
     pub session: &'a str,
-    pub project_root: &'a str,
+    pub project: Project<'a>,
     pub model: &'a str,
     pub variant: Option<&'a str>,
     pub lineage: Option<&'a str>,
@@ -591,9 +598,7 @@ impl Compaction {
             reason,
             provider_code: None,
         };
-        let client = self
-            .routes
-            .client(&record.item.provider, input.project_root);
+        let client = self.routes.client(&record.item.provider, input.project);
         let described = self
             .described
             .lock()
@@ -1051,7 +1056,7 @@ impl Compaction {
 /// The inputs of one model step.
 pub struct StepInput<'a> {
     pub lin: Lineage<'a>,
-    pub project_root: &'a str,
+    pub project: Project<'a>,
 }
 
 impl Compaction {
@@ -1073,14 +1078,14 @@ impl Compaction {
         input: StepInput<'_>,
         record: &mut SessionCompaction,
     ) -> Result<StepOutcome, crate::Error> {
-        let StepInput { lin, project_root } = input;
+        let StepInput { lin, project } = input;
         let Some(setup) = record.setup.clone() else {
             return Ok(StepOutcome::Unavailable("compaction_setup_missing"));
         };
         let engine = self.engine(lin.session_ref)?;
         let facts = lin.source.facts(lin.count())?;
         let (provider, model) = lin.step_model(&facts)?;
-        let client = self.routes.client(&record.item.provider, project_root);
+        let client = self.routes.client(&record.item.provider, project);
         let mut state = self.state(lin.session_ref)?;
         state.learn_overhead(&facts);
         // A changed model rewrites the cached prefix anyway: give the provider a short
@@ -1249,12 +1254,12 @@ impl Compaction {
     pub async fn receive(
         &self,
         delivery: &dyn super::consumer::Delivery,
-        lin: Option<(Lineage<'_>, &str, &str)>,
+        lin: Option<(Lineage<'_>, &str, Project<'_>)>,
     ) -> Result<(), crate::Error> {
         match lin {
-            Some((lin, provider, project_root)) if provider == delivery.provider() => {
+            Some((lin, provider, project)) if provider == delivery.provider() => {
                 let engine = self.engine(lin.session_ref)?;
-                let client = self.routes.client(provider, project_root);
+                let client = self.routes.client(provider, project);
                 super::consumer::receive_from(
                     delivery,
                     &client,

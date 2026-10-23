@@ -45,6 +45,7 @@ fn scope() -> crate::management::SessionScope {
         },
         scope_ref: "session".into(),
         epoch: 3,
+        project_id: None,
     }
 }
 fn stamp(agent: Option<&str>, flow: Option<&str>) -> ScopeStamp {
@@ -432,6 +433,7 @@ fn events_get_is_management_only_and_tool_calls_are_refused() {
     assert!(!provides.iter().any(|role| role["role"] == "tool_provider"));
     let manifest_text = serde_json::to_string(&manifest).unwrap();
     assert!(manifest_text.contains(subc_protocol::scope::FLOW_SCOPES_CAPABILITY));
+    assert!(manifest_text.contains(subc_protocol::scope::SCOPE_WORKDIR_CAPABILITY));
     assert!(!manifest_text.contains(cortexkit_role_tool_provider::PROVIDES));
     assert_eq!(manifest["events"].as_array().unwrap().len(), 5);
     let management_role = provides
