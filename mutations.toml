@@ -9807,6 +9807,21 @@ timeout_s = 600
 build_timeout_s = 1800
 
 [[control]]
+id = "gateway-reminder-digest-catches-changed-ck-mc-template"
+guards = "Attach refuses, by name, any of the 77 templates in Magic Context's served describe whose text no longer matches its declared digest."
+file = "crates/thalamus-module/src/reminders.rs"
+old = 'if declaration["digest"].as_str() != Some(order::template_digest(template).as_str()) {'
+new = 'if declaration["digest"].as_str().is_none_or(|digest| digest.len() != 64) { // NON-VACUITY BREAK: check only the digest is shaped like one, not that it names the template'
+test_file = "crates/thalamus-module/src/reminders/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["reminders::tests::attach_refuses_each_changed_ck_mc_template_by_name"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
 id = "gateway-reminder-attested-caller"
 guards = "A non-Magic-Context caller is refused before decoding a send or writing a record."
 file = "crates/thalamus-module/src/runner_read.rs"

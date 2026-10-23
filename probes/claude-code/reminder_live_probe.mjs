@@ -135,7 +135,7 @@ export async function run(args) {
     fake = await startFakeProvider()
     assertLoopback(fake.url)
     const fixture = path.join(root, 'fixture')
-    const describe = JSON.parse(fs.readFileSync(path.join(repository, 'crates/thalamus-module/testdata/role-describe-compaction-provider.json'), 'utf8'))
+    const describe = JSON.parse(fs.readFileSync(path.join(repository, 'crates/thalamus-module/testdata/role-describe-compaction-provider.ck-mc-203fea8b.json'), 'utf8'))
     const template = describe.reminder_templates.sender.templates.find((item) => item.id === 'mc.ctx_reduce.gentle.zero.h0.v1')
     const declaration = describe.reminder_templates.templates.find((item) => item.id === template.id)
     const expected = template.text.replaceAll('{tokens_k}', '24')

@@ -39,7 +39,7 @@ impl ModuleHandler for Provider {
         let answer = match name {
             "role.describe" => {
                 if self.0.join("reminder-mode").exists() {
-                    serde_json::from_str(include_str!("../../../../crates/thalamus-module/testdata/role-describe-compaction-provider.json")).unwrap()
+                    serde_json::from_str(include_str!("../../../../crates/thalamus-module/testdata/role-describe-compaction-provider.ck-mc-203fea8b.json")).unwrap()
                 } else {
                     json!({"majors":[{"version":"compaction-provider/v1","ops":contract::REQUIRED_OPS}],"implementation_version":"fake-0.3.1","capabilities":[],"serializer_profiles":["anthropic-messages"]})
                 }

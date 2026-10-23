@@ -43,10 +43,11 @@ signer attaches only to the replay's new connection file.
 
 In reminder mode (a `reminder-mode` file in the provider's state directory),
 `fake-async-provider` answers `role.describe` with
-`crates/thalamus-module/testdata/role-describe-compaction-provider.json`. That file
-is a mechanical conversion of ck-mc's 0.3 describe to llm-runner 0.4.0's template
-spelling, used until ck-mc's real 0.4.0 describe replaces it; its README,
-`crates/thalamus-module/testdata/README.md`, says how it is made.
+`crates/thalamus-module/testdata/role-describe-compaction-provider.ck-mc-203fea8b.json`.
+That file is Magic Context's own `role.describe` answer, copied byte for byte from
+ck-mc commit `203fea8b8c742a824421bcbce885865caf69d7c2`. Its README,
+`crates/thalamus-module/testdata/README.md`, gives the source path and checksum and
+says how to verify and replace it.
 
 The private-daemon proof takes prebuilt binaries, so build the gateway separately
 on the machine where the proof will run:
