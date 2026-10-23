@@ -383,7 +383,7 @@ impl Rig {
         let signer = self.bus.trust.signer.clone();
         let connection = self.connection_file();
         *self.signer.lock().unwrap() = Some(tokio::spawn(async move {
-            let _ = bus_subc_client_rs::serve_with(&connection, signer.manifest(), signer).await;
+            let _ = subc_client_rs::serve_with(&connection, signer.manifest(), signer).await;
         }));
         assert!(
             wait_file(&root.join(format!("{OWNER}.json")), Duration::from_secs(60)).await,

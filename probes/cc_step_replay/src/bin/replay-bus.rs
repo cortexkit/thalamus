@@ -20,7 +20,7 @@ async fn main() {
     .expect("private daemon connection file");
     let signer = bus.trust.signer.clone();
     let task = tokio::spawn(async move {
-        bus_subc_client_rs::serve_with(&connection, signer.manifest(), signer).await
+        subc_client_rs::serve_with(&connection, signer.manifest(), signer).await
     });
     #[cfg(unix)]
     {
