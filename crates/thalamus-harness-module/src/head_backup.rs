@@ -25,6 +25,7 @@ mod cleanup;
 pub mod cost_probe;
 mod incoming;
 mod notices;
+mod pauses;
 mod pi;
 mod resources;
 mod retention;
@@ -191,6 +192,7 @@ impl Backup {
         {
             return Err("head_backup_policy_schema_ahead".into());
         }
+        pauses::migrate(&store)?;
         if let Some(p) = &opencode {
             p.engine.enable_incremental()?;
             p.continuous
@@ -222,6 +224,7 @@ impl Backup {
         };
         backup.recover_incoming(true)?;
         backup.clean_startup()?;
+        backup.recheck_pi_pauses()?;
         backup.set_space(Arc::new(resources::VolumeSpace));
         Ok(backup)
     }
@@ -266,6 +269,11 @@ impl Backup {
         })?)
     }
     fn stop_code(error: &str) -> Option<&'static str> {
+        // Admission wraps ErrorBody in Debug text. Only its leading decision
+        // is authoritative; diagnostic messages may quote older stop codes.
+        let decision = error
+            .split_once("message: \"")
+            .map_or(error, |(_, value)| value);
         [
             "head_backup_stream_diverged",
             "head_backup_taken_over",
@@ -274,17 +282,15 @@ impl Backup {
             "pi_session_rewritten",
         ]
         .into_iter()
-        .find(|code| error.contains(code))
+        .find(|code| {
+            decision == *code
+                || decision
+                    .strip_prefix(*code)
+                    .is_some_and(|rest| rest.starts_with(':') || rest.starts_with('"'))
+        })
     }
-    fn pause(&self, reference: &str, code: &str) -> Result<()> {
-        self.store.with_conn(|c| {
-            c.execute(
-                "INSERT OR REPLACE INTO hb_pause VALUES (?1,?2)",
-                params![reference, code],
-            )?;
-            Ok(())
-        })?;
-        Ok(())
+    fn pause(&self, reference: &str, code: &str, cause: &str, now: u64) -> Result<()> {
+        pauses::record(&self.store, reference, code, cause, now)
     }
     fn scratch(&self) -> PathBuf {
         self.directory
@@ -586,7 +592,12 @@ impl Backup {
                         })
                         .map_err(unavailable)?;
                     if bound {
-                        self.pause(&reference.r#ref, code).map_err(unavailable)?;
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_err(unavailable)?
+                            .as_secs();
+                        self.pause(&reference.r#ref, code, &format!("{error:?}"), now)
+                            .map_err(unavailable)?;
                     }
                 }
             }
@@ -602,7 +613,9 @@ impl Backup {
         run: impl FnOnce(&mut Ledger, &dyn Door) -> std::result::Result<Value, ErrorBody>,
     ) -> std::result::Result<Value, ErrorBody> {
         if request.op() == Op::Status {
-            return run(ledger, door);
+            let mut status = run(ledger, door)?;
+            status["head_backup"] = serde_json::json!({"paused":self.pause_status().map_err(unavailable)?,"retrying":self.retry_status().map_err(unavailable)?});
+            return Ok(status);
         }
         let mut refs: Vec<_> = request
             .refs()

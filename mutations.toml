@@ -12179,7 +12179,7 @@ build_timeout_s = 1800
 id = "head-backup-terminal-refusal-pauses"
 guards = "Offset mismatch and writer-lease refusals persist a per-head stop instead of retrying admission every tick."
 file = "crates/thalamus-harness-module/src/head_backup/tick.rs"
-old = "if let Err(error) = self.pause(&reference, code) {"
+old = "if let Err(error) = self.pause(&reference, code, &error.to_string(), now) {"
 new = "if let Err(error) = Ok::<(), crate::Error>(()) { /* NON-VACUITY BREAK */"
 test_file = "crates/thalamus-harness-module/src/head_backup/audit_regressions.rs"
 runner = "cargo"
@@ -17117,3 +17117,95 @@ select = "expected"
 expect_red = ["app_reader::uploads::tests::ops::cleanup_removes_only_unchanged_files_after_thirty_days"]
 timeout_s = 120
 build_timeout_s = 600
+
+[[control]]
+id = "head-backup-identity-survives-device-renumber"
+guards = "A device renumber does not change a file identity; legacy device/inode identities are upgraded after content verification."
+file = "crates/thalamus-harness-module/src/spool_digest.rs"
+old = 'Some(inode) => format!("v2:unix:{inode}:{birth}"),'
+new = 'Some(inode) => format!("{}:{inode}", self.device), // NON-VACUITY BREAK: restore mount-dependent identity'
+test_file = "crates/thalamus-harness-module/src/head_backup/identity_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["head_backup::tests::identity_tests::device_change_migrates_legacy_identity_and_continues"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-legacy-identity-requires-content-guards"
+guards = "Matching an old identity's inode is insufficient to migrate it when the saved header or tail changed, even with the same size and stamp."
+file = "crates/thalamus-harness-module/src/head_backup/pi.rs"
+old = 'let migrating = state.native_identity.as_deref() != Some(identity.as_str());'
+new = '''if state.native_identity.as_deref() != Some(identity.as_str()) { return Ok(Some(identity)); } // NON-VACUITY BREAK: migrate without content guards
+    let migrating = false;'''
+test_file = "crates/thalamus-harness-module/src/head_backup/identity_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["head_backup::tests::identity_tests::legacy_matching_inode_changed_content_is_paused_even_with_same_stamp"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-startup-lifts-device-pause"
+guards = "Startup rechecks old Pi rewrite pauses, lifting only the same file with matching content guards."
+file = "crates/thalamus-harness-module/src/head_backup.rs"
+old = 'backup.recheck_pi_pauses()?;'
+new = '// NON-VACUITY BREAK: leave recoverable Pi device pauses stopped'
+test_file = "crates/thalamus-harness-module/src/head_backup/identity_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["head_backup::tests::identity_tests::startup_lifts_device_pause_but_keeps_real_rewrite_paused"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-lease-classification-is-exact"
+guards = "Only explicit Engram ownership and parked-state codes stop heads; lease-acquiring, unavailable and unknown codes retry."
+file = "crates/thalamus-harness-module/src/engram_door.rs"
+old = "fn stop_for_code(code: &str) -> Option<&'static str> {"
+new = "fn stop_for_code(code: &str) -> Option<&'static str> { if code.contains(\"lease\") { return Some(\"head_backup_lease_refused\"); } // NON-VACUITY BREAK: restore substring classification"
+test_file = "crates/thalamus-harness-module/src/engram_door/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["engram_door::tests::admit_refusal_codes_are_exact_and_unknown_codes_retry"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-retryable-lease-is-not-a-pause"
+guards = "A lease-acquiring refusal persists retry state and bounded backoff, not a permanent pause."
+file = "crates/thalamus-harness-module/src/head_backup/pauses.rs"
+old = 'let code = cause'
+new = '''if cause.contains("lease_acquiring") { self.pause(reference, "head_backup_lease_refused", cause, now)?; return Ok(()); } // NON-VACUITY BREAK: pause a retryable lease refusal
+        let code = cause'''
+test_file = "crates/thalamus-harness-module/src/head_backup/door_failure_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["head_backup::tests::door_failure_tests::retryable_lease_refusal_backs_off_persists_and_resets_on_success"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-startup-reevaluates-lumped-lease-pause"
+guards = "A legacy cause-less lease pause validates Engram's durable end, lifts without an empty admit, and resumes the next real batch without repairs or duplicate bytes."
+file = "crates/thalamus-harness-module/src/head_backup/tick.rs"
+old = 'if self.old_lease_pause(&reference)? {'
+new = 'if false && self.old_lease_pause(&reference)? { // NON-VACUITY BREAK: never re-evaluate legacy lease pauses'
+test_file = "crates/thalamus-harness-module/src/head_backup/door_failure_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["head_backup::tests::door_failure_tests::old_lumped_lease_pause_rechecks_offsets_and_resumes_next_real_batch"]
+timeout_s = 600
+build_timeout_s = 1800

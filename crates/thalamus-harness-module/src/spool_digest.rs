@@ -24,6 +24,56 @@ type Result<T> = std::result::Result<T, crate::Error>;
 pub(crate) struct Cache {
     inner: Arc<Inner>,
 }
+
+/// Device numbers identify mounts, not files, and can change after a reboot.
+/// Unix uses inode plus birth time (macOS birthtime / Linux statx btime).
+/// Filesystems without birth time fall back to inode alone. Windows uses
+/// creation time: NTFS tunneling can preserve it on replacement, so identity
+/// is only a pre-check; header and tail guards must still validate the bytes.
+#[derive(Clone)]
+struct FileIdentity {
+    #[allow(dead_code)] // Kept in the test seam to model mount renumbering.
+    device: u64,
+    inode: Option<u64>,
+    birth: Option<std::time::SystemTime>,
+}
+impl FileIdentity {
+    fn encode(&self) -> String {
+        let birth = self.birth.map_or_else(
+            || "unknown".into(),
+            |time| match time.duration_since(std::time::UNIX_EPOCH) {
+                Ok(duration) => format!("{}.{:09}", duration.as_secs(), duration.subsec_nanos()),
+                Err(error) => format!(
+                    "-{}.{:09}",
+                    error.duration().as_secs(),
+                    error.duration().subsec_nanos()
+                ),
+            },
+        );
+        match self.inode {
+            Some(inode) => format!("v2:unix:{inode}:{birth}"),
+            None => format!("v2:creation:{birth}"),
+        }
+    }
+}
+#[cfg(test)]
+thread_local! {
+    static IDENTITY_OVERRIDE: std::cell::RefCell<Option<FileIdentity>> = const { std::cell::RefCell::new(None) };
+}
+#[cfg(test)]
+pub(crate) fn identity_seam(device: u64, inode: u64) {
+    IDENTITY_OVERRIDE.with(|slot| {
+        *slot.borrow_mut() = Some(FileIdentity {
+            device,
+            inode: Some(inode),
+            birth: Some(std::time::UNIX_EPOCH),
+        })
+    });
+}
+#[cfg(test)]
+pub(crate) fn clear_identity_seam() {
+    IDENTITY_OVERRIDE.with(|slot| *slot.borrow_mut() = None);
+}
 struct Inner {
     store: Arc<SqliteStore>,
     hashed: AtomicU64,
@@ -533,15 +583,46 @@ impl Cache {
         Self::metadata_identity(&metadata)
     }
     pub(crate) fn metadata_identity(metadata: &std::fs::Metadata) -> Result<String> {
+        #[cfg(test)]
+        if let Some(identity) = IDENTITY_OVERRIDE.with(|slot| slot.borrow().clone()) {
+            return Ok(identity.encode());
+        }
+        let birth = metadata.created().ok();
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            Ok(format!("{}:{}", metadata.dev(), metadata.ino()))
+            Ok(FileIdentity {
+                device: metadata.dev(),
+                inode: Some(metadata.ino()),
+                birth,
+            }
+            .encode())
         }
         #[cfg(not(unix))]
         {
-            Ok(format!("{:?}", metadata.created()?))
+            Ok(FileIdentity {
+                device: 0,
+                inode: None,
+                birth,
+            }
+            .encode())
         }
+    }
+    pub(crate) fn identity_matches(saved: &str, current: &str) -> bool {
+        saved == current || Self::legacy_identity_matches(saved, current)
+    }
+    pub(crate) fn legacy_identity_matches(saved: &str, current: &str) -> bool {
+        let Some((device, inode)) = saved.split_once(':') else {
+            return false;
+        };
+        device.parse::<u64>().is_ok()
+            && inode.parse::<u64>().ok().is_some_and(|inode| {
+                current
+                    .strip_prefix("v2:unix:")
+                    .and_then(|rest| rest.split_once(':'))
+                    .and_then(|(value, _)| value.parse::<u64>().ok())
+                    == Some(inode)
+            })
     }
     pub(crate) fn native_append(
         &self,
@@ -557,8 +638,15 @@ impl Cache {
         let mut state = if offset == 0 {
             State::default()
         } else {
-            if identity != Some(actual_identity.as_str()) {
+            if !identity.is_some_and(|saved| Self::identity_matches(saved, &actual_identity)) {
                 return Err("native_digest_identity_missing_or_changed".into());
+            }
+            if identity.is_some_and(|saved| Self::legacy_identity_matches(saved, &actual_identity))
+            {
+                self.verify_native_file(
+                    file,
+                    checkpoint.ok_or("native_digest_checkpoint_missing")?,
+                )?;
             }
             State::load(checkpoint.ok_or("native_digest_checkpoint_missing")?)?
         };

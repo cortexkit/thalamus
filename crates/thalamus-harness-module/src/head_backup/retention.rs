@@ -149,6 +149,7 @@ pub(crate) fn erase_stream(
         "hb_head",
         "hb_retention",
         "hb_pause",
+        "hb_retry",
         "hb_scan_row",
         "hb_scan_dirty",
         "hb_scan_owner",

@@ -79,12 +79,13 @@ impl Backup {
                     continue;
                 }
                 if let Some(code) = Self::stop_code(&error.to_string()) {
-                    if let Err(error) = self.pause(&reference, code) {
+                    if let Err(error) = self.pause(&reference, code, &error.to_string(), now) {
                         first_error.get_or_insert(error);
                     }
                     self.notice(&head, code);
                 } else {
                     let reason = error.to_string();
+                    self.retry_later(&reference, &reason, now)?;
                     self.notice(
                         &head,
                         if reason == "unknown_ref" {
@@ -95,6 +96,8 @@ impl Backup {
                     );
                 }
                 first_error.get_or_insert(error);
+            } else if self.retry_due(&reference, now)? {
+                self.clear_retry(&reference)?;
             }
         }
         first_error.map_or(Ok(()), Err)
@@ -112,6 +115,12 @@ impl Backup {
         if self.fenced(&reference)? {
             self.clear_prepared(head)?;
             return Ok(());
+        }
+        if !self.retry_due(&reference, now)? {
+            return Ok(());
+        }
+        if self.old_lease_pause(&reference)? {
+            return self.resume_old_lease(head, door);
         }
         if self.paused(&reference)?.is_some() {
             return Ok(());

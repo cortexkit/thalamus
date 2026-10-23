@@ -211,7 +211,7 @@ fn offset_and_lease_refusals_pause_only_the_head_without_retrying() {
     for (code, notice) in [
         ("offset_mismatch", "head_backup_stream_diverged"),
         ("taken_over", "head_backup_taken_over"),
-        ("lease_required", "head_backup_lease_refused"),
+        ("lease_held_elsewhere", "head_backup_lease_refused"),
     ] {
         let f = Fixture::new("pi");
         fs::OpenOptions::new()
@@ -440,7 +440,7 @@ fn pi_rewrite_is_detected_during_core_root_evidence_resolution_too() {
     let error =
         source::SessionEvidence::matches(&evidence, Path::new(&f.head.project_root), "pi", "head")
             .unwrap_err();
-    assert_eq!(error.to_string(), "pi_session_rewritten");
+    assert!(error.to_string().contains("pi_session_rewritten"));
     assert_eq!(
         f.backup.paused(&f.head.reference()).unwrap().as_deref(),
         Some("pi_session_rewritten")

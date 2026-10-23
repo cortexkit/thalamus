@@ -247,8 +247,7 @@ pub(crate) fn call_failure(error: &CallError, refusal: Option<&FrameError>) -> D
     failure(decides, expected_offset, cause)
 }
 
-/// Take `result` from a door reply. Any other shape keeps today's retryable
-/// `unavailable` decision, but records what Engram actually sent.
+/// Take `result` from a door reply, retaining explicit ownership refusals.
 fn reply_result(reply: &[u8]) -> Result<Value, DoorError> {
     let mut value: Value = serde_json::from_slice(reply).map_err(|error| {
         // serde_json's message names a line and column, never the reply's bytes.
@@ -291,7 +290,21 @@ fn reply_result(reply: &[u8]) -> Result<Value, DoorError> {
     );
     cause.message = message.map(truncated);
     cause.detail = error.get("detail").cloned();
-    Err(failure("unavailable", None, cause))
+    let decision = if super::stop_for_code(code).is_some() {
+        code
+    } else {
+        "unavailable"
+    };
+    let expected = error
+        .get("expectedOffset")
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            error
+                .get("detail")
+                .and_then(|v| v.get("expectedOffset"))
+                .and_then(Value::as_u64)
+        });
+    Err(failure(decision, expected, cause))
 }
 
 fn cause(kind: CauseKind, code: &str, text: &str) -> DoorCause {

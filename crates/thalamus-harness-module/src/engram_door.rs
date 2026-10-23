@@ -100,14 +100,12 @@ impl CauseKind {
 
 impl DoorError {
     fn participant(self) -> ErrorBody {
-        let stop = match self.code.as_str() {
-            "offset_mismatch" => Some("head_backup_stream_diverged"),
-            "taken_over" => Some("head_backup_taken_over"),
-            code if code.contains("lease") => Some("head_backup_lease_refused"),
-            _ => None,
-        };
+        let stop = stop_for_code(&self.code);
         if let Some(code) = stop {
-            return unavailable(code);
+            return unavailable(&format!(
+                "{code}: session door code={}; cause={:?}",
+                self.code, self.cause
+            ));
         }
         let code = match self.code.as_str() {
             "caller_forbidden" => RefusalCode::CallerForbidden,
@@ -115,13 +113,32 @@ impl DoorError {
             "verify_failed" | "decrypt_failed" => RefusalCode::DigestMismatch,
             _ => RefusalCode::Unavailable,
         };
-        // Name the observed cause, not just `unavailable`, so the head-backup
-        // notice says why. Stop decisions above read only `self.code`.
+        // Keep the most specific observed code and the complete diagnostic
+        // cause so a retry or pause remains explainable after a restart.
         let reported = self
             .cause
             .as_ref()
             .map_or(self.code.as_str(), |cause| cause.code.as_str());
-        ErrorBody::new(code, format!("session door refused: {reported}"))
+        ErrorBody::new(
+            code,
+            format!(
+                "session door refused: {reported}; code={reported}; cause={:?}",
+                self.cause
+            ),
+        )
+    }
+}
+
+fn stop_for_code(code: &str) -> Option<&'static str> {
+    match code {
+        "offset_mismatch" => Some("head_backup_stream_diverged"),
+        "taken_over" => Some("head_backup_taken_over"),
+        "lease_held_elsewhere"
+        | "container_handed_off"
+        | "cut_pending_handoff"
+        | "takeover_verification_failed"
+        | "lease_not_writable" => Some("head_backup_lease_refused"),
+        _ => None,
     }
 }
 

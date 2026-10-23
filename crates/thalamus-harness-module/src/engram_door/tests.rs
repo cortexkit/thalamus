@@ -664,3 +664,51 @@ fn door_file_backed_64_mib_source_uses_only_capped_reads() {
     assert_eq!(source.read_bytes.get(), source.len());
     assert_eq!(*door.client.0.lock().unwrap(), (source.len(), 64));
 }
+
+#[test]
+fn admit_refusal_codes_are_exact_and_unknown_codes_retry() {
+    for code in [
+        "lease_held_elsewhere",
+        "container_handed_off",
+        "cut_pending_handoff",
+        "takeover_verification_failed",
+        "lease_not_writable",
+    ] {
+        assert_eq!(
+            stop_for_code(code),
+            Some("head_backup_lease_refused"),
+            "{code}"
+        );
+        assert!(
+            refused(code)
+                .participant()
+                .message
+                .contains("head_backup_lease_refused"),
+            "{code}"
+        );
+    }
+    for code in [
+        "lease_required",
+        "lease_acquiring",
+        "lease_unavailable",
+        "unavailable",
+        "writer_fold_failed",
+        "cloud_unreachable",
+        "unknown_future_code",
+        "release_notes",
+    ] {
+        assert_eq!(stop_for_code(code), None, "{code}");
+        assert!(
+            !refused(code)
+                .participant()
+                .message
+                .contains("head_backup_lease_refused"),
+            "{code}"
+        );
+    }
+    assert_eq!(
+        stop_for_code("offset_mismatch"),
+        Some("head_backup_stream_diverged")
+    );
+    assert_eq!(stop_for_code("taken_over"), Some("head_backup_taken_over"));
+}

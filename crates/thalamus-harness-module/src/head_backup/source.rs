@@ -76,19 +76,46 @@ impl SessionEvidence for NativeEvidence {
                     .optional()
                 })?;
                 if let Some(value) = value {
-                    let state: super::State = serde_json::from_str(&value)?;
-                    if let Err(error) = super::pi::check_known(
+                    let mut state: super::State = serde_json::from_str(&value)?;
+                    let checked = super::pi::check_known(
                         self.pi_sessions
                             .as_deref()
                             .ok_or("head_backup_pi_unconfigured")?,
                         &head,
                         &state,
                         None,
-                    ) {
-                        if error.to_string() == "pi_session_rewritten" {
-                            store.with_conn(|c| { c.execute("INSERT OR REPLACE INTO hb_pause VALUES (?1,'pi_session_rewritten')",[head.reference()])?; Ok(()) })?;
+                    );
+                    match checked {
+                        Err(error) => {
+                            if super::Backup::stop_code(&error.to_string())
+                                == Some("pi_session_rewritten")
+                            {
+                                super::pauses::record(
+                                    store,
+                                    &head.reference(),
+                                    "pi_session_rewritten",
+                                    &error.to_string(),
+                                    std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)?
+                                        .as_secs(),
+                                )?;
+                            }
+                            return Err(error);
                         }
-                        return Err(error);
+                        Ok(Some(identity)) if state.native_identity.as_ref() != Some(&identity) => {
+                            state.native_identity = Some(identity);
+                            store.with_conn(|c| {
+                                c.execute(
+                                    "UPDATE hb_state SET state=?2 WHERE ref=?1",
+                                    rusqlite::params![
+                                        head.reference(),
+                                        serde_json::to_string(&state).unwrap()
+                                    ],
+                                )?;
+                                Ok(())
+                            })?;
+                        }
+                        _ => {}
                     }
                 }
             }
