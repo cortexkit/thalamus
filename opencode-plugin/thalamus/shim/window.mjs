@@ -57,6 +57,7 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
 
   function metadata(value, previous = {}) {
     const next = { ...previous, ...value };
+    if (next.lineage === previous.lineage && next.cut?.mid === previous.cut?.mid && next.cut && !next.cut.first_mid && previous.cut.first_mid) next.cut = { ...next.cut, first_mid: previous.cut.first_mid };
     if (typeof next.lineage !== "string" || !Number.isSafeInteger(next.first_ordinal) || next.first_ordinal < 0) throw invalid();
     if (next.cut != null && [next.cut.mid, next.cut.summary_mid, next.cut.first_mid, next.cut.digest].some((value) => typeof value !== "string")) throw invalid();
     next.checkpoint ??= 0;
@@ -194,12 +195,17 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
     const mids = new Set(messages.map(midOf));
     tagRendered = new Map([...tagRendered].filter(([mid]) => mids.has(mid)));
     for (const message of messages) freeze(message);
+    let inferredCut = false;
     for (const message of messages) {
       rememberModel(message);
       if (typeof midOf(message) !== "string" || !Array.isArray(message.parts)) throw invalid();
       if (!finished(message)) break;
       positions.set(midOf(message), raw.length);
       raw.push(message);
+      if (current.cut && !current.cut.first_mid && !hiddenMarker(message, current)) {
+        current.cut = { ...current.cut, first_mid: midOf(message) };
+        inferredCut = true;
+      }
     }
     // A rebuild is window-sized, and discards references and ordinals belonging
     // to a window the host no longer exposes.
@@ -207,6 +213,7 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
     entries = new Map();
     unacknowledged = [];
     steps = [];
+    if (inferredCut) persist(snapshot(current));
   }
 
   function sentry(state, source = raw, indexes = positions) {
@@ -428,12 +435,14 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
       const first = state.cut.first_mid ? messages.findIndex((message) => midOf(message) === state.cut.first_mid) : messages.findIndex((message) => midOf(message) === state.cut.head?.mid) + 1;
       if (first < 0 || !Array.isArray(state.native_pair) || state.native_pair.length !== 2) throw invalid();
       const tail = messages.slice(first);
+      if (!state.cut.first_mid && tail.length) state.cut.first_mid = midOf(tail[0]);
       let index = 0;
       for (const message of state.native_pair) messages[index++] = message;
       for (const message of tail) messages[index++] = message;
       messages.length = index;
       started = false;
       prepared = null;
+      persist(snapshot(pending ?? current, pending?.frame.ordinals ?? ordinals, pending?.frame.tagRendered ?? tagRendered));
     },
     push, acknowledge, activateLandings,
     replay,

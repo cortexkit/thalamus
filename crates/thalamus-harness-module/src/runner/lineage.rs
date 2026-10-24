@@ -12,6 +12,19 @@ pub(super) struct ResyncWindow {
     touched: std::time::Instant,
 }
 
+struct PreparingCut<'a> {
+    active: &'a Mutex<std::collections::BTreeSet<String>>,
+    session: String,
+}
+impl Drop for PreparingCut<'_> {
+    fn drop(&mut self) {
+        self.active
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.session);
+    }
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct PreparedCut {
     parent: String,
@@ -41,6 +54,26 @@ impl Runner {
         else {
             return Ok(());
         };
+        if !self
+            .preparing_cuts
+            .lock()
+            .map_err(|_| UNREADABLE)?
+            .insert(session_ref.into())
+        {
+            return Ok(());
+        }
+        let _preparing = PreparingCut {
+            active: &self.preparing_cuts,
+            session: session_ref.into(),
+        };
+        let guard = self.lock(session_ref).await;
+        if self
+            .session(session_ref)
+            .map_err(|_| UNREADABLE)?
+            .is_none_or(|current| current.lineage != session.lineage)
+        {
+            return Ok(());
+        }
         let prior = self
             .store
             .snapshot(session_ref, |tx| tx.prepared_cut::<PreparedCut>())
@@ -49,7 +82,14 @@ impl Runner {
             .as_ref()
             .is_some_and(|pending| pending.parent == session.lineage && pending.version == version)
         {
-            return Ok(());
+            let mut pending = prior.expect("matching prepared cut");
+            if pending.ready
+                || pending.session.setup_lineage.as_deref() == Some(&pending.session.lineage)
+            {
+                return Ok(());
+            }
+            drop(guard);
+            return self.finish_cut_setup(session_ref, &mut pending).await;
         }
         let source = self
             .compaction_source(session_ref, session)
@@ -127,10 +167,12 @@ impl Runner {
         self.store
             .write(session_ref, |tx| {
                 tx.copy_lineage(&session.lineage, &next.lineage)?;
+                if let Some(prior) = &prior {
+                    tx.discard_prepared_lineage(&prior.session.lineage)?;
+                }
                 tx.advance_window(&next.lineage, &cut)
             })
             .map_err(|_| UNREADABLE)?;
-        let ready = self.ensure_setup(session_ref, &mut next).await.is_ok();
         let mut edits = rendered.edits.clone();
         for edit in &mut edits {
             match edit {
@@ -142,7 +184,7 @@ impl Runner {
                 _ => {}
             }
         }
-        let pending = PreparedCut {
+        let mut pending = PreparedCut {
             parent: session.lineage.clone(),
             version,
             cut_id,
@@ -150,13 +192,38 @@ impl Runner {
             cut,
             pair: [marker, summary],
             view: json!({"view_version":super::tool_result::version(&edits),"edits":edits}),
-            ready,
+            ready: false,
         };
+        self.store
+            .write(session_ref, |tx| tx.put_prepared_cut(&pending))
+            .map_err(|_| UNREADABLE)?;
+        drop(guard);
+        self.finish_cut_setup(session_ref, &mut pending).await
+    }
+
+    async fn finish_cut_setup(
+        &self,
+        session_ref: &str,
+        pending: &mut PreparedCut,
+    ) -> Result<(), &'static str> {
+        pending.ready = self
+            .ensure_setup(session_ref, &mut pending.session)
+            .await
+            .is_ok();
+        let _guard = self.lock(session_ref).await;
+        if self
+            .session(session_ref)
+            .map_err(|_| UNREADABLE)?
+            .is_none_or(|current| current.lineage != pending.parent)
+        {
+            return Ok(());
+        }
         self.store
             .write(session_ref, |tx| {
                 tx.put_prepared_cut(&pending)?;
                 let (_, mut state) = tx.transport()?;
                 state["cut_ready"] = json!(pending.ready);
+                state["view_dirty"] = json!(!pending.ready);
                 tx.put_transport(&state)
             })
             .map_err(|_| UNREADABLE)?;
@@ -214,7 +281,7 @@ impl Runner {
                 tx.set_window_cut(&pending.session.lineage, Some(&pending.cut))?;
                 tx.retarget_lineage(&current.lineage, &pending.session.lineage)?;
                 tx.begin_cut_transition(&current.lineage, &pending.session.lineage)?;
-                tx.put_session(&pending.session, self.now())?;
+                tx.put_cut_session(&pending.session, self.now())?;
                 tx.put_transport(&json!({"lineage":pending.session.lineage,"cut_ready":false}))?;
                 tx.put_view(&pending.session.lineage, &pending.view)?;
                 tx.clear_prepared_cut()?;

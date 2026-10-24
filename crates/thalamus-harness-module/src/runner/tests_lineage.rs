@@ -303,6 +303,7 @@ async fn cut_activates_only_after_a_verified_marker() {
     let h = compaction_tests::hosted();
     h.admit().await;
     let before = h.read().await;
+    let before_head = h.f.runner.head(&owner(), &json!({})).await.unwrap();
     let view = h.summary_view(1, 0, true).await;
     h.deliver(&view).await;
     h.f.runner.prepare_window(&h.session_ref()).await.unwrap();
@@ -325,6 +326,10 @@ async fn cut_activates_only_after_a_verified_marker() {
     assert_ne!(activated["lineage"], before["lineage_id"]);
     assert_eq!(activated["first_ordinal"], 1);
     assert_eq!(
+        h.f.runner.head(&owner(), &json!({})).await.unwrap()["history_version"],
+        before_head["history_version"]
+    );
+    assert_eq!(
         h.mc.calls
             .lock()
             .unwrap()
@@ -333,6 +338,59 @@ async fn cut_activates_only_after_a_verified_marker() {
             .count(),
         2
     );
+}
+
+#[tokio::test]
+async fn resync_batches_publish_only_the_complete_window() {
+    let f = fixture();
+    f.call(&owner(), "session.send", send("hello", "first"))
+        .await
+        .unwrap();
+    let key = owner().session_ref().unwrap();
+    let session = f.runner.session(&key).unwrap().unwrap();
+    let id = uuid::Uuid::new_v4().to_string();
+    for (offset, finished) in [(0, false), (1, true)] {
+        let value = row(&format!("new-{offset}"));
+        let reply = f
+            .runner
+            .batch(
+                &key,
+                Batch {
+                    lineage: session.lineage.clone(),
+                    base: None,
+                    messages: vec![crate::bridge::shim_v4::Message {
+                        mid: format!("new-{offset}"),
+                        live: false,
+                        point_read: false,
+                        tag_rendered: Some(false),
+                        digest: store::transcript::digest(&value),
+                        tags: vec![],
+                        message: value,
+                    }],
+                    steps: vec![],
+                    refusal: None,
+                    resync: Some(
+                        json!({"id":id,"offset":offset,"final":finished,"reason":"removed"}),
+                    ),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(reply.staged);
+        let current = f.runner.session(&key).unwrap().unwrap();
+        if !finished {
+            assert_eq!(current.lineage, session.lineage);
+        } else {
+            assert_ne!(current.lineage, session.lineage);
+            assert_eq!(
+                f.runner
+                    .store
+                    .snapshot(&key, |tx| tx.window_len(&current.lineage))
+                    .unwrap(),
+                2
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -350,6 +408,63 @@ async fn cut_never_waits_for_setup_or_view_preparation() {
         true
     );
     assert!(started.elapsed() < std::time::Duration::from_millis(50));
+}
+
+#[tokio::test]
+async fn cut_setup_leaves_current_reads_and_steps_alone() {
+    let h = compaction_tests::hosted();
+    h.admit().await;
+    let before = h.read().await;
+    let view = h.summary_view(1, 0, true).await;
+    h.mc.hold_setup.store(true, Ordering::SeqCst);
+    let delivery = h.deliver(&view);
+    tokio::pin!(delivery);
+    tokio::select! {
+        _ = h.mc.setup_started.notified() => {},
+        _ = &mut delivery => panic!("cut Setup was not held"),
+    }
+    let budget = std::time::Duration::from_millis(200);
+    let head = tokio::time::timeout(budget, h.f.runner.head(&owner(), &json!({})))
+        .await
+        .expect("cut Setup held a reader")
+        .unwrap();
+    assert_eq!(head["lineage_id"], before["lineage_id"]);
+    assert_eq!(head["first_ordinal"], 0);
+    let step = tokio::time::timeout(budget, h.f.runner.cut(&h.session_ref()))
+        .await
+        .expect("cut Setup held a model hook")
+        .unwrap();
+    assert_eq!(step["nothing"], true);
+    h.mc.setup_release.notify_one();
+    assert_eq!(delivery.await, 1);
+    let activated = h.f.runner.cut(&h.session_ref()).await.unwrap();
+    assert_ne!(activated["lineage"], before["lineage_id"]);
+}
+
+#[tokio::test]
+async fn a_cut_carries_retained_media_indexes_and_reclaims_old_ones() {
+    let h = compaction_tests::hosted();
+    h.admit().await;
+    let before = h.read().await;
+    let photo = json!({"info":{"id":"photo","role":"user","time":{"created":2}},"parts":[{"id":"photo-part","type":"file","mime":"image/png","url":"data:image/png;base64,AQID"}]});
+    h.f.host.push_raw(&photo.to_string());
+    h.f.observe(&h.session_ref()).await;
+    let sha = format!("{:x}", sha2::Sha256::digest([1u8, 2, 3]));
+    cut(&h, 1, 0).await;
+    let current = h.f.runner.session(&h.session_ref()).unwrap().unwrap();
+    let old = before["lineage_id"].as_str().unwrap();
+    assert_ne!(current.lineage, old);
+    h.f.runner
+        .store
+        .snapshot(&h.session_ref(), |tx| {
+            assert_eq!(
+                tx.indexed_media(&current.lineage, &sha)?.unwrap().0,
+                "photo"
+            );
+            assert!(tx.indexed_media(old, &sha)?.is_none());
+            Ok(())
+        })
+        .unwrap();
 }
 
 #[tokio::test]

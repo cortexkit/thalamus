@@ -572,6 +572,20 @@ impl Engine {
         source: &S,
         revert_below: u64,
     ) -> Result<ViewDisposition, Error> {
+        self.intake_window_from(ready, view, lineage, source, revert_below, 0)
+    }
+
+    /// Validate a runner window at its published lineage start, independently of
+    /// which witness rows a source happens to hold.
+    pub fn intake_window_from<S: Source + ?Sized>(
+        &self,
+        ready: &ViewReady,
+        view: &CompactionView,
+        lineage: &str,
+        source: &S,
+        revert_below: u64,
+        first: u64,
+    ) -> Result<ViewDisposition, Error> {
         if ready.session_ref != self.session {
             return Ok(ViewDisposition::Rejected(
                 super::contract::view::ViewProblem::NotRequested,
@@ -583,16 +597,7 @@ impl Engine {
         let outcome = checked(
             source,
             |source, n| Ok(source.entry_at(n)?.map(|e| e.contract_message())),
-            |message_at| {
-                dispose_fetched(
-                    view,
-                    ready,
-                    current,
-                    lineage,
-                    source.first().unwrap_or(0),
-                    message_at,
-                )
-            },
+            |message_at| dispose_fetched(view, ready, current, lineage, first, message_at),
         )?;
         let stage = outcome == ViewDisposition::Apply
             && scalar.pending.is_none_or(|v| v < view.view_version);

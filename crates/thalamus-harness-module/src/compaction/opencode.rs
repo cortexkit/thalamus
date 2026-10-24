@@ -944,7 +944,7 @@ pub fn render_with<L: RenderLookup>(
         }
         (Some((first, _)), Some(marker)) if marker.through_ordinal >= first => {
             let ordinal = marker.through_ordinal + 1;
-            lookup.mid_at(ordinal)?.map(|mid| (ordinal,mid))
+            lookup.mid_at(ordinal)?.map(|mid| (ordinal, mid))
         }
         (first, _) => first,
     };

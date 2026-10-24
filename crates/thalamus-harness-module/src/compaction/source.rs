@@ -43,6 +43,9 @@ impl LineageFacts {
 }
 
 pub trait EntrySource: Source + Send + Sync {
+    fn first_ordinal(&self) -> u64 {
+        self.first().unwrap_or(0)
+    }
     fn ordinal_at_index(&self, index: u64) -> Result<Option<u64>, crate::Error> {
         Ok(self
             .first()

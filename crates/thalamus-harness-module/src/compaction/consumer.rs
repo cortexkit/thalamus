@@ -48,7 +48,14 @@ pub async fn receive_from<S: Source + Sync + ?Sized>(
             .await
         {
             Ok(ViewGetAnswer::View { view, .. }) => {
-                engine.intake_from(ready, &view, lineage, source, revert_below)?;
+                engine.intake_window_from(
+                    ready,
+                    &view,
+                    lineage,
+                    source,
+                    revert_below,
+                    source.first().unwrap_or(0),
+                )?;
             }
             Ok(ViewGetAnswer::Refuse { .. }) => {}
             Ok(_) | Err(Error::Malformed) | Err(Error::Invalid(_)) | Err(Error::Describe(_)) => {}

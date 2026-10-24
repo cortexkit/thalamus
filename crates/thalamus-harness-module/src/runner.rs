@@ -149,9 +149,8 @@ pub const GROUPS: &[&str] = &[
     groups::LIVE_EVENTS,
     groups::PLANS,
     groups::RETENTION,
-    // Each model step waits for the module to say what to render. Acceptance
-    // is therefore staging (llm-runner CONTRACT §9.7): pending sends are
-    // available to later eligible boundaries, never an already-rendered result.
+    // Acceptance makes a pending send available to later eligible requests.
+    // A result already rendered before staging can never carry that send.
     groups::DELIVERY_ORDER,
     groups::SEND_STATUS,
     groups::RUN_TOOL_CALLS,
@@ -580,6 +579,7 @@ pub struct Runner {
     locks: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
     observation_errors: Mutex<BTreeMap<String, String>>,
     resync_windows: Mutex<BTreeMap<String, lineage::ResyncWindow>>,
+    preparing_cuts: Mutex<std::collections::BTreeSet<String>>,
     wake: Arc<tokio::sync::Notify>,
     clock: Clock,
     compaction: std::sync::RwLock<Option<Arc<crate::compaction::service::Compaction>>>,
@@ -652,6 +652,7 @@ impl Runner {
             observation_errors: Mutex::new(BTreeMap::new()),
             model_inputs: Mutex::new(BTreeMap::new()),
             resync_windows: Mutex::new(BTreeMap::new()),
+            preparing_cuts: Mutex::new(Default::default()),
             wake,
             clock,
             compaction: std::sync::RwLock::new(None),

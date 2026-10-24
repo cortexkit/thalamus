@@ -423,12 +423,20 @@ fn rendered_version(edits: &[ShimEdit]) -> u64 {
 }
 
 fn render_marker(engine: &Engine, prior: Option<&MarkerRecord>) -> Option<opencode::WrittenMarker> {
-    let mut marker = prior.map(|record|record.written.clone());
-    if let Some((_,Some(cut))) = engine.applied() {
-        if marker.as_ref().is_none_or(|marker| marker.through_ordinal < cut.through_ordinal) {
+    let mut marker = prior.map(|record| record.written.clone());
+    if let Some((_, Some(cut))) = engine.applied() {
+        if marker
+            .as_ref()
+            .is_none_or(|marker| marker.through_ordinal < cut.through_ordinal)
+        {
             // A prepared view can fold its prefix before the paused hook installs
             // the native pair. These IDs are never published as a written marker.
-            marker = Some(opencode::WrittenMarker {through_ordinal:cut.through_ordinal,compaction_mid:String::new(),summary_mid:String::new(),tail_mid:None});
+            marker = Some(opencode::WrittenMarker {
+                through_ordinal: cut.through_ordinal,
+                compaction_mid: String::new(),
+                summary_mid: String::new(),
+                tail_mid: None,
+            });
         }
     }
     marker
@@ -457,10 +465,8 @@ impl Compaction {
                 self.put_state(lin.session_ref, &state)?;
             }
         }
-        let marker = render_marker(&engine,state.marker.as_ref());
-        let edits = lin
-            .source
-            .render(&plan, marker.as_ref())??;
+        let marker = render_marker(&engine, state.marker.as_ref());
+        let edits = lin.source.render(&plan, marker.as_ref())??;
         if let Some(version) = version {
             record.applied_floor = record.applied_floor.max(version);
         }
@@ -1165,7 +1171,7 @@ impl Compaction {
                             batch,
                             input,
                             Some(descent.clone()),
-                            lin.source.first().unwrap_or(0),
+                            lin.source.first_ordinal(),
                         )
                         .map(|_| ())
                         .map_err(store_error);
@@ -1187,16 +1193,9 @@ impl Compaction {
                     }
                     None => None,
                 };
-                engine.record_window_notice(
-                    batch,
-                    input,
-                    descends_from,
-                    lin.source.first().unwrap_or(0),
-                )
+                engine.record_window_notice(batch, input, descends_from, lin.source.first_ordinal())
             }
-            None => {
-                engine.record_window_notice(batch, input, None, lin.source.first().unwrap_or(0))
-            }
+            None => engine.record_window_notice(batch, input, None, lin.source.first_ordinal()),
         }
         .map_err(store_error)?;
         Ok(())
@@ -1414,7 +1413,7 @@ impl Compaction {
         if let Some(version) = version {
             record.applied_floor = record.applied_floor.max(version);
         }
-        let marker = render_marker(&engine,state.marker.as_ref());
+        let marker = render_marker(&engine, state.marker.as_ref());
         let edits = lin.source.render(&plan, marker.as_ref())??;
         // Test builds record the model input this step renders, for the conformance
         // kit; a step under a view has no nameable replacement source and is skipped.
@@ -1476,7 +1475,7 @@ impl Compaction {
                 engine
                     .prepare_initial_from(
                         step(),
-                        initial_plan(&setup.initial, lin.source.first().unwrap_or(0)),
+                        initial_plan(&setup.initial, lin.source.first_ordinal()),
                     )
                     .map_err(store_error)?,
                 None,
@@ -1493,7 +1492,14 @@ impl Compaction {
         lin: &Lineage<'_>,
     ) -> Result<(), crate::Error> {
         let outcome = engine
-            .intake_from(&ViewReady::for_view(view), view, lin.lineage, lin.source, 0)
+            .intake_window_from(
+                &ViewReady::for_view(view),
+                view,
+                lin.lineage,
+                lin.source,
+                0,
+                lin.source.first_ordinal(),
+            )
             .map_err(store_error)?;
         if outcome == ViewDisposition::Apply {
             self.remember_view_ttl(lin.session_ref, view)?;
@@ -1538,7 +1544,14 @@ impl Compaction {
                 {
                     Ok(ViewGetAnswer::View { view, .. }) => {
                         let outcome = engine
-                            .intake_from(delivery.ready(), &view, lin.lineage, lin.source, 0)
+                            .intake_window_from(
+                                delivery.ready(),
+                                &view,
+                                lin.lineage,
+                                lin.source,
+                                0,
+                                lin.source.first_ordinal(),
+                            )
                             .map_err(store_error)?;
                         if outcome == ViewDisposition::Apply {
                             self.remember_view_ttl(lin.session_ref, &view)?;

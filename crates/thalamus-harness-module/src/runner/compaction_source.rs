@@ -334,6 +334,9 @@ impl Source for StoredLineage<'_> {
 }
 
 impl EntrySource for StoredLineage<'_> {
+    fn first_ordinal(&self) -> u64 {
+        self.first
+    }
     fn ordinal_at_index(&self, index: u64) -> Result<Option<u64>, Error> {
         if index >= self.len {
             return Ok(None);

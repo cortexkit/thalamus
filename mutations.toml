@@ -8540,9 +8540,9 @@ build_timeout_s = 1800
 id = "opencode-async-compaction-marker-after-apply"
 guards = "OpenCode's native marker is written only once the view naming its cut applied."
 file = "crates/thalamus-harness-module/src/runner/lineage.rs"
-old = "        let pending = PreparedCut {"
+old = "        let mut pending = PreparedCut {"
 new = '''        self.host.write_marker(&session.key, &host.id, &[marker.clone(), summary.clone()]).await.map_err(|_| UNREADABLE)?; // NON-VACUITY BREAK: write while preparing rather than in the paused hook.
-        let pending = PreparedCut {'''
+        let mut pending = PreparedCut {'''
 test_file = "crates/thalamus-harness-module/src/runner/tests_compaction.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
@@ -12809,8 +12809,8 @@ expect_red = ["compaction::tests::readiness::catchup_does_not_rewrite_previously
 id = "opencode-part-state-transfer-required"
 guards = "Signed reasoning that an applied view stripped stays stripped after crash recovery removes a tool call the crash left unrun and moves the session to a new lineage: the strip record, carried to the new lineage's part keys, is the only thing that keeps it removed under a later view."
 file = "crates/thalamus-harness-module/src/runner/part_identity.rs"
-old = "transfer_part_state(conn, session, old_lineage, new_lineage, &retained)?;"
-new = "if false { transfer_part_state(conn, session, old_lineage, new_lineage, &retained)?; } // NON-VACUITY BREAK"
+old = "transfer_part_state(conn, session, &snapshot.lineage, new_lineage, &retained)?;"
+new = "if false { transfer_part_state(conn, session, &snapshot.lineage, new_lineage, &retained)?; } // NON-VACUITY BREAK"
 test_file = "crates/thalamus-harness-module/src/runner/tests_part_identity.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
@@ -18851,3 +18851,51 @@ expect_red = ["runner::tests::lineage::checkpoint_on_descent_and_unknown_cut_do_
 timeout_s = 600
 build_timeout_s = 1800
 
+
+[[control]]
+id = "opencode-cut-setup-does-not-lock-current-lineage"
+guards = "Provider Setup for a prepared cut never holds reads or hooks on the current lineage."
+file = "crates/thalamus-harness-module/src/runner/lineage.rs"
+old = "        drop(guard);"
+new = "        let _held_guard = guard; // NON-VACUITY BREAK: hold the session lock while Setup waits"
+test_file = "crates/thalamus-harness-module/src/runner/tests_lineage.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::lineage::cut_setup_leaves_current_reads_and_steps_alone"]
+timeout_s = 600
+build_timeout_s = 1800
+[control.scope]
+after = "        let mut pending = PreparedCut {"
+before = "        self.finish_cut_setup(session_ref"
+
+[[control]]
+id = "opencode-cut-preserves-history-version"
+guards = "A verified cut changes the readable bound and lineage but does not rewrite history."
+file = "crates/thalamus-harness-module/src/runner/lineage.rs"
+old = "                tx.put_cut_session(&pending.session, self.now())?;"
+new = "                tx.put_session(&pending.session, self.now())?; // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-module/src/runner/tests_lineage.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::lineage::cut_activates_only_after_a_verified_marker"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "opencode-resync-commits-only-final-batch"
+guards = "A partial resync leaves the old lineage readable until the complete replacement window arrives."
+file = "crates/thalamus-harness-module/src/runner/lineage.rs"
+old = "            if report[\"final\"] != true {"
+new = "            if false && report[\"final\"] != true { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-module/src/runner/tests_lineage.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::lineage::resync_batches_publish_only_the_complete_window"]
+timeout_s = 600
+build_timeout_s = 1800

@@ -33,6 +33,9 @@ pub(super) struct Mc {
     pub views: Mutex<BTreeMap<u64, CompactionView>>,
     pub ride: Mutex<Option<Value>>,
     pub down: AtomicBool,
+    pub hold_setup: AtomicBool,
+    pub setup_started: tokio::sync::Notify,
+    pub setup_release: tokio::sync::Notify,
 }
 struct McTransport(Arc<Mc>);
 #[async_trait::async_trait]
@@ -49,6 +52,10 @@ impl Transport for McTransport {
                 json!({"majors":[{"version":"compaction-provider/v1","ops":crate::compaction::contract::REQUIRED_OPS}],"implementation_version":"test","capabilities":[]})
             }
             "compaction.setup" => {
+                if self.0.hold_setup.swap(false, Ordering::SeqCst) {
+                    self.0.setup_started.notify_one();
+                    self.0.setup_release.notified().await;
+                }
                 let mut answer = self.0.setup.lock().unwrap().clone().unwrap_or_else(|| {
                     json!({"answer":"ready","initial":{"compaction_id":"head","version":1,"range":{"from":0,"to":0},"replacement":[{"info":{"role":"user"},"parts":[{"type":"text","text":"memory head"}]}]},"ceiling":{"at_share":0.5,"on_overflow":true,"wait_ms":2000}})
                 });

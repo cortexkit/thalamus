@@ -143,6 +143,23 @@ impl Tx<'_> {
             .transpose()
     }
     pub fn put_session<T: Serialize>(&self, record: &T, now: u64) -> rusqlite::Result<()> {
+        self.put_session_kind(record, now, false)
+    }
+
+    pub(crate) fn put_cut_session<T: Serialize>(
+        &self,
+        record: &T,
+        now: u64,
+    ) -> rusqlite::Result<()> {
+        self.put_session_kind(record, now, true)
+    }
+
+    fn put_session_kind<T: Serialize>(
+        &self,
+        record: &T,
+        now: u64,
+        preserve_history: bool,
+    ) -> rusqlite::Result<()> {
         let mut next = serde_json::to_value(record)
             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
         if next["expired_at"].is_null() {
@@ -151,10 +168,11 @@ impl Tx<'_> {
         let old = self.session::<Value>()?.unwrap_or(Value::Null);
         if next["lineage"].is_string() {
             let previous = old["history_version"].as_u64().unwrap_or(0);
-            let rewritten = old["lineage"].is_string() && old["lineage"] != next["lineage"];
-            // Today lineage changes mean a visible-history rewrite. When cuts
-            // begin lineages, they must preserve this version instead. Derive it
-            // from the stored record so a stale caller cannot rewind the counter.
+            let rewritten = !preserve_history
+                && old["lineage"].is_string()
+                && old["lineage"] != next["lineage"];
+            // A cut changes only the read bound; a revert or a rewriting recovery
+            // changes history. The stored record fences stale callers in both cases.
             let version = previous
                 .checked_add(u64::from(rewritten))
                 .ok_or(rusqlite::Error::InvalidQuery)?;

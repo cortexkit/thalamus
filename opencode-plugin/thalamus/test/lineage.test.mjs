@@ -46,6 +46,39 @@ test("steady_steps_never_call_cut_handshake", async () => {
   shim.forget("steady");
 });
 
+test("a_cut_of_the_whole_window_numbers_the_next_user_after_the_checkpoint", () => {
+  const window = createWindow({ initial });
+  window.step([user("u"),answer("a")]);
+  window.acknowledge({accepted:true,assigned:[{mid:"u",ordinal:0},{mid:"a",ordinal:1}]});
+  const state = { ...initial,lineage:"cut",first_ordinal:2,checkpoint:3,
+    cut:{mid:"marker",summary_mid:"summary",first_mid:"",digest:"a".repeat(64),head:{mid:"a"}},
+    view:{view_version:2,edits:[{op:"replace",from:2,to:2,messages:[user("head")]}]},
+    native_pair:[{info:{id:"marker",role:"user"},parts:[{type:"compaction"}]},{info:{id:"summary",role:"assistant",summary:true,time:{completed:1}},parts:[]}] };
+  window.push(state);
+  const input = [user("u"),answer("a"),user("next")];
+  window.installCut(input,state);
+  window.step(input);
+  assert.equal(input.at(-1).info.id,"next");
+  assert.equal(input.at(-1).parts[0].text,"§4§ next");
+  assert.equal(input[0].info.id,"head");
+  assert.equal(input[0].parts[0].text,"head");
+});
+
+test("a_revert_after_the_cut_reapplies_the_cached_folds", () => {
+  const cut = {mid:"marker",summary_mid:"summary",first_mid:"m2",digest:"a".repeat(64)};
+  const reports=[];
+  const window = createWindow({initial:{...initial,first_ordinal:2,cut,checkpoint:10},resync:(report)=>reports.push(report)});
+  const pair = [{info:{id:"marker",role:"user"},parts:[{type:"compaction"}]},{info:{id:"summary",role:"assistant",summary:true,time:{completed:1}},parts:[]}];
+  window.step([...structuredClone(pair),user("m2"),user("m3"),user("m4")]);
+  window.acknowledge({accepted:true,assigned:[{mid:"m2",ordinal:2},{mid:"m3",ordinal:3},{mid:"m4",ordinal:4}]});
+  window.push({view:{view_version:1,edits:[{op:"drop",from:3,to:4}]}});
+  const reverted=[...structuredClone(pair),user("m2"),user("m3")];
+  window.step(reverted);
+  assert.deepEqual(reverted.map((message)=>message.info.id),["m2"]);
+  assert.equal(reports.length,1);
+  assert.deepEqual(reports[0].messages.map((message)=>message.info.id),["marker","summary","m2","m3"]);
+});
+
 test("resync_snapshot_uses_bounded_batches_and_not_an_unbounded_report", async () => {
   const requests = [];
   const messages = Array.from({ length: 40 }, (_, index) => { const message = user(`u${index}`); message.parts[0].text = "x".repeat(100); return message; });

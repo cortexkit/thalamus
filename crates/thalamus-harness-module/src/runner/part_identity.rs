@@ -4,24 +4,18 @@ use rusqlite::Connection;
 use serde_json::Value;
 use thalamus_runner_core::compaction::store::{transfer_part_state, RetainedPart};
 
-fn history(record: &Value) -> rusqlite::Result<Vec<Value>> {
-    record["history"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default()
-        .iter()
-        .map(|raw| {
-            serde_json::from_str(raw.as_str().ok_or(rusqlite::Error::InvalidQuery)?)
-                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
-        })
-        .collect()
+fn window<'a>(rows: impl Iterator<Item = &'a str>) -> rusqlite::Result<Vec<Value>> {
+    rows.map(|raw| {
+        serde_json::from_str(raw).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
+    })
+    .collect()
 }
 
 pub(super) fn replace(
     conn: &Connection,
     session: &str,
-    old: &Value,
-    new: &Value,
+    snapshot: &super::store::transcript::FullSnapshot,
+    new_lineage: &str,
 ) -> rusqlite::Result<()> {
     let installed: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='runner_compaction_part_map')",
@@ -31,8 +25,10 @@ pub(super) fn replace(
     if !installed {
         return Ok(());
     }
-    let before = history(old)?;
-    let after = history(new)?;
+    // A replacement carries only the two retained windows, including a returning
+    // window after a revert. The lifetime identity index never supplies bodies.
+    let before = window(snapshot.entries.iter().map(|entry| entry.raw.as_str()))?;
+    let after = window(snapshot.history.iter().map(String::as_str))?;
     let before_by_mid: std::collections::BTreeMap<_, _> = before
         .iter()
         .filter_map(|message| Some((message["info"]["id"].as_str()?, message)))
@@ -92,13 +88,7 @@ pub(super) fn replace(
             }
         }
     }
-    let old_lineage = old["lineage"]
-        .as_str()
-        .ok_or(rusqlite::Error::InvalidQuery)?;
-    let new_lineage = new["lineage"]
-        .as_str()
-        .ok_or(rusqlite::Error::InvalidQuery)?;
     // Tag numbers need nothing carried: the new lineage computes its own.
-    transfer_part_state(conn, session, old_lineage, new_lineage, &retained)?;
+    transfer_part_state(conn, session, &snapshot.lineage, new_lineage, &retained)?;
     Ok(())
 }

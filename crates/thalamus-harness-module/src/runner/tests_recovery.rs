@@ -52,6 +52,8 @@ async fn admitted_and_send_recorded_sends_are_recovered() {
         f.store.with_conn_fenced(|conn| {
             conn.execute("DELETE FROM harness_runner_entry_part WHERE session_ref=?1", [&key])?;
             conn.execute("DELETE FROM harness_runner_entry WHERE session_ref=?1", [&key])?;
+            conn.execute("DELETE FROM harness_runner_message_index WHERE session_ref=?1", [&key])?;
+            conn.execute("UPDATE harness_runner_window SET row_count=0,first_ordinal=0,cut=NULL,seed_required=0 WHERE session_ref=?1", [&key])?;
             conn.execute("UPDATE harness_runner_lineage SET entry_count=0,host_count=0,last_mid=NULL,last_assistant_ordinal=NULL,latest_attributed_run=NULL,source_epoch=NULL,source_revision=NULL,source_cursor=NULL,tagged_through=NULL,projection_through=NULL WHERE session_ref=?1", [&key])?;
             Ok(())
         }).unwrap();

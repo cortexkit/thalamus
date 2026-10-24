@@ -246,6 +246,15 @@ impl Tx<'_> {
         if let Some(cut) = cut {
             self.advance_window(lineage, cut)?;
         }
+        if let Some(mut cut) = self
+            .window_cut(lineage)?
+            .filter(|cut| cut.first_mid.is_empty())
+        {
+            if let Some(mid) = self.entry_mid(lineage, cut.first_ordinal)? {
+                cut.first_mid = mid;
+                self.set_window_cut(lineage, Some(&cut))?;
+            }
+        }
         Ok(assigned)
     }
 

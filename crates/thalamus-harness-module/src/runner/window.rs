@@ -145,16 +145,20 @@ impl Runner {
                 .map_err(|_| "window_render_failed")?;
             session.compaction = Some(record);
         }
-        if self.compaction().is_some_and(|compaction| compaction.marker_due(session_ref).ok().flatten().is_some()) {
-            self.store.snapshot(session_ref, |tx| tx.native_part_edits(&session.lineage,&mut rendered.edits)).map_err(|_|UNREADABLE)?;
+        if self
+            .compaction()
+            .is_some_and(|compaction| compaction.marker_due(session_ref).ok().flatten().is_some())
+        {
+            self.store
+                .write(session_ref, |tx| tx.put_session(&session, self.now()))
+                .map_err(|_| UNREADABLE)?;
+            drop(_guard);
             self.prepare_cut(session_ref, &session, &rendered).await?;
-            self.store.write(session_ref, |tx| tx.put_session(&session,self.now())).map_err(|_|UNREADABLE)?;
             self.store.window_changed(session_ref);
             return Ok(());
         }
         self.store
             .write(session_ref, |tx| {
-                tx.native_part_edits(&session.lineage, &mut rendered.edits)?;
                 let sends: Vec<super::SendRecord> = tx.window_landings(&session.lineage)?;
                 rendered
                     .edits
@@ -177,6 +181,7 @@ impl Runner {
                 )
             })
             .map_err(|_| UNREADABLE)?;
+        drop(_guard);
         self.prepare_cut(session_ref, &session, &rendered).await?;
         self.store.window_changed(session_ref);
         Ok(())
@@ -418,7 +423,6 @@ impl WindowIngest for Runner {
                     .snapshot(session, |tx| {
                         let record: SessionRecord =
                             tx.session()?.ok_or(rusqlite::Error::InvalidQuery)?;
-                        tx.native_part_edits(&record.lineage, &mut rendered.edits)?;
                         rendered.edits.extend(super::tool_result::appends(
                             &tx.window_landings(&record.lineage)?,
                             &record.lineage,
