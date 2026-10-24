@@ -94,7 +94,12 @@ async fn marker_only_change_announces_without_new_entries() {
         })
         .collect::<Vec<_>>();
     assert_eq!(announced.len(), 1);
-    assert_eq!(announced[0].through_ordinal, before as u64 - 1);
+    assert_eq!(announced[0].first_ordinal, Some(1));
+    let last = page["messages"].as_array().unwrap().last().unwrap()["ordinal"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(last, 1);
+    assert_eq!(announced[0].through_ordinal, last);
 }
 
 #[tokio::test]

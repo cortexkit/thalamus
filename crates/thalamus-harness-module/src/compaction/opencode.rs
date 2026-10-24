@@ -942,6 +942,10 @@ pub fn render_with<L: RenderLookup>(
             let ordinal = marker.through_ordinal + 1;
             lookup.mid_at(ordinal)?.map(|mid| (ordinal, mid))
         }
+        (Some((first, _)), Some(marker)) if marker.through_ordinal >= first => {
+            let ordinal = marker.through_ordinal + 1;
+            lookup.mid_at(ordinal)?.map(|mid| (ordinal,mid))
+        }
         (first, _) => first,
     };
     let mut out = Vec::new();
@@ -1155,7 +1159,7 @@ pub fn marker_pair_of(
 /// so OpenCode never reads the compaction message without its summary.
 pub fn store_messages(database: &std::path::Path, messages: &[Value]) -> Result<(), crate::Error> {
     let mut conn = rusqlite::Connection::open(database)?;
-    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    conn.busy_timeout(std::time::Duration::from_millis(1500))?;
     let tx = conn.transaction()?;
     for message in messages {
         let info = &message["info"];
@@ -1165,7 +1169,7 @@ pub fn store_messages(database: &std::path::Path, messages: &[Value]) -> Result<
         let session = object.remove("sessionID").ok_or("marker_message")?;
         let created = info["time"]["created"].as_u64().ok_or("marker_message")?;
         tx.execute(
-            "INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES (?1,?2,?3,?3,?4)",
+            "INSERT OR IGNORE INTO message (id, session_id, time_created, time_updated, data) VALUES (?1,?2,?3,?3,?4)",
             rusqlite::params![id.as_str(), session.as_str(), created as i64, data.to_string()],
         )?;
         for part in message["parts"].as_array().ok_or("marker_message")? {
@@ -1175,11 +1179,53 @@ pub fn store_messages(database: &std::path::Path, messages: &[Value]) -> Result<
             object.remove("messageID");
             object.remove("sessionID");
             tx.execute(
-                "INSERT INTO part (id, message_id, session_id, time_created, time_updated, data) VALUES (?1,?2,?3,?4,?4,?5)",
+                "INSERT OR IGNORE INTO part (id, message_id, session_id, time_created, time_updated, data) VALUES (?1,?2,?3,?4,?4,?5)",
                 rusqlite::params![part_id.as_str(), id.as_str(), session.as_str(), created as i64, data.to_string()],
             )?;
         }
     }
     tx.commit()?;
+    // Retries keep the same native IDs. An existing row is accepted only after
+    // reading back exactly the marker and summary that the hook will adopt.
+    for message in messages {
+        let mut expected = message["info"].clone();
+        let info = expected.as_object_mut().ok_or("marker_message")?;
+        let id = info.remove("id").ok_or("marker_message")?;
+        let session = info.remove("sessionID").ok_or("marker_message")?;
+        let (stored_session, raw): (String, String) = conn.query_row(
+            "SELECT session_id,data FROM message WHERE id=?1",
+            [id.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        if stored_session != session.as_str().ok_or("marker_message")?
+            || serde_json::from_str::<Value>(&raw)? != expected
+        {
+            return Err("marker_readback_mismatch".into());
+        }
+        let parts = message["parts"].as_array().ok_or("marker_message")?;
+        let count: usize = conn.query_row(
+            "SELECT COUNT(*) FROM part WHERE message_id=?1",
+            [id.as_str()],
+            |row| row.get(0),
+        )?;
+        if count != parts.len() {
+            return Err("marker_readback_mismatch".into());
+        }
+        for part in parts {
+            let mut expected = part.clone();
+            let data = expected.as_object_mut().ok_or("marker_part")?;
+            let part_id = data.remove("id").ok_or("marker_part")?;
+            data.remove("messageID");
+            data.remove("sessionID");
+            let raw: String = conn.query_row(
+                "SELECT data FROM part WHERE id=?1 AND message_id=?2 AND session_id=?3",
+                rusqlite::params![part_id.as_str(), id.as_str(), session.as_str()],
+                |row| row.get(0),
+            )?;
+            if serde_json::from_str::<Value>(&raw)? != expected {
+                return Err("marker_readback_mismatch".into());
+            }
+        }
+    }
     Ok(())
 }

@@ -347,6 +347,7 @@ pub struct FakeHost {
             tokio::sync::oneshot::Receiver<()>,
         )>,
     >,
+    pub fail_marker: std::sync::atomic::AtomicBool,
     pub next: Mutex<u64>,
     pub defer_next_landing: Mutex<bool>,
     pub defer_next_user_write: Mutex<bool>,
@@ -394,6 +395,7 @@ impl FakeHost {
             history_reads: std::sync::atomic::AtomicUsize::new(0),
             point_reads: std::sync::atomic::AtomicUsize::new(0),
             pause_next_message: Mutex::new(None),
+            fail_marker: std::sync::atomic::AtomicBool::new(false),
             next: Mutex::new(0),
             defer_next_landing: Mutex::new(false),
             defer_next_user_write: Mutex::new(false),
@@ -863,6 +865,9 @@ impl Host for FakeHost {
         session: &SessionId,
         messages: &[Value],
     ) -> Result<(), super::hm::Error> {
+        if self.fail_marker.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("marker_readback_failed".into());
+        }
         let mut sessions = self.sessions.lock().unwrap();
         let s = sessions.get_mut(&session.0).ok_or("no session")?;
         s.rows.extend(messages.iter().map(Value::to_string));

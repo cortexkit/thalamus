@@ -327,6 +327,7 @@ impl Tx<'_> {
             last = Some(input.mid);
         }
         let count = start + inputs.len() as u64;
+        self.tx.execute("UPDATE harness_runner_window SET row_count=row_count+?3 WHERE session_ref=?1 AND lineage=?2", params![self.session_ref,lineage,inputs.len()])?;
         self.project_appended(lineage, start, inputs)?;
         self.fold_compaction_facts(lineage, start, inputs)?;
         self.tx.execute(

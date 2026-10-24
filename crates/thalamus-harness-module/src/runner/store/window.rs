@@ -33,6 +33,18 @@ pub(crate) struct WindowCut {
     pub summary_mid: String,
     pub first_mid: String,
     pub digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<CutHead>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct CutHead {
+    pub mid: String,
+    pub digest: String,
+    pub written_at: u64,
+    pub lineage: String,
+    pub through_ordinal: u64,
+    pub checkpoint: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -91,11 +103,41 @@ impl Tx<'_> {
         Ok(self.tx.query_row("SELECT first_ordinal FROM harness_runner_window WHERE session_ref=?1 AND lineage=?2", params![self.session_ref,lineage], |r| r.get(0)).optional()?.unwrap_or(0))
     }
 
+    pub(crate) fn window_len(&self, lineage: &str) -> rusqlite::Result<u64> {
+        self.tx.query_row(
+            "SELECT row_count FROM harness_runner_window WHERE session_ref=?1 AND lineage=?2",
+            params![self.session_ref, lineage],
+            |row| row.get(0),
+        )
+    }
+
+    pub(crate) fn ordinal_at_index(
+        &self,
+        lineage: &str,
+        index: usize,
+    ) -> rusqlite::Result<Option<u64>> {
+        self.tx.query_row("SELECT ordinal FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 ORDER BY ordinal LIMIT 1 OFFSET ?3", params![self.session_ref,lineage,index], |row| row.get(0)).optional()
+    }
+
     pub(crate) fn message_assignment(&self, mid: &str) -> rusqlite::Result<Option<Assigned>> {
         self.tx.query_row("SELECT ordinal,written_at FROM harness_runner_message_index WHERE session_ref=?1 AND mid=?2", params![self.session_ref,mid], |r| Ok(Assigned { mid: mid.to_owned(), ordinal: r.get(0)?, written_at: r.get(1)? })).optional()
     }
 
+    pub(crate) fn page_ordinals(
+        &self,
+        lineage: &str,
+        from: Option<u64>,
+        limit: usize,
+    ) -> rusqlite::Result<Vec<u64>> {
+        let order = if from.is_some() { "ASC" } else { "DESC" };
+        self.tx.prepare(&format!("SELECT ordinal FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND ordinal>=?3 ORDER BY ordinal {order} LIMIT ?4"))?.query_map(params![self.session_ref,lineage,from.unwrap_or(0),limit], |row| row.get(0))?.collect()
+    }
+
     pub(crate) fn indexed_mid(&self, ordinal: u64) -> rusqlite::Result<Option<String>> {
+        let active: Option<String> = self.tx.query_row("SELECT e.mid FROM harness_runner_entry e JOIN harness_runner_session s ON e.session_ref=s.session_ref AND e.lineage=json_extract(s.record,'$.lineage') WHERE e.session_ref=?1 AND e.ordinal=?2", params![self.session_ref,ordinal], |row|row.get(0)).optional()?;
+        if active.is_some() {
+            return Ok(active);
+        }
         let mids = self.tx.prepare("SELECT mid FROM harness_runner_message_index WHERE session_ref=?1 AND ordinal=?2 ORDER BY mid LIMIT 2")?.query_map(params![self.session_ref,ordinal], |r| r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
         match mids.as_slice() {
             [] => Ok(None),
@@ -121,6 +163,28 @@ impl Tx<'_> {
                 .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
         })
         .transpose()
+    }
+
+    pub(crate) fn cut_at_marker(&self, mid: &str) -> rusqlite::Result<Option<WindowCut>> {
+        let raw: Option<String> = self.tx.query_row("SELECT cut FROM harness_runner_window WHERE session_ref=?1 AND json_extract(cut,'$.mid')=?2 LIMIT 1", params![self.session_ref,mid], |row| row.get(0)).optional()?;
+        raw.map(|raw| {
+            serde_json::from_str(&raw)
+                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
+        })
+        .transpose()
+    }
+
+    pub(crate) fn set_window_cut(
+        &self,
+        lineage: &str,
+        cut: Option<&WindowCut>,
+    ) -> rusqlite::Result<()> {
+        let encoded = cut
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        self.tx.execute("UPDATE harness_runner_window SET cut=?3, first_ordinal=COALESCE(?4, first_ordinal) WHERE session_ref=?1 AND lineage=?2", params![self.session_ref,lineage,encoded,cut.map(|cut| cut.first_ordinal)])?;
+        Ok(())
     }
 
     /// Ingest a batch in the caller's session transaction. Assignment acknowledgements
@@ -161,7 +225,7 @@ impl Tx<'_> {
             }
             // The catalog retains the ordinal high-water mark even when the
             // retained window is empty.
-            let next: u64 = self.tx.query_row("SELECT MAX(COALESCE((SELECT MAX(ordinal)+1 FROM harness_runner_message_index WHERE session_ref=?1),0),COALESCE((SELECT MAX(entry_count) FROM harness_runner_lineage WHERE session_ref=?1),0))", [self.session_ref], |r| r.get(0))?;
+            let next = self.entry_catalog(lineage)?.entry_count;
             let catalog = self.entry_catalog(lineage)?;
             if catalog.entry_count != next {
                 if catalog.entry_count != 0 {
@@ -188,7 +252,7 @@ impl Tx<'_> {
     /// Record the cut and reclaim its prefix in the same transaction. The lifetime
     /// index is deliberately untouched. A predecessor fact row carries the run fold
     /// through a window that begins in the middle of a tool call or a run.
-    fn advance_window(&self, lineage: &str, cut: &WindowCut) -> rusqlite::Result<()> {
+    pub(crate) fn advance_window(&self, lineage: &str, cut: &WindowCut) -> rusqlite::Result<()> {
         let head = self.window_head(lineage)?;
         if head.cut.as_ref() == Some(cut) {
             return Ok(());
@@ -198,7 +262,10 @@ impl Tx<'_> {
         if cut.first_ordinal < first || cut.first_ordinal > end {
             return Err(rusqlite::Error::InvalidQuery);
         }
-        if self.entry_mid(lineage, cut.first_ordinal)?.as_deref() != Some(cut.first_mid.as_str()) {
+        if !(cut.first_ordinal == end && cut.first_mid.is_empty())
+            && self.entry_mid(lineage, cut.first_ordinal)?.as_deref()
+                != Some(cut.first_mid.as_str())
+        {
             return Err(rusqlite::Error::InvalidParameterName(
                 "cut_first_mid_mismatch".into(),
             ));
@@ -210,11 +277,45 @@ impl Tx<'_> {
             "DELETE FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND ordinal<?3",
             params![self.session_ref, lineage, cut.first_ordinal],
         )?;
+        self.tx.execute("UPDATE harness_runner_window SET row_count=(SELECT COUNT(*) FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2) WHERE session_ref=?1 AND lineage=?2", params![self.session_ref,lineage])?;
         self.tx.execute("DELETE FROM harness_runner_entry_media WHERE session_ref=?1 AND lineage=?2 AND ordinal<?3", params![self.session_ref,lineage,cut.first_ordinal])?;
         self.tx.execute("DELETE FROM harness_runner_media WHERE session_ref=?1 AND lineage=?2 AND NOT EXISTS(SELECT 1 FROM harness_runner_entry e WHERE e.session_ref=?1 AND e.lineage=?2 AND e.mid=harness_runner_media.mid)", params![self.session_ref,lineage])?;
         self.tx.execute("DELETE FROM harness_runner_entry_part WHERE session_ref=?1 AND lineage=?2 AND NOT EXISTS(SELECT 1 FROM harness_runner_entry e WHERE e.session_ref=?1 AND e.lineage=?2 AND e.mid=harness_runner_entry_part.mid)", params![self.session_ref,lineage])?;
         self.tx.execute("DELETE FROM harness_runner_window_tag WHERE session_ref=?1 AND lineage=?2 AND NOT EXISTS(SELECT 1 FROM harness_runner_entry e WHERE e.session_ref=?1 AND e.lineage=?2 AND e.mid=harness_runner_window_tag.mid)", params![self.session_ref,lineage])?;
         self.prune_window_facts(lineage)?;
+        Ok(())
+    }
+
+    pub(crate) fn prepared_cut<T: serde::de::DeserializeOwned>(
+        &self,
+    ) -> rusqlite::Result<Option<T>> {
+        let raw: Option<String> = self
+            .tx
+            .query_row(
+                "SELECT record FROM harness_runner_resync WHERE session_ref=?1",
+                [self.session_ref],
+                |row| row.get(0),
+            )
+            .optional()?;
+        raw.map(|raw| {
+            serde_json::from_str(&raw)
+                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
+        })
+        .transpose()
+    }
+
+    pub(crate) fn put_prepared_cut<T: Serialize>(&self, prepared: &T) -> rusqlite::Result<()> {
+        let raw = serde_json::to_string(prepared)
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        self.tx.execute("INSERT INTO harness_runner_resync VALUES (?1,?2) ON CONFLICT(session_ref) DO UPDATE SET record=excluded.record", params![self.session_ref,raw])?;
+        Ok(())
+    }
+
+    pub(crate) fn clear_prepared_cut(&self) -> rusqlite::Result<()> {
+        self.tx.execute(
+            "DELETE FROM harness_runner_resync WHERE session_ref=?1",
+            [self.session_ref],
+        )?;
         Ok(())
     }
 
@@ -428,6 +529,7 @@ mod tests {
 
     fn cut(first_ordinal: u64) -> WindowCut {
         WindowCut {
+            head: None,
             first_ordinal,
             mid: "marker".into(),
             summary_mid: "summary".into(),

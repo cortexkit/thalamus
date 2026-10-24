@@ -543,7 +543,6 @@ async fn tool_call_frame_overflow_is_refused_without_truncating_args() {
 }
 
 #[tokio::test]
-#[ignore = "pending S6: shim resync batch becomes a lineage change"]
 async fn reads_freeze_finished_entries_and_change_lineage_on_host_edits() {
     let mut f = fixture();
     f.call(&owner(), "session.send", send("hello", "first"))

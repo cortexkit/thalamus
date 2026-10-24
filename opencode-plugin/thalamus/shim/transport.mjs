@@ -118,7 +118,7 @@ export function connect(settings, sessionID, { push = () => {}, acknowledge = ()
   const queue = createQueue({ client: {
     async probe() {
       const state = await post("open", { session_id: sessionID });
-      if (state.accepted !== false) { advance(state); push(state); }
+      if (state.accepted !== false) { advance(state); queue.configure(state); push(state); }
       return state;
     },
     batch: (request, encoded) => post("batch", request, encoded),
@@ -172,6 +172,14 @@ export function connect(settings, sessionID, { push = () => {}, acknowledge = ()
   }
   return {
     open,
+    async cut() {
+      const request = envelope();
+      try {
+        const state = await shimExchange(settings, "/bridge/v4/shim/cut", request, JSON.stringify(request), performance.now() + 2100, undefined, { signal: lifetime.signal });
+        if (state.lineage) { advance(state); queue.configure(state); push(state); }
+        return state;
+      } catch { return { nothing: true }; }
+    },
     async hold(estimate, budget) {
       const deadline = performance.now() + budget;
       await within(queue.idle(), deadline, () => performance.now());
@@ -180,6 +188,13 @@ export function connect(settings, sessionID, { push = () => {}, acknowledge = ()
     },
     enqueue(batch) { queue.enqueue(batch); },
     resync(report) { queue.resync(report); },
+    async synchronize() {
+      await queue.idle();
+      const state = await post("open", { session_id: sessionID });
+      if (state.accepted === false) throw failure(state.reason ?? "resync_failed");
+      advance(state); queue.configure(state); push(state);
+      return state;
+    },
     close() {
       closed = true;
       queue.close();

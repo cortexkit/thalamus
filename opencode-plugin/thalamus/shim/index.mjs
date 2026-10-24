@@ -462,7 +462,8 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
              if (Object.hasOwn(change, "limits")) state.limits = runLimitsOf(change.limits);
               if (Object.hasOwn(change, "refusal")) state.refusal = change.refusal;
               if (Object.hasOwn(change, "ceiling")) state.ceiling = change.ceiling;
-              if (Object.hasOwn(change, "step_budget_ms")) state.stepBudget = change.step_budget_ms;
+               if (Object.hasOwn(change, "step_budget_ms")) state.stepBudget = change.step_budget_ms;
+               if (Object.hasOwn(change, "cut_ready")) state.cutReady = change.cut_ready === true;
               if (Object.hasOwn(change, "native_run_ids")) state.nativeRunIds = change.native_run_ids === true;
               if (Object.hasOwn(change, "native_unlimited")) state.serverUnlimited = change.native_unlimited === true;
              if (change.reason === "message_too_large") state.refusal = { reason: change.reason };
@@ -529,7 +530,7 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
               // Control changes are saved asynchronously; a save failure refuses
               // the next send rather than silently losing the restart view.
               void state.persistence?.save(value).catch((error) => { state.error = error; });
-            }, resync: (value) => state.connection.resync(value),
+            }, resync: (value) => state.connection.resync(value), synchronize: typeof state.connection.synchronize === "function" ? () => state.connection.synchronize() : undefined,
           });
         };
         if (saved) initialize(saved);
@@ -550,8 +551,15 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
       }
        if (state.error) throw state.error;
        if (!state.window) throw failure("invalid_reply");
-        if (state.refusal) throw failure(state.refusal.reason);
-        if (!refusal) await state.window.before(messages, (model) => rides.before({ settings, sessionID, model, push: (change) => state.window.push(change) }));
+         if (state.refusal) throw failure(state.refusal.reason);
+         if (!refusal) await state.window.before(messages, (model) => rides.before({ settings, sessionID, model, push: (change) => state.window.push(change) }));
+         if (!refusal && state.cutReady) {
+           cost?.awaitedInHook?.increment();
+           const begun = performance.now();
+           const cut = await state.connection.cut();
+           report({ code: "THALAMUS_CUT_WAIT", ms: performance.now() - begun, activated: !!cut.lineage });
+           if (cut.lineage) state.window.installCut(messages, cut);
+         }
         const batch = refusal ? { lineage: state.window.lineage, messages: [], steps: [], refusal } : state.window.step(messages, (frame) => stepBudget(state, frame));
         if (batch.landing_changed) {
           // A landing changes replayed history. Persist that view before returning

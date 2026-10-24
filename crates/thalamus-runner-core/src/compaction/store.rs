@@ -583,7 +583,16 @@ impl Engine {
         let outcome = checked(
             source,
             |source, n| Ok(source.entry_at(n)?.map(|e| e.contract_message())),
-            |message_at| dispose_fetched(view, ready, current, lineage, 0, message_at),
+            |message_at| {
+                dispose_fetched(
+                    view,
+                    ready,
+                    current,
+                    lineage,
+                    source.first().unwrap_or(0),
+                    message_at,
+                )
+            },
         )?;
         let stage = outcome == ViewDisposition::Apply
             && scalar.pending.is_none_or(|v| v < view.view_version);
@@ -1097,7 +1106,7 @@ impl Engine {
     /// Headers, sequence and event consumption are committed together before the
     /// notice escapes. An unpublished notice retains identical bytes after reopen.
     pub fn record_notice(&self, input: NoticeInput<'_>) -> Result<AdvanceNotice, Error> {
-        self.record_notice_inner(input, None, None)
+        self.record_notice_inner(input, None, None, None)
     }
 
     /// The caller durably stages a batch ID before calling. A retry returns the
@@ -1107,7 +1116,7 @@ impl Engine {
         batch: &str,
         input: NoticeInput<'_>,
     ) -> Result<AdvanceNotice, Error> {
-        self.record_notice_inner(input, Some(batch), None)
+        self.record_notice_inner(input, Some(batch), None, None)
     }
 
     /// [`Self::record_notice_once`] for a caller that already compared the replaced
@@ -1125,7 +1134,23 @@ impl Engine {
                 "name the descent either by lineages or by prefix, not both".into(),
             ));
         }
-        self.record_notice_inner(input, Some(batch), descends_from)
+        self.record_notice_inner(input, Some(batch), descends_from, None)
+    }
+
+    /// Record a window lineage without treating its first ordinal as session start.
+    pub fn record_window_notice(
+        &self,
+        batch: &str,
+        input: NoticeInput<'_>,
+        descends_from: Option<NoticeDescent>,
+        first: u64,
+    ) -> Result<AdvanceNotice, Error> {
+        if input.descent.is_some() {
+            return Err(Error::Invalid(
+                "window descent must name its saved prefix".into(),
+            ));
+        }
+        self.record_notice_inner(input, Some(batch), descends_from, Some(first))
     }
 
     /// Pending events can require an announcement without any new transcript entry.
@@ -1144,6 +1169,7 @@ impl Engine {
         input: NoticeInput<'_>,
         batch: Option<&str>,
         descended: Option<NoticeDescent>,
+        first: Option<u64>,
     ) -> Result<AdvanceNotice, Error> {
         let mut cache = self.cache.lock().unwrap();
         let mut scalar = cache.scalar.clone();
@@ -1184,6 +1210,7 @@ impl Engine {
                 input.model,
             );
             let noticed:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM runner_compaction_lineage WHERE session=?1 AND lineage=?2)",params![self.session,input.lineage],|r|r.get(0))?;
+            notice.first_ordinal = first;
             if !noticed {if let Some(descent)=input.descent {notice.descends_from=super::notice::shared_prefix(descent.lineage_id,descent.old,descent.new);} else if descended.is_some() {notice.descends_from=descended.clone();}}
             notice.window=input.window;notice.last_usage=input.last_usage;notice.applied_view_version=scalar.applied;
             if let Err(error)=AdvanceNotice::from_headers(&notice.to_headers()) {return Ok(Err(Error::Invalid(error.name())));}

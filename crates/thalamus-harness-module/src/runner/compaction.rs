@@ -4,7 +4,6 @@
 //! native marker, lost runner state, and provider reads.
 use super::*;
 use crate::compaction::{
-    opencode::WrittenMarker,
     service::{
         Lineage, LostFloors, Project, SetupFailure, SetupInput, StepInput, StepOutcome,
         StepRefusal, Transition,
@@ -247,7 +246,10 @@ impl Runner {
         session_ref: &str,
         session: &mut SessionRecord,
     ) -> Result<(), SetupFailure> {
-        let Some(record) = session.compaction.as_ref().filter(|c| c.setup.is_none()) else {
+        if session.setup_lineage.as_deref() == Some(&session.lineage) {
+            return session.setup_failure.clone().map_or(Ok(()), Err);
+        }
+        let Some(record) = session.compaction.as_ref() else {
             return Ok(());
         };
         let Some(compaction) = self.compaction() else {
@@ -302,6 +304,9 @@ impl Runner {
                     return Ok(None);
                 }
                 let catalog = tx.entry_catalog(&session.lineage)?;
+                if catalog.entry_count == catalog.first_ordinal {
+                    return Ok(None);
+                }
                 Ok(catalog
                     .last_mid
                     .map(|mid| crate::compaction::contract::lineage::MessageRef {
@@ -328,10 +333,25 @@ impl Runner {
                     // from then on, so it exists before anything is written: Setup names
                     // the lineage every notice will carry.
                     lineage: Some(session.lineage.as_str()),
+                    descends_from: session.descends_from.as_ref(),
                     newest,
                 },
             )
-            .await?;
+            .await;
+        let setup = match setup {
+            Ok(setup) => {
+                session.setup_lineage = Some(session.lineage.clone());
+                setup
+            }
+            Err(failure) => {
+                if failure.code == "unknown_cut" || failure.reason == "checkpoint_on_descent" {
+                    session.setup_lineage = Some(session.lineage.clone());
+                }
+                session.setup_failure = Some(failure.clone());
+                return Err(failure);
+            }
+        };
+        session.setup_failure = None;
         if let Some(record) = session.compaction.as_mut() {
             record.setup = Some(setup);
         }
@@ -367,6 +387,28 @@ impl Runner {
         let transition = changed.as_ref().map(|(from, kept)| Transition {
             from: from.as_str(),
             kept: *kept,
+            descent: if *kept == 0 {
+                self.store
+                    .snapshot(session_ref, |tx| tx.window_cut(&session.lineage))
+                    .ok()
+                    .flatten()
+                    .and_then(|cut| cut.head)
+                    .filter(|head| {
+                        session.descends_from.as_ref().is_some_and(|descent| {
+                            descent.lineage_id == head.lineage
+                                && descent.through_ordinal == head.through_ordinal
+                        })
+                    })
+                    .map(|head| {
+                        crate::compaction::contract::notice::NoticeDescent::new(
+                            head.lineage,
+                            head.through_ordinal,
+                            head.digest,
+                        )
+                    })
+            } else {
+                None
+            },
         });
         let Some(mut record) = session.compaction.clone() else {
             // A session without a provider still numbers its parts when its plan
@@ -403,15 +445,6 @@ impl Runner {
                 step.at_step_boundary(),
             )
             .await?;
-        if let Some(host) = &session.host {
-            if matches!(
-                self.host.state(&session.key, &host.id).await,
-                Ok((host::HostState::Idle, _))
-            ) {
-                self.write_marker(session_ref, &session, source.as_ref())
-                    .await?;
-            }
-        }
         if lineage_moved || session.compaction.as_ref() != Some(&record) {
             session.compaction = Some(record);
             let now = self.now();
@@ -534,6 +567,7 @@ impl Runner {
         let new = session.lineage.clone();
         self.store.write(session_ref, |tx| {
             tx.copy_lineage(&old, &new)?;
+            tx.retarget_lineage(&old, &new)?;
             for mut send in tx.sends::<SendRecord>()? {
                 if send.lineage == old {
                     send.lineage = new.clone();
@@ -551,76 +585,6 @@ impl Runner {
             Ok(())
         })?;
         Ok(())
-    }
-
-    /// Write OpenCode's native compaction marker once the view naming the cut applied,
-    /// and record its outcome for the next notice. Called only while the host is idle,
-    /// so no step is running and a renumbering need not wait.
-    async fn write_marker(
-        &self,
-        session_ref: &str,
-        session: &SessionRecord,
-        source: &dyn EntrySource,
-    ) -> Result<(), Error> {
-        let Some(compaction) = self.compaction() else {
-            return Ok(());
-        };
-        let Some((version, cut_id, through)) = compaction.marker_due(session_ref)? else {
-            return Ok(());
-        };
-        let Some(host) = &session.host else {
-            return Ok(());
-        };
-        // The tail is the first host message after the cut. A send delivered with a
-        // tool result is the runner's own entry, which OpenCode does not store, so it
-        // can never be OpenCode's tail.
-        let tail = source.host_after(through)?;
-        let Some(mut record) = session.compaction.clone() else {
-            return Ok(());
-        };
-        let pair = source.marker_pair(&host.native_id.0, tail.as_deref(), self.now())?;
-        // A marker that could not be built or stored is reported as not written; the
-        // provider's view still applies through the shim either way.
-        let written = match pair {
-            Some((compaction_message, summary)) => {
-                let written = WrittenMarker {
-                    through_ordinal: through,
-                    compaction_mid: compaction_message["info"]["id"]
-                        .as_str()
-                        .expect("marker_pair writes the compaction id")
-                        .to_owned(),
-                    summary_mid: summary["info"]["id"]
-                        .as_str()
-                        .expect("marker_pair writes the summary id")
-                        .to_owned(),
-                    tail_mid: tail,
-                };
-                match self
-                    .host
-                    .write_marker(&session.key, &host.id, &[compaction_message, summary])
-                    .await
-                {
-                    Ok(()) => Some(written),
-                    Err(error) => {
-                        tracing::warn!(target: "compaction", reason = "marker_write_failed", error = %error, "native compaction marker not written");
-                        None
-                    }
-                }
-            }
-            None => {
-                tracing::warn!(target: "compaction", reason = "marker_unbuildable", "the transcript names no agent, model or path for a native marker");
-                None
-            }
-        };
-        compaction.marker_written(session_ref, version, &cut_id, written)?;
-        compaction
-            .ingest(
-                lineage_of(session_ref, session, source),
-                &mut record,
-                None,
-                StepState::NoneRunning.at_step_boundary(),
-            )
-            .await
     }
 
     /// The model-step boundary for a runner-managed shim step. The session lock is
@@ -948,6 +912,10 @@ impl Runner {
 
     /// Erase the session's compaction records with its content.
     pub(super) fn erase_compaction(&self, session_ref: &str) -> bool {
+        self.resync_windows
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(session_ref);
         if let Some(compaction) = self.compaction() {
             if let Err(error) = compaction.erase(session_ref) {
                 tracing::warn!(target: "compaction", reason = "erase_failed", error = %error, "compaction records were not erased");

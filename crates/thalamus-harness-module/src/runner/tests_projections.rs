@@ -822,7 +822,6 @@ async fn a_late_receipt_moves_stored_entries_and_rebuilds_only_their_run() {
 }
 
 #[tokio::test]
-#[ignore = "pending S6: shim resync batch becomes a lineage change"]
 async fn lineage_change_byte_cap_and_frame_refusals_match_the_full_readers() {
     let f = fixture();
     let first = f

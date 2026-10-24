@@ -700,6 +700,9 @@ impl Runner {
         let mut launch = launch;
         launch.native_id = Some(launched.session.native_id.clone());
         let session = SessionRecord {
+            setup_lineage: None,
+            setup_failure: None,
+            descends_from: None,
             harness: binding.identity.harness.clone(),
             project_root,
             session: binding.identity.session.clone(),

@@ -16,6 +16,8 @@ mod crash_points;
 mod entry_authority;
 #[path = "../../tests/support/runner_fakes.rs"]
 pub(super) mod fakes;
+#[path = "tests_lineage.rs"]
+mod lineage;
 #[path = "tests_plugin_contract.rs"]
 mod plugin_contract;
 #[path = "tests_recovery.rs"]
@@ -52,6 +54,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use subc_protocol::scope::ScopeKind;
 
 pub(super) struct Fixture {
+    observed_windows: Mutex<BTreeMap<String, Vec<Value>>>,
+    rendered_results: Mutex<std::collections::BTreeSet<String>>,
     pub _dir: tempfile::TempDir,
     pub runner: Arc<Runner>,
     pub host: Arc<FakeHost>,
@@ -70,6 +74,8 @@ pub(super) fn fixture() -> Fixture {
     let runner = runner_on(&store, &ledger, &host, &provider, &clock);
     *host.files.lock().unwrap() = Some(Arc::new(super::store::uploads::PromptFiles(store.clone())));
     Fixture {
+        observed_windows: Mutex::new(BTreeMap::new()),
+        rendered_results: Mutex::new(Default::default()),
         _dir: dir,
         runner,
         host,
@@ -152,7 +158,7 @@ impl Fixture {
         let Some(host) = &session.host else {
             return false;
         };
-        let rows = self
+        let mut rows = self
             .host
             .sessions
             .lock()
@@ -160,6 +166,127 @@ impl Fixture {
             .get(&host.id.0)
             .map(|s| s.rows.clone())
             .unwrap_or_default();
+        if let Some((marker_at, marker)) = rows
+            .iter()
+            .enumerate()
+            .rev()
+            .filter_map(|(at, raw)| {
+                serde_json::from_str::<Value>(raw)
+                    .ok()
+                    .map(|value| (at, value))
+            })
+            .find(|(_, value)| {
+                crate::compaction::opencode::marker(value) && value["info"]["summary"] != true
+            })
+        {
+            let summary = rows.get(marker_at + 1).cloned();
+            let tail = marker["parts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find_map(|part| part["tail_start_id"].as_str());
+            let from = tail
+                .and_then(|mid| {
+                    rows.iter().position(|raw| {
+                        serde_json::from_str::<Value>(raw).unwrap()["info"]["id"] == mid
+                    })
+                })
+                .unwrap_or(marker_at + 2);
+            let retained: Vec<_> = rows
+                .iter()
+                .skip(from)
+                .filter(|raw| {
+                    let value: Value = serde_json::from_str(raw).unwrap();
+                    !crate::compaction::opencode::marker(&value) && value["info"]["summary"] != true
+                })
+                .cloned()
+                .collect();
+            rows = std::iter::once(marker.to_string())
+                .chain(summary)
+                .chain(retained)
+                .collect();
+        }
+        // The fixture owns the host array, just as the plugin does. Explicitly
+        // report rewritten finished history rather than adding a host-list reader
+        // to the runner under test.
+        let crash_edits = self
+            .runner
+            .store
+            .snapshot(session_ref, |tx| tx.crash_edits())
+            .unwrap();
+        let visible = super::recovery::visible_rows(
+            &crash_edits,
+            rows.iter()
+                .map(|raw| serde_json::value::RawValue::from_string(raw.clone()).unwrap())
+                .collect(),
+        );
+        let finished: Vec<Value> = visible
+            .iter()
+            .map(|raw| serde_json::from_str::<Value>(raw.get()).unwrap())
+            .take_while(|row| {
+                row["info"]["role"] != "assistant" || row["info"]["time"]["completed"].is_number()
+            })
+            .filter(|row| {
+                !crate::compaction::opencode::marker(row)
+                    && row["info"]["summary"] != true
+                    && (row["info"]["role"] != "user"
+                        || row["parts"]
+                            .as_array()
+                            .is_some_and(|parts| !parts.is_empty()))
+            })
+            .collect();
+        let previous = self
+            .observed_windows
+            .lock()
+            .unwrap()
+            .insert(session_ref.into(), finished.clone())
+            .unwrap_or_default();
+        let previous: Vec<Value> = super::recovery::visible_rows(
+            &crash_edits,
+            previous
+                .iter()
+                .map(|row| serde_json::value::RawValue::from_string(row.to_string()).unwrap())
+                .collect(),
+        )
+        .into_iter()
+        .map(|raw| serde_json::from_str(raw.get()).unwrap())
+        .collect();
+        let known: std::collections::BTreeSet<_> = previous
+            .iter()
+            .filter_map(|row| row["info"]["id"].as_str())
+            .collect();
+        let surviving: Vec<_> = finished
+            .iter()
+            .filter(|row| {
+                row["info"]["id"]
+                    .as_str()
+                    .is_some_and(|mid| known.contains(mid))
+            })
+            .collect();
+        let changed = previous.len() > surviving.len()
+            || previous.iter().zip(&surviving).any(|(before, row)| {
+                before["info"]["id"] != row["info"]["id"] || before["parts"] != row["parts"]
+            });
+        if changed {
+            let result = self
+                .runner
+                .batch(
+                    session_ref,
+                    Batch {
+                        lineage: session.lineage,
+                        base: None,
+                        messages: vec![],
+                        steps,
+                        refusal: None,
+                        resync: Some(json!({"reason":"fixture_rewrite","messages":rows.iter().map(|raw| serde_json::from_str::<Value>(raw).unwrap()).take_while(|row| row["info"]["role"] != "assistant" || row["info"]["time"]["completed"].is_number()).collect::<Vec<_>>()})),
+                    },
+                )
+                .await;
+            if result.is_ok() {
+                return true;
+            }
+            return false;
+        }
         let live = rows
             .iter()
             .rev()
@@ -283,6 +410,16 @@ impl Fixture {
     }
     async fn model_input(&self, ids: Option<Vec<String>>) {
         use crate::bridge::shim_v4::{AppliedLanding, Step};
+        let shown = self.rendered_results.lock().unwrap().clone();
+        let available: Vec<String> = self.host.session(|session| {
+            session
+                .rows
+                .iter()
+                .filter_map(|raw| serde_json::from_str::<Value>(raw).ok())
+                .filter_map(|value| super::tool_result::carrier(&value).map(|(mid, _, _)| mid))
+                .collect()
+        });
+        self.rendered_results.lock().unwrap().extend(available);
         self.batch(vec![]).await;
         let session_ref = owner().session_ref().unwrap();
         if self
@@ -349,6 +486,9 @@ impl Fixture {
                 .filter_map(|raw| serde_json::from_str::<Value>(raw).ok())
                 .find(|v| {
                     ids.iter().any(|id| v["info"]["id"] == *id)
+                        && v["info"]["id"]
+                            .as_str()
+                            .is_some_and(|mid| !shown.contains(mid))
                         && super::tool_result::carrier(v).is_some()
                 })
         });

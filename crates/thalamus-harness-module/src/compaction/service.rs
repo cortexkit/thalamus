@@ -117,7 +117,7 @@ pub struct LostFloors {
 }
 
 /// A refused or failed Setup: how the run that needed it ends.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SetupFailure {
     /// The role code: the refusal's code, or `compaction_unavailable`.
     pub code: String,
@@ -289,6 +289,7 @@ pub struct Lineage<'a> {
 pub struct Transition<'a> {
     pub from: &'a str,
     pub kept: u64,
+    pub descent: Option<NoticeDescent>,
 }
 
 impl Lineage<'_> {
@@ -347,6 +348,7 @@ fn store_error(error: impl std::fmt::Display) -> crate::Error {
 
 /// The Setup request's session-level inputs.
 pub struct SetupInput<'a> {
+    pub descends_from: Option<&'a super::contract::lineage::DescendsFrom>,
     pub session_ref: &'a str,
     pub session: &'a str,
     pub project: Project<'a>,
@@ -398,12 +400,12 @@ pub(crate) fn system_digest(system: Option<&str>) -> String {
 }
 
 /// The plan Setup's initial message renders as: its replacement in place of its range.
-fn initial_plan(initial: &CompactionMessage) -> Plan {
+fn initial_plan(initial: &CompactionMessage, first: u64) -> Plan {
     let mut plan = Plan::default();
     if !initial.replacement.is_empty() || initial.range.from < initial.range.to {
         plan.edits.push(Edit::ReplaceRange {
-            from: initial.range.from,
-            to: initial.range.to,
+            from: initial.range.from.max(first),
+            to: initial.range.to.max(first),
             bytes: Value::Array(initial.replacement.clone()).to_string(),
         });
     }
@@ -418,6 +420,18 @@ fn rendered_version(edits: &[ShimEdit]) -> u64 {
     let mut bytes = [0u8; 8];
     bytes.copy_from_slice(&digest[..8]);
     (u64::from_be_bytes(bytes) & ((1 << 53) - 1)).max(1)
+}
+
+fn render_marker(engine: &Engine, prior: Option<&MarkerRecord>) -> Option<opencode::WrittenMarker> {
+    let mut marker = prior.map(|record|record.written.clone());
+    if let Some((_,Some(cut))) = engine.applied() {
+        if marker.as_ref().is_none_or(|marker| marker.through_ordinal < cut.through_ordinal) {
+            // A prepared view can fold its prefix before the paused hook installs
+            // the native pair. These IDs are never published as a written marker.
+            marker = Some(opencode::WrittenMarker {through_ordinal:cut.through_ordinal,compaction_mid:String::new(),summary_mid:String::new(),tail_mid:None});
+        }
+    }
+    marker
 }
 
 impl Compaction {
@@ -443,9 +457,10 @@ impl Compaction {
                 self.put_state(lin.session_ref, &state)?;
             }
         }
+        let marker = render_marker(&engine,state.marker.as_ref());
         let edits = lin
             .source
-            .render(&plan, state.marker.as_ref().map(|m| &m.written))??;
+            .render(&plan, marker.as_ref())??;
         if let Some(version) = version {
             record.applied_floor = record.applied_floor.max(version);
         }
@@ -826,8 +841,31 @@ impl Compaction {
         if let Some(newest) = input.newest {
             request = request.with_newest(newest);
         }
+        if let Some(descent) = input.descends_from {
+            request = request.with_descends_from(descent.clone());
+        }
         match client.setup(&request, SETUP_BUDGET).await {
             Ok(answer) => {
+                if input.descends_from.is_some() && answer.checkpoint().is_some() {
+                    return Err(unavailable("checkpoint_on_descent".into()));
+                }
+                if let Some(checkpoint) = answer.checkpoint() {
+                    if record.setup.is_some() {
+                        self.tags
+                            .lineage_checkpoint(input.session_ref, checkpoint.tag_checkpoint)
+                            .map_err(|error| unavailable(error.to_string()))?;
+                    } else {
+                        self.tags
+                            .setup_checkpoint(
+                                input.session_ref,
+                                checkpoint.tag_checkpoint,
+                                Some(&checkpoint.cut),
+                            )
+                            .map_err(|error| unavailable(error.to_string()))?;
+                    }
+                    self.forget_numbering(input.session_ref)
+                        .map_err(|error| unavailable(error.to_string()))?;
+                }
                 if let Some(initial) = answer.initial() {
                     let mut state = state;
                     state.cache_ttl = answer
@@ -1088,7 +1126,12 @@ impl Compaction {
         transition: Option<&Transition<'_>>,
         batch: &str,
     ) -> Result<(), crate::Error> {
-        let Some(through) = count.checked_sub(1) else {
+        let Some(through) = count
+            .checked_sub(1)
+            .map(|index| lin.source.ordinal_at_index(index))
+            .transpose()?
+            .flatten()
+        else {
             return Ok(());
         };
         // Digests cover each entry exactly as session.read serves it: cleaned where its
@@ -1116,8 +1159,24 @@ impl Compaction {
         };
         match transition {
             Some(transition) => {
+                if let Some(descent) = &transition.descent {
+                    return engine
+                        .record_window_notice(
+                            batch,
+                            input,
+                            Some(descent.clone()),
+                            lin.source.first().unwrap_or(0),
+                        )
+                        .map(|_| ())
+                        .map_err(store_error);
+                }
                 let shared = transition.kept.min(count);
-                let descends_from = match shared.checked_sub(1) {
+                let descends_from = match shared
+                    .checked_sub(1)
+                    .map(|index| lin.source.ordinal_at_index(index))
+                    .transpose()?
+                    .flatten()
+                {
                     Some(last) => {
                         let message = exposed(last)?;
                         Some(NoticeDescent::new(
@@ -1128,9 +1187,16 @@ impl Compaction {
                     }
                     None => None,
                 };
-                engine.record_notice_once_descended(batch, input, descends_from)
+                engine.record_window_notice(
+                    batch,
+                    input,
+                    descends_from,
+                    lin.source.first().unwrap_or(0),
+                )
             }
-            None => engine.record_notice_once(batch, input),
+            None => {
+                engine.record_window_notice(batch, input, None, lin.source.first().unwrap_or(0))
+            }
         }
         .map_err(store_error)?;
         Ok(())
@@ -1348,8 +1414,8 @@ impl Compaction {
         if let Some(version) = version {
             record.applied_floor = record.applied_floor.max(version);
         }
-        let marker = state.marker.as_ref().map(|m| &m.written);
-        let edits = lin.source.render(&plan, marker)??;
+        let marker = render_marker(&engine,state.marker.as_ref());
+        let edits = lin.source.render(&plan, marker.as_ref())??;
         // Test builds record the model input this step renders, for the conformance
         // kit; a step under a view has no nameable replacement source and is skipped.
         #[cfg(feature = "runner-crash-hooks")]
@@ -1408,7 +1474,10 @@ impl Compaction {
             Boundary::View { version, plan, .. } => (plan, Some(version)),
             Boundary::Initial => (
                 engine
-                    .prepare_initial_from(step(), initial_plan(&setup.initial))
+                    .prepare_initial_from(
+                        step(),
+                        initial_plan(&setup.initial, lin.source.first().unwrap_or(0)),
+                    )
                     .map_err(store_error)?,
                 None,
             ),

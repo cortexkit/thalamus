@@ -331,6 +331,27 @@ impl Runner {
         let catalog = self
             .store
             .snapshot(session_ref, |tx| tx.entry_catalog(&session.lineage))?;
+        let before_start = || {
+            Refusal::new(
+                "before_lineage_start",
+                "the position is before the current lineage",
+                Some(json!({"first_ordinal":catalog.first_ordinal})),
+            )
+        };
+        match mode {
+            ReadMode::Range { from_ordinal } if from_ordinal < catalog.first_ordinal => {
+                return Err(before_start())
+            }
+            ReadMode::After { mid, .. }
+                if self
+                    .store
+                    .snapshot(session_ref, |tx| tx.message_assignment(mid))?
+                    .is_some_and(|entry| entry.ordinal < catalog.first_ordinal) =>
+            {
+                return Err(before_start())
+            }
+            _ => {}
+        }
         // A run's entry is marked final when the run has ended and this is the newest
         // entry it owns. Each run on the page is looked up once.
         let finals: std::cell::RefCell<BTreeMap<String, Option<u64>>> = Default::default();
@@ -545,10 +566,13 @@ impl Runner {
         };
         let fits =
             |bytes: usize, entry: &String, count: usize| count == 0 || bytes + entry.len() < cap;
-        let ordinals: Box<dyn Iterator<Item = usize>> = match start {
-            Some(start) => Box::new(start..catalog.entry_count as usize),
-            None => Box::new((0..catalog.entry_count as usize).rev()),
-        };
+        let ordinals = self.store.snapshot(session_ref, |tx| {
+            tx.page_ordinals(
+                &session.lineage,
+                start.map(|start| start as u64),
+                limit.saturating_add(1),
+            )
+        })?;
         let produce = |index: usize| -> Result<String, Refusal> {
             match media {
                 MediaMode::Descriptors => {
@@ -558,6 +582,7 @@ impl Runner {
             }
         };
         for index in ordinals {
+            let index = index as usize;
             if picked.len() == limit {
                 break;
             }
@@ -782,20 +807,28 @@ impl Runner {
             .store
             .snapshot(&session_ref, |tx| tx.window_cut(&session.lineage))?
         {
-            let written_at = self
-                .store
-                .snapshot(&session_ref, |tx| tx.message_assignment(&cut.first_mid))?
-                .ok_or_else(|| {
-                    Refusal::new(
-                        "cut_unreadable",
-                        "window cut has no durable assignment",
-                        None,
-                    )
-                })?
-                .written_at;
-            meta = meta.with_cut(cortexkit_role_llm_runner::read::HeadCut::new(
-                cut.mid, cut.digest, written_at,
-            ));
+            if let Some(head) = cut.head.as_ref() {
+                meta = meta.with_cut(cortexkit_role_llm_runner::read::HeadCut::new(
+                    &head.mid,
+                    &head.digest,
+                    head.written_at,
+                ));
+            } else {
+                let written_at = self
+                    .store
+                    .snapshot(&session_ref, |tx| tx.message_assignment(&cut.first_mid))?
+                    .ok_or_else(|| {
+                        Refusal::new(
+                            "cut_unreadable",
+                            "window cut has no durable assignment",
+                            None,
+                        )
+                    })?
+                    .written_at;
+                meta = meta.with_cut(cortexkit_role_llm_runner::read::HeadCut::new(
+                    cut.mid, cut.digest, written_at,
+                ));
+            }
         }
         if catalog.entry_count > catalog.first_ordinal {
             meta = meta.with_last_ordinal(catalog.entry_count - 1);

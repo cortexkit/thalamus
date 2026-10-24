@@ -43,6 +43,12 @@ impl LineageFacts {
 }
 
 pub trait EntrySource: Source + Send + Sync {
+    fn ordinal_at_index(&self, index: u64) -> Result<Option<u64>, crate::Error> {
+        Ok(self
+            .first()
+            .filter(|_| index < self.len() as u64)
+            .map(|first| first + index))
+    }
     /// The parsed messages at positions `from..`: the entries appended since a reader
     /// that saw `from` entries.
     fn messages(&self, from: u64) -> Result<Vec<(u64, Value)>, crate::Error>;
@@ -127,6 +133,12 @@ impl Source for FullSlice {
 }
 
 impl EntrySource for FullSlice {
+    fn ordinal_at_index(&self, index: u64) -> Result<Option<u64>, crate::Error> {
+        Ok(self
+            .entries
+            .get(usize::try_from(index)?)
+            .map(|(ordinal, _)| *ordinal))
+    }
     fn messages(&self, from: u64) -> Result<Vec<(u64, Value)>, crate::Error> {
         Ok(self
             .entries
@@ -138,13 +150,16 @@ impl EntrySource for FullSlice {
     fn message(&self, ordinal: u64) -> Result<Option<Value>, crate::Error> {
         Ok(self
             .entries
-            .get(usize::try_from(ordinal)?)
+            .iter()
+            .find(|(at, _)| *at == ordinal)
             .map(|(_, message)| message.clone()))
     }
     fn tag_rendered(&self, ordinal: u64) -> Result<bool, crate::Error> {
         Ok(self
-            .tag_rendered
-            .get(usize::try_from(ordinal)?)
+            .entries
+            .iter()
+            .position(|(at, _)| *at == ordinal)
+            .and_then(|index| self.tag_rendered.get(index))
             .copied()
             .unwrap_or(false))
     }

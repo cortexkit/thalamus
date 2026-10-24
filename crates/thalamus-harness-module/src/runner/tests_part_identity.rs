@@ -41,7 +41,6 @@ fn siblings(signed: bool) -> Value {
 }
 
 #[tokio::test]
-#[ignore = "pending S6: shim resync batch becomes a lineage change"]
 async fn computed_identity_survives_filtered_sibling_and_reopen() {
     let mut h = hosted();
     h.admit().await;

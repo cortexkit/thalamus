@@ -222,16 +222,41 @@ impl Hosted {
     pub async fn step(&self) -> StepOutcome {
         self.f.confirm_step().await;
         use crate::bridge::shim_v4::WindowIngest;
-        match self.f.runner.hold(&self.session_ref(), 0).await {
-            Ok(reply) if reply.get("ceiling").is_some() => {
-                StepOutcome::Ceiling(serde_json::from_value(reply["ceiling"].clone()).unwrap())
-            }
-            Ok(reply) => StepOutcome::Send(crate::compaction::service::Rendered {
-                version: reply["view"]["view_version"].as_u64().unwrap(),
-                edits: serde_json::from_value(reply["view"]["edits"].clone()).unwrap(),
-            }),
-            Err(reason) => StepOutcome::Unavailable(reason),
+        let key = self.session_ref();
+        let reply = match self.f.runner.hold(&key, 0).await {
+            Ok(reply) => reply,
+            Err(reason) => return StepOutcome::Unavailable(reason),
+        };
+        if reply.get("ceiling").is_some() {
+            return StepOutcome::Ceiling(serde_json::from_value(reply["ceiling"].clone()).unwrap());
         }
+        let rendered = crate::compaction::service::Rendered {
+            version: reply["view"]["view_version"].as_u64().unwrap(),
+            edits: serde_json::from_value(reply["view"]["edits"].clone()).unwrap(),
+        };
+        let session = self.f.runner.session(&key).unwrap().unwrap();
+        if let Err(reason) = self.f.runner.prepare_cut(&key, &session, &rendered).await {
+            return StepOutcome::Unavailable(reason);
+        }
+        if self
+            .f
+            .runner
+            .store
+            .snapshot(&key, |tx| tx.prepared_cut::<Value>())
+            .unwrap()
+            .is_some_and(|pending| pending["ready"] == true)
+        {
+            self.f.runner.cut(&key).await.unwrap();
+            self.f.observe(&key).await;
+            return match self.f.runner.hold(&key, 0).await {
+                Ok(reply) => StepOutcome::Send(crate::compaction::service::Rendered {
+                    version: reply["view"]["view_version"].as_u64().unwrap(),
+                    edits: serde_json::from_value(reply["view"]["edits"].clone()).unwrap(),
+                }),
+                Err(reason) => StepOutcome::Unavailable(reason),
+            };
+        }
+        StepOutcome::Send(rendered)
     }
 }
 
@@ -1097,10 +1122,10 @@ async fn provider_overflow_error_fills_the_ceiling_ride_with_its_stated_limit() 
 }
 
 #[tokio::test]
-#[ignore = "pending S6: shim resync batch becomes a lineage change"]
 async fn native_marker_is_written_only_after_its_covering_view_applies() {
     let h = hosted();
     h.admit().await;
+    let retained_mid = h.read().await["messages"][1]["mid"].clone();
     let view = h.summary_view(1, 0, true).await;
     h.deliver(&view).await;
     // Stored but not applied: no marker yet.
@@ -1112,14 +1137,24 @@ async fn native_marker_is_written_only_after_its_covering_view_applies() {
     assert_eq!(markers.len(), 1);
     let pair = &markers[0];
     assert_eq!(pair[0]["parts"][0]["type"], "compaction");
-    assert_eq!(
-        pair[0]["parts"][0]["tail_start_id"],
-        json!(h.read().await["messages"][1]["mid"])
-    );
+    assert_eq!(pair[0]["parts"][0]["tail_start_id"], retained_mid);
     assert_eq!(pair[1]["info"]["summary"], true);
     assert_eq!(pair[1]["info"]["parentID"], pair[0]["info"]["id"]);
     // The marker rows never become transcript entries, and the outcome is announced.
-    assert_eq!(h.read().await["messages"].as_array().unwrap().len(), 2);
+    let head = h.f.call(&owner(), "session.head", json!({})).await.unwrap();
+    assert_eq!(head["first_ordinal"], 1);
+    let below =
+        h.f.call(&owner(), "session.read", json!({"from_ordinal":0}))
+            .await
+            .unwrap_err();
+    assert_eq!(below.code, "before_lineage_start");
+    assert_eq!(below.detail.unwrap()["first_ordinal"], 1);
+    let surviving =
+        h.f.call(&owner(), "session.read", json!({"from_ordinal":1}))
+            .await
+            .unwrap();
+    assert_eq!(surviving["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(surviving["messages"][0]["mid"], retained_mid);
     let last = h.bus.notices.lock().unwrap().last().cloned().unwrap();
     assert!(last
         .events
@@ -1132,7 +1167,7 @@ async fn native_marker_is_written_only_after_its_covering_view_applies() {
     assert!(rendered
         .edits
         .iter()
-        .any(|e| matches!(e, ShimEdit::Replace { from: 0, to: 1, .. })));
+        .any(|e| matches!(e, ShimEdit::Replace { from: 1, to: 1, .. })));
 }
 
 #[tokio::test]
@@ -1236,7 +1271,6 @@ async fn runner_detects_its_own_lost_tags_and_moves_lineage() {
 }
 
 #[tokio::test]
-#[ignore = "pending S6: shim resync batch becomes a lineage change"]
 async fn history_version_rises_on_resync_not_appends() {
     let mut h = hosted();
     h.admit().await;
@@ -1270,7 +1304,6 @@ async fn history_version_rises_on_resync_not_appends() {
 }
 
 #[tokio::test]
-#[ignore = "pending S6: shim resync batch becomes a lineage change"]
 async fn host_edit_recomputes_numbers_on_a_new_lineage_and_announces_descent() {
     let h = hosted();
     h.admit().await;
@@ -2197,6 +2230,7 @@ async fn restored_sessions_scrub_and_change_lineage_before_startup_relaunch() {
                 clock,
                 store: old_store,
                 ledger: old_ledger,
+                ..
             },
         mc,
         bus: _,

@@ -294,7 +294,6 @@ async fn observation_tags_and_announces_only_new_entries() {
 }
 
 #[tokio::test]
-#[ignore = "pending S6: shim resync batch becomes a lineage change"]
 async fn cold_paths_rebuild_every_entry_deliberately() {
     let mut h = seeded(COUNT).await;
     let key = h.session_ref();

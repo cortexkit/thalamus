@@ -23,6 +23,9 @@ impl WindowIngest for std::sync::Weak<Runner> {
             .events(session, batch)
             .await
     }
+    async fn cut(&self, session: &str) -> Result<Value, &'static str> {
+        self.upgrade().ok_or("runner_stopped")?.cut(session).await
+    }
     async fn open(&self, session: &str) -> Result<OpenState, &'static str> {
         self.upgrade()
             .ok_or("shim_unavailable")?
@@ -118,6 +121,12 @@ impl Runner {
             .session(session_ref)
             .map_err(|_| UNREADABLE)?
             .ok_or("session_missing")?;
+        if self.ensure_setup(session_ref, &mut session).await.is_err() {
+            self.store
+                .write(session_ref, |tx| tx.put_session(&session, self.now()))
+                .map_err(|_| UNREADABLE)?;
+            return Err("compaction_setup_failed");
+        }
         let mut rendered = crate::compaction::service::Rendered {
             version: 0,
             edits: Vec::new(),
@@ -136,8 +145,16 @@ impl Runner {
                 .map_err(|_| "window_render_failed")?;
             session.compaction = Some(record);
         }
+        if self.compaction().is_some_and(|compaction| compaction.marker_due(session_ref).ok().flatten().is_some()) {
+            self.store.snapshot(session_ref, |tx| tx.native_part_edits(&session.lineage,&mut rendered.edits)).map_err(|_|UNREADABLE)?;
+            self.prepare_cut(session_ref, &session, &rendered).await?;
+            self.store.write(session_ref, |tx| tx.put_session(&session,self.now())).map_err(|_|UNREADABLE)?;
+            self.store.window_changed(session_ref);
+            return Ok(());
+        }
         self.store
             .write(session_ref, |tx| {
+                tx.native_part_edits(&session.lineage, &mut rendered.edits)?;
                 let sends: Vec<super::SendRecord> = tx.window_landings(&session.lineage)?;
                 rendered
                     .edits
@@ -160,6 +177,7 @@ impl Runner {
                 )
             })
             .map_err(|_| UNREADABLE)?;
+        self.prepare_cut(session_ref, &session, &rendered).await?;
         self.store.window_changed(session_ref);
         Ok(())
     }
@@ -325,6 +343,9 @@ impl WindowIngest for Runner {
     ) -> Result<(), &'static str> {
         self.ingest_events(session, batch).await
     }
+    async fn cut(&self, session: &str) -> Result<Value, &'static str> {
+        self.activate_cut(session).await
+    }
     async fn ride(
         &self,
         session_ref: &str,
@@ -397,6 +418,7 @@ impl WindowIngest for Runner {
                     .snapshot(session, |tx| {
                         let record: SessionRecord =
                             tx.session()?.ok_or(rusqlite::Error::InvalidQuery)?;
+                        tx.native_part_edits(&record.lineage, &mut rendered.edits)?;
                         rendered.edits.extend(super::tool_result::appends(
                             &tx.window_landings(&record.lineage)?,
                             &record.lineage,
@@ -436,6 +458,9 @@ impl WindowIngest for Runner {
         }
         if session.expired_at.is_some() {
             return Err("session_expired");
+        }
+        if batch.resync.is_some() {
+            return self.resync_window(session_ref, session, &batch).await;
         }
         // Live payloads use the same bounded chunk transport, but never acquire
         // a transcript ordinal. Only a later finished message can enter history.
@@ -989,6 +1014,8 @@ impl WindowIngest for Runner {
         drop(_guard);
         self.store.window_changed(session_ref);
         Ok(BatchAck {
+            staged: false,
+            reopen: false,
             assigned,
             acknowledged_proofs,
             acknowledged_withdrawals,

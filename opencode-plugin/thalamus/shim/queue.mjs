@@ -80,8 +80,11 @@ export function createQueue({ client, acknowledge = () => {}, push = () => {}, c
       let pending = overflow ? replayNow() : latest;
       latest = null;
       while (!closed && pending) {
+        if (report) pending = { lineage: report.lineage, snapshot: report, messages: report.messages.map((message) => ({ mid: message.info.id, message, tags: [] })), steps: [] };
+        const snapshot = pending.snapshot;
         const source = pending.messages ?? [];
         let position = 0;
+        let sent = 0;
         do {
           const startedGeneration = generation;
           const bounded = [];
@@ -148,7 +151,7 @@ export function createQueue({ client, acknowledge = () => {}, push = () => {}, c
             // are in flight. Its old cursor must not overwrite the new lineage.
             if (generation !== startedGeneration) { overflow = true; break; }
             const last = !bounded.length && position === source.length;
-            const resync = report;
+            const resync = snapshot ? { id: snapshot.id, reason: snapshot.reason, offset: sent, final: last } : null;
             const sentRefusal = last ? stepRefusal ?? pending.refusal : null;
             const reply = await client.batch({ lineage: pending.lineage ?? lineage, base: cursor,
               messages, steps: last ? pending.steps ?? [] : [],
@@ -160,15 +163,16 @@ export function createQueue({ client, acknowledge = () => {}, push = () => {}, c
               throw Object.assign(new Error(reply.reason ?? "invalid_ack"), { code: reply.reason });
             }
             const finished = messages.filter((message) => message.live !== true);
-            if (messages.length && (reply.assigned?.length !== finished.length ||
+            if (!reply.staged && messages.length && (reply.assigned?.length !== finished.length ||
                 reply.assigned.some((assigned, index) => assigned.mid !== finished[index].mid))) {
               throw new Error("invalid_ack");
             }
             available();
-            if (reply.assigned?.length) cursor = reply.assigned.at(-1);
-            if (report === resync) report = null;
+            if (!reply.staged && reply.assigned?.length) cursor = reply.assigned.at(-1);
+            sent += messages.length;
+            if (snapshot && last && report === snapshot) { report = null; latest = null; overflow = false; }
             if (stepRefusal === sentRefusal) stepRefusal = null;
-            acknowledge(reply);
+            if (!reply.staged) acknowledge(reply);
             if (overflow) break;
             if (!source.length) break;
           }
@@ -178,7 +182,7 @@ export function createQueue({ client, acknowledge = () => {}, push = () => {}, c
           // ack. The newest callback owns confirmations arriving during the wait.
           if (overflow) break;
         } while (position < source.length);
-        pending = overflow ? replayNow() : latest;
+        pending = snapshot ? null : overflow ? replayNow() : latest;
         latest = null;
       }
     } catch (error) {
@@ -199,6 +203,7 @@ export function createQueue({ client, acknowledge = () => {}, push = () => {}, c
   }
   return {
     configure(state) {
+      if (report && report.lineage !== state.lineage) { report = null; latest = null; overflow = false; }
       if (lineage && replay) overflow = true;
       generation++;
       lineage = state.lineage;
@@ -219,7 +224,7 @@ export function createQueue({ client, acknowledge = () => {}, push = () => {}, c
       kick();
     },
     resync(value) {
-      report = value;
+      report = { ...value, id: randomUUID() };
       overflow = !!replay;
       latest ??= { messages: [], steps: [] };
       kick();

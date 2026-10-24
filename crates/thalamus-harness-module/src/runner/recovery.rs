@@ -159,37 +159,34 @@ pub(super) fn hide_dropped(
 
 fn remap_calls(
     run: &mut RunRecord,
-    old: &[String],
+    old: &[super::store::entries::Entry],
     new: &[String],
     dropped: &std::collections::BTreeSet<(String, String)>,
     tail_mid: Option<&str>,
+    tail_ordinal: u64,
 ) {
-    let old: Vec<Value> = old
-        .iter()
-        .map(|row| serde_json::from_str(row).unwrap_or(Value::Null))
-        .collect();
     let mut positions: BTreeMap<String, u64> = new
         .iter()
-        .enumerate()
-        .filter_map(|(ordinal, row)| {
+        .filter_map(|row| {
             let value: Value = serde_json::from_str(row).ok()?;
-            Some((value["info"]["id"].as_str()?.into(), ordinal as u64))
+            let mid = value["info"]["id"].as_str()?;
+            Some((
+                mid.into(),
+                old.iter().find(|entry| entry.mid == mid)?.ordinal,
+            ))
         })
         .collect();
     if let Some(mid) = tail_mid {
-        positions.insert(mid.into(), new.len() as u64);
+        positions.insert(mid.into(), tail_ordinal);
     }
     let mut calls = Vec::new();
     let mut offsets = vec![0];
     for call in &run.calls {
         let mid = old
-            .get(call.ordinal as usize)
-            .and_then(|row| row["info"]["id"].as_str())
-            .or_else(|| {
-                (call.ordinal as usize == old.len())
-                    .then_some(tail_mid)
-                    .flatten()
-            });
+            .iter()
+            .find(|entry| entry.ordinal == call.ordinal)
+            .map(|entry| entry.mid.as_str())
+            .or_else(|| (call.ordinal == tail_ordinal).then_some(tail_mid).flatten());
         let Some(mid) = mid else {
             run.calls_lineage_changed = true;
             return;
@@ -465,20 +462,20 @@ impl Runner {
         let kept_attribution = super::read::attribute(&kept_rows, &messages);
         let now = self.now();
         self.store.write(session_ref, |tx| {
+            let tail_ordinal = tx.entry_catalog(&old_lineage)?.entry_count;
             let mut runs: Vec<RunRecord> = tx.runs()?;
             for run in runs.iter_mut().filter(|run| run.lineage == old_lineage) {
                 run.lineage = session.lineage.clone();
                 // A new lineage remaps retained calls and page offsets. If stored
                 // positions cannot be mapped, serve lineage_changed instead of an
                 // invented ordinal or an empty list (§4.2, §6.3 and §14).
-                remap_calls(run, &old_history, &snapshot.history, &dropped_calls, tail_mid.as_deref());
+                remap_calls(run, &snapshot.entries, &snapshot.history, &dropped_calls, tail_mid.as_deref(), tail_ordinal);
                 if !run.terminal() && cut_runs.contains(&run.run_id) {
                     run.state = "interrupted".into();
                     run.reason = Some(RUNNER_CRASH.into());
                     run.ended_at = Some(now);
                     tx.event(json!({"event":"run_ended", "run_id":run.run_id, "state":run.state, "reason":run.reason}));
                 }
-                tx.put_run(&run.run_id, run)?;
             }
             for mut send in tx.sends::<SendRecord>()?.into_iter().filter(|send| send.lineage == old_lineage) {
                 send.lineage = session.lineage.clone();
@@ -489,6 +486,7 @@ impl Runner {
                 tx.forget_pending_native(&edit.mid)?;
             }
             tx.put_transcript(session, &snapshot, &kept_attribution, &runs, None)?;
+            for run in runs.iter().filter(|run|run.lineage == session.lineage) { tx.put_run(&run.run_id,run)?; }
             tx.put_session(session, now)?;
             tx.event(json!({"event":"lineage_changed", "lineage_id":session.lineage}));
             Ok(())

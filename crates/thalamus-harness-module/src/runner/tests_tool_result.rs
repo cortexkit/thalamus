@@ -296,7 +296,6 @@ async fn tool_result_intent_retries_tag_entry_and_delivery_cuts_without_acknowle
 }
 
 #[tokio::test]
-#[ignore = "pending S6: shim resync batch becomes a lineage change"]
 async fn tool_result_replay_maps_native_id_after_sibling_reorder() {
     let h = hosted();
     h.f.call(&owner(), "session.send", send("hello", "first"))
@@ -543,55 +542,62 @@ fn tag_of(page: &Value, mid: &str, part: usize) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// A send delivered with a tool result renders inside that result, so the model's text
-/// written after the result in the same step moves one number on. A number the model
-/// or a reader saw never changes on one lineage: the landing moves the session to a
-/// new lineage, and the step renders the new numbers there, never the old ones beside
-/// the send's.
+/// A reminder may use a newly rendered result, never an older result whose
+/// neighboring text already has an exposed number.
 #[tokio::test]
-#[ignore = "pending S6: shim resync batch becomes a lineage change"]
-async fn a_landing_that_renumbers_shown_parts_moves_the_session_to_a_new_lineage() {
+async fn a_landing_never_renumbers_shown_parts() {
     let h = hosted();
     let mut hello = send("hello", "first");
     hello["plan"] = super::compaction_tests::rendering_plan();
     h.f.call(&owner(), "session.send", hello).await.unwrap();
     let parent = first_user(&h);
     h.f.host
-        .push_raw(&call_then_text(&parent, false).to_string());
-    h.f.call(
-        &owner(),
-        "session.send",
-        ordered("rides", json!(["tool_result", "steer", "idle_start"])),
-    )
-    .await
-    .unwrap();
-    set_row(&h, 1, &call_then_text(&parent, true));
-    h.f.host.push_raw(&next_step("a2", &parent).to_string());
+        .push_raw(&call_then_text(&parent, true).to_string());
     h.f.observe(&h.session_ref()).await;
     let before = h.read().await;
     assert_eq!(tag_of(&before, "a1", 0).as_deref(), Some("§2§"));
     assert_eq!(tag_of(&before, "a1", 1).as_deref(), Some("§3§"));
-    let outcome = h.step().await;
-    let StepOutcome::Send(_) = &outcome else {
-        panic!("the step was not sent: {outcome:?}");
-    };
-    // The send follows the tool result carrying it, and the text after the call is
-    // rendered with its new number in the same request.
+    assert!(matches!(h.step().await, StepOutcome::Send(_)));
+    h.f.call(
+        &owner(),
+        "session.send",
+        ordered("rides", json!(["tool_result"])),
+    )
+    .await
+    .unwrap();
+    let waiting = h.step().await;
+    assert!(
+        appends(&waiting).is_empty(),
+        "an already rendered carrier was reused"
+    );
+    let waiting_read = h.read().await;
+    assert_eq!(waiting_read["lineage_id"], before["lineage_id"]);
+    assert_eq!(tag_of(&waiting_read, "a1", 1).as_deref(), Some("§3§"));
+    let status =
+        h.f.call(&owner(), "send.status", json!({"send_id":"rides"}))
+            .await
+            .unwrap();
+    assert_eq!(status["state"], "pending");
+    assert!(status.get("delivered").is_none());
+    let mut fresh = call_then_text(&parent, true);
+    fresh["info"]["id"] = json!("a3");
+    fresh["parts"][0]["id"] = json!("a3-call");
+    fresh["parts"][0]["callID"] = json!("a3-call");
+    fresh["parts"][1]["id"] = json!("a3-text");
+    h.f.host.push_raw(&fresh.to_string());
+    let sent = h.step().await;
     assert_eq!(
-        appends(&outcome),
+        appends(&sent),
         vec![Edit::Append {
-            mid: "a1".into(),
+            mid: "a3".into(),
             part: 0,
-            text: "\n\n§3§ reminder rides".into(),
-            field: Field::Output
+            text: "\n\n§6§ reminder rides".into(),
+            field: Field::Output,
         }]
     );
     let after = h.read().await;
-    assert_ne!(
-        after["lineage_id"], before["lineage_id"],
-        "a shown number changed on the same lineage"
-    );
-    assert_eq!(tag_of(&after, "a1", 1).as_deref(), Some("§4§"));
+    assert_eq!(after["lineage_id"], before["lineage_id"]);
+    assert_eq!(tag_of(&after, "a1", 1).as_deref(), Some("§3§"));
 }
 
 /// One finished assistant step holding call `c1` in `state`, then text after it.
@@ -646,7 +652,6 @@ async fn a_failed_tool_result_is_numbered_rendered_and_resolved() {
 /// active. An idle host applies the renumbering at once instead
 /// (`a_revert_while_idle_is_read_at_once_with_new_numbers_on_a_new_lineage`).
 #[tokio::test]
-#[ignore = "pending S6: shim resync batch becomes a lineage change"]
 async fn a_call_finishing_later_renumbers_only_on_a_new_lineage() {
     let h = hosted();
     let mut hello = send("hello", "first");
@@ -691,7 +696,6 @@ async fn a_call_finishing_later_renumbers_only_on_a_new_lineage() {
 /// whose tools could hold the old numbers, so the new numbering applies at once, on a
 /// new lineage: a read straight after shows the new numbers and does not refuse.
 #[tokio::test]
-#[ignore = "pending S6: shim resync batch becomes a lineage change"]
 async fn a_revert_while_idle_is_read_at_once_with_new_numbers_on_a_new_lineage() {
     let h = hosted();
     let mut hello = send("hello", "first");

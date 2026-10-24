@@ -6,7 +6,6 @@ fn marker(f: &Fixture) -> Option<String> {
 }
 
 #[tokio::test]
-#[ignore = "pending S6: shim resync batch becomes a lineage change"]
 async fn user_command_policy_is_plan_derived_and_survives_recovery_and_lineage_replacement() {
     for (interactive, expected) in [
         (None, "true"),

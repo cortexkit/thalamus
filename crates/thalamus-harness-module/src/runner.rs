@@ -22,6 +22,7 @@ mod directives;
 mod events;
 mod history;
 pub mod host;
+mod lineage;
 pub(crate) mod media;
 pub mod plan;
 mod read;
@@ -454,6 +455,13 @@ pub(crate) struct SessionRecord {
     /// mints after admission name it, so none repeats.
     #[serde(default)]
     pub lineage_generation: u64,
+    /// Setup belongs to a lineage, not to the host process or a particular run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_lineage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_failure: Option<crate::compaction::service::SetupFailure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub descends_from: Option<crate::compaction::contract::lineage::DescendsFrom>,
     /// The model the host reported running this session's prompts with, recorded at
     /// each launch. Absent when the host could not name one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -564,12 +572,14 @@ impl RunRecord {
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
 pub struct Runner {
+    self_ref: std::sync::Weak<Runner>,
     store: Store,
     ledger: crate::management::SharedLedger,
     host: Arc<dyn host::Host>,
     plans: Option<Arc<dyn Provider>>,
     locks: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
     observation_errors: Mutex<BTreeMap<String, String>>,
+    resync_windows: Mutex<BTreeMap<String, lineage::ResyncWindow>>,
     wake: Arc<tokio::sync::Notify>,
     clock: Clock,
     compaction: std::sync::RwLock<Option<Arc<crate::compaction::service::Compaction>>>,
@@ -633,6 +643,7 @@ impl Runner {
             .on_receipt_change(wake_on_outcome(wake.clone()));
         let commands_started = clock();
         Ok(Arc::new_cyclic(|weak| Self {
+            self_ref: weak.clone(),
             store,
             ledger,
             host,
@@ -640,6 +651,7 @@ impl Runner {
             locks: Mutex::new(BTreeMap::new()),
             observation_errors: Mutex::new(BTreeMap::new()),
             model_inputs: Mutex::new(BTreeMap::new()),
+            resync_windows: Mutex::new(BTreeMap::new()),
             wake,
             clock,
             compaction: std::sync::RwLock::new(None),
@@ -677,6 +689,17 @@ impl Runner {
             .or_default()
             .clone();
         lock.lock_owned().await
+    }
+
+    fn try_lock(&self, session_ref: &str) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        self.locks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(session_ref.to_owned())
+            .or_default()
+            .clone()
+            .try_lock_owned()
+            .ok()
     }
 
     /// Serve one request. The reply is JSON text, so host message bodies pass through

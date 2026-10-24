@@ -33,6 +33,7 @@ pub(super) struct StoredLineage<'r> {
     first: u64,
     base_chars: u64,
     count: u64,
+    len: u64,
     last_mid: Option<String>,
     facts: StoredFacts,
     /// Bodies already read during this operation.
@@ -53,26 +54,29 @@ impl<'r> StoredLineage<'r> {
         session_ref: &str,
         lineage: &str,
     ) -> Result<Self, Error> {
-        let (count, first, base_chars, last_mid, facts) = store.snapshot(session_ref, |tx| {
-            let catalog = tx.entry_catalog(lineage)?;
-            let facts = tx.compaction_facts(lineage, catalog.entry_count)?;
-            let base_chars = match catalog.first_ordinal.checked_sub(1) {
-                Some(at) => tx.chars_through(lineage, at)?.unwrap_or(0),
-                None => 0,
-            };
-            Ok((
-                catalog.entry_count,
-                catalog.first_ordinal,
-                base_chars,
-                catalog.last_mid,
-                facts,
-            ))
-        })?;
+        let (count, first, base_chars, last_mid, facts, len) =
+            store.snapshot(session_ref, |tx| {
+                let catalog = tx.entry_catalog(lineage)?;
+                let facts = tx.compaction_facts(lineage, catalog.entry_count)?;
+                let base_chars = match catalog.first_ordinal.checked_sub(1) {
+                    Some(at) => tx.chars_through(lineage, at)?.unwrap_or(0),
+                    None => 0,
+                };
+                Ok((
+                    catalog.entry_count,
+                    catalog.first_ordinal,
+                    base_chars,
+                    catalog.last_mid,
+                    facts,
+                    tx.window_len(lineage)?,
+                ))
+            })?;
         Ok(Self {
             store,
             session_ref: session_ref.to_owned(),
             lineage: lineage.to_owned(),
             count,
+            len,
             first,
             base_chars,
             last_mid,
@@ -149,7 +153,7 @@ impl<'r> StoredLineage<'r> {
             .store
             .snapshot(&self.session_ref, |tx| tx.entry_at(&self.lineage, ordinal))?
         else {
-            return Err("stored entry missing below the catalog count".into());
+            return Ok(None);
         };
         let message = self.checked(&entry)?;
         self.bodies
@@ -265,10 +269,13 @@ impl Source for StoredLineage<'_> {
         (self.count > self.first).then_some(self.first)
     }
     fn len(&self) -> usize {
-        (self.count - self.first) as usize
+        self.len as usize
     }
     fn mid_at_index(&self, index: usize) -> Result<Option<String>, EngineError> {
-        self.mid_at(self.first + index as u64)
+        match self.ordinal_at_index(index as u64).map_err(source_error)? {
+            Some(ordinal) => self.mid_at(ordinal),
+            None => Ok(None),
+        }
     }
     fn last_mid(&self) -> Result<Option<String>, EngineError> {
         Ok((self.count > self.first)
@@ -298,8 +305,12 @@ impl Source for StoredLineage<'_> {
             .map(|message| Cow::Owned(self.transcript(ordinal, &message))))
     }
     fn suffix(&self, from: usize) -> Result<Cow<'_, [Transcript]>, EngineError> {
+        let ordinal = self
+            .ordinal_at_index(from as u64)
+            .map_err(source_error)?
+            .unwrap_or(self.count);
         Ok(Cow::Owned(
-            self.bodies_from(self.first + from as u64)
+            self.bodies_from(ordinal)
                 .map_err(source_error)?
                 .iter()
                 .map(|(ordinal, message)| self.transcript(*ordinal, message))
@@ -323,8 +334,19 @@ impl Source for StoredLineage<'_> {
 }
 
 impl EntrySource for StoredLineage<'_> {
+    fn ordinal_at_index(&self, index: u64) -> Result<Option<u64>, Error> {
+        if index >= self.len {
+            return Ok(None);
+        }
+        if self.count - self.first == self.len {
+            return Ok(Some(self.first + index));
+        }
+        self.store.snapshot(&self.session_ref, |tx| {
+            tx.ordinal_at_index(&self.lineage, index as usize)
+        })
+    }
     fn messages(&self, from: u64) -> Result<Vec<(u64, Value)>, Error> {
-        self.bodies_from(self.first + from)
+        self.bodies_from(self.ordinal_at_index(from)?.unwrap_or(self.count))
     }
     fn message(&self, ordinal: u64) -> Result<Option<Value>, Error> {
         self.body(ordinal)
@@ -352,12 +374,16 @@ impl EntrySource for StoredLineage<'_> {
         if count == 0 {
             return Ok(LineageFacts::default());
         }
-        let mut facts = if self.first + count >= self.count {
+        let end = self
+            .ordinal_at_index(count.saturating_sub(1))?
+            .map(|at| at + 1)
+            .unwrap_or(self.count);
+        let mut facts = if count >= self.len {
             self.facts.facts.clone()
         } else {
             self.store
                 .snapshot(&self.session_ref, |tx| {
-                    tx.compaction_facts(&self.lineage, self.first + count)
+                    tx.compaction_facts(&self.lineage, end)
                 })?
                 .facts
         };

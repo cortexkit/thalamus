@@ -40,6 +40,10 @@ pub struct Assigned {
 }
 #[derive(Debug, Default, Serialize)]
 pub struct BatchAck {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub staged: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub reopen: bool,
     pub assigned: Vec<Assigned>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub acknowledged_proofs: Vec<ProofAck>,
@@ -152,6 +156,9 @@ pub struct WatchState {
 pub trait WindowIngest: Send + Sync {
     async fn events(&self, _session: &str, _batch: EventBatch) -> Result<(), &'static str> {
         Err("events_unsupported")
+    }
+    async fn cut(&self, _session: &str) -> Result<Value, &'static str> {
+        Ok(json!({"nothing":true}))
     }
     async fn hold(&self, _session: &str, _estimate: u64) -> Result<Value, &'static str> {
         Err("hold_unsupported")
@@ -396,6 +403,7 @@ impl Transport {
                     "queue_messages":1024,"chunk_bytes":CHUNK_BYTES});
                 Ok(state)
             }
+            "/bridge/v4/shim/cut" => ingest.cut(session).await,
             BATCH => {
                 if let Some(mid) = value["messages"]
                     .as_array()

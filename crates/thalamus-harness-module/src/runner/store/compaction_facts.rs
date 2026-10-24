@@ -362,11 +362,18 @@ impl Tx<'_> {
         let entries: Vec<Entry> = statement
             .query_map(params![self.session_ref, lineage, from, to], extract)?
             .collect::<rusqlite::Result<_>>()?;
-        if entries
-            .iter()
-            .enumerate()
-            .any(|(at, entry)| entry.ordinal != from + at as u64)
-            || entries.len() as u64 != to - from
+        let catalog = self.entry_catalog(lineage)?;
+        let retained = self.window_len(lineage)?;
+        let dense = retained == catalog.entry_count - catalog.first_ordinal;
+        if dense
+            && (entries
+                .iter()
+                .enumerate()
+                .any(|(at, entry)| entry.ordinal != from + at as u64)
+                || entries.len() as u64 != to - from)
+            || from == catalog.first_ordinal
+                && to == catalog.entry_count
+                && entries.len() as u64 != retained
         {
             return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
                 EntryError::Invalid("entry catalog is not contiguous"),

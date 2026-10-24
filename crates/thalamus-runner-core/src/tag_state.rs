@@ -327,6 +327,19 @@ impl TagStore {
         Ok(())
     }
 
+    /// Restore a surviving cut's numbering only after the caller has minted a new
+    /// lineage. Reverting a later cut may lower its anchor, but never a restore floor.
+    pub fn lineage_checkpoint(&self, session: &str, checkpoint: u64) -> Result<(), TagError> {
+        require("session", session)?;
+        let checkpoint = checkpoint.max(self.high_water.floor(crate::high_water::TAGS.name));
+        let value = sql_number(session, checkpoint)?;
+        self.store.with_conn_fenced(|tx| {
+            tx.execute("INSERT INTO runner_tag_anchor(session_id,checkpoint,cut_mid) VALUES (?1,?2,NULL) ON CONFLICT(session_id) DO UPDATE SET checkpoint=excluded.checkpoint,cut_mid=NULL", params![session,value])?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
     /// Anchor a session that has no anchor yet at a compaction provider's Setup
     /// checkpoint: numbering starts after `checkpoint` at `cut`, or at the session's
     /// first message when `cut` is `None`. Answers whether it wrote the anchor.

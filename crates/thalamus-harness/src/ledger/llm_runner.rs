@@ -51,11 +51,16 @@ pub fn enable(store: &SqliteStore) -> Result<()> {
 }
 
 pub const WINDOW_NAMESPACE: &str = "runner_window";
-pub const WINDOW_VERSION: u32 = 1;
+pub const WINDOW_VERSION: u32 = 2;
 
 pub const WINDOW_MIGRATIONS: &[Migration] = &[Migration {
-    version: WINDOW_VERSION,
+    version: 1,
     statements: include_str!("llm_runner_window.sql"),
+}, Migration {
+    version: 2,
+    statements: "ALTER TABLE harness_runner_window ADD COLUMN row_count INTEGER NOT NULL DEFAULT 0;
+UPDATE harness_runner_window SET row_count=(SELECT COUNT(*) FROM harness_runner_entry e WHERE e.session_ref=harness_runner_window.session_ref AND e.lineage=harness_runner_window.lineage);
+CREATE TABLE harness_runner_resync (session_ref TEXT PRIMARY KEY, record TEXT NOT NULL);",
 }];
 
 /// Install window storage without converting older sessions. Their marker digests

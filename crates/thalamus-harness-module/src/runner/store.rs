@@ -446,7 +446,7 @@ impl Store {
             let invalid: bool = conn.query_row("SELECT EXISTS(
                 SELECT 1 FROM harness_runner_lineage l LEFT JOIN harness_runner_window w USING(session_ref,lineage)
                 WHERE (w.session_ref IS NOT NULL OR NOT EXISTS(SELECT 1 FROM harness_runner_session s WHERE s.session_ref=l.session_ref))
-                AND (entry_count-COALESCE(first_ordinal,0) != (SELECT COUNT(*) FROM harness_runner_entry e WHERE e.session_ref=l.session_ref AND e.lineage=l.lineage)
+                AND (COALESCE(w.row_count,entry_count) != (SELECT COUNT(*) FROM harness_runner_entry e WHERE e.session_ref=l.session_ref AND e.lineage=l.lineage)
                     OR (entry_count>COALESCE(first_ordinal,0) AND (
                         (SELECT MAX(ordinal) FROM harness_runner_entry e WHERE e.session_ref=l.session_ref AND e.lineage=l.lineage)!=entry_count-1
                         OR (SELECT MIN(ordinal) FROM harness_runner_entry e WHERE e.session_ref=l.session_ref AND e.lineage=l.lineage)!=COALESCE(first_ordinal,0)))))", [], |r| r.get(0))?;

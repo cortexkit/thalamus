@@ -922,6 +922,7 @@ mod tests {
                         &self.session,
                         &[],
                         Some(&WindowCut {
+                            head: None,
                             first_ordinal: first.ordinal,
                             mid: "msg_marker".into(),
                             summary_mid: "msg_summary".into(),

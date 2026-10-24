@@ -8539,9 +8539,10 @@ build_timeout_s = 1800
 [[control]]
 id = "opencode-async-compaction-marker-after-apply"
 guards = "OpenCode's native marker is written only once the view naming its cut applied."
-file = "crates/thalamus-harness-module/src/compaction/service.rs"
-old = """        let Some((version, Some(cut))) = engine.applied() else {"""
-new = """        let Some((version, Some(cut))) = engine.pending().or(engine.applied()) else { /* NON-VACUITY BREAK */"""
+file = "crates/thalamus-harness-module/src/runner/lineage.rs"
+old = "        let pending = PreparedCut {"
+new = '''        self.host.write_marker(&session.key, &host.id, &[marker.clone(), summary.clone()]).await.map_err(|_| UNREADABLE)?; // NON-VACUITY BREAK: write while preparing rather than in the paused hook.
+        let pending = PreparedCut {'''
 test_file = "crates/thalamus-harness-module/src/runner/tests_compaction.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
@@ -9871,7 +9872,7 @@ build_timeout_s = 1800
 id = "harness-recovery-preserves-completed-call-pages"
 guards = "A crash seal preserves completed tool calls and remaps opaque page offsets into the new lineage"
 file = "crates/thalamus-harness-module/src/runner/recovery.rs"
-old = "remap_calls(run, &old_history, &snapshot.history, &dropped_calls, tail_mid.as_deref());"
+old = "remap_calls(run, &snapshot.entries, &snapshot.history, &dropped_calls, tail_mid.as_deref(), tail_ordinal);"
 new = "run.calls.clear(); run.call_cursors.clear(); // NON-VACUITY BREAK: erase completed calls and paging state"
 test_file = "crates/thalamus-harness-module/src/runner/tests_recovery.rs"
 runner = "cargo"
@@ -12823,8 +12824,8 @@ build_timeout_s = 1800
 id = "opencode-notice-checkpoint-must-deduplicate"
 guards = "When service progress commits separately, a retry must recover the same durable notice batch and sequence."
 file = "crates/thalamus-runner-core/src/compaction/store.rs"
-old = "self.record_notice_inner(input, Some(batch), None)"
-new = "let _ = batch; self.record_notice_inner(input, None, None) /* NON-VACUITY BREAK */"
+old = "self.record_notice_inner(input, Some(batch), descends_from, Some(first))"
+new = "let _ = batch; self.record_notice_inner(input, None, descends_from, Some(first)) /* NON-VACUITY BREAK */"
 test_file = "crates/thalamus-harness-module/src/runner/tests_notices.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
@@ -14592,22 +14593,6 @@ select = "expected"
 expect_red = ["async_compaction::model::provider_state_tests::a_dropped_tool_result_keeps_its_block_and_call_pairing"]
 timeout_s = 600
 build_timeout_s = 1800
-
-[[control]]
-id = "computed-tags-landing-renumber-moves-lineage"
-guards = "A send landing inside numbered history moves the session to a new lineage before the step renders, so no number the model saw changes on one lineage."
-file = "crates/thalamus-harness-module/src/runner/tool_result.rs"
-old = "if self.landing_renumbers(session_ref, &session, &pending)? {"
-new = "if false && self.landing_renumbers(session_ref, &session, &pending)? { // NON-VACUITY BREAK"
-test_file = "crates/thalamus-harness-module/src/runner/tests_tool_result.rs"
-runner = "cargo"
-package = "thalamus-harness-module"
-target = "--lib"
-select = "expected"
-expect_red = ["runner::tests::tool_result_sends::a_landing_that_renumbers_shown_parts_moves_the_session_to_a_new_lineage"]
-timeout_s = 600
-build_timeout_s = 1800
-ignored = "include"
 
 [[control]]
 id = "computed-tags-failed-tool-result-counts"
@@ -18588,6 +18573,7 @@ timeout_s = 600
 build_timeout_s = 1800
 
 # Live subscription controls, attach replay, and off-step event delivery.
+
 [[control]]
 id = "opencode-live-early-events-bind-window-lineage"
 guards = "An event arriving before the shim first opens its window retains its lifecycle identity when that same lineage opens."
@@ -18747,3 +18733,121 @@ list_command = ["python3", "-c", "import json,re,subprocess,sys; result=subproce
 test_count_pattern = "# tests {count}\n# suites"
 expect_red = ["events_are_never_awaited_on_the_step"]
 timeout_s = 120
+
+[[control]]
+id = "opencode-landing-fresh-carrier-only"
+guards = "A landing cannot attach to a result already rendered before staging or renumber its neighboring text."
+file = "opencode-plugin/thalamus/shim/window.mjs"
+old = "const carrier = tagged.output.findLast("
+new = "const carrier = [...current.prefix, ...tagged.output].findLast( /* NON-VACUITY BREAK */"
+test_file = "opencode-plugin/thalamus/test/lineage.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/lineage.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["a_landing_never_renumbers_shown_parts"]
+
+[[control]]
+id = "opencode-lineage-revert-retains-cut-bound"
+guards = "A revert below a cut starts at the newest surviving cut, never at ordinal zero."
+file = "crates/thalamus-harness-module/src/runner/lineage.rs"
+old = "                tx.set_window_cut(&session.lineage, cut.as_ref())?;"
+new = '''                let mut cut = cut.clone(); if let Some(cut) = cut.as_mut() { cut.first_ordinal = 0; } // NON-VACUITY BREAK
+                tx.set_window_cut(&session.lineage, cut.as_ref())?;'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_lineage.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::lineage::revert_below_cut_starts_at_newest_cut_at_or_below"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "opencode-lineage-pre-adoption-has-no-descent"
+guards = "A cut the runner did not record cannot certify a parent lineage at Setup."
+file = "crates/thalamus-harness-module/src/runner/lineage.rs"
+old = "        session.lineage_generation = session"
+new = '''        session.descends_from = session.descends_from.or_else(|| Some(crate::compaction::contract::lineage::DescendsFrom::new(&old_lineage, 0))); // NON-VACUITY BREAK
+        session.lineage_generation = session'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_lineage.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::lineage::pre_adoption_cut_runs_setup_again"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "opencode-lineage-revert-window-read-bound"
+guards = "A revert reads one retained window, not extra passes over its stored bodies."
+file = "crates/thalamus-harness-module/src/runner/lineage.rs"
+old = "        let prefix = entries"
+new = '''        self.store.snapshot(session_ref, |tx| tx.full_entry_snapshot(&old_lineage)).map_err(|_| UNREADABLE)?; // NON-VACUITY BREAK
+        let prefix = entries'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_lineage.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::lineage::revert_read_stays_window_sized"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "opencode-cut-verifies-before-activation"
+guards = "An unsuccessful marker write or read-back leaves the current lineage active."
+file = "crates/thalamus-harness-module/src/runner/lineage.rs"
+old = "        if !matches!(written, Ok(Ok(()))) {"
+new = "        if false && !matches!(written, Ok(Ok(()))) { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-module/src/runner/tests_lineage.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::lineage::cut_activates_only_after_a_verified_marker"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "opencode-steady-step-skips-cut-handshake"
+guards = "Only a prepared cut can add a marker handshake to the model hook."
+file = "opencode-plugin/thalamus/shim/index.mjs"
+old = "         if (!refusal && state.cutReady) {"
+new = "         if (!refusal) { // NON-VACUITY BREAK"
+test_file = "opencode-plugin/thalamus/test/lineage.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/lineage.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["steady_steps_never_call_cut_handshake"]
+
+[[control]]
+id = "opencode-setup-rejects-checkpoint-on-descent"
+guards = "A descending Setup cannot replace the inherited numbering with a checkpoint."
+file = "crates/thalamus-harness-module/src/compaction/service.rs"
+old = "                if input.descends_from.is_some() && answer.checkpoint().is_some() {"
+new = "                if false && input.descends_from.is_some() && answer.checkpoint().is_some() { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-module/src/runner/tests_lineage.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::lineage::checkpoint_on_descent_and_unknown_cut_do_not_retry_the_lineage"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "opencode-setup-unknown-cut-is-terminal"
+guards = "The same lineage never retries an unknown_cut refusal."
+file = "crates/thalamus-harness-module/src/runner/compaction.rs"
+old = "                if failure.code == \"unknown_cut\" || failure.reason == \"checkpoint_on_descent\" {"
+new = "                if failure.reason == \"checkpoint_on_descent\" { // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-module/src/runner/tests_lineage.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::lineage::checkpoint_on_descent_and_unknown_cut_do_not_retry_the_lineage"]
+timeout_s = 600
+build_timeout_s = 1800
+
