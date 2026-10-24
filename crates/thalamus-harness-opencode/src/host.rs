@@ -1176,7 +1176,12 @@ fn prepare_spawn_mode(
         // before spawn. If another listener claims the port, it cannot pass authenticated
         // readiness without this launch's unpredictable password.
         drop(listener);
-        let spawned = identity::OwnedChild::spawn_watched(&mut command);
+        let inherited_fds: Vec<_> = token_fd.iter().map(AsRawFd::as_raw_fd).collect();
+        let spawned = identity::OwnedChild::spawn_watched_with(
+            &mut command,
+            &inherited_fds,
+            identity::HostEnvironment::Inherit,
+        );
         // Only the child keeps the token pipe; this process never reads it back.
         drop(token_fd);
         let mut child = spawned?;

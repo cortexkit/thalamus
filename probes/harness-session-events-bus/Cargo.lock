@@ -1699,6 +1699,7 @@ dependencies = [
  "sha2",
  "subtle",
  "thalamus-high-water",
+ "thalamus-host-supervisor",
  "tokio",
  "tokio-stream",
 ]
@@ -1761,6 +1762,7 @@ dependencies = [
  "thalamus-harness-opencode",
  "thalamus-harness-pi",
  "thalamus-high-water",
+ "thalamus-host-supervisor",
  "thalamus-runner-core",
  "tokio",
  "tracing",
@@ -1812,6 +1814,13 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "thalamus-host-supervisor"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

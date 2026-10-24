@@ -343,7 +343,7 @@ Every refusal is an ERROR body `{code, message, detail?}` and writes nothing.
 | `unknown_run` | `run.result` or `run.tool_calls` for a run the session does not have | — |
 | `reply_too_large` | A page holding a single message that does not fit one 4 MiB frame | `bytes`, `limit`, `subject` |
 | `expired` | A read, `run.status`, `run.cancel`, `session.retract` or `session.subscribe` on a session past its retention | `expired_at_ms` |
-| `transient` | The private host is unavailable, its transport failed, or startup timed out; retrying may succeed | `host_error` (`host_unavailable`, `transport_unavailable` or `startup_timeout`) |
+| `transient` | The private host is unavailable, its transport failed, startup timed out, or its supervisor could not start; retrying may succeed (supervisor version skew clears after the module restarts) | `host_error` (`host_unavailable`, `transport_unavailable`, `startup_timeout`, `host_supervisor_version_skew` or `host_supervisor_startup_failed`); a supervisor startup failure also carries `supervisor_detail` with the exit status or signal when known |
 | `host_lost` | The host was lost before this session was admitted; the session cannot continue and a new one is needed | `host_error: "host_lost"` |
 | `session_gone` | The saved native session or its resume record is unavailable; a new session is needed | `host_error: "session_gone"` |
 

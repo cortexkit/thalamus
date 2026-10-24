@@ -1,17 +1,9 @@
-use super::*;
-use crate::process_identity::{read_identity, GroupEvent, OwnedChild};
+use crate::process_identity::{GroupEvent, OwnedChild};
 use crate::test_support::owner_death;
 use std::io::{BufRead, BufReader};
-use std::process::Stdio;
+use std::os::unix::process::ExitStatusExt;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-
-fn ready(child: &mut Child) {
-    let mut line = String::new();
-    BufReader::new(child.stdout.take().unwrap())
-        .read_line(&mut line)
-        .unwrap();
-    assert_eq!(line, "ready\n");
-}
 
 #[test]
 fn owner_eof_stops_a_term_resistant_host() {
@@ -93,74 +85,21 @@ fn normal_stop_keeps_the_planned_ladder_and_host_status() {
 }
 
 #[test]
-fn final_group_signal_precedes_reap_even_when_term_exits_the_leader() {
-    let mut leader = Command::new("/bin/sh")
-        .args(["-c", "trap 'exit 0' TERM; echo ready; while :; do :; done"])
-        .process_group(0)
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    ready(&mut leader);
-    // This direct child joins the same group but ignores TERM. Its std Child
-    // remains ours, so panic cleanup may kill it without using an old group ID.
-    let mut member = Command::new("/bin/sh")
-        .args(["-c", "trap '' TERM; echo ready; exec sleep 8"])
-        .process_group(leader.id() as i32)
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    ready(&mut member);
-    let mut child = unsafe { UnreapedChild::new(leader.id() as i32) };
-    unsafe {
-        child.stop();
-    }
-    let deadline = Instant::now() + Duration::from_secs(1);
-    while member.try_wait().unwrap().is_none() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    let survived = member.try_wait().unwrap().is_none();
-    if survived {
-        member.kill().unwrap();
-        member.wait().unwrap();
-    }
-    assert!(!survived, "TERM-resistant member survived final group stop");
-    assert!(child.reaped);
-    assert!(read_identity(leader.id()).unwrap().is_none());
-}
-
-#[test]
-fn reaped_child_cannot_signal_a_reused_pid() {
-    let mut child = Command::new("/bin/true").process_group(0).spawn().unwrap();
-    let mut owned = unsafe { UnreapedChild::new(child.id() as i32) };
-    unsafe {
-        owned.reap();
-    }
-    // The fork-local core already collected it with waitpid; acknowledge the
-    // standard handle too, without using it for any signalling authority.
-    let _ = child.wait();
-    let mut unrelated = Command::new("sleep")
-        .arg("8")
-        .process_group(0)
-        .spawn()
-        .unwrap();
-    // Simulate the kernel assigning the old number to this other group. Production
-    // has no setter for the PID and no constructor accepting a recorded identity.
-    owned.pid = unrelated.id() as i32;
-    let result = unsafe { owned.signal(libc::SIGKILL) };
-    let still_alive = unrelated.try_wait().unwrap().is_none();
-    if still_alive {
-        unrelated.kill().unwrap();
-        unrelated.wait().unwrap();
-    }
-    assert_eq!(result, 0, "reaped ownership reached kill");
-    assert!(still_alive, "PID reuse killed an unrelated process");
-}
-
-#[test]
 fn watched_launch_preserves_exit_code_and_exec_failure() {
     let mut host =
         OwnedChild::spawn_watched(Command::new("/bin/sh").args(["-c", "sleep 0.05; exit 23"]))
             .unwrap();
     assert_eq!(host.wait().unwrap().code(), Some(23));
     assert!(OwnedChild::spawn_watched(&mut Command::new("/no/such/host")).is_err());
+}
+
+#[tokio::test]
+async fn concurrent_async_exit_waiters_share_one_notification_without_polling() {
+    let mut command = tokio::process::Command::new("/bin/sh");
+    command.args(["-c", "sleep 0.05; exit 23"]);
+    let mut host = crate::process_identity::OwnedAsyncChild::spawn_watched(&mut command).unwrap();
+    let (first, second) = tokio::join!(host.wait_for_exit(), host.wait_for_exit());
+    assert_eq!(first.unwrap().code(), Some(23));
+    assert_eq!(second.unwrap().code(), Some(23));
+    assert_eq!(host.wait().await.unwrap().code(), Some(23));
 }

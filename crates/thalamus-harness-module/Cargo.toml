@@ -31,6 +31,7 @@ path = "examples/head-backup-cost.rs"
 required-features = ["test-support"]
 
 [dependencies]
+thalamus-host-supervisor = { path = "../thalamus-host-supervisor" }
 thalamus-app-reader = { path = "../thalamus-app-reader" }
 thalamus-high-water = { path = "../thalamus-high-water" }
 thalamus-harness = { path = "../thalamus-harness" }

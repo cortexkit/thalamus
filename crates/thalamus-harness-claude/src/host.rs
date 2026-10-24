@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{ExitStatus, Stdio};
 use std::time::{Duration, Instant};
+use tokio::io::AsyncReadExt;
 use tokio::process::{ChildStdin, ChildStdout, Command};
 use uuid::Uuid;
 
@@ -412,13 +413,22 @@ async fn check_version(prepared: &Prepared) -> Result<(), HostError> {
         .envs(&prepared.env)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    let output = tokio::time::timeout(VERSION_GRACE, probe.output())
-        .await
-        .map_err(|_| HostError::StartupTimeout)??;
-    let text = String::from_utf8_lossy(&output.stdout);
-    if !output.status.success() || !parse_version(&text).is_some_and(|v| ACCEPTED.contains(&v)) {
+        .stderr(Stdio::null());
+    let output = tokio::time::timeout(VERSION_GRACE, async {
+        let mut child = identity::OwnedAsyncChild::spawn_watched_with(
+            &mut probe,
+            &[],
+            identity::HostEnvironment::Clear,
+        )?;
+        let mut stdout = child.stdout.take().ok_or(HostError::ChildExited)?;
+        let mut bytes = Vec::new();
+        let (status, _) = tokio::try_join!(child.wait(), stdout.read_to_end(&mut bytes))?;
+        Ok::<_, HostError>((status, bytes))
+    })
+    .await
+    .map_err(|_| HostError::StartupTimeout)??;
+    let text = String::from_utf8_lossy(&output.1);
+    if !output.0.success() || !parse_version(&text).is_some_and(|v| ACCEPTED.contains(&v)) {
         return Err(HostError::VersionRefused(text.trim().into()));
     }
     Ok(())
@@ -435,7 +445,11 @@ async fn spawn(prepared: Prepared) -> Result<HostChild, HostError> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let mut child = identity::OwnedAsyncChild::spawn_watched(&mut command)?;
+    let mut child = identity::OwnedAsyncChild::spawn_watched_with(
+        &mut command,
+        &[],
+        identity::HostEnvironment::Clear,
+    )?;
     let pid = child.id().ok_or(HostError::ChildExited)?;
     let process = match read_identity(pid) {
         Ok(Some(process)) if process.group == process.pid => process,

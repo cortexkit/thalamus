@@ -139,12 +139,24 @@ impl OwnedProcessGroup {
     /// Blocks until the leader exits, without reaping it. The lock is not held while blocked,
     /// so the stop ladder can still signal the group meanwhile.
     pub fn wait_for_exit(&self) -> io::Result<ExitStatus> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(notice) = self.watched_exit_notice()? {
+            return notice.wait();
+        }
         loop {
             if let Some(status) = self.peek_exit()? {
                 return Ok(status);
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn watched_exit_notice(&self) -> io::Result<Option<thalamus_host_supervisor::ExitNotice>> {
+        Ok(match &self.lock()?.child {
+            Child::Watched(child) => Some(child.exit_notice()),
+            _ => None,
+        })
     }
 
     /// Reaps the leader if it has exited. Every group signal must come before this.
@@ -155,6 +167,7 @@ impl OwnedProcessGroup {
     /// Waits for the leader to exit and reaps it, polling so a concurrent signal can still take
     /// the lock between polls.
     pub fn reap(&self) -> io::Result<ExitStatus> {
+        self.wait_for_exit()?;
         loop {
             if let Some(status) = self.try_reap()? {
                 return Ok(status);
@@ -288,13 +301,30 @@ pub struct OwnedChild {
 }
 
 impl OwnedChild {
-    /// Launches under a fork-local supervisor. The module owns only a socket;
-    /// signals and reaps execute in the supervisor that actually forked the host.
+    /// Launches under a freshly exec'd supervisor. The module owns only a socket;
+    /// signals and reaps execute in the fresh process that actually forked the host.
     /// Closing the socket also runs the bounded stop ladder after module death.
     pub fn spawn_watched(command: &mut std::process::Command) -> Result<Self, IdentityError> {
+        Self::spawn_watched_with(command, &[], super::HostEnvironment::Inherit)
+    }
+
+    /// `environment` states the command's env_clear policy, which std Command
+    /// cannot expose. `inherited_fds` lists only the host's token/status handles.
+    pub fn spawn_watched_with(
+        command: &mut std::process::Command,
+        inherited_fds: &[i32],
+        environment: super::HostEnvironment,
+    ) -> Result<Self, IdentityError> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
-            let watch = crate::owner_watch::PreparedWatch::install(command)?;
+            let target = crate::owner_watch::supervisor_target()?;
+            let watch = crate::owner_watch::PreparedWatch::install(
+                command,
+                &target.executable,
+                &target.identity,
+                inherited_fds,
+                environment,
+            )?;
             let mut supervisor = command.spawn()?;
             let stdin = supervisor.stdin.take();
             let stdout = supervisor.stdout.take();
@@ -307,6 +337,7 @@ impl OwnedChild {
                     return Err(error);
                 }
             };
+            watch.start()?;
             Ok(Self {
                 group: OwnedProcessGroup::new(identity, Child::Watched(watch)),
                 stdin,
@@ -316,7 +347,7 @@ impl OwnedChild {
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
-            let _ = command;
+            let _ = (command, inherited_fds, environment);
             Err(IdentityError::UnsupportedPlatform)
         }
     }
@@ -405,7 +436,16 @@ pub struct OwnedAsyncChild {
 impl OwnedAsyncChild {
     /// Tokio pipes with the same socket-owned supervisor as [`OwnedChild::spawn_watched`].
     pub fn spawn_watched(command: &mut tokio::process::Command) -> Result<Self, IdentityError> {
-        let mut child = OwnedChild::spawn_watched(command.as_std_mut())?;
+        Self::spawn_watched_with(command, &[], super::HostEnvironment::Inherit)
+    }
+
+    pub fn spawn_watched_with(
+        command: &mut tokio::process::Command,
+        inherited_fds: &[i32],
+        environment: super::HostEnvironment,
+    ) -> Result<Self, IdentityError> {
+        let mut child =
+            OwnedChild::spawn_watched_with(command.as_std_mut(), inherited_fds, environment)?;
         Ok(Self {
             group: child.group(),
             stdin: child
@@ -476,6 +516,16 @@ impl OwnedAsyncChild {
 
     /// Waits until the child exits, without reaping it.
     pub async fn wait_for_exit(&self) -> io::Result<ExitStatus> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(notice) = self.group.watched_exit_notice()? {
+            let ready = tokio::io::unix::AsyncFd::new(notice.registration_fd()?)?;
+            loop {
+                if let Some(status) = notice.peek()? {
+                    return Ok(status);
+                }
+                ready.readable().await?.clear_ready();
+            }
+        }
         loop {
             if let Some(status) = self.group.peek_exit()? {
                 return Ok(status);
@@ -490,12 +540,11 @@ impl OwnedAsyncChild {
 
     /// Waits for the child to exit and reaps it.
     pub async fn wait(&mut self) -> io::Result<ExitStatus> {
-        loop {
-            if let Some(status) = self.group.try_reap()? {
-                return Ok(status);
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
+        self.wait_for_exit().await?;
+        let group = self.group.clone();
+        tokio::task::spawn_blocking(move || group.reap())
+            .await
+            .map_err(|error| io::Error::other(error.to_string()))?
     }
 
     /// SIGKILL to the child alone.

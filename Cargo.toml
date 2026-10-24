@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/thalamus-core", "crates/thalamus-harness", "crates/thalamus-harness-module", "crates/thalamus-harness-claude", "crates/thalamus-harness-opencode", "crates/thalamus-harness-pi", "crates/thalamus-harness-omp", "crates/thalamus-harness-codex", "crates/thalamus-module", "crates/thalamus-runner-core", "crates/thalamus-test-procinfo", "crates/thalamus-high-water", "crates/thalamus-app-reader"]
+members = ["crates/thalamus-core", "crates/thalamus-harness", "crates/thalamus-host-supervisor", "crates/thalamus-harness-module", "crates/thalamus-harness-claude", "crates/thalamus-harness-opencode", "crates/thalamus-harness-pi", "crates/thalamus-harness-omp", "crates/thalamus-harness-codex", "crates/thalamus-module", "crates/thalamus-runner-core", "crates/thalamus-test-procinfo", "crates/thalamus-high-water", "crates/thalamus-app-reader"]
 
 # thalamus — A local gateway that applies Magic Context to conversations sent by
 # coding harnesses we do not own, beginning with Claude Code. It preserves prompt-cache

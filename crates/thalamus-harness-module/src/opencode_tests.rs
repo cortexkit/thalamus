@@ -14,6 +14,46 @@ use std::{
 use thalamus_harness::ledger::*;
 
 #[test]
+fn supervisor_version_skew_has_a_named_retryable_refusal() {
+    let error = host::HostError::Io(std::io::Error::other(thalamus_host_supervisor::VersionSkew));
+    assert_eq!(
+        super::host_error_code(&error),
+        "host_supervisor_version_skew"
+    );
+    let refusal = super::host_refusal(error);
+    assert_eq!(refusal, Refusal::HostSupervisorVersionSkew);
+    assert_eq!(
+        serde_json::to_value(&refusal).unwrap(),
+        json!("host_supervisor_version_skew")
+    );
+    assert!(refusal.retryable());
+}
+
+#[test]
+fn supervisor_startup_failure_retains_its_status_and_is_retryable() {
+    use std::os::unix::process::ExitStatusExt;
+    let error = host::HostError::Io(std::io::Error::other(
+        thalamus_host_supervisor::StartupFailed {
+            status: Some(std::process::ExitStatus::from_raw(23 << 8)),
+            detail: "before handshake: EOF".into(),
+        },
+    ));
+    assert_eq!(
+        super::host_error_code(&error),
+        "host_supervisor_startup_failed"
+    );
+    let refusal = super::host_refusal(error);
+    assert!(refusal.retryable());
+    let Refusal::HostSupervisorStartupFailed(detail) = refusal else {
+        panic!("startup failure lost its named refusal");
+    };
+    assert!(
+        detail.contains("host_supervisor_startup_failed") && detail.contains("exit status: 23"),
+        "{detail}"
+    );
+}
+
+#[test]
 fn module_prepares_tool_output_limits_for_a_complete_daemon_frame() {
     let mut providers = json!({"tool_output":{"max_bytes":1,"max_lines":1}});
     super::prepare_tool_output_limits(&mut providers);
