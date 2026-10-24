@@ -1,4 +1,5 @@
 #![deny(unsafe_code)]
+#![cfg(unix)]
 //! Measurement-only experiments. All listeners and stores are disposable; fatal
 //! runtime cases execute in child test processes so they cannot kill the runner.
 

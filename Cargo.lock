@@ -1974,7 +1974,9 @@ dependencies = [
 name = "thalamus-high-water"
 version = "0.1.0"
 dependencies = [
+ "broca-owner-only",
  "cortexkit-store",
+ "file-id",
  "libc",
  "rand 0.8.7",
  "rusqlite",
