@@ -1894,6 +1894,7 @@ dependencies = [
  "libc",
  "rand 0.8.7",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

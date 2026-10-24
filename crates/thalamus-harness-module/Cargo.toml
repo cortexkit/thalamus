@@ -72,6 +72,9 @@ hyper-rustls = { workspace = true }
 tokio = { workspace = true }
 async-trait = { workspace = true }
 
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [dev-dependencies]
 thalamus-high-water = { path = "../thalamus-high-water", features = ["test-support"] }
 rusqlite = { workspace = true, features = ["backup"] }

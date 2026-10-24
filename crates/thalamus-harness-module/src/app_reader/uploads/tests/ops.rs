@@ -496,6 +496,137 @@ async fn a_symlink_anywhere_in_the_destination_chain_is_refused() {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn a_symlinked_project_root_is_accepted() {
+    let f = Fixture::new();
+    let real_project = f.dir.path().join("real-project");
+    std::fs::rename(&f.project, &real_project).unwrap();
+    std::os::unix::fs::symlink(&real_project, &f.project).unwrap();
+    let mut wire = f.wire();
+    wire.bind_all().await;
+    let file = content(100);
+    let id = wire.begin("a.bin", &file).await;
+    wire.chunk(&id, 0, &file).await.ok();
+    let reply = wire.id_call(FINISH, &id).await.ok();
+    let linked = f.date_dir().join("a.bin");
+    let resolved = real_project
+        .join(".cortexkit/uploads")
+        .join(destination::utc_date(START))
+        .join("a.bin");
+    assert_eq!(Path::new(reply["path"].as_str().unwrap()), linked);
+    assert_eq!(std::fs::read(&resolved).unwrap(), file);
+    assert_eq!(
+        std::fs::canonicalize(linked).unwrap(),
+        std::fs::canonicalize(resolved).unwrap()
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn a_final_folder_swapped_for_a_symlink_after_check_is_refused() {
+    refuse_symlink_swap(true).await;
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn an_intermediate_folder_swapped_for_a_symlink_after_check_is_refused() {
+    refuse_symlink_swap(false).await;
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn refuse_symlink_swap(final_folder: bool) {
+    use destination::test_hook;
+
+    let f = Fixture::new();
+    let elsewhere = f.dir.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    let at = if final_folder {
+        f.date_dir()
+    } else {
+        f.project.join(".cortexkit")
+    };
+    let saved = f.project.join("detached");
+    let outside = elsewhere.clone();
+    // Populate the symlink target so a path-resolved move would find a source
+    // there, rather than fail because the temporary file disappeared.
+    test_hook::arm(&f.project, move || {
+        std::fs::rename(&at, &saved).unwrap();
+        fn copy_tree(from: &Path, to: &Path) {
+            for entry in std::fs::read_dir(from).unwrap() {
+                let entry = entry.unwrap();
+                let target = to.join(entry.file_name());
+                if entry.file_type().unwrap().is_dir() {
+                    std::fs::create_dir(&target).unwrap();
+                    copy_tree(&entry.path(), &target);
+                } else {
+                    std::fs::copy(entry.path(), target).unwrap();
+                }
+            }
+        }
+        copy_tree(&saved, &outside);
+        std::os::unix::fs::symlink(&outside, &at).unwrap();
+    });
+    let mut wire = f.wire();
+    wire.bind_all().await;
+    let file = content(100);
+    let id = wire.begin("escape.bin", &file).await;
+    wire.chunk(&id, 0, &file).await.ok();
+    let refused = wire.id_call(FINISH, &id).await;
+    let outside_folder = if final_folder {
+        elsewhere
+    } else {
+        elsewhere.join("uploads").join(destination::utc_date(START))
+    };
+    assert!(
+        !outside_folder.join("escape.bin").exists(),
+        "upload escaped the project"
+    );
+    assert_eq!(
+        refused.code(),
+        codes::DESTINATION_UNSAFE,
+        "final folder: {final_folder}"
+    );
+    let held_folder = if final_folder {
+        f.project.join("detached")
+    } else {
+        f.project
+            .join("detached/uploads")
+            .join(destination::utc_date(START))
+    };
+    assert!(
+        !held_folder.join(format!(".{id}.partial")).exists(),
+        "temporary cleanup missed the pinned directory"
+    );
+    assert!(!held_folder.join("escape.bin").exists());
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn a_name_taken_after_listing_is_never_replaced() {
+    use destination::test_hook;
+
+    let f = Fixture::new();
+    let original = f.date_dir().join("clip.mov");
+    let collision = original.clone();
+    test_hook::arm(&f.project, move || {
+        std::fs::write(collision, b"existing file").unwrap();
+    });
+    let mut wire = f.wire();
+    wire.bind_all().await;
+    let bytes = content(100);
+    let reply = wire.upload("clip.mov", &bytes).await;
+    assert_eq!(std::fs::read(original).unwrap(), b"existing file");
+    assert_eq!(
+        Path::new(reply["path"].as_str().unwrap()),
+        f.date_dir().join("clip-2.mov")
+    );
+    assert_eq!(
+        std::fs::read(reply["path"].as_str().unwrap()).unwrap(),
+        bytes
+    );
+}
+
 #[tokio::test]
 async fn a_file_where_a_folder_belongs_is_refused() {
     let f = Fixture::new();
