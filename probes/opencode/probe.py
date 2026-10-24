@@ -111,10 +111,21 @@ class Mock(BaseHTTPRequestHandler):
             if "GATE_DENY" in text:
                 answer["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] = '{"command":"printf PROBE_GATE","description":"Test a denied probe tool"}'
             answer["choices"][0]["finish_reason"] = "tool_calls"
+            if "LIVE_EVENTS" in text:
+                answer["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] = '{"command":"sleep 0.3; printf PROBE_TOOL","description":"Print a streamed probe marker"}'
+        if "LIVE_EVENTS" in text:
+            # Leave time to attach after admission, before the provider starts streaming.
+            time.sleep(1)
         self.send_response(200)
         if body.get("stream"):
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
+            if "LIVE_EVENTS" in text:
+                reasoning = {"id": "chatcmpl-probe", "object": "chat.completion.chunk", "created": 1,
+                             "model": "probe", "choices": [{"index": 0, "delta": {"reasoning_content": "Check the tool before answering."}, "finish_reason": None}]}
+                self.wfile.write(("data: " + json.dumps(reasoning) + "\n\n").encode())
+                self.wfile.flush()
+                time.sleep(0.2)
             choice = answer["choices"][0]
             chunk = {"id": "chatcmpl-probe", "object": "chat.completion.chunk", "created": 1,
                      "model": "probe", "choices": [{"index": 0, "delta": choice["message"], "finish_reason": None}]}
@@ -122,6 +133,11 @@ class Mock(BaseHTTPRequestHandler):
                 chunk["choices"][0]["delta"]["tool_calls"][0]["index"] = 0
             end = {**chunk, "choices": [{"index": 0, "delta": {}, "finish_reason": choice["finish_reason"]}], "usage": answer["usage"]}
             payload = "data: " + json.dumps(chunk) + "\n\ndata: " + json.dumps(end) + "\n\ndata: [DONE]\n\n"
+            if "LIVE_EVENTS" in text:
+                self.wfile.write(("data: " + json.dumps(chunk) + "\n\n").encode())
+                self.wfile.flush()
+                time.sleep(0.2)
+                payload = "data: " + json.dumps(end) + "\n\ndata: [DONE]\n\n"
         else:
             self.send_header("Content-Type", "application/json")
             self.end_headers()

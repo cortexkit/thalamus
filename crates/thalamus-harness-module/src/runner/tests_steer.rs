@@ -324,7 +324,10 @@ async fn a_half_written_user_row_is_ingested_only_once_its_parts_are_written() {
     // The row was first seen complete: one message event, and the lineage never moved.
     let events = events(&f);
     assert_eq!(
-        events.iter().filter(|e| e["event"] == "message").count(),
+        events
+            .iter()
+            .filter(|e| e["event"] == "message" || e["runner_event"] == "message")
+            .count(),
         1,
         "{events:?}"
     );
@@ -465,7 +468,7 @@ async fn late_landing_updates_the_native_receipt_without_reopening_the_run() {
     let events = f.runner.poll(&mut stream).unwrap();
     let late: Vec<_> = events
         .iter()
-        .filter(|e| e["event"] == "landed_late")
+        .filter(|e| e["runner_event"] == "landed_late")
         .collect();
     assert_eq!(late.len(), 1);
     assert_eq!(late[0]["send_id"], first_send(&f).send_id);

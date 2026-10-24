@@ -65,6 +65,7 @@ LOCAL_HOST_BINARY = {
     # THALAMUS_OPENCODE_BIN (1.18.35), python3: the llm-runner/v1 surface admits a private
     # session, sends, steers, reads, checks status and subscribes; loopback fake model.
     "thalamus-harness-module runner::tests::real_opencode1_llm_runner_session",
+    "thalamus-harness-module runner::tests::subscribe_live::real_opencode1_subscribe_streams_reasoning_and_a_tool",
     "thalamus-harness-module runner::real_system_tests::real_opencode1_frozen_system_and_fail_closed",
     "thalamus-harness-module runner::real_system_tests::real_opencode1_run_limits_reach_the_provider_request",
     # THALAMUS_OPENCODE_BIN (must be OpenCode 1.18.35), git and python3 (loopback model):

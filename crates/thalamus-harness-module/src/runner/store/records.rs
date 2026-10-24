@@ -233,6 +233,18 @@ impl Tx<'_> {
         Ok(())
     }
 
+    pub(crate) fn live_tool_ids(&self, run: &str) -> rusqlite::Result<Vec<(String, String)>> {
+        self.tx.prepare("SELECT native_mid,tool_call_id FROM harness_runner_live_call WHERE session_ref=?1 AND run_id=?2 ORDER BY native_mid,position")?.query_map(params![self.session_ref,run], |row| Ok((row.get(0)?,row.get(1)?)))?.collect()
+    }
+
+    pub(crate) fn live_tool(
+        &self,
+        mid: &str,
+        call: &str,
+    ) -> rusqlite::Result<Option<cortexkit_role_llm_runner::tool_calls::RunToolCall>> {
+        self.tx.query_row("SELECT record FROM harness_runner_live_call WHERE session_ref=?1 AND native_mid=?2 AND tool_call_id=?3 LIMIT 1", params![self.session_ref,mid,call], |row| row.get::<_,String>(0)).optional()?.map(|raw| parse(&raw,Kind::Call)).transpose()
+    }
+
     pub(crate) fn pending_call_mids(&self) -> rusqlite::Result<Vec<String>> {
         self.tx.prepare("SELECT native_mid FROM harness_runner_call WHERE session_ref=?1 AND outcome='pending' UNION SELECT mid FROM harness_runner_native_pending WHERE session_ref=?1")?
             .query_map([self.session_ref], |row| row.get(0))?.collect()

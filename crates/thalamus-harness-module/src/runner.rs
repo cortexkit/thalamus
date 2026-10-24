@@ -145,6 +145,7 @@ pub const GROUPS: &[&str] = &[
     groups::INTERRUPT,
     groups::RETRACT,
     groups::STREAMING,
+    groups::LIVE_EVENTS,
     groups::PLANS,
     groups::RETENTION,
     // Each model step waits for the module to say what to render. Acceptance
@@ -581,6 +582,7 @@ pub struct Runner {
     /// What each running model can take as input, keyed by session, host session and
     /// model (see [`Runner::attachment_input`]).
     model_inputs: Mutex<BTreeMap<String, cortexkit_role_llm_runner::read::HeadInput>>,
+    live_events: Mutex<BTreeMap<String, subscribe::DisplayState>>,
     /// Test builds can make compaction read every entry and answer from the complete
     /// list, the way it did before it read through a store-backed source, so tests
     /// can compare the two.
@@ -647,6 +649,7 @@ impl Runner {
             recovery_priority: tokio::sync::Notify::new(),
             relaunch_slots: tokio::sync::Semaphore::new(events::RECOVERY_CONCURRENCY),
             command_tasks: user_commands::Tasks::new(weak.clone(), commands_started),
+            live_events: Mutex::new(BTreeMap::new()),
             #[cfg(test)]
             full_slice_compaction: std::sync::atomic::AtomicBool::new(false),
         }))

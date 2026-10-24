@@ -320,7 +320,17 @@ impl Tx<'_> {
     }
     /// Append the queued events. True when there were any, so the caller signals the
     /// session's subscribers once the transaction has committed.
-    fn flush(self) -> rusqlite::Result<bool> {
+    fn flush(mut self) -> rusqlite::Result<bool> {
+        for event in std::mem::take(&mut self.events) {
+            if event["event"] == "message" {
+                super::subscribe::record_legacy_message(&mut self, event)?;
+                continue;
+            }
+            if event["event"] == "run_ended" {
+                super::subscribe::record_run_end(&mut self, std::slice::from_ref(&event))?;
+            }
+            self.events.push(event);
+        }
         if self.events.is_empty() {
             return Ok(false);
         }
@@ -646,6 +656,17 @@ impl Store {
                 |r| Ok(Cursor { epoch: self.epoch(), wal_seq: r.get::<_, i64>(0)? as u64, sub_index: r.get::<_, i64>(1)? as u64 }),
             )
             .optional()
+        })?)
+    }
+
+    /// The admission or transition record that begins the current lineage.
+    pub(crate) fn lineage_cursor(
+        &self,
+        session_ref: &str,
+        lineage: &str,
+    ) -> Result<Option<Cursor>, Error> {
+        Ok(self.db.with_conn(|c| {
+            c.query_row("SELECT wal_seq,sub_index FROM harness_runner_event WHERE session_ref=?1 AND json_extract(event,'$.lineage_id')=?2 ORDER BY wal_seq DESC,sub_index DESC LIMIT 1", [session_ref,lineage], |row| Ok(Cursor { epoch:self.epoch(),wal_seq:row.get::<_,u64>(0)?,sub_index:row.get::<_,u64>(1)? })).optional()
         })?)
     }
     /// Durable events strictly after `after` (from the first event when `None`), at most

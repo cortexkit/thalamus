@@ -1,16 +1,24 @@
 //! Durable session controls and the best-effort display lane share a subscription.
 use super::events::RECOVERY_WAIT;
 use super::*;
+use cortexkit_role_llm_runner::display::Limits;
 use cortexkit_role_llm_runner::subscribe::{kinds, SubscribeFrom};
 
 const SUBSCRIBE_BATCH: usize = 256;
 
 /// One open subscription, its durable position, and its change signal.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Subscription {
     pub session_ref: String,
     pub after: Option<Cursor>,
     changes: tokio::sync::watch::Receiver<u64>,
+    display: tokio::sync::broadcast::Receiver<Value>,
+    attach: Vec<Value>,
+    replay_through: Option<Cursor>,
+    seq: u64,
+    limits: Option<Limits>,
+    lineage: String,
+    invalidated: bool,
 }
 
 impl Runner {
@@ -23,7 +31,7 @@ impl Runner {
         self.admit_session(binding, ops::SESSION_SUBSCRIBE)?;
         if let Some(name) = params
             .as_object()
-            .and_then(|p| p.keys().find(|k| k.as_str() != "from"))
+            .and_then(|p| p.keys().find(|k| !matches!(k.as_str(), "from" | "limits")))
         {
             return Err(Refusal::invalid(name.clone()));
         }
@@ -34,6 +42,13 @@ impl Runner {
             }
         };
         let session_ref = binding.session_ref()?;
+        let limits = params
+            .get("limits")
+            .filter(|value| !value.is_null())
+            .map(|value| {
+                serde_json::from_value(value.clone()).map_err(|_| Refusal::invalid("limits"))
+            })
+            .transpose()?;
         self.wait_for_recovery(&session_ref, tokio::time::Instant::now() + RECOVERY_WAIT)
             .await?;
         if let Some(session) = self.session(&session_ref)? {
@@ -41,25 +56,58 @@ impl Runner {
                 return Err(Refusal::expired(at));
             }
         }
+        let _guard = self.lock(&session_ref).await;
+        let lineage = self
+            .session(&session_ref)?
+            .ok_or_else(|| Refusal::invalid("from"))?
+            .lineage;
+        let first = self.store.lineage_cursor(&session_ref, &lineage)?;
+        let before_first = first.as_ref().map(|first| Cursor {
+            epoch: first.epoch.clone(),
+            wal_seq: if first.sub_index == 0 {
+                first.wal_seq.saturating_sub(1)
+            } else {
+                first.wal_seq
+            },
+            sub_index: if first.sub_index == 0 {
+                i64::MAX as u64
+            } else {
+                first.sub_index - 1
+            },
+        });
         // Register before reading the position so an intervening commit still wakes us.
         let changes = self.store.changes(&session_ref);
         let last = self.store.last_cursor(&session_ref)?;
         let after = match from {
-            SubscribeFrom::Start => None,
-            SubscribeFrom::Live => last,
+            SubscribeFrom::Start => before_first,
+            SubscribeFrom::Live => last.clone(),
             SubscribeFrom::After(head) => {
                 let cursor: Cursor = serde_json::from_value(Value::Object(head))
                     .map_err(|_| Refusal::invalid("from"))?;
-                if cursor.epoch != self.store.epoch() || last.is_none_or(|last| cursor > last) {
+                if cursor.epoch != self.store.epoch()
+                    || first.as_ref().is_some_and(|first| &cursor < first)
+                    || last.as_ref().is_none_or(|last| &cursor > last)
+                {
                     return Err(Refusal::invalid("from"));
                 }
                 Some(cursor)
             }
         };
+        let mut states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
+        let state = states.entry(session_ref.clone()).or_default();
+        let display = state.sender.subscribe();
+        let attach = state.replay();
         Ok(Subscription {
             session_ref,
             after,
             changes,
+            display,
+            attach,
+            replay_through: last,
+            seq: 0,
+            limits,
+            lineage,
+            invalidated: false,
         })
     }
 
@@ -67,9 +115,13 @@ impl Runner {
     pub async fn next_events(&self, subscription: &mut Subscription) -> Result<Vec<Value>, Error> {
         loop {
             subscription.changes.borrow_and_update();
+            let before = subscription.after.clone();
             let events = self.poll(subscription)?;
             if !events.is_empty() {
                 return Ok(events);
+            }
+            if before != subscription.after {
+                continue;
             }
             if subscription.changes.changed().await.is_err() {
                 return Err("the session's change signal closed".into());
@@ -85,21 +137,621 @@ impl Runner {
 
     /// Read the next bounded page and advance the durable position.
     pub fn poll(&self, subscription: &mut Subscription) -> Result<Vec<Value>, Error> {
+        if subscription.invalidated {
+            return Err("subscription source changed; reattach".into());
+        }
+        if self
+            .store
+            .snapshot(&subscription.session_ref, |tx| {
+                tx.session::<SessionRecord>()
+            })?
+            .is_some_and(|session| {
+                session.lineage != subscription.lineage || session.expired_at.is_some()
+            })
+        {
+            subscription.invalidated = true;
+            subscription.seq += 1;
+            return Ok(vec![
+                json!({"kind":"display","seq":subscription.seq,"event":{"type":"display_gap","dropped":1}}),
+            ]);
+        }
         let events = self.store.events_after(
             &subscription.session_ref,
             subscription.after.clone(),
             SUBSCRIBE_BATCH,
         )?;
-        Ok(events
-            .into_iter()
-            .map(|(cursor, mut event)| {
-                subscription.after = Some(cursor.clone());
-                if let Some(object) = event.as_object_mut() {
-                    object.insert("kind".into(), json!(kinds::CONTROL));
-                    object.insert("cursor".into(), Value::Object(cursor.to_head()));
+        let mut result = Vec::new();
+        let replaying = subscription.replay_through.as_ref().is_some_and(|through| {
+            subscription
+                .after
+                .as_ref()
+                .is_none_or(|after| after < through)
+        });
+        for (cursor, mut event) in events {
+            if replaying
+                && subscription
+                    .replay_through
+                    .as_ref()
+                    .is_some_and(|through| &cursor > through)
+            {
+                break;
+            }
+            subscription.after = Some(cursor.clone());
+            if !event["event"].is_object() {
+                let legacy = event
+                    .as_object_mut()
+                    .and_then(|object| object.remove("event"))
+                    .unwrap_or(Value::Null);
+                let typed = match legacy.as_str().unwrap_or("") {
+                    "run_started" => json!({"type":"run_started","run_id":event["run_id"]}),
+                    "run_ended" => {
+                        json!({"type":"run_finished","run_id":event["run_id"],"reason":event.get("reason").filter(|r| !r.is_null()).unwrap_or(&event["state"])})
+                    }
+                    "message" => json!({"type":"message_finished","mid":event["mid"]}),
+                    _ => Value::Null,
+                };
+                event["runner_event"] = legacy;
+                if !typed.is_null() {
+                    event["event"] = typed;
                 }
-                event
-            })
-            .collect())
+            }
+            event["kind"] = json!(kinds::CONTROL);
+            event["cursor"] = Value::Object(cursor.to_head());
+            if event["event"]["type"] == "tool_started" {
+                let source = self.store.snapshot(&subscription.session_ref, |tx| {
+                    hydrate_tool(tx, &subscription.lineage, &event["event"])
+                })?;
+                let Some((name, arguments)) = source else {
+                    subscription.invalidated = true;
+                    result
+                        .push(json!({"kind":"display","event":{"type":"display_gap","dropped":1}}));
+                    break;
+                };
+                let arguments = serde_json::to_string(&arguments)?;
+                let (text, truncated) = subscription.limits.as_ref().map_or_else(
+                    || (arguments.clone(), false),
+                    |limits| {
+                        cortexkit_role_llm_runner::display::cut(&arguments, limits.arguments_bytes)
+                    },
+                );
+                event["event"]["name"] = json!(name);
+                event["event"]["arguments"] = json!(text);
+                event["event"]["arguments_truncated"] = json!(truncated);
+            }
+            result.push(event);
+        }
+        let replay_done = subscription.replay_through.as_ref().is_none_or(|through| {
+            subscription
+                .after
+                .as_ref()
+                .is_some_and(|after| after >= through)
+        });
+        if replay_done && !subscription.invalidated {
+            subscription.replay_through = None;
+            let active = self
+                .live_events
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&subscription.session_ref)
+                .map(|state| state.active.clone())
+                .unwrap_or_default();
+            result.extend(
+                std::mem::take(&mut subscription.attach)
+                    .into_iter()
+                    .filter(|event| event["mid"].as_str().is_none_or(|mid| active.contains(mid)))
+                    .map(|event| json!({"kind":"display","event":event})),
+            );
+            loop {
+                match subscription.display.try_recv() {
+                    Ok(event) => {
+                        if event["mid"].as_str().is_none_or(|mid| active.contains(mid)) { result.push(json!({"kind":"display","event":event})); }
+                    }
+                    Err(tokio::sync::broadcast::error::TryRecvError::Lagged(dropped)) => result.push(json!({"kind":"display","event":{"type":"display_gap","dropped":dropped}})),
+                    Err(_) => break,
+                }
+            }
+        }
+        for event in &mut result {
+            subscription.seq += 1;
+            event["seq"] = json!(subscription.seq);
+        }
+        Ok(result)
     }
+}
+
+/// Only unfinished display parts live here; finished bodies belong to history.
+pub(super) struct DisplayState {
+    sender: tokio::sync::broadcast::Sender<Value>,
+    parts: BTreeMap<(String, String), Value>,
+    active: std::collections::BTreeSet<String>,
+    source: Option<(String, u64)>,
+}
+impl Default for DisplayState {
+    fn default() -> Self {
+        Self {
+            sender: tokio::sync::broadcast::channel(256).0,
+            parts: BTreeMap::new(),
+            active: Default::default(),
+            source: None,
+        }
+    }
+}
+impl DisplayState {
+    fn replay(&self) -> Vec<Value> {
+        if self.active.is_empty() {
+            return Vec::new();
+        }
+        let mut replay = vec![json!({"type":"display_reset"})];
+        replay.extend(
+            self.parts
+                .values()
+                .filter(|part| part["delta"].as_str().is_some_and(|s| !s.is_empty()))
+                .cloned(),
+        );
+        replay
+    }
+    fn observe(&mut self, event: &Value) {
+        if let (Some(id), Some(seq)) = (
+            event["_source"]["id"].as_str(),
+            event["_source"]["seq"].as_u64(),
+        ) {
+            if let Some((prior, last)) = &self.source {
+                if prior == id && (seq < *last || (seq == *last && event["_snapshot"] != true)) {
+                    return;
+                }
+                if prior != id {
+                    self.parts.clear();
+                    self.active.clear();
+                    let _ = self.sender.send(json!({"type":"display_reset"}));
+                }
+            }
+            self.source = Some((id.to_owned(), seq));
+        }
+        let props = &event["properties"];
+        match event["type"].as_str().unwrap_or("") {
+            "message.updated" => {
+                if props["info"]["role"] == "assistant"
+                    && props["info"]["time"]["completed"].is_null()
+                {
+                    if let Some(mid) = props["info"]["id"].as_str() {
+                        self.active.insert(mid.to_owned());
+                    }
+                }
+            }
+            "message.part.updated" => {
+                let part = &props["part"];
+                let (Some(mid), Some(id), Some(kind), Some(text)) = (
+                    part["messageID"].as_str(),
+                    part["id"].as_str(),
+                    part["type"].as_str(),
+                    part["text"].as_str(),
+                ) else {
+                    return;
+                };
+                if !matches!(kind, "text" | "reasoning") {
+                    return;
+                }
+                self.active.insert(mid.to_owned());
+                let key = (mid.to_owned(), id.to_owned());
+                let old = self
+                    .parts
+                    .get(&key)
+                    .and_then(|p| p["delta"].as_str())
+                    .unwrap_or("");
+                let suffix = text.strip_prefix(old);
+                if suffix.is_none() {
+                    let _ = self.sender.send(json!({"type":"display_reset"}));
+                }
+                let delta = suffix.unwrap_or(text).to_owned();
+                let whole = json!({"type":format!("{kind}_delta"),"message_id":"","mid":mid,"part":id,"delta":text});
+                self.parts.insert(key, whole.clone());
+                if !delta.is_empty() {
+                    let mut chunk = whole;
+                    chunk["delta"] = json!(delta);
+                    let _ = self.sender.send(chunk);
+                }
+            }
+            "message.part.delta" => {
+                let (Some(mid), Some(part), Some(delta)) = (
+                    props["messageID"].as_str(),
+                    props["partID"].as_str(),
+                    props["delta"].as_str(),
+                ) else {
+                    return;
+                };
+                if props["field"] != "text" {
+                    return;
+                }
+                if let Some(whole) = self.parts.get_mut(&(mid.to_owned(), part.to_owned())) {
+                    let mut chunk = whole.clone();
+                    chunk["delta"] = json!(delta);
+                    if let Some(text) = whole["delta"].as_str() {
+                        whole["delta"] = json!(format!("{text}{delta}"));
+                    }
+                    let _ = self.sender.send(chunk);
+                } else {
+                    let _ = self.sender.send(json!({"type":"display_gap","dropped":1}));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn message_control(tx: &mut store::Tx<'_>, event: Value) {
+    tx.event(json!({"event":event}));
+}
+
+fn hydrate_tool(
+    tx: &store::Tx<'_>,
+    lineage: &str,
+    event: &Value,
+) -> rusqlite::Result<Option<(String, Value)>> {
+    let (Some(mid), Some(call)) = (event["mid"].as_str(), event["tool_call_id"].as_str()) else {
+        return Ok(None);
+    };
+    if tx.message_assignment(mid)?.is_some() {
+        let Some(entry) = tx.entry_by_mid(lineage, mid)? else {
+            return Ok(None);
+        };
+        let message: Value = serde_json::from_str(&entry.raw)
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        return Ok(message["parts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|part| part["type"] == "tool" && part["callID"] == call)
+            .and_then(|part| {
+                Some((
+                    part["tool"].as_str()?.to_owned(),
+                    part["state"].get("input")?.clone(),
+                ))
+            }));
+    }
+    Ok(tx.live_tool(mid, call)?.map(|call| (call.name, call.args)))
+}
+
+/// Reconstruct lifecycle controls from the same native message used by window ingest.
+/// The small pending map deduplicates hook retries until the finished entry replaces it.
+pub(super) fn record_message(
+    tx: &mut store::Tx<'_>,
+    message: &Value,
+    finished: bool,
+) -> rusqlite::Result<()> {
+    let Some(mid) = message["info"]["id"].as_str() else {
+        return Ok(());
+    };
+    let (_, mut state) = tx.transport()?;
+    if !state["live_controls"].is_object() {
+        state["live_controls"] = json!({});
+    }
+    let mut recorded = state["live_controls"][mid].take();
+    if !recorded.is_object() {
+        recorded = json!({"tools":{}});
+    }
+    if recorded["started"] != true {
+        message_control(tx, json!({"type":"message_started","mid":mid}));
+        recorded["started"] = json!(true);
+    }
+    for part in message["parts"].as_array().into_iter().flatten() {
+        if part["type"] != "tool" {
+            continue;
+        }
+        let Some(call) = part["callID"].as_str() else {
+            continue;
+        };
+        let tool = &part["state"];
+        let status = tool["status"].as_str().unwrap_or("");
+        if status == "pending" || status.is_empty() {
+            continue;
+        }
+        let position = recorded["tools"]
+            .as_object()
+            .into_iter()
+            .flat_map(|tools| tools.values())
+            .filter_map(|tool| tool["position"].as_u64())
+            .max()
+            .map_or(0, |position| position + 1);
+        let previous = &mut recorded["tools"][call];
+        if !previous.is_object() {
+            *previous = json!({});
+        }
+        if previous["started"] != true {
+            if !finished {
+                let owner = message["info"]["parentID"]
+                    .as_str()
+                    .map(|parent| tx.mid_owner(parent))
+                    .transpose()?
+                    .flatten()
+                    .map(|(run, _)| run)
+                    .or_else(|| state["last_user_run"].as_str().map(str::to_owned))
+                    .or(tx
+                        .live_runs::<RunRecord>()?
+                        .last()
+                        .map(|run| run.run_id.clone()));
+                let Some(owner) = owner else { continue };
+                previous["run_id"] = json!(owner);
+                let position = previous["position"].as_u64().unwrap_or(position) as u32;
+                previous["position"] = json!(position);
+                let (Some(name), Some(input)) = (part["tool"].as_str(), tool.get("input")) else {
+                    continue;
+                };
+                let session = tx
+                    .session::<SessionRecord>()?
+                    .ok_or(rusqlite::Error::InvalidQuery)?;
+                let ordinal = tx.entry_catalog(&session.lineage)?.entry_count;
+                let source = cortexkit_role_llm_runner::tool_calls::RunToolCall::new(
+                    call,
+                    name,
+                    input.clone(),
+                    "indeterminate",
+                    ordinal,
+                )
+                .with_position(position);
+                tx.put_live_call(&owner, mid, &source)?;
+            }
+            // Arguments live in the unfinished-call table or the finished window,
+            // never in the durable metadata log that survives a cut.
+            let mut event = json!({"type":"tool_started","mid":mid,"tool_call_id":call});
+            if let Some(time) = tool["time"]["start"].as_u64() {
+                event["started_at"] = json!(time);
+            }
+            message_control(tx, event);
+            previous["started"] = json!(true);
+        }
+        if matches!(status, "completed" | "error") && previous["finished"] != true {
+            let output = if status == "completed" {
+                &tool["output"]
+            } else {
+                &tool["error"]
+            };
+            let owner = previous["run_id"]
+                .as_str()
+                .map(str::to_owned)
+                .or(message["info"]["parentID"]
+                    .as_str()
+                    .map(|parent| tx.mid_owner(parent))
+                    .transpose()?
+                    .flatten()
+                    .map(|(run, _)| run))
+                .or_else(|| state["last_user_run"].as_str().map(str::to_owned));
+            let run = owner
+                .as_deref()
+                .map(|owner| tx.run_state::<RunRecord>(owner))
+                .transpose()?
+                .flatten();
+            let outcome = if previous["denied"] == true {
+                "denied"
+            } else {
+                tool_outcome(tool, run.as_ref())
+            };
+            let mut event = json!({"type":"tool_finished","mid":mid,"tool_call_id":call,"outcome":outcome,
+                "output_bytes":tool["output_bytes"].as_u64().unwrap_or_else(|| output.as_str().map_or(0, |s| s.len() as u64))});
+            if let Some(time) = tool["time"]["end"].as_u64() {
+                event["finished_at"] = json!(time);
+            }
+            message_control(tx, event);
+            previous["finished"] = json!(true);
+        }
+    }
+    if finished {
+        let assigned = tx.message_assignment(mid)?;
+        tx.event(json!({"event":{"type":"message_finished","mid":mid},"runner_event":"message","mid":mid,"ordinal":assigned.map(|a| a.ordinal),"role":message["info"]["role"]}));
+        state["live_controls"]
+            .as_object_mut()
+            .expect("object")
+            .remove(mid);
+    } else {
+        state["live_controls"][mid] = recorded;
+    }
+    tx.put_transport(&state)?;
+    Ok(())
+}
+
+fn tool_outcome(state: &Value, run: Option<&RunRecord>) -> &'static str {
+    if state["status"] == "completed" {
+        return "ok";
+    }
+    let error = state["error"].as_str().unwrap_or("");
+    if error.contains("THALAMUS_TOOL_REFUSED") || error.contains("THALAMUS_TOOL_NOT_EXECUTED") {
+        "denied"
+    } else if error.contains("Tool execution aborted") || error.contains("AbortError") {
+        if run.is_some_and(|run| run.cancel_requested || run.state == "cancelled") {
+            "cancelled"
+        } else if run.is_some_and(|run| run.state == "interrupted") {
+            "interrupted"
+        } else {
+            "error"
+        }
+    } else {
+        "error"
+    }
+}
+
+impl Runner {
+    /// Overflow snapshots use the existing bounded live-message chunk transport.
+    /// Their producer position prevents a delayed delta from being appended twice.
+    pub(super) fn restore_live_display(&self, session: &str, message: &Value) {
+        if !message["_live_source"].is_object() {
+            return;
+        }
+        let Some(mid) = message["info"]["id"].as_str() else {
+            return;
+        };
+        if !matches!(
+            self.store
+                .snapshot(session, |tx| tx.message_assignment(mid)),
+            Ok(None)
+        ) {
+            return;
+        }
+        let mut states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
+        let state = states.entry(session.to_owned()).or_default();
+        state.observe(&json!({"type":"message.updated","properties":{"info":message["info"]},"_source":message["_live_source"],"_snapshot":true}));
+        for part in message["parts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|part| part["type"] == "text" || part["type"] == "reasoning")
+        {
+            state.observe(&json!({"type":"message.part.updated","properties":{"part":part},"_source":message["_live_source"],"_snapshot":true}));
+        }
+    }
+    pub(super) fn forget_display(&self, session: &str) {
+        self.live_events
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(session);
+        self.store.window_changed(session);
+    }
+    pub(super) fn finish_display(&self, session: &str, mid: &str) {
+        let mut states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(state) = states.get_mut(session) {
+            state.active.remove(mid);
+            state.parts.retain(|(message, _), _| message != mid);
+        }
+    }
+
+    pub(super) async fn ingest_events(
+        &self,
+        session: &str,
+        batch: crate::bridge::shim_v4::EventBatch,
+    ) -> Result<(), &'static str> {
+        let _guard = self.lock(session).await;
+        let record = self
+            .session(session)
+            .map_err(|_| "window_unreadable")?
+            .ok_or("unknown_session")?;
+        if record.expired_at.is_some() {
+            return Err("expired");
+        }
+        let valid = self
+            .store
+            .write(session, |tx| {
+                let mut valid = Vec::new();
+                for (index, event) in batch.batch.iter().enumerate() {
+                    let props = &event["properties"];
+                    let mid = props["info"]["id"]
+                        .as_str()
+                        .or(props["part"]["messageID"].as_str())
+                        .or(props["messageID"].as_str());
+                    let Some(mid) = mid else { continue };
+                    if tx.message_assignment(mid)?.is_some() {
+                        continue;
+                    }
+                    valid.push(index);
+                    match event["type"].as_str().unwrap_or("") {
+                        "message.updated" => {
+                            let info = &props["info"];
+                            let Some(mid) = info["id"].as_str() else {
+                                continue;
+                            };
+                            if tx.message_assignment(mid)?.is_none() {
+                                record_message(tx, &json!({"info":info,"parts":[]}), false)?;
+                            }
+                        }
+                        "message.part.updated" => {
+                            let part = &props["part"];
+                            let Some(mid) = part["messageID"].as_str() else {
+                                continue;
+                            };
+                            if part["type"] == "tool" && tx.message_assignment(mid)?.is_none() {
+                                record_message(
+                                    tx,
+                                    &json!({"info":{"id":mid},"parts":[part]}),
+                                    false,
+                                )?;
+                            }
+                        }
+                        "tool.denied" => {
+                            let (Some(mid), Some(call)) =
+                                (props["messageID"].as_str(), props["callID"].as_str())
+                            else {
+                                continue;
+                            };
+                            if tx.message_assignment(mid)?.is_none() {
+                                let (_, mut state) = tx.transport()?;
+                                state["live_controls"][mid]["tools"][call]["denied"] = json!(true);
+                                tx.put_transport(&state)?;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(valid)
+            })
+            .map_err(|_| "window_unreadable")?;
+        let mut states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
+        let state = states.entry(session.to_owned()).or_default();
+        if batch.gap {
+            let _ = state.sender.send(json!({"type":"display_gap","dropped":1}));
+        }
+        for index in valid {
+            state.observe(&batch.batch[index]);
+        }
+        drop(states);
+        self.store.window_changed(session);
+        Ok(())
+    }
+}
+
+/// A terminal run cannot leave a live tool looking as though it is still running.
+/// The host supplied no completed result or finish time for these calls.
+pub(super) fn record_run_end(tx: &mut store::Tx<'_>, endings: &[Value]) -> rusqlite::Result<()> {
+    if endings.is_empty() {
+        return Ok(());
+    }
+    let (_, mut state) = tx.transport()?;
+    let mut changed = false;
+    for ending in endings {
+        let Some(run) = ending["run_id"].as_str() else {
+            continue;
+        };
+        let outcome = match ending["state"].as_str().unwrap_or("") {
+            "cancelled" => "cancelled",
+            "interrupted" => "interrupted",
+            "error" => "error",
+            _ => continue,
+        };
+        for (mid, call) in tx.live_tool_ids(run)? {
+            let previous = &mut state["live_controls"][&mid]["tools"][&call];
+            if previous["started"] != true || previous["finished"] == true {
+                continue;
+            }
+            message_control(
+                tx,
+                json!({"type":"tool_finished","mid":mid,"tool_call_id":call,"outcome":outcome,"output_bytes":0}),
+            );
+            previous["finished"] = json!(true);
+            changed = true;
+        }
+    }
+    if changed {
+        tx.put_transport(&state)?;
+    }
+    Ok(())
+}
+
+/// Point-read receipts and synthetic user landings share the same message lifecycle
+/// as native window batches, without reading an entry body to build its controls.
+pub(super) fn record_legacy_message(
+    tx: &mut store::Tx<'_>,
+    mut event: Value,
+) -> rusqlite::Result<()> {
+    let mid = event["mid"]
+        .as_str()
+        .ok_or(rusqlite::Error::InvalidQuery)?
+        .to_owned();
+    let (_, mut state) = tx.transport()?;
+    if state["live_controls"][&mid]["started"] != true {
+        message_control(tx, json!({"type":"message_started","mid":mid}));
+    }
+    event["runner_event"] = json!("message");
+    event["event"] = json!({"type":"message_finished","mid":mid});
+    tx.event(event);
+    if let Some(pending) = state["live_controls"].as_object_mut() {
+        pending.remove(&mid);
+    }
+    tx.put_transport(&state)?;
+    Ok(())
 }

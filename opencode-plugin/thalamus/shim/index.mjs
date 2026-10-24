@@ -9,6 +9,7 @@ import { stockTitleSystem } from "../opencode-title.mjs";
 import { createWindow } from "./window.mjs";
 import { createPersistence } from "./persist.mjs";
 import { createRides } from "./rides.mjs";
+import { createEvents } from "./events.mjs";
 
 export const HANDSHAKE = "/bridge/v3/shim/handshake";
 export const STEP = "/bridge/v3/shim/step";
@@ -250,7 +251,7 @@ function paginate(entries, pendingBytes, cap) {
 }
 
 export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDGET_MS, report = () => {},
-  connect, numberParts, cleanModelText, exposeModelText, cost, stateDirectory, persistence = createPersistence } = {}) {
+  connect, numberParts, cleanModelText, exposeModelText, cost, postEvents, stateDirectory, persistence = createPersistence } = {}) {
   // Per session: the module's cursor as last confirmed (null until a handshake), the
   // module's request cap, the compiled view, and the tail of its serialized steps.
   const sessions = new Map();
@@ -642,6 +643,7 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
         state.deleted = true;
         state.window?.dispose();
         state.connection?.close();
+        state.events?.close();
         void state.persistence?.remove().catch((error) => report({ code: "THALAMUS_SHIM_PERSIST_FAILED", detail: error.code }));
       }
       sessions.delete(sessionID);
@@ -664,6 +666,18 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
         sessions.set(sessionID, state);
       }
       if (!state || state.deleted) return;
+      if (managed && postEvents && ["message.updated", "message.part.updated", "message.part.delta"].includes(type)) {
+        state.events ??= createEvents({ cost, post: (body) => postEvents(sessionID, body), recover: () => {
+          if (state.observed && typeof state.observed.info.time?.completed !== "number") {
+            state.live = { info: state.observed.info, parts: state.observed.parts.map((part) => ({ ...part })), _live_source: state.events.source() };
+          }
+          state.enqueue?.();
+          if (!state.observed) return [];
+          return [{ type: "message.updated", properties: { info: state.observed.info } },
+            ...state.observed.parts.filter((part) => ["text", "reasoning"].includes(part.type)).map((part) => ({ type: "message.part.updated", properties: { part: { ...part } } }))];
+        } });
+        state.events.push(event);
+      }
       if (type === "message.updated" && info?.role === "assistant") {
         if (state.observed?.info.id !== info.id) { state.observed = { info, parts: [] }; state.live = null; }
         else state.observed.info = info;
@@ -679,7 +693,7 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
         if (at < 0) state.observed.parts.push(part);
         else state.observed.parts[at] = part;
         if (part.type === "tool" && part.state?.status !== "pending") {
-          state.live = { info: state.observed.info, parts: state.observed.parts.filter((p) => p.type === "tool").map((p) => ({ id: p.id, type: p.type, callID: p.callID, tool: p.tool, state: { input: p.state?.input, status: p.state?.status } })) };
+          state.live = { info: state.observed.info, parts: state.observed.parts.filter((p) => p.type === "tool").map((p) => ({ id: p.id, type: p.type, callID: p.callID, tool: p.tool, state: p.state })) };
           state.enqueue?.();
         }
       } else if (type === "message.part.delta" && state.observed?.info.id === event?.properties?.messageID) {
@@ -687,6 +701,10 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
         const part = state.observed.parts.find((p) => p.id === props.partID);
         if (part && typeof part[props.field] === "string") part[props.field] += props.delta;
       }
+    },
+    toolDenied(input) {
+      const state = sessions.get(input?.sessionID);
+      if (state?.observed) state.events?.push({ type: "tool.denied", properties: { messageID: state.observed.info.id, callID: input.callID } });
     },
     cached: (sessionID) => sessions.get(sessionID)?.window?.view ?? sessions.get(sessionID)?.view ?? null,
     settled: async (sessionID) => {

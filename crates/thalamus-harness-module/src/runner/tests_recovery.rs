@@ -148,7 +148,7 @@ async fn startup_resumes_idle_sessions_before_any_read() {
             .poll(&mut stream)
             .unwrap()
             .iter()
-            .filter(|e| e["event"] == "resume")
+            .filter(|e| e["runner_event"] == "resume")
             .count(),
         1
     );
@@ -237,7 +237,7 @@ async fn tool_result_recorded_and_terminal_recover_without_a_second_terminal() {
             .poll(&mut stream)
             .unwrap()
             .iter()
-            .filter(|e| e["event"] == "run_ended")
+            .filter(|e| e["runner_event"] == "run_ended")
             .count(),
         1
     );

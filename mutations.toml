@@ -7320,16 +7320,9 @@ expect_message = "a stranger's request was accepted"
 [[control]]
 id = "harness-runner-subscribe-cursor-lost-across-restart"
 guards = "A subscription resumed from a head cursor written before a module restart continues strictly after it, with nothing the restarted module wrote dropped"
-file = "crates/thalamus-harness-module/src/runner/events.rs"
-old = '''                Some(cursor)
-            }
-        };
-        Ok(Subscription {'''
-new = '''                let _ = cursor;
-                last // NON-VACUITY BREAK: a resumed cursor attaches at the live end
-            }
-        };
-        Ok(Subscription {'''
+file = "crates/thalamus-harness-module/src/runner/subscribe.rs"
+old = 'Some(cursor)'
+new = '{ let _ = cursor; last.clone() } // NON-VACUITY BREAK: a resumed cursor attaches at the live end'
 test_file = "crates/thalamus-harness-module/src/runner/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
@@ -7340,7 +7333,7 @@ expect_message = "a cursor from before the restart lost its continuation"
 [[control]]
 id = "harness-runner-subscribe-polls-while-idle"
 guards = "An idle session.subscribe waits on the session's change signal and reads the event log only after an append commits, never on a timer"
-file = "crates/thalamus-harness-module/src/runner/events.rs"
+file = "crates/thalamus-harness-module/src/runner/subscribe.rs"
 old = "if subscription.changes.changed().await.is_err() {"
 new = "tokio::time::sleep(std::time::Duration::from_millis(200)).await; if false { // NON-VACUITY BREAK: poll every 200 ms"
 test_file = "crates/thalamus-harness-module/src/runner/tests.rs"
@@ -10835,9 +10828,12 @@ select = "expected"
 [[control]]
 id = "harness-high-water-stale-stream-epoch"
 guards = "An event-log cursor from before a restore is refused, never resumed at a guessed position in the restored stream."
-file = "crates/thalamus-harness-module/src/runner/events.rs"
-old = 'cursor.epoch != self.store.epoch() || last.is_none_or(|last| cursor > last)'
-new = 'false || last.is_none_or(|last| cursor > last) /* NON-VACUITY BREAK */'
+file = "crates/thalamus-harness-module/src/runner/subscribe.rs"
+old = '''cursor.epoch != self.store.epoch()
+                    || first.as_ref().is_some_and(|first| &cursor < first)
+                    || last.as_ref().is_none_or(|last| &cursor > last)'''
+new = '''cursor.epoch == self.store.epoch() && (first.as_ref().is_some_and(|first| &cursor < first)
+                    || last.as_ref().is_none_or(|last| &cursor > last)) /* NON-VACUITY BREAK: accept stale epochs */'''
 test_file = "crates/thalamus-harness-module/src/runner/tests_compaction.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
@@ -18561,3 +18557,93 @@ select = "expected"
 expect_red = ["runner::store::window::tests::cut_reclaims_media_index_rows_with_their_messages"]
 timeout_s = 600
 build_timeout_s = 1800
+
+# Live subscription controls, attach replay, and off-step event delivery.
+[[control]]
+id = "opencode-live-window-recovers-controls"
+guards = "Finished window ingestion reconstructs lifecycle controls even if every plugin control was lost."
+file = "crates/thalamus-harness-module/src/runner/window.rs"
+old = 'super::subscribe::record_message(tx, &message.message, true)?;'
+new = '// NON-VACUITY BREAK: omit finished-window control recovery'
+test_file = "crates/thalamus-harness-module/src/runner/tests_subscribe.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::subscribe::control_events_survive_queue_overflow"]
+timeout_s = 300
+build_timeout_s = 1800
+
+[[control]]
+id = "opencode-live-attach-reset"
+guards = "A mid-turn attach resets stale live rows before replaying each coalesced part."
+file = "crates/thalamus-harness-module/src/runner/subscribe.rs"
+old = 'let mut replay = vec![json!({"type":"display_reset"})];'
+new = 'let mut replay = Vec::new(); // NON-VACUITY BREAK: omit the attach reset'
+test_file = "crates/thalamus-harness-module/src/runner/tests_subscribe.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::subscribe::attach_replays_reset_then_coalesced_deltas"]
+timeout_s = 300
+build_timeout_s = 1800
+
+[[control]]
+id = "opencode-live-event-post-reads-no-entries"
+guards = "The event POST does not read stored entry bodies; only subscription replay hydrates tool pointers."
+file = "crates/thalamus-harness-module/src/runner/subscribe.rs"
+old = 'let mut valid = Vec::new();'
+new = '''let _ = tx.full_entry_snapshot(&record.lineage)?; // NON-VACUITY BREAK: read the window on every event post
+                let mut valid = Vec::new();'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_subscribe.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::subscribe::events_are_never_awaited_on_the_step"]
+timeout_s = 300
+build_timeout_s = 1800
+
+[[control]]
+id = "opencode-live-event-log-holds-pointers"
+guards = "The durable control log cannot retain a second copy of tool arguments after a cut."
+file = "crates/thalamus-harness-module/src/runner/subscribe.rs"
+old = 'let mut event = json!({"type":"tool_started","mid":mid,"tool_call_id":call});'
+new = 'let mut event = json!({"type":"tool_started","mid":mid,"tool_call_id":call,"arguments":tool["input"],"name":part["tool"]}); // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-module/src/runner/tests_subscribe.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::subscribe::tool_arguments_are_hydrated_per_subscriber_without_event_body_copies"]
+timeout_s = 300
+build_timeout_s = 1800
+
+[[control]]
+id = "opencode-live-overflow-requests-recovery"
+guards = "An overflow requests finished-window control recovery and marks display loss."
+file = "opencode-plugin/thalamus/shim/events.mjs"
+old = 'const recovered = dropped ? recover() : [];'
+new = 'const recovered = []; // NON-VACUITY BREAK: forget the controls discarded by overflow'
+test_file = "opencode-plugin/thalamus/test/events.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/events.test.mjs"]
+list_command = ["python3", "-c", "import json,re,subprocess,sys; result=subprocess.run(['node','--test','--test-reporter=tap','--test-name-pattern',sys.argv[1],'opencode-plugin/thalamus/test/events.test.mjs'],text=True,stdout=subprocess.PIPE); result.check_returncode(); print(json.dumps([m.group(1) for line in result.stdout.splitlines() if (m:=re.fullmatch(r'ok \\d+ - (.+)',line)) and ' # SKIP' not in line]))", "{test}"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["control_events_survive_queue_overflow"]
+timeout_s = 120
+
+[[control]]
+id = "opencode-live-post-is-off-hook"
+guards = "The event hook never runs or awaits an HTTP post on the model step."
+file = "opencode-plugin/thalamus/shim/events.mjs"
+old = 'schedule(() => { scheduled = false; void drain(); });'
+new = 'scheduled = false; void drain(); // NON-VACUITY BREAK: post inside the hook'
+test_file = "opencode-plugin/thalamus/test/events.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/events.test.mjs"]
+list_command = ["python3", "-c", "import json,re,subprocess,sys; result=subprocess.run(['node','--test','--test-reporter=tap','--test-name-pattern',sys.argv[1],'opencode-plugin/thalamus/test/events.test.mjs'],text=True,stdout=subprocess.PIPE); result.check_returncode(); print(json.dumps([m.group(1) for line in result.stdout.splitlines() if (m:=re.fullmatch(r'ok \\d+ - (.+)',line)) and ' # SKIP' not in line]))", "{test}"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["events_are_never_awaited_on_the_step"]
+timeout_s = 120

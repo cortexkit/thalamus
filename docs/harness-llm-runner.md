@@ -26,7 +26,7 @@ management dialect is gone, and any method not listed here or in the
 |---|---|
 | major | `llm-runner/v1`, stability `alpha` |
 | ops | `role.describe`, `session.baseline`, `session.send`, `send.status`, `session.read`, `session.head`, `run.result`, `run.status`, `run.cancel`, `session.retract`, `session.subscribe`, `run.tool_calls`, `session.resolve`, `session.user_command`, `session.user_command_status`, `session.upload_begin`, `session.upload_append`, `session.upload_status`, `session.upload_commit`, `session.media_read` |
-| base capabilities | `transcript_reads`, `run_ops`, `run_status`, `held_calls`, `run_cancel`, `queue`, `steer`, `interrupt`, `retract`, `streaming`, `plans`, `retention`, `delivery_order`, `send_status`, `run_tool_calls`, `run_usage`, `turn_directives`, `interrupt_reason`, `tags`, `compaction`, `user_commands`, `attachments` |
+| base capabilities | `transcript_reads`, `run_ops`, `run_status`, `held_calls`, `run_cancel`, `queue`, `steer`, `interrupt`, `retract`, `streaming`, `live_events`, `plans`, `retention`, `delivery_order`, `send_status`, `run_tool_calls`, `run_usage`, `turn_directives`, `interrupt_reason`, `tags`, `compaction`, `user_commands`, `attachments` |
 | conditional capabilities | `max_steps`, `max_output_tokens`, `no_tools`, each added only when the host reports that it enforces that limit |
 | `session_capabilities_from` | `admission` |
 | `max_bytes` | default 1 MiB, maximum 3 MiB |
@@ -560,9 +560,9 @@ A plan's `compaction_item` (`{provider, preset?, params?}`) names the session's
 
 ## Event stream
 
-`session.subscribe` streams durable events from the module store as STREAM_DATA frames:
+`session.subscribe` streams durable metadata from the module store as STREAM_DATA frames:
 `admitted`, `send_accepted`, `delivered`, `run_started`, `run_ended`, `message`,
-`retracted`, `adopted`, `landed_late` and `run_status`. Each event carries `kind: "control"` and a `cursor` of the
+`retracted`, `adopted`, `landed_late` and `run_status`, named by `runner_event`. Each carries `kind: "control"` and a `cursor` of the
 form `{wal_seq, sub_index, epoch?}`. Until the module first repairs a restored store
 (a scrub, described under "Storage and rollback" below), the epoch is absent and old
 heads remain valid across ordinary restarts. Every scrub creates a fresh OS-random
@@ -577,6 +577,24 @@ no position is guessed in the restored stream. `from` otherwise takes `"start"`,
 `"live"` (the default) or a cursor. A CANCEL frame ends the stream. An open
 subscription does not poll: it reads the log when it starts, then waits on the session's
 change signal, which the writer raises after each commit that appends events.
+
+The `live_events` group adds a typed `event: {type, ...}` beside that metadata.
+Durable controls are `message_started`, `message_finished`, `tool_started`,
+`tool_finished`, `run_started` and `run_finished`. A stored message is final;
+its finished control carries its ordinal. Tool controls preserve the native call
+id, name, arguments, outcome and uncut output byte count. Times are present only
+when OpenCode recorded them. Optional subscription `limits` cut arguments using
+the contract's UTF-8 boundary rule and set `arguments_truncated`.
+
+Best-effort `kind: "display"` frames carry text and reasoning deltas with their
+native `mid` and part id. Every frame, including metadata-only frames, has one
+`seq`, starting at 1 for each subscription and increasing across both lanes.
+`display_gap`, or a discontinuity in `seq`, tells a reader to drop its live rows
+and reattach. After the durable replay selected by `from`, a mid-turn attach gets
+`display_reset` and one coalesced delta per current part before live updates.
+With no step in flight there is no display replay. History pages remain
+finished-only. Plugin event batches and overflow recovery run off the model step;
+the events route reads no stored entry bodies.
 
 ## Storage and rollback
 
@@ -702,6 +720,7 @@ the member, before any send is recorded. There is no generic fallback to `queue`
 | `run_cancel` | served | Immediate `now` only; no advertised `at` metadata |
 | `dispatch_attribution` | refused | Per-call dispatch keys/providers are not exposed by the host reader |
 | `streaming` | served | Durable subscription cursors |
+| `live_events` | served | Typed lifecycle controls, coalesced display deltas and mid-turn attach replay |
 | `model_view` | later | Served with the views wiring; `view: model` currently refuses naming `view` |
 | `steer` | served | Native OpenCode steer |
 | `queue` | served | Next idle turn |

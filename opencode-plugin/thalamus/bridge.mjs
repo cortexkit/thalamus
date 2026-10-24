@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { nativeTools } from "./native-tools.mjs";
 import { createShim } from "./shim/index.mjs";
 import { createCost } from "./shim/cost.mjs";
-import { connect } from "./shim/transport.mjs";
+import { connect, shimEnvelope, shimExchange } from "./shim/transport.mjs";
 import { numberParts, cleanModelText, exposeModelText } from "./shim/tags.mjs";
 import { hostCompactionRefusal } from "./shim/host-config.mjs";
 import {
@@ -48,7 +48,11 @@ export function createBridge({ env = process.env, now = () => performance.now(),
   let hostRefusal = null;
   let hostRefusalReported = false;
   const cost = createCost();
-  const shim = createShim({ now, report, cost, connect, numberParts, cleanModelText, exposeModelText });
+  const shim = createShim({ now, report, cost, connect, numberParts, cleanModelText, exposeModelText,
+    postEvents: (sessionID, batch) => {
+      const body = { ...shimEnvelope(sessionID), ...batch };
+      return shimExchange(settings, "/bridge/v4/shim/events", body, JSON.stringify(body), now() + DEADLINE_MS, now);
+    } });
 
   function envelope(sessionID) {
     return { protocol_version: PROTOCOL_VERSION, request_id: randomUUID(), session_id: identity(sessionID) };
@@ -241,7 +245,7 @@ export function createBridge({ env = process.env, now = () => performance.now(),
       // (:175, :258, :338) and MCP tools (:402). Throwing here is the only point where a
       // call the model already made can still be kept from executing.
       const refusal = shim.toolRefusal(input?.sessionID);
-      if (refusal) throw refusal;
+      if (refusal) { shim.toolDenied(input); throw refusal; }
       return gate("tool.execute.before", "THALAMUS_TOOL_REFUSED", () => {
         if (!output?.args || typeof output.args !== "object" || Array.isArray(output.args)) {
           throw failure("invalid_payload");
@@ -250,7 +254,7 @@ export function createBridge({ env = process.env, now = () => performance.now(),
           sessionID: identity(input?.sessionID),
           payload: { tool: identity(input?.tool), call_id: identity(input?.callID), args: output.args },
         };
-      });
+      }).catch((error) => { shim.toolDenied(input); throw error; });
     },
     "tool.execute.after"(input, output) {
       observe("tool.execute.after", input?.sessionID, { input, output });

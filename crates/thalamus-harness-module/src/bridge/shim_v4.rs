@@ -24,6 +24,7 @@ pub const BATCH: &str = "/bridge/v4/shim/batch";
 pub const CHUNK: &str = "/bridge/v4/shim/chunk";
 pub const WATCH: &str = "/bridge/v4/shim/watch";
 pub const RIDE: &str = "/bridge/v4/shim/ride";
+pub const EVENTS: &str = "/bridge/v4/shim/events";
 pub const MAX_MESSAGE_BYTES: u64 = 256 * 1024 * 1024;
 pub const CHUNK_BYTES: usize = 1024 * 1024 - 4096;
 const MAX_UPLOADS: usize = 128;
@@ -149,6 +150,9 @@ pub struct WatchState {
 /// at the latest head. A lineage mismatch is refused as `reopen`.
 #[async_trait]
 pub trait WindowIngest: Send + Sync {
+    async fn events(&self, _session: &str, _batch: EventBatch) -> Result<(), &'static str> {
+        Err("events_unsupported")
+    }
     async fn hold(&self, _session: &str, _estimate: u64) -> Result<Value, &'static str> {
         Err("hold_unsupported")
     }
@@ -176,6 +180,13 @@ pub trait WindowIngest: Send + Sync {
     async fn ride(&self, _session: &str, _request: RewriteRide) -> Result<Value, &'static str> {
         Ok(json!({"nothing":true}))
     }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct EventBatch {
+    pub batch: Vec<Value>,
+    #[serde(default)]
+    pub gap: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -414,6 +425,15 @@ impl Transport {
                 let mut reply = serde_json::to_value(ack).map_err(|_| "shim_unavailable")?;
                 reply["accepted"] = json!(true);
                 Ok(reply)
+            }
+            EVENTS => {
+                let batch: EventBatch =
+                    serde_json::from_value(value).map_err(|_| "invalid_request")?;
+                if batch.batch.len() > 256 {
+                    return Err("invalid_request");
+                }
+                ingest.events(session, batch).await?;
+                Ok(json!({"accepted":true}))
             }
             CHUNK => {
                 let mid = value["mid"]

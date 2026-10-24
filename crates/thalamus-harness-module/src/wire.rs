@@ -1226,8 +1226,9 @@ fn refusal_frame(request: &Frame, refusal: &crate::runner::Refusal) -> Result<Fr
 }
 
 /// Serve one `session.subscribe`: refuse a bad attach point, otherwise stream every
-/// durable event after it as STREAM_DATA frames, then keep following the session until
-/// the caller cancels or the connection closes.
+/// durable event after it, then the current display and live updates, as STREAM_DATA
+/// frames until the caller cancels or the connection closes. Sequence numbers belong
+/// to the subscription, so both lanes use the same counter.
 async fn subscribe_stream(
     runner: Arc<crate::runner::Runner>,
     binding: crate::runner::Binding,
@@ -1261,8 +1262,19 @@ async fn subscribe_stream(
             }
         };
         for event in events {
-            let Ok(data) = stream_frame(&frame, event) else {
-                return;
+            let data = match stream_frame(&frame, event) {
+                Ok(data) => data,
+                Err(_) => {
+                    let refusal = crate::runner::Refusal::new(
+                        "reply_too_large",
+                        "subscription event exceeds the transport frame limit",
+                        None,
+                    );
+                    if let Ok(reply) = refusal_frame(&frame, &refusal) {
+                        let _ = send(&egress, reply).await;
+                    }
+                    return;
+                }
             };
             if send(&egress, data).await.is_err() {
                 return;

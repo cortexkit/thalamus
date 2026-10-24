@@ -30,6 +30,10 @@ mod send_status;
 mod steer_races;
 #[path = "tests_step_cost.rs"]
 mod step_cost_wiring;
+#[path = "tests_subscribe.rs"]
+mod subscribe;
+#[path = "tests_subscribe_live.rs"]
+mod subscribe_live;
 #[path = "tests_tool_result.rs"]
 mod tool_result_sends;
 #[path = "tests_030.rs"]
@@ -996,7 +1000,7 @@ async fn subscribe_replays_from_start_and_a_cursor_survives_a_module_restart() {
         .await
         .unwrap();
     let events = f.runner.poll(&mut from_start).unwrap();
-    assert_eq!(events[0]["event"], "admitted");
+    assert_eq!(events[0]["runner_event"], "admitted");
     assert!(events.iter().all(|e| e["kind"] == "control"));
     let head = events.last().unwrap()["cursor"].clone();
     let mut live = f.runner.subscribe(&owner(), &json!({})).await.unwrap();
@@ -1022,7 +1026,7 @@ async fn subscribe_replays_from_start_and_a_cursor_survives_a_module_restart() {
         ) > (head["wal_seq"].as_u64(), head["sub_index"].as_u64()),
         "the stream repeated an event"
     );
-    assert!(after.iter().any(|e| e["event"] == "run_ended"));
+    assert!(after.iter().any(|e| e["event"]["type"] == "run_finished"));
     for from in [
         json!("sometime"),
         json!({"wal_seq": 999, "sub_index": 0}),
@@ -1604,7 +1608,7 @@ async fn real_opencode1_llm_runner_session() {
         "message",
     ] {
         assert!(
-            events.iter().any(|e| e["event"] == kind),
+            events.iter().any(|e| e["runner_event"] == kind),
             "no {kind} event in {events:?}"
         );
     }
@@ -1745,7 +1749,7 @@ async fn an_idle_subscription_reads_nothing_until_an_event_commits() {
         started,
         "the event waited for a timer"
     );
-    assert_eq!(events[0]["event"], "send_accepted", "{events:?}");
+    assert_eq!(events[0]["runner_event"], "send_accepted", "{events:?}");
     assert_eq!(
         f.runner.event_reads() - settled,
         1,
@@ -1887,7 +1891,7 @@ async fn an_outcome_recorded_just_before_a_restart_is_picked_up_by_the_next_runn
     let id = DeliveryId(id);
     let receipt = f.ledger.lock().unwrap().record(&id).unwrap().unwrap();
     assert_eq!(receipt.state, ReceiptState::OutcomeUnknown);
-    let delivered = |events: &[Value]| events.iter().any(|e| e["event"] == "delivered");
+    let delivered = |events: &[Value]| events.iter().any(|e| e["runner_event"] == "delivered");
     let mut stream = f
         .runner
         .subscribe(&owner(), &json!({"from": "start"}))
@@ -1935,7 +1939,10 @@ async fn an_outcome_recorded_just_before_a_restart_is_picked_up_by_the_next_runn
     })
     .await
     .expect("the next runner never recorded the outcome");
-    let delivered = events.iter().find(|e| e["event"] == "delivered").unwrap();
+    let delivered = events
+        .iter()
+        .find(|e| e["runner_event"] == "delivered")
+        .unwrap();
     assert_eq!(delivered["as"], "turn", "{events:?}");
 }
 

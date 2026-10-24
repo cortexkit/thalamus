@@ -49,6 +49,12 @@ const EVENT_NAMES: &[(&str, &str, Effect)] = &[
 /// An event type this reader doesn't know, on either lane, resets the live display.
 pub fn map(envelope: &Value) -> Option<DisplayInput> {
     let lane = envelope.get("kind").and_then(Value::as_str)?;
+    // Delivery metadata has no display effect. Only an unknown typed live event
+    // invalidates the live rows; a runner's own durable hints do not.
+    if envelope.get("event").is_none() && envelope.get("runner_event").is_some_and(Value::is_string)
+    {
+        return None;
+    }
     let event = &envelope["event"];
     let name = event.get("type").and_then(Value::as_str);
     let effect = EVENT_NAMES
@@ -227,6 +233,22 @@ mod tests {
         session.ingest(delta("m1", "hel"));
         session.ingest(json!({"kind":"control", "event":{"type":"run_rewound"}}));
         assert_eq!(session.batcher.pending_count(), 0);
+    }
+
+    #[test]
+    fn runner_delivery_metadata_does_not_reset_live_rows() {
+        assert_eq!(
+            map(
+                &serde_json::json!({"kind":"control","cursor":{"seq":1},"runner_event":"delivered"})
+            ),
+            None
+        );
+        assert_eq!(
+            map(
+                &serde_json::json!({"kind":"control","runner_event":"run_started","event":{"type":"run_started","run_id":"r"}})
+            ),
+            Some(DisplayInput::TurnStart)
+        );
     }
 
     #[test]

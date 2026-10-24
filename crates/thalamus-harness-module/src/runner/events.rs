@@ -1373,6 +1373,7 @@ impl Runner {
         session_ref: &str,
         mut session: SessionRecord,
     ) -> Result<(), Error> {
+        self.forget_display(session_ref);
         let expired_at = session
             .expired_at
             .or_else(|| self.expiry(session_ref, &session))

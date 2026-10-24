@@ -13,6 +13,16 @@ const UNREADABLE: &str = "window_unreadable";
 // complete that ownership cycle; only an in-flight ingest may retain the runner.
 #[async_trait]
 impl WindowIngest for std::sync::Weak<Runner> {
+    async fn events(
+        &self,
+        session: &str,
+        batch: crate::bridge::shim_v4::EventBatch,
+    ) -> Result<(), &'static str> {
+        self.upgrade()
+            .ok_or("shim_unavailable")?
+            .events(session, batch)
+            .await
+    }
     async fn open(&self, session: &str) -> Result<OpenState, &'static str> {
         self.upgrade()
             .ok_or("shim_unavailable")?
@@ -308,6 +318,13 @@ impl Runner {
 
 #[async_trait]
 impl WindowIngest for Runner {
+    async fn events(
+        &self,
+        session: &str,
+        batch: crate::bridge::shim_v4::EventBatch,
+    ) -> Result<(), &'static str> {
+        self.ingest_events(session, batch).await
+    }
     async fn ride(
         &self,
         session_ref: &str,
@@ -709,7 +726,7 @@ impl WindowIngest for Runner {
             .collect();
         let mut landed = false;
         let mut closed_result = false;
-        let (assigned,commit_seq) = self
+        let (assigned, commit_seq) = self
             .store
             .write(session_ref, |tx| {
                 if let Some(base) = &batch.base {
@@ -723,72 +740,153 @@ impl WindowIngest for Runner {
                     }
                 }
                 let mut seen = std::collections::BTreeSet::new();
-                let fresh: Vec<_> = batch.messages.iter().map(|message| tx.message_assignment(&message.mid).map(|a| a.is_none() && seen.insert(message.mid.clone()))).collect::<rusqlite::Result<_>>()?;
+                let fresh: Vec<_> = batch
+                    .messages
+                    .iter()
+                    .map(|message| {
+                        tx.message_assignment(&message.mid)
+                            .map(|a| a.is_none() && seen.insert(message.mid.clone()))
+                    })
+                    .collect::<rusqlite::Result<_>>()?;
                 let assigned = tx.ingest_window(&session, &inputs, None)?;
                 for message in &batch.messages {
                     tx.note_pending_native(&message.mid, &message.message)?;
                 }
-                for ((message,owner),fresh) in batch.messages.iter().zip(&owners).zip(&fresh) {
-                    if *fresh && message.message["info"]["role"]=="user" {if let Some(owner)=owner {tx.bind_mid_owner(&message.mid,owner,deliveries.get(&message.mid).map(String::as_str))?;}}
+                for ((message, owner), fresh) in batch.messages.iter().zip(&owners).zip(&fresh) {
+                    if *fresh && message.message["info"]["role"] == "user" {
+                        if let Some(owner) = owner {
+                            tx.bind_mid_owner(
+                                &message.mid,
+                                owner,
+                                deliveries.get(&message.mid).map(String::as_str),
+                            )?;
+                        }
+                    }
                 }
-                if batch.messages.iter().zip(&fresh).any(|(message,fresh)| *fresh && message.message["info"]["role"]=="user") {
-                    let (_,mut state)=tx.transport()?;
-                    state["lineage"]=json!(session.lineage);
-                    state["last_user_mid"]=json!(last_user_mid);
-                    state["last_user_run"]=json!(current);
-                    for (message,fresh) in batch.messages.iter().zip(&fresh) {
-                        if *fresh && message.message["info"]["role"]=="user" {
-                            state["last_native_user_mid"]=json!(message.mid);
-                            match thalamus_harness_opencode::runner::native_run_start(&message.mid) {
-                                Some(true)=>state["native_unlimited"]=json!(false),
-                                Some(false)=>if state.get("native_unlimited").is_none() {state["native_unlimited"]=json!(current.is_none());},
-                                None=>state["native_unlimited"]=json!(true),
+                if batch
+                    .messages
+                    .iter()
+                    .zip(&fresh)
+                    .any(|(message, fresh)| *fresh && message.message["info"]["role"] == "user")
+                {
+                    let (_, mut state) = tx.transport()?;
+                    state["lineage"] = json!(session.lineage);
+                    state["last_user_mid"] = json!(last_user_mid);
+                    state["last_user_run"] = json!(current);
+                    for (message, fresh) in batch.messages.iter().zip(&fresh) {
+                        if *fresh && message.message["info"]["role"] == "user" {
+                            state["last_native_user_mid"] = json!(message.mid);
+                            match thalamus_harness_opencode::runner::native_run_start(&message.mid)
+                            {
+                                Some(true) => state["native_unlimited"] = json!(false),
+                                Some(false) => {
+                                    if state.get("native_unlimited").is_none() {
+                                        state["native_unlimited"] = json!(current.is_none());
+                                    }
+                                }
+                                None => state["native_unlimited"] = json!(true),
                             }
                         }
                     }
                     tx.put_transport(&state)?;
                 }
-                for ((message, assigned), fresh) in batch.messages.iter().zip(&assigned).zip(&fresh) {
-                    if *fresh { tx.event(json!({"event":"message","ordinal":assigned.ordinal,"mid":assigned.mid,"role":message.message["info"]["role"]})); }
+                for (message, fresh) in batch.messages.iter().zip(&fresh) {
+                    if *fresh {
+                        super::subscribe::record_message(tx, &message.message, true)?;
+                    }
                 }
                 for live in batch.steps.iter().filter_map(|step| step.live.as_ref()) {
-                    let Some(mid) = live["info"]["id"].as_str() else { continue };
+                    let Some(mid) = live["info"]["id"].as_str() else {
+                        continue;
+                    };
                     tx.note_pending_native(mid, live)?;
-                    if tx.message_assignment(mid)?.is_some() { continue; }
+                    if tx.message_assignment(mid)?.is_some() {
+                        continue;
+                    }
+                    super::subscribe::record_message(tx, live, false)?;
                     let owner = match live["info"]["parentID"].as_str() {
-                        Some(parent)=>messages.get(parent).cloned().or(tx.mid_owner(parent)?.map(|(owner,_)|owner)),
-                        None=>current.clone(),
+                        Some(parent) => messages
+                            .get(parent)
+                            .cloned()
+                            .or(tx.mid_owner(parent)?.map(|(owner, _)| owner)),
+                        None => current.clone(),
                     };
                     let Some(owner) = owner else { continue };
-                    let Some(run) = tx.run_state::<super::RunRecord>(&owner)? else { continue };
-                    if run.terminal() || run.calls_lineage_changed { continue; }
-                    let row = super::read::parse_rows(vec![serde_json::value::RawValue::from_string(live.to_string()).expect("batch JSON")]);
-                    for call in super::tool_calls::unfinished_calls(&row[0], tx.entry_catalog(&session.lineage)?.entry_count, &session.registrations) {
+                    let Some(run) = tx.run_state::<super::RunRecord>(&owner)? else {
+                        continue;
+                    };
+                    if run.terminal() || run.calls_lineage_changed {
+                        continue;
+                    }
+                    let row =
+                        super::read::parse_rows(vec![serde_json::value::RawValue::from_string(
+                            live.to_string(),
+                        )
+                        .expect("batch JSON")]);
+                    for call in super::tool_calls::unfinished_calls(
+                        &row[0],
+                        tx.entry_catalog(&session.lineage)?.entry_count,
+                        &session.registrations,
+                    ) {
                         tx.put_live_call(&owner, mid, &call)?;
-                        closed_result |= tx.upsert_call(&owner,mid,&call)?;
+                        closed_result |= tx.upsert_call(&owner, mid, &call)?;
                     }
                 }
-                for (((message, assigned), owner), fresh) in batch.messages.iter().zip(&assigned).zip(&owners).zip(&fresh) {
+                for (((message, assigned), owner), fresh) in batch
+                    .messages
+                    .iter()
+                    .zip(&assigned)
+                    .zip(&owners)
+                    .zip(&fresh)
+                {
                     tx.clear_live_message(&message.mid)?;
-                    if !fresh { continue; }
+                    if !fresh {
+                        continue;
+                    }
                     let Some(owner) = owner else { continue };
-                    let Some(run) = tx.run_state::<super::RunRecord>(owner)? else { continue };
-                    if run.calls_lineage_changed { continue; }
-                    let rows = super::read::parse_rows(vec![serde_json::value::RawValue::from_string(message.message.to_string()).expect("batch JSON")]);
-                    for call in super::tool_calls::calls(&rows[0], assigned.ordinal, &session.registrations) {
-                        closed_result |= tx.upsert_call(owner,&message.mid,&call)?;
+                    let Some(run) = tx.run_state::<super::RunRecord>(owner)? else {
+                        continue;
+                    };
+                    if run.calls_lineage_changed {
+                        continue;
+                    }
+                    let rows =
+                        super::read::parse_rows(vec![serde_json::value::RawValue::from_string(
+                            message.message.to_string(),
+                        )
+                        .expect("batch JSON")]);
+                    for call in
+                        super::tool_calls::calls(&rows[0], assigned.ordinal, &session.registrations)
+                    {
+                        closed_result |= tx.upsert_call(owner, &message.mid, &call)?;
                     }
                 }
-                landed = self.window_step_evidence(tx, &session, &batch.steps, &steer_receipts, now)?;
+                landed =
+                    self.window_step_evidence(tx, &session, &batch.steps, &steer_receipts, now)?;
                 let (_, mut state) = tx.transport()?;
-                if landed { state["view_dirty"] = json!(true); }
+                if landed {
+                    state["view_dirty"] = json!(true);
+                }
                 state["ingest_error"] = Value::Null;
-                if state["refusal"]["reason"] == "window_ingest_failed" { state["refusal"] = Value::Null; }
-                if let Some(step) = batch.steps.iter().rev().find(|s| s.included_through_mid.is_some()) {
+                if state["refusal"]["reason"] == "window_ingest_failed" {
+                    state["refusal"] = Value::Null;
+                }
+                if let Some(step) = batch
+                    .steps
+                    .iter()
+                    .rev()
+                    .find(|s| s.included_through_mid.is_some())
+                {
                     state["last_step"] = json!(step);
                 }
-                let confirmed: Vec<_> = batch.steps.iter().flat_map(|s| s.landings.iter().map(|l| &l.id)).collect();
-                if !confirmed.is_empty() { state["confirmed_landings"] = json!(confirmed); }
+                let confirmed: Vec<_> = batch
+                    .steps
+                    .iter()
+                    .flat_map(|s| s.landings.iter().map(|l| &l.id))
+                    .collect();
+                if !confirmed.is_empty() {
+                    state["confirmed_landings"] = json!(confirmed);
+                }
                 if let Some(refusal) = batch.refusal {
                     tx.refuse_window(&refusal.reason, now)?;
                     state["refusal"] = json!(refusal);
@@ -796,18 +894,24 @@ impl WindowIngest for Runner {
                 if let Some(resync) = batch.resync {
                     state["resync"] = resync;
                 }
-                let seq=tx.put_transport(&state)?;
-                Ok((assigned
-                    .into_iter()
-                    .map(|a| Assigned {
-                        mid: a.mid,
-                        ordinal: a.ordinal,
-                    })
-                    .collect(),seq))
+                let seq = tx.put_transport(&state)?;
+                Ok((
+                    assigned
+                        .into_iter()
+                        .map(|a| Assigned {
+                            mid: a.mid,
+                            ordinal: a.ordinal,
+                        })
+                        .collect(),
+                    seq,
+                ))
             })
             .map_err(|error| {
                 let detail = error.to_string();
-                self.observation_errors.lock().unwrap_or_else(|p| p.into_inner()).insert(session_ref.into(), detail.clone());
+                self.observation_errors
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(session_ref.into(), detail.clone());
                 let _ = self.store.write(session_ref, |tx| {
                     let (_, mut state) = tx.transport()?;
                     state["ingest_error"] = json!(detail);
@@ -817,6 +921,18 @@ impl WindowIngest for Runner {
                 self.store.window_changed(session_ref);
                 "window_ingest_failed"
             })?;
+        for message in &batch.messages {
+            self.finish_display(session_ref, &message.mid);
+        }
+        for live in batch.steps.iter().filter_map(|step| step.live.as_ref()) {
+            if !batch
+                .messages
+                .iter()
+                .any(|message| message.mid == live["info"]["id"])
+            {
+                self.restore_live_display(session_ref, live);
+            }
+        }
         if closed_result {
             #[cfg(feature = "runner-crash-hooks")]
             super::crash_hook::reached(cortexkit_role_llm_runner::points::TOOL_RESULT_RECORDED);
