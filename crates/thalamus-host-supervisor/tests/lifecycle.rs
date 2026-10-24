@@ -355,8 +355,10 @@ fn foreign_fork_owner_death(name: &str, during_install: bool, before_registratio
             .unwrap();
         }
         let (mut watch, host) = prepared.finish(child).unwrap();
-        // Retain a copy to model a previous leak even after the real module and
-        // supervisor have closed their startup descriptors.
+        // Keep a duplicate of the startup socket so the foreign fork made below
+        // inherits it. That models a socket copy leaked into an unrelated process;
+        // the test checks owner death is still detected after the module and the
+        // supervisor have closed their own copies.
         let retained = watch.startup_copy_for_test().unwrap();
         watch.start().unwrap();
         let foreign = before.unwrap_or_else(|| held_foreign_fork(gate));
@@ -442,8 +444,11 @@ fn foreign_fork_owner_death(name: &str, during_install: bool, before_registratio
         owner.0.wait().unwrap();
         owner_event_at(&trace, "owner reaped");
     }
-    // A dead but unreaped parent still permits pidfd registration. The parent
-    // identity check, rather than an ESRCH error, must prevent a new host fork.
+    // When the module dies before the supervisor registers its death watch, the
+    // registration can still succeed on the dead but unreaped module (a pidfd on
+    // Linux, a kqueue watch on macOS). The supervisor's getppid() check, not a
+    // registration error, must stop it starting a host; releasing the
+    // registration gate here lets that check run.
     drop(registration_write);
     let deadline = Instant::now() + Duration::from_secs(2);
     while ids[..2].iter().any(|pid| alive(*pid)) && Instant::now() < deadline {

@@ -190,8 +190,9 @@ static SIGNAL_PIPE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32:
 
 #[cfg(target_os = "macos")]
 extern "C" fn record_signal(signal: i32, info: *mut libc::siginfo_t, _: *mut libc::c_void) {
-    // EVFILT_SIGNAL supplies counts, not sender identity. Preserve siginfo in an
-    // atomic pipe record so only the module's signals become host commands.
+    // EVFILT_SIGNAL supplies counts, not the sender. Write the signal number and
+    // the sender's pid as one pipe record, smaller than PIPE_BUF so the write is
+    // atomic, so only signals the module sent become host commands.
     let saved = crate::errno();
     unsafe {
         let event = SignalEvent {

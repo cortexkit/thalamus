@@ -72,8 +72,11 @@ impl State {
     }
 }
 
-/// Read-only command acknowledgements and a persistent cached host exit status.
-/// Waiters can block without holding the lock needed by the stop ladder.
+/// The module's side of the supervisor's reply socket: queued command
+/// acknowledgements and the host exit status, cached once read. Status waiters
+/// (`peek`, `wait`, `registration_fd`) poll without holding the lock. A command
+/// waiter keeps it while waiting for its acknowledgement, so status reads wait
+/// until that reply arrives.
 #[derive(Clone, Debug)]
 pub struct ExitNotice(Arc<Mutex<State>>, RawFd);
 
@@ -149,8 +152,9 @@ impl ExitNotice {
                     "host_supervisor_exited_before_ack",
                 ));
             }
-            // Only the serialized command waiter holds this lock while polling.
-            // Otherwise a status waiter could consume its ACK just before poll.
+            // Keep the lock while polling. If it were released, a status waiter could
+            // read this acknowledgement off the socket into the queue just before
+            // poll(), and poll would then wait for bytes that have already arrived.
             self.readable()?;
         }
     }

@@ -1,7 +1,12 @@
 use std::io;
 
-// SIGKILL and SIGSTOP cannot be caught. Send catchable commands to the module's own
-// unreaped supervisor instead; only that process can signal its host group.
+// The module commands its supervisor with catchable signals, since SIGKILL and
+// SIGSTOP can't be caught and forwarded. Only the supervisor signals the host group:
+// it holds the unreaped group leader, so the group id can't be reused meanwhile.
+// STOP (SIGTERM) runs the stop ladder and exits. TERM, KILL and PAUSE forward
+// SIGTERM, SIGKILL and SIGSTOP to the host group, and KILL_LEADER kills only the
+// leader. EXIT, DONE and DIAGNOSTIC (a failed call the supervisor reports) are tags
+// in reply frames on the notification socket, not signals.
 pub(crate) const STOP: i32 = libc::SIGTERM;
 pub(crate) const TERM: i32 = libc::SIGUSR1;
 pub(crate) const KILL: i32 = libc::SIGUSR2;

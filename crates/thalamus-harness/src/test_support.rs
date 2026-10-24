@@ -27,7 +27,8 @@ pub fn write_fixture_executable(path: &std::path::Path, script: &str, before_wri
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
 
-/// Pin the adapter's signal result while the group is live and after reap.
+/// Assert that sending `signal` through the adapter reports true while the host
+/// group is live, and false after the group has been killed and reaped.
 pub fn assert_supervisor_signal_ack<E: std::fmt::Debug>(
     signal: i32,
     mut send: impl FnMut(i32) -> Result<bool, E>,
