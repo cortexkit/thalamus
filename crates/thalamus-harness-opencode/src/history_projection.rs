@@ -9,7 +9,11 @@ use thalamus_harness::{read_surface::*, TurnOutcome};
 pub(crate) fn usage(value: &Value) -> Option<Usage> {
     Some(Usage {
         input: value["input"].as_u64()?,
-        output: value["output"].as_u64()?,
+        // OpenCode stores reasoning separately from output; the read surface reports
+        // total provider output, including those reasoning tokens exactly once.
+        output: value["output"]
+            .as_u64()?
+            .saturating_add(value["reasoning"].as_u64().unwrap_or(0)),
         cache_read: value["cache"]["read"].as_u64(),
         cache_write: value["cache"]["write"].as_u64(),
     })
@@ -261,6 +265,58 @@ mod tests {
         );
         assert_eq!(entries[2].1.text, "ok");
         assert!(entries.last().unwrap().1.usage.is_none());
+    }
+    #[test]
+    fn output_includes_reasoning_once_on_each_history_surface() {
+        // Without step-finish parts, usage comes from the assistant's own tokens.
+        for (raw, v2) in [(V1, false), (V2, true)] {
+            for (reasoning, expected) in [(None, 9), (Some(4), 13)] {
+                let mut rows = decode_host_history(raw.as_bytes())
+                    .unwrap()
+                    .as_array()
+                    .unwrap()
+                    .clone();
+                let mut tokens = serde_json::json!({"input": 7, "output": 9});
+                if let Some(reasoning) = reasoning {
+                    tokens["reasoning"] = serde_json::json!(reasoning);
+                }
+                if v2 {
+                    rows[1]["tokens"] = tokens;
+                } else {
+                    rows[1]["info"]["tokens"] = tokens;
+                    rows[1]["parts"]
+                        .as_array_mut()
+                        .unwrap()
+                        .retain(|part| part["type"] != "step-finish");
+                }
+                let entries = project(&rows, v2).unwrap();
+                assert_eq!(
+                    total_usage(entries.iter().map(|(_, entry)| entry))
+                        .unwrap()
+                        .output,
+                    expected
+                );
+            }
+        }
+
+        // Step parts supersede the assistant aggregate and each contributes once.
+        let mut rows = decode_host_history(V1.as_bytes())
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .clone();
+        rows[1]["info"]["tokens"] = serde_json::json!({"input": 14, "output": 7, "reasoning": 6});
+        rows[1]["parts"].as_array_mut().unwrap().extend([
+            serde_json::json!({"type": "step-finish", "tokens": {"input": 2, "output": 1, "reasoning": 2}}),
+            serde_json::json!({"type": "step-finish", "tokens": {"input": 5, "output": 3, "reasoning": 4}}),
+        ]);
+        let entries = project(&rows, false).unwrap();
+        assert_eq!(
+            total_usage(entries.iter().map(|(_, entry)| entry))
+                .unwrap()
+                .output,
+            13
+        );
     }
     #[test]
     fn streaming_partial_is_not_result_text() {

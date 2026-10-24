@@ -51,7 +51,7 @@ opaque test values, not tokens a live session would accept.
   - `sender: {modes, interrupt, owner?}`: the runner grants Thalamus, the sender
     the app's messages go through, these delivery modes, so the app may send.
   - Neither member: the app may not send. Either the runner declares the
-    `head_sender` describe group (llm-runner 0.6.2) and reports no grant for
+    `head_sender` describe group (llm-runner 0.6.4) and reports no grant for
     Thalamus, or Thalamus itself refuses sends to the session.
   - `senderUnknown: true`: the runner's head has no `sender`, and the runner
     doesn't declare `head_sender`, or its `role.describe` couldn't be read. An

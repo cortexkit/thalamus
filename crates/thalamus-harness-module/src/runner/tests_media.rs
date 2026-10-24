@@ -214,6 +214,44 @@ async fn descriptors_pages_describe_media_in_place_with_full_inline_digests() {
     assert_eq!(described.messages[0].message, inline.messages[0].message);
 }
 
+#[tokio::test]
+async fn blocks_pages_reuse_stored_digests_and_backfill_legacy_entries() {
+    let h = hosted();
+    h.admit().await;
+    assistant(&h, "msg_image", json!([image_tool("call_img", PNG)]));
+    let described: ReadPage =
+        serde_json::from_value(page(&h, json!({"from_ordinal":0,"media":"descriptors"})).await)
+            .unwrap();
+    let records = media_rows(&h);
+    assert!(records > 0);
+    for legacy in [false, true] {
+        if legacy {
+            h.f.store
+                .with_conn(|c| c.execute("DELETE FROM harness_runner_entry_media", []))
+                .unwrap();
+        }
+        let blocks: ReadPage =
+            serde_json::from_value(page(&h, json!({"from_ordinal":0,"media":"blocks"})).await)
+                .unwrap();
+        assert_eq!(blocks.messages.len(), described.messages.len());
+        for (block, descriptor) in blocks.messages.iter().zip(&described.messages) {
+            // Blocks mode exposes digests of the stored message and its parts;
+            // unlike descriptors, it leaves the stored parts in place.
+            assert_eq!(
+                block.digest.as_deref(),
+                Some(content_digest(&block.message).as_str())
+            );
+            assert_eq!(block.digest, descriptor.digest);
+            assert_eq!(block.part_digests, descriptor.part_digests);
+        }
+        assert_eq!(
+            media_rows(&h),
+            records,
+            "legacy digests are stored for reuse"
+        );
+    }
+}
+
 /// On a session whose plan renders tags, a descriptors page numbers exactly the parts
 /// the inline page numbers, with the same computed numbers: text, a tool's result text
 /// and an image-only result all count. The model's text, written by a run that rendered

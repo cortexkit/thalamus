@@ -119,8 +119,21 @@ fn full_page(f: &Fixture, mode: ReadMode<'_>, limit: usize, cap: usize) -> Resul
     let encode = |index: usize| -> String {
         let row = &rows[index];
         let message: Value = serde_json::from_str(row.raw.get()).unwrap();
-        let exposed = crate::compaction::opencode::exposed(&message, tag_rendered[index])
-            .map(|cleaned| RawValue::from_string(cleaned.to_string()).unwrap());
+        let cleaned = crate::compaction::opencode::exposed(&message, tag_rendered[index]);
+        let served = cleaned.as_ref().unwrap_or(&message);
+        // The full-history oracle hashes the served blocks itself, independently of
+        // the production reader's cached digest records.
+        let digest = cortexkit_role_llm_runner::content_digest::content_digest(served);
+        let part_digests = served["parts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .map(|(i, part)| {
+                cortexkit_role_llm_runner::read::descriptors::PartDigest::new(i.to_string(), part)
+            })
+            .collect();
+        let exposed = cleaned.map(|cleaned| RawValue::from_string(cleaned.to_string()).unwrap());
         let tags = crate::compaction::service::Compaction::part_tags(
             numbering.as_deref(),
             tag_rendered[index],
@@ -146,8 +159,8 @@ fn full_page(f: &Fixture, mode: ReadMode<'_>, limit: usize, cap: usize) -> Resul
             }),
             tags,
             message: exposed.as_deref().unwrap_or(&row.raw),
-            digest: None,
-            part_digests: None,
+            digest: Some(&digest),
+            part_digests: Some(part_digests),
         })
         .unwrap()
     };

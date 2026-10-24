@@ -1,18 +1,18 @@
 # Harness llm-runner private-daemon conformance
 
 `real_runner_conformance` is an opt-in Unix integration test of the published
-`cortexkit-role-llm-runner-conformance = 0.12.0` kit against the real
+`cortexkit-role-llm-runner-conformance = 0.12.2` kit against the real
 `ck-thalamus-harness` process and stock OpenCode **1.18.35**. It is not a CI job.
 The kit is a dev-dependency of this separate workspace, with its own lockfile;
 the kit, probes and production all resolve one SUBC 0.33 wire crate. The runner
-contract matches the production workspace's 0.6.2 pin. Results recorded below
-under older kits are historical, not results for 0.12.0; rerun the kit before
+contract matches the production workspace's 0.6.4 pin. Results recorded below
+under older kits are historical, not results for 0.12.2; rerun the kit before
 quoting a verdict. The dependency move does not declare the new history, display,
 live-event or client-message-id groups. Their cases remain gated on support.
 The module is consumed by path with its opt-in `test-support` and
 `runner-crash-hooks` features. The binary uses the module's actual `src/main.rs`,
 not a replacement wire server. The kit and runner contract are pinned exactly
-(`=0.12.0`, `=0.6.2`; the kit requires a matching llm-runner 0.6.x).
+(`=0.12.2`, `=0.6.4`; the kit requires a matching llm-runner 0.6.x).
 The shared compaction-provider contract is pinned to `=0.6.0`. This probe remains
 outside the root workspace so its fixture dependencies do not enter production.
 
@@ -240,7 +240,7 @@ caches. Set `LINUX_KIT_EVIDENCE` to choose another absolute durable directory. C
 the evidence out before an ephemeral remote checkout is removed; remote writes
 are not copied into the Mac worktree automatically.
 
-The pinned kit 0.12.0 supplies per-case progress callbacks. The driver uses
+The pinned kit 0.12.2 supplies per-case progress callbacks. The driver uses
 `run_suite_with` to emit `KIT_CASE_START` and `KIT_CASE_END`. At each case end the
 adapter requests planned shutdown of every still-live instance's daemon, allowing
 30 seconds for the daemon's 25-second module-shutdown budget. Closing the module
@@ -336,7 +336,7 @@ with `runon: "linux,4c"`. It includes fake-proc boundary/walk tests and one real
 Cold test workers can have less than 16 GiB total memory, so that stand-in fixture
 isolates **only** its available-memory input to reach the real server-count cap;
 low-memory decisions are independently covered by fake-proc tests. Its processes
-start no servers or network listeners. Kit 0.12.0 has no case-selection API, so do
+start no servers or network listeners. Kit 0.12.2 has no case-selection API, so do
 not mistake Cargo's single outer-test filter for a bounded subset of kit cases.
 
 To run a named subset of kit cases on Linux, use `filtered-kit.sh`:
