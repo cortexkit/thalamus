@@ -8,6 +8,7 @@ const GOLDENS: &str = "tests/data/broca-goldens-0.6.4-head";
 const LOG_ID: &str = "00000000-0000-4000-8000-000000000064";
 const FILES: &[&str] = &[
     "role_describe.head_additions.json",
+    "session_head.before_head_additions.full.json",
     "session_head.before_head_additions.json",
     "session_head.named.json",
     "session_head.owner.json",
@@ -475,6 +476,44 @@ async fn omitted_sender_group_and_incarnation_stay_unknown_and_lineage_scoped() 
     let facts = details(&app).await;
     assert!(facts.get("incarnation").is_none());
     for reply in [newest, matched, facts] {
+        assert_eq!(reply["senderUnknown"], true, "{reply}");
+        assert!(reply.get("sender").is_none(), "{reply}");
+    }
+}
+
+#[tokio::test]
+async fn populated_head_from_before_the_head_additions_reads_with_every_new_fact_unknown() {
+    // Broca's head and describe as they were served before the head additions: two
+    // messages and a finished run, with no model, usage, sender or incarnation, and
+    // no `session_usage` or `head_sender` group. The reader must still serve it and
+    // leave every new fact absent or unknown rather than inventing one.
+    let mut read = golden("session_read.written_at.json");
+    for entry in read["result"]["messages"].as_array_mut().unwrap() {
+        entry.as_object_mut().unwrap().remove("written_at");
+    }
+    let mut describe = golden("role_describe.head_additions.json");
+    describe["result"]["capabilities"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|group| group != "head_sender" && group != "session_usage");
+    let (_, app) = app_with_values(
+        golden("session_head.before_head_additions.full.json"),
+        read,
+        describe,
+    );
+    let newest = page(&app).await;
+    assert_eq!(newest["messages"].as_array().unwrap().len(), 2, "{newest}");
+    assert_eq!(newest["historyVersion"], 0);
+    assert_eq!(newest["version"], format!("history:0:lineage:{LOG_ID}"));
+    let matched = app.read(TRANSCRIPT_PAGE, claim(&newest)).await.unwrap();
+    assert_eq!(matched["claim"], "matched", "{matched}");
+    assert_eq!(matched["version"], newest["version"]);
+    let facts = details(&app).await;
+    for member in ["usage", "incarnation"] {
+        assert!(facts.get(member).is_none(), "{member}: {facts}");
+    }
+    for reply in [newest, matched, facts] {
+        assert!(reply.get("model").is_none(), "{reply}");
         assert_eq!(reply["senderUnknown"], true, "{reply}");
         assert!(reply.get("sender").is_none(), "{reply}");
     }
