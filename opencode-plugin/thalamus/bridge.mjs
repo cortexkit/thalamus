@@ -237,6 +237,10 @@ export function createBridge({ env = process.env, now = () => performance.now(),
       });
     },
     "tool.execute.before"(input, output) {
+      // OpenCode's built-in invalid reporter only formats an error; it cannot
+      // execute the requested tool. Gating it can replace that error with a
+      // transport refusal. Plan admission reserves its name for this reporter.
+      if (input?.tool === "invalid") return;
       // OpenCode 1.18.35 calls this hook inside every tool's execute, before the tool
       // runs: built-in and plugin tools (session/tools.ts:106), MCP resource tools
       // (:175, :258, :338) and MCP tools (:402). Throwing here is the only point where a

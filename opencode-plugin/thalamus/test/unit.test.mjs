@@ -182,6 +182,55 @@ test("module tool refusal rejects execution without changing args", async (t) =>
   assert.deepEqual(args, original);
 });
 
+function deadlineOnExecutionGate(t, clock) {
+  const fetch = globalThis.fetch;
+  let calls = 0;
+  t.mock.method(globalThis, "fetch", (url, options) => {
+    if (String(url).endsWith("/bridge/v2/hook") && JSON.parse(options.body).hook === "tool.execute.before") {
+      calls++;
+      clock.value += DEADLINE_MS;
+      return Promise.reject(new Error("module reply missed the execution budget"));
+    }
+    return fetch(url, options);
+  });
+  return () => calls;
+}
+
+test("invalid_reporter_preserves_absent_tool_error_when_execution_gate_misses_deadline", async (t) => {
+  const module = await moduleFor(t);
+  const clock = { value: 0 };
+  const b = bridge(module.url, { now: () => clock.value });
+  await send(b);
+  const calls = deadlineOnExecutionGate(t, clock);
+  const input = { sessionID: "ses_test", tool: "invalid", callID: "call_absent" };
+  const output = { args: { tool: "todowrite", error: "Model tried to call unavailable tool 'todowrite'." } };
+  const original = structuredClone(output);
+  // OpenCode 1.18.35's invalid.ts execute only formats params.error. Model the
+  // same hook-before-execute boundary without executing any requested tool.
+  const result = await Promise.resolve(execute(b, [input, output])).then(() =>
+    `The arguments provided to the tool are invalid: ${output.args.error}`,
+  (error) => error.message);
+  assert.equal(result, "The arguments provided to the tool are invalid: Model tried to call unavailable tool 'todowrite'.");
+  assert.deepEqual(output, original);
+  assert.equal(calls(), 0);
+});
+
+test("real_tool_execution_gate_deadline_still_refuses_without_executing", async (t) => {
+  const module = await moduleFor(t);
+  const clock = { value: 0 };
+  const b = bridge(module.url, { now: () => clock.value });
+  await send(b);
+  const calls = deadlineOnExecutionGate(t, clock);
+  const args = tool();
+  const original = structuredClone(args);
+  let executed = false;
+  await assert.rejects(Promise.resolve(execute(b, args)).then(() => { executed = true; }),
+    { ...toolRefusal, reason: "deadline" });
+  assert.equal(calls(), 1);
+  assert.equal(executed, false);
+  assert.deepEqual(args, original);
+});
+
 for (const phase of ["admission", "model", "tool"]) {
   test(`${phase} timeout refuses with deadline before any hook is sent`, async (t) => {
     const module = await moduleFor(t, (req) => req.url === "/bridge/v2/admit" ? null : {});

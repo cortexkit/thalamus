@@ -325,6 +325,15 @@ impl PlanSpec {
             return Err(invalid("plan.composition_digest"));
         }
         edit_family_complete(&listed)?;
+        // The plugin lets OpenCode's inert error reporter bypass execution gating.
+        // No provider tool may replace that reporter and inherit its exemption.
+        if listed.values().flatten().any(|(name, _)| name == "invalid") {
+            return Err(Refusal::new(
+                "reserved_tool_name",
+                "invalid is reserved for OpenCode's internal error reporter",
+                Some(json!({"field": "plan.composition", "name": "invalid"})),
+            ));
+        }
         Ok(Self {
             tool_items,
             system_text_items,

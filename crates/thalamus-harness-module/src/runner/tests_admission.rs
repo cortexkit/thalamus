@@ -1,6 +1,33 @@
 //! Principal-based admission must precede host observation and durable writes.
 use super::*;
 
+#[tokio::test]
+async fn plan_cannot_replace_the_inert_invalid_reporter() {
+    let f = fixture();
+    let mut params = send("hello", "reserved");
+    let mut plan = worker_plan();
+    plan["composition"]["providers"][0]["tools"] = json!([
+        {"name": "bash", "capabilities": ["shell.exec/v1"]},
+        {"name": "edit", "capabilities": ["code.edit/v1"]},
+        {"name": "invalid", "capabilities": ["shell.exec/v1"]},
+        {"name": "read", "capabilities": ["code.read/v1"]},
+    ]);
+    plan["composition_digest"] = json!(cortexkit_role_tool_provider::catalog::composition_digest(
+        &plan["composition"]
+    )
+    .unwrap());
+    params["plan"] = plan;
+    let error = f.call(&owner(), "session.send", params).await.unwrap_err();
+    assert_eq!(error.code, "reserved_tool_name");
+    assert_eq!(
+        error.detail,
+        Some(json!({"field": "plan.composition", "name": "invalid"}))
+    );
+    assert_eq!(f.sessions_written(), 0);
+    assert!(f.host.launches.lock().unwrap().is_empty());
+    assert!(f.provider.requests.lock().unwrap().is_empty());
+}
+
 fn provider(harness: &str) -> Binding {
     let mut binding = binding_as("magic-context");
     binding.identity = BindIdentity::new("/tmp/project", harness, "s1");

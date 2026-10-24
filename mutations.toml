@@ -1,5 +1,34 @@
 # Each control injects an independent regression; never apply these edits to production.
 
+[[control]]
+id = "opencode-inert-invalid-reporter-bypasses-execution-gate"
+guards = "A missed execution-gate deadline cannot replace OpenCode's inert absent-tool error."
+file = "opencode-plugin/thalamus/bridge.mjs"
+old = 'if (input?.tool === "invalid") return;'
+new = '// NON-VACUITY BREAK: gate the inert error reporter'
+test_file = "opencode-plugin/thalamus/test/unit.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/unit.test.mjs"]
+list_command = ["python3", "-c", "import json,re,subprocess,sys; result=subprocess.run(['node','--test','--test-reporter=tap','--test-name-pattern',sys.argv[1],'opencode-plugin/thalamus/test/unit.test.mjs'],text=True,stdout=subprocess.PIPE); result.check_returncode(); print(json.dumps([m.group(1) for line in result.stdout.splitlines() if (m:=re.fullmatch(r'ok \\d+ - (.+)',line)) and ' # SKIP' not in line]))", "{test}"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["invalid_reporter_preserves_absent_tool_error_when_execution_gate_misses_deadline"]
+timeout_s = 120
+
+[[control]]
+id = "opencode-inert-invalid-reporter-reserves-plan-name"
+guards = "No provider tool may inherit the internal invalid reporter's execution-gate exemption."
+file = "crates/thalamus-harness-module/src/runner/plan.rs"
+old = 'listed.values().flatten().any(|(name, _)| name == "invalid")'
+new = 'listed.values().flatten().any(|_| false) /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/runner/tests_admission.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::admission::plan_cannot_replace_the_inert_invalid_reporter"]
+timeout_s = 300
+build_timeout_s = 1800
+
 # Prompt-cache rebuild causes and cache-lifetime precedence.
 [[control]]
 id = "opencode-rides-view-ttl-model"
