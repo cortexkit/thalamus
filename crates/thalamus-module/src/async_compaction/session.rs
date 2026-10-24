@@ -427,7 +427,7 @@ impl Session {
                 &CatalogRequest::new(compacting.clone())
                     .with_preset(preset)
                     .with_system_text(SystemTextItem {
-                        preset: preset.into(),
+                        preset: Some(preset.into()),
                         params: compacting.clone(),
                     }),
             )
@@ -452,7 +452,7 @@ impl Session {
             .with_preset(preset)
             .with_composition(composition.clone())
             .with_system_text(SystemTextItem {
-                preset: preset.into(),
+                preset: Some(preset.into()),
                 params: serde_json::from_value(if worker {
                     serde_json::json!({"model":model,"compacting":true})
                 } else {

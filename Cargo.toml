@@ -84,7 +84,7 @@ subc-os = "0.1.15"
 # with Magic Context, and llm-runner defines the history reads and message tags the
 # gateway serves as the session's runner (the gateway assigns the tags itself).
 cortexkit-role-compaction-provider = "=0.6.0"
-cortexkit-role-tool-provider = "=0.11.0"
+cortexkit-role-tool-provider = "=0.13.0"
 cortexkit-role-agent-data = "0.1"
 cortexkit-role-llm-runner = "=0.6.4"
 # The daemon's own project-root canonicalization: the spelling every route bind presents.

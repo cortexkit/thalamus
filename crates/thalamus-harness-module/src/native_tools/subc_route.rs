@@ -2,6 +2,7 @@
 //! arrive independently. Dropping a waiting caller sends Cancel to the owner,
 //! because abandoning a local future alone would leave its command running.
 use super::*;
+use cortexkit_role_tool_provider::{HELD_REPLY_V1, TOOL_RESULT_V1_CAPABILITY};
 use std::{
     collections::HashMap,
     path::Path,
@@ -209,7 +210,7 @@ pub(super) fn open_body(
     Ok(
         json!({"op":"route.open","target":RouteTarget::ToolProvider { module_id: module_id.into() },
         "identity":binding, "consumer_identity":identity,
-        "scope":scope.selector(), "role_versions":{"tool-provider":"v1"}, "consumer_capabilities":["content/v1","held-reply/v1"]}),
+        "scope":scope.selector(), "role_versions":{"tool-provider":"v1"}, "consumer_capabilities":[TOOL_RESULT_V1_CAPABILITY,HELD_REPLY_V1]}),
     )
 }
 pub(super) async fn open(

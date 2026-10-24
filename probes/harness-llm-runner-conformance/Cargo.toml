@@ -20,7 +20,7 @@ thalamus-harness-module = { path = "../../crates/thalamus-harness-module", featu
 subc-protocol = "=0.33.0"
 subc-transport = "=0.14.0"
 subc-os = "0.1.15"
-cortexkit-role-tool-provider = "=0.11.0"
+cortexkit-role-tool-provider = "=0.13.0"
 serde_json = "1"
 tracing = "0.1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }

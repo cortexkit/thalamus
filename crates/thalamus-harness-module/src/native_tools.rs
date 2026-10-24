@@ -5,6 +5,7 @@ use async_trait::async_trait;
 use cortexkit_role_tool_provider::{
     call::SchemaPin,
     catalog::{check_reply, reply_deadline_ms, CatalogAnswer, CatalogRequest, CatalogTool},
+    result::ResultFormat,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -197,6 +198,15 @@ pub fn route_open_body(
     identity: ConsumerIdentity,
 ) -> Result<Value, Outcome> {
     subc_route::open_body(root, module_id, native_session_id, scope, identity)
+}
+/// The reason a provider's reply holds the call, when the reply is a held reply
+/// this harness should wait on. Only a tool that answers in `tool-result/v1` can
+/// hold a call; a `held` member in any other tool's reply is that tool's own
+/// answer and is passed through unchanged.
+fn held_reason<'a>(tool: &CatalogTool, reply: &'a Value) -> Option<&'a str> {
+    reply["held"]["reason"]
+        .as_str()
+        .filter(|_| tool.result_format == Some(ResultFormat::ToolResultV1))
 }
 #[async_trait]
 impl Provider for SubcProvider {
@@ -898,7 +908,7 @@ impl OwnerLane {
                 result = tokio::time::timeout(budget, route.request(body, budget)) => match result {
                     Ok(Ok(result)) => {
                         let value = result.get("result").unwrap_or(&result);
-                        if let Some(reason) = value["held"]["reason"].as_str().filter(|_| tool.result_format.as_ref().is_some_and(|f| f.as_str() == "content/v1")) {
+                        if let Some(reason) = held_reason(tool, value) {
                             self.held.lock().unwrap_or_else(|p| p.into_inner()).insert(call_id.into(), cortexkit_role_llm_runner::run::HeldCall::new(call_id, name, &self.module_id, reason, crate::now().0));
                             tokio::select! {
                                 _ = &mut cancelled => Outcome::Cancelled,

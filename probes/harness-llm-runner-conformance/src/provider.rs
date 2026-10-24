@@ -260,7 +260,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     catalog["tools"] = json!([]);
                 } else {
                     catalog["capabilities"] = json!({"late_results":true});
-                    catalog["tools"][0]["result_format"] = json!("content/v1");
+                    catalog["tools"][0]["result_format"] = json!(
+                        cortexkit_role_tool_provider::result::ResultFormat::ToolResultV1.as_str()
+                    );
                 }
                 if let Some(session) = body["arguments"]["params"].get("user_command_fixture") {
                     match post(
