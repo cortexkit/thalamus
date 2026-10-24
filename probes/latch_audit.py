@@ -86,6 +86,12 @@ LIVE_STATES = {
     ("crates/thalamus-harness-module/src/bridge/shim.rs", "journal"): "lazily opened journal "
     "handle: set on the first successful open; a failed open returns the error and the next "
     "shim request tries again, so it never holds a verdict that the store is unavailable",
+    ("crates/thalamus-harness-module/src/bridge/shim_v4.rs", "ingest"): "published window "
+    "ingest handle: installed when the bridge attaches the runner and replaced when a runner is reopened; "
+    "until then each shim request is refused shim_unavailable and the next one looks again",
+    ("crates/thalamus-harness-module/src/compaction/service.rs", "ttl"): "per-ride capture: "
+    "holds the cache lifetime from one rewrite ride's answer and is dropped with that ride, "
+    "never read by a later ride",
     ("crates/thalamus-harness-module/src/bridge/shim.rs", "system_store"): "lazily opened "
     "runner-store handle: installed only after successful migration/open; failures leave "
     "it empty so the next system request retries, not a cached availability verdict",
