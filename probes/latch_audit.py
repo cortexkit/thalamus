@@ -297,14 +297,31 @@ def path_declarers(path):
     return [c for c in candidates if declaration.search(open(c).read())], declaration
 
 
+def inline_module_parent(path):
+    """The file that may declare `path` inside an inline module, or None.
+
+    `x.rs` can declare `#[cfg(test)] mod tests { mod helper; }` with no `x/tests.rs`
+    file; the module file `x/tests/helper.rs` then belongs to that inline block, so `x.rs`
+    (or `x/mod.rs`) decides whether it ships.
+    """
+    grand = os.path.dirname(os.path.dirname(path))
+    for candidate in (grand + ".rs", os.path.join(grand, "mod.rs")):
+        if os.path.isfile(candidate):
+            return candidate
+    return None
+
+
 def shipped_source(path, seen=frozenset()):
     """The file's source with its test-only items removed; empty for a test-only file.
 
     A file is test-only when its conventional parent declares it under `#[cfg(test)]`, or
     when every `#[path]` declaration of it sits in test code: inside a test-only file, or
-    under `#[cfg(test)]` in a shipped one.
+    under `#[cfg(test)]` in a shipped one. A file with no parent file is looked up in the
+    inline module that declares it, if any.
     """
     parent, stem = parent_module_file(path)
+    if parent is None and stem not in {"lib", "main", "mod"}:
+        parent = inline_module_parent(path)
     if parent is not None and declared_test_only(open(parent).read(), stem):
         return ""
     declarers, declaration = path_declarers(path)
@@ -415,8 +432,14 @@ CONTROL_PATH_FILES = {
     "a/fixture_tests.rs": "fn fixture() {}\n",
     "a/helper.rs": "fn helper() {}\n",
     "a/live_fixture.rs": "fn fixture() {}\n",
+    # A module file declared inside an inline module block, with no file for the block.
+    "b.rs": "mod live;\n#[cfg(test)]\nmod tests {\n    mod inner;\n}\n",
+    "b/tests/inner.rs": "fn fixture() {}\n",
+    "c.rs": "mod outer {\n    mod kept;\n}\n",
+    "c/outer/kept.rs": "fn shipped() {}\n",
 }
-CONTROL_PATH_TEST_ONLY = {"a/fixture_tests.rs": True, "a/helper.rs": False, "a/live_fixture.rs": True}
+CONTROL_PATH_TEST_ONLY = {"a/fixture_tests.rs": True, "a/helper.rs": False, "a/live_fixture.rs": True,
+                          "b/tests/inner.rs": True, "c/outer/kept.rs": False}
 CONTROL_LINES = {"ready": 8, "after_comment": 17}
 
 
