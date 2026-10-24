@@ -791,6 +791,45 @@ impl Host for FakeHost {
             .collect())
     }
 
+    async fn history_page(
+        &self,
+        key: &str,
+        session: &SessionId,
+        before: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<Box<RawValue>>, bool), ReadError> {
+        self.history_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.keys.lock().unwrap().get(key) != Some(&session.0) {
+            return Err(ReadError::NotAdmitted);
+        }
+        let sessions = self.sessions.lock().unwrap();
+        let host = sessions.get(&session.0).ok_or(ReadError::NotAdmitted)?;
+        let stop = match before {
+            Some(mid) => host
+                .rows
+                .iter()
+                .position(|raw| {
+                    serde_json::from_str::<Value>(raw)
+                        .ok()
+                        .is_some_and(|row| row["info"]["id"] == mid)
+                })
+                .ok_or(ReadError::Unsupported)?,
+            None => host.rows.len(),
+        };
+        let from = stop.saturating_sub(limit);
+        if limit == usize::MAX {
+            eprintln!("UNBOUNDED_HOST_HISTORY rows={}", stop - from);
+        }
+        Ok((
+            host.rows[from..stop]
+                .iter()
+                .map(|raw| RawValue::from_string(raw.clone()).unwrap())
+                .collect(),
+            from > 0,
+        ))
+    }
+
     async fn message(
         &self,
         key: &str,

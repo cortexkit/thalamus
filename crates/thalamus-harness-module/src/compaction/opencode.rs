@@ -992,6 +992,8 @@ pub fn render_with<L: RenderLookup>(
                     && !messages.is_empty()
                     && !hidden(*to)
                     && lookup.mid_at(*to)?.is_none()
+                    && *to != 0
+                    && !first.as_ref().is_some_and(|(ordinal, _)| ordinal == to)
                     && !lookup
                         .last()?
                         .is_some_and(|(ordinal, _)| ordinal + 1 == *to)

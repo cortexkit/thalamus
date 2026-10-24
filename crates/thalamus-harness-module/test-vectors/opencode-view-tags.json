@@ -1,0 +1,474 @@
+{
+  "authority": "thalamus-harness-module::compaction::service::Compaction::numbering",
+  "cases": [
+    {
+      "checkpoint": 0,
+      "edits": [
+        {
+          "from": 0,
+          "messages": [
+            {
+              "info": {
+                "id": "msg_ckmcc0476cfa3ee968cad2b8d284",
+                "role": "user"
+              },
+              "parts": [
+                {
+                  "id": "prt_ckmcc0476cfa3ee968cad2b8d284_0",
+                  "messageID": "msg_ckmcc0476cfa3ee968cad2b8d284",
+                  "text": "memory",
+                  "type": "text"
+                }
+              ]
+            }
+          ],
+          "op": "replace",
+          "to": 0
+        }
+      ],
+      "expected": [
+        {
+          "info": {
+            "id": "msg_ckmcc0476cfa3ee968cad2b8d284",
+            "role": "user"
+          },
+          "parts": [
+            {
+              "id": "prt_ckmcc0476cfa3ee968cad2b8d284_0",
+              "messageID": "msg_ckmcc0476cfa3ee968cad2b8d284",
+              "text": "memory",
+              "type": "text"
+            }
+          ]
+        },
+        {
+          "info": {
+            "id": "u",
+            "role": "user"
+          },
+          "parts": [
+            {
+              "id": "u-text",
+              "text": "§1§ hello",
+              "type": "text"
+            }
+          ]
+        },
+        {
+          "info": {
+            "id": "a",
+            "role": "user"
+          },
+          "parts": [
+            {
+              "id": "a-text",
+              "text": "§2§ answer",
+              "type": "text"
+            }
+          ]
+        }
+      ],
+      "first_ordinal": 0,
+      "highest": 2,
+      "name": "history_head",
+      "raw": [
+        {
+          "info": {
+            "id": "u",
+            "role": "user"
+          },
+          "parts": [
+            {
+              "id": "u-text",
+              "text": "hello",
+              "type": "text"
+            }
+          ]
+        },
+        {
+          "info": {
+            "id": "a",
+            "role": "user"
+          },
+          "parts": [
+            {
+              "id": "a-text",
+              "text": "answer",
+              "type": "text"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "checkpoint": 0,
+      "edits": [
+        {
+          "from": 1,
+          "messages": [
+            {
+              "info": {
+                "id": "a",
+                "role": "user"
+              },
+              "parts": [
+                {
+                  "id": "prt_ckmc501ee29de4974f9698c32c82_0",
+                  "messageID": "a",
+                  "text": "folded",
+                  "type": "text"
+                }
+              ]
+            }
+          ],
+          "op": "replace",
+          "to": 2
+        }
+      ],
+      "expected": [
+        {
+          "info": {
+            "id": "u",
+            "role": "user"
+          },
+          "parts": [
+            {
+              "id": "u-text",
+              "text": "§1§ first",
+              "type": "text"
+            }
+          ]
+        },
+        {
+          "info": {
+            "id": "a",
+            "role": "user"
+          },
+          "parts": [
+            {
+              "id": "prt_ckmc501ee29de4974f9698c32c82_0",
+              "messageID": "a",
+              "text": "folded",
+              "type": "text"
+            }
+          ]
+        },
+        {
+          "info": {
+            "id": "b",
+            "role": "user"
+          },
+          "parts": [
+            {
+              "id": "b-text",
+              "text": "§3§ later",
+              "type": "text"
+            }
+          ]
+        },
+        {
+          "info": {
+            "id": "c",
+            "role": "user"
+          },
+          "parts": [
+            {
+              "id": "c-text",
+              "text": "§4§ last",
+              "type": "text"
+            }
+          ]
+        }
+      ],
+      "first_ordinal": 0,
+      "highest": 4,
+      "name": "middle_fold",
+      "raw": [
+        {
+          "info": {
+            "id": "u",
+            "role": "user"
+          },
+          "parts": [
+            {
+              "id": "u-text",
+              "text": "first",
+              "type": "text"
+            }
+          ]
+        },
+        {
+          "info": {
+            "id": "a",
+            "role": "user"
+          },
+          "parts": [
+            {
+              "id": "a-text",
+              "text": "middle",
+              "type": "text"
+            }
+          ]
+        },
+        {
+          "info": {
+            "id": "b",
+            "role": "user"
+          },
+          "parts": [
+            {
+              "id": "b-text",
+              "text": "later",
+              "type": "text"
+            }
+          ]
+        },
+        {
+          "info": {
+            "id": "c",
+            "role": "user"
+          },
+          "parts": [
+            {
+              "id": "c-text",
+              "text": "last",
+              "type": "text"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "checkpoint": 0,
+      "edits": [
+        {
+          "mid": "a",
+          "op": "replace_part",
+          "part": 1,
+          "value": {
+            "text": "[dropped]",
+            "type": "text"
+          }
+        }
+      ],
+      "expected": [
+        {
+          "info": {
+            "id": "u",
+            "role": "user"
+          },
+          "parts": [
+            {
+              "id": "u-text",
+              "text": "§1§ first",
+              "type": "text"
+            }
+          ]
+        },
+        {
+          "info": {
+            "id": "a",
+            "role": "assistant",
+            "time": {
+              "completed": 1
+            }
+          },
+          "parts": [
+            {
+              "id": "reason",
+              "signature": "keep-exact",
+              "text": "signed thought",
+              "type": "reasoning"
+            },
+            {
+              "text": "§2§ [dropped]",
+              "type": "text"
+            },
+            {
+              "id": "after",
+              "text": "§3§ after",
+              "type": "text"
+            }
+          ]
+        },
+        {
+          "info": {
+            "id": "b",
+            "role": "user"
+          },
+          "parts": [
+            {
+              "id": "b-text",
+              "text": "§4§ later",
+              "type": "text"
+            }
+          ]
+        }
+      ],
+      "first_ordinal": 0,
+      "highest": 4,
+      "name": "dropped_placeholder",
+      "raw": [
+        {
+          "info": {
+            "id": "u",
+            "role": "user"
+          },
+          "parts": [
+            {
+              "id": "u-text",
+              "text": "first",
+              "type": "text"
+            }
+          ]
+        },
+        {
+          "info": {
+            "id": "a",
+            "role": "assistant",
+            "time": {
+              "completed": 1
+            }
+          },
+          "parts": [
+            {
+              "id": "reason",
+              "signature": "keep-exact",
+              "text": "signed thought",
+              "type": "reasoning"
+            },
+            {
+              "callID": "call",
+              "id": "tool",
+              "state": {
+                "input": {},
+                "output": "large output",
+                "status": "completed"
+              },
+              "tool": "read",
+              "type": "tool"
+            },
+            {
+              "id": "after",
+              "text": "after",
+              "type": "text"
+            }
+          ]
+        },
+        {
+          "info": {
+            "id": "b",
+            "role": "user"
+          },
+          "parts": [
+            {
+              "id": "b-text",
+              "text": "later",
+              "type": "text"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "checkpoint": 3,
+      "cut": {
+        "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "first_mid": "",
+        "mid": "marker",
+        "summary_mid": "summary"
+      },
+      "edits": [
+        {
+          "from": 2,
+          "messages": [
+            {
+              "info": {
+                "id": "head",
+                "role": "user"
+              },
+              "parts": [
+                {
+                  "id": "head-text",
+                  "text": "memory",
+                  "type": "text"
+                }
+              ]
+            }
+          ],
+          "op": "replace",
+          "to": 2
+        }
+      ],
+      "first_ordinal": 2,
+      "name": "empty_cut",
+      "phases": [
+        {
+          "expected": [
+            {
+              "info": {
+                "id": "head",
+                "role": "user"
+              },
+              "parts": [
+                {
+                  "id": "head-text",
+                  "text": "memory",
+                  "type": "text"
+                }
+              ]
+            }
+          ],
+          "highest": 3,
+          "raw": []
+        },
+        {
+          "expected": [
+            {
+              "info": {
+                "id": "head",
+                "role": "user"
+              },
+              "parts": [
+                {
+                  "id": "head-text",
+                  "text": "memory",
+                  "type": "text"
+                }
+              ]
+            },
+            {
+              "info": {
+                "id": "next",
+                "role": "user"
+              },
+              "parts": [
+                {
+                  "id": "next-text",
+                  "text": "§4§ next",
+                  "type": "text"
+                }
+              ]
+            }
+          ],
+          "highest": 4,
+          "raw": [
+            {
+              "info": {
+                "id": "next",
+                "role": "user"
+              },
+              "parts": [
+                {
+                  "id": "next-text",
+                  "text": "next",
+                  "type": "text"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

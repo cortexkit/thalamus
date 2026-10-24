@@ -192,6 +192,15 @@ impl Runner {
         session_ref: &str,
         view_after: Option<Option<u64>>,
     ) -> Result<(u64, OpenState), &'static str> {
+        self.window_state_with_cursor(session_ref, view_after, None)
+    }
+
+    pub(super) fn window_state_with_cursor(
+        &self,
+        session_ref: &str,
+        view_after: Option<Option<u64>>,
+        acked_override: Option<Value>,
+    ) -> Result<(u64, OpenState), &'static str> {
         let cache_ttl = self
             .compaction()
             .map(|c| c.cache_ttl_state(session_ref))
@@ -239,12 +248,12 @@ impl Runner {
             if state["lineage"] != session.lineage {
                 state = json!({"lineage": session.lineage});
             }
-            let acked = tx.newest_host_entry(&session.lineage)?.map(|entry| {
+            let acked = if let Some(acked) = &acked_override { acked.clone() } else { json!(tx.newest_host_entry(&session.lineage)?.map(|entry| {
                 let message: Value = serde_json::from_str(&entry.raw).unwrap_or(Value::Null);
                 json!({"mid":entry.mid,"ordinal":entry.ordinal,
                     "last_part_id":message["parts"].as_array().and_then(|p| p.last()).map(|p| &p["id"]),
                     "last_digest":store::transcript::digest(&message)})
-            });
+            })) };
             let limits = super::run_params::of_session(&session.frozen);
             let mut sends = tx.live_sends::<super::SendRecord>()?;
             let mut pending = std::collections::BTreeMap::new();
@@ -473,6 +482,13 @@ impl WindowIngest for Runner {
             .partition(|message| message.live);
         batch.messages = finished;
         for message in live {
+            if self
+                .store
+                .snapshot(session_ref, |tx| tx.source_retired(&message.mid))
+                .map_err(|_| UNREADABLE)?
+            {
+                continue;
+            }
             if message.message["info"]["id"] != message.mid
                 || message.message["info"]["role"] != "assistant"
             {

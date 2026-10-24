@@ -1034,7 +1034,10 @@ test("window matches a from-scratch render over 1000 steps with random deltas", 
     const batch = fixture.window.step(messages);
     const expectedIds = [...(replaced ? ["head"] : []), ...ids.slice(dropped)];
     const expected = windowHistory(expectedIds);
-    expected.forEach((message, index) => { message.parts[0].text = `§${index + 1}§ ${message.parts[0].text}`; });
+    expected.forEach((message) => {
+      // Each fixture message has one counted part. Views cannot change its raw index.
+      if (message.info.id !== "head") message.parts[0].text = `§${ids.indexOf(message.info.id) + 1}§ ${message.parts[0].text}`;
+    });
     assert.equal(messages, originalArray);
     assert.equal(JSON.stringify(messages), JSON.stringify(expected), `step ${step}`);
     fixture.acknowledge(batch);

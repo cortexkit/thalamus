@@ -15,6 +15,14 @@ const landingEdit = (edit) => (edit.op === "append" && edit.field === "output") 
   (edit.op === "insert" && edit.messages?.some((message) => midOf(message)?.startsWith("thalamus-send-")));
 const messageChars = (message) => message.parts.reduce((sum, part) => sum + (part.type === "text" || part.type === "reasoning" ? bytes(part.text) : part.type === "tool" ? bytes(JSON.stringify(part.state?.input ?? null)) + bytes(part.state?.output) : part.type === "file" ? bytes(part.url) : 0), 0);
 
+function changeText(part, expose) {
+  if (typeof part.text === "string" && part.type === "text") return { ...part, text: expose(part.text) };
+  if (part.type === "tool" && typeof part.state?.output === "string") return { ...part, state: { ...part.state, output: expose(part.state.output) } };
+  if (part.type === "tool" && part.state?.status === "error" && typeof part.state?.metadata?.output === "string" && part.state.metadata.interrupted === true) return { ...part, state: { ...part.state, metadata: { ...part.state.metadata, output: expose(part.state.metadata.output) } } };
+  if (part.type === "tool" && part.state?.status === "error" && typeof part.state?.error === "string") return { ...part, state: { ...part.state, error: expose(part.state.error) } };
+  return part;
+}
+
 // Counter storage is deliberately injected: the host can collect just the hook's
 // work separately from acknowledgement, watch rendering and transport draining.
 export function createWindow({ initial, numberParts = defaultNumberParts, exposeModelText = defaultExposeModelText, cost = createCost(), persist = () => {}, resync = () => {}, synchronize } = {}) {
@@ -96,7 +104,7 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
     if (!tagRendered.has(mid)) tagRendered.set(mid, current.render_tags);
   }
 
-  function tag(messages, checkpoint, cutMid = null, state = current, bits = tagRendered) {
+  function tag(messages, checkpoint, cutMid = null, state = current, bits = tagRendered, paint = true) {
     // Every counted part advances numbering. Historical bits select cleaning;
     // the session's current policy separately controls visible number prefixes.
     const parts = [];
@@ -111,45 +119,70 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
       for (let index = 0; index < count; index++) parts.push({ mid: `${midOf(message)}:landing:${index}`, role: "user", part: { id: "text", type: "text", text: "landing" }, tagRendered: false });
     }
     cost.tagged.increment(parts.length);
-    const numbers = numberParts(checkpoint, cutMid, parts);
+    let anchor = cutMid;
+    let emptyAnchor = false;
+    if (anchor) {
+      const at = messages.findIndex((message) => midOf(message) === anchor);
+      if (at >= 0 && messages[at].parts.length === 0) {
+        anchor = messages.slice(at + 1).find((message) => message.parts.length > 0)?.info.id ?? null;
+        emptyAnchor = anchor === null;
+      }
+    }
+    const numbers = emptyAnchor ? parts.map(() => null) : numberParts(checkpoint, anchor, parts);
     if (!Array.isArray(numbers) || numbers.length !== parts.length) throw invalid();
     const tags = new Map();
+    const numbered = new Map();
     let offset = 0, highest = checkpoint;
     const output = messages.map((message) => {
       const bit = bits.get(midOf(message)) ?? state.render_tags;
       const rendered = [];
       const messageTags = [];
+      const partNumbers = [];
       for (const part of message.parts) {
         const n = numbers[offset++];
+        partNumbers.push(n);
         if (n !== null && (!Number.isSafeInteger(n) || n <= 0)) throw invalid();
         if (n !== null) {
           highest = Math.max(highest, n);
           if (state.render_tags) messageTags.push({ part_id: part.id, n });
         }
-        const prefix = n === null || !state.render_tags ? "" : `§${n}§ `;
+        const prefix = n === null || !state.render_tags || !paint ? "" : `§${n}§ `;
         const expose = (text) => prefix + exposeModelText(text, bit);
-        if (typeof part.text === "string" && part.type === "text") rendered.push({ ...part, text: expose(part.text) });
-        else if (part.type === "tool" && typeof part.state?.output === "string") rendered.push({ ...part, state: { ...part.state, output: expose(part.state.output) } });
-        else if (part.type === "tool" && part.state?.status === "error" && typeof part.state?.metadata?.output === "string" && part.state.metadata.interrupted === true) {
-          rendered.push({ ...part, state: { ...part.state, metadata: { ...part.state.metadata, output: expose(part.state.metadata.output) } } });
-        } else if (part.type === "tool" && part.state?.status === "error" && typeof part.state?.error === "string") rendered.push({ ...part, state: { ...part.state, error: expose(part.state.error) } });
-        else rendered.push(part);
+        rendered.push(changeText(part, expose));
       }
       tags.set(midOf(message), messageTags);
+      numbered.set(midOf(message), partNumbers);
       for (let index = 0; index < extra.get(midOf(message)); index++) {
         const n = numbers[offset++];
         if (n !== null) highest = Math.max(highest, n);
       }
       return { ...message, parts: rendered };
     });
-    return { output, highest, tags };
+    return { output, highest, tags, numbered };
+  }
+
+  function renderTagged(messages, view, map, checkpoint, cutMid = null, state = current, bits = tagRendered) {
+    const tagged = tag(messages, checkpoint, cutMid, state, bits, false);
+    const original = new Map(messages.map((message) => [midOf(message), message]));
+    const output = render(tagged.output, view, map).map((message) => {
+      const raw = original.get(midOf(message));
+      if (!raw || !state.render_tags || view.authoredInfo?.has(message.info)) return message;
+      const removedParts = new Set((view.parts.get(midOf(message)) ?? []).filter((edit) => edit.op === "remove_part").map((edit) => edit.part));
+      const positions = raw.parts.map((_, index) => index).filter((index) => !removedParts.has(index));
+      const numbers = tagged.numbered.get(midOf(message));
+      return { ...message, parts: message.parts.map((part, index) => {
+        const n = numbers?.[positions[index]];
+        return n == null ? part : changeText(part, (text) => `§${n}§ ${text}`);
+      }) };
+    });
+    return { ...tagged, output };
   }
 
   function build(state, source = raw, map = ordinals, bits = tagRendered) {
     cost.prefixRenders.increment();
     const visible = source.filter((message) => !hiddenMarker(message, state));
     try {
-      const tagged = appendLandings(tag(render(visible, state.compiled, map), state.checkpoint, state.cut?.first_mid || null, state, bits), state, map);
+      const tagged = appendLandings(renderTagged(visible, state.compiled, map, state.checkpoint, state.cut?.first_mid || null, state, bits), state, map);
       return { ...state, prefix: tagged.output, chars: tagged.output.reduce((sum, message) => sum + messageChars(message), 0), highest: tagged.highest, tags: tagged.tags };
     } catch (error) {
       if (error.code === "cut_missing") resync({ lineage: state.lineage, cut: state.cut, reason: "cut_missing", messages: source });
@@ -473,7 +506,9 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
       return batch;
     },
     remove(mid) {
+      if (typeof mid !== "string") return;
       const position = positions.get(mid);
+      if (position === undefined) removalBelowCursor = true;
       if (position !== undefined && position <= current.end) {
         removed.add(mid);
         removalBelowCursor = true;
@@ -520,7 +555,7 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
       if (reason) resync({ lineage: current.lineage, cut: current.cut, reason, messages: raw });
       const { suffix, split } = phase;
       const visible = suffix.filter((message) => !hiddenMarker(message, current));
-      const tagged = appendLandings(tag(render(visible, suffixView(visible), ordinals), current.highest));
+      const tagged = appendLandings(renderTagged(visible, suffixView(), ordinals, current.highest));
       const applied = [];
       // A staged send can use only a fresh result-bearing request. The suffix is
       // the new input, so a result sent before staging cannot receive a late edit.
@@ -562,7 +597,7 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
       lastTail = unfinished;
       for (const message of unfinished) freeze(message);
       const visibleTail = unfinished.filter((message) => !hiddenMarker(message, current));
-      const tail = appendLandings(tag(render(visibleTail, suffixView(), ordinals), current.highest));
+      const tail = appendLandings(renderTagged(visibleTail, suffixView(), ordinals, current.highest));
       // Retain the newest raw pointers before the host array is overwritten. This
       // updates only message references; it does not copy message contents.
       for (let index = 0; index < raw.length; index++) raw[index] = messages[index];

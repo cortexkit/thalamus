@@ -421,6 +421,9 @@ pub(super) fn record_message(
     let Some(mid) = message["info"]["id"].as_str() else {
         return Ok(());
     };
+    if tx.source_retired(mid)? {
+        return Ok(());
+    }
     let (_, mut state) = tx.transport()?;
     if !state["live_controls"].is_object() {
         state["live_controls"] = json!({});
@@ -650,7 +653,7 @@ impl Runner {
                         .or(props["part"]["messageID"].as_str())
                         .or(props["messageID"].as_str());
                     let Some(mid) = mid else { continue };
-                    if tx.message_assignment(mid)?.is_some() {
+                    if tx.source_retired(mid)? || tx.message_assignment(mid)?.is_some() {
                         continue;
                     }
                     valid.push(index);

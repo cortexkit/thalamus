@@ -105,6 +105,13 @@ async fn revert_below_cut_starts_at_newest_cut_at_or_below() {
     let h = compaction_tests::hosted();
     h.admit().await;
     let root = h.read().await["lineage_id"].clone();
+    let seed =
+        h.f.runner
+            .store
+            .snapshot(&h.session_ref(), |tx| {
+                tx.export_window_fold_seed(root.as_str().unwrap(), 0)
+            })
+            .unwrap();
     cut(&h, 1, 0).await;
     let mut later = row("later-user");
     later["info"]["model"] = json!({"providerID":"p","modelID":"m"});
@@ -137,6 +144,15 @@ async fn revert_below_cut_starts_at_newest_cut_at_or_below() {
     assert_eq!(setup["params"]["descends_from"]["lineage_id"], root);
     assert_eq!(setup["params"]["descends_from"]["through_ordinal"], 0);
     assert_eq!(h.read().await["messages"][0]["ordinal"], 1);
+    let current = h.f.runner.session(&h.session_ref()).unwrap().unwrap();
+    assert_eq!(
+        h.f.runner
+            .store
+            .snapshot(&h.session_ref(), |tx| tx
+                .export_window_fold_seed(&current.lineage, 0))
+            .unwrap(),
+        seed
+    );
 }
 
 #[tokio::test]
@@ -179,14 +195,21 @@ async fn unrevert_without_cleanup_keeps_lineage_and_setup() {
     let h = compaction_tests::hosted();
     h.admit().await;
     let before = h.read().await;
-    let rows = h.f.host.session(|session| {
-        session
-            .rows
-            .iter()
-            .map(|raw| serde_json::from_str(raw).unwrap())
-            .collect()
-    });
-    resync(&h.f, rows).await;
+    for revert in [json!({"messageID":"not-cleaned"}), Value::Null] {
+        h.f.runner
+            .events(
+                &h.session_ref(),
+                crate::bridge::shim_v4::EventBatch {
+                    batch: vec![
+                        json!({"type":"session.updated","properties":{"info":{"revert":revert}}}),
+                    ],
+                    gap: false,
+                },
+            )
+            .await
+            .unwrap();
+        h.f.observe(&h.session_ref()).await;
+    }
     assert_eq!(h.read().await["lineage_id"], before["lineage_id"]);
     assert_eq!(
         h.mc.calls
@@ -235,66 +258,166 @@ async fn revert_reuses_removed_ordinal_only_on_a_new_lineage() {
 #[tokio::test]
 async fn revert_read_stays_window_sized() {
     const W: usize = 32;
-    for n in [1_000, 20_000] {
-        let f = fixture();
-        f.call(&owner(), "session.send", send("hello", "first"))
-            .await
-            .unwrap();
-        let key = owner().session_ref().unwrap();
-        f.observe(&key).await;
-        let session = f.runner.session(&key).unwrap().unwrap();
-        let raws: Vec<_> = (1..n)
-            .map(|index| row(&format!("seed-{index}")).to_string())
-            .collect();
-        f.runner
-            .store
-            .write(&key, |tx| {
-                let inputs: Vec<_> = raws
-                    .iter()
-                    .map(|raw| store::window::WindowInput {
-                        entry: store::transcript::NewEntry {
-                            raw,
-                            written_at: 1,
-                            run_id: None,
-                            delivered_as: None,
-                            tag_rendered: false,
-                        },
-                        tags: &[],
-                    })
-                    .collect();
-                tx.ingest_window(
-                    &session,
-                    &inputs,
-                    Some(&store::window::WindowCut {
-                        first_ordinal: (n - W) as u64,
-                        mid: "native-cut".into(),
-                        summary_mid: "native-summary".into(),
-                        first_mid: format!("seed-{}", n - W),
-                        digest: "a".repeat(64),
-                        head: None,
-                    }),
-                )?;
-                Ok(())
-            })
-            .unwrap();
-        let marker = json!({"info":{"id":"native-cut","role":"user"},"parts":[{"type":"compaction","tail_start_id":format!("seed-{}",n-W)}]});
-        let summary = json!({"info":{"id":"native-summary","role":"assistant","summary":true,"parentID":"native-cut","time":{"completed":1}},"parts":[{"type":"text","text":"head"}]});
-        let values: Vec<_> = [marker, summary]
-            .into_iter()
-            .chain((n - W..n - 1).map(|index| row(&format!("seed-{index}"))))
-            .collect();
-        let host_reads = f.host.history_reads.load(Ordering::SeqCst);
-        store::entries::take_visits();
-        resync(&f, values).await;
-        let head = f.runner.head(&owner(), &json!({})).await.unwrap();
-        let cost = store::entries::take_visits();
-        assert_eq!(head["first_ordinal"], n - W);
-        assert_eq!(f.host.history_reads.load(Ordering::SeqCst), host_reads);
-        assert!(cost.body_rows <= W + 8, "N={n}, W={W}: {cost:?}");
-        eprintln!(
-            "REVERT_COST N={n} W={W} rows_read={} host_list_reads=0",
-            cost.body_rows
-        );
+    for rendered in [false, true] {
+        for n in [20_000, 1_000] {
+            let h = compaction_tests::hosted();
+            let f = &h.f;
+            if rendered {
+                h.admit().await;
+                h.read().await;
+            } else {
+                f.call(&owner(), "session.send", send("hello", "first"))
+                    .await
+                    .unwrap();
+            }
+            let key = owner().session_ref().unwrap();
+            f.observe(&key).await;
+            let session = f.runner.session(&key).unwrap().unwrap();
+            let start = f
+                .runner
+                .store
+                .snapshot(&key, |tx| {
+                    Ok(tx.entry_catalog(&session.lineage)?.entry_count as usize)
+                })
+                .unwrap();
+            let first = n - 1 - W;
+            let values: Vec<_> = (start..n - 1)
+                .map(|index| row(&format!("seed-{index}")))
+                .collect();
+            let raws: Vec<_> = values.iter().map(Value::to_string).collect();
+            f.host
+                .sessions
+                .lock()
+                .unwrap()
+                .get_mut(&session.host.as_ref().unwrap().id.0)
+                .unwrap()
+                .rows
+                .extend(raws.clone());
+            f.runner
+                .store
+                .write(&key, |tx| {
+                    let inputs: Vec<_> = raws
+                        .iter()
+                        .map(|raw| store::window::WindowInput {
+                            entry: store::transcript::NewEntry {
+                                raw,
+                                written_at: 1,
+                                run_id: None,
+                                delivered_as: None,
+                                tag_rendered: rendered,
+                            },
+                            tags: &[],
+                        })
+                        .collect();
+                    tx.ingest_window(
+                        &session,
+                        &inputs,
+                        Some(&store::window::WindowCut {
+                            fold_seed: None,
+                            first_ordinal: first as u64,
+                            mid: "native-cut".into(),
+                            summary_mid: "native-summary".into(),
+                            first_mid: format!("seed-{first}"),
+                            digest: "a".repeat(64),
+                            head: None,
+                        }),
+                    )?;
+                    let mut cut = tx.window_cut(&session.lineage)?.unwrap();
+                    cut.fold_seed =
+                        tx.export_window_fold_seed(&session.lineage, (first - 1) as u64)?;
+                    tx.set_window_cut(&session.lineage, Some(&cut))
+                })
+                .unwrap();
+            let marker = json!({"info":{"id":"native-cut","role":"user"},"parts":[{"type":"compaction","tail_start_id":format!("seed-{first}")} ]});
+            let summary = json!({"info":{"id":"native-summary","role":"assistant","summary":true,"parentID":"native-cut","time":{"completed":1}},"parts":[{"type":"text","text":"head"}]});
+            let removed = row("removed-after-cut").to_string();
+            f.host
+                .sessions
+                .lock()
+                .unwrap()
+                .get_mut(&session.host.as_ref().unwrap().id.0)
+                .unwrap()
+                .rows
+                .extend([marker.to_string(), summary.to_string(), removed.clone()]);
+            f.runner
+                .store
+                .write(&key, |tx| {
+                    tx.ingest_window(
+                        &session,
+                        &[store::window::WindowInput {
+                            entry: store::transcript::NewEntry {
+                                raw: &removed,
+                                written_at: 1,
+                                run_id: None,
+                                delivered_as: None,
+                                tag_rendered: rendered,
+                            },
+                            tags: &[],
+                        }],
+                        None,
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            if rendered {
+                h.compaction()
+                    .restart_numbering(&key, (first + 1) as u64)
+                    .unwrap();
+            }
+            f.runner.observe(&key).await;
+            f.host
+                .sessions
+                .lock()
+                .unwrap()
+                .get_mut(&session.host.as_ref().unwrap().id.0)
+                .unwrap()
+                .rows
+                .pop();
+            let surviving: Vec<_> = (first..n - 1)
+                .map(|index| row(&format!("seed-{index}")))
+                .collect();
+            let array: Vec<_> = [marker, summary]
+                .into_iter()
+                .chain(surviving.iter().cloned())
+                .collect();
+            let host_reads = f.host.history_reads.load(Ordering::SeqCst);
+            store::entries::take_visits();
+            f.runner
+                .batch(
+                    &key,
+                    Batch {
+                        lineage: session.lineage.clone(),
+                        base: None,
+                        messages: vec![],
+                        steps: vec![],
+                        refusal: None,
+                        resync: Some(json!({"reason":"removed","messages":array})),
+                    },
+                )
+                .await
+                .unwrap();
+            f.observed_windows
+                .lock()
+                .unwrap()
+                .insert(key.clone(), surviving);
+            assert!(matches!(
+                h.step().await,
+                crate::compaction::service::StepOutcome::Send(_)
+            ));
+            let head = f.runner.head(&owner(), &json!({})).await.unwrap();
+            let cost = store::entries::take_visits();
+            assert_eq!(head["first_ordinal"], first);
+            assert_eq!(
+                f.host.history_reads.load(Ordering::SeqCst),
+                host_reads,
+                "revert requested host history for N={n}"
+            );
+            assert!(
+                cost.body_rows <= W + 8,
+                "N={n}, W={W}, tags={rendered}: {cost:?}"
+            );
+            eprintln!("REVERT_COST N={n} W={W} tags={rendered} rows_read={} rebuild_rows={} host_list_reads=0",cost.body_rows,cost.rebuild_rows);
+        }
     }
 }
 
@@ -303,6 +426,11 @@ async fn cut_activates_only_after_a_verified_marker() {
     let h = compaction_tests::hosted();
     h.admit().await;
     let before = h.read().await;
+    let highest = h
+        .compaction()
+        .current_numbering(&h.session_ref(), before["lineage_id"].as_str().unwrap())
+        .unwrap()
+        .highest();
     let before_head = h.f.runner.head(&owner(), &json!({})).await.unwrap();
     let view = h.summary_view(1, 0, true).await;
     h.deliver(&view).await;
@@ -325,6 +453,12 @@ async fn cut_activates_only_after_a_verified_marker() {
     let activated = h.f.runner.cut(&h.session_ref()).await.unwrap();
     assert_ne!(activated["lineage"], before["lineage_id"]);
     assert_eq!(activated["first_ordinal"], 1);
+    let current: Value =
+        serde_json::from_str(&h.f.runner.read(&owner(), &json!({})).await.unwrap()).unwrap();
+    assert_eq!(
+        current["messages"][0]["tags"][0]["tag"],
+        format!("§{}§", highest + 1)
+    );
     assert_eq!(
         h.f.runner.head(&owner(), &json!({})).await.unwrap()["history_version"],
         before_head["history_version"]
@@ -337,6 +471,30 @@ async fn cut_activates_only_after_a_verified_marker() {
             .filter(|call| call["method"] == "compaction.setup")
             .count(),
         2
+    );
+}
+
+#[tokio::test]
+async fn cut_handshake_reads_no_transcript_bodies() {
+    let h = compaction_tests::hosted();
+    h.admit().await;
+    h.read().await;
+    let view = h.summary_view(1, 0, true).await;
+    h.deliver(&view).await;
+    h.f.runner.prepare_window(&h.session_ref()).await.unwrap();
+    store::entries::take_visits();
+    assert!(h
+        .f
+        .runner
+        .cut(&h.session_ref())
+        .await
+        .unwrap()
+        .get("lineage")
+        .is_some());
+    let cost = store::entries::take_visits();
+    assert_eq!(
+        cost.body_rows, 0,
+        "cut reread a body already available during preparation: {cost:?}"
     );
 }
 
@@ -391,6 +549,134 @@ async fn resync_batches_publish_only_the_complete_window() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn revert_retires_live_sources_and_subscription_cursors_at_its_boundary() {
+    let f = fixture();
+    f.call(&owner(), "session.send", send("hello", "first"))
+        .await
+        .unwrap();
+    let key = owner().session_ref().unwrap();
+    let mut old_stream = f.runner.subscribe(&owner(), &json!({})).await.unwrap();
+    let old_events = vec![
+        json!({"type":"message.updated","properties":{"info":{"id":"removed-live","role":"assistant","time":{"created":2}}}}),
+        json!({"type":"message.part.updated","properties":{"part":{"messageID":"removed-live","id":"tool","type":"tool","tool":"read","callID":"gone","state":{"status":"running","input":{"private":"old arguments"}}}}}),
+    ];
+    f.runner
+        .events(
+            &key,
+            crate::bridge::shim_v4::EventBatch {
+                batch: old_events.clone(),
+                gap: false,
+            },
+        )
+        .await
+        .unwrap();
+    f.runner
+        .store
+        .write(&key, |tx| {
+            tx.note_pending_native(
+                "removed-live",
+                &json!({"parts":[{"type":"tool","state":{"status":"pending"}}]}),
+            )
+        })
+        .unwrap();
+    let frames = f.runner.poll(&mut old_stream).unwrap();
+    let old_cursor = frames
+        .iter()
+        .find(|frame| frame["event"]["type"] == "tool_started")
+        .unwrap()["cursor"]
+        .clone();
+    f.runner
+        .store
+        .snapshot(&key, |tx| {
+            assert!(tx.live_tool("removed-live", "gone")?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    resync(&f, vec![]).await;
+    f.runner
+        .store
+        .snapshot(&key, |tx| {
+            assert!(tx.live_tool("removed-live", "gone")?.is_none());
+            assert!(!tx.pending_call_mids()?.contains(&"removed-live".into()));
+            assert!(tx.source_retired("removed-live")?);
+            Ok(())
+        })
+        .unwrap();
+    let mut late = old_events;
+    late.push(json!({"type":"message.part.updated","properties":{"part":{"messageID":"removed-live","id":"text","type":"text","text":"retired source text"}}}));
+    f.runner
+        .events(
+            &key,
+            crate::bridge::shim_v4::EventBatch {
+                batch: late,
+                gap: false,
+            },
+        )
+        .await
+        .unwrap();
+    let mut fresh = f
+        .runner
+        .subscribe(&owner(), &json!({"from":"start"}))
+        .await
+        .unwrap();
+    let frames = f.runner.poll(&mut fresh).unwrap();
+    assert_eq!(frames[0]["runner_event"], "lineage_changed");
+    assert!(frames
+        .iter()
+        .all(|frame| frame["event"]["type"] != "tool_started"
+            && frame["event"]["mid"] != "removed-live"));
+    let error = f
+        .runner
+        .subscribe(&owner(), &json!({"from":old_cursor}))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "invalid_params");
+    assert_eq!(error.detail.unwrap()["field"], "from");
+    let stored = f.runner.store.events_after(&key, None, 1000).unwrap();
+    assert!(stored
+        .iter()
+        .any(|(_, frame)| frame["event"]["tool_call_id"] == "gone"));
+    assert!(stored
+        .iter()
+        .all(|(_, frame)| frame["event"].get("arguments").is_none()));
+}
+
+#[tokio::test]
+async fn cut_retires_sources_below_its_first_ordinal() {
+    let h = compaction_tests::hosted();
+    let run = h.admit().await;
+    let before = h.read().await;
+    let mid = before["messages"][1]["mid"].as_str().unwrap();
+    let call = cortexkit_role_llm_runner::tool_calls::RunToolCall::new(
+        "stale",
+        "read",
+        json!({"old":true}),
+        "indeterminate",
+        1,
+    )
+    .with_position(0);
+    h.f.runner
+        .store
+        .write(&h.session_ref(), |tx| {
+            tx.put_live_call(run["run_id"].as_str().unwrap(), mid, &call)?;
+            tx.note_pending_native(
+                mid,
+                &json!({"parts":[{"type":"tool","state":{"status":"pending"}}]}),
+            )
+        })
+        .unwrap();
+    cut(&h, 1, 1).await;
+    h.f.runner
+        .store
+        .snapshot(&h.session_ref(), |tx| {
+            assert!(tx.live_tool(mid, "stale")?.is_none());
+            assert!(!tx.pending_call_mids()?.contains(&mid.to_owned()));
+            Ok(())
+        })
+        .unwrap();
 }
 
 #[tokio::test]

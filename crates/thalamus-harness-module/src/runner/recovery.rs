@@ -341,6 +341,12 @@ impl Runner {
         let mut snapshot = self.store.snapshot(session_ref, |tx| {
             let page = tx.full_entry_snapshot(&session.lineage)?;
             Ok(super::store::transcript::FullSnapshot {
+                seed: tx
+                    .window_first(&session.lineage)?
+                    .checked_sub(1)
+                    .map(|ordinal| tx.export_window_fold_seed(&session.lineage, ordinal))
+                    .transpose()?
+                    .flatten(),
                 history: page.entries.iter().map(|e| e.raw.clone()).collect(),
                 written_at: page.entries.iter().map(|e| e.written_at).collect(),
                 entries: page.entries,

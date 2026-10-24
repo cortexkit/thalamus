@@ -44,6 +44,8 @@ mod upgrade;
 mod usage_and_tool_calls;
 #[path = "tests_user_commands.rs"]
 mod user_commands;
+#[path = "tests_view_tag_vectors.rs"]
+mod view_tag_vectors;
 #[path = "tests_window_events.rs"]
 mod window_events;
 

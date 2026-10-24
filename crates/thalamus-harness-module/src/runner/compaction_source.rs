@@ -42,6 +42,14 @@ pub(super) struct StoredLineage<'r> {
     shapes: Mutex<BTreeMap<String, Shapes>>,
     /// Whether each entry read so far was written by a tag-rendering run, by ordinal.
     writers: Mutex<BTreeMap<u64, bool>>,
+    input: Option<Arc<WindowInput>>,
+}
+
+pub(super) struct WindowInput {
+    pub lineage: String,
+    pub first: u64,
+    pub end: u64,
+    pub entries: BTreeMap<u64, (Value, bool)>,
 }
 
 fn source_error(error: impl std::fmt::Display) -> EngineError {
@@ -49,6 +57,12 @@ fn source_error(error: impl std::fmt::Display) -> EngineError {
 }
 
 impl<'r> StoredLineage<'r> {
+    pub(super) fn with_input(mut self, input: Option<Arc<WindowInput>>) -> Self {
+        self.input = input.filter(|input| {
+            input.lineage == self.lineage && input.first == self.first && input.end == self.count
+        });
+        self
+    }
     pub(super) fn open(
         store: &'r super::store::Store,
         session_ref: &str,
@@ -84,6 +98,7 @@ impl<'r> StoredLineage<'r> {
             bodies: Mutex::new(BTreeMap::new()),
             shapes: Mutex::new(BTreeMap::new()),
             writers: Mutex::new(BTreeMap::new()),
+            input: None,
         })
     }
 
@@ -141,6 +156,15 @@ impl<'r> StoredLineage<'r> {
         if ordinal < self.first || ordinal >= self.count {
             return Ok(None);
         }
+        if let Some(input) = &self.input {
+            if let Some((message, writer)) = input.entries.get(&ordinal) {
+                self.writers
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(ordinal, *writer);
+                return Ok(Some(message.clone()));
+            }
+        }
         if let Some(message) = self
             .bodies
             .lock()
@@ -167,6 +191,17 @@ impl<'r> StoredLineage<'r> {
         let from = from.max(self.first);
         if from >= self.count {
             return Ok(Vec::new());
+        }
+        if let Some(input) = &self.input {
+            let mut writers = self.writers.lock().unwrap_or_else(|p| p.into_inner());
+            return Ok(input
+                .entries
+                .range(from..self.count)
+                .map(|(ordinal, (message, writer))| {
+                    writers.insert(*ordinal, *writer);
+                    (*ordinal, message.clone())
+                })
+                .collect());
         }
         {
             let bodies = self.bodies.lock().unwrap_or_else(|p| p.into_inner());
@@ -318,6 +353,16 @@ impl Source for StoredLineage<'_> {
         ))
     }
     fn rebuild_snapshot(&self) -> Result<Cow<'_, [Transcript]>, EngineError> {
+        if self.input.is_some() {
+            let entries = self.bodies_from(self.first).map_err(source_error)?;
+            super::store::entries::rebuild_from_input(entries.len());
+            return Ok(Cow::Owned(
+                entries
+                    .iter()
+                    .map(|(ordinal, message)| self.transcript(*ordinal, message))
+                    .collect(),
+            ));
+        }
         let entries = self
             .store
             .snapshot(&self.session_ref, |tx| {

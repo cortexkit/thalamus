@@ -31,6 +31,7 @@ export function compile(version, edits) {
   const removedMessages = new Set();
   const ranges = [];
   const inserts = [];
+  const authoredInfo = new WeakSet();
   for (const edit of edits) {
     if (!edit || typeof edit !== "object") throw invalid();
     if (edit.op === "remove_message") {
@@ -39,6 +40,7 @@ export function compile(version, edits) {
       if (edit.position !== "before" && edit.position !== "after") throw invalid();
       if (!Array.isArray(edit.messages) || !edit.messages.every((m) => m && typeof m === "object" && m.info && Array.isArray(m.parts))) throw invalid();
       inserts.push({ anchor: id(edit.anchor_mid), position: edit.position, messages: structuredClone(edit.messages) });
+      for (const message of inserts.at(-1).messages) if (message.info && typeof message.info === "object") authoredInfo.add(message.info);
     } else if (edit.op === "drop" || edit.op === "replace") {
       const ordinal = edit.from !== undefined || edit.to !== undefined;
       const from = ordinal ? edit.from : id(edit.from_mid);
@@ -48,6 +50,7 @@ export function compile(version, edits) {
       if (edit.op === "replace") {
         if (!Array.isArray(edit.messages) || !edit.messages.every((m) => m && typeof m === "object" && m.info && Array.isArray(m.parts))) throw invalid();
         range.messages = structuredClone(edit.messages);
+        for (const message of range.messages) if (message.info && typeof message.info === "object") authoredInfo.add(message.info);
       }
       ranges.push(range);
     } else if (TEXT_OPS.has(edit.op) || edit.op === "remove_part" || edit.op === "replace_part") {
@@ -74,7 +77,7 @@ export function compile(version, edits) {
     if (!byAnchor.has(insert.anchor)) byAnchor.set(insert.anchor, []);
     byAnchor.get(insert.anchor).push(insert);
   }
-  return Object.freeze({ version, parts, ranges, inserts, byAnchor, removedMessages, size: edits.length });
+  return Object.freeze({ version, parts, ranges, inserts, byAnchor, removedMessages, authoredInfo, size: edits.length });
 }
 
 function edited(text, change) {

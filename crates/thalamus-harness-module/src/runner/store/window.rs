@@ -35,6 +35,8 @@ pub(crate) struct WindowCut {
     pub digest: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<CutHead>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fold_seed: Option<Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,6 +113,13 @@ impl Tx<'_> {
         )
     }
 
+    pub(crate) fn window_writers(
+        &self,
+        lineage: &str,
+    ) -> rusqlite::Result<Vec<(u64, String, bool)>> {
+        self.tx.prepare("SELECT ordinal,mid,tag_rendered FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 ORDER BY ordinal")?.query_map(params![self.session_ref,lineage],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?)))?.collect()
+    }
+
     pub(crate) fn ordinal_at_index(
         &self,
         lineage: &str,
@@ -184,6 +193,11 @@ impl Tx<'_> {
             .transpose()
             .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
         self.tx.execute("UPDATE harness_runner_window SET cut=?3, first_ordinal=COALESCE(?4, first_ordinal) WHERE session_ref=?1 AND lineage=?2", params![self.session_ref,lineage,encoded,cut.map(|cut| cut.first_ordinal)])?;
+        if let Some(cut) = cut {
+            if self.window_len(lineage)? == 0 {
+                self.tx.execute("UPDATE harness_runner_lineage SET entry_count=?3,projection_through=?3,last_mid=NULL,last_assistant_ordinal=NULL,latest_attributed_run=NULL,host_count=0 WHERE session_ref=?1 AND lineage=?2",params![self.session_ref,lineage,cut.first_ordinal])?;
+            }
+        }
         Ok(())
     }
 
@@ -325,6 +339,24 @@ impl Tx<'_> {
             "DELETE FROM harness_runner_resync WHERE session_ref=?1",
             [self.session_ref],
         )?;
+        Ok(())
+    }
+
+    pub(crate) fn cut_numbering_anchor(&self, checkpoint: u64) -> rusqlite::Result<()> {
+        let checkpoint = i64::try_from(checkpoint).map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let prior: i64 = self
+            .tx
+            .query_row(
+                "SELECT checkpoint FROM runner_tag_anchor WHERE session_id=?1",
+                [self.session_ref],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        if checkpoint < prior {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        self.tx.execute("INSERT INTO runner_tag_anchor(session_id,checkpoint,cut_mid) VALUES (?1,?2,NULL) ON CONFLICT(session_id) DO UPDATE SET checkpoint=excluded.checkpoint,cut_mid=NULL",params![self.session_ref,checkpoint])?;
         Ok(())
     }
 
@@ -538,6 +570,7 @@ mod tests {
 
     fn cut(first_ordinal: u64) -> WindowCut {
         WindowCut {
+            fold_seed: None,
             head: None,
             first_ordinal,
             mid: "marker".into(),

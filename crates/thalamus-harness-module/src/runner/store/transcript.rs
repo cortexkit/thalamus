@@ -37,6 +37,7 @@ fn own_delivery(value: &Value) -> Option<String> {
 }
 
 pub(crate) struct FullSnapshot {
+    pub seed: Option<Value>,
     pub history: Vec<String>,
     pub written_at: Vec<u64>,
     pub entries: Vec<Entry>,
@@ -100,6 +101,12 @@ impl Tx<'_> {
     pub(crate) fn temporary_full_snapshot(&self, lineage: &str) -> rusqlite::Result<FullSnapshot> {
         let page = self.full_entry_snapshot(lineage)?;
         Ok(FullSnapshot {
+            seed: self
+                .window_first(lineage)?
+                .checked_sub(1)
+                .map(|ordinal| self.export_window_fold_seed(lineage, ordinal))
+                .transpose()?
+                .flatten(),
             history: page.entries.iter().map(|e| e.raw.clone()).collect(),
             written_at: page.entries.iter().map(|e| e.written_at).collect(),
             entries: page.entries,
@@ -154,6 +161,9 @@ impl Tx<'_> {
         let replacement = snapshot.lineage != session.lineage;
         if replacement {
             self.create_lineage(&session.lineage)?;
+            if let Some(seed) = &snapshot.seed {
+                self.put_window_fold_seed(&session.lineage, seed)?;
+            }
             self.tx.execute("UPDATE harness_runner_landing_intent SET record=json_set(record,'$.lineage',?3) WHERE session_ref=?1 AND json_extract(record,'$.lineage')=?2", params![self.session_ref,snapshot.lineage,session.lineage])?;
         }
         let start = if replacement {
@@ -369,6 +379,8 @@ impl Tx<'_> {
 
     pub(crate) fn complete_transition(&self, lineage: &str) -> rusqlite::Result<()> {
         self.tx.execute("UPDATE harness_runner_transition SET completed=1 WHERE session_ref=?1 AND new_lineage=?2", params![self.session_ref,lineage])?;
+        // Control events keep only pointers and lifecycle metadata. Subscription
+        // replay fences their cursors at the current lineage boundary.
         for table in [
             "harness_runner_entry",
             "harness_runner_entry_media",
@@ -435,6 +447,12 @@ impl Tx<'_> {
                 params![self.session_ref, lineage],
             )?;
         }
+        Ok(())
+    }
+
+    pub(crate) fn cut_part_state(&self, old: &str, new: &str) -> rusqlite::Result<()> {
+        self.tx.execute("DELETE FROM runner_compaction_strip WHERE session=?1 AND NOT EXISTS(SELECT 1 FROM harness_runner_entry e WHERE e.session_ref=?1 AND e.lineage=?2 AND e.mid=runner_compaction_strip.mid)",params![self.session_ref,new])?;
+        self.tx.execute("INSERT INTO runner_compaction_part_map VALUES (?1,?2,?3,'[]') ON CONFLICT(session) DO UPDATE SET old_lineage=excluded.old_lineage,lineage=excluded.lineage,mapping=excluded.mapping",params![self.session_ref,old,new])?;
         Ok(())
     }
 

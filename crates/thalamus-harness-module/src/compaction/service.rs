@@ -241,6 +241,19 @@ pub struct MarkerRecord {
     pub written: WrittenMarker,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct CutNotice {
+    batch: String,
+    lineage: String,
+    through: u64,
+    digest: String,
+    first: u64,
+    model: String,
+    estimate: u64,
+    window: Option<u64>,
+    usage: Option<(u64, u64, u64, u64)>,
+}
+
 /// Session project attribution travels with its folder on every provider bind.
 #[derive(Clone, Copy)]
 pub struct Project<'a> {
@@ -320,6 +333,7 @@ pub struct Compaction {
     /// Each session's numbering, kept between steps so an append numbers only the
     /// new entries' parts.
     taggers: Mutex<HashMap<String, SessionTags>>,
+    cut_taggers: Mutex<HashMap<String, (String, SessionTags)>>,
     engines: Mutex<HashMap<String, Arc<Engine>>>,
     routes: Arc<dyn Routes>,
     bus: Arc<dyn publisher::Bus>,
@@ -588,6 +602,7 @@ impl Compaction {
         Ok(Arc::new(Self {
             tags: TagStore::from_shared(store.clone(), high_water.clone())?,
             taggers: Mutex::new(HashMap::new()),
+            cut_taggers: Mutex::new(HashMap::new()),
             high_water,
             store,
             engines: Mutex::new(HashMap::new()),
@@ -668,8 +683,134 @@ impl Compaction {
         (head.basis().lineage == lineage && covered).then_some(head)
     }
 
+    pub(crate) fn cut_numbering_ready(&self, session: &str, lineage: &str) -> bool {
+        self.cut_taggers
+            .lock()
+            .is_ok_and(|taggers| taggers.get(session).is_some_and(|(id, _)| id == lineage))
+    }
+
+    pub(crate) fn numbering_checkpoint(&self, lin: &Lineage<'_>) -> Result<u64, crate::Error> {
+        if let Some(numbers) = self.numbering(lin, true)? {
+            return Ok(numbers.highest());
+        }
+        let thalamus_runner_core::computed::AnchorSource::Stored { checkpoint, .. } =
+            self.tags.anchor(lin.session_ref)?;
+        Ok(checkpoint)
+    }
+
+    pub(crate) fn prepare_cut_notice(
+        &self,
+        lin: Lineage<'_>,
+        through: u64,
+        digest: &str,
+    ) -> Result<CutNotice, crate::Error> {
+        let facts = lin.source.facts(lin.count())?;
+        let state = self.state(lin.session_ref)?;
+        let (_, model) = lin.step_model(&facts)?;
+        Ok(CutNotice {
+            batch: uuid::Uuid::new_v4().to_string(),
+            lineage: lin.lineage.into(),
+            through,
+            digest: digest.into(),
+            first: lin.source.first_ordinal(),
+            model,
+            estimate: state.request_size(facts.chars.div_ceil(4)),
+            window: state.window,
+            usage: facts.usage,
+        })
+    }
+
+    pub(crate) fn record_cut_notice(
+        &self,
+        session: &str,
+        prepared: &CutNotice,
+    ) -> Result<u64, crate::Error> {
+        let engine = self.engine(session)?;
+        let notice = engine
+            .record_window_notice_digest(
+                &prepared.batch,
+                NoticeInput {
+                    lineage: &prepared.lineage,
+                    descent: None,
+                    through_ordinal: prepared.through,
+                    message: &Value::Null,
+                    est_tokens: prepared.estimate,
+                    model: &prepared.model,
+                    window: prepared.window,
+                    last_usage: prepared
+                        .usage
+                        .map(|(a, b, c, d)| LastUsage::new(a, b, c, d)),
+                },
+                prepared.first,
+                &prepared.digest,
+            )
+            .map_err(store_error)?;
+        Ok(notice.seq)
+    }
+
+    pub(crate) fn prepare_cut_numbering(
+        &self,
+        lin: Lineage<'_>,
+        checkpoint: u64,
+    ) -> Result<(), crate::Error> {
+        let basis = Basis::new(
+            lin.session_ref,
+            lin.lineage,
+            thalamus_runner_core::computed::AnchorSource::Stored {
+                checkpoint,
+                cut: None,
+            },
+        );
+        let mut tags = SessionTags {
+            basis: Some(basis.clone()),
+            entries: lin.count(),
+            covered: lin.count(),
+            ..Default::default()
+        };
+        if lin.render_tags {
+            for (ordinal, message) in lin.source.messages(0)? {
+                tags.stream
+                    .push(&message, lin.source.tag_rendered(ordinal)?);
+            }
+        }
+        tags.tagger.observe(basis, &tags.stream.parts, true)?;
+        if let Some(head) = tags.tagger.head() {
+            self.tags.expose(lin.session_ref, head.highest())?;
+        }
+        self.cut_taggers
+            .lock()
+            .map_err(|_| "cut taggers poisoned")?
+            .insert(lin.session_ref.into(), (lin.lineage.into(), tags));
+        Ok(())
+    }
+
+    pub(crate) fn activate_cut_numbering(
+        &self,
+        session: &str,
+        lineage: &str,
+    ) -> Result<(), crate::Error> {
+        let (id, tags) = self
+            .cut_taggers
+            .lock()
+            .map_err(|_| "cut taggers poisoned")?
+            .remove(session)
+            .ok_or("cut numbering missing")?;
+        if id != lineage {
+            return Err("cut numbering changed".into());
+        }
+        self.taggers
+            .lock()
+            .map_err(|_| "taggers poisoned")?
+            .insert(session.into(), tags);
+        Ok(())
+    }
+
     /// Forget the session's in-memory numbering, after its anchor changed.
     fn forget_numbering(&self, session_ref: &str) -> Result<(), crate::Error> {
+        self.cut_taggers
+            .lock()
+            .map_err(|_| "cut taggers poisoned")?
+            .remove(session_ref);
         self.taggers
             .lock()
             .map_err(|_| "taggers poisoned")?
@@ -1309,6 +1450,8 @@ impl Compaction {
             Ok(outcome) => outcome,
             Err(error) => {
                 tracing::warn!(target: "compaction", reason = "step_failed", error = %error, "model step refused");
+                #[cfg(test)]
+                eprintln!("compaction step failed: {error}");
                 StepOutcome::Unavailable("compaction_step_failed")
             }
         }
@@ -1603,6 +1746,22 @@ impl Compaction {
         cut_id: &str,
         written: Option<WrittenMarker>,
     ) -> Result<(), crate::Error> {
+        let mut state = self.state(session_ref)?;
+        if let Some(written) = &written {
+            if let Some(prior) = state
+                .marker
+                .as_ref()
+                .filter(|prior| prior.version == version && prior.cut_id == cut_id)
+            {
+                if prior.written.compaction_mid == written.compaction_mid
+                    && prior.written.summary_mid == written.summary_mid
+                    && prior.written.through_ordinal == written.through_ordinal
+                {
+                    return Ok(());
+                }
+                return Err("marker_identity_changed".into());
+            }
+        }
         let engine = self.engine(session_ref)?;
         let outcome = if written.is_some() {
             super::contract::notice::MarkerOutcome::Applied
@@ -1612,7 +1771,6 @@ impl Compaction {
         engine
             .marker_outcome(version, cut_id, outcome)
             .map_err(store_error)?;
-        let mut state = self.state(session_ref)?;
         if let Some(written) = written {
             state.marker = Some(MarkerRecord {
                 cut_id: cut_id.to_owned(),

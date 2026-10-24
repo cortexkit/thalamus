@@ -167,6 +167,13 @@ pub(super) fn visit(f: impl FnOnce(&mut Visits)) {
     });
 }
 
+pub(crate) fn rebuild_from_input(rows: usize) {
+    #[cfg(test)]
+    visit(|visits| visits.rebuild_rows += rows);
+    #[cfg(not(test))]
+    let _ = rows;
+}
+
 /// Count one descriptor record of `bytes` stored bytes read, for the cost tests.
 pub(super) fn visit_media(bytes: usize) {
     #[cfg(test)]

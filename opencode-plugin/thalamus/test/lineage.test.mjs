@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { readFileSync } from "node:fs";
 import { createWindow } from "../shim/window.mjs";
 import { createShim } from "../shim/index.mjs";
 import { createCost } from "../shim/cost.mjs";
@@ -12,6 +13,56 @@ const answer = (id) => ({ info: { id, role: "assistant", time: { completed: 1 } 
   { id: `${id}-call`, type: "tool", callID: id, tool: "read", state: { status: "completed", input: {}, output: "result" } },
   { id: `${id}-text`, type: "text", text: "after result" },
 ] });
+
+test("module_view_tag_vectors_match", () => {
+  const vectors=JSON.parse(readFileSync(new URL("../../../crates/thalamus-harness-module/test-vectors/opencode-view-tags.json",import.meta.url),"utf8"));
+  assert.equal(vectors.authority,"thalamus-harness-module::compaction::service::Compaction::numbering");
+  assert.deepEqual(vectors.cases.map((row)=>row.name),["history_head","middle_fold","dropped_placeholder","empty_cut"]);
+  for (const row of vectors.cases) {
+    const window=createWindow({initial:{...initial,lineage:row.name,first_ordinal:row.first_ordinal,checkpoint:row.checkpoint,cut:row.cut??null}});
+    const pair=row.cut?[{info:{id:row.cut.mid,role:"user"},parts:[{type:"compaction"}]},{info:{id:row.cut.summary_mid,role:"assistant",summary:true,time:{completed:1}},parts:[]}]:[];
+    const phases=row.phases??[{raw:row.raw,expected:row.expected,highest:row.highest}];
+    window.step([...structuredClone(pair),...structuredClone(phases[0].raw)]);
+    window.acknowledge({accepted:true,assigned:phases[0].raw.map((message,index)=>({mid:message.info.id,ordinal:row.first_ordinal+index}))});
+    window.push({view:{view_version:1,edits:row.edits}});
+    for (const phase of phases) {
+      const messages=[...structuredClone(pair),...structuredClone(phase.raw)];
+      window.step(messages);
+      assert.deepEqual(messages,phase.expected,row.name);
+      assert.equal(JSON.stringify(messages.map((message)=>message.parts)),JSON.stringify(phase.expected.map((message)=>message.parts)),`${row.name}: painted bytes`);
+      window.acknowledge({accepted:true,assigned:phase.raw.map((message,index)=>({mid:message.info.id,ordinal:row.first_ordinal+index}))});
+    }
+    const phase=phases.at(-1);
+    const messages=[...structuredClone(pair),...structuredClone(phase.raw),user("probe")];
+    window.step(messages);
+    assert.equal(messages.at(-1).parts[0].text,`§${phase.highest+1}§ probe`,row.name);
+  }
+});
+
+test("history_heads_do_not_consume_numbers", () => {
+  const window=createWindow({initial});
+  window.step([user("u"),user("a")]);
+  window.acknowledge({accepted:true,assigned:[{mid:"u",ordinal:0},{mid:"a",ordinal:1}]});
+  window.push({view:{view_version:1,edits:[{op:"replace",from:0,to:0,messages:[user("memory")]}]}});
+  const messages=[user("u"),user("a"),user("next")];
+  window.step(messages);
+  assert.equal(messages[0].parts[0].text,"memory");
+  assert.equal(messages[1].parts[0].text,"§1§ u");
+  assert.equal(messages[2].parts[0].text,"§2§ a");
+  assert.equal(messages[3].parts[0].text,"§3§ next");
+});
+
+test("ordinary_folds_never_renumber_surviving_parts", () => {
+  const window=createWindow({initial});
+  window.step([user("u"),user("a"),user("b")]);
+  window.acknowledge({accepted:true,assigned:[{mid:"u",ordinal:0},{mid:"a",ordinal:1},{mid:"b",ordinal:2}]});
+  const head={...user("a"),parts:[{id:"replacement",type:"text",text:"folded"}]};
+  window.push({view:{view_version:1,edits:[{op:"replace",from:1,to:2,messages:[head]}]}});
+  const messages=[user("u"),user("a"),user("b"),user("next")];
+  window.step(messages);
+  assert.deepEqual(messages.map((message)=>message.parts[0].text),["§1§ u","folded","§3§ b","§4§ next"]);
+  assert.equal(window.lineage,"root");
+});
 
 test("a_landing_never_renumbers_shown_parts", () => {
   const window = createWindow({ initial });
@@ -62,6 +113,18 @@ test("a_cut_of_the_whole_window_numbers_the_next_user_after_the_checkpoint", () 
   assert.equal(input.at(-1).parts[0].text,"§4§ next");
   assert.equal(input[0].info.id,"head");
   assert.equal(input[0].parts[0].text,"head");
+});
+
+test("an_empty_cut_window_does_not_number_its_history_head", () => {
+  const cut={mid:"marker",summary_mid:"summary",first_mid:"",digest:"a".repeat(64)};
+  const pair=[{info:{id:"marker",role:"user"},parts:[{type:"compaction"}]},{info:{id:"summary",role:"assistant",summary:true,time:{completed:1}},parts:[]}];
+  const window=createWindow({initial:{...initial,lineage:"empty-cut",first_ordinal:2,checkpoint:3,cut,view:{view_version:1,edits:[{op:"replace",from:2,to:2,messages:[user("head")]}]}}});
+  const empty=structuredClone(pair);
+  window.step(empty);
+  assert.equal(empty[0].parts[0].text,"head");
+  const next=[...structuredClone(pair),user("next")];
+  window.step(next);
+  assert.equal(next.at(-1).parts[0].text,"§4§ next");
 });
 
 test("a_revert_after_the_cut_reapplies_the_cached_folds", () => {

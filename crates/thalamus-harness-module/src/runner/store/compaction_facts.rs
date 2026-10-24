@@ -56,6 +56,27 @@ fn fold(
 }
 
 impl Tx<'_> {
+    pub(crate) fn export_window_fold_seed(
+        &self,
+        lineage: &str,
+        ordinal: u64,
+    ) -> rusqlite::Result<Option<serde_json::Value>> {
+        let raw: Option<String> = self.tx.query_row("SELECT json_object('ordinal',ordinal,'mid',mid,'parts','[]','chars_through',chars_through,'model_user',model_user,'marker_user',marker_user,'path_entry',path_entry,'reading',reading,'overflow',overflow,'turn_user',turn_user,'facts',facts) FROM harness_runner_entry_fact WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3",params![self.session_ref,lineage,ordinal],|row|row.get(0)).optional()?;
+        raw.map(|raw| {
+            serde_json::from_str(&raw)
+                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
+        })
+        .transpose()
+    }
+
+    pub(crate) fn put_window_fold_seed(
+        &self,
+        lineage: &str,
+        seed: &serde_json::Value,
+    ) -> rusqlite::Result<()> {
+        self.tx.execute("INSERT INTO harness_runner_entry_fact(session_ref,lineage,ordinal,mid,parts,chars_through,model_user,marker_user,path_entry,reading,overflow,turn_user,facts) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",params![self.session_ref,lineage,seed["ordinal"].as_u64(),seed["mid"].as_str(),seed["parts"].as_str(),seed["chars_through"].as_u64(),seed["model_user"].as_u64(),seed["marker_user"].as_u64(),seed["path_entry"].as_u64(),seed["reading"].as_u64(),seed["overflow"].as_u64(),seed["turn_user"].as_u64(),seed["facts"].as_str()])?;
+        Ok(())
+    }
     fn fact_row(
         &self,
         lineage: &str,

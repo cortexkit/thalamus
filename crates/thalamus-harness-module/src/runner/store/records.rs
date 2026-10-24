@@ -233,6 +233,40 @@ impl Tx<'_> {
         Ok(())
     }
 
+    pub(crate) fn live_source_mids(&self) -> rusqlite::Result<Vec<String>> {
+        let mut mids: std::collections::BTreeSet<String> = self.tx.prepare("SELECT native_mid FROM harness_runner_live_call WHERE session_ref=?1 UNION SELECT mid FROM harness_runner_native_pending WHERE session_ref=?1")?.query_map([self.session_ref], |row|row.get(0))?.collect::<rusqlite::Result<_>>()?;
+        if let Some(controls) = self.transport()?.1["live_controls"].as_object() {
+            mids.extend(controls.keys().cloned());
+        }
+        Ok(mids.into_iter().collect())
+    }
+
+    pub(crate) fn source_retired(&self, mid: &str) -> rusqlite::Result<bool> {
+        self.tx.query_row("SELECT EXISTS(SELECT 1 FROM harness_runner_retired_source WHERE session_ref=?1 AND mid=?2)",params![self.session_ref,mid],|row|row.get(0))
+    }
+
+    pub(crate) fn retire_sources(&self, mids: &[String]) -> rusqlite::Result<()> {
+        if mids.is_empty() {
+            return Ok(());
+        }
+        let (_, mut state) = self.transport()?;
+        for mid in mids {
+            self.clear_live_message(mid)?;
+            self.forget_pending_native(mid)?;
+            // Native IDs are never reused. Keep only an ID fence so a delayed
+            // plugin update cannot recreate a source that cleanup removed.
+            self.tx.execute(
+                "INSERT OR IGNORE INTO harness_runner_retired_source VALUES (?1,?2)",
+                params![self.session_ref, mid],
+            )?;
+            if let Some(controls) = state["live_controls"].as_object_mut() {
+                controls.remove(mid);
+            }
+        }
+        self.put_transport(&state)?;
+        Ok(())
+    }
+
     pub(crate) fn live_tool_ids(&self, run: &str) -> rusqlite::Result<Vec<(String, String)>> {
         self.tx.prepare("SELECT native_mid,tool_call_id FROM harness_runner_live_call WHERE session_ref=?1 AND run_id=?2 ORDER BY native_mid,position")?.query_map(params![self.session_ref,run], |row| Ok((row.get(0)?,row.get(1)?)))?.collect()
     }

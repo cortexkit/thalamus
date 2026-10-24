@@ -35,6 +35,10 @@ pub(super) struct PreparedCut {
     pair: [Value; 2],
     view: Value,
     ready: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    empty_notice: Option<crate::compaction::service::CutNotice>,
+    #[serde(default)]
+    acked: Value,
 }
 
 impl Runner {
@@ -84,7 +88,12 @@ impl Runner {
         {
             let mut pending = prior.expect("matching prepared cut");
             if pending.ready
-                || pending.session.setup_lineage.as_deref() == Some(&pending.session.lineage)
+                && compaction.cut_numbering_ready(session_ref, &pending.session.lineage)
+            {
+                return Ok(());
+            }
+            if pending.session.setup_failure.is_some()
+                && pending.session.setup_lineage.as_deref() == Some(&pending.session.lineage)
             {
                 return Ok(());
             }
@@ -116,14 +125,23 @@ impl Runner {
                 ))
             })
             .map_err(|_| UNREADABLE)?;
+        if first != through + 1 {
+            return Ok(());
+        }
         let checkpoint = compaction
-            .numbering(
-                &super::compaction::lineage_of(session_ref, session, source.as_ref()),
-                true,
-            )
-            .map_err(|_| UNREADABLE)?
-            .map_or(0, |numbers| numbers.highest());
+            .numbering_checkpoint(&super::compaction::lineage_of(
+                session_ref,
+                session,
+                source.as_ref(),
+            ))
+            .map_err(|_| UNREADABLE)?;
         let cut = WindowCut {
+            fold_seed: self
+                .store
+                .snapshot(session_ref, |tx| {
+                    tx.export_window_fold_seed(&session.lineage, through)
+                })
+                .map_err(|_| UNREADABLE)?,
             first_ordinal: first,
             first_mid,
             mid: marker["info"]["id"]
@@ -193,6 +211,8 @@ impl Runner {
             pair: [marker, summary],
             view: json!({"view_version":super::tool_result::version(&edits),"edits":edits}),
             ready: false,
+            empty_notice: None,
+            acked: Value::Null,
         };
         self.store
             .write(session_ref, |tx| tx.put_prepared_cut(&pending))
@@ -211,12 +231,122 @@ impl Runner {
             .await
             .is_ok();
         let _guard = self.lock(session_ref).await;
-        if self
-            .session(session_ref)
-            .map_err(|_| UNREADABLE)?
-            .is_none_or(|current| current.lineage != pending.parent)
-        {
+        let Some(current) = self.session(session_ref).map_err(|_| UNREADABLE)? else {
             return Ok(());
+        };
+        if current.lineage != pending.parent {
+            return Ok(());
+        }
+        if pending.ready {
+            let compaction = self.compaction().ok_or("compaction_missing")?;
+            let old_source = self
+                .compaction_source(session_ref, &current)
+                .map_err(|_| UNREADABLE)?;
+            let through = pending
+                .cut
+                .head
+                .as_ref()
+                .ok_or("cut_head_missing")?
+                .through_ordinal;
+            let tail = old_source.host_after(through).map_err(|_| UNREADABLE)?;
+            let representable = self
+                .store
+                .snapshot(session_ref, |tx| {
+                    let end = tx.entry_catalog(&current.lineage)?.entry_count;
+                    Ok(
+                        match tail
+                            .as_ref()
+                            .map(|mid| tx.message_assignment(mid))
+                            .transpose()?
+                            .flatten()
+                        {
+                            Some(first) => first.ordinal == through + 1,
+                            None => end == through + 1,
+                        },
+                    )
+                })
+                .map_err(|_| UNREADABLE)?;
+            if !representable {
+                pending.ready = false;
+            } else {
+                let checkpoint = compaction
+                    .numbering_checkpoint(&super::compaction::lineage_of(
+                        session_ref,
+                        &current,
+                        old_source.as_ref(),
+                    ))
+                    .map_err(|_| UNREADABLE)?;
+                pending
+                    .cut
+                    .head
+                    .as_mut()
+                    .ok_or("cut_head_missing")?
+                    .checkpoint = checkpoint;
+                pending.cut.first_mid = tail.clone().unwrap_or_default();
+                if let Some(tail) = tail {
+                    pending.pair[0]["parts"][0]["tail_start_id"] = json!(tail);
+                } else if let Some(part) = pending.pair[0]["parts"][0].as_object_mut() {
+                    part.remove("tail_start_id");
+                }
+                pending.cut.digest = store::transcript::digest(&pending.pair[0]);
+                self.store
+                    .write(session_ref, |tx| {
+                        tx.copy_lineage_tail(&current.lineage, &pending.session.lineage)?;
+                        tx.set_window_cut(&pending.session.lineage, Some(&pending.cut))
+                    })
+                    .map_err(|_| UNREADABLE)?;
+                let source = self
+                    .compaction_source(session_ref, &pending.session)
+                    .map_err(|_| UNREADABLE)?;
+                compaction
+                    .prepare_cut_numbering(
+                        super::compaction::lineage_of(
+                            session_ref,
+                            &pending.session,
+                            source.as_ref(),
+                        ),
+                        checkpoint,
+                    )
+                    .map_err(|_| UNREADABLE)?;
+                pending.acked = if source.is_empty() {
+                    Value::Null
+                } else {
+                    let ordinal = self
+                        .store
+                        .snapshot(session_ref, |tx| {
+                            Ok(tx.entry_catalog(&pending.session.lineage)?.entry_count - 1)
+                        })
+                        .map_err(|_| UNREADABLE)?;
+                    let message = source
+                        .message(ordinal)
+                        .map_err(|_| UNREADABLE)?
+                        .ok_or(UNREADABLE)?;
+                    json!({"mid":message["info"]["id"],"ordinal":ordinal,"last_part_id":message["parts"].as_array().and_then(|parts|parts.last()).map(|part|&part["id"]),"last_digest":store::transcript::digest(&message)})
+                };
+                pending.empty_notice = if source.is_empty() {
+                    Some(
+                        compaction
+                            .prepare_cut_notice(
+                                super::compaction::lineage_of(
+                                    session_ref,
+                                    &current,
+                                    old_source.as_ref(),
+                                ),
+                                through,
+                                &pending.cut.head.as_ref().ok_or("cut_head_missing")?.digest,
+                            )
+                            .map_err(|_| UNREADABLE)?,
+                    )
+                } else {
+                    None
+                };
+                if let Some(record) = pending.session.compaction.as_mut() {
+                    record.tag_floor = compaction
+                        .tags()
+                        .exposed(session_ref)
+                        .map_err(|_| UNREADABLE)?;
+                }
+            }
         }
         self.store
             .write(session_ref, |tx| {
@@ -250,6 +380,40 @@ impl Runner {
         if !pending.ready || pending.parent != current.lineage {
             return Ok(json!({"nothing":true}));
         }
+        let compaction = self.compaction().ok_or("compaction_missing")?;
+        let checkpoint = pending
+            .cut
+            .head
+            .as_ref()
+            .ok_or("cut_head_missing")?
+            .checkpoint;
+        let fresh = self
+            .store
+            .snapshot(session_ref, |tx| {
+                Ok(tx.entry_catalog(&current.lineage)?.entry_count
+                    == tx.entry_catalog(&pending.session.lineage)?.entry_count)
+            })
+            .map_err(|_| UNREADABLE)?;
+        if !fresh
+            || !compaction.cut_numbering_ready(session_ref, &pending.session.lineage)
+            || (current.render_tags
+                && compaction
+                    .current_numbering(session_ref, &current.lineage)
+                    .is_none_or(|numbers| numbers.highest() != checkpoint))
+        {
+            pending.ready = false;
+            self.store
+                .write(session_ref, |tx| {
+                    tx.put_prepared_cut(&pending)?;
+                    let (_, mut state) = tx.transport()?;
+                    state["cut_ready"] = json!(false);
+                    state["view_dirty"] = json!(true);
+                    tx.put_transport(&state)
+                })
+                .map_err(|_| UNREADABLE)?;
+            self.store.window_changed(session_ref);
+            return Ok(json!({"nothing":true}));
+        }
         let host = current.host.as_ref().ok_or("host_missing")?;
         let written = tokio::time::timeout(
             std::time::Duration::from_secs(2),
@@ -260,48 +424,77 @@ impl Runner {
         if !matches!(written, Ok(Ok(()))) {
             return Ok(json!({"nothing":true}));
         }
-        let compaction = self.compaction().ok_or("compaction_missing")?;
-        if let Some(numbers) = compaction.current_numbering(session_ref, &current.lineage) {
-            if let Some(head) = pending.cut.head.as_mut() {
-                head.checkpoint = numbers.highest();
+        let marker = crate::compaction::opencode::WrittenMarker {
+            through_ordinal: pending
+                .cut
+                .head
+                .as_ref()
+                .ok_or("cut_head_missing")?
+                .through_ordinal,
+            compaction_mid: pending.cut.mid.clone(),
+            summary_mid: pending.cut.summary_mid.clone(),
+            tail_mid: (!pending.cut.first_mid.is_empty()).then(|| pending.cut.first_mid.clone()),
+        };
+        if let Some(notice) = &pending.empty_notice {
+            compaction
+                .marker_written(
+                    session_ref,
+                    pending.version,
+                    &pending.cut_id,
+                    Some(marker.clone()),
+                )
+                .map_err(|_| UNREADABLE)?;
+            let seq = compaction
+                .record_cut_notice(session_ref, notice)
+                .map_err(|_| UNREADABLE)?;
+            if let Some(record) = pending.session.compaction.as_mut() {
+                record.notice_floor = record.notice_floor.max(seq);
             }
         }
-        let checkpoint = pending
-            .cut
-            .head
-            .as_ref()
-            .ok_or("cut_head_missing")?
-            .checkpoint;
-        compaction
-            .restart_numbering(session_ref, checkpoint)
-            .map_err(|_| UNREADABLE)?;
-        self.store
+        let retired = self
+            .store
             .write(session_ref, |tx| {
                 tx.copy_lineage_tail(&current.lineage, &pending.session.lineage)?;
                 tx.set_window_cut(&pending.session.lineage, Some(&pending.cut))?;
+                let retired: Vec<_> = tx
+                    .live_source_mids()?
+                    .into_iter()
+                    .filter_map(|mid| match tx.message_assignment(&mid) {
+                        Ok(Some(entry)) if entry.ordinal < pending.cut.first_ordinal => {
+                            Some(Ok(mid))
+                        }
+                        Ok(_) => None,
+                        Err(error) => Some(Err(error)),
+                    })
+                    .collect::<rusqlite::Result<_>>()?;
+                tx.retire_sources(&retired)?;
                 tx.retarget_lineage(&current.lineage, &pending.session.lineage)?;
                 tx.begin_cut_transition(&current.lineage, &pending.session.lineage)?;
+                tx.cut_part_state(&current.lineage, &pending.session.lineage)?;
+                tx.cut_numbering_anchor(checkpoint)?;
                 tx.put_cut_session(&pending.session, self.now())?;
                 tx.put_transport(&json!({"lineage":pending.session.lineage,"cut_ready":false}))?;
                 tx.put_view(&pending.session.lineage, &pending.view)?;
                 tx.clear_prepared_cut()?;
                 tx.event(json!({"event":"lineage_changed","lineage_id":pending.session.lineage}));
-                Ok(())
+                Ok(retired)
             })
             .map_err(|_| UNREADABLE)?;
+        for mid in retired {
+            self.finish_display(session_ref, &mid);
+        }
         compaction
-            .marker_written(
-                session_ref,
-                pending.version,
-                &pending.cut_id,
-                Some(crate::compaction::opencode::WrittenMarker {
-                    through_ordinal: pending.cut.head.as_ref().unwrap().through_ordinal,
-                    compaction_mid: pending.cut.mid,
-                    summary_mid: pending.cut.summary_mid,
-                    tail_mid: Some(pending.cut.first_mid),
-                }),
-            )
+            .activate_cut_numbering(session_ref, &pending.session.lineage)
             .map_err(|_| UNREADABLE)?;
+        self.window_inputs
+            .lock()
+            .map_err(|_| UNREADABLE)?
+            .remove(session_ref);
+        if pending.empty_notice.is_none() {
+            compaction
+                .marker_written(session_ref, pending.version, &pending.cut_id, Some(marker))
+                .map_err(|_| UNREADABLE)?;
+        }
         drop(_guard);
         let runner = self.self_ref.clone();
         let changed = session_ref.to_owned();
@@ -311,7 +504,7 @@ impl Runner {
             }
         });
         self.store.window_changed(session_ref);
-        self.window_state(session_ref, Some(None))
+        self.window_state_with_cursor(session_ref, Some(None), Some(pending.acked))
             .map(|(_, state)| {
                 let mut state = serde_json::to_value(state).expect("window state");
                 state["native_pair"] = json!(pending.pair);
@@ -411,6 +604,7 @@ impl Runner {
                             cut.first_mid = first_mid.into();
                         }
                         Ok(saved.unwrap_or(WindowCut {
+                            fold_seed: None,
                             first_ordinal: tx
                                 .message_assignment(first_mid)?
                                 .map_or(0, |a| a.ordinal),
@@ -445,6 +639,7 @@ impl Runner {
             .map(|raw| raw.get().to_owned())
             .collect();
         let old_lineage = session.lineage.clone();
+        let (retired, surviving_live) = self.revert_sources(session_ref, &session, &raws).await?;
         let (entries, previous_cut) = self
             .store
             .snapshot(session_ref, |tx| {
@@ -462,7 +657,12 @@ impl Runner {
                     == serde_json::from_str::<Value>(raw).ok()
             })
             .count();
-        if prefix == entries.len() && prefix == raws.len() && cut == previous_cut {
+        if prefix == entries.len()
+            && prefix == raws.len()
+            && cut == previous_cut
+            && retired.is_empty()
+            && report["reason"] != "removed"
+        {
             return Ok(BatchAck {
                 assigned: entries
                     .iter()
@@ -497,18 +697,21 @@ impl Runner {
                 )
             })
         };
+        let abandoned = self
+            .store
+            .snapshot(session_ref, |tx| tx.prepared_cut::<PreparedCut>())
+            .map_err(|_| UNREADABLE)?;
         session.lineage_generation = session
             .lineage_generation
             .max(self.store.lineage_floor())
             .max(
-                self.store
-                    .snapshot(session_ref, |tx| tx.prepared_cut::<PreparedCut>())
-                    .map_err(|_| UNREADABLE)?
+                abandoned
+                    .as_ref()
                     .map_or(0, |pending| pending.session.lineage_generation),
             )
             .saturating_add(1);
         session.lineage = super::compaction::lineage_id(session_ref, session.lineage_generation);
-        let owners: std::collections::BTreeMap<_, _> = entries
+        let mut owners: std::collections::BTreeMap<_, _> = entries
             .iter()
             .filter_map(|entry| {
                 entry
@@ -524,9 +727,27 @@ impl Runner {
                 })
                 .collect(),
         );
+        self.store
+            .snapshot(session_ref, |tx| {
+                for row in &parsed {
+                    let mid = if row.role == "user" {
+                        Some(row.id.as_str())
+                    } else {
+                        row.parent.as_deref()
+                    };
+                    if let Some(mid) = mid {
+                        if let Some((owner, _)) = tx.mid_owner(mid)? {
+                            owners.insert(mid.into(), owner);
+                        }
+                    }
+                }
+                Ok(())
+            })
+            .map_err(|_| UNREADABLE)?;
         let attribution = super::read::attribute(&parsed, &owners);
         let now = self.now();
         let snapshot = store::transcript::FullSnapshot {
+            seed: cut.as_ref().and_then(|cut| cut.fold_seed.clone()),
             written_at: raws
                 .iter()
                 .map(|raw| serde_json::from_str::<Value>(raw).expect("batch JSON"))
@@ -539,26 +760,57 @@ impl Runner {
         let assigned = self
             .store
             .write(session_ref, |tx| {
-                let mut runs: Vec<RunRecord> = tx.runs()?;
-                for run in runs.iter_mut().filter(|run| run.lineage == old_lineage) {
-                    run.lineage = session.lineage.clone();
-                    tx.put_run(&run.run_id, run)?;
+                let fresh: Vec<_> = snapshot
+                    .history
+                    .iter()
+                    .map(|raw| {
+                        let value: Value =
+                            serde_json::from_str(raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
+                        Ok((
+                            tx.message_assignment(
+                                value["info"]["id"]
+                                    .as_str()
+                                    .ok_or(rusqlite::Error::InvalidQuery)?,
+                            )?
+                            .is_none(),
+                            value,
+                        ))
+                    })
+                    .collect::<rusqlite::Result<_>>()?;
+                let run_ids: std::collections::BTreeSet<_> = attribution.iter().flatten().collect();
+                let mut runs = Vec::<RunRecord>::new();
+                for id in run_ids {
+                    if let Some(run) = tx.run_state(id)? {
+                        runs.push(run);
+                    }
                 }
-                for mut send in tx
-                    .sends::<SendRecord>()?
-                    .into_iter()
-                    .filter(|send| send.lineage == old_lineage)
-                {
-                    send.lineage = session.lineage.clone();
-                    tx.put_send(&send.send_id, &send)?;
-                }
+                tx.retarget_lineage(&old_lineage, &session.lineage)?;
                 tx.refresh_crash_positions(&native)?;
                 tx.put_transcript(&session, &snapshot, &attribution, &runs, None)?;
+                tx.retire_sources(&retired)?;
+                for (_, value) in &fresh {
+                    let mid = value["info"]["id"]
+                        .as_str()
+                        .ok_or(rusqlite::Error::InvalidQuery)?;
+                    tx.clear_live_message(mid)?;
+                    tx.note_pending_native(mid, value)?;
+                }
                 tx.set_window_cut(&session.lineage, cut.as_ref())?;
                 tx.put_session(&session, now)?;
+                if let Some(pending) = &abandoned {
+                    tx.discard_prepared_lineage(&pending.session.lineage)?;
+                }
                 tx.clear_prepared_cut()?;
                 tx.put_transport(&json!({"lineage":session.lineage,"view_dirty":true}))?;
                 tx.event(json!({"event":"lineage_changed","lineage_id":session.lineage}));
+                for (fresh, value) in &fresh {
+                    if *fresh {
+                        super::subscribe::record_message(tx, value, true)?;
+                    }
+                }
+                for value in &surviving_live {
+                    super::subscribe::record_message(tx, value, false)?;
+                }
                 snapshot
                     .history
                     .iter()
@@ -580,6 +832,9 @@ impl Runner {
                     .collect::<rusqlite::Result<Vec<_>>>()
             })
             .map_err(|_| UNREADABLE)?;
+        for mid in retired {
+            self.finish_display(session_ref, &mid);
+        }
         if let Some(compaction) = self.compaction() {
             let checkpoint = if same_cut {
                 previous_checkpoint
@@ -593,10 +848,14 @@ impl Runner {
                 .lineage_checkpoint(session_ref, checkpoint)
                 .map_err(|_| UNREADABLE)?;
         }
+        self.remember_window_input(session_ref, &session, &snapshot.history)?;
         if let Err(failure) = self.ensure_setup(session_ref, &mut session).await {
             self.store
                 .write(session_ref, |tx| {
                     tx.put_session(&session, now)?;
+                    if failure.code == "unknown_cut" || failure.reason == "checkpoint_on_descent" {
+                        tx.complete_transition(&session.lineage)?;
+                    }
                     let (_, mut state) = tx.transport()?;
                     state["refusal"] = json!({"reason":failure.reason});
                     tx.put_transport(&state)
@@ -607,6 +866,17 @@ impl Runner {
         self.store
             .write(session_ref, |tx| tx.put_session(&session, now))
             .map_err(|_| UNREADABLE)?;
+        if let Some(compaction) = self.compaction() {
+            let source = self
+                .compaction_source(session_ref, &session)
+                .map_err(|_| UNREADABLE)?;
+            compaction
+                .numbering(
+                    &super::compaction::lineage_of(session_ref, &session, source.as_ref()),
+                    false,
+                )
+                .map_err(|_| UNREADABLE)?;
+        }
         self.observe_locked(session_ref).await;
         self.store.window_changed(session_ref);
         Ok(BatchAck {
@@ -615,5 +885,99 @@ impl Runner {
             assigned,
             ..Default::default()
         })
+    }
+
+    /// Unfinished sources have no ordinal. Point reads validate only those sources;
+    /// the replacement transcript still comes exclusively from the plugin array.
+    async fn revert_sources(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        raws: &[String],
+    ) -> Result<(Vec<String>, Vec<Value>), &'static str> {
+        let kept: std::collections::BTreeSet<_> = raws
+            .iter()
+            .filter_map(|raw| {
+                serde_json::from_str::<Value>(raw).ok()?["info"]["id"]
+                    .as_str()
+                    .map(str::to_owned)
+            })
+            .collect();
+        let sources = self
+            .store
+            .snapshot(session_ref, |tx| {
+                tx.live_source_mids()?
+                    .into_iter()
+                    .map(|mid| Ok((tx.message_assignment(&mid)?.is_some(), mid)))
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .map_err(|_| UNREADABLE)?;
+        let mut retired = Vec::new();
+        let mut live = Vec::new();
+        for (assigned, mid) in sources {
+            if kept.contains(&mid) {
+                continue;
+            }
+            if assigned {
+                retired.push(mid);
+                continue;
+            }
+            let host = session.host.as_ref().ok_or("host_missing")?;
+            match self
+                .host
+                .message(&session.key, &host.id, &mid)
+                .await
+                .map_err(|_| "live_source_unreadable")?
+            {
+                Some(raw) => {
+                    live.push(serde_json::from_str(raw.get()).map_err(|_| "invalid_message")?)
+                }
+                None => retired.push(mid),
+            }
+        }
+        Ok((retired, live))
+    }
+
+    fn remember_window_input(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        raws: &[String],
+    ) -> Result<(), &'static str> {
+        let mut messages: std::collections::BTreeMap<String, Value> = raws
+            .iter()
+            .map(|raw| {
+                let value: Value = serde_json::from_str(raw).map_err(|_| UNREADABLE)?;
+                Ok((
+                    value["info"]["id"].as_str().ok_or(UNREADABLE)?.to_owned(),
+                    value,
+                ))
+            })
+            .collect::<Result<_, &'static str>>()?;
+        let (head, writers) = self
+            .store
+            .snapshot(session_ref, |tx| {
+                Ok((
+                    tx.entry_catalog(&session.lineage)?,
+                    tx.window_writers(&session.lineage)?,
+                ))
+            })
+            .map_err(|_| UNREADABLE)?;
+        let entries = writers
+            .into_iter()
+            .map(|(ordinal, mid, writer)| {
+                Ok((ordinal, (messages.remove(&mid).ok_or(UNREADABLE)?, writer)))
+            })
+            .collect::<Result<_, &'static str>>()?;
+        self.window_inputs.lock().map_err(|_| UNREADABLE)?.insert(
+            session_ref.into(),
+            Arc::new(super::compaction_source::WindowInput {
+                lineage: session.lineage.clone(),
+                first: head.first_ordinal,
+                end: head.entry_count,
+                entries,
+            }),
+        );
+        Ok(())
     }
 }

@@ -60,7 +60,9 @@ pub const WINDOW_MIGRATIONS: &[Migration] = &[Migration {
     version: 2,
     statements: "ALTER TABLE harness_runner_window ADD COLUMN row_count INTEGER NOT NULL DEFAULT 0;
 UPDATE harness_runner_window SET row_count=(SELECT COUNT(*) FROM harness_runner_entry e WHERE e.session_ref=harness_runner_window.session_ref AND e.lineage=harness_runner_window.lineage);
-CREATE TABLE harness_runner_resync (session_ref TEXT PRIMARY KEY, record TEXT NOT NULL);",
+CREATE TABLE harness_runner_resync (session_ref TEXT PRIMARY KEY, record TEXT NOT NULL);
+CREATE TABLE harness_runner_retired_source (session_ref TEXT NOT NULL, mid TEXT NOT NULL, PRIMARY KEY(session_ref,mid)) WITHOUT ROWID;
+CREATE INDEX harness_runner_cut_marker ON harness_runner_window(session_ref,json_extract(cut,'$.mid'));",
 }];
 
 /// Install window storage without converting older sessions. Their marker digests

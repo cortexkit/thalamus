@@ -12824,8 +12824,8 @@ build_timeout_s = 1800
 id = "opencode-notice-checkpoint-must-deduplicate"
 guards = "When service progress commits separately, a retry must recover the same durable notice batch and sequence."
 file = "crates/thalamus-runner-core/src/compaction/store.rs"
-old = "self.record_notice_inner(input, Some(batch), descends_from, Some(first))"
-new = "let _ = batch; self.record_notice_inner(input, None, descends_from, Some(first)) /* NON-VACUITY BREAK */"
+old = "self.record_notice_inner(input, Some(batch), descends_from, Some(first), None)"
+new = "let _ = batch; self.record_notice_inner(input, None, descends_from, Some(first), None) /* NON-VACUITY BREAK */"
 test_file = "crates/thalamus-harness-module/src/runner/tests_notices.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
@@ -16311,8 +16311,8 @@ expect_red = ["mixed_tag_bits_drive_cleaning_not_numbering"]
 id = "opencode-window-session-tag-prefixes"
 guards = "Session-level rendering policy suppresses visible number prefixes without disabling historical text cleaning"
 file = "opencode-plugin/thalamus/shim/window.mjs"
-old = '''        const prefix = n === null || !state.render_tags ? "" : `§${n}§ `;'''
-new = '''        const prefix = n === null ? "" : `§${n}§ `; // NON-VACUITY BREAK: ignore the session's rendering policy.'''
+old = '''      if (!raw || !state.render_tags || view.authoredInfo?.has(message.info)) return message;'''
+new = '''      if (!raw || view.authoredInfo?.has(message.info)) return message; // NON-VACUITY BREAK: ignore the session's rendering policy.'''
 test_file = "opencode-plugin/thalamus/test/shim.test.mjs"
 runner = "command"
 command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/shim.test.mjs"]
@@ -18897,5 +18897,135 @@ package = "thalamus-harness-module"
 target = "--lib"
 select = "expected"
 expect_red = ["runner::tests::lineage::resync_batches_publish_only_the_complete_window"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "opencode-view-tags-number-raw-before-render"
+guards = "The module's raw-window numbers survive folds and placeholders; authored heads never allocate numbers."
+file = "opencode-plugin/thalamus/shim/window.mjs"
+old = "    const tagged = tag(messages, checkpoint, cutMid, state, bits, false);"
+new = "    return tag(render(messages, view, map), checkpoint, cutMid, state, bits); // NON-VACUITY BREAK: number the compacted view instead"
+test_file = "opencode-plugin/thalamus/test/lineage.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/lineage.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["module_view_tag_vectors_match"]
+
+[[control]]
+id = "opencode-revert-never-reads-host-history"
+guards = "A revert uses the reported array, never an unbounded page of the host's long session."
+file = "crates/thalamus-harness-module/src/runner/lineage.rs"
+old = "        let sources = self"
+new = '''        if let Some(host) = &session.host { let _ = self.host.history_page(&session.key, &host.id, None, usize::MAX).await; } // NON-VACUITY BREAK
+        let sources = self'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_lineage.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::lineage::revert_read_stays_window_sized"]
+timeout_s = 600
+build_timeout_s = 1800
+[control.scope]
+after = "    async fn revert_sources("
+before = "    fn remember_window_input("
+
+[[control]]
+id = "opencode-cut-retires-discarded-sources"
+guards = "A cut retires pending and live-call sources below the new first ordinal."
+file = "crates/thalamus-harness-module/src/runner/lineage.rs"
+old = "                tx.retire_sources(&retired)?;"
+new = "                let _ = &retired; // NON-VACUITY BREAK: keep sources below the cut"
+test_file = "crates/thalamus-harness-module/src/runner/tests_lineage.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::lineage::cut_retires_sources_below_its_first_ordinal"]
+timeout_s = 600
+build_timeout_s = 1800
+[control.scope]
+after = "    pub(super) async fn activate_cut("
+before = "    pub(super) async fn resync_window("
+
+[[control]]
+id = "opencode-revert-retires-discarded-sources"
+guards = "A revert cannot leave a removed pending or live tool source available for hydration."
+file = "crates/thalamus-harness-module/src/runner/lineage.rs"
+old = "                tx.retire_sources(&retired)?;"
+new = "                let _ = &retired; // NON-VACUITY BREAK: retain removed sources"
+test_file = "crates/thalamus-harness-module/src/runner/tests_lineage.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::lineage::revert_retires_live_sources_and_subscription_cursors_at_its_boundary"]
+timeout_s = 600
+build_timeout_s = 1800
+[control.scope]
+after = "    pub(super) async fn resync_window("
+before = "    async fn revert_sources("
+
+[[control]]
+id = "opencode-retired-sources-ignore-late-events"
+guards = "Delayed plugin updates cannot recreate display or tool sources removed by a lineage boundary."
+file = "crates/thalamus-harness-module/src/runner/subscribe.rs"
+old = "if tx.source_retired(mid)? || tx.message_assignment(mid)?.is_some() {"
+new = "if tx.message_assignment(mid)?.is_some() { // NON-VACUITY BREAK: admit retired unfinished sources"
+test_file = "crates/thalamus-harness-module/src/runner/tests_lineage.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::lineage::revert_retires_live_sources_and_subscription_cursors_at_its_boundary"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "opencode-cut-uses-prepared-cursor"
+guards = "The paused marker handshake never rereads a transcript body to construct its cursor."
+file = "crates/thalamus-harness-module/src/runner/lineage.rs"
+old = "Some(pending.acked)"
+new = "None /* NON-VACUITY BREAK: rebuild the cursor from its stored body */"
+test_file = "crates/thalamus-harness-module/src/runner/tests_lineage.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::lineage::cut_handshake_reads_no_transcript_bodies"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "opencode-cut-activates-prepared-numbering"
+guards = "Readers resolve the new lineage's prepared numbers immediately after marker activation."
+file = "crates/thalamus-harness-module/src/compaction/service.rs"
+old = '''        self.taggers
+            .lock()
+            .map_err(|_| "taggers poisoned")?
+            .insert(session.into(), tags);'''
+new = "let _ = (session,tags); // NON-VACUITY BREAK: retain the previous lineage's tagger"
+test_file = "crates/thalamus-harness-module/src/runner/tests_lineage.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::lineage::cut_activates_only_after_a_verified_marker"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "opencode-revert-restores-cut-fold-seed"
+guards = "Returning to an older cut restores its cumulative run fold without reading the discarded prefix."
+file = "crates/thalamus-harness-module/src/runner/store/transcript.rs"
+old = "self.put_window_fold_seed(&session.lineage, seed)?;"
+new = "let _ = seed; // NON-VACUITY BREAK: restart the fold without its prefix"
+test_file = "crates/thalamus-harness-module/src/runner/tests_lineage.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::lineage::revert_below_cut_starts_at_newest_cut_at_or_below"]
 timeout_s = 600
 build_timeout_s = 1800

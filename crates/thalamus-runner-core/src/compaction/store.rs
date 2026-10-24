@@ -1111,7 +1111,7 @@ impl Engine {
     /// Headers, sequence and event consumption are committed together before the
     /// notice escapes. An unpublished notice retains identical bytes after reopen.
     pub fn record_notice(&self, input: NoticeInput<'_>) -> Result<AdvanceNotice, Error> {
-        self.record_notice_inner(input, None, None, None)
+        self.record_notice_inner(input, None, None, None, None)
     }
 
     /// The caller durably stages a batch ID before calling. A retry returns the
@@ -1121,7 +1121,7 @@ impl Engine {
         batch: &str,
         input: NoticeInput<'_>,
     ) -> Result<AdvanceNotice, Error> {
-        self.record_notice_inner(input, Some(batch), None, None)
+        self.record_notice_inner(input, Some(batch), None, None, None)
     }
 
     /// [`Self::record_notice_once`] for a caller that already compared the replaced
@@ -1139,7 +1139,7 @@ impl Engine {
                 "name the descent either by lineages or by prefix, not both".into(),
             ));
         }
-        self.record_notice_inner(input, Some(batch), descends_from, None)
+        self.record_notice_inner(input, Some(batch), descends_from, None, None)
     }
 
     /// Record a window lineage without treating its first ordinal as session start.
@@ -1155,7 +1155,24 @@ impl Engine {
                 "window descent must name its saved prefix".into(),
             ));
         }
-        self.record_notice_inner(input, Some(batch), descends_from, Some(first))
+        self.record_notice_inner(input, Some(batch), descends_from, Some(first), None)
+    }
+
+    /// Record a digest prepared before a cut, without reading or hashing its possibly
+    /// large tip message while the host's model hook is paused.
+    pub fn record_window_notice_digest(
+        &self,
+        batch: &str,
+        input: NoticeInput<'_>,
+        first: u64,
+        digest: &str,
+    ) -> Result<AdvanceNotice, Error> {
+        if input.descent.is_some() {
+            return Err(Error::Invalid(
+                "a prepared notice already fixes its digest".into(),
+            ));
+        }
+        self.record_notice_inner(input, Some(batch), None, Some(first), Some(digest))
     }
 
     /// Pending events can require an announcement without any new transcript entry.
@@ -1175,7 +1192,11 @@ impl Engine {
         batch: Option<&str>,
         descended: Option<NoticeDescent>,
         first: Option<u64>,
+        digest: Option<&str>,
     ) -> Result<AdvanceNotice, Error> {
+        let through_digest = digest
+            .map(str::to_owned)
+            .unwrap_or_else(|| super::notice::message_digest(input.message));
         let mut cache = self.cache.lock().unwrap();
         let mut scalar = cache.scalar.clone();
         let mut uncounted = None;
@@ -1196,7 +1217,7 @@ impl Engine {
                     if let Some(headers) = previous {
                         let parsed = serde_json::from_str(&headers).map_err(sql_json)?;
                         let notice = AdvanceNotice::from_headers(&parsed).map_err(|_| rusqlite::Error::InvalidQuery)?;
-                        if notice.lineage_id == input.lineage && notice.through_ordinal == input.through_ordinal && notice.through_digest == super::notice::message_digest(input.message) {
+                        if notice.lineage_id == input.lineage && notice.through_ordinal == input.through_ordinal && notice.through_digest == through_digest {
                             conn.execute("INSERT INTO runner_compaction_notice_batch VALUES (?1,?2,?3)", params![self.session,batch,headers])?;
                             return Ok(Ok(notice));
                         }
@@ -1210,7 +1231,7 @@ impl Engine {
                 scalar.seq,
                 input.lineage,
                 input.through_ordinal,
-                super::notice::message_digest(input.message),
+                through_digest.clone(),
                 input.est_tokens,
                 input.model,
             );

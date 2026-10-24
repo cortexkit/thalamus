@@ -158,11 +158,20 @@ impl Runner {
                 crate::compaction::source::FullSlice::with_tag_rendered(entries, tag_rendered),
             ));
         }
-        Ok(Box::new(super::compaction_source::StoredLineage::open(
-            &self.store,
-            session_ref,
-            &session.lineage,
-        )?))
+        let input = self
+            .window_inputs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(session_ref)
+            .cloned();
+        Ok(Box::new(
+            super::compaction_source::StoredLineage::open(
+                &self.store,
+                session_ref,
+                &session.lineage,
+            )?
+            .with_input(input),
+        ))
     }
     /// Admit the caller before recovery, observation, or operation-specific store reads.
     /// Provider authority comes from the recorded principal, never the bind harness.
@@ -912,6 +921,10 @@ impl Runner {
 
     /// Erase the session's compaction records with its content.
     pub(super) fn erase_compaction(&self, session_ref: &str) -> bool {
+        self.window_inputs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(session_ref);
         self.resync_windows
             .lock()
             .unwrap_or_else(|p| p.into_inner())
