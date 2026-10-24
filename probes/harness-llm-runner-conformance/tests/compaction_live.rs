@@ -12,9 +12,9 @@
 //! attach checklist as passed, failed or not exercised, with the evidence the run
 //! observed, into a scrubbed evidence folder (`MC_LIVE_EVIDENCE`).
 //!
-//! It needs Magic Context's pinned staged test build (`CK_MC_BIN`, checked by SHA-256) and a
-//! ck-bus build (see this workspace's README for every input). No Linux build of Magic
-//! Context is pinned yet, so it runs only on macOS, where that build exists. It is ignored and
+//! It needs Magic Context built from pinned source (`CK_MC_BIN`, checked by version and
+//! schema fences), a checksummed store fixture, and a ck-bus build (see this workspace's
+//! README for every input). `probes/live-mc-linux.sh` builds and runs it on Linux. It is ignored and
 //! refuses to start without its inputs. It signals only processes it spawned: the bus and the
 //! harness module through the identity-checked `process_identity` calls, and its daemon
 //! through the daemon's own `Child` handle.
@@ -1113,7 +1113,9 @@ async fn live_compaction_with_magic_context() {
         .split(':')
         .map(PathBuf::from)
         .collect();
-    let scratch = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".scratch");
+    let scratch = std::env::var_os("THALAMUS_CONFORMANCE_SCRATCH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".scratch"));
     crash::private_dir(&scratch).unwrap();
     let mut failures = Vec::new();
     for (index, opencode) in binaries.into_iter().enumerate() {

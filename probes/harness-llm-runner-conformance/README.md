@@ -549,15 +549,18 @@ test above.
 
 ## Live compaction run (Magic Context)
 
-`live_compaction_with_magic_context` (`tests/compaction_live.rs`, opt-in, Mac only) runs
+`live_compaction_with_magic_context` (`tests/compaction_live.rs`, opt-in) runs on Linux via
+`probes/live-mc-linux.sh`. It runs
 Magic Context's asynchronous compaction against the runner end to end: a private NATS
-bus and ck-bus from `cortexkit-bus-testkit`, a private daemon, Magic Context's staged
-test build, the harness module from this workspace and real OpenCode 1.18.35. The model
+bus and ck-bus from `cortexkit-bus-testkit`, a private daemon, Magic Context built from
+pinned source, the harness module from this workspace and real OpenCode 1.18.35. The model
 is a loopback fake (`tests/support/mc_model.rs`) that reports about four bytes of request
 per input token and refuses a request above its window as a provider would. Everything
-runs under `.scratch/mc-live-*` with its own HOME and XDG homes; the daemon runs in its
-own process group, every module process the daemon records is stopped on every exit
-path, and the harness's OpenCode servers are swept with its own inventory. Port 9999 and
+runs under private `TMPDIR` scratch in the Linux driver (or `.scratch/mc-live-*` for
+direct test invocations) with its own HOME and XDG homes; the daemon runs in its
+own process group. Planned daemon shutdown asks modules to stop their owned hosts;
+the inventory sweep reports live dead-owner hosts without signalling them. The Linux
+driver fails if any owned runtime process remains after teardown. Port 9999 and
 the operator's OpenCode data are never touched.
 
 It drives Setup, several tagged turns with advance notices, a fold by Magic Context's
@@ -577,28 +580,71 @@ the historian's answer the run follows the view to its step boundary, the native
 after it, and OpenCode's next provider request (no dropped prompt or tag in it, retained
 tags unchanged on re-read).
 
-Inputs (each is checked: Magic Context's build and fixture by SHA-256, the daemon by the
-revision of the checkout it was built in, OpenCode by `--version`):
+The Linux driver builds Magic Context at `203fea8b8c742a824421bcbce885865caf69d7c2`
+in a job-private checkout, stamps `MC_BUILD_SHA` from that checkout, then checks
+`ck-mc --version` and `--print-fences` (`context.db=103 store.db=74`) before use.
+The test checks those reports again. This replaces the old platform-specific Mach-O
+checksum: Linux builds cannot have the same bytes. The context-v103 fixture remains
+pinned by its full SHA-256, `81db0c89e2d689e1a8db68e71ed701293a323d3778b2d6d3e078378f672d860f`.
+It is checked before copying into private scratch on every run, then checked again by
+the test before Magic Context opens a second private copy. Never commit the fixture.
+
+Prepare the fixture locally, outside a build job, from the read-only shared folder.
+The untracked destination must **not** be ignored when the remote job captures inputs:
 
 ```sh
-S=~/Work/Projects/CortexKit-scratch
-export CK_SUBC_BIN=$S/subconscious-81f6f4a2/target/debug/ck-subc
-export CK_BUS_BIN=$S/subconscious-81f6f4a2/target/debug/ck-bus
-export CK_MC_BIN=$S/mc-async-c8fa8ebf/ckdev-mc
-export CK_MC_CONTEXT_FIXTURE=$S/mc-async-c8fa8ebf/context-v102.db   # the test copies it; Magic Context writes only to the copy
-export THALAMUS_OPENCODE_BINS=$S/opencode-stock-1.18.35/opencode:$HOME/.opencode/bin/opencode
-export MC_LIVE_EVIDENCE=<durable folder outside target/>
-export TMPDIR=<private folder>   # the test's own temporary files
-export PATH=/opt/homebrew/bin:$PATH   # nats-server >= 2.10
-cargo test --locked --manifest-path probes/harness-llm-runner-conformance/Cargo.toml \
-  --test compaction_live -j 4 -- --ignored --nocapture
+mkdir -p probes/live-mc/fixture
+git check-ignore probes/live-mc/fixture/ck-mc-fixture.context-v103.db  # must exit 1
+cp ~/Work/Projects/CortexKit-scratch/shared-mc-thalamus/mode3/ck-mc-fixture.context-v103.db \
+  probes/live-mc/fixture/
+shasum -a 256 probes/live-mc/fixture/ck-mc-fixture.context-v103.db
 ```
+
+The attached `../magic-context` checkout is read-only. If its remote mirror has the
+pinned commit, pass it directly to the driver. Mirrors that carry only the sibling's
+current HEAD need a source bundle exported locally first. This only reads the sibling;
+all Git writes go into this worktree's private scratch or the untracked bundle:
+
+```sh
+mc_pin=203fea8b8c742a824421bcbce885865caf69d7c2
+MC_SOURCE=/absolute/path/to/magic-context
+mkdir -p target/scratch/mc-source probes/live-mc/source
+git -C target/scratch/mc-source init --quiet
+git -C target/scratch/mc-source fetch "$MC_SOURCE" "$mc_pin"
+git -C target/scratch/mc-source checkout --quiet --detach FETCH_HEAD
+git -C target/scratch/mc-source bundle create "$PWD/probes/live-mc/source/magic-context.bundle" HEAD
+```
+
+Run only on the Linux build server (`runon: "linux,12c,net"`), never on the Mac:
+
+```sh
+probes/live-mc-linux.sh probes/live-mc/source/magic-context.bundle \
+  probes/live-mc/fixture/ck-mc-fixture.context-v103.db
+```
+
+The driver fetches a private daemon checkout at the workspace's
+`[workspace.metadata.subc-test-daemon]` pin, builds both `ck-subc` and `ck-bus`, and uses
+stock Linux OpenCode from `probes/opencode-linux/fetch.sh`. It requires Python 3.11+,
+Rust, Git, and `nats-server >= 2.10` on PATH. It runs under
+`probes/linux_resource_watchdog.py`, with the same resource caps as the other Linux
+lanes, and signals no process found by a PID scan. `LINUX_MC_JOBS` defaults to 12.
+`MC_LIVE_EVIDENCE` defaults to a private folder under
+`.cortexkit/internal-docs/investigations/`; it holds the checklist, build/version logs,
+resource samples, test exit status and owned-process teardown result. The checklist
+is also printed to the job output. Copy evidence out before an ephemeral job is removed.
+Remove the untracked fixture and source bundle after the run; keep both out of every commit.
+
+The stock executable is unchanged. A job-private launcher uses
+`probes/opencode-scaling/owner-watch.sh` to retain ownership of each OpenCode child
+and stop it when its harness exits. The intentional harness restart cannot run a
+shutdown hook, and an inventory sweep only reports orphaned servers; neither is
+authority to signal a saved PID. The launcher signals only children it started.
 
 Known limits of the run: the fake model returns no signed reasoning blocks (Anthropic's
 `thinking` blocks, which a provider rejects if history before them changes) and sets no
 prompt-cache lifetime, so the rules that depend on either aren't exercised. The
 historian model gets its own 200,000-token window (Magic Context sends its whole ~63 KB
-historian system prompt with every firing). Magic Context at revision c8fa8ebf reads the
+historian system prompt with every firing). Magic Context reads the
 runner's `role.describe` and sends only the run limits declared there; its historian
 needs `no_tools` and `max_steps`, which the runner declares while it enforces them.
 Magic Context may fire its historian while the over-window prompt waits; those requests
