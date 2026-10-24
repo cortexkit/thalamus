@@ -102,7 +102,7 @@ impl Backup {
         })?
         .unwrap_or_default())
     }
-    fn save_checkpoint_record(&self, reference: &str, record: &Record) -> Result<()> {
+    pub(super) fn save_checkpoint_record(&self, reference: &str, record: &Record) -> Result<()> {
         self.store.with_conn(|c| {
             c.execute(
                 "INSERT OR REPLACE INTO hb_checkpoint VALUES (?1,?2,?3,?4,?5,?6,?7)",

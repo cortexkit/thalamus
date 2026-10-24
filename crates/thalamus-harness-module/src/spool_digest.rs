@@ -219,6 +219,12 @@ impl Cache {
         }
         Ok(state)
     }
+    /// The persisted hash state of a spool's stream at `offset`, read from the
+    /// store alone. Recovery uses it to resume verification from a restored
+    /// store's own end even when the spool's chunk files are gone.
+    pub(crate) fn state_at(&self, path: &Path, offset: u64) -> Result<State> {
+        self.checkpoint(path, offset)
+    }
     pub(crate) fn set_write_guard(&self, guard: WriteGuard) {
         *self.inner.write_guard.lock().unwrap() = Some(guard);
     }

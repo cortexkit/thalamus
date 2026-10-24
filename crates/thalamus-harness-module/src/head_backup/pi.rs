@@ -541,3 +541,148 @@ pub(super) fn unwrap(stream: &Segment, native: &mut dyn Write) -> Result<Vec<u8>
         _ => "pi_envelope_malformed".into(),
     })
 }
+
+/// Reads a Pi stream's envelope a piece at a time, applying the same rules as
+/// `unwrap`, so head backup can learn how many native bytes a recovered stream
+/// carries, and their SHA-256, while it verifies Engram's copy page by page.
+///
+/// Only the state at a frame boundary or inside a frame's native bytes is
+/// persisted (`at_rest`). The magic, a frame's length and its header are
+/// collected in memory and never saved half-read: progress saved part-way
+/// through one resumes from where that piece began, and every piece fits in
+/// one recovery pass because a header is at most `HEADER_CAP` bytes.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Envelope {
+    /// Whether the stream's leading magic has been read.
+    magic: bool,
+    /// Native bytes still to come in the current frame.
+    payload_left: u64,
+    /// The native bytes the stream carries so far, which is also the offset
+    /// the next frame's header must name.
+    pub(super) native_len: u64,
+    /// SHA-256 state of those native bytes.
+    pub(super) native: crate::stream_digest::State,
+    /// Magic, length or header bytes collected so far; never persisted.
+    #[serde(skip)]
+    pending: Vec<u8>,
+    /// The length of the header being collected; never persisted.
+    #[serde(skip)]
+    header_len: Option<u64>,
+}
+
+impl Envelope {
+    /// The state before a stream's first byte.
+    pub(super) fn start() -> Self {
+        Self {
+            magic: false,
+            payload_left: 0,
+            native_len: 0,
+            native: crate::stream_digest::State::default(),
+            pending: Vec::new(),
+            header_len: None,
+        }
+    }
+
+    /// The state at a frame boundary of a stream whose frames so far carried
+    /// `native_len` native bytes hashing to `native`.
+    pub(super) fn at_frame(native_len: u64, native: crate::stream_digest::State) -> Self {
+        Self {
+            magic: true,
+            ..Self::start()
+        }
+        .with_native(native_len, native)
+    }
+
+    fn with_native(mut self, native_len: u64, native: crate::stream_digest::State) -> Self {
+        self.native_len = native_len;
+        self.native = native;
+        self
+    }
+
+    /// Whether nothing is collected in memory, so this state may be saved.
+    pub(super) fn at_rest(&self) -> bool {
+        self.pending.is_empty() && self.header_len.is_none()
+    }
+
+    /// Consume one piece of `bytes`, which start at stream offset `position`
+    /// of a stream `stream_end` bytes long, and return how many bytes it took
+    /// (at least one). Anything `unwrap` would refuse is
+    /// `pi_envelope_malformed`.
+    pub(super) fn step(&mut self, bytes: &[u8], position: u64, stream_end: u64) -> Result<usize> {
+        let malformed = |why: &str| -> crate::Error {
+            format!("pi_envelope_malformed: {why} at stream offset {position}").into()
+        };
+        if bytes.is_empty() {
+            return Err(malformed("no bytes to read"));
+        }
+        if !self.magic {
+            let take = (MAGIC.len() - self.pending.len()).min(bytes.len());
+            self.pending.extend_from_slice(&bytes[..take]);
+            if self.pending.len() == MAGIC.len() {
+                if self.pending != MAGIC {
+                    return Err(malformed("unknown envelope version"));
+                }
+                self.magic = true;
+                self.pending.clear();
+            }
+            return Ok(take);
+        }
+        if self.payload_left > 0 {
+            let take = self.payload_left.min(bytes.len() as u64) as usize;
+            self.native.update(&bytes[..take]);
+            self.native_len = self
+                .native_len
+                .checked_add(take as u64)
+                .ok_or_else(|| malformed("native offset overflows"))?;
+            self.payload_left -= take as u64;
+            return Ok(take);
+        }
+        let after = |take: usize| position + take as u64;
+        match self.header_len {
+            None => {
+                let take = (8 - self.pending.len()).min(bytes.len());
+                self.pending.extend_from_slice(&bytes[..take]);
+                if self.pending.len() == 8 {
+                    let length = u64::from_be_bytes(self.pending[..].try_into().expect("8 bytes"));
+                    self.pending.clear();
+                    if length == 0
+                        || length > HEADER_CAP
+                        || length > stream_end.saturating_sub(after(take))
+                    {
+                        return Err(malformed("invalid header length"));
+                    }
+                    self.header_len = Some(length);
+                }
+                Ok(take)
+            }
+            Some(length) => {
+                let take = (length as usize - self.pending.len()).min(bytes.len());
+                self.pending.extend_from_slice(&bytes[..take]);
+                if self.pending.len() as u64 == length {
+                    let header: Header = serde_json::from_slice(&self.pending)
+                        .map_err(|_| malformed("invalid frame header"))?;
+                    if header.offset != self.native_len
+                        || header.length > stream_end.saturating_sub(after(take))
+                    {
+                        return Err(malformed("frame does not continue the native file"));
+                    }
+                    self.payload_left = header.length;
+                    self.pending.clear();
+                    self.header_len = None;
+                }
+                Ok(take)
+            }
+        }
+    }
+
+    /// Refuse a stream that ends part-way through its magic or a frame.
+    pub(super) fn finish(&self, end: u64) -> Result<()> {
+        if !self.magic || !self.at_rest() || self.payload_left > 0 {
+            return Err(
+                format!("pi_envelope_malformed: the stream ends inside a frame at {end}").into(),
+            );
+        }
+        Ok(())
+    }
+}

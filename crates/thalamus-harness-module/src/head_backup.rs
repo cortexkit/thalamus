@@ -28,6 +28,7 @@ mod incoming;
 mod notices;
 mod pauses;
 mod pi;
+mod recovery;
 mod resources;
 mod retention;
 pub(crate) use retention::erase_stream;
@@ -257,6 +258,7 @@ impl Backup {
         }
         pauses::migrate(&store)?;
         checkpoints::migrate(&store)?;
+        recovery::migrate(&store)?;
         if let Some(p) = &opencode {
             p.engine.enable_incremental()?;
             p.continuous
@@ -696,7 +698,7 @@ impl Backup {
     ) -> std::result::Result<Value, ErrorBody> {
         if request.op() == Op::Status {
             let mut status = run(ledger, door)?;
-            status["head_backup"] = serde_json::json!({"paused":self.pause_status().map_err(unavailable)?,"retrying":self.retry_status().map_err(unavailable)?});
+            status["head_backup"] = serde_json::json!({"paused":self.pause_status().map_err(unavailable)?,"retrying":self.retry_status().map_err(unavailable)?,"recovering":self.recovery_status().map_err(unavailable)?});
             return Ok(status);
         }
         let mut refs: Vec<_> = request
@@ -755,6 +757,11 @@ impl Backup {
                 let head = &admission.head;
                 if let Some(code) = self.paused(&head.reference()).map_err(unavailable)? {
                     return Err(ErrorBody::new(RefusalCode::Busy, code));
+                }
+                // Until Engram's copy is verified and adopted, this store
+                // cannot say what the head's stream holds.
+                if self.recovering(&head.reference()).map_err(unavailable)? {
+                    return Err(ErrorBody::new(RefusalCode::Busy, "head_backup_recovering"));
                 }
                 self.bind(head).map_err(unavailable)?;
                 selected.push(head.clone());
@@ -1157,5 +1164,20 @@ impl Door for PiDoor<'_> {
         sink: &mut dyn std::io::Write,
     ) -> std::result::Result<thalamus_harness::agent_data::FloorRange, ErrorBody> {
         self.door.read_cut_from_floor(reference, cut, sink)
+    }
+    fn stream_digest(
+        &self,
+        reference: &str,
+        end: Option<u64>,
+    ) -> std::result::Result<thalamus_harness::agent_data::StreamDigest, ErrorBody> {
+        self.door.stream_digest(reference, end)
+    }
+    fn read_page(
+        &self,
+        reference: &str,
+        from: u64,
+        limit: u64,
+    ) -> std::result::Result<thalamus_harness::agent_data::StreamPage, ErrorBody> {
+        self.door.read_page(reference, from, limit)
     }
 }

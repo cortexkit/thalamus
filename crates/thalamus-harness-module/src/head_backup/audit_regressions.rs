@@ -1,47 +1,5 @@
 use super::*;
 
-fn fresh_backup(f: &Fixture) -> Backup {
-    let directory = f.dir.path().join("fresh-store");
-    fs::create_dir(&directory).unwrap();
-    let store = Arc::new(
-        crate::removals::open(&StorageDescriptor {
-            module_id: "thalamus-harness".into(),
-            storage_namespace: "thalamus-harness".into(),
-            isolation: Isolation::Module,
-            backend: StorageBackend::Sqlite {
-                path: directory.join("module.db").to_str().unwrap().into(),
-            },
-        })
-        .unwrap(),
-    );
-    Ledger::open(store.clone(), HoldLimit(60_000)).unwrap();
-    let participant = Participant::open(store.clone(), Some(f.rows.clone()))
-        .unwrap()
-        .map(Arc::new);
-    let mut backup = Backup::open(store, f.backup.config.clone(), participant).unwrap();
-    backup.set_space(f.backup.space.clone());
-    backup.set_source(Arc::new(Heads(vec![f.head.clone()])));
-    backup
-}
-
-#[test]
-fn fresh_opencode_store_refuses_nonempty_remote_before_creating_a_stream() {
-    let mut f = Fixture::new("opencode");
-    f.tick(0);
-    f.tick(BACKSTOP_SECONDS);
-    let before = f.fake.stream(&f.head.reference(), STREAM);
-    let backup = fresh_backup(&f);
-    let error = backup
-        .tick(&f.door(), 0)
-        .expect_err("fresh store accepted existing remote bytes");
-    assert!(
-        error.to_string().contains("backup_baseline_missing"),
-        "{error}"
-    );
-    assert!(backup.state(&f.head.reference()).unwrap().is_none());
-    assert_eq!(f.fake.stream(&f.head.reference(), STREAM), before);
-}
-
 #[test]
 fn unjournaled_matching_remote_advance_stops_without_confirming() {
     let mut f = Fixture::new("pi");
