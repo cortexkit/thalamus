@@ -5,9 +5,9 @@
 //! through the module's own handlers over a fake Broca route.
 
 use super::*;
-use crate::app_reader::{resolve::Entorhinal, AppReader, Connection};
+use crate::app_reader::tests::serve;
+use crate::app_reader::{resolve::Entorhinal, AppReader};
 use crate::app_reader::{TRANSCRIPT_PAGE, TRANSCRIPT_WATCH};
-use subc_protocol::{BindIdentity, Flags, Frame, FrameType, Principal, Priority};
 use thalamus_app_reader::broca_entries::{without_part_identity, CALL_ID, PART_INDEX, PART_KEY};
 
 const KEYS: &str = "../thalamus-app-reader/test-vectors/phone-reader-broca-v3-keys";
@@ -44,68 +44,6 @@ fn reader(route: &Arc<FakeRoute>) -> Arc<AppReader> {
         Arc::new(Resolver::new(Arc::new(AnySession))),
         Arc::new(ReadRoutes(route.clone())),
     ))))
-}
-
-/// Serve one request the way the device route does and return the body of its
-/// first frame: the `{"result":…}` response of a read, or a watch's first notice.
-pub(super) async fn serve(app: &Arc<AppReader>, method: &str, params: &Value) -> Vec<u8> {
-    let request = Frame::build(
-        FrameType::Request,
-        Flags::new(false, Priority::Interactive, false),
-        1,
-        1,
-        1,
-        json!({"method":method, "params":params})
-            .to_string()
-            .into_bytes(),
-    )
-    .unwrap();
-    let binding = (
-        Some(Principal::Reserved {
-            module_id: "callosum".into(),
-        }),
-        RouteTarget::ManagementSurface {
-            module_id: crate::MODULE_ID.into(),
-        },
-        None,
-        Some(BindIdentity::new(
-            "/workspace/device",
-            "phone:test",
-            "caller",
-        )),
-    );
-    let (tx, mut rx) = mpsc::channel(16);
-    let mut connection = Connection::new(app.clone());
-    connection
-        .dispatch(
-            request,
-            Some(binding),
-            method.into(),
-            params.clone(),
-            None,
-            &tx,
-        )
-        .await
-        .unwrap();
-    let frame = tokio::time::timeout(Duration::from_secs(5), rx.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    let expected = if method == TRANSCRIPT_WATCH {
-        FrameType::StreamData
-    } else {
-        FrameType::Response
-    };
-    assert_eq!(
-        frame.header.ty,
-        expected,
-        "{method}: {}",
-        String::from_utf8_lossy(&frame.body)
-    );
-    connection.end_route(1, 1);
-    while connection.jobs.join_next().await.is_some() {}
-    while connection.reads.join_next().await.is_some() {}
-    frame.body
 }
 
 fn parse(bytes: &[u8]) -> Value {
