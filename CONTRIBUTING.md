@@ -89,8 +89,15 @@ run their check.
 
 ### Mutation catalogue
 
-[`mutations.toml`](mutations.toml) lists planted breaks, each marked
+[`mutations.d/`](mutations.d/) lists planted breaks, each marked
 `NON-VACUITY BREAK`, together with the exact tests that must fail for each one.
+Each crate with rows has a fragment named without the `thalamus-` prefix.
+Plugins, the Pi extension, probes, tests and documentation have their own
+fragments. Assign a row by the source file its break edits, not its test package,
+and preserve order within a fragment. Shared `prebuild` settings, if needed,
+belong only in `00-settings.toml`; none are currently needed. The runner discovers
+the directory from the repository root without flags. Do not create the legacy
+root catalogue alongside the directory: the tool refuses that ambiguous layout.
 The runner is `ckdev-mutate` from the `cortexkit-mutate` crate in
 cortexkit/commons, pinned by `CK_MUTATE_REV` in `ci.yml`. Install that exact
 commit:
@@ -113,10 +120,15 @@ rows on `train/**` pushes (`--diff origin/master`), the whole catalogue on
 Run replays from a clean checkout and never edit files while one runs; reports
 belong under the ignored `target/mutations/`.
 
-A new test that guards a silent failure gets a row in `mutations.toml`: copy the `old`
+A new test that guards a silent failure gets a row in its `mutations.d/` fragment: copy the `old`
 anchor from production code, make the smallest real break, and name the full
 test path in `expect_red` (`cargo test --locked -p <package> --lib -- --list`
 prints it). Keep the row only when a replay of it alone turns that test red.
+
+To verify a split against a single-file revision, run
+`python3 probes/mutation_catalogue_split.py --baseline <revision>` (Python 3.11+).
+It compares all row fields, rejects duplicate ids and checks source-area order.
+The baseline is explicit so later rows are not tested against an obsolete master.
 
 ## Ground rules
 

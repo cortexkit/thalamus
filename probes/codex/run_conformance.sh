@@ -36,7 +36,7 @@ if [[ "${1:-}" == 'mutate' ]]; then
   for id in codex-conformance-dummy-stripping codex-conformance-account-header codex-conformance-lane-isolation; do
     file="$(python3 - "$id" <<'PY'
 import sys, tomllib
-row = next(r for r in tomllib.load(open('mutations.toml', 'rb'))['control'] if r['id'] == sys.argv[1])
+row = next(r for r in tomllib.load(open('mutations.d/core.toml', 'rb'))['control'] if r['id'] == sys.argv[1])
 print(row['file'])
 PY
 )"
@@ -49,7 +49,7 @@ PY
     python3 - "$id" <<'PY'
 from pathlib import Path
 import sys, tomllib
-row = next(r for r in tomllib.load(open('mutations.toml', 'rb'))['control'] if r['id'] == sys.argv[1])
+row = next(r for r in tomllib.load(open('mutations.d/core.toml', 'rb'))['control'] if r['id'] == sys.argv[1])
 path = Path(row['file'])
 source = path.read_text()
 assert source.count(row['old']) == 1, 'mutation anchor must match once'

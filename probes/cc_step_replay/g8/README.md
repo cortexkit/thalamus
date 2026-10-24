@@ -178,7 +178,7 @@ boundary; the replay status helper tees its separate flat-envelope transport cal
 
 A normal build ignores `THALAMUS_HOOK_TEE`, tested by
 `step_contract::tests::hook_tee_env_has_no_effect_without_replay_feature`.
-The `mutations.toml` regression control `cc-replay-hook-tee-is-not-production`
+The catalogue (now `mutations.d/`) regression control `cc-replay-hook-tee-is-not-production`
 deliberately compiles a recorder stub into the normal RPC boundary; it must make
 exactly that no-feature test fail, proving the feature fence is actually tested.
 
