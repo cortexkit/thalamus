@@ -80,6 +80,13 @@ export async function shimExchange(settings, path, request, body, deadline, now 
   }
 }
 
+export function postEvents(settings, sessionID, batch, now = () => performance.now()) {
+  const request = { ...shimEnvelope(sessionID), protocol_version: 4, ...batch };
+  // Event delivery is off the model step. Give it the same bounded transport
+  // budget as finished-window writes, not the synchronous hook's one second.
+  return shimExchange(settings, "/bridge/v4/shim/events", request, JSON.stringify(request), now() + 30_000, now);
+}
+
 // A connection is session-scoped. Neither enqueue nor resync performs I/O or
 // returns a promise to the model hook; open and watch run outside that hook.
 export function connect(settings, sessionID, { push = () => {}, acknowledge = () => {}, cost = null } = {}) {

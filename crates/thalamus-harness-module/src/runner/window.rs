@@ -922,7 +922,7 @@ impl WindowIngest for Runner {
                 "window_ingest_failed"
             })?;
         for message in &batch.messages {
-            self.finish_display(session_ref, &message.mid);
+            self.finish_display(session_ref, &message.mid, &message.message);
         }
         for live in batch.steps.iter().filter_map(|step| step.live.as_ref()) {
             if !batch

@@ -137,6 +137,30 @@ async fn controls_and_display_share_one_sequence_and_gap_is_detectable() {
 }
 
 #[tokio::test]
+async fn events_before_first_window_open_keep_their_control_identity() {
+    let f = active().await;
+    let key = owner().session_ref().unwrap();
+    f.runner
+        .store
+        .write(&key, |tx| tx.put_transport(&json!({})))
+        .unwrap();
+    let mut live = f.runner.subscribe(&owner(), &json!({})).await.unwrap();
+    events(&f, vec![updated(info())], false).await;
+    f.runner.window_state(&key, None).unwrap();
+    f.runner.prepare_window(&key).await.unwrap();
+    events(&f, vec![updated(info())], false).await;
+    let frames = f.runner.poll(&mut live).unwrap();
+    assert_eq!(
+        names(&frames)
+            .iter()
+            .filter(|name| **name == "message_started")
+            .count(),
+        1,
+        "{frames:?}"
+    );
+}
+
+#[tokio::test]
 async fn control_events_survive_queue_overflow() {
     let f = active().await;
     let mut live = f.runner.subscribe(&owner(), &json!({})).await.unwrap();
@@ -145,8 +169,10 @@ async fn control_events_survive_queue_overflow() {
         "parts":[{"id":"call","type":"tool","tool":"read","callID":"native-call","state":{"status":"completed","input":{"path":"a"},"output":"ok","time":{"start":12,"end":20}}}]});
     finished(&f, message).await;
     let frames = f.runner.poll(&mut live).unwrap();
-    let lifecycle: Vec<_> = names(&frames)
-        .into_iter()
+    let lifecycle: Vec<_> = frames
+        .iter()
+        .filter(|frame| frame["kind"] == "control")
+        .filter_map(|frame| frame["event"]["type"].as_str())
         .filter(|name| !name.starts_with("run_"))
         .collect();
     assert_eq!(
@@ -166,6 +192,33 @@ async fn control_events_survive_queue_overflow() {
         .find(|f| f["event"]["type"] == "message_finished")
         .unwrap()["ordinal"]
         .is_number());
+}
+
+#[tokio::test]
+async fn finished_ingestion_resets_display_before_delayed_event_posts() {
+    let f = active().await;
+    let mut live = f.runner.subscribe(&owner(), &json!({})).await.unwrap();
+    events(&f, vec![updated(info()), part("text", "text", "")], false).await;
+    f.runner.poll(&mut live).unwrap();
+    let message = json!({"info":{"id":"answer","role":"assistant","time":{"created":10,"completed":30},"finish":"stop"},
+        "parts":[{"id":"text","type":"text","text":"the whole final answer"}]});
+    finished(&f, message).await;
+    let frames = f.runner.poll(&mut live).unwrap();
+    assert!(names(&frames).contains(&"message_finished"), "{frames:?}");
+    assert!(names(&frames).contains(&"display_reset"), "{frames:?}");
+    events(&f, vec![delta("text", "the whole final answer")], false).await;
+    assert!(f.runner.poll(&mut live).unwrap().is_empty());
+    let page = f.call(&owner(), "session.read", json!({})).await.unwrap();
+    let answer = page["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["mid"] == "answer")
+        .unwrap();
+    assert_eq!(
+        answer["message"]["parts"][0]["text"],
+        "the whole final answer"
+    );
 }
 
 #[tokio::test]

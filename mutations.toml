@@ -18560,6 +18560,77 @@ build_timeout_s = 1800
 
 # Live subscription controls, attach replay, and off-step event delivery.
 [[control]]
+id = "opencode-live-early-events-bind-window-lineage"
+guards = "An event arriving before the shim first opens its window retains its lifecycle identity when that same lineage opens."
+file = "crates/thalamus-harness-module/src/runner/subscribe.rs"
+old = 'if transport["lineage"].is_null() {'
+new = 'if false && transport["lineage"].is_null() { // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-module/src/runner/tests_subscribe.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::subscribe::events_before_first_window_open_keep_their_control_identity"]
+timeout_s = 300
+build_timeout_s = 1800
+
+[[control]]
+id = "opencode-live-events-use-v4-envelope"
+guards = "Live event posts use the protocol version of their v4 endpoint, rather than being rejected as invalid requests."
+file = "opencode-plugin/thalamus/shim/transport.mjs"
+old = 'const request = { ...shimEnvelope(sessionID), protocol_version: 4, ...batch };'
+new = 'const request = { ...shimEnvelope(sessionID), protocol_version: 3, ...batch }; // NON-VACUITY BREAK'
+test_file = "opencode-plugin/thalamus/test/events.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/events.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["event_posts_use_the_v4_window_envelope"]
+list_command = ["python3", "-c", "import json,re,subprocess,sys; result=subprocess.run(['node','--test','--test-reporter=tap','--test-name-pattern',sys.argv[1],'opencode-plugin/thalamus/test/events.test.mjs'],text=True,stdout=subprocess.PIPE); result.check_returncode(); print(json.dumps([m.group(1) for line in result.stdout.splitlines() if (m:=re.fullmatch(r'ok \\d+ - (.+)',line)) and ' # SKIP' not in line]))", "{test}"]
+
+[[control]]
+id = "opencode-live-events-use-off-step-deadline"
+guards = "An off-step live event post is not lost merely because the module takes longer than the synchronous model-hook budget to answer."
+file = "opencode-plugin/thalamus/shim/transport.mjs"
+old = 'return shimExchange(settings, "/bridge/v4/shim/events", request, JSON.stringify(request), now() + 30_000, now);'
+new = 'return shimExchange(settings, "/bridge/v4/shim/events", request, JSON.stringify(request), now() + 1_000, now); // NON-VACUITY BREAK'
+test_file = "opencode-plugin/thalamus/test/events.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/events.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["event_posts_use_the_off_step_transport_budget"]
+list_command = ["python3", "-c", "import json,re,subprocess,sys; result=subprocess.run(['node','--test','--test-reporter=tap','--test-name-pattern',sys.argv[1],'opencode-plugin/thalamus/test/events.test.mjs'],text=True,stdout=subprocess.PIPE); result.check_returncode(); print(json.dumps([m.group(1) for line in result.stdout.splitlines() if (m:=re.fullmatch(r'ok \\d+ - (.+)',line)) and ' # SKIP' not in line]))", "{test}"]
+
+[[control]]
+id = "opencode-live-finished-ingestion-resets-display"
+guards = "Finished ingestion can overtake display posts; retiring live parts signals a reset so a reader can replace missing deltas from the finished body."
+file = "crates/thalamus-harness-module/src/runner/subscribe.rs"
+old = 'if message["info"]["role"] == "assistant" {'
+new = 'if false && message["info"]["role"] == "assistant" { // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-module/src/runner/tests_subscribe.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::subscribe::finished_ingestion_resets_display_before_delayed_event_posts"]
+timeout_s = 300
+build_timeout_s = 1800
+
+[[control]]
+id = "opencode-reconciliation-keeps-concurrent-native-landing"
+guards = "Receipt reconciliation must use a native landing recorded while its point read was in flight, without repeating a terminal transition and refusing the transcript."
+file = "crates/thalamus-harness-module/src/runner/events.rs"
+old = 'Some(resolved) if current.state == ReceiptState::OutcomeUnknown =>'
+new = 'Some(resolved) /* NON-VACUITY BREAK: transition using the stale pre-read receipt */ =>'
+test_file = "crates/thalamus-harness-module/src/runner/tests_send_status.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::send_status::native_landing_during_a_reconciliation_read_is_not_a_transcript_failure"]
+timeout_s = 300
+build_timeout_s = 1800
+
+[[control]]
 id = "opencode-live-window-recovers-controls"
 guards = "Finished window ingestion reconstructs lifecycle controls even if every plugin control was lost."
 file = "crates/thalamus-harness-module/src/runner/window.rs"

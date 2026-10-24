@@ -1,9 +1,40 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createEvents } from "../shim/events.mjs";
+import { postEvents } from "../shim/transport.mjs";
 
 const delta = (text = "x") => ({ type: "message.part.delta", properties: { messageID: "m", partID: "p", field: "text", delta: text } });
 const control = (id) => ({ type: "message.updated", properties: { info: { id, role: "assistant", time: { completed: 1 } } } });
+
+test("event_posts_use_the_v4_window_envelope", async () => {
+  const original = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    const request = JSON.parse(init.body);
+    assert.equal(new URL(url).pathname, "/bridge/v4/shim/events");
+    assert.equal(request.session_id, "session");
+    assert.deepEqual(request.batch, [delta("hello")]);
+    return new Response(JSON.stringify({ protocol_version: 4, request_id: request.request_id, accepted: true }),
+      { status: request.protocol_version === 4 ? 200 : 400 });
+  };
+  try {
+    const reply = await postEvents({ origin: "http://127.0.0.1:1", token: "fake" }, "session", { batch: [delta("hello")], gap: false });
+    assert.equal(reply.accepted, true);
+  } finally { globalThis.fetch = original; }
+});
+
+test("event_posts_use_the_off_step_transport_budget", async () => {
+  const original = globalThis.fetch;
+  let clock = 0;
+  globalThis.fetch = async (_url, init) => {
+    const request = JSON.parse(init.body);
+    clock += 1_500;
+    return new Response(JSON.stringify({ protocol_version: 4, request_id: request.request_id, accepted: true }));
+  };
+  try {
+    const reply = await postEvents({ origin: "http://127.0.0.1:1", token: "fake" }, "session", { batch: [], gap: false }, () => clock);
+    assert.equal(reply.accepted, true);
+  } finally { globalThis.fetch = original; }
+});
 
 test("control_events_survive_queue_overflow", async () => {
   const scheduled = [], posted = [], recovered = [];

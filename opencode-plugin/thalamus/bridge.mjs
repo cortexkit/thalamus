@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { nativeTools } from "./native-tools.mjs";
 import { createShim } from "./shim/index.mjs";
 import { createCost } from "./shim/cost.mjs";
-import { connect, shimEnvelope, shimExchange } from "./shim/transport.mjs";
+import { connect, postEvents } from "./shim/transport.mjs";
 import { numberParts, cleanModelText, exposeModelText } from "./shim/tags.mjs";
 import { hostCompactionRefusal } from "./shim/host-config.mjs";
 import {
@@ -49,10 +49,7 @@ export function createBridge({ env = process.env, now = () => performance.now(),
   let hostRefusalReported = false;
   const cost = createCost();
   const shim = createShim({ now, report, cost, connect, numberParts, cleanModelText, exposeModelText,
-    postEvents: (sessionID, batch) => {
-      const body = { ...shimEnvelope(sessionID), ...batch };
-      return shimExchange(settings, "/bridge/v4/shim/events", body, JSON.stringify(body), now() + DEADLINE_MS, now);
-    } });
+    postEvents: (sessionID, batch) => postEvents(settings, sessionID, batch, now) });
 
   function envelope(sessionID) {
     return { protocol_version: PROTOCOL_VERSION, request_id: randomUUID(), session_id: identity(sessionID) };

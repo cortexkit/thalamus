@@ -1,6 +1,65 @@
 //! Send polling reads the same durable receipt as a retry, without advancing work.
 use super::*;
 
+#[tokio::test]
+async fn native_landing_during_a_reconciliation_read_is_not_a_transcript_failure() {
+    use thalamus_harness::{
+        contract::{DeliveryId, LandedVia},
+        ledger::{LandedEvidence, ReceiptState, Timestamp},
+    };
+
+    let f = fixture();
+    *f.host.defer_next_landing.lock().unwrap() = true;
+    *f.host.defer_next_user_write.lock().unwrap() = true;
+    let started = f
+        .call(&owner(), "session.send", send("hello", "handoff"))
+        .await
+        .unwrap();
+    let key = owner().session_ref().unwrap();
+    let sends: Vec<SendRecord> = f.runner.store.read(&key, |tx| tx.sends()).unwrap();
+    let id = DeliveryId(sends[0].delivery_id.clone());
+    let receipt = f.ledger.lock().unwrap().record(&id).unwrap().unwrap();
+    assert_eq!(receipt.state, ReceiptState::OutcomeUnknown);
+    let landed = ReceiptState::Landed {
+        via: LandedVia::Native,
+        evidence: LandedEvidence::HostHistory {
+            message_id: receipt.host_metadata.unwrap().message_id,
+        },
+    };
+    let host_id = f.host.only();
+    {
+        let mut sessions = f.host.sessions.lock().unwrap();
+        let session = sessions.get_mut(&host_id).unwrap();
+        session.rows.append(&mut session.pending_user_rows);
+    }
+    let (entered, reading) = tokio::sync::oneshot::channel();
+    let (resume, resumed) = tokio::sync::oneshot::channel();
+    *f.host.pause_next_message.lock().unwrap() = Some((entered, resumed));
+    let status = json!({"method":"run.status", "params":{"run_id":started["run_id"]}}).to_string();
+    let binding = owner();
+    let (observed, ()) = tokio::join!(f.runner.dispatch(&binding, status.as_bytes()), async {
+        reading.await.unwrap();
+        f.ledger
+            .lock()
+            .unwrap()
+            .transition(&id, landed.clone(), Timestamp(1_000_001))
+            .unwrap();
+        resume.send(()).unwrap();
+    });
+    let observed: Value = serde_json::from_str(&observed.unwrap()).unwrap();
+    assert_eq!(observed["state"], "active", "{observed}");
+    assert_eq!(
+        f.ledger.lock().unwrap().record(&id).unwrap().unwrap().state,
+        landed
+    );
+    assert!(f.batch_for(&key, vec![]).await);
+    let delivered = f
+        .call(&owner(), "send.status", json!({"send_id":"handoff"}))
+        .await
+        .unwrap();
+    assert_eq!(delivered["delivered"]["as"], "turn", "{delivered}");
+}
+
 async fn status(f: &Fixture, send_id: &str) -> Value {
     f.call(&owner(), "send.status", json!({"send_id": send_id}))
         .await

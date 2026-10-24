@@ -604,11 +604,17 @@ impl Runner {
             .remove(session);
         self.store.window_changed(session);
     }
-    pub(super) fn finish_display(&self, session: &str, mid: &str) {
+    pub(super) fn finish_display(&self, session: &str, mid: &str, message: &Value) {
         let mut states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(state) = states.get_mut(session) {
             state.active.remove(mid);
             state.parts.retain(|(message, _), _| message != mid);
+            if message["info"]["role"] == "assistant" {
+                // Finished ingestion can overtake queued display posts. Retiring
+                // the live parts must tell readers to use the authoritative body,
+                // even when the last text delta has not reached the module.
+                let _ = state.sender.send(json!({"type":"display_reset"}));
+            }
         }
     }
 
@@ -628,6 +634,14 @@ impl Runner {
         let valid = self
             .store
             .write(session, |tx| {
+                let (_, mut transport) = tx.transport()?;
+                if transport["lineage"].is_null() {
+                    // Host events can arrive before the first window open. Bind
+                    // their control identities now so opening that same lineage
+                    // does not mistake them for state from an older lineage.
+                    transport["lineage"] = json!(record.lineage);
+                    tx.put_transport(&transport)?;
+                }
                 let mut valid = Vec::new();
                 for (index, event) in batch.batch.iter().enumerate() {
                     let props = &event["properties"];

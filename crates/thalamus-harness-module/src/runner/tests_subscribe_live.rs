@@ -97,14 +97,20 @@ async fn real_opencode1_subscribe_streams_reasoning_and_a_tool() {
         .collect();
     for name in [
         "message_started",
-        "reasoning_delta",
-        "text_delta",
         "tool_started",
         "tool_finished",
         "message_finished",
         "run_finished",
     ] {
         assert!(types.contains(name), "missing {name}: {types:?}");
+    }
+    for name in ["reasoning_delta", "text_delta"] {
+        assert!(
+            types.contains(name)
+                || types.contains("display_gap")
+                || types.contains("display_reset"),
+            "missing {name} without a display-loss signal: {types:?}"
+        );
     }
     for (index, frame) in frames.iter().enumerate() {
         assert_eq!(frame["seq"], index + 1);
@@ -121,6 +127,51 @@ async fn real_opencode1_subscribe_streams_reasoning_and_a_tool() {
             .unwrap(),
     )
     .unwrap();
+    assert!(
+        page["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["message"]["parts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|part| part["type"] == "text" && part["text"] == "PROBE_DONE")),
+        "{page}"
+    );
+    for row in page["messages"].as_array().unwrap() {
+        for kind in ["message_started", "message_finished"] {
+            assert_eq!(
+                frames
+                    .iter()
+                    .filter(|frame| frame["event"]["type"] == kind
+                        && frame["event"]["mid"] == row["mid"])
+                    .count(),
+                1,
+                "missing or duplicate {kind} for {}: {frames:?}",
+                row["mid"]
+            );
+        }
+        for part in row["message"]["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|part| part["type"] == "tool")
+        {
+            for kind in ["tool_started", "tool_finished"] {
+                assert_eq!(
+                    frames
+                        .iter()
+                        .filter(|frame| frame["event"]["type"] == kind
+                            && frame["event"]["tool_call_id"] == part["callID"])
+                        .count(),
+                    1,
+                    "missing or duplicate {kind} for {}: {frames:?}",
+                    part["callID"]
+                );
+            }
+        }
+    }
     watcher.abort();
     manager.shutdown().await;
     for started in frames

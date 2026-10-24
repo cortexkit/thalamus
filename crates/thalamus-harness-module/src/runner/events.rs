@@ -916,24 +916,32 @@ impl Runner {
                         },
                     })
                 } else if (state == host::HostState::Ended || recovering) && absent {
-                    not_sent = true;
                     Some(ReceiptState::NotSent {
                         reason: NotSentReason::HostExitedBeforeLanding,
                     })
                 } else {
                     None
                 };
-                if let Some(resolved) = resolved {
-                    receipt = self
-                        .ledger
-                        .lock()
-                        .map_err(|_| "ledger mutex poisoned")?
-                        .transition(
+                {
+                    // The native adapter can finish the handoff while the point read
+                    // is in flight. Recheck under the ledger lock so reconciliation
+                    // neither repeats a terminal transition nor replaces its evidence.
+                    let mut ledger = self.ledger.lock().map_err(|_| "ledger mutex poisoned")?;
+                    let current = ledger
+                        .record(&DeliveryId(send.delivery_id.clone()))?
+                        .ok_or("delivery receipt missing during reconciliation")?;
+                    receipt = match resolved {
+                        Some(resolved) if current.state == ReceiptState::OutcomeUnknown => ledger
+                            .transition(
                             &DeliveryId(send.delivery_id.clone()),
                             resolved,
                             Timestamp(now),
-                        )?;
-                } else {
+                        )?,
+                        _ => current,
+                    };
+                }
+                not_sent = matches!(receipt.state, ReceiptState::NotSent { .. });
+                if receipt.state == ReceiptState::OutcomeUnknown {
                     if now >= deadline {
                         if send.delivered.is_none() {
                             send.delivered = Some(Delivered::new("unknown"));

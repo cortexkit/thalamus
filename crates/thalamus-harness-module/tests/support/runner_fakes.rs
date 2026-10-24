@@ -340,6 +340,13 @@ pub struct FakeHost {
     pub refuse_delete: Mutex<bool>,
     pub history_reads: std::sync::atomic::AtomicUsize,
     pub point_reads: std::sync::atomic::AtomicUsize,
+    /// Pause one point read so a test can finish the native handoff before it answers.
+    pub pause_next_message: Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
     pub next: Mutex<u64>,
     pub defer_next_landing: Mutex<bool>,
     pub defer_next_user_write: Mutex<bool>,
@@ -386,6 +393,7 @@ impl FakeHost {
             refuse_delete: Mutex::new(false),
             history_reads: std::sync::atomic::AtomicUsize::new(0),
             point_reads: std::sync::atomic::AtomicUsize::new(0),
+            pause_next_message: Mutex::new(None),
             next: Mutex::new(0),
             defer_next_landing: Mutex::new(false),
             defer_next_user_write: Mutex::new(false),
@@ -789,6 +797,11 @@ impl Host for FakeHost {
     ) -> Result<Option<Box<RawValue>>, ReadError> {
         self.point_reads
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let pause = self.pause_next_message.lock().unwrap().take();
+        if let Some((entered, resume)) = pause {
+            entered.send(()).unwrap();
+            resume.await.unwrap();
+        }
         if self.keys.lock().unwrap().get(key) != Some(&session.0) {
             return Err(ReadError::NotAdmitted);
         }
