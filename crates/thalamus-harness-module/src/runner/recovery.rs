@@ -341,6 +341,7 @@ impl Runner {
         let mut snapshot = self.store.snapshot(session_ref, |tx| {
             let page = tx.full_entry_snapshot(&session.lineage)?;
             Ok(super::store::transcript::FullSnapshot {
+                cut: tx.window_cut(&session.lineage)?,
                 seed: tx
                     .window_first(&session.lineage)?
                     .checked_sub(1)
@@ -492,6 +493,8 @@ impl Runner {
                 tx.forget_pending_native(&edit.mid)?;
             }
             tx.put_transcript(session, &snapshot, &kept_attribution, &runs, None)?;
+            let shared = tx.pending_transition_prefix(&session.lineage)?.map_or(0,|(_,kept)|kept);
+            session.descends_from = shared.checked_sub(1).and_then(|index|snapshot.entries.get(index as usize)).map(|entry|crate::compaction::contract::lineage::DescendsFrom::new(&old_lineage,entry.ordinal)).or_else(||snapshot.cut.as_ref().and_then(|cut|cut.head.as_ref()).map(|head|crate::compaction::contract::lineage::DescendsFrom::new(&head.lineage,head.through_ordinal)));
             for run in runs.iter().filter(|run|run.lineage == session.lineage) { tx.put_run(&run.run_id,run)?; }
             tx.put_session(session, now)?;
             tx.event(json!({"event":"lineage_changed", "lineage_id":session.lineage}));

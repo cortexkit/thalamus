@@ -481,7 +481,7 @@ impl Runner {
             })
             .map_err(|_| UNREADABLE)?;
         for mid in retired {
-            self.finish_display(session_ref, &mid);
+            self.finish_display(session_ref, &mid, &Value::Null);
         }
         compaction
             .activate_cut_numbering(session_ref, &pending.session.lineage)
@@ -747,6 +747,7 @@ impl Runner {
         let attribution = super::read::attribute(&parsed, &owners);
         let now = self.now();
         let snapshot = store::transcript::FullSnapshot {
+            cut: cut.clone(),
             seed: cut.as_ref().and_then(|cut| cut.fold_seed.clone()),
             written_at: raws
                 .iter()
@@ -833,7 +834,7 @@ impl Runner {
             })
             .map_err(|_| UNREADABLE)?;
         for mid in retired {
-            self.finish_display(session_ref, &mid);
+            self.finish_display(session_ref, &mid, &Value::Null);
         }
         if let Some(compaction) = self.compaction() {
             let checkpoint = if same_cut {

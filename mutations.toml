@@ -18619,8 +18619,8 @@ list_command = ["python3", "-c", "import json,re,subprocess,sys; result=subproce
 id = "opencode-live-finished-ingestion-resets-display"
 guards = "Finished ingestion can overtake display posts; retiring live parts signals a reset so a reader can replace missing deltas from the finished body."
 file = "crates/thalamus-harness-module/src/runner/subscribe.rs"
-old = 'if message["info"]["role"] == "assistant" {'
-new = 'if false && message["info"]["role"] == "assistant" { // NON-VACUITY BREAK'
+old = 'if message.is_null() || message["info"]["role"] == "assistant" {'
+new = 'if message.is_null() || false && message["info"]["role"] == "assistant" { // NON-VACUITY BREAK'
 test_file = "crates/thalamus-harness-module/src/runner/tests_subscribe.rs"
 runner = "cargo"
 package = "thalamus-harness-module"

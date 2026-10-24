@@ -612,10 +612,11 @@ impl Runner {
         if let Some(state) = states.get_mut(session) {
             state.active.remove(mid);
             state.parts.retain(|(message, _), _| message != mid);
-            if message["info"]["role"] == "assistant" {
+            if message.is_null() || message["info"]["role"] == "assistant" {
                 // Finished ingestion can overtake queued display posts. Retiring
                 // the live parts must tell readers to use the authoritative body,
-                // even when the last text delta has not reached the module.
+                // even when the last text delta has not reached the module. A
+                // removed source has no surviving body but still needs the reset.
                 let _ = state.sender.send(json!({"type":"display_reset"}));
             }
         }

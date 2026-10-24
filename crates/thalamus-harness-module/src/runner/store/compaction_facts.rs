@@ -155,7 +155,9 @@ impl Tx<'_> {
         start: u64,
         inputs: &[EntryInput<'_>],
     ) -> rusqlite::Result<()> {
-        let mut previous = match start.checked_sub(1) {
+        let prior: Option<u64> = self.tx.query_row("SELECT MAX(ordinal) FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND ordinal<?3",params![self.session_ref,lineage,start],|row|row.get(0))?;
+        let prior = prior.or(self.window_first(lineage)?.checked_sub(1));
+        let mut previous = match prior {
             None => None,
             Some(last) => match self.fact_row(lineage, last)? {
                 Some((folded, own)) => Some((folded, own.run)),

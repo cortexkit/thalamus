@@ -162,6 +162,7 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
   }
 
   function renderTagged(messages, view, map, checkpoint, cutMid = null, state = current, bits = tagRendered) {
+    messages = messages.filter((message) => !view.removedMessages.has(midOf(message)));
     const tagged = tag(messages, checkpoint, cutMid, state, bits, false);
     const original = new Map(messages.map((message) => [midOf(message), message]));
     const output = render(tagged.output, view, map).map((message) => {

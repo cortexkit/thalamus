@@ -1213,7 +1213,7 @@ test("persisted view renders before open answers and writes only on control chan
   const messages = windowHistory(["m0", "m1", "m2"]);
   await restarted.step({}, SESSION, messages);
   assert.deepEqual(messages.map((message) => message.info.id), ["persisted-head", "m1", "m2"]);
-  assert.equal(messages[0].parts[0].text, "§1§ body persisted-head");
+  assert.equal(messages[0].parts[0].text, "body persisted-head");
   assert.deepEqual(restartedModule.batches.at(-1).messages.map(({ mid }) => mid), ["m2"]);
   answer(windowInitial({ view: JSON.parse(text).view }));
   await restarted.settled(SESSION);
@@ -1291,22 +1291,33 @@ test("replacement of the first ordinal retains the numbering anchor id", () => {
   const messages = windowHistory(["marker", "native-summary", "tail", "new"]);
   window.step(messages);
   assert.deepEqual(messages.map((message) => message.info.id), ["tail", "new"]);
-  assert.equal(messages[0].parts[0].text, "§41§ replacement");
+  assert.equal(messages[0].parts[0].text, "replacement");
   assert.equal(messages[1].parts[0].text, "§42§ body new");
 });
 
-test("a view missing the numbering anchor reports a resync and refuses by name", async () => {
+test("a view may replace the raw numbering anchor without renumbering or resync", async () => {
   const module = fakeWindowModule({ initial: windowInitial({ first_ordinal: 9, checkpoint: 40,
     cut: { mid: "marker", summary_mid: "native-summary", first_mid: "tail", digest: digest(windowMessage("marker")) },
     ordinals: [{ from: 9, mids: ["tail"] }] }) });
   const shim = createShim({ connect: module.connect, numberParts: windowNumbers });
   await shim.step({}, SESSION, windowHistory(["marker", "native-summary", "tail"]));
   module.push({ view: { view_version: 1, edits: [{ op: "replace", from: 9, to: 10, messages: [windowMessage("wrong-id")] }] } });
-  const raw = windowHistory(["marker", "native-summary", "tail"]), snapshot = JSON.stringify(raw);
-  await assert.rejects(shim.step({}, SESSION, raw), { reason: REFUSAL_REASON, detail: "cut_missing" });
-  assert.equal(JSON.stringify(raw), snapshot);
-  assert.equal(module.reports.length, 1);
-  assert.equal(module.reports[0].reason, "cut_missing");
+  const raw = windowHistory(["marker", "native-summary", "tail", "next"]);
+  await shim.step({}, SESSION, raw);
+  assert.deepEqual(raw.map((message)=>message.info.id),["wrong-id","next"]);
+  assert.equal(raw[0].parts[0].text,"body wrong-id");
+  assert.equal(raw[1].parts[0].text,"§42§ body next");
+  assert.equal(module.reports.length,0);
+});
+
+test("a missing anchor in the raw window still refuses by name", async () => {
+  const module=fakeWindowModule({initial:windowInitial({first_ordinal:9,checkpoint:40,cut:{mid:"marker",summary_mid:"native-summary",first_mid:"absent",digest:digest(windowMessage("marker"))}})});
+  const shim=createShim({connect:module.connect,numberParts:windowNumbers});
+  const raw=windowHistory(["marker","native-summary","tail"]), snapshot=JSON.stringify(raw);
+  await assert.rejects(shim.step({},SESSION,raw),{reason:REFUSAL_REASON,detail:"cut_missing"});
+  assert.equal(JSON.stringify(raw),snapshot);
+  assert.equal(module.reports.length,1);
+  assert.equal(module.reports[0].reason,"cut_missing");
 });
 
 

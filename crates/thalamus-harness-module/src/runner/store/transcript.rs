@@ -38,6 +38,7 @@ fn own_delivery(value: &Value) -> Option<String> {
 
 pub(crate) struct FullSnapshot {
     pub seed: Option<Value>,
+    pub cut: Option<super::window::WindowCut>,
     pub history: Vec<String>,
     pub written_at: Vec<u64>,
     pub entries: Vec<Entry>,
@@ -101,6 +102,7 @@ impl Tx<'_> {
     pub(crate) fn temporary_full_snapshot(&self, lineage: &str) -> rusqlite::Result<FullSnapshot> {
         let page = self.full_entry_snapshot(lineage)?;
         Ok(FullSnapshot {
+            cut: self.window_cut(lineage)?,
             seed: self
                 .window_first(lineage)?
                 .checked_sub(1)
@@ -161,6 +163,9 @@ impl Tx<'_> {
         let replacement = snapshot.lineage != session.lineage;
         if replacement {
             self.create_lineage(&session.lineage)?;
+            if let Some(cut) = &snapshot.cut {
+                self.set_window_cut(&session.lineage, Some(cut))?;
+            }
             if let Some(seed) = &snapshot.seed {
                 self.put_window_fold_seed(&session.lineage, seed)?;
             }
@@ -198,7 +203,9 @@ impl Tx<'_> {
             if catalog.entry_count != ordinal {
                 self.tx.execute("UPDATE harness_runner_lineage SET entry_count=?3,projection_through=?3 WHERE session_ref=?1 AND lineage=?2", params![self.session_ref,session.lineage,ordinal])?;
             }
-            if self.window_len(&session.lineage)? == 0 {
+            if self.window_len(&session.lineage)? == 0
+                && self.window_cut(&session.lineage)?.is_none()
+            {
                 self.tx.execute("UPDATE harness_runner_window SET first_ordinal=?3 WHERE session_ref=?1 AND lineage=?2", params![self.session_ref,session.lineage,ordinal])?;
             }
             let tag_rendered = prior.map(|e| e.tag_rendered).unwrap_or_else(|| {
@@ -236,6 +243,18 @@ impl Tx<'_> {
             )?;
         }
         if replacement {
+            if let Some(mut cut) = self.window_cut(&session.lineage)? {
+                let end = self.entry_catalog(&session.lineage)?.entry_count;
+                cut.first_mid = self
+                    .host_entry_in(
+                        &session.lineage,
+                        cut.first_ordinal,
+                        end.saturating_sub(1),
+                        true,
+                    )?
+                    .unwrap_or_default();
+                self.set_window_cut(&session.lineage, Some(&cut))?;
+            }
             let prefix = snapshot
                 .entries
                 .iter()
