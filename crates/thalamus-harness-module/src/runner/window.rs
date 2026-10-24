@@ -339,6 +339,8 @@ impl Runner {
             state["step_budget_ms"] = json!(crate::compaction::service::STEP_BASE_MS + crate::compaction::contract::ride::MAX_REWRITE_RIDE_DEADLINE_MS + wait);
             let seq = tx.put_transport(&state)?;
             let mut fields = state.as_object().cloned().ok_or(rusqlite::Error::InvalidQuery)?;
+            #[cfg(feature = "runner-crash-hooks")]
+            fields.insert("capture_steps".into(), json!(std::env::var_os(super::crash_hook::CRASH_DIR_ENV).is_some()));
             fields.remove("render_tags");
             fields.remove("last_step");
             if view_after==Some(None) {fields.insert("seq".into(),json!(seq));}
@@ -983,6 +985,25 @@ impl WindowIngest for Runner {
             super::crash_hook::reached(cortexkit_role_llm_runner::points::TOOL_RESULT_RECORDED);
         }
         self.observe_locked(session_ref).await;
+        #[cfg(feature = "runner-crash-hooks")]
+        {
+            let _ = self.store.snapshot(session_ref, |tx| {
+                crate::compaction::model_capture::record_window_inputs(
+                    session_ref,
+                    batch
+                        .steps
+                        .iter()
+                        .filter_map(|step| step.model_input.as_ref()),
+                    |mid| {
+                        tx.message_assignment(mid)
+                            .ok()
+                            .flatten()
+                            .map(|entry| entry.ordinal)
+                    },
+                );
+                Ok(())
+            });
+        }
         let (acknowledged_proofs, acknowledged_withdrawals) = self
             .store
             .snapshot(session_ref, |tx| {

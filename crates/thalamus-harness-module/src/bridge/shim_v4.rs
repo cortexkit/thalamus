@@ -99,6 +99,9 @@ pub struct Step {
     pub live: Option<Value>,
     #[serde(default)]
     pub passed: Vec<String>,
+    /// Test-only rendered-window trace, requested only by a crash-hook build.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_input: Option<Value>,
 }
 #[derive(Debug, Deserialize, Serialize)]
 pub struct AppliedLanding {

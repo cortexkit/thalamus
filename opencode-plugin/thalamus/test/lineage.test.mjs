@@ -17,9 +17,23 @@ const answer = (id) => ({ info: { id, role: "assistant", time: { completed: 1 } 
 test("module_view_tag_vectors_match", () => {
   const vectors=JSON.parse(readFileSync(new URL("../../../crates/thalamus-harness-module/test-vectors/opencode-view-tags.json",import.meta.url),"utf8"));
   assert.equal(vectors.authority,"thalamus-harness-module::compaction::service::Compaction::numbering");
-  assert.deepEqual(vectors.cases.map((row)=>row.name),["history_head","middle_fold","dropped_placeholder","empty_cut"]);
+  assert.deepEqual(vectors.cases.map((row)=>row.name),["history_head","middle_fold","dropped_placeholder","reminder_carrier","empty_cut"]);
   for (const row of vectors.cases) {
     const window=createWindow({initial:{...initial,lineage:row.name,first_ordinal:row.first_ordinal,checkpoint:row.checkpoint,cut:row.cut??null}});
+    if (row.landings) {
+      window.step(structuredClone(row.raw.slice(0,1)));
+      window.acknowledge({accepted:true,assigned:[{mid:row.raw[0].info.id,ordinal:0}]});
+      window.push({pending_landings:row.landings});
+      const messages=structuredClone(row.raw);
+      window.step(messages);
+      assert.deepEqual(messages,row.expected,row.name);
+      const restarted=createWindow({initial:window.snapshot()});
+      const replay=[...structuredClone(row.raw),user("probe")];
+      restarted.step(replay);
+      assert.deepEqual(replay.slice(0,-1),row.expected,`${row.name}: restart`);
+      assert.equal(replay.at(-1).parts[0].text,`§${row.highest+1}§ probe`);
+      continue;
+    }
     const pair=row.cut?[{info:{id:row.cut.mid,role:"user"},parts:[{type:"compaction"}]},{info:{id:row.cut.summary_mid,role:"assistant",summary:true,time:{completed:1}},parts:[]}]:[];
     const phases=row.phases??[{raw:row.raw,expected:row.expected,highest:row.highest}];
     window.step([...structuredClone(pair),...structuredClone(phases[0].raw)]);
@@ -77,8 +91,43 @@ test("a_landing_never_renumbers_shown_parts", () => {
   const next = [...structuredClone(old), answer("fresh")];
   assert.equal(window.step(next).landing_changed, true);
   assert.equal(next[1].parts[1].text, "§3§ after result");
-  assert.equal(next[2].parts[0].state.output, "§4§ result\n\n§6§ remember");
+  assert.equal(next[2].parts[0].state.output, "§4§ result\n\n§5§ remember");
+  assert.equal(next[2].parts[1].text, "§6§ after result");
   assert.equal(window.lineage, "root");
+});
+
+test("reminder_carrier_numbers_match_rendered_order", () => {
+  const window=createWindow({initial});
+  window.step([user("u")]);
+  window.acknowledge({accepted:true,assigned:[{mid:"u",ordinal:0}]});
+  window.push({pending_landings:[{id:"note",slot:"slot",text:"keep §77§ exactly\n\n🦀",fallback:false}]});
+  const raw=[user("u"),answer("carrier"),user("later")];
+  const messages=structuredClone(raw);
+  const batch=window.step(messages);
+  assert.equal(messages[1].parts[0].state.output,"§2§ result\n\n§3§ keep §77§ exactly\n\n🦀");
+  assert.equal(messages[1].parts[1].text,"§4§ after result");
+  assert.equal(messages[2].parts[0].text,"§5§ later");
+  assert.equal(batch.steps[0].landings[0].tag,3);
+  assert.equal(batch.steps[0].landings[0].rendered,"\n\n§3§ keep §77§ exactly\n\n🦀");
+  const restarted=createWindow({initial:window.snapshot()});
+  const replay=structuredClone(raw);
+  restarted.step(replay);
+  assert.deepEqual(replay,messages);
+});
+
+test("window_capture_is_opt_in_and_records_native_parts_before_host_reuse", () => {
+  const window=createWindow({initial:{...initial,capture_steps:true}});
+  const messages=[user("u"),answer("carrier")];
+  const first=window.step(messages).steps[0].model_input;
+  assert.equal(first.messages[1].info.id,"carrier");
+  assert.equal(first.messages[1].parts[0].id,"carrier-call");
+  assert.equal(first.messages[1].parts[0].state.output,"§2§ result");
+  messages[1].parts[0].state.output="host reused this object";
+  assert.equal(first.messages[1].parts[0].state.output,"§2§ result");
+  const second=window.step([user("u"),answer("carrier")]).steps[0].model_input;
+  assert.notEqual(first.id,second.id);
+  const normal=createWindow({initial});
+  assert.equal(normal.step([user("u")]).steps[0].model_input,undefined);
 });
 
 test("steady_steps_never_call_cut_handshake", async () => {

@@ -145,6 +145,44 @@ fn generated() -> Value {
     paint(&mut expected[2], 0, numbers.number_of("b", "0").unwrap());
     cases.push(json!({"name":"dropped_placeholder","first_ordinal":0,"checkpoint":0,"raw":raw,"edits":view,"expected":expected,"highest":numbers.highest()}));
 
+    let carrier = json!({"info":{"id":"carrier","role":"assistant","time":{"completed":1}},"parts":[
+        {"id":"tool","type":"tool","tool":"read","callID":"call","state":{"status":"completed","input":{},"output":"result"}},
+        {"id":"after","type":"text","text":"after result"}]});
+    let reminder = json!({"info":{"id":"delivered","role":"user","thalamus_delivery":{"mode":"tool_result","call_key":"tool"}},"parts":[{"type":"text","text":"keep §77§ verbatim"}]});
+    let stored = vec![text("u", "go"), carrier, text("later", "later"), reminder];
+    let numbers = numbered("reminder-carrier", 0, 0, &stored);
+    assert_eq!(numbers.number_of("carrier", "0"), Some(2));
+    assert_eq!(numbers.number_of("delivered", "0"), Some(3));
+    assert_eq!(numbers.number_of("carrier", "1"), Some(4));
+    assert_eq!(numbers.number_of("later", "0"), Some(5));
+    let raw = stored[..3].to_vec();
+    let mut expected = raw.clone();
+    paint(&mut expected[0], 0, numbers.number_of("u", "0").unwrap());
+    paint(
+        &mut expected[1],
+        0,
+        numbers.number_of("carrier", "0").unwrap(),
+    );
+    let output = expected[1]["parts"][0]["state"]["output"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    expected[1]["parts"][0]["state"]["output"] = json!(format!(
+        "{output}\n\n§{}§ keep §77§ verbatim",
+        numbers.number_of("delivered", "0").unwrap()
+    ));
+    paint(
+        &mut expected[1],
+        1,
+        numbers.number_of("carrier", "1").unwrap(),
+    );
+    paint(
+        &mut expected[2],
+        0,
+        numbers.number_of("later", "0").unwrap(),
+    );
+    cases.push(json!({"name":"reminder_carrier","first_ordinal":0,"checkpoint":0,"raw":raw,"edits":[],"landings":[{"id":"reminder","slot":"slot","text":"keep §77§ verbatim","fallback":false}],"expected":expected,"highest":numbers.highest()}));
+
     let empty: Vec<Value> = Vec::new();
     let numbers = numbered("empty-cut", 3, 2, &empty);
     assert_eq!(numbers.highest(), 3);
@@ -165,6 +203,7 @@ fn generated() -> Value {
             "history_head",
             "middle_fold",
             "dropped_placeholder",
+            "reminder_carrier",
             "empty_cut"
         ]
     );

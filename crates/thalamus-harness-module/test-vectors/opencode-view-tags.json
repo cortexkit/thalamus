@@ -371,6 +371,131 @@
       ]
     },
     {
+      "checkpoint": 0,
+      "edits": [],
+      "expected": [
+        {
+          "info": {
+            "id": "u",
+            "role": "user"
+          },
+          "parts": [
+            {
+              "id": "u-text",
+              "text": "§1§ go",
+              "type": "text"
+            }
+          ]
+        },
+        {
+          "info": {
+            "id": "carrier",
+            "role": "assistant",
+            "time": {
+              "completed": 1
+            }
+          },
+          "parts": [
+            {
+              "callID": "call",
+              "id": "tool",
+              "state": {
+                "input": {},
+                "output": "§2§ result\n\n§3§ keep §77§ verbatim",
+                "status": "completed"
+              },
+              "tool": "read",
+              "type": "tool"
+            },
+            {
+              "id": "after",
+              "text": "§4§ after result",
+              "type": "text"
+            }
+          ]
+        },
+        {
+          "info": {
+            "id": "later",
+            "role": "user"
+          },
+          "parts": [
+            {
+              "id": "later-text",
+              "text": "§5§ later",
+              "type": "text"
+            }
+          ]
+        }
+      ],
+      "first_ordinal": 0,
+      "highest": 5,
+      "landings": [
+        {
+          "fallback": false,
+          "id": "reminder",
+          "slot": "slot",
+          "text": "keep §77§ verbatim"
+        }
+      ],
+      "name": "reminder_carrier",
+      "raw": [
+        {
+          "info": {
+            "id": "u",
+            "role": "user"
+          },
+          "parts": [
+            {
+              "id": "u-text",
+              "text": "go",
+              "type": "text"
+            }
+          ]
+        },
+        {
+          "info": {
+            "id": "carrier",
+            "role": "assistant",
+            "time": {
+              "completed": 1
+            }
+          },
+          "parts": [
+            {
+              "callID": "call",
+              "id": "tool",
+              "state": {
+                "input": {},
+                "output": "result",
+                "status": "completed"
+              },
+              "tool": "read",
+              "type": "tool"
+            },
+            {
+              "id": "after",
+              "text": "after result",
+              "type": "text"
+            }
+          ]
+        },
+        {
+          "info": {
+            "id": "later",
+            "role": "user"
+          },
+          "parts": [
+            {
+              "id": "later-text",
+              "text": "later",
+              "type": "text"
+            }
+          ]
+        }
+      ]
+    },
+    {
       "checkpoint": 3,
       "cut": {
         "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",

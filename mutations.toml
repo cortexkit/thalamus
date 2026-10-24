@@ -18904,13 +18904,39 @@ build_timeout_s = 1800
 id = "opencode-view-tags-number-raw-before-render"
 guards = "The module's raw-window numbers survive folds and placeholders; authored heads never allocate numbers."
 file = "opencode-plugin/thalamus/shim/window.mjs"
-old = "    const tagged = tag(messages, checkpoint, cutMid, state, bits, false);"
+old = "    const tagged = tag(messages, checkpoint, cutMid, state, bits, false, reservations);"
 new = "    return tag(render(messages, view, map), checkpoint, cutMid, state, bits); // NON-VACUITY BREAK: number the compacted view instead"
 test_file = "opencode-plugin/thalamus/test/lineage.test.mjs"
 runner = "command"
 command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/lineage.test.mjs"]
 test_count_pattern = "# tests {count}\n# suites"
 expect_red = ["module_view_tag_vectors_match"]
+
+[[control]]
+id = "opencode-reminder-number-at-carrier"
+guards = "A reminder keeps its literal bytes and takes the number immediately after its carrier, before following parts."
+file = "opencode-plugin/thalamus/shim/window.mjs"
+old = "const number = tagged.landingNumbers.get(carrier.info.id)[applied.length];"
+new = "const number = ++tagged.highest; // NON-VACUITY BREAK: number the reminder at the end"
+test_file = "opencode-plugin/thalamus/test/lineage.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/lineage.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["reminder_carrier_numbers_match_rendered_order"]
+
+[[control]]
+id = "opencode-window-model-input-capture"
+guards = "Window confirmations record the actual rendered native parts, deduplicate replays, and wait for durable ordinal assignment."
+file = "crates/thalamus-harness-module/src/runner/window.rs"
+old = ".filter_map(|step| step.model_input.as_ref()),"
+new = ".filter_map(|step| step.model_input.as_ref().filter(|_| false)), // NON-VACUITY BREAK: discard the real window trace"
+test_file = "crates/thalamus-harness-module/src/runner/tests_model_capture.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+features = ["runner-crash-hooks"]
+select = "expected"
+expect_red = ["runner::tests::compaction_tests::model_capture_tests::window_confirmations_capture_actual_parts_once_after_native_assignment"]
 
 [[control]]
 id = "opencode-revert-never-reads-host-history"

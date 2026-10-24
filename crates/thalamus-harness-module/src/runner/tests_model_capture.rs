@@ -111,3 +111,99 @@ async fn non_compaction_plain_and_tag_only_steps_are_captured() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[tokio::test]
+async fn window_confirmations_capture_actual_parts_once_after_native_assignment() {
+    const NAME: &str = "runner::tests::compaction_tests::model_capture_tests::window_confirmations_capture_actual_parts_once_after_native_assignment";
+    if let Some(root) = std::env::var_os(CAPTURE_ROOT) {
+        use crate::bridge::shim_v4::Step;
+        let path =
+            std::path::Path::new(&root).join(crate::compaction::model_capture::MODEL_INPUTS_FILE);
+        let h = hosted();
+        h.admit().await;
+        let session = h.f.runner.session(&h.session_ref()).unwrap().unwrap();
+        let raw =
+            h.f.runner
+                .store
+                .snapshot(&h.session_ref(), |tx| {
+                    tx.temporary_full_snapshot(&session.lineage)
+                })
+                .unwrap()
+                .history;
+        let mut messages: Vec<Value> = raw
+            .iter()
+            .map(|raw| serde_json::from_str(raw).unwrap())
+            .collect();
+        messages[0]["parts"][0]["text"] = json!("§1§ exactly what the shim rendered");
+        assert!(!path.exists(), "opening a window is not a model step");
+        for _ in 0..2 {
+            h.f.batch_for(
+                &h.session_ref(),
+                vec![Step {
+                    model_input: Some(json!({"id":"first-window-step","messages":messages})),
+                    ..Default::default()
+                }],
+            )
+            .await;
+        }
+        let lines: Vec<Value> = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            lines.len(),
+            1,
+            "transport replay must not invent a model call"
+        );
+        assert_eq!(lines[0]["entries"][0]["message"], messages[0]);
+        let captured: Vec<ModelEntry> =
+            serde_json::from_value(lines[0]["entries"].clone()).unwrap();
+        assert_eq!(
+            captured[0].source,
+            EntrySource::Message {
+                ordinal: 0,
+                mid: messages[0]["info"]["id"].as_str().unwrap().into()
+            }
+        );
+        let later = json!({"info":{"id":"later-native","role":"user"},"parts":[{"id":"later-part","type":"text","text":"later"}]});
+        h.f.batch_for(
+            &h.session_ref(),
+            vec![Step {
+                model_input: Some(json!({"id":"second-window-step","messages":[later]})),
+                ..Default::default()
+            }],
+        )
+        .await;
+        assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 1);
+        h.f.host.push_raw(&later.to_string());
+        h.f.observe(&h.session_ref()).await;
+        let lines: Vec<Value> = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            lines.len(),
+            2,
+            "a deferred tail is captured once its native ordinal exists"
+        );
+        assert_eq!(lines[1]["entries"][0]["message"], later);
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+        .env(CAPTURE_ROOT, root.path())
+        .env(crate::runner::crash_hook::CRASH_DIR_ENV, root.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

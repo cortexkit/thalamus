@@ -168,6 +168,71 @@ pub(crate) fn record(session_ref: &str, entries: &[ModelEntry]) {
     }
 }
 
+/// Bind the shim's rendered window to durable native identities after ingestion.
+/// A captured window may arrive before its messages have durable ordinals. Keep
+/// it pending until a later ingestion batch assigns those ordinals, rather than
+/// inventing source identities from a provider's wire request.
+pub(crate) fn record_window_inputs<'a>(
+    session_ref: &str,
+    inputs: impl Iterator<Item = &'a Value>,
+    mut ordinal: impl FnMut(&str) -> Option<u64>,
+) {
+    use std::collections::{BTreeMap, HashSet};
+    use std::sync::{Mutex, OnceLock};
+    let Some(dir) = std::env::var_os(crate::runner::crash_hook::CRASH_DIR_ENV).map(PathBuf::from)
+    else {
+        return;
+    };
+    if !crate::runner::crash_hook::owner_only(&dir) {
+        return;
+    }
+    #[derive(Default)]
+    struct Traces {
+        pending: BTreeMap<(PathBuf, String, String), Value>,
+        recorded: HashSet<(PathBuf, String, String)>,
+    }
+    static TRACES: OnceLock<Mutex<Traces>> = OnceLock::new();
+    let mut traces = TRACES.get_or_init(Default::default).lock().unwrap();
+    for input in inputs {
+        if let Some(id) = input["id"].as_str() {
+            let key = (dir.clone(), session_ref.to_owned(), id.to_owned());
+            if !traces.recorded.contains(&key) {
+                traces.pending.entry(key).or_insert_with(|| input.clone());
+            }
+        }
+    }
+    let mut ready = Vec::new();
+    for (key, input) in &traces.pending {
+        if key.0 != dir || key.1 != session_ref {
+            continue;
+        }
+        let Some(messages) = input["messages"].as_array() else {
+            continue;
+        };
+        let entries: Option<Vec<ModelEntry>> = messages
+            .iter()
+            .map(|message| {
+                let mid = message["info"]["id"].as_str()?;
+                Some(ModelEntry::new(
+                    EntrySource::Message {
+                        ordinal: ordinal(mid)?,
+                        mid: mid.into(),
+                    },
+                    message.clone(),
+                ))
+            })
+            .collect();
+        if let Some(entries) = entries {
+            record(session_ref, &entries);
+            ready.push(key.clone());
+        }
+    }
+    for key in ready {
+        traces.pending.remove(&key);
+        traces.recorded.insert(key);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

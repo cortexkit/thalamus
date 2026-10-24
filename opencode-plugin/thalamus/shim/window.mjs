@@ -1,5 +1,5 @@
 import { digest } from "./digest.mjs";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { compile, render } from "./view.mjs";
 import { ordinalMap, ordinalRanges } from "./persist.mjs";
 import { createCost } from "./cost.mjs";
@@ -35,6 +35,7 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
     tagRendered.set(mid, bit);
   }
   let current = metadata(initial ?? {});
+  let captureSteps = initial?.capture_steps === true;
   let pending = null;
   let raw = [];
   let positions = new Map();
@@ -104,19 +105,28 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
     if (!tagRendered.has(mid)) tagRendered.set(mid, current.render_tags);
   }
 
-  function tag(messages, checkpoint, cutMid = null, state = current, bits = tagRendered, paint = true) {
+  function tag(messages, checkpoint, cutMid = null, state = current, bits = tagRendered, paint = true, reservations = new Map()) {
     // Every counted part advances numbering. Historical bits select cleaning;
     // the session's current policy separately controls visible number prefixes.
     const parts = [];
-    const extra = new Map();
+    const slots = new Map(), landingSlots = new Map();
     for (const message of messages) {
-      for (const part of message.parts) parts.push({ mid: midOf(message), role: message.info.role, part, tagRendered: bits.get(midOf(message)) ?? state.render_tags });
-      const count = (state.landed.parts.get(midOf(message)) ?? []).filter((edit) => typeof message.parts[edit.part]?.state?.output === "string").length;
-      extra.set(midOf(message), count);
-      // A reminder has its own user entry even though its text reaches OpenCode
-      // inside a tool result. Reserve that entry's counted part before the next
-      // message so rebuilding a view never reuses its number.
-      for (let index = 0; index < count; index++) parts.push({ mid: `${midOf(message)}:landing:${index}`, role: "user", part: { id: "text", type: "text", text: "landing" }, tagRendered: false });
+      const mid = midOf(message), positions = [], fresh = [];
+      let landingIndex = 0;
+      for (const [index, part] of message.parts.entries()) {
+        positions.push(parts.length);
+        parts.push({ mid, role: message.info.role, part, tagRendered: bits.get(mid) ?? state.render_tags });
+        const saved = (state.landed.parts.get(mid) ?? []).filter((edit) => edit.part === index && typeof part.state?.output === "string").length;
+        const count = reservations.get(mid)?.part === index ? reservations.get(mid).count : 0;
+        // A delivered user entry renders inside its carrier tool output. Reserve
+        // its number there, before later parts, on both delivery and replay.
+        for (let extra = 0; extra < saved + count; extra++) {
+          if (extra >= saved) fresh.push(parts.length);
+          parts.push({ mid: `${mid}:landing:${landingIndex++}`, role: "user", part: { id: "text", type: "text", text: "landing" }, tagRendered: false });
+        }
+      }
+      slots.set(mid, positions);
+      landingSlots.set(mid, fresh);
     }
     cost.tagged.increment(parts.length);
     let anchor = cutMid;
@@ -132,14 +142,19 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
     if (!Array.isArray(numbers) || numbers.length !== parts.length) throw invalid();
     const tags = new Map();
     const numbered = new Map();
-    let offset = 0, highest = checkpoint;
+    let highest = checkpoint;
+    for (const n of numbers) {
+      if (n !== null && (!Number.isSafeInteger(n) || n <= 0)) throw invalid();
+      if (n !== null) highest = Math.max(highest, n);
+    }
+    const landingNumbers = new Map([...landingSlots].map(([mid, positions]) => [mid, positions.map((index) => numbers[index])]));
     const output = messages.map((message) => {
       const bit = bits.get(midOf(message)) ?? state.render_tags;
       const rendered = [];
       const messageTags = [];
       const partNumbers = [];
-      for (const part of message.parts) {
-        const n = numbers[offset++];
+      for (const [index, part] of message.parts.entries()) {
+        const n = numbers[slots.get(midOf(message))[index]];
         partNumbers.push(n);
         if (n !== null && (!Number.isSafeInteger(n) || n <= 0)) throw invalid();
         if (n !== null) {
@@ -152,19 +167,25 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
       }
       tags.set(midOf(message), messageTags);
       numbered.set(midOf(message), partNumbers);
-      for (let index = 0; index < extra.get(midOf(message)); index++) {
-        const n = numbers[offset++];
-        if (n !== null) highest = Math.max(highest, n);
-      }
       return { ...message, parts: rendered };
     });
-    return { output, highest, tags, numbered };
+    return { output, highest, tags, numbered, landingNumbers };
   }
 
-  function renderTagged(messages, view, map, checkpoint, cutMid = null, state = current, bits = tagRendered) {
+  function renderTagged(messages, view, map, checkpoint, cutMid = null, state = current, bits = tagRendered, landingCount = 0) {
     messages = messages.filter((message) => !view.removedMessages.has(midOf(message)));
-    const tagged = tag(messages, checkpoint, cutMid, state, bits, false);
     const original = new Map(messages.map((message) => [midOf(message), message]));
+    const reservations = new Map();
+    if (landingCount) {
+      const carrier = render(messages, view, map).findLast((message) => original.has(midOf(message)) && message.info?.role === "assistant" && message.parts.some((part) => part.type === "tool" && part.state?.status === "completed" && typeof part.state.output === "string"));
+      if (carrier) {
+        const removed = new Set((view.parts.get(midOf(carrier)) ?? []).filter((edit) => edit.op === "remove_part").map((edit) => edit.part));
+        const positions = original.get(midOf(carrier)).parts.map((_, index) => index).filter((index) => !removed.has(index));
+        const at = carrier.parts.findLastIndex((part) => part.type === "tool" && part.state?.status === "completed" && typeof part.state.output === "string");
+        reservations.set(midOf(carrier), { part: positions[at], count: landingCount });
+      }
+    }
+    const tagged = tag(messages, checkpoint, cutMid, state, bits, false, reservations);
     const output = render(tagged.output, view, map).map((message) => {
       const raw = original.get(midOf(message));
       if (!raw || !state.render_tags || view.authoredInfo?.has(message.info)) return message;
@@ -305,6 +326,7 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
     staged = incoming.filter((landing) => !spent.has(landing.slot) && !passed.has(landing.id));
   }
   function push(change, { save = true, stage = true } = {}) {
+    if (typeof change.capture_steps === "boolean") captureSteps = change.capture_steps;
     if (deleted) return;
     const prior = pending ?? current;
     if (Number.isSafeInteger(change.seq) && change.seq < (prior.seq ?? 0)) return;
@@ -556,7 +578,7 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
       if (reason) resync({ lineage: current.lineage, cut: current.cut, reason, messages: raw });
       const { suffix, split } = phase;
       const visible = suffix.filter((message) => !hiddenMarker(message, current));
-      const tagged = appendLandings(renderTagged(visible, suffixView(), ordinals, current.highest));
+      const tagged = appendLandings(renderTagged(visible, suffixView(), ordinals, current.highest, null, current, tagRendered, staged.length));
       const applied = [];
       // A staged send can use only a fresh result-bearing request. The suffix is
       // the new input, so a result sent before staging cannot receive a late edit.
@@ -565,7 +587,7 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
         const part = carrier.parts.findLastIndex((part) => part.type === "tool" && part.state?.status === "completed" && typeof part.state.output === "string");
         const edits = [...current.view.edits];
         for (const landing of staged) {
-          const number = ++tagged.highest;
+          const number = tagged.landingNumbers.get(carrier.info.id)[applied.length];
           const receipt = { id: landing.id, slot: landing.slot, mid: carrier.info.id, part,
             call_key: carrier.parts[part].id ?? carrier.parts[part].callID,
             ...(current.render_tags ? { tag: number } : {}), rendered: `\n\n${current.render_tags ? `§${number}§ ` : ""}${landing.text}` };
@@ -615,6 +637,9 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
       const confirmation = { included_through_mid: through, landings: receipts, staged: this.staged,
         passed: this.passed,
         steers: steerReceipts.map((steer) => steer.id) };
+      // The conformance recorder observes the actual window sent to OpenCode,
+      // asynchronously with its existing confirmation, never a second step call.
+      if (captureSteps) confirmation.model_input = { id: randomUUID(), messages: structuredClone(messages) };
       steps = [confirmation];
       return { lineage: current.lineage, base: current.acked ? { mid: current.acked.mid, ordinal: current.acked.ordinal } : null,
         messages: added, steps: [confirmation], replay, landing_changed: applied.length > 0 || carried.length > 0,
