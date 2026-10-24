@@ -12,7 +12,9 @@ fn provider(harness: &str) -> Binding {
 fn writes(f: &Fixture) -> (u64, u64) {
     (
         f.store.with_conn(|conn| Ok(conn.total_changes())).unwrap(),
-        f.runner.store.write_transactions(),
+        // Read after this call's own two statements, so that counting does not itself
+        // change the store's change count.
+        f.store.with_conn(|conn| Ok(conn.total_changes())).unwrap(),
     )
 }
 
@@ -549,4 +551,50 @@ async fn unadvertised_output_refs_refuse_plans_before_writes() {
         assert_eq!(refusal.detail.unwrap()["field"], "method");
         assert_eq!(writes(&f), before);
     }
+}
+
+/// A plan whose single system-text item names no preset is refused by `session.send` as
+/// `system_text_preset_required` with the provider module in `detail.provider`, before any
+/// provider is fetched: llm-runner's contract (`CONTRACT.md` §10.1) admits such an item only
+/// to a runner declaring `system_text_default`, which this runner does not.
+#[tokio::test]
+async fn preset_less_system_text_is_refused_by_code_and_provider() {
+    let f = fixture();
+    let mut plan = worker_plan();
+    plan["system_text_items"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("preset");
+    let params = json!({
+        "prompt": "admit preset-less system text",
+        "send_id": "preset-less",
+        "model": {"provider": "anthropic", "model": "claude-opus-5"},
+        "plan": plan,
+    });
+    // `session.send` is the runner's only plan admission: it is the op the `plans` group
+    // covers, and `session.refresh` and `session.adopt` are not served here.
+    let before = writes(&f);
+    let refusal = f
+        .call(&owner(), "session.send", params)
+        .await
+        .expect_err("a preset-less system-text item was admitted");
+    assert_eq!(refusal.code, errors::SYSTEM_TEXT_PRESET_REQUIRED);
+    let detail: errors::SystemTextPresetRequiredDetail = serde_json::from_value(
+        refusal
+            .detail
+            .clone()
+            .unwrap_or_else(|| panic!("refused without the provider detail")),
+    )
+    .unwrap();
+    assert_eq!(detail.provider, "prefrontal-core");
+    // The refusal is terminal, and nothing the admission would write exists: no session
+    // record, send, run or event, no host launch and no provider fetch.
+    assert!(!errors::is_retryable(&refusal.code));
+    assert_eq!(writes(&f), before, "the refused send wrote");
+    assert_eq!(f.sessions_written(), 0, "the refused send wrote a session");
+    assert!(f.host.launches.lock().unwrap().is_empty(), "it launched");
+    assert!(
+        f.provider.requests.lock().unwrap().is_empty(),
+        "it fetched a plan item"
+    );
 }

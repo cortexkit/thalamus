@@ -1,7 +1,7 @@
 # The harness module as an `llm-runner/v1` runner (OpenCode 1)
 
 `ck-thalamus-harness` serves the CortexKit `llm-runner/v1` role
-(`cortexkit-role-llm-runner` **=0.6.4**, published on crates.io) for sessions it runs in a private OpenCode 1
+(`cortexkit-role-llm-runner` **=0.6.5**, published on crates.io) for sessions it runs in a private OpenCode 1
 host. A consumer drives these sessions exactly as it drives any other runner: every op
 is a `{method, params}` request on a session-bound management route to
 `thalamus-harness`. The session is `(harness, project_root, session)`: the harness and
@@ -690,7 +690,7 @@ ended run.
 ## 0.3.0 capability and landing matrix
 
 This matrix and the 0.7.0 kit handoff below are historical. The current describe
-surface is listed above; current 0.12.2 live-kit instructions and user-command
+surface is listed above; current 0.12.3 live-kit instructions and user-command
 fixtures are in [the conformance probe README](../probes/harness-llm-runner-conformance/README.md).
 
 Only the groups marked **served** appear in `role.describe`. A refused op gets

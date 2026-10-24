@@ -1597,6 +1597,9 @@ mod readiness;
 #[path = "tests_part_identity.rs"]
 mod part_identity;
 
+#[path = "tests_preset.rs"]
+mod preset_items;
+
 #[path = "tests_projections.rs"]
 mod projections;
 

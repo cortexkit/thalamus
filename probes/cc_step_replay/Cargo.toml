@@ -24,7 +24,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time",
 subc-client-rs = "=0.31.0"
 async-trait = "0.1"
 cortexkit-role-compaction-provider = "=0.6.0"
-cortexkit-role-llm-runner = "=0.6.4"
+cortexkit-role-llm-runner = "=0.6.5"
 cortexkit-role-tool-provider = "=0.13.0"
 cortexkit-bus-testkit = "=0.2.0"
 
