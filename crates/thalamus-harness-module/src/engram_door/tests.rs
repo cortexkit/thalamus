@@ -3,6 +3,7 @@ use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
 };
+use thalamus_harness::agent_data::DigestWriter;
 
 use thalamus_harness::agent_data::allocation_probe::{AllocationProbe, MeasuredAllocator};
 #[global_allocator]
@@ -25,6 +26,28 @@ struct State {
     corrupt_digest: bool,
     lost_admit_reply: bool,
     mismatched_admit_reply: bool,
+    /// How `session.checkpoint` and `session.trim` behave.
+    trimming: Trimming,
+    /// Every offset where an admitted record starts or ends.
+    records: BTreeMap<(String, String), std::collections::BTreeSet<u64>>,
+    checkpoints: BTreeMap<(String, String), BTreeMap<u64, u64>>,
+    requested_floor: BTreeMap<(String, String), u64>,
+    committed_floor: BTreeMap<(String, String), u64>,
+    /// A refusal every call of this method returns while set.
+    refuse: Option<(String, String)>,
+}
+/// The fake plane's trimming support, as Engram's free probe reports it.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Trimming {
+    /// A door that predates the retention calls.
+    #[default]
+    Unwired,
+    /// The plane answers `unavailable`.
+    Unavailable,
+    /// The plane answers `plane_version_unsupported`.
+    Off,
+    /// The plane checks checkpoints and trims.
+    On,
 }
 #[derive(Clone)]
 pub(crate) struct FakeClient {
@@ -44,6 +67,15 @@ impl FakeDoor {
             .streams
             .get_mut(&(reference.into(), STREAM.into()))
             .unwrap()[0] ^= 1;
+    }
+    /// Flip one byte Engram holds, as another writer's bytes would differ.
+    pub(crate) fn damage_stream_at(&self, reference: &str, offset: u64) {
+        self.state
+            .lock()
+            .unwrap()
+            .streams
+            .get_mut(&(reference.into(), STREAM.into()))
+            .unwrap()[offset as usize] ^= 1;
     }
     pub(crate) fn handoff_complete(&self) {
         self.state.lock().unwrap().cuts.clear();
@@ -114,6 +146,55 @@ impl FakeDoor {
     pub(crate) fn calls(&self) -> Vec<(String, Value)> {
         self.state.lock().unwrap().calls.clone()
     }
+    pub(crate) fn set_trimming(&self, trimming: Trimming) {
+        self.state.lock().unwrap().trimming = trimming;
+    }
+    /// Make every call of `method` refuse with `code` (or stop with `None`).
+    pub(crate) fn refuse(&self, refusal: Option<(&str, &str)>) {
+        self.state.lock().unwrap().refuse = refusal.map(|(m, c)| (m.into(), c.into()));
+    }
+    pub(crate) fn checkpoints(&self, session: &str) -> Vec<(u64, u64)> {
+        self.state
+            .lock()
+            .unwrap()
+            .checkpoints
+            .get(&(session.into(), STREAM.into()))
+            .map(|c| c.iter().map(|(s, e)| (*s, *e)).collect())
+            .unwrap_or_default()
+    }
+    /// The requested and the committed floor of a stream.
+    pub(crate) fn floors(&self, session: &str) -> (u64, u64) {
+        let state = self.state.lock().unwrap();
+        let key = (session.to_owned(), STREAM.to_owned());
+        (
+            state.requested_floor.get(&key).copied().unwrap_or(0),
+            state.committed_floor.get(&key).copied().unwrap_or(0),
+        )
+    }
+    /// Commit a floor directly, as if a trim had been folded earlier.
+    pub(crate) fn commit_floor(&self, session: &str, floor: u64) {
+        let mut state = self.state.lock().unwrap();
+        let key = (session.to_owned(), STREAM.to_owned());
+        state.requested_floor.insert(key.clone(), floor);
+        state.committed_floor.insert(key, floor);
+    }
+}
+/// A refusal carrying Engram's `detail`, as a module error frame does.
+fn refused_with(code: &str, detail: Value) -> DoorError {
+    DoorError {
+        code: code.into(),
+        expected_offset: None,
+        cause: Some(Box::new(DoorCause {
+            kind: CauseKind::ModuleError,
+            code: code.into(),
+            route_open_code: None,
+            outcome: None,
+            message: None,
+            detail: Some(detail),
+            text: code.into(),
+            elapsed_ms: 0,
+        })),
+    }
 }
 fn refused(code: &str) -> DoorError {
     DoorError {
@@ -136,6 +217,11 @@ impl Client for FakeClient {
         let key = (session.to_owned(), self.principal.clone());
         let mut state = self.door.state.lock().unwrap();
         state.calls.push((method.into(), params.clone()));
+        if let Some((refused_method, code)) = &state.refuse {
+            if refused_method == method {
+                return Err(refused(code));
+            }
+        }
         match method {
             "session.admit" => {
                 let bytes = unhex(
@@ -164,8 +250,12 @@ impl Client for FakeClient {
                         cause: None,
                     });
                 }
+                let start = stream.len() as u64;
                 stream.extend(bytes);
                 let end = stream.len() as u64;
+                let records = state.records.entry(key.clone()).or_default();
+                records.insert(start);
+                records.insert(end);
                 if std::mem::take(&mut state.lost_admit_reply) {
                     return Err(refused("unavailable"));
                 }
@@ -180,7 +270,68 @@ impl Client for FakeClient {
                     json!({"durableOffset":end,"cloudOffset":state.cloud.get(&key).copied().unwrap_or(0)}),
                 )
             }
+            "session.checkpoint" | "session.trim" => {
+                match state.trimming {
+                    Trimming::Unwired => return Err(refused("invalid_request")),
+                    Trimming::Unavailable => return Err(refused("unavailable")),
+                    Trimming::Off => return Err(refused("plane_version_unsupported")),
+                    Trimming::On => {}
+                }
+                let durable = state.streams.get(&key).map_or(0, |b| b.len() as u64);
+                let committed = state.committed_floor.get(&key).copied().unwrap_or(0);
+                if method == "session.checkpoint" {
+                    let start = params["start"]
+                        .as_u64()
+                        .ok_or_else(|| refused("invalid_request"))?;
+                    let end = params["end"]
+                        .as_u64()
+                        .ok_or_else(|| refused("invalid_request"))?;
+                    let records = state.records.get(&key).cloned().unwrap_or_default();
+                    if start >= end
+                        || end > durable
+                        || start < committed
+                        || !records.contains(&start)
+                        || !records.contains(&end)
+                    {
+                        return Err(refused("checkpoint_invalid_offsets"));
+                    }
+                    let spans = state.checkpoints.entry(key.clone()).or_default();
+                    let kept = spans.entry(start).or_insert(end);
+                    *kept = (*kept).max(end);
+                    return Ok(json!({"start":start,"end":*kept}));
+                }
+                let floor = params["floor"]
+                    .as_u64()
+                    .ok_or_else(|| refused("invalid_request"))?;
+                let Some(end) = state
+                    .checkpoints
+                    .get(&key)
+                    .and_then(|spans| spans.get(&floor))
+                    .copied()
+                else {
+                    return Err(refused("trim_checkpoint_unknown"));
+                };
+                if state
+                    .cuts
+                    .keys()
+                    .any(|(_, container, _)| container == session)
+                {
+                    return Err(refused("trim_cut_reserved"));
+                }
+                if state.cloud.get(&key).copied().unwrap_or(0) < end {
+                    return Err(refused("trim_checkpoint_uncovered"));
+                }
+                let requested = state.requested_floor.entry(key.clone()).or_insert(0);
+                *requested = (*requested).max(floor);
+                let requested = *requested;
+                Ok(json!({"requestedFloor":requested,"committedFloor":committed}))
+            }
             "session.offsets" => {
+                // A requested floor takes effect at a later fold; the fake
+                // folds whenever positions are read.
+                if let Some(requested) = state.requested_floor.get(&key).copied() {
+                    state.committed_floor.insert(key.clone(), requested);
+                }
                 // Like Engram, an unknown session answers zeros, not a refusal.
                 let end = state
                     .streams
@@ -247,11 +398,22 @@ impl Client for FakeClient {
                 if from > end || limit == 0 {
                     return Err(refused("invalid_request"));
                 }
+                let floor = state.committed_floor.get(&key).copied().unwrap_or(0);
+                if from < floor {
+                    return Err(refused_with("below_floor", json!({"floor":floor})));
+                }
                 // Short pages deliberately ignore record boundaries.
                 let to = from.saturating_add(limit.min(1024 * 1024 + 3)).min(end);
                 let mut reply = json!({"bytes":hex(&bytes[from as usize..to as usize]),"fromOffset":from,"endOffset":to,"streamEnd":end});
                 if let Some(hash) = hash {
                     reply["digest"] = json!(hash);
+                    // Cut-bound replies carry the committed floor and the hash
+                    // state of the bytes below it.
+                    let mut prefix = crate::stream_digest::State::default();
+                    prefix.update(&bytes[..floor as usize]);
+                    let (chaining, tail) = prefix.midstate();
+                    reply["floor"] = json!(floor);
+                    reply["midstate"] = json!({"chaining":chaining,"tail":tail});
                 }
                 Ok(reply)
             }
@@ -711,4 +873,300 @@ fn admit_refusal_codes_are_exact_and_unknown_codes_retry() {
         Some("head_backup_stream_diverged")
     );
     assert_eq!(stop_for_code("taken_over"), Some("head_backup_taken_over"));
+}
+
+#[test]
+fn floor_read_starts_at_the_committed_floor_and_checks_the_whole_stream_digest() {
+    // Floors on and off a 64-byte block boundary.
+    for floor in [PAYLOAD_CAP as u64 + 5, 2 * PAYLOAD_CAP as u64] {
+        let fake = Arc::new(FakeDoor::default());
+        let door = EngramDoor::new(fake.client());
+        let bytes: Vec<u8> = (0..3 * PAYLOAD_CAP + 77).map(|i| (i % 251) as u8).collect();
+        door.admit(&item(bytes.clone())).unwrap();
+        fake.publish(CUT);
+        fake.commit_floor(SESSION, floor);
+        let mut sink = Vec::new();
+        let range = door
+            .read_cut_from_floor(SESSION, &CutId::new(CUT).unwrap(), &mut sink)
+            .unwrap();
+        assert_eq!(range.floor, floor);
+        assert_eq!(range.end_offset, bytes.len() as u64);
+        assert_eq!(sink, bytes[floor as usize..]);
+        assert_eq!(range.digest, digest(&bytes));
+        let state =
+            crate::stream_digest::State::load(range.hash_state.as_deref().unwrap()).unwrap();
+        assert_eq!(state.len(), bytes.len() as u64);
+        assert_eq!(state.hex(), digest(&bytes));
+        let starts: Vec<u64> = fake
+            .calls()
+            .into_iter()
+            .filter(|(op, _)| op == "session.read")
+            .map(|(_, p)| p["fromOffset"].as_u64().unwrap())
+            .collect();
+        // The first read from zero is refused below the floor; the read then
+        // starts at the floor the refusal names.
+        assert_eq!(starts[0], 0);
+        assert_eq!(starts[1], floor);
+        // A sealed digest the bytes from the floor do not finish is refused.
+        fake.corrupt_digest();
+        assert_eq!(
+            door.read_cut_from_floor(SESSION, &CutId::new(CUT).unwrap(), &mut Vec::new())
+                .unwrap_err()
+                .code,
+            RefusalCode::DigestMismatch
+        );
+    }
+}
+
+#[test]
+fn untrimmed_cut_read_reports_floor_zero_and_hashes_from_the_start() {
+    let fake = Arc::new(FakeDoor::default());
+    let door = EngramDoor::new(fake.client());
+    door.admit(&item(b"abcdef".to_vec())).unwrap();
+    fake.publish(CUT);
+    let mut sink = Vec::new();
+    let range = door
+        .read_cut_from_floor(SESSION, &CutId::new(CUT).unwrap(), &mut sink)
+        .unwrap();
+    assert_eq!((range.floor, sink.as_slice()), (0, b"abcdef".as_slice()));
+    assert!(range.hash_state.is_none());
+    assert_eq!(range.digest, digest(b"abcdef"));
+}
+
+#[test]
+fn whole_stream_readers_refuse_a_trimmed_stream_by_name() {
+    let fake = Arc::new(FakeDoor::default());
+    let door = EngramDoor::new(fake.client());
+    let bytes = vec![7; 300];
+    door.admit(&item(bytes.clone())).unwrap();
+    fake.publish(CUT);
+    fake.commit_floor(SESSION, 100);
+    // A cut read whose caller hashes from byte zero cannot take the bytes
+    // from the floor.
+    let error = door
+        .read_to(SESSION, &CutId::new(CUT).unwrap(), &mut Vec::new())
+        .unwrap_err();
+    assert!(
+        error.message.starts_with(STREAM_TRIMMED),
+        "{}",
+        error.message
+    );
+    // An unbound read carries no digest or midstate to check from the floor.
+    let error = door.read_current_to(SESSION, &mut Vec::new()).unwrap_err();
+    assert!(
+        error.message.starts_with(FLOOR_UNVERIFIABLE),
+        "{}",
+        error.message
+    );
+    let hash = digest(&bytes);
+    let source = MemorySource::new(&bytes, &hash);
+    let error = door.verify_source(SESSION, STREAM, &source).unwrap_err();
+    assert!(
+        error.message.starts_with(FLOOR_UNVERIFIABLE),
+        "{}",
+        error.message
+    );
+}
+
+struct BelowFloorClient(Value);
+impl Client for BelowFloorClient {
+    fn call(&self, _: &str, _: Value) -> Result<Value, DoorError> {
+        Err(refused_with("below_floor", self.0.clone()))
+    }
+}
+
+#[test]
+fn below_floor_reads_the_floor_from_detail_floor_only() {
+    for detail in [
+        json!({}),
+        json!({"committedFloor": 5}),
+        json!({"floor": "5"}),
+    ] {
+        let door = EngramDoor::new(BelowFloorClient(detail));
+        let error = door
+            .read_cut_from_floor(SESSION, &CutId::new(CUT).unwrap(), &mut Vec::new())
+            .unwrap_err();
+        assert!(error.message.contains("detail.floor"), "{}", error.message);
+    }
+    // A floor that does not move the read forward is refused, not looped on.
+    let door = EngramDoor::new(BelowFloorClient(json!({"floor": 0})));
+    let error = door
+        .read_cut_from_floor(SESSION, &CutId::new(CUT).unwrap(), &mut Vec::new())
+        .unwrap_err();
+    assert!(
+        error.message.contains("without a higher floor"),
+        "{}",
+        error.message
+    );
+}
+
+#[test]
+fn retention_refusals_map_to_stop_retry_or_unsupported() {
+    for code in [
+        "invalid_request",
+        "caller_forbidden",
+        "stream_label_too_long",
+        "checkpoint_invalid_offsets",
+        "checkpoint_unindexed",
+        "trim_checkpoint_unknown",
+        "container_handed_off",
+    ] {
+        assert_eq!(retention_class(code), Retention::Stop, "{code}");
+    }
+    for code in [
+        "unavailable",
+        "trim_cut_reserved",
+        "trim_checkpoint_uncovered",
+        "cut_pending_handoff",
+        "lease_not_active",
+        "trim_unavailable_legacy",
+        "door_connect_failed",
+        "something_new",
+    ] {
+        assert_eq!(retention_class(code), Retention::Retry, "{code}");
+    }
+    assert_eq!(
+        retention_class("plane_version_unsupported"),
+        Retention::Unsupported
+    );
+    // A reply error member collapses its decision to `unavailable`; the
+    // retention mapping reads Engram's own code from the cause instead.
+    let collapsed = DoorError {
+        code: "unavailable".into(),
+        expected_offset: None,
+        cause: refused_with("container_handed_off", json!({})).cause,
+    };
+    assert_eq!(
+        retention_code(&retention_error(collapsed)),
+        Some("container_handed_off")
+    );
+    assert_eq!(
+        retention_code(&retention_error(refused("trim_cut_reserved"))),
+        Some("trim_cut_reserved")
+    );
+    assert_eq!(retention_code(&unavailable("anything else")), None);
+}
+
+#[test]
+fn checkpoint_and_trim_calls_carry_the_documented_shapes() {
+    let fake = Arc::new(FakeDoor::default());
+    fake.set_trimming(Trimming::On);
+    let door = EngramDoor::new(fake.client());
+    door.admit(&item(vec![1; 200])).unwrap();
+    assert_eq!(door.checkpoint(SESSION, 0, 200).unwrap(), (0, 200));
+    assert_eq!(door.trim(SESSION, 0).unwrap(), (0, 0));
+    let calls = fake.calls();
+    let checkpoint = calls
+        .iter()
+        .find(|(op, _)| op == "session.checkpoint")
+        .unwrap();
+    assert_eq!(
+        checkpoint.1,
+        json!({"sessionRef":SESSION,"start":0,"end":200})
+    );
+    let trim = calls.iter().find(|(op, _)| op == "session.trim").unwrap();
+    assert_eq!(trim.1, json!({"sessionRef":SESSION,"floor":0}));
+    // Engram's free probe: zero offsets write nothing and are refused.
+    let probe = door.checkpoint(SESSION, 0, 0).unwrap_err();
+    assert_eq!(retention_code(&probe), Some("checkpoint_invalid_offsets"));
+}
+
+/// A producer that records how much of its stream Engram acknowledged and
+/// which end it journaled as in flight, as head backup's spool does.
+struct Journaled {
+    bytes: Vec<u8>,
+    digest: String,
+    acknowledged: u64,
+    inflight: Option<u64>,
+}
+impl Journaled {
+    fn new(bytes: Vec<u8>, acknowledged: u64, inflight: Option<u64>) -> Self {
+        Self {
+            digest: digest(&bytes),
+            bytes,
+            acknowledged,
+            inflight,
+        }
+    }
+}
+impl CutSource for Journaled {
+    fn len(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+    fn digest(&self) -> &str {
+        &self.digest
+    }
+    fn read_at(&self, offset: u64, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let rest = &self.bytes[offset as usize..];
+        let n = rest.len().min(buffer.len());
+        buffer[..n].copy_from_slice(&rest[..n]);
+        Ok(n)
+    }
+    fn durable_prefix(&self) -> std::io::Result<Option<CutRange>> {
+        Ok(Some(CutRange {
+            end_offset: self.acknowledged,
+            digest: digest(&self.bytes[..self.acknowledged as usize]),
+        }))
+    }
+    fn inflight_end(&self) -> std::io::Result<Option<u64>> {
+        Ok(self.inflight)
+    }
+    fn digest_at(&self, end: u64) -> std::io::Result<String> {
+        Ok(digest(&self.bytes[..end as usize]))
+    }
+}
+
+#[test]
+fn journaled_baseline_is_proved_by_its_suffix_above_a_trimmed_floor() {
+    let fake = Arc::new(FakeDoor::default());
+    let door = EngramDoor::new(fake.client());
+    let bytes: Vec<u8> = (0..300).map(|i| i as u8).collect();
+    door.admit(&item(bytes.clone())).unwrap();
+    fake.commit_floor(SESSION, 100);
+    let reads = |fake: &FakeDoor| -> Vec<u64> {
+        fake.calls()
+            .into_iter()
+            .filter(|(op, _)| op == "session.read")
+            .map(|(_, p)| p["fromOffset"].as_u64().unwrap())
+            .collect()
+    };
+    // Fully acknowledged: Engram's end alone proves it, nothing is reread.
+    door.verify_source(SESSION, STREAM, &Journaled::new(bytes.clone(), 300, None))
+        .unwrap();
+    assert!(reads(&fake).is_empty());
+    // Engram ahead within the in-flight journal: only the unacknowledged
+    // bytes are read back, from the acknowledged end, above the floor.
+    door.verify_source(
+        SESSION,
+        STREAM,
+        &Journaled::new(bytes.clone(), 150, Some(300)),
+    )
+    .unwrap();
+    assert_eq!(reads(&fake), [150]);
+    door.cover_source(
+        SESSION,
+        STREAM,
+        &Journaled::new(bytes.clone(), 150, Some(300)),
+    )
+    .unwrap();
+    // A differing journaled byte, an advance nothing journaled, and a
+    // baseline Engram does not fully hold all fail by name.
+    let mut changed = bytes.clone();
+    changed[200] ^= 1;
+    let error = door
+        .verify_source(SESSION, STREAM, &Journaled::new(changed, 150, Some(300)))
+        .unwrap_err();
+    assert_eq!(error.message, "head_backup_stream_diverged");
+    let error = door
+        .verify_source(SESSION, STREAM, &Journaled::new(bytes.clone(), 150, None))
+        .unwrap_err();
+    assert_eq!(error.message, "head_backup_stream_diverged");
+    let mut longer = bytes.clone();
+    longer.extend([9; 50]);
+    let error = door
+        .verify_source(SESSION, STREAM, &Journaled::new(longer, 300, None))
+        .unwrap_err();
+    assert_eq!(error.code, RefusalCode::DigestMismatch);
+    // No read ever started below the floor.
+    assert!(reads(&fake).iter().all(|from| *from >= 100));
 }

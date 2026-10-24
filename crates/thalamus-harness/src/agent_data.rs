@@ -146,6 +146,22 @@ pub struct CutRange {
     pub end_offset: u64,
     pub digest: String,
 }
+
+/// A sealed cut read that may have begun at the stream's committed floor
+/// rather than at byte zero, because the door trimmed the bytes below it.
+/// The sink received only the bytes from `floor` to `end_offset`; `digest` is
+/// still the SHA-256 of the whole stream [0, end_offset), checked by the door.
+#[derive(Clone, Debug)]
+pub struct FloorRange {
+    pub floor: u64,
+    pub end_offset: u64,
+    pub digest: String,
+    /// The hash state of the whole stream at `end_offset`, encoded by the door
+    /// adapter, so a receiver holding only the bytes above `floor` can keep
+    /// appending as the stream's producer. `None` when `floor` is zero: the
+    /// reader hashed every byte itself.
+    pub hash_state: Option<String>,
+}
 #[cfg(feature = "test-support")]
 pub mod allocation_probe;
 
@@ -233,6 +249,38 @@ pub trait Door {
             RefusalCode::CutNotReady,
             "streaming sealed cut reading is not wired",
         ))
+    }
+    /// `read_to` for a stream the door may have trimmed: the read starts at the
+    /// stream's committed floor when the bytes below it are gone. A door that
+    /// never trims reads from zero.
+    fn read_cut_from_floor(
+        &self,
+        session_ref: &str,
+        cut: &CutId,
+        sink: &mut dyn std::io::Write,
+    ) -> std::result::Result<FloorRange, ErrorBody> {
+        let range = self.read_to(session_ref, cut, sink)?;
+        Ok(FloorRange {
+            floor: 0,
+            end_offset: range.end_offset,
+            digest: range.digest,
+            hash_state: None,
+        })
+    }
+    /// Declare that stream bytes [start, end) are a complete checkpoint: an
+    /// importer may begin at `start`. Returns the door's recorded span.
+    fn checkpoint(
+        &self,
+        _session_ref: &str,
+        _start: u64,
+        _end: u64,
+    ) -> std::result::Result<(u64, u64), ErrorBody> {
+        Err(unavailable("session-door checkpoints are not wired"))
+    }
+    /// Ask the door to drop the bytes below `floor`, the start of a declared
+    /// checkpoint. Returns the requested and the committed floor.
+    fn trim(&self, _session_ref: &str, _floor: u64) -> std::result::Result<(u64, u64), ErrorBody> {
+        Err(unavailable("session-door trimming is not wired"))
     }
     fn cover(
         &self,

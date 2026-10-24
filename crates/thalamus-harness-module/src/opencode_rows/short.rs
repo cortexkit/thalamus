@@ -154,6 +154,43 @@ impl Engine {
         allow_empty: bool,
         limit: u64,
     ) -> Result<Option<Prepared>> {
+        self.prepare_bounded(reference, path, allow_empty, limit, false)
+    }
+
+    /// The first frame of a head-backup checkpoint: a cut with no base that
+    /// starts the row log again at offset zero, the same shape as a stream's
+    /// very first frame, so an importer can begin at it and needs nothing
+    /// earlier. Every known row of the closure is marked changed and written
+    /// whole, without comparing against the previous hashes and without
+    /// tombstones. The frame is bounded like any other: rows that do not fit
+    /// stay changed and follow in ordinary frames chained onto it, and the
+    /// checkpoint is complete once no changed rows remain. Committing it
+    /// replaces the reference's hashes with the rows it wrote.
+    pub(crate) fn prepare_checkpoint_bounded(
+        &self,
+        reference: &str,
+        path: &Path,
+        limit: u64,
+    ) -> Result<Option<Prepared>> {
+        self.require_baseline(reference)?;
+        self.connection(|c| {
+            c.execute(
+                "INSERT OR IGNORE INTO hb_scan_dirty(ref,table_name,row_key) SELECT ref,table_name,row_key FROM hb_scan_row WHERE ref=?1",
+                [reference],
+            )?;
+            Ok(())
+        })?;
+        self.prepare_bounded(reference, path, true, limit, true)
+    }
+
+    fn prepare_bounded(
+        &self,
+        reference: &str,
+        path: &Path,
+        allow_empty: bool,
+        limit: u64,
+        checkpoint: bool,
+    ) -> Result<Option<Prepared>> {
         // Unchanged rows are skipped and deletions found by comparing with the
         // previous hashes, which are only usable while they describe the cut.
         self.require_baseline(reference)?;
@@ -177,11 +214,19 @@ impl Engine {
             return fail("incompatible_version");
         }
         let token = uuid::Uuid::new_v4().to_string();
+        // The committed cut this preparation must replace. An ordinary cut
+        // extends it; a checkpoint cut names no base but still replaces it,
+        // so the store's compare-and-swap keeps the replaced cut.
+        let replaces = previous.as_ref().map(|p| p.cut_id.clone());
         let cut = Cut {
             reference: reference.into(),
             cut_id: token.clone(),
-            base_cut: previous.as_ref().map(|p| p.cut_id.clone()),
-            start_offset: previous.as_ref().map_or(0, |p| p.end_offset),
+            base_cut: if checkpoint { None } else { replaces.clone() },
+            start_offset: if checkpoint {
+                0
+            } else {
+                previous.as_ref().map_or(0, |p| p.end_offset)
+            },
             format: snapshot.format.clone(),
             source_version: snapshot.source_version(&root)?,
         };
@@ -214,7 +259,11 @@ impl Engine {
                 } else {
                     None
                 };
-                let prior: Option<String> = self.connection(|c| Ok(c.query_row("SELECT hash FROM oc_rows_hash WHERE ref=?1 AND table_name=?2 AND row_key=?3",params![reference,table,key],|r|r.get(0)).optional()?))?;
+                let prior: Option<String> = if checkpoint {
+                    None
+                } else {
+                    self.connection(|c| Ok(c.query_row("SELECT hash FROM oc_rows_hash WHERE ref=?1 AND table_name=?2 AND row_key=?3",params![reference,table,key],|r|r.get(0)).optional()?))?
+                };
                 let (record, hash) = match payload {
                     Some((_, row)) => {
                         self.message_seen(reference, &table, &key, &row)?;
@@ -326,8 +375,8 @@ impl Engine {
         scan_file::crash_point("prepare_scan_recorded")?;
         self.connection(|c| {
             let tx = c.unchecked_transaction()?;
-            if index(&tx,reference)?.map(|i|i.cut_id) != cut.base_cut { return fail("stale_preparation"); }
-            tx.execute("INSERT INTO oc_rows_prepare(token,ref,cut_id,base_cut,end_offset,format,path,length,sha256) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",params![token,reference,cut.cut_id,cut.base_cut,i64::try_from(end_offset)?,cut.format,path.to_str().ok_or("non-UTF-8 segment path")?,i64::try_from(segment.length)?,segment.sha256])?;
+            if index(&tx,reference)?.map(|i|i.cut_id) != replaces { return fail("stale_preparation"); }
+            tx.execute("INSERT INTO oc_rows_prepare(token,ref,cut_id,base_cut,end_offset,format,path,length,sha256) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",params![token,reference,cut.cut_id,replaces,i64::try_from(end_offset)?,cut.format,path.to_str().ok_or("non-UTF-8 segment path")?,i64::try_from(segment.length)?,segment.sha256])?;
             tx.commit()?;
             Ok(())
         })?;

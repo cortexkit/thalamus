@@ -12176,10 +12176,10 @@ build_timeout_s = 1800
 
 [[control]]
 id = "head-backup-inflight-prefix-verified"
-guards = "Lost-reply recovery compares Engram's actual prefix digest before confirming or discarding local bytes."
+guards = "Lost-reply recovery compares Engram's actual bytes beyond the acknowledged end with the journaled bytes before confirming or discarding local bytes."
 file = "crates/thalamus-harness-module/src/engram_door.rs"
-old = "if remote.end_offset != from || remote.digest != digest {"
-new = "if false && (remote.end_offset != from || remote.digest != digest) { /* NON-VACUITY BREAK */"
+old = "if local[..page.len()] != page[..] {"
+new = "if false && local[..page.len()] != page[..] { /* NON-VACUITY BREAK */"
 test_file = "crates/thalamus-harness-module/src/head_backup/audit_regressions.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
@@ -12209,7 +12209,7 @@ id = "head-backup-rollback-is-terminal"
 guards = "If Engram reports a stream offset below the offset it had previously confirmed as durably stored, backup of that head stops with head_backup_stream_diverged instead of repeatedly retrying checkpoint writes."
 file = "crates/thalamus-harness-module/src/engram_door.rs"
 old = "if from < prefix.end_offset || from > source.len() {"
-new = "if from < prefix.end_offset { return Ok(from); } /* NON-VACUITY BREAK */ if from > source.len() {"
+new = "if from < prefix.end_offset { return Ok(offsets); } /* NON-VACUITY BREAK */ if from > source.len() {"
 test_file = "crates/thalamus-harness-module/src/head_backup/audit_regressions.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
@@ -17627,3 +17627,78 @@ expect_red = ["runner::tests::attachments::uploads_each_append_writes_only_its_c
 
 [control.select]
 filter = "uploads_"
+
+[[control]]
+id = "head-backup-checkpoint-size-trigger"
+guards = "An OpenCode head starts a checkpoint only once the bytes appended since its last checkpoint (or first full copy) reach that copy's size, never on every quiet pass."
+file = "crates/thalamus-harness-module/src/head_backup/checkpoints.rs"
+old = 'if size == 0 || state.stream.length.saturating_sub(end) < size {'
+new = 'if size == 0 { // NON-VACUITY BREAK: start a checkpoint whatever the stream has grown by'
+test_file = "crates/thalamus-harness-module/src/head_backup/checkpoint_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["head_backup::tests::checkpoint_tests::checkpoint_starts_only_once_appended_bytes_reach_the_last_copy_size"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-trim-waits-for-cloud-cover"
+guards = "A declared checkpoint is trimmed to only after Engram's cloudOffset reaches its end; until then later passes wait."
+file = "crates/thalamus-harness-module/src/head_backup/checkpoints.rs"
+old = 'if cloud < end {'
+new = 'if false && cloud < end { // NON-VACUITY BREAK: trim before the cloud holds the checkpoint'
+test_file = "crates/thalamus-harness-module/src/head_backup/checkpoint_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["head_backup::tests::checkpoint_tests::trim_waits_until_the_cloud_holds_the_checkpoint_end"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-pi-never-checkpointed"
+guards = "Pi head streams carry Pi's exact file bytes and never start a checkpoint, even while Engram reports trimming live."
+file = "crates/thalamus-harness-module/src/head_backup/checkpoints.rs"
+old = 'head.harness == "opencode" && self.trimming() == Some(Trimming::On)'
+new = 'self.trimming() == Some(Trimming::On) /* NON-VACUITY BREAK: let Pi heads checkpoint */'
+test_file = "crates/thalamus-harness-module/src/head_backup/checkpoint_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["head_backup::tests::checkpoint_tests::pi_streams_are_never_checkpointed"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-no-trim-during-open-move"
+guards = "Head backup never calls session.trim while an agent move naming the session is open locally, before Engram's own trim_cut_reserved refusal."
+file = "crates/thalamus-harness-module/src/head_backup/checkpoints.rs"
+old = 'if self.move_open(&reference)? {'
+new = 'if false && self.move_open(&reference)? { // NON-VACUITY BREAK: trim during an open move'
+test_file = "crates/thalamus-harness-module/src/head_backup/checkpoint_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["head_backup::tests::checkpoint_tests::trim_never_runs_while_an_agent_move_on_the_session_is_open"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-lost-reply-compares-engram-suffix"
+guards = "Lost-reply recovery accepts Engram's advance past the acknowledged end only after comparing those bytes byte for byte with the journaled in-flight bytes, on a trimmed stream as on an untrimmed one."
+file = "crates/thalamus-harness-module/src/engram_door.rs"
+old = '} else if !self.suffix_matches(session_ref, prefix.end_offset, from, source)? {'
+new = '} else if false && !self.suffix_matches(session_ref, prefix.end_offset, from, source)? { // NON-VACUITY BREAK: accept Engram suffix unread'
+test_file = "crates/thalamus-harness-module/src/head_backup/checkpoint_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["head_backup::tests::checkpoint_tests::after_a_trim_a_mismatching_inflight_suffix_stops_the_head_by_name", "head_backup::tests::audit_regressions::tampered_inflight_prefix_stops_without_confirming", "engram_door::tests::journaled_baseline_is_proved_by_its_suffix_above_a_trimmed_floor"]
+timeout_s = 600
+build_timeout_s = 1800

@@ -402,44 +402,71 @@ impl Participant {
         }
         let path = self.engine.scratch("incoming");
         let mut sink = crate::stream_digest::Writer::new(File::create_new(&path)?);
-        let range = match door.read_to(&reference.r#ref, cut, &mut sink) {
+        // A trimmed stream is read from its committed floor; the range then
+        // carries the whole-stream hash state the door checked, which this
+        // receiver keeps so it can carry on appending as the producer.
+        let range = match door.read_cut_from_floor(&reference.r#ref, cut, &mut sink) {
             Ok(range) => range,
             Err(e) => {
                 container::remove(&path);
                 return Err(e.into());
             }
         };
-        let (sink, digest_state) = sink.finish();
+        let (sink, written) = sink.finish();
         sink.sync_all()?;
-        if digest_state.hex() != range.digest {
+        let digest_state = if range.floor == 0 {
+            written
+        } else {
+            let state = range
+                .hash_state
+                .as_deref()
+                .ok_or_else(|| unavailable("trimmed stream read without its hash state"))
+                .and_then(|s| {
+                    crate::stream_digest::State::load(s).map_err(|e| unavailable(e.to_string()))
+                });
+            match state {
+                Ok(state) if written.len() == range.end_offset - range.floor => state,
+                Ok(_) => {
+                    container::remove(&path);
+                    return Err(unavailable("trimmed stream read length mismatch").into());
+                }
+                Err(e) => {
+                    container::remove(&path);
+                    return Err(e.into());
+                }
+            }
+        };
+        if digest_state.hex() != range.digest || digest_state.len() != range.end_offset {
+            container::remove(&path);
             return Err(unavailable("incoming stream digest mismatch").into());
         }
         let stream = Segment {
             path,
-            length: range.end_offset,
+            length: range.end_offset - range.floor,
             sha256: range.digest,
         };
-        let (staged, ledger) = match container::fold(&self.engine, &stream, &reference.r#ref) {
-            Ok(result) => result,
-            Err(e) => {
-                container::remove(&stream.path);
-                if e.to_string() == "incompatible_version" {
-                    return Err(ErrorBody::with_typed_detail(
-                        Detail::IncompatibleVersion(IncompatibleVersionDetail::new(
-                            "incoming row schema",
-                            self.engine.format()?,
-                        )),
-                        "OpenCode column schemas must match exactly",
-                    )
-                    .into());
+        let (staged, ledger) =
+            match container::fold_from(&self.engine, &stream, range.floor, &reference.r#ref) {
+                Ok(result) => result,
+                Err(e) => {
+                    container::remove(&stream.path);
+                    if e.to_string() == "incompatible_version" {
+                        return Err(ErrorBody::with_typed_detail(
+                            Detail::IncompatibleVersion(IncompatibleVersionDetail::new(
+                                "incoming row schema",
+                                self.engine.format()?,
+                            )),
+                            "OpenCode column schemas must match exactly",
+                        )
+                        .into());
+                    }
+                    return Err(e.into());
                 }
-                return Err(e.into());
-            }
-        };
+            };
         let incoming_path = stream.path.clone();
         let stream = self.engine.digests.imported(
             &self.engine.scratch("suffix"),
-            stream.length,
+            range.end_offset,
             digest_state,
         )?;
         let bundle = Bundle {

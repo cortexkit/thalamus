@@ -42,7 +42,7 @@ impl Backup {
             .transpose()?
             .flatten();
         let mut first_error = None;
-        for head in heads {
+        for head in &heads {
             if !matches!(head.harness.as_str(), "opencode" | "pi") {
                 continue;
             }
@@ -51,13 +51,13 @@ impl Backup {
             let _head = match lock.lock() {
                 Ok(guard) => guard,
                 Err(_) => {
-                    self.notice(&head, "head_backup_head_poisoned");
+                    self.notice(head, "head_backup_head_poisoned");
                     first_error.get_or_insert_with(|| "head_backup_head_poisoned".into());
                     continue;
                 }
             };
             if let Err(error) =
-                self.tick_head(&head, door, now, target.as_deref() == Some(&reference))
+                self.tick_head(head, door, now, target.as_deref() == Some(&reference))
             {
                 if matches!(
                     error.to_string().as_str(),
@@ -69,7 +69,7 @@ impl Backup {
                 ) {
                     let reason = error.to_string();
                     self.notice(
-                        &head,
+                        head,
                         if reason == "unknown_ref" {
                             "head_session_missing"
                         } else {
@@ -82,12 +82,12 @@ impl Backup {
                     if let Err(error) = self.pause(&reference, code, &error.to_string(), now) {
                         first_error.get_or_insert(error);
                     }
-                    self.notice(&head, code);
+                    self.notice(head, code);
                 } else {
                     let reason = error.to_string();
                     self.retry_later(&reference, &reason, now)?;
                     self.notice(
-                        &head,
+                        head,
                         if reason == "unknown_ref" {
                             "head_session_missing"
                         } else {
@@ -100,6 +100,9 @@ impl Backup {
                 self.clear_retry(&reference)?;
             }
         }
+        // After the heads, so a head backed up for the first time in this
+        // pass can already serve as the probe's session.
+        self.probe_trimming(door, &heads, now);
         first_error.map_or(Ok(()), Err)
     }
 
@@ -198,6 +201,7 @@ impl Backup {
                 if pending < NEAR_CAP
                     && now.saturating_sub(s.pending_since) < BACKSTOP_SECONDS
                     && !self.remaining(head, s)?
+                    && !self.checkpoint_flush(&reference, s)?
                 {
                     return Ok(());
                 }
@@ -206,6 +210,7 @@ impl Backup {
                 // again costs one quick call and can save a whole pass.
                 cloud = self.cloud_end(&reference, s, door)?;
             }
+            self.retention_pass(head, s, cloud, door, now)?;
             // Produce the next batch only once Engram's cloud holds the end of
             // the last one handed over. Until then this head simply waits for
             // a later pass: a slow upload is neither an error nor backpressure.
@@ -220,14 +225,24 @@ impl Backup {
         if head.harness == "opencode" {
             state = self.append_rows(head, state, door, now)?;
         } else {
+            // The checkpoint decision runs for Pi heads too, so that the one
+            // place Pi is excluded is `may_write_checkpoints`: a Pi stream
+            // carries Pi's exact file bytes and never starts a checkpoint.
+            if self.next_frame(head, state.as_ref())? == checkpoints::Frame::CheckpointStart {
+                return Err("head_backup_pi_checkpoint_refused".into());
+            }
             state =
                 Some(self.append_pi_bounded(head, state, Vec::new(), now, self.batch_room()?)?);
+            if let Some(state) = &state {
+                self.after_frame(head, state, None)?;
+            }
         }
         if let Some(mut state) = state {
             let pending = state.stream.length.saturating_sub(state.uploaded);
             if pending >= NEAR_CAP
                 || self.remaining(head, &state)?
                 || (pending > 0 && now.saturating_sub(state.pending_since) >= BACKSTOP_SECONDS)
+                || (pending > 0 && self.checkpoint_flush(&reference, &state)?)
             {
                 // Hand the batch over without waiting for its upload. One quick
                 // position read frees its spool bytes at once if Engram's writer

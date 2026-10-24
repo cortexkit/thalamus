@@ -20,6 +20,7 @@ use thalamus_harness::{
     HarnessIdentity, Ledger, NativeSessionId, SessionId,
 };
 
+mod checkpoints;
 mod cleanup;
 #[cfg(feature = "test-support")]
 pub mod cost_probe;
@@ -135,6 +136,8 @@ struct Runtime {
     source: Arc<dyn HeadSource>,
     last_check: Option<u64>,
     notices: notices::Notices,
+    /// Engram's last answer to the trimming probe and when it was asked.
+    trimming: Option<(u64, checkpoints::Trimming)>,
 }
 pub(crate) struct Backup {
     store: Arc<SqliteStore>,
@@ -193,6 +196,7 @@ impl Backup {
             return Err("head_backup_policy_schema_ahead".into());
         }
         pauses::migrate(&store)?;
+        checkpoints::migrate(&store)?;
         if let Some(p) = &opencode {
             p.engine.enable_incremental()?;
             p.continuous
@@ -219,6 +223,7 @@ impl Backup {
                 source: Arc::new(UnavailableHeadSource),
                 last_check: None,
                 notices: notices::Notices::default(),
+                trimming: None,
             }),
             reference_locks,
         };
@@ -280,6 +285,7 @@ impl Backup {
             "head_backup_lease_refused",
             "backup_baseline_missing",
             "pi_session_rewritten",
+            checkpoints::RETENTION_STOP,
         ]
         .into_iter()
         .find(|code| {
@@ -491,15 +497,29 @@ impl Backup {
             .ok_or("head_backup_opencode_unconfigured")?;
         self.disk_room()?;
         let room = self.batch_room()?;
-        let Some(prepared) = p.engine.prepare_changes_bounded(
-            &head.reference(),
-            &p.engine.scratch("rows"),
-            false,
-            room - 4096,
-        )?
-        else {
+        let frame = self.next_frame(head, old.as_ref())?;
+        let prepared = if frame == checkpoints::Frame::CheckpointStart {
+            p.engine.prepare_checkpoint_bounded(
+                &head.reference(),
+                &p.engine.scratch("rows"),
+                room - 4096,
+            )?
+        } else {
+            p.engine.prepare_changes_bounded(
+                &head.reference(),
+                &p.engine.scratch("rows"),
+                false,
+                room - 4096,
+            )?
+        };
+        let Some(prepared) = prepared else {
+            if let Some(state) = &old {
+                self.after_frame(head, state, None)?;
+            }
             return Ok(old);
         };
+        let first_cut =
+            (frame == checkpoints::Frame::CheckpointStart).then(|| prepared.cut.cut_id.clone());
         if let Err(error) = self.disk_room() {
             p.engine.abort(&prepared.token)?;
             let _ = std::fs::remove_file(&prepared.segment.path);
@@ -530,6 +550,7 @@ impl Backup {
         };
         self.save(&head.reference(), &state)?;
         self.finish_rows(head, &mut state)?;
+        self.after_frame(head, &state, first_cut)?;
         Ok(Some(state))
     }
 }
@@ -1067,5 +1088,13 @@ impl Door for PiDoor<'_> {
         sink: &mut dyn std::io::Write,
     ) -> std::result::Result<thalamus_harness::agent_data::CutRange, ErrorBody> {
         self.door.read_to(reference, cut, sink)
+    }
+    fn read_cut_from_floor(
+        &self,
+        reference: &str,
+        cut: &CutId,
+        sink: &mut dyn std::io::Write,
+    ) -> std::result::Result<thalamus_harness::agent_data::FloorRange, ErrorBody> {
+        self.door.read_cut_from_floor(reference, cut, sink)
     }
 }
