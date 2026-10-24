@@ -542,7 +542,7 @@ fn malformed_pi_envelope_stops_by_name() {
 
 const SMALL: u64 = 1 << 20;
 
-/// A Pi head with about 3.5 MiB backed up, then its store lost, and the
+/// A Pi head with about 3.5 MB (3,500,000 bytes) backed up, then its store lost, and the
 /// recovery limited to 1 MiB per pass.
 fn large_lost_pi() -> (Fixture, Vec<u8>) {
     let mut f = Fixture::new("pi");

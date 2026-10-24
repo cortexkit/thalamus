@@ -5,7 +5,8 @@
 //! then finds either no local state while Engram holds bytes, or local state
 //! that ends before Engram's copy does. Instead of stopping that head for good,
 //! head backup verifies the copy Engram holds and adopts it, following the
-//! participant door's recovery sequence: `session.offsets`, then
+//! recovery sequence of Engram's session door (docs/agent-data.md):
+//! `session.offsets`, then
 //! `session.digest` at that durable end, then `session.read` from the floor to
 //! the end, resuming SHA-256 from the digest reply's `midstate` and comparing
 //! the result with its `digest` before anything new is admitted.
@@ -15,7 +16,8 @@
 //!   store's own end must first equal the digest this store recorded there,
 //!   or the head stops as diverged. Then only the bytes from that end onward
 //!   are read, resuming from this store's own hash state there; if that hash
-//!   state is gone (for Pi, also its native checkpoint), every byte from
+//!   state is gone (for Pi, also `native_checkpoint`, the saved hash state of
+//!   its native bytes), every byte from
 //!   Engram's floor is verified instead. Only when Engram has trimmed past
 //!   this store's end, so there is nothing left to compare, is the whole
 //!   retained stream verified without the prefix check, with a warning.
@@ -68,9 +70,10 @@ pub(super) fn migrate(store: &SqliteStore) -> Result<()> {
     Ok(())
 }
 
-/// The stop codes only a recovery produces. They are kept apart from
-/// `Backup::stop_code`, which moves also consult, so a move that meets a
-/// malformed Pi stream keeps refusing as before instead of pausing the head.
+/// Stop codes that pause a head only when a recovery pass produces them.
+/// They are kept apart from `Backup::stop_code`, which moves also consult, so
+/// a move that meets a malformed Pi stream keeps refusing as before instead of
+/// pausing the head.
 pub(super) fn stop_code(error: &str) -> Option<&'static str> {
     [MISMATCH, REFUSED, MALFORMED].into_iter().find(|code| {
         error
@@ -82,7 +85,9 @@ pub(super) fn stop_code(error: &str) -> Option<&'static str> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Mode {
-    /// No local state: every byte from Engram's floor is verified.
+    /// Every byte from Engram's floor is verified: there is no local state,
+    /// or local state whose end can't be resumed from (its hash state is gone,
+    /// or Engram has trimmed past it).
     Lost,
     /// Local state older than Engram's copy: only the bytes past this
     /// store's own end are verified.
@@ -210,7 +215,7 @@ impl Backup {
     /// Start a recovery after a pass stopped because this store has no state
     /// for a stream Engram holds, or because Engram's copy reaches past this
     /// store's end. Returns false when neither is the case, so the pass's own
-    /// stop stands: a stream Engram holds less of than this store, or no
+    /// stop stands: a stream Engram holds no more of than this store, or no
     /// stream at all, is not something recovery can explain.
     pub(super) fn begin_recovery(&self, head: &Head, door: &dyn Door, now: u64) -> Result<bool> {
         let reference = head.reference();
@@ -239,7 +244,7 @@ impl Backup {
         Ok(true)
     }
 
-    /// The contract's sequence for a head with no local state: verify every
+    /// The session door's recovery sequence for a head with no local state: verify every
     /// byte from Engram's floor, starting from the hash state at that floor.
     fn lost_start(&self, head: &Head, door: &dyn Door, durable: u64, now: u64) -> Result<Progress> {
         let reference = head.reference();
@@ -393,7 +398,8 @@ impl Backup {
 
     /// Read Engram's bytes from the saved offset towards the recovery's end,
     /// at most `budget` bytes, and check them against Engram's digest once
-    /// all are read. Returns whether they are all read and match.
+    /// all are read. Returns true once every byte is read and matches, and
+    /// false when the pass's budget runs out first; a mismatch is an error.
     fn verify_engram(
         &self,
         reference: &str,
@@ -573,8 +579,9 @@ impl Backup {
             .as_ref()
             .ok_or("head_backup_opencode_unconfigured")?;
         rows.engine.reset_stream(&reference)?;
-        // Abandoned move frames were prepared on the forgotten history too;
-        // repairing them would append bytes the adopted stream never had.
+        // Aborted move bundles were prepared on the forgotten history too, and
+        // repairing one would append bytes the adopted stream never had, so
+        // mark them as already repaired.
         self.store.with_conn(|c| {
             c.execute(
                 "UPDATE oc_agent_bundle SET bundle=json_set(bundle,'$.repaired',json('true')) WHERE ref=?1 AND json_extract(bundle,'$.aborted')=1",

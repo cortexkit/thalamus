@@ -550,7 +550,8 @@ pub(super) fn unwrap(stream: &Segment, native: &mut dyn Write) -> Result<Vec<u8>
 /// persisted (`at_rest`). The magic, a frame's length and its header are
 /// collected in memory and never saved half-read: progress saved part-way
 /// through one resumes from where that piece began, and every piece fits in
-/// one recovery pass because a header is at most `HEADER_CAP` bytes.
+/// one recovery pass because a header (at most `HEADER_CAP`, 16 MiB, plus its
+/// 8-byte length) is smaller than the per-pass budget `Limits::head` (64 MiB).
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Envelope {
