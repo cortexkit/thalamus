@@ -2,6 +2,10 @@
 
 pub mod logging;
 
+#[cfg(test)]
+#[path = "../../../tests/support/tracing.rs"]
+mod test_tracing;
+
 pub mod agent_data;
 pub mod agent_data_files;
 pub mod bridge;

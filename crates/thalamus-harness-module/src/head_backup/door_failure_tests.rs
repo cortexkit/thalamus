@@ -12,7 +12,6 @@ use std::{
 };
 use subc_client_rs::CallError;
 use subc_protocol::ErrorBody as FrameError;
-use tracing_subscriber::layer::SubscriberExt;
 
 /// How the next `session.admit` fails.
 enum Script {
@@ -104,8 +103,8 @@ type Fields = BTreeMap<String, String>;
 /// Collects `head_backup` warnings with their fields as text.
 #[derive(Clone, Default)]
 struct Captured(Arc<Mutex<Vec<Fields>>>);
-impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Captured {
-    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+impl crate::test_tracing::Capture for Captured {
+    fn event(&self, event: &tracing::Event<'_>) {
         struct Visit<'a>(&'a mut Fields);
         impl tracing::field::Visit for Visit<'_> {
             fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
@@ -126,7 +125,8 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Captured {
 }
 impl Captured {
     fn run<T>(&self, run: impl FnOnce() -> T) -> T {
-        tracing::subscriber::with_default(tracing_subscriber::registry().with(self.clone()), run)
+        let _capture = crate::test_tracing::enter(self.clone());
+        run()
     }
     fn with_message(&self, message: &str) -> Vec<Fields> {
         self.0
@@ -176,6 +176,82 @@ impl Captured {
         let lines = self.with_message("head session backup skipped");
         assert_eq!(lines.len(), 1, "expected one skipped notice: {lines:?}");
         lines[0]["reason"].clone()
+    }
+}
+
+#[test]
+fn capture_survives_callsite_first_used_on_an_uncaptured_thread() {
+    // The child has exactly one dispatcher. Other tests' dispatchers would hide
+    // tracing-core's single-dispatcher interest-cache fast path.
+    const CHILD: &str = "THALAMUS_CAPTURE_CALLSITE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "head_backup::tests::door_failure_tests::capture_survives_callsite_first_used_on_an_uncaptured_thread",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "isolated capture failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    fn emit() {
+        tracing::warn!(target: "head_backup", "first used outside capture");
+    }
+    let captured = Captured::default();
+    captured.run(|| {
+        // Register the shared callsite without inheriting this test's observer,
+        // then emit on the observed thread while its capture is still active.
+        std::thread::spawn(emit).join().unwrap();
+        emit();
+    });
+    assert_eq!(captured.with_message("first used outside capture").len(), 1);
+}
+
+#[test]
+fn captures_are_thread_isolated_and_restore_after_nested_unwind() {
+    let outer = Captured::default();
+    let nested = Captured::default();
+    let parallel = Captured::default();
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            parallel.run(|| {
+                barrier.wait();
+                tracing::warn!(target: "head_backup", "parallel capture");
+                barrier.wait();
+            });
+        });
+        outer.run(|| {
+            barrier.wait();
+            let panic = std::panic::catch_unwind(|| {
+                nested.run(|| {
+                    tracing::warn!(target: "head_backup", "nested capture");
+                    panic!("unwind the nested observer");
+                });
+            });
+            assert!(panic.is_err());
+            tracing::warn!(target: "head_backup", "outer capture");
+            barrier.wait();
+        });
+    });
+    tracing::warn!(target: "head_backup", "outside capture");
+    for (capture, expected) in [
+        (&outer, "outer capture"),
+        (&nested, "nested capture"),
+        (&parallel, "parallel capture"),
+    ] {
+        let lines = capture.0.lock().unwrap();
+        assert_eq!(lines.len(), 1, "capture leaked events: {lines:?}");
+        assert_eq!(lines[0]["message"], expected);
     }
 }
 

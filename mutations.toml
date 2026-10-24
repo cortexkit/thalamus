@@ -17714,3 +17714,16 @@ runner = "command"
 command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/transport.test.mjs"]
 test_count_pattern = "# tests {count}\n# suites"
 expect_red = ["a deadline whose timer fires before the clock reaches it is still a deadline"]
+
+[[control]]
+id = "test-tracing-capture-needs-process-dispatcher"
+guards = "A callsite first used on an unobserved thread remains enabled for a capture already active on another thread, without leaking that thread's event into the capture."
+file = "tests/support/tracing.rs"
+old = '        tracing::subscriber::set_global_default(Forward).expect("install test tracing dispatcher");'
+new = '        std::mem::forget(tracing::subscriber::set_default(Forward)); // NON-VACUITY BREAK: only the initializing thread has a dispatcher'
+test_file = "crates/thalamus-harness-module/src/head_backup/door_failure_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["head_backup::tests::door_failure_tests::capture_survives_callsite_first_used_on_an_uncaptured_thread"]
