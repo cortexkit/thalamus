@@ -31,6 +31,7 @@ path = "examples/head-backup-cost.rs"
 required-features = ["test-support"]
 
 [dependencies]
+thalamus-host-supervisor = { path = "../thalamus-host-supervisor" }
 thalamus-app-reader = { path = "../thalamus-app-reader" }
 thalamus-high-water = { path = "../thalamus-high-water" }
 thalamus-harness = { path = "../thalamus-harness" }
@@ -70,6 +71,9 @@ sha2 = { workspace = true, features = ["compress"] }
 hyper-rustls = { workspace = true }
 tokio = { workspace = true }
 async-trait = { workspace = true }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
 thalamus-high-water = { path = "../thalamus-high-water", features = ["test-support"] }

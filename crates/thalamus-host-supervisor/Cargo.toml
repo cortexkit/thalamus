@@ -1,0 +1,23 @@
+[package]
+name = "thalamus-host-supervisor"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Fresh-process owner-socket supervisor shared by the harness module and its test fixture"
+
+[features]
+test-support = []
+
+[dependencies]
+libc = { workspace = true }
+
+[[bin]]
+name = "ckdev-host-supervisor"
+path = "src/bin/ckdev-host-supervisor.rs"
+required-features = ["test-support"]
+test = false
+bench = false
+
+[[test]]
+name = "lifecycle"
+required-features = ["test-support"]

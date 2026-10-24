@@ -2,6 +2,23 @@ use super::*;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn owner_sigkill_stops_the_private_omp_group() {
+    use thalamus_harness::test_support::owner_death;
+    let scratch = tempfile::tempdir().unwrap();
+    let Some(ready) = owner_death::run(
+        "host::tests::owner_sigkill_stops_the_private_omp_group",
+        scratch.path(),
+    ) else {
+        return;
+    };
+    let host = OmpHost::start(fake(scratch.path(), "owner-death"))
+        .await
+        .unwrap();
+    owner_death::publish_and_park(&ready, &[host.process_identity().clone()]);
+}
+
 fn configuration(root: &Path) -> HostConfig {
     HostConfig {
         bun: PathBuf::from("/usr/bin/python3"),

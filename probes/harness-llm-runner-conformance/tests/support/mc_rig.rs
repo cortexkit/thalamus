@@ -6,10 +6,11 @@
 //! bus, OpenCode server (port 9999), configuration or data.
 //!
 //! Every supervised program is staged through `ckdev_binary`. The daemon runs in its
-//! own process group; module processes are recorded while the daemon lives, and
-//! every recorded group, the daemon's group and the harness's OpenCode servers are
-//! stopped on every exit path (`Drop`), including a failed assertion.
+//! own process group. Teardown asks the daemon to close its modules and each
+//! runner to stop its owned hosts; `Drop` requests this path after failed assertions.
 use super::crash::private_dir;
+#[path = "daemon_shutdown.rs"]
+mod daemon_shutdown;
 use cortexkit_bus_testkit::{trust, BusOptions, BusServer, Module};
 use cortexkit_test_support::ckdev_binary;
 use serde_json::{json, Value};
@@ -23,14 +24,15 @@ use std::{
     time::Duration,
 };
 
-/// Magic Context's staged async test build (revision c8fa8ebf, ck-mc 0.49.11) and the
-/// context store fixture beside it. Each is checked before use; the fixture is only ever
-/// copied, never opened in place.
-pub const MC_SHA256: &str = "d243c036ad76a64591f4c458d1f2f1c90bd51e65657c686a4dd20e7044988db8";
+/// Source revision and schema fences replace the staged Mach-O checksum: a Linux
+/// build of the same source has different bytes. The fixture is still checked by
+/// checksum and only ever copied, never opened in place.
+pub const MC_REVISION: &str = "203fea8b8c742a824421bcbce885865caf69d7c2";
+pub const MC_FENCES: &str = "context.db=103 store.db=74";
 pub const MC_FIXTURE_SHA256: &str =
-    "1cd29ef456d54e6577dd0621e2b31deb65deb1c99c4f3d6e4ca078b43caf146a";
-/// The subconscious revision of the daemon and ck-bus that Magic Context's build was staged against.
-pub const SUBC_REVISION: &str = "81f6f4a22bf0b8c11fde1d0c79d03747442523b5";
+    "81db0c89e2d689e1a8db68e71ed701293a323d3778b2d6d3e078378f672d860f";
+/// The daemon and ck-bus use the same source pin as the other Linux daemon probes.
+pub const SUBC_REVISION: &str = "5353a1589878dcb77c226bd037b11d954dc0bdb1";
 pub const OWNER: &str = "conformance-owner";
 /// The fake provider's second model, which Magic Context's historian is configured to
 /// use. It is served by the same loopback model; its own name lets the evidence tell
@@ -72,11 +74,18 @@ impl Inputs {
     pub fn from_env(opencode: PathBuf) -> Self {
         let mc = required("CK_MC_BIN");
         let fixture = required("CK_MC_CONTEXT_FIXTURE");
-        assert_eq!(
-            sha256_file(&mc),
-            MC_SHA256,
-            "unexpected Magic Context build"
-        );
+        for (flag, expected) in [
+            ("--version", format!("ck-mc 0.49.13 ({MC_REVISION})")),
+            ("--print-fences", MC_FENCES.to_owned()),
+        ] {
+            let output = Command::new(&mc).arg(flag).output().unwrap();
+            assert!(output.status.success(), "Magic Context {flag} failed");
+            assert_eq!(
+                String::from_utf8(output.stdout).unwrap().trim(),
+                expected,
+                "unexpected Magic Context {flag}"
+            );
+        }
         assert_eq!(
             sha256_file(&fixture),
             MC_FIXTURE_SHA256,
@@ -100,8 +109,7 @@ impl Inputs {
             .canonicalize()
             .unwrap();
         let daemon = required("CK_SUBC_BIN");
-        // The daemon and ck-bus must be the build Magic Context was staged against: the
-        // checkout the daemon binary was built in names its revision.
+        // The daemon's build directory lives inside its pinned private checkout.
         let checkout = daemon
             .ancestors()
             .find(|dir| dir.join(".git").exists())
@@ -115,7 +123,7 @@ impl Inputs {
         assert_eq!(
             String::from_utf8_lossy(&revision.stdout).trim(),
             SUBC_REVISION,
-            "the daemon is not the subconscious build Magic Context was staged against"
+            "the daemon is not the pinned subconscious build"
         );
         Self {
             daemon,
@@ -144,8 +152,8 @@ pub struct Rig {
     pub bus_identity: thalamus_harness_module::process_identity::ProcessIdentity,
     daemon: Mutex<Option<Child>>,
     signer: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    /// Process ids of modules the daemon spawned, recorded while it lives, so their
-    /// groups are stopped even if they outlive it.
+    /// Module process ids observed while the daemon is alive, including restarts.
+    /// These records are not authority to signal a later process with a reused id.
     modules: Mutex<BTreeSet<i32>>,
     pub events: Arc<Mutex<Vec<BusEvent>>>,
     observer: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -415,7 +423,9 @@ sys.exit(status if status >= 0 else 128 - status)
         *self.daemon.lock().unwrap() = Some(command.spawn().unwrap());
         assert!(
             wait_file(&self.connection_file(), Duration::from_secs(60)).await,
-            "daemon connection file never appeared"
+            "daemon connection file never appeared; stdout: {}; stderr: {}",
+            std::fs::read_to_string(root.join("daemon.log")).unwrap_or_default(),
+            std::fs::read_to_string(root.join("daemon.stderr")).unwrap_or_default()
         );
         // The throwaway claustrum signer ck-bus asks to sign module credentials.
         let signer = self.bus.trust.signer.clone();
@@ -720,11 +730,18 @@ sys.exit(status if status >= 0 else 128 - status)
             .collect()
     }
 
-    /// Stop what this rig can prove it started: the observer, the signer, the daemon it
-    /// spawned, and the harness module whose creation the launch wrapper recorded. Other module
-    /// processes the daemon started are reported, not signalled.
+    /// Let the daemon close module connections before stopping local observers.
+    /// Planned shutdown invokes each runner's owned-host stop path, not a PID scan.
+    /// Only the daemon child and creation-recorded harness may be signalled;
+    /// other module processes are reported, never signalled from their saved PIDs.
     pub fn stop(&self) {
         self.record_modules();
+        let shutdown_error = self
+            .daemon
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+            .and_then(|mut daemon| daemon_shutdown::stop(&mut daemon, true).err());
         if let Some(observer) = self
             .observer
             .lock()
@@ -735,10 +752,6 @@ sys.exit(status if status >= 0 else 128 - status)
         }
         if let Some(signer) = self.signer.lock().unwrap_or_else(|p| p.into_inner()).take() {
             signer.abort();
-        }
-        if let Some(mut daemon) = self.daemon.lock().unwrap_or_else(|p| p.into_inner()).take() {
-            let _ = daemon.kill();
-            let _ = daemon.wait();
         }
         if let Ok(bytes) = std::fs::read(self.root.join("harness-creation.json")) {
             if let Ok(identity) = serde_json::from_slice(&bytes) {
@@ -751,9 +764,9 @@ sys.exit(status if status >= 0 else 128 - status)
         for pid in std::mem::take(&mut *self.modules.lock().unwrap_or_else(|p| p.into_inner())) {
             eprintln!("module process {pid} started by the daemon may be left running; it is not signalled");
         }
-        // OpenCode servers run in their own process groups and outlive a killed
-        // harness. The harness's own inventory sweep removes records of servers that
-        // are gone and reports live ones whose owner is gone; it signals none.
+        // The inventory sweep removes gone-server records and reports live
+        // dead-owner hosts; it signals none. Normal host cleanup belongs to the
+        // owning runner's planned shutdown, or its host owner-socket supervisor.
         let data = self.root.join("data");
         let _ = std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -765,6 +778,12 @@ sys.exit(status if status >= 0 else 128 - status)
             }
         })
         .join();
+        if let Some(error) = shutdown_error {
+            eprintln!("KIT_TEARDOWN_FAILURE {error}");
+            if !std::thread::panicking() {
+                panic!("planned daemon shutdown failed: {error}");
+            }
+        }
     }
 }
 

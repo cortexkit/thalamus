@@ -1,7 +1,7 @@
 # The harness module as an `llm-runner/v1` runner (OpenCode 1)
 
 `ck-thalamus-harness` serves the CortexKit `llm-runner/v1` role
-(`cortexkit-role-llm-runner` **=0.6.2**, published on crates.io) for sessions it runs in a private OpenCode 1
+(`cortexkit-role-llm-runner` **=0.6.4**, published on crates.io) for sessions it runs in a private OpenCode 1
 host. A consumer drives these sessions exactly as it drives any other runner: every op
 is a `{method, params}` request on a session-bound management route to
 `thalamus-harness`. The session is `(harness, project_root, session)`: the harness and
@@ -159,7 +159,7 @@ records, including unknown outcomes, expire after 24 hours or at session end.
   requires their explicit plan grant. A named sender's string `interrupt` requires
   the separate frozen `interrupt: true` grant; without it the request is refused
   `invalid_params` naming `delivery`, before anything is queued or interrupted.
-  A named sender may also read `session.head` (metadata only: llm-runner 0.6.2 gives
+  A named sender may also read `session.head` (metadata only: llm-runner 0.6.4 gives
   the head a `sender` member describing the caller's own grant), never history,
   results or subscriptions.
   An unnamed caller remains `scope_owner_mismatch`. A granted interrupt uses the
@@ -343,7 +343,7 @@ Every refusal is an ERROR body `{code, message, detail?}` and writes nothing.
 | `unknown_run` | `run.result` or `run.tool_calls` for a run the session does not have | — |
 | `reply_too_large` | A page holding a single message that does not fit one 4 MiB frame | `bytes`, `limit`, `subject` |
 | `expired` | A read, `run.status`, `run.cancel`, `session.retract` or `session.subscribe` on a session past its retention | `expired_at_ms` |
-| `transient` | The private host is unavailable, its transport failed, or startup timed out; retrying may succeed | `host_error` (`host_unavailable`, `transport_unavailable` or `startup_timeout`) |
+| `transient` | The private host is unavailable, its transport failed, startup timed out, or its supervisor could not start; retrying may succeed (supervisor version skew clears after the module restarts) | `host_error` (`host_unavailable`, `transport_unavailable`, `startup_timeout`, `host_supervisor_version_skew` or `host_supervisor_startup_failed`); a supervisor startup failure also carries `supervisor_detail` with the exit status or signal when known |
 | `host_lost` | The host was lost before this session was admitted; the session cannot continue and a new one is needed | `host_error: "host_lost"` |
 | `session_gone` | The saved native session or its resume record is unavailable; a new session is needed | `host_error: "session_gone"` |
 
@@ -377,9 +377,11 @@ A page also carries `lineage_id`, `next_from_ordinal` when more rows follow, and
 naming `media` before any read work. Default reads replace byte-backed media with
 text markers of the exact form `[media not shown: kind=… mime=… bytes=… sha256=<first 12 hex> reason=not_requested]`.
 Tool-result markers are joined with their text parts in order, using one newline.
-A descriptors entry adds `digest` and
-`part_digests` (one row per part, keyed by index), the content digests of the stored
-row and parts, never of the marker rendering, and replaces large payloads in place with the contract's references:
+Blocks and descriptors entries carry `digest` and `part_digests` (one row per part,
+keyed by index), the content digests of the stored row and parts, never of the marker
+rendering. Blocks keep the stored media, including OpenCode's inline `data:` URLs;
+default and explicit inline reads retain their existing envelope without digests.
+Descriptors replace large payloads in place with the contract's references:
 
 - a `file` part with a base64 `data:` URL keeps every member but its `url`, whose
   value becomes a nested `media_ref` (no part key; the part stays the unit for tags
@@ -404,8 +406,9 @@ kept in `harness_runner_entry_media` (namespace version 7): the digests, the row
 media and over-threshold payloads already replaced, and, for a row near the budget, the
 smaller payloads' references for the fallback. A descriptors page reads those records
 and the entries' envelope columns, never an entry's body; an entry stored before
-version 7 gets its record computed from its body the first time it is read this way.
-The records are erased with the session's other content. `session.resolve` with
+version 7 gets its record computed from its body the first time a blocks or descriptors
+read needs it. Blocks read their digests from the same stored records, without rehashing
+the message. The records are erased with the session's other content. `session.resolve` with
 descriptors answers the tagged text, or a `text_ref` carrying the part key when it is
 over 256 KiB, with any `range` applied first.
 
@@ -705,7 +708,7 @@ ended run.
 ## 0.3.0 capability and landing matrix
 
 This matrix and the 0.7.0 kit handoff below are historical. The current describe
-surface is listed above; current 0.12.0 live-kit instructions and user-command
+surface is listed above; current 0.12.2 live-kit instructions and user-command
 fixtures are in [the conformance probe README](../probes/harness-llm-runner-conformance/README.md).
 
 Only the groups marked **served** appear in `role.describe`. A refused op gets

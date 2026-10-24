@@ -3,6 +3,21 @@ use super::*;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 
+#[tokio::test]
+async fn owner_sigkill_stops_the_private_opencode_group() {
+    use thalamus_harness::test_support::owner_death;
+    let fixture = Fixture::new(serde_json::json!({"ignore_term": true}));
+    let Some(ready) = owner_death::run(
+        "host::tests::owner_sigkill_stops_the_private_opencode_group",
+        fixture.scratch.path(),
+    ) else {
+        return;
+    };
+    owner_death::bound_fake(&fixture.config.executable);
+    let host = start(fixture.config.clone()).await.unwrap();
+    owner_death::publish_and_park(&ready, &[host.record().unwrap().process.clone()]);
+}
+
 fn error_cause(error: &HostError) -> &HostError {
     match error {
         HostError::ReadinessFailed { cause, .. } => error_cause(cause),
@@ -246,7 +261,7 @@ async fn readiness_inventory_and_password() {
             "--hostname",
             "127.0.0.1",
             "--port",
-            &persisted.port.to_string(),
+            "0",
             "--print-logs"
         ]
     );
@@ -298,6 +313,45 @@ async fn readiness_inventory_and_password() {
     host.shutdown().await.unwrap();
     assert!(read_identity(record.process.pid).unwrap().is_none());
     assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn v1_binds_port_zero_and_discovers_the_actual_listener() {
+    let fixture = Fixture::new(serde_json::json!({"require_port_zero": true}));
+    let mut host = start(fixture.config.clone()).await.unwrap();
+    assert_eq!(host.record().unwrap().arguments[4], "0");
+    assert_ne!(host.record().unwrap().port, 0);
+    assert_eq!(host.endpoint().health_version().await.unwrap(), "1.18.35");
+    host.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn v1_refuses_a_missing_or_stderr_only_port_advertisement() {
+    for options in [
+        serde_json::json!({"omit_port_line": true}),
+        serde_json::json!({"port_line_stderr": true}),
+    ] {
+        let fixture = Fixture::new(options);
+        let config = fixture.config.clone();
+        let host = tokio::task::spawn_blocking(move || prepare_spawn(config, v1()))
+            .await
+            .unwrap()
+            .unwrap();
+        let pid = host.record().unwrap().process.pid;
+        let error = admit(
+            host,
+            tokio::time::Instant::now() + Duration::from_millis(250),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(
+            matches!(error_cause(&error), HostError::PortNotAdvertised),
+            "{error}"
+        );
+        assert!(read_identity(pid).unwrap().is_none());
+        assert!(fixture.records().is_empty());
+    }
 }
 
 #[tokio::test]
@@ -631,13 +685,17 @@ async fn real_opencode_config_dirs_need_no_install() {
 async fn readiness_deadline_stops_failed_host() {
     let fixture = Fixture::new(serde_json::json!({"healthy": false}));
     let config = fixture.config.clone();
-    let host = tokio::task::spawn_blocking(move || prepare_spawn(config, v1()))
+    let mut host = tokio::task::spawn_blocking(move || prepare_spawn(config, v1()))
         .await
         .unwrap()
         .unwrap();
     let pid = host.record().unwrap().process.pid;
-    // Start the short test deadline after spawn so shared-machine scheduling cannot
-    // turn this readiness/cleanup assertion into a measurement of process creation speed.
+    tokio::time::timeout(STARTUP_BUDGET, discover_bound_port(&mut host))
+        .await
+        .unwrap()
+        .unwrap();
+    // Start the short health deadline after spawn and port discovery so scheduling
+    // cannot turn this readiness/cleanup assertion into a process-start speed test.
     let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
     assert!(matches!(
         admit(host, deadline).await.err().as_ref().map(error_cause),
@@ -1228,9 +1286,11 @@ async fn sweep_reads_schema_one_and_two_records_only() {
             "schema {schema} with lane {lane:?} must be refused"
         );
     }
-    // A record written before lanes existed has schema 1 and no lane field at all.
+    // Before lanes existed, records had schema 1, no lane field, and the
+    // preselected port in argv rather than the newer V1 bind-then-advertise zero.
     let mut legacy = serde_json::to_value(&record).unwrap();
     legacy["schema"] = 1.into();
+    legacy["arguments"][4] = record.port.to_string().into();
     legacy.as_object_mut().unwrap().remove("lane");
     fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
     let report = sweep(fixture.config.inventory_dir.clone()).await.unwrap();

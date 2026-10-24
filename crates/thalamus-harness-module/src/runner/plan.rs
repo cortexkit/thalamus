@@ -504,7 +504,7 @@ pub async fn fetch(
         let request = CatalogRequest::new(Map::new())
             .with_composition(plan.composition.clone())
             .with_system_text(SystemTextItem {
-                preset: item.preset.clone(),
+                preset: Some(item.preset.clone()),
                 params: item.params.clone(),
             });
         let answer = if modules.contains(&item.provider) {

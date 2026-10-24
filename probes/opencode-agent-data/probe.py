@@ -83,6 +83,9 @@ def timed_request(host, method, path, body):
 
 
 def run(args):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from probes.linux_resource_watchdog import guard_entrypoint
+    guard_entrypoint(__file__, "opencode-agent-data")
     scratch = HERE / "scratch"
     host = Host(args.binary, scratch)
     report: dict[str, Any] = {"runtime": str(host.root), "sqlite_python": sqlite3.sqlite_version,

@@ -34,6 +34,8 @@ pub enum GroupEvent {
 enum Child {
     Sync(std::process::Child),
     Async(tokio::process::Child),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Watched(crate::owner_watch::OwnerWatch),
 }
 
 #[derive(Debug)]
@@ -57,6 +59,8 @@ impl Leader {
         let status = match &mut self.child {
             Child::Sync(child) => child.try_wait(),
             Child::Async(child) => child.try_wait(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Child::Watched(child) => child.try_reap(),
         }?;
         if let Some(status) = status {
             self.status = Some(status);
@@ -121,9 +125,13 @@ impl OwnedProcessGroup {
     /// The leader's exit status if it has exited, without reaping it. The leader stays a zombie
     /// that reserves its PID and group number until [`Self::try_reap`] or [`Self::reap`].
     pub fn peek_exit(&self) -> io::Result<Option<ExitStatus>> {
-        let leader = self.lock()?;
+        let mut leader = self.lock()?;
         if let Some(status) = leader.status {
             return Ok(Some(status));
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Child::Watched(child) = &mut leader.child {
+            return child.peek_exit();
         }
         wait_exit(self.identity.pid, true)
     }
@@ -131,24 +139,24 @@ impl OwnedProcessGroup {
     /// Blocks until the leader exits, without reaping it. The lock is not held while blocked,
     /// so the stop ladder can still signal the group meanwhile.
     pub fn wait_for_exit(&self) -> io::Result<ExitStatus> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(notice) = self.watched_exit_notice()? {
+            return notice.wait();
+        }
         loop {
-            if let Some(status) = self.lock()?.status {
+            if let Some(status) = self.peek_exit()? {
                 return Ok(status);
             }
-            match wait_exit(self.identity.pid, false) {
-                Ok(Some(status)) => return Ok(status),
-                Ok(None) => {}
-                Err(error) if error.raw_os_error() == Some(libc_echild()) => {
-                    // Someone else reaped the leader while this thread was blocked.
-                    if let Some(status) = self.lock()?.status {
-                        return Ok(status);
-                    }
-                    return Err(error);
-                }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(error),
-            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn watched_exit_notice(&self) -> io::Result<Option<thalamus_host_supervisor::ExitNotice>> {
+        Ok(match &self.lock()?.child {
+            Child::Watched(child) => Some(child.exit_notice()),
+            _ => None,
+        })
     }
 
     /// Reaps the leader if it has exited. Every group signal must come before this.
@@ -159,6 +167,7 @@ impl OwnedProcessGroup {
     /// Waits for the leader to exit and reaps it, polling so a concurrent signal can still take
     /// the lock between polls.
     pub fn reap(&self) -> io::Result<ExitStatus> {
+        self.wait_for_exit()?;
         loop {
             if let Some(status) = self.try_reap()? {
                 return Ok(status);
@@ -173,14 +182,22 @@ impl OwnedProcessGroup {
         let mut leader = self.lock()?;
         let reaped = leader.status.is_some();
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let sent = signal_group_with(
-            &self.identity,
-            reaped,
-            signal,
-            super::current_uid()?,
-            read_identity,
-            super::dispatch,
-        );
+        let sent = if let Child::Watched(child) = &mut leader.child {
+            if reaped {
+                Ok(false)
+            } else {
+                child.signal(signal).map_err(IdentityError::Io)
+            }
+        } else {
+            signal_group_with(
+                &self.identity,
+                reaped,
+                signal,
+                super::current_uid()?,
+                read_identity,
+                super::dispatch,
+            )
+        };
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let sent: Result<bool, IdentityError> = {
             let _ = (reaped, signal);
@@ -203,6 +220,8 @@ impl OwnedProcessGroup {
         match &mut leader.child {
             Child::Sync(child) => child.kill(),
             Child::Async(child) => child.start_kill(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Child::Watched(child) => child.kill_leader(),
         }
     }
 }
@@ -264,16 +283,6 @@ fn wait_exit(_: u32, _: bool) -> io::Result<Option<ExitStatus>> {
     Err(io::Error::other("process sessions are unsupported here"))
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn libc_echild() -> i32 {
-    libc::ECHILD
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn libc_echild() -> i32 {
-    10
-}
-
 /// Reads the new leader's identity and requires it to lead its own group as this user.
 fn capture(pid: u32) -> Result<ProcessIdentity, IdentityError> {
     let identity = read_identity(pid)?.ok_or(IdentityError::Mismatch(pid))?;
@@ -292,6 +301,57 @@ pub struct OwnedChild {
 }
 
 impl OwnedChild {
+    /// Launches under a freshly exec'd supervisor. The module owns only a socket;
+    /// signals and reaps execute in the fresh process that actually forked the host.
+    /// Closing the socket also runs the bounded stop ladder after module death.
+    pub fn spawn_watched(command: &mut std::process::Command) -> Result<Self, IdentityError> {
+        Self::spawn_watched_with(command, &[], super::HostEnvironment::Inherit)
+    }
+
+    /// `environment` states the command's env_clear policy, which std Command
+    /// cannot expose. `inherited_fds` lists only the host's token/status handles.
+    pub fn spawn_watched_with(
+        command: &mut std::process::Command,
+        inherited_fds: &[i32],
+        environment: super::HostEnvironment,
+    ) -> Result<Self, IdentityError> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let target = crate::owner_watch::supervisor_target()?;
+            let watch = crate::owner_watch::PreparedWatch::install(
+                command,
+                &target.executable,
+                &target.identity,
+                inherited_fds,
+                environment,
+            )?;
+            let mut supervisor = command.spawn()?;
+            let stdin = supervisor.stdin.take();
+            let stdout = supervisor.stdout.take();
+            let stderr = supervisor.stderr.take();
+            let (mut watch, pid) = watch.finish(supervisor)?;
+            let identity = match capture(pid) {
+                Ok(identity) => identity,
+                Err(error) => {
+                    let _ = watch.kill_leader();
+                    return Err(error);
+                }
+            };
+            watch.start()?;
+            Ok(Self {
+                group: OwnedProcessGroup::new(identity, Child::Watched(watch)),
+                stdin,
+                stdout,
+                stderr,
+            })
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (command, inherited_fds, environment);
+            Err(IdentityError::UnsupportedPlatform)
+        }
+    }
+
     /// Spawns `command` as the leader of a new session. The command must not also ask for a
     /// process group: `setsid` refuses a process that already leads one.
     pub fn spawn(command: &mut std::process::Command) -> Result<Self, IdentityError> {
@@ -374,6 +434,38 @@ pub struct OwnedAsyncChild {
 }
 
 impl OwnedAsyncChild {
+    /// Tokio pipes with the same socket-owned supervisor as [`OwnedChild::spawn_watched`].
+    pub fn spawn_watched(command: &mut tokio::process::Command) -> Result<Self, IdentityError> {
+        Self::spawn_watched_with(command, &[], super::HostEnvironment::Inherit)
+    }
+
+    pub fn spawn_watched_with(
+        command: &mut tokio::process::Command,
+        inherited_fds: &[i32],
+        environment: super::HostEnvironment,
+    ) -> Result<Self, IdentityError> {
+        let mut child =
+            OwnedChild::spawn_watched_with(command.as_std_mut(), inherited_fds, environment)?;
+        Ok(Self {
+            group: child.group(),
+            stdin: child
+                .stdin
+                .take()
+                .map(tokio::process::ChildStdin::from_std)
+                .transpose()?,
+            stdout: child
+                .stdout
+                .take()
+                .map(tokio::process::ChildStdout::from_std)
+                .transpose()?,
+            stderr: child
+                .stderr
+                .take()
+                .map(tokio::process::ChildStderr::from_std)
+                .transpose()?,
+        })
+    }
+
     /// Spawns `command` as the leader of a new session; see [`OwnedChild::spawn`].
     pub fn spawn(command: &mut tokio::process::Command) -> Result<Self, IdentityError> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -424,6 +516,16 @@ impl OwnedAsyncChild {
 
     /// Waits until the child exits, without reaping it.
     pub async fn wait_for_exit(&self) -> io::Result<ExitStatus> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(notice) = self.group.watched_exit_notice()? {
+            let ready = tokio::io::unix::AsyncFd::new(notice.registration_fd()?)?;
+            loop {
+                if let Some(status) = notice.peek()? {
+                    return Ok(status);
+                }
+                ready.readable().await?.clear_ready();
+            }
+        }
         loop {
             if let Some(status) = self.group.peek_exit()? {
                 return Ok(status);
@@ -438,12 +540,11 @@ impl OwnedAsyncChild {
 
     /// Waits for the child to exit and reaps it.
     pub async fn wait(&mut self) -> io::Result<ExitStatus> {
-        loop {
-            if let Some(status) = self.group.try_reap()? {
-                return Ok(status);
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
+        self.wait_for_exit().await?;
+        let group = self.group.clone();
+        tokio::task::spawn_blocking(move || group.reap())
+            .await
+            .map_err(|error| io::Error::other(error.to_string()))?
     }
 
     /// SIGKILL to the child alone.

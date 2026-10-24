@@ -255,9 +255,14 @@ pub fn anthropic_events(turn: &ScriptedTurn, cut: bool) -> Vec<(&'static str, Va
             json!({"type":"content_block_stop","index":index}),
         ));
     }
+    let mut output_usage = json!({"output_tokens": output});
+    if let Some(reasoning) = turn.usage.as_ref().and_then(|usage| usage.reasoning_tokens) {
+        // Anthropic's output total already includes thinking; the detail is a subset.
+        output_usage["output_tokens_details"] = json!({"thinking_tokens": reasoning});
+    }
     events.push((
         "message_delta",
-        json!({"type":"message_delta","delta":{"stop_reason":if cut {"max_tokens"} else if tools {"tool_use"} else {"end_turn"},"stop_sequence":null},"usage":{"output_tokens":output}}),
+        json!({"type":"message_delta","delta":{"stop_reason":if cut {"max_tokens"} else if tools {"tool_use"} else {"end_turn"},"stop_sequence":null},"usage":output_usage}),
     ));
     events.push(("message_stop", json!({"type":"message_stop"})));
     events
@@ -591,6 +596,28 @@ fn anthropic_codec_reports_every_scripted_count_and_keeps_part_order() {
     assert!(!reports_usage(&Script {
         turns: vec![ScriptedTurn::new(vec![])]
     }));
+}
+
+#[test]
+fn anthropic_reasoning_is_a_breakdown_of_output_tokens() {
+    for reasoning in [None, Some(7)] {
+        let mut usage = cortexkit_role_llm_runner_conformance::ScriptedUsage::new(11, 101, 7, 13);
+        if let Some(reasoning) = reasoning {
+            usage = usage.with_reasoning_tokens(reasoning);
+        }
+        let turn = ScriptedTurn::new(vec![ScriptedPart::Text("answer".into())]).with_usage(usage);
+        let events = anthropic_events(&turn, false);
+        let terminal = &events
+            .iter()
+            .find(|(name, _)| *name == "message_delta")
+            .unwrap()
+            .1["usage"];
+        assert_eq!(terminal["output_tokens"], 13);
+        assert_eq!(
+            terminal["output_tokens_details"]["thinking_tokens"].as_u64(),
+            reasoning
+        );
+    }
 }
 
 #[test]

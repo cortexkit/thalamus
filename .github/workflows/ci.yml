@@ -72,6 +72,9 @@ jobs:
       - name: Format check
         run: cargo fmt --all -- --check
 
+      - name: Linux live-suite resource watchdog
+        run: python3 -m unittest discover -s probes -p test_linux_resource_watchdog.py -v
+
       # Nothing internal may be tracked under .cortexkit/. The script first proves the
       # ignore block works, so it can't pass vacuously when the block is missing.
       - name: CortexKit layout allowlist

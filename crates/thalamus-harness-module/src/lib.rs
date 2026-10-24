@@ -1,6 +1,25 @@
 #![forbid(unsafe_code)]
 
+/// Use the same compiled provenance as --version, not the currently installed
+/// file, which an atomic deploy can replace while this module is still running.
+pub fn supervisor_build_identity() -> String {
+    format!(
+        "{}:{}:{}",
+        thalamus_host_supervisor::SUPERVISOR_PROTOCOL,
+        env!("CK_THALAMUS_HARNESS_BUILD_GIT_SHA"),
+        env!("CK_THALAMUS_HARNESS_BUILD_TREE_STATE")
+    )
+}
+
+pub fn supervisor_entry() -> Option<i32> {
+    thalamus_host_supervisor::supervisor_entry(&supervisor_build_identity())
+}
+
 pub mod logging;
+
+#[cfg(test)]
+#[path = "../../../tests/support/tracing.rs"]
+mod test_tracing;
 
 pub mod agent_data;
 pub mod agent_data_files;

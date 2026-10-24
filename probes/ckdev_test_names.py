@@ -42,6 +42,10 @@ HARNESS_BINARY_CALLERS = {
     # Reads the staged binary's bytes to prove test-only code is compiled out; it
     # never runs the binary.
     Path("crates/thalamus-harness-module/tests/runner_crash_hooks.rs"),
+    # Runs the internal-disk copy of the real module binary in its hidden supervisor
+    # mode, to prove production re-execs its own image and stops its host when the
+    # owner end closes.
+    Path("crates/thalamus-harness-module/tests/host_supervisor.rs"),
 }
 HARNESS_BINARY_STAGING = re.compile(
     r'\s*(?:let\s+\w+\s*=\s*)?ckdev_binary\(env!\("CARGO_BIN_EXE_ck-thalamus-harness"\)\);?\s*'

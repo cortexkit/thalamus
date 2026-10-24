@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/thalamus-core", "crates/thalamus-harness", "crates/thalamus-harness-module", "crates/thalamus-harness-claude", "crates/thalamus-harness-opencode", "crates/thalamus-harness-pi", "crates/thalamus-harness-omp", "crates/thalamus-harness-codex", "crates/thalamus-module", "crates/thalamus-runner-core", "crates/thalamus-test-procinfo", "crates/thalamus-high-water", "crates/thalamus-app-reader"]
+members = ["crates/thalamus-core", "crates/thalamus-harness", "crates/thalamus-host-supervisor", "crates/thalamus-harness-module", "crates/thalamus-harness-claude", "crates/thalamus-harness-opencode", "crates/thalamus-harness-pi", "crates/thalamus-harness-omp", "crates/thalamus-harness-codex", "crates/thalamus-module", "crates/thalamus-runner-core", "crates/thalamus-test-procinfo", "crates/thalamus-high-water", "crates/thalamus-app-reader"]
 
 # thalamus — A local gateway that applies Magic Context to conversations sent by
 # coding harnesses we do not own, beginning with Claude Code. It preserves prompt-cache
@@ -84,9 +84,9 @@ subc-os = "0.1.15"
 # with Magic Context, and llm-runner defines the history reads and message tags the
 # gateway serves as the session's runner (the gateway assigns the tags itself).
 cortexkit-role-compaction-provider = "=0.6.0"
-cortexkit-role-tool-provider = "=0.11.0"
+cortexkit-role-tool-provider = "=0.13.0"
 cortexkit-role-agent-data = "0.1"
-cortexkit-role-llm-runner = "=0.6.2"
+cortexkit-role-llm-runner = "=0.6.4"
 # The daemon's own project-root canonicalization: the spelling every route bind presents.
 cortexkit-paths = "=0.1.2"
 

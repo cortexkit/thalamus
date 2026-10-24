@@ -205,6 +205,7 @@ fn deficit(handle: &HighWater, family: &str) -> Deficit {
         .deficit
 }
 
+#[cfg(unix)]
 #[test]
 fn first_run_writes_an_owner_only_sidecar_and_scrubs_nothing() {
     use std::os::unix::fs::PermissionsExt;
@@ -812,19 +813,19 @@ fn a_failed_directory_sync_after_close_rename_still_seals_the_handle() {
 
 #[test]
 fn a_transaction_crossing_two_families_counts_both_replacements() {
-    use std::os::unix::fs::MetadataExt;
+    use crate::sidecar::FileId;
     let dir = tempfile::tempdir().unwrap();
     let (store, handle) = open(dir.path());
     let path = sidecar_path(&store_path(dir.path()));
     let before = handle.sidecar_replacements();
-    let inode = std::fs::metadata(&path).unwrap().ino();
+    let identity = FileId::of(&path).unwrap();
     store
         .with_conn_fenced(|tx| {
             handle.admit(tx, TAGS.name, TAGS.block + 1).unwrap();
-            let first = std::fs::metadata(&path).unwrap().ino();
-            assert_ne!(first, inode);
+            let first = FileId::of(&path).unwrap();
+            assert_ne!(first, identity);
             handle.admit(tx, SEQ.name, SEQ.block + 1).unwrap();
-            assert_ne!(std::fs::metadata(&path).unwrap().ino(), first);
+            assert_ne!(FileId::of(&path).unwrap(), first);
             Ok(())
         })
         .unwrap();

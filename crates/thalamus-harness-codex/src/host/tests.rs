@@ -464,6 +464,17 @@ for line in sys.stdin:
 /// (`effective-clean.json`), pointed at this sealed root.
 #[cfg(unix)]
 fn scripted_host(temp: &Path, results: Value, errors: Value, exit_on: &str) -> Host {
+    scripted_host_mode(temp, results, errors, exit_on, false)
+}
+
+#[cfg(unix)]
+fn scripted_host_mode(
+    temp: &Path,
+    results: Value,
+    errors: Value,
+    exit_on: &str,
+    owner_death: bool,
+) -> Host {
     let config = SealedConfig::create(
         &temp.join("sealed"),
         "http://127.0.0.1:41234/v1",
@@ -485,12 +496,15 @@ fn scripted_host(temp: &Path, results: Value, errors: Value, exit_on: &str) -> H
     let binary = temp.join("fake-codex");
     let script = format!(
         r#"#!/usr/bin/python3
-import json, os, pathlib, sys, time
+import json, os, pathlib, sys, time, signal
 if sys.argv[1:] == ['--version']:
     print('codex-cli 0.144.0', flush=True)
     time.sleep(0.02)
     sys.exit(0)
 f = json.loads(pathlib.Path({fixture:?}).read_text())
+if {owner_death}:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    signal.alarm(8)
 for line in sys.stdin:
     req = json.loads(line)
     if 'id' not in req: continue
@@ -501,7 +515,9 @@ for line in sys.stdin:
         continue
     result = {{'initialize':{{'userAgent':'test/0.144.0','codexHome':os.environ['CODEX_HOME']}}}}.get(method) or f['results'].get(method, {{}})
     print(json.dumps({{'id':req['id'],'result':result}}), flush=True)
+if {owner_death}: time.sleep(8)
 "#,
+        owner_death = u8::from(owner_death),
         fixture = fixture.display().to_string()
     );
     write_fixture_executable(&binary, &script, || {});
@@ -512,6 +528,21 @@ for line in sys.stdin:
         SCRIPTED_LAUNCH_DEADLINE,
     )
     .unwrap()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn owner_sigkill_stops_the_private_codex_group() {
+    use thalamus_harness::test_support::owner_death;
+    let scratch = tempfile::tempdir().unwrap();
+    let Some(ready) = owner_death::run(
+        "host::tests::owner_sigkill_stops_the_private_codex_group",
+        scratch.path(),
+    ) else {
+        return;
+    };
+    let host = scripted_host_mode(scratch.path(), json!({}), json!({}), "", true);
+    owner_death::publish_and_park(&ready, &[host.identity().clone()]);
 }
 
 #[cfg(unix)]

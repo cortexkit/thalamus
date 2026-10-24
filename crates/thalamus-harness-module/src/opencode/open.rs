@@ -329,6 +329,23 @@ fn refusal_reply(error: Refusal) -> Value {
         Refusal::BootstrapInvalid(field) => {
             json!({"ok":false,"error":"bootstrap_invalid","field":field})
         }
+        Refusal::HostSupervisorStartupFailed(detail) => {
+            json!({"ok":false,"error":"host_supervisor_startup_failed","detail":detail})
+        }
         error => json!({"ok":false,"error":error}),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn supervisor_startup_reply_preserves_its_diagnostic() {
+        let detail = "host_supervisor_startup_failed: supervisor exit status: 23";
+        assert_eq!(
+            refusal_reply(Refusal::HostSupervisorStartupFailed(detail.into())),
+            json!({"ok":false,"error":"host_supervisor_startup_failed","detail":detail})
+        );
     }
 }

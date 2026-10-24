@@ -138,6 +138,7 @@ struct Runtime {
     notices: notices::Notices,
     /// Engram's last answer to the trimming probe and when it was asked.
     trimming: Option<(u64, checkpoints::Trimming)>,
+    trimming_unavailable_logged: bool,
 }
 pub(crate) struct Backup {
     store: Arc<SqliteStore>,
@@ -224,6 +225,7 @@ impl Backup {
                 last_check: None,
                 notices: notices::Notices::default(),
                 trimming: None,
+                trimming_unavailable_logged: false,
             }),
             reference_locks,
         };

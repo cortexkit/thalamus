@@ -103,9 +103,12 @@ async fn real_runner_conformance() {
     .unwrap();
     drop(route);
     drop(smoke);
-    let report = cortexkit_role_llm_runner_conformance::run_suite(&subject, &work)
+    let options = cortexkit_role_llm_runner_conformance::SuiteOptions::new()
+        .with_progress(subject.case_progress());
+    let report = cortexkit_role_llm_runner_conformance::run_suite_with(&subject, &work, options)
         .await
         .unwrap();
+    subject.assert_shutdown_succeeded();
     let rendered = report.render();
     println!("{rendered}");
     let destination = std::path::PathBuf::from(

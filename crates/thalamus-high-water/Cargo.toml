@@ -29,6 +29,11 @@ sha2 = { workspace = true }
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = { workspace = true }
 
+[target.'cfg(windows)'.dependencies]
+file-id = "0.2.3"
+# Reuse Broca's protected owner+SYSTEM DACL creation, at the workspace's Broca pin.
+broca-owner-only = { git = "https://github.com/cortexkit/broca.git", rev = "75959eec1d6bb3c07f22c91cb09a1244f919fda2" }
+
 [dev-dependencies]
 # The restore tests copy a live store with SQLite's online backup API, the way Engram
 # captures `store.db`.

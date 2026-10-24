@@ -269,4 +269,7 @@ class NativeUiProof(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    sys.path.insert(0, str(ROOT))
+    from probes.linux_resource_watchdog import guard_entrypoint
+    guard_entrypoint(__file__, "opencode-plugin-mc-ui-live")
+    unittest.main(verbosity=2)

@@ -1,0 +1,273 @@
+//! Replay Broca's golden subscription bytes through the app watch handlers.
+
+use super::*;
+use crate::app_reader::{Connection, DISPLAY_WATCH, TRANSCRIPT_WATCH};
+use subc_protocol::{Frame, FrameType};
+
+const VECTORS: &str = "../thalamus-app-reader/test-vectors/broca-live-8b931f56";
+const SESSION: &str = "alfonso:s1";
+
+struct WireRoute {
+    durable: Arc<FakeRoute>,
+    sender: Mutex<Option<mpsc::Sender<Vec<u8>>>>,
+    consumed: Arc<AtomicUsize>,
+}
+
+struct WireEvents {
+    receiver: mpsc::Receiver<Vec<u8>>,
+    consumed: Arc<AtomicUsize>,
+    delivered: usize,
+}
+
+#[async_trait]
+impl EventStream for WireEvents {
+    async fn next(&mut self) -> Result<Option<Value>, ReadError> {
+        // The pump asks for another frame only after observing the previous one.
+        self.consumed.store(self.delivered, Ordering::SeqCst);
+        let Some(bytes) = self.receiver.recv().await else {
+            return Ok(None);
+        };
+        self.delivered += 1;
+        decode_subscription_frame(&bytes).map(Some)
+    }
+}
+
+#[async_trait]
+impl BrocaRoute for WireRoute {
+    async fn read(&self, op: ReadOp, params: Value) -> Result<Value, ReadError> {
+        self.durable.read(op, params).await
+    }
+
+    async fn subscribe(&self) -> Result<Box<dyn EventStream>, ReadError> {
+        let (sender, receiver) = mpsc::channel(32);
+        *self.sender.lock().unwrap() = Some(sender);
+        Ok(Box::new(WireEvents {
+            receiver,
+            consumed: self.consumed.clone(),
+            delivered: 0,
+        }))
+    }
+}
+
+struct WireRoutes(Arc<WireRoute>);
+
+#[async_trait]
+impl BrocaRoutes for WireRoutes {
+    async fn open(&self, _: &Resolved) -> Result<Arc<dyn BrocaRoute>, ReadError> {
+        Ok(self.0.clone())
+    }
+}
+
+async fn settle() {
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+}
+
+fn notices(rx: &mut mpsc::Receiver<Frame>, sample: &str, line: usize) -> Vec<Value> {
+    let mut display = Vec::new();
+    while let Ok(frame) = rx.try_recv() {
+        assert_eq!(
+            frame.header.ty,
+            FrameType::StreamData,
+            "{sample}:{line}: watch errored or ended: {}",
+            String::from_utf8_lossy(&frame.body)
+        );
+        let body: Value = serde_json::from_slice(&frame.body).unwrap();
+        if frame.header.corr == 2 {
+            display.push(body);
+        }
+    }
+    display
+}
+
+fn head_reads(route: &FakeRoute) -> usize {
+    route
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|call| call["method"] == "session.head")
+        .count()
+}
+
+fn ring(app: &super::super::super::AppReader) -> Value {
+    serde_json::to_value(
+        app.display
+            .projection(SESSION)
+            .unwrap()
+            .display_read(Some(0)),
+    )
+    .unwrap()
+}
+
+/// Durable reads deliberately omit the in-flight mids: live deltas can arrive
+/// before their assistant message is stored.
+async fn replay(sample: &str, expected_text: &[(&str, &str)], durable_lines: &[usize]) {
+    let bytes = std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(VECTORS)
+            .join(sample),
+    )
+    .unwrap();
+    let durable = FakeRoute::new();
+    let route = Arc::new(WireRoute {
+        durable: durable.clone(),
+        sender: Mutex::new(None),
+        consumed: Arc::new(AtomicUsize::new(0)),
+    });
+    let sources = Arc::new(BrocaSources::new(
+        Arc::new(Resolver::new(Arc::new(Lookup))),
+        Arc::new(WireRoutes(route.clone())),
+    ));
+    let app = Arc::new(super::super::super::AppReader::new(sources.clone()));
+    let source = sources.source(&resolved().reference).await.unwrap();
+    let mut connection = Connection::new(app.clone());
+    let (tx, mut rx) = mpsc::channel(256);
+    open_watch(&mut connection, &tx, 1, TRANSCRIPT_WATCH).await;
+    open_watch(&mut connection, &tx, 2, DISPLAY_WATCH).await;
+    users(&source, 2).await;
+    settle().await;
+    let mut emitted = notices(&mut rx, sample, 0);
+    let mut changes = source.changes();
+    let mut found = Vec::new();
+    let mut refreshed = Vec::new();
+
+    for (index, line) in bytes
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .enumerate()
+    {
+        let line_number = index + 1;
+        let frame = decode_subscription_frame(line).unwrap();
+        assert_eq!(frame["seq"], json!(line_number), "{sample}:{line_number}");
+        let before = *changes.borrow_and_update();
+        let reads = head_reads(&durable);
+        let previous = ring(&app);
+        let sender = route.sender.lock().unwrap().clone().unwrap();
+        sender.send(line.to_vec()).await.unwrap();
+        settle().await;
+        assert_eq!(
+            route.consumed.load(Ordering::SeqCst),
+            line_number,
+            "{sample}:{line_number}: frame rejected by pump"
+        );
+        assert!(
+            source.activity_feed_live(),
+            "{sample}:{line_number}: feed ended"
+        );
+        let is_control = frame["kind"] == "control";
+        assert_eq!(
+            *changes.borrow_and_update(),
+            before + u64::from(is_control),
+            "{sample}:{line_number}: transcript change notification"
+        );
+
+        let event = frame["event"]["type"].as_str().unwrap();
+        if matches!(
+            event,
+            "message_started" | "message_finished" | "tool_started" | "tool_finished"
+        ) {
+            assert_eq!(
+                ring(&app),
+                previous,
+                "{sample}:{line_number}: lifecycle event wiped live display"
+            );
+        }
+        if event == "display_reset" {
+            let value = ring(&app);
+            assert_eq!(
+                value["frames"].as_array().unwrap().last().unwrap()["frame"]["kind"],
+                "display_gap",
+                "{sample}:{line_number}: reset did not reset"
+            );
+        }
+        // Leave deltas pending until the next lifecycle event, exercising the real
+        // batch timer as well as preservation of already published chunks.
+        if !matches!(event, "text_delta" | "reasoning_delta") || sample.contains("attach") {
+            tokio::time::advance(Duration::from_millis(400)).await;
+            settle().await;
+        }
+        if durable_lines.contains(&line_number) {
+            assert!(
+                head_reads(&durable) > reads,
+                "{sample}:{line_number}: durable control failed to refresh transcript watch"
+            );
+            refreshed.push(line_number);
+        }
+        emitted.extend(notices(&mut rx, sample, line_number));
+    }
+    assert_eq!(refreshed, durable_lines);
+    for sequenced in ring(&app)["frames"].as_array().unwrap() {
+        let frame = &sequenced["frame"];
+        if frame["kind"] == "display" {
+            assert_eq!(
+                frame["messageID"], "m1",
+                "explicit runner mid must beat provider message_id=m"
+            );
+            assert!(
+                frame.get("part").is_none(),
+                "display protocol does not yet carry part"
+            );
+            found.push((
+                frame["partType"].as_str().unwrap().to_owned(),
+                frame["chunk"].as_str().unwrap().to_owned(),
+            ));
+        }
+    }
+    let expected: Vec<_> = expected_text
+        .iter()
+        .map(|(kind, text)| (kind.to_string(), text.to_string()))
+        .collect();
+    assert_eq!(found, expected, "{sample}: live text or attach replay lost");
+    for (_, text) in expected_text {
+        assert!(
+            emitted
+                .iter()
+                .any(|notice| notice.to_string().contains(text)),
+            "{sample}: text never reached session.display_watch: {emitted:?}"
+        );
+    }
+    connection.end_route(1, 1);
+    connection.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_text() {
+    replay(
+        "session_subscribe.live_text.jsonl",
+        &[("text", "answer")],
+        &[7],
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_tool() {
+    replay("session_subscribe.live_tool.jsonl", &[], &[7, 12, 15]).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_reasoning() {
+    replay(
+        "session_subscribe.live_reasoning.jsonl",
+        &[("reasoning", "thinking"), ("text", "answer")],
+        &[8],
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_steer() {
+    replay("session_subscribe.live_steer.jsonl", &[], &[7, 12, 17]).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_attach() {
+    replay(
+        "session_subscribe.live_attach.jsonl",
+        &[("text", "answer")],
+        &[],
+    )
+    .await;
+}

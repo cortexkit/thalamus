@@ -23,6 +23,8 @@ mod config_dirs;
 mod session_dir;
 pub use session_dir::session_directory;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod bound_port;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod logging;
 pub use identity::ProcessIdentity;
 use thalamus_harness::process_identity as identity;
@@ -118,6 +120,7 @@ pub enum HostError {
     UnsupportedPlatform,
     Io(io::Error),
     StartupTimeout,
+    PortNotAdvertised,
     ChildExited,
     AuthenticationRejected,
     Health(String),
@@ -145,6 +148,10 @@ impl fmt::Display for HostError {
             }
             Self::Io(e) => write!(f, "OpenCode host I/O: {e}"),
             Self::StartupTimeout => write!(f, "OpenCode startup exceeded its 30 second budget"),
+            Self::PortNotAdvertised => write!(
+                f,
+                "OpenCode did not advertise its bound loopback port on stdout"
+            ),
             Self::ChildExited => write!(f, "OpenCode exited before admission"),
             Self::AuthenticationRejected => {
                 write!(f, "OpenCode rejected the private server password")
@@ -510,12 +517,26 @@ async fn admit(
 ) -> Result<HostHandle, HostError> {
     let admitted = tokio::time::timeout_at(deadline, wait_ready(&mut handle))
         .await
-        .unwrap_or(Err(HostError::StartupTimeout));
+        .unwrap_or_else(|_| {
+            Err(if handle.record().is_some_and(|record| record.port == 0) {
+                HostError::PortNotAdvertised
+            } else {
+                HostError::StartupTimeout
+            })
+        });
     if let Err(error) = admitted {
         let log_path = handle
             .log_path()
             .expect("a spawned host has a private log path");
+        #[cfg(test)]
+        let group = handle.process.as_ref().map(|process| process.child.group());
         let cause = handle.shutdown().await.err().unwrap_or(error);
+        #[cfg(test)]
+        eprintln!(
+            "private host readiness failed: {cause}; exit={:?}; stderr={}",
+            group.map(|group| group.peek_exit()),
+            fs::read_to_string(&log_path).unwrap_or_default()
+        );
         return Err(HostError::ReadinessFailed {
             cause: Box::new(cause),
             log_path,
@@ -524,7 +545,21 @@ async fn admit(
     Ok(handle)
 }
 
+async fn discover_bound_port(handle: &mut HostHandle) -> Result<(), HostError> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Some(process) = handle.process.as_mut() {
+        if let Some(port) = process._log.take_bound_port() {
+            let port = port.await.map_err(|_| HostError::PortNotAdvertised)?;
+            handle.endpoint.base_url = format!("http://127.0.0.1:{port}");
+            process.record.port = port;
+            persist_record(&process.record_path, &process.record)?;
+        }
+    }
+    Ok(())
+}
+
 async fn wait_ready(handle: &mut HostHandle) -> Result<(), HostError> {
+    discover_bound_port(handle).await?;
     loop {
         let process = handle.process.as_mut().ok_or(HostError::ChildExited)?;
         // Observe the exit without reaping, so shutdown can still signal the group.
@@ -1010,8 +1045,17 @@ fn prepare_spawn_mode(
             .as_ref()
             .map(|launch| token_pipe(&launch.token))
             .transpose()?;
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
-        let port = listener.local_addr()?.port();
+        // V1 advertises the port after its own successful bind. Pre-picking one
+        // would let another process claim it between our close and the host bind.
+        // V2's output contract has not been verified, so retain its existing path.
+        let listener = (lane == HostLane::V2)
+            .then(|| std::net::TcpListener::bind(("127.0.0.1", 0)))
+            .transpose()?;
+        let port = listener
+            .as_ref()
+            .map(|listener| listener.local_addr().map(|address| address.port()))
+            .transpose()?
+            .unwrap_or(0);
         if port == 9999 {
             return Err(HostError::Health("reserved operator port".into()));
         }
@@ -1019,7 +1063,12 @@ fn prepare_spawn_mode(
         let password = random_token();
         let launch = random_token();
         let log_path = state_dir.join(STARTUP_LOG_FILE);
-        let (log, stdout, stderr) = logging::StartupLog::open(
+        let open_log = if lane == HostLane::V1 {
+            logging::StartupLog::open_with_port
+        } else {
+            logging::StartupLog::open
+        };
+        let (log, stdout, stderr) = open_log(
             &log_path,
             &password,
             bridge.as_ref().map(|b| b.token.as_str()),
@@ -1131,7 +1180,12 @@ fn prepare_spawn_mode(
         // before spawn. If another listener claims the port, it cannot pass authenticated
         // readiness without this launch's unpredictable password.
         drop(listener);
-        let spawned = identity::OwnedChild::spawn(&mut command);
+        let inherited_fds: Vec<_> = token_fd.iter().map(AsRawFd::as_raw_fd).collect();
+        let spawned = identity::OwnedChild::spawn_watched_with(
+            &mut command,
+            &inherited_fds,
+            identity::HostEnvironment::Inherit,
+        );
         // Only the child keeps the token pipe; this process never reads it back.
         drop(token_fd);
         let mut child = spawned?;
@@ -1187,7 +1241,13 @@ fn prepare_spawn_mode(
             }),
         };
         let process = handle.process.as_ref().unwrap();
-        if let Err(error) = persist_record(&process.record_path, &process.record) {
+        // A V1 record is written after stdout supplies its bound port, before
+        // readiness can admit the host. An interrupted launch is still RAII-owned.
+        if let Err(error) = if port == 0 {
+            Ok(())
+        } else {
+            persist_record(&process.record_path, &process.record)
+        } {
             // An inventory write failure must never admit an untracked host.
             if let Some(process) = handle.process.take() {
                 process.stop()?;
@@ -1361,7 +1421,8 @@ fn is_our_record(path: &Path, record: &HostRecord) -> bool {
         && record.port != 9999
         && record.executable.is_absolute()
         && record.state_dir.is_absolute()
-        && record.arguments == serve_arguments(record.port)
+        && (record.arguments == serve_arguments(record.port)
+            || (record.lane == Some(HostLane::V1) && record.arguments == serve_arguments(0)))
 }
 
 fn sweep_sync(inventory_dir: &Path) -> Result<SweepReport, HostError> {

@@ -15,9 +15,12 @@ pub fn first(state: &mut State, body: &Value) -> Option<Value> {
     let call = &body["native_call"];
     let script = state.held.get_mut(&call["arguments"].to_string())?;
     let capabilities = body["bind"]["consumer_capabilities"].as_array()?;
-    if !["content/v1", "held-reply/v1"]
-        .iter()
-        .all(|cap| capabilities.iter().any(|v| v.as_str() == Some(*cap)))
+    if ![
+        cortexkit_role_tool_provider::TOOL_RESULT_V1_CAPABILITY,
+        cortexkit_role_tool_provider::HELD_REPLY_V1,
+    ]
+    .iter()
+    .all(|cap| capabilities.iter().any(|v| v.as_str() == Some(*cap)))
     {
         return None;
     }
@@ -122,7 +125,7 @@ mod tests {
         let shared: Shared = Arc::default();
         let arguments = json!({"marker":"held"});
         install(&shared, &arguments, "consent");
-        let incoming = json!({"native_call":{"arguments":arguments,"call_key":"actual-key"},"bind":{"identity":{"session":"native-session"},"consumer_capabilities":["content/v1","held-reply/v1"]}});
+        let incoming = json!({"native_call":{"arguments":arguments,"call_key":"actual-key"},"bind":{"identity":{"session":"native-session"},"consumer_capabilities":["tool-result/v1","held-reply/v1"]}});
         let first = first(&mut shared.0.lock().unwrap(), &incoming).unwrap();
         assert_eq!(first["conformance_mcp_result"]["held"]["reason"], "consent");
         assert_eq!(call_key(&shared, &arguments).as_deref(), Some("actual-key"));

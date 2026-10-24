@@ -31,6 +31,11 @@ jobs=${LINUX_KIT_JOBS:-16}
 evidence="${LINUX_KIT_EVIDENCE:-$root/.cortexkit/internal-docs/investigations/linux-kit-$(date -u +%Y%m%dT%H%M%SZ)-$$}"
 mkdir -p "$evidence"
 evidence="$(cd "$evidence" && pwd)"
+export LINUX_KIT_EVIDENCE="$evidence"
+if [[ ${KIT_RESOURCE_WATCHDOG_PID:-} != "$PPID" ]]; then
+    exec python3 "$root/probes/linux_resource_watchdog.py" --log "$evidence/resource.log" \
+        --case linux-kit -- bash "$root/probes/harness-llm-runner-conformance/linux-kit.sh" "$@"
+fi
 export CONFORMANCE_REPORT="$evidence/kit-report.txt"
 work="$(mktemp -d "${TMPDIR:?}/linux-kit.XXXXXX")"
 monitor_pid=''
@@ -83,36 +88,15 @@ import json, pathlib, sys
 pathlib.Path(sys.argv[2]).write_text(json.dumps([str(p) for p in pathlib.Path(sys.argv[1]).glob('run-*')]))
 PY
 {
-exec python3 -u - "$THALAMUS_CONFORMANCE_SCRATCH" "$evidence/inflight" "$work/monitor.stop" "$evidence/host-samples.jsonl" <<'PY'
-import datetime, json, pathlib, shutil, sys, time
-scratch, destination, stop, samples = map(pathlib.Path, sys.argv[1:])
+exec python3 -u - "$THALAMUS_CONFORMANCE_SCRATCH" "$evidence/inflight" "$work/monitor.stop" <<'PY'
+import datetime, pathlib, shutil, sys, time
+scratch, destination, stop = map(pathlib.Path, sys.argv[1:])
 start = time.monotonic()
 last_dump = 0
-last_sample = -30
 while not stop.exists():
     elapsed = int(time.monotonic() - start)
     stamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
-    print(f'KIT_HEARTBEAT {stamp} elapsed={elapsed}s (published kit has no per-case observer)')
-    if elapsed - last_sample >= 30:
-        last_sample = elapsed
-        hosts = []
-        for proc in pathlib.Path('/proc').iterdir():
-            if not proc.name.isdigit():
-                continue
-            try:
-                argv = (proc / 'cmdline').read_bytes().split(b'\0')
-                if not argv or pathlib.Path(argv[0].decode()).name != 'opencode' or b'serve' not in argv:
-                    continue
-                env = (proc / 'environ').read_bytes().split(b'\0')
-                owned = any(str(scratch).encode() + b'/' in value for value in env)
-                hosts.append({'pid': int(proc.name), 'owned_by_run': owned})
-            except (FileNotFoundError, ProcessLookupError, PermissionError):
-                pass
-        sample = {'timestamp': stamp, 'elapsed_seconds': elapsed, 'live': len(hosts),
-                  'owned_by_run': sum(h['owned_by_run'] for h in hosts), 'hosts': hosts}
-        with samples.open('a') as f:
-            f.write(json.dumps(sample) + '\n')
-        print('KIT_HOST_SAMPLE ' + json.dumps(sample))
+    print(f'KIT_HEARTBEAT {stamp} elapsed={elapsed}s')
     logs = []
     for p in scratch.rglob('*'):
         try:
@@ -146,12 +130,12 @@ monitor_pid=$!
 set +e
 cargo test --locked --manifest-path "$probe/Cargo.toml" -j "$jobs" \
     --test live real_runner_conformance -- --ignored --exact --nocapture \
-    2>&1 | tee "$evidence/kit.log"
+    --test-threads=1 2>&1 | tee "$evidence/kit.log"
 kit_status=${PIPESTATUS[0]}
 touch "$work/monitor.stop"
 wait "$monitor_pid"
 monitor_pid=''
-python3 - "$CONFORMANCE_REPORT" "$evidence/counts.json" "$evidence/host-samples.jsonl" <<'PY'
+python3 - "$CONFORMANCE_REPORT" "$evidence/counts.json" <<'PY'
 import collections, json, pathlib, sys
 report = pathlib.Path(sys.argv[1])
 if not report.is_file():
@@ -160,11 +144,6 @@ counts = collections.Counter(line.split()[0] for line in report.read_text().spli
 counts = {key: counts[key] for key in ('PASS', 'FAIL', 'SKIP', 'N/A')}
 pathlib.Path(sys.argv[2]).write_text(json.dumps(counts, indent=2) + '\n')
 print('Kit: ' + ', '.join(f'{n} {key}' for key, n in counts.items()))
-samples = [json.loads(line) for line in pathlib.Path(sys.argv[3]).read_text().splitlines()]
-peak = max((sample['owned_by_run'] for sample in samples), default=0)
-print(f'Host sampling: {len(samples)} samples, peak {peak} run-owned opencode serve processes')
-if peak == 0:
-    sys.exit('Host sampler matched no run-owned server; its counts cannot be trusted')
 if not sum(counts.values()) or counts['FAIL']:
     sys.exit(1)
 PY

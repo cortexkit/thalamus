@@ -10,7 +10,7 @@ use crate::app_reader::{TRANSCRIPT_PAGE, TRANSCRIPT_WATCH};
 use subc_protocol::{BindIdentity, Flags, Frame, FrameType, Principal, Priority};
 use thalamus_app_reader::broca_entries::{without_part_identity, CALL_ID, PART_INDEX, PART_KEY};
 
-const KEYS: &str = "../thalamus-app-reader/test-vectors/phone-reader-broca-v2-keys";
+const KEYS: &str = "../thalamus-app-reader/test-vectors/phone-reader-broca-v3-keys";
 const V1: &str = "../thalamus-app-reader/test-vectors/phone-reader-broca-v1";
 
 /// Resolves whichever session it is asked for, with no network history, so every
@@ -48,7 +48,7 @@ fn reader(route: &Arc<FakeRoute>) -> Arc<AppReader> {
 
 /// Serve one request the way the device route does and return the body of its
 /// first frame: the `{"result":…}` response of a read, or a watch's first notice.
-async fn serve(app: &Arc<AppReader>, method: &str, params: &Value) -> Vec<u8> {
+pub(super) async fn serve(app: &Arc<AppReader>, method: &str, params: &Value) -> Vec<u8> {
     let request = Frame::build(
         FrameType::Request,
         Flags::new(false, Priority::Interactive, false),

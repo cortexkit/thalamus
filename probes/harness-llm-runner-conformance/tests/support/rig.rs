@@ -15,7 +15,7 @@ use std::{
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Child, Command},
-    sync::Mutex,
+    sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 
@@ -94,43 +94,51 @@ async fn wait_file(path: &Path) -> Result<(), HarnessError> {
 
 pub struct Instance {
     pub root: PathBuf,
-    daemon: Mutex<Child>,
+    state: Arc<InstanceState>,
     planned_stop: bool,
 }
-impl Drop for Instance {
-    fn drop(&mut self) {
-        let daemon = self.daemon.get_mut().unwrap();
-        // Let the daemon stop its modules before killing anything: an ordinary
-        // handle drop exercises planned shutdown, not crash recovery.
-        if self.planned_stop {
-            let _ = thalamus_harness_module::process_identity::signal_child(daemon, libc::SIGTERM);
-            let deadline = std::time::Instant::now() + Duration::from_secs(20);
-            while matches!(daemon.try_wait(), Ok(None)) && std::time::Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(20));
+
+#[path = "daemon_shutdown.rs"]
+mod daemon_shutdown;
+
+struct InstanceState {
+    daemon: Mutex<Option<Child>>,
+    data: PathBuf,
+    failures: Arc<Mutex<Vec<String>>>,
+}
+
+impl InstanceState {
+    fn stop(&self, planned: bool) {
+        if let Some(mut daemon) = self.daemon.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            if let Err(error) = daemon_shutdown::stop(&mut daemon, planned) {
+                let detail = format!("daemon {} shutdown failed: {error}", daemon.id());
+                eprintln!("KIT_TEARDOWN_FAILURE {detail}");
+                self.failures.lock().unwrap().push(detail);
             }
+            // The inventory sweep removes gone-server records and reports live
+            // dead-owner hosts; it signals none. Planned shutdown above lets the
+            // owning runner execute its host stop ladders before it exits.
+            let data = self.data.clone();
+            let _ = std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                for inventory in host_inventories(&data, 8) {
+                    let _ = runtime.block_on(thalamus_harness_opencode::host::sweep(inventory));
+                }
+            })
+            .join();
         }
-        if matches!(daemon.try_wait(), Ok(None)) {
-            let _ = daemon.kill();
-        }
-        let _ = daemon.wait();
-        // OpenCode servers run in their own process groups and outlive a killed
-        // harness. The harness's own inventory sweep removes records of servers that
-        // are gone and reports live ones whose owning harness is gone; it signals none.
-        let data = self.root.join("data");
-        let _ = std::thread::spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            for inventory in host_inventories(&data, 8) {
-                let _ = runtime.block_on(thalamus_harness_opencode::host::sweep(inventory));
-            }
-        })
-        .join();
     }
 }
 
-/// Every OpenCode host inventory (`hosts/`) under the instance's data directory.
+impl Drop for Instance {
+    fn drop(&mut self) {
+        self.state.stop(self.planned_stop);
+    }
+}
+
 fn host_inventories(dir: &Path, depth: usize) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -157,6 +165,8 @@ pub struct Subject {
     opencode: PathBuf,
     repo: PathBuf,
     captures: Mutex<capture::Captures>,
+    instances: Arc<Mutex<Vec<Weak<InstanceState>>>>,
+    shutdown_failures: Arc<Mutex<Vec<String>>>,
 }
 
 /// The scripted compaction provider module the plans of compaction cases name.
@@ -215,7 +225,46 @@ fn command_plan(
         "system_text_items":[],"step_transform_items":[],"interactive":fixture.interactive,
         "composition_digest":cortexkit_role_tool_provider::catalog::composition_digest(&composition).unwrap(),"composition":composition})
 }
+fn case_progress(
+    instances: Arc<Mutex<Vec<Weak<InstanceState>>>>,
+) -> impl FnMut(&cortexkit_role_llm_runner_conformance::SuiteProgress) + Send + 'static {
+    move |event| {
+        use cortexkit_role_llm_runner_conformance::SuiteProgress;
+        match event {
+            SuiteProgress::CaseStarted { case, .. } => eprintln!("KIT_CASE_START {case}"),
+            SuiteProgress::CaseFinished { case, .. } => {
+                // The suite retains its main handle. Stop every still-live
+                // instance now, not only those whose handles it has dropped.
+                instances.lock().unwrap().retain(|instance| {
+                    if let Some(instance) = instance.upgrade() {
+                        instance.stop(true);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                eprintln!("KIT_CASE_END {case}");
+            }
+            _ => {}
+        }
+    }
+}
+
 impl Subject {
+    pub fn case_progress(
+        &self,
+    ) -> impl FnMut(&cortexkit_role_llm_runner_conformance::SuiteProgress) + Send + 'static {
+        case_progress(self.instances.clone())
+    }
+
+    pub fn assert_shutdown_succeeded(&self) {
+        let failures = self.shutdown_failures.lock().unwrap();
+        assert!(
+            failures.is_empty(),
+            "planned shutdown failures: {failures:?}"
+        );
+    }
+
     pub fn new() -> Self {
         let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../..")
@@ -272,6 +321,8 @@ impl Subject {
             opencode,
             repo,
             captures: Mutex::new(capture::Captures::default()),
+            instances: Default::default(),
+            shutdown_failures: Default::default(),
         }
     }
     fn model(&self, session: &str) -> String {
@@ -365,9 +416,15 @@ impl Subject {
                 Ok(())
             });
         }
+        let state = Arc::new(InstanceState {
+            daemon: Mutex::new(Some(command.spawn().map_err(error)?)),
+            data: root.join("data"),
+            failures: self.shutdown_failures.clone(),
+        });
+        self.instances.lock().unwrap().push(Arc::downgrade(&state));
         let instance = Instance {
             root: root.into(),
-            daemon: Mutex::new(command.spawn().map_err(error)?),
+            state,
             planned_stop: true,
         };
         wait_file(&root.join("runtime/subc-connection.json")).await?;
@@ -383,6 +440,14 @@ impl Subject {
         session: &str,
         stamp: &RouteStamp,
     ) -> Result<route::Route, HarnessError> {
+        // The published kit retains its main handle across cases. A case-end
+        // observer stops it; the next case gets a fresh runner on the same
+        // durable state rather than retaining the preceding case's idle hosts.
+        if instance.state.daemon.lock().unwrap().is_none() {
+            let replacement = self.launch(&instance.root).await?;
+            *instance.state.daemon.lock().unwrap() =
+                replacement.state.daemon.lock().unwrap().take();
+        }
         self.bound_root(&instance.root, session, stamp).await
     }
     async fn bound_root(
@@ -481,7 +546,7 @@ impl Harness for Subject {
         };
         // Stop supervision first so it cannot race the test's same-root restart.
         thalamus_harness_module::process_identity::signal_child(
-            &mut handle.daemon.lock().unwrap(),
+            handle.state.daemon.lock().unwrap().as_mut().unwrap(),
             libc::SIGSTOP,
         )
         .map_err(error)?;
@@ -635,36 +700,12 @@ impl LlmRunnerSubject for Subject {
         handle: &Instance,
         session: &str,
     ) -> Result<route::Route, HarnessError> {
-        // The daemon is our own unreaped child, so signal it through its child handle.
-        thalamus_harness_module::process_identity::signal_child(
-            &mut handle.daemon.lock().unwrap(),
-            libc::SIGTERM,
-        )
-        .map_err(error)?;
-        tokio::time::timeout(Duration::from_secs(30), async {
-            loop {
-                if handle
-                    .daemon
-                    .lock()
-                    .unwrap()
-                    .try_wait()
-                    .map_err(error)?
-                    .is_some()
-                {
-                    return Ok::<_, HarnessError>(());
-                }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-        })
-        .await
-        .map_err(|_| error("the daemon did not stop for attachment restart"))??;
-        let mut replacement = self.launch(&handle.root).await?;
-        std::mem::swap(
-            &mut *handle.daemon.lock().unwrap(),
-            &mut *replacement.daemon.lock().unwrap(),
-        );
-        replacement.planned_stop = false;
-        drop(replacement);
+        // A planned stop shuts the daemon and its module down the way a restart does,
+        // and the bind below relaunches the daemon on the same durable root.
+        let state = handle.state.clone();
+        tokio::task::spawn_blocking(move || state.stop(true))
+            .await
+            .map_err(error)?;
         self.bound(handle, session, &self.owner_stamp()).await
     }
     fn stranger_stamp(&self) -> RouteStamp {
@@ -956,6 +997,43 @@ fn advertised(groups: &[&str]) -> BTreeSet<Capability> {
         .copied()
         .filter(|capability| capability.group().is_some_and(|g| groups.contains(&g)))
         .collect()
+}
+
+#[test]
+fn case_end_planned_shutdown_stops_retained_main_and_case_instances() {
+    let directory = tempfile::tempdir().unwrap();
+    let failures = Arc::new(Mutex::new(Vec::new()));
+    let states: Vec<_> = ["main", "case"]
+        .into_iter()
+        .map(|name| {
+            Arc::new(InstanceState {
+                daemon: Mutex::new(Some(daemon_shutdown::tests::fake_daemon(
+                    &directory.path().join(name),
+                ))),
+                data: directory.path().join("data"),
+                failures: failures.clone(),
+            })
+        })
+        .collect();
+    let instances = Arc::new(Mutex::new(states.iter().map(Arc::downgrade).collect()));
+    let mut progress = case_progress(instances);
+    progress(
+        &cortexkit_role_llm_runner_conformance::SuiteProgress::CaseFinished {
+            case: "synthetic",
+            outcome: cortexkit_role_llm_runner_conformance::CaseOutcome::Passed,
+            elapsed_ms: 0,
+        },
+    );
+    for (state, name) in states.iter().zip(["main", "case"]) {
+        assert!(state.daemon.lock().unwrap().is_none());
+        assert_eq!(
+            std::fs::read_to_string(directory.path().join(name)).unwrap(),
+            "planned"
+        );
+        // Repeated callbacks and the eventual handle Drop must be harmless.
+        state.stop(true);
+    }
+    assert!(failures.lock().unwrap().is_empty());
 }
 
 #[test]

@@ -50,6 +50,20 @@ class FakeModel(unittest.TestCase):
         self.server.shutdown()
         self.server.server_close()
 
+    def logged(self, count: int) -> list:
+        """The fake model's request log once it holds `count` records.
+
+        The model records a request only after it has written the answer, because the
+        record holds the time the answer finished. So the client can read the answer a
+        moment before its record exists, and a test must wait for the record.
+        """
+        deadline = time.monotonic() + 10
+        while len(fake_model.State.log) < count:
+            if time.monotonic() > deadline:
+                self.fail(f"the fake model logged {len(fake_model.State.log)} of {count} requests")
+            time.sleep(0.01)
+        return list(fake_model.State.log)
+
     def test_a_turn_is_k_steps_of_which_k_minus_one_call_a_tool(self):
         answers = [chat(self.port, "SCALING_TURN a-1 please")["choices"][0] for _ in range(4)]
         self.assertEqual([a["finish_reason"] for a in answers], ["tool_calls"] * 3 + ["stop"])
@@ -60,8 +74,13 @@ class FakeModel(unittest.TestCase):
         self.assertEqual(chat(self.port, "SCALING_WARMUP 0")["choices"][0]["message"]["content"], "SCALING_READY")
         title = chat(self.port, "SCALING_TURN a-1", system="You are a title generator. You output ONLY")
         self.assertEqual(title["choices"][0]["message"]["content"], "Scaling benchmark")
+        self.logged(7)
         with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/log", timeout=10) as response:
             log = json.loads(response.read())["requests"]
+        # Records are appended as handlers finish, which can differ from arrival order
+        # when a handler thread is delayed after answering. report.py orders turns by
+        # arrival time, so the test does too.
+        log.sort(key=lambda r: r["arrive_ns"])
         self.assertEqual([(r["kind"], r["label"], r["index"]) for r in log],
                          [("turn", "a-1", 0), ("turn", "a-1", 1), ("turn", "a-1", 2), ("turn", "a-1", 3),
                           ("turn", "b", 0), ("other", None, 0), ("title", None, 0)])
@@ -76,7 +95,7 @@ class FakeModel(unittest.TestCase):
                                          method="POST")
         urllib.request.urlopen(request, timeout=10).read()
         chat(self.port, "SCALING_TURN m")
-        sample = fake_model.State.log[-1]["rss_kb"]
+        sample = self.logged(1)[-1]["rss_kb"]
         self.assertIn("me", sample)
         self.assertTrue(sample["me"] is None or sample["me"] > 0)
 

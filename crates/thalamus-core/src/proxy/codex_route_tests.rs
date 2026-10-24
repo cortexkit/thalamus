@@ -996,27 +996,22 @@ impl tracing::field::Visit for PrivacyFields<'_> {
         self.0.push(format!("{field}={value:?}"));
     }
 }
-impl tracing::Subscriber for PrivacyLogs {
-    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool { true }
-    fn new_span(&self, attributes: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+impl crate::test_tracing::Capture for PrivacyLogs {
+    fn new_span(&self, attributes: &tracing::span::Attributes<'_>) {
         attributes.record(&mut PrivacyFields(&mut self.0.lock().unwrap()));
-        tracing::span::Id::from_u64(1)
     }
-    fn record(&self, _: &tracing::span::Id, values: &tracing::span::Record<'_>) {
+    fn record(&self, values: &tracing::span::Record<'_>) {
         values.record(&mut PrivacyFields(&mut self.0.lock().unwrap()));
     }
-    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-    fn enter(&self, _: &tracing::span::Id) {}
-    fn exit(&self, _: &tracing::span::Id) {}
     fn event(&self, event: &tracing::Event<'_>) {
         event.record(&mut PrivacyFields(&mut self.0.lock().unwrap()));
     }
 }
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn codex_secret_echo_never_enters_capture_decisions_or_logs() {
     let root = temp_capture_dir("codex-secret-scan");
     let logs = PrivacyLogs::default();
-    let _subscriber = tracing::subscriber::set_default(logs.clone());
+    let _capture = crate::test_tracing::enter(logs.clone());
     tracing::info!("Codex privacy log positive control");
     let mut rig = Rig::with_chatgpt(Setup::Ready, |req| async move {
         let echoed = req.headers()["authorization"].clone();

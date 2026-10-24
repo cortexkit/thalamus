@@ -210,6 +210,8 @@ pub enum Refusal {
     InvalidInventory,
     HostConfigurationInvalid,
     HostVersionUnsupported,
+    HostSupervisorVersionSkew,
+    HostSupervisorStartupFailed(String),
     StartupTimeout,
     HostUnavailable,
     SessionGone,
@@ -277,6 +279,14 @@ fn host_refusal(error: host::HostError) -> Refusal {
         host::HostError::InvalidRecord(_) => Refusal::InvalidInventory,
         host::HostError::InvalidLaunch(_) => Refusal::HostConfigurationInvalid,
         host::HostError::VersionRefused(_) => Refusal::HostVersionUnsupported,
+        host::HostError::Io(error) if thalamus_host_supervisor::is_version_skew(&error) => {
+            Refusal::HostSupervisorVersionSkew
+        }
+        host::HostError::Io(error)
+            if thalamus_host_supervisor::startup_failure(&error).is_some() =>
+        {
+            Refusal::HostSupervisorStartupFailed(error.to_string())
+        }
         host::HostError::UnsupportedPlatform => Refusal::NoAdapter,
         host::HostError::StartupTimeout => Refusal::StartupTimeout,
         _ => Refusal::HostUnavailable,
@@ -290,6 +300,14 @@ fn host_error_code(error: &host::HostError) -> &'static str {
         host::HostError::InvalidRecord(_) => "invalid_inventory",
         host::HostError::InvalidLaunch(_) => "host_configuration_invalid",
         host::HostError::VersionRefused(_) => "host_version_unsupported",
+        host::HostError::Io(error) if thalamus_host_supervisor::is_version_skew(error) => {
+            "host_supervisor_version_skew"
+        }
+        host::HostError::Io(error)
+            if thalamus_host_supervisor::startup_failure(error).is_some() =>
+        {
+            "host_supervisor_startup_failed"
+        }
         host::HostError::UnsupportedPlatform => "no_adapter",
         host::HostError::StartupTimeout => "startup_timeout",
         _ => "host_unavailable",

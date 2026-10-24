@@ -83,3 +83,37 @@ async fn applying_each_late_kind_drops_the_held_call() {
         assert!(lane.held_calls().is_empty());
     }
 }
+
+fn tool_with_format(result_format: Option<&str>) -> CatalogTool {
+    let mut tool = tests::catalog(1000)["tools"][0].clone();
+    if let Some(format) = result_format {
+        tool["result_format"] = json!(format);
+    }
+    serde_json::from_value(tool).unwrap()
+}
+
+#[test]
+fn a_held_reply_holds_the_call_only_for_a_tool_result_v1_tool() {
+    let reply = json!({"held":{"reason":"running"}});
+    assert_eq!(
+        held_reason(&tool_with_format(Some("tool-result/v1")), &reply),
+        Some("running")
+    );
+    // Any other format, including the retired `content/v1` name and an
+    // undeclared format, passes the reply through as the tool's own answer.
+    for format in [Some("content/v1"), Some("other/v1"), None] {
+        assert_eq!(
+            held_reason(&tool_with_format(format), &reply),
+            None,
+            "{format:?}"
+        );
+    }
+    // A tool-result/v1 reply without a held reason is an ordinary answer.
+    assert_eq!(
+        held_reason(
+            &tool_with_format(Some("tool-result/v1")),
+            &json!({"content":[]})
+        ),
+        None
+    );
+}

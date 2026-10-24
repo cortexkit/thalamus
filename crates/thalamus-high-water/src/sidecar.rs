@@ -36,11 +36,14 @@ pub fn sidecar_path(store_path: &Path) -> PathBuf {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct FileId {
+    /// Unix device number, or the Windows volume serial number.
     pub dev: u64,
+    /// Unix inode number, or the Windows file index.
     pub ino: u64,
 }
 
 impl FileId {
+    #[cfg(unix)]
     pub(crate) fn of(path: &Path) -> std::io::Result<Self> {
         use std::os::unix::fs::MetadataExt;
         let metadata = std::fs::metadata(path)?;
@@ -48,6 +51,22 @@ impl FileId {
             dev: metadata.dev(),
             ino: metadata.ino(),
         })
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn of(path: &Path) -> std::io::Result<Self> {
+        match file_id::get_low_res_file_id(path)? {
+            file_id::FileId::LowRes {
+                volume_serial_number,
+                file_index,
+            } => Ok(Self {
+                dev: u64::from(volume_serial_number),
+                ino: file_index,
+            }),
+            _ => Err(std::io::Error::other(
+                "expected a Windows volume and file index",
+            )),
+        }
     }
 }
 
@@ -171,24 +190,36 @@ impl Writer {
 
 /// Publish a fresh owner-only file atomically and durably: a new 0600 file in a 0700
 /// directory, flushed to the drive before it is renamed over the old one, then the
-/// directory flushed so the rename itself survives a power loss. Rust's `sync_all`
+/// directory flushed on Unix so the rename itself survives a power loss. Windows
+/// uses a protected owner+SYSTEM DACL and flushes file contents, but cannot fsync
+/// directory entries, so a published rename may not survive power loss. Rust's `sync_all`
 /// issues `F_FULLFSYNC` on macOS, where plain `fsync` leaves data in the drive's cache.
 ///
 /// The temporary file is opened with `create_new`, so an existing file or link at that
 /// name is never followed or reused.
 fn replace_private(path: &Path, bytes: &[u8], writer: &Writer) -> std::io::Result<()> {
+    #[cfg(unix)]
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let dir = path
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
+    #[cfg(unix)]
     std::fs::create_dir_all(&dir)?;
+    #[cfg(windows)]
+    {
+        broca_owner_only::create_dir_all(&dir)?;
+        broca_owner_only::repair(&dir)?;
+    }
     // The data directory is created owner-only by cortexkit-store; tighten one that is
     // not, so the file's own mode is not the only thing keeping it private.
-    let mode = std::fs::metadata(&dir)?.permissions().mode();
-    if mode & 0o077 != 0 {
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode & 0o700))?;
+    #[cfg(unix)]
+    {
+        let mode = std::fs::metadata(&dir)?.permissions().mode();
+        if mode & 0o077 != 0 {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode & 0o700))?;
+        }
     }
     let name = path
         .file_name()
@@ -200,11 +231,14 @@ fn replace_private(path: &Path, bytes: &[u8], writer: &Writer) -> std::io::Resul
         COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
     let result = (|| {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temporary)?;
+        #[cfg(unix)]
+        let mut options = std::fs::OpenOptions::new();
+        #[cfg(windows)]
+        let mut options = broca_owner_only::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = options.open(&temporary)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
@@ -214,10 +248,29 @@ fn replace_private(path: &Path, bytes: &[u8], writer: &Writer) -> std::io::Resul
         if writer.fail_directory_sync.swap(false, Ordering::Relaxed) {
             return Err(std::io::Error::other("injected directory sync failure"));
         }
-        std::fs::File::open(&dir)?.sync_all()
+        crate::restore_install::sync_dir(&dir)
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&temporary);
     }
     result
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn sidecar_replacements_keep_owner_only_acls() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("data");
+        let path = dir.join(SIDECAR_FILE);
+        let writer = Writer::default();
+        replace_private(&path, b"first", &writer).unwrap();
+        broca_owner_only::validate_inheritable_directory(&dir).unwrap();
+        broca_owner_only::validate(&path).unwrap();
+        replace_private(&path, b"second", &writer).unwrap();
+        broca_owner_only::validate(&path).unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), b"second");
+    }
 }

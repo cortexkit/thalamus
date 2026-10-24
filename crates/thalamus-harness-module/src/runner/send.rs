@@ -197,7 +197,12 @@ fn launch_refusal(reply: Value, offered: &[(String, Vec<String>)]) -> Refusal {
             "This session cannot continue because its saved host session is unavailable; start a new session.",
             Some(json!({"host_error": error})),
         ),
-        "host_unavailable" | "transport_unavailable" | "startup_timeout" => Refusal::new(
+        "host_supervisor_startup_failed" => Refusal::new(
+            errors::TRANSIENT,
+            "the private host supervisor failed to start",
+            Some(json!({"host_error": error, "supervisor_detail": reply["detail"]})),
+        ),
+        "host_unavailable" | "transport_unavailable" | "startup_timeout" | "host_supervisor_version_skew" => Refusal::new(
             errors::TRANSIENT,
             "the private host could not start or be reached",
             Some(json!({"host_error": error})),

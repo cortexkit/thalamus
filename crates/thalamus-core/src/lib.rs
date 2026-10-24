@@ -20,6 +20,10 @@
 //! - [`channel2`] write a context-pressure notice into the request bound for the
 //!   provider, without disturbing the bytes around it.
 
+#[cfg(test)]
+#[path = "../../../tests/support/tracing.rs"]
+mod test_tracing;
+
 pub mod cache_probe;
 pub mod canonical;
 pub mod capture;

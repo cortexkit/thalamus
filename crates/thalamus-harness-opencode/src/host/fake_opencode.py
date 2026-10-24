@@ -55,6 +55,8 @@ if args == ["--version"]:
 assert args[0] == "serve"
 assert args[args.index("--hostname") + 1] == "127.0.0.1"
 port = int(args[args.index("--port") + 1])
+if options.get("require_port_zero"):
+    assert port == 0, "the module pre-picked the host's port"
 root = Path(os.environ["HOME"]).parent
 (root / "captured.json").write_text(json.dumps(dict(os.environ)))
 (root / "captured_cwd.txt").write_text(os.getcwd())
@@ -80,22 +82,23 @@ if options.get("tool_group"):
     (root / "tool.pid").write_text(str(tool.pid))
 if options.get("ignore_term"):
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
-print("server listening", flush=True)
 print("fake startup stderr", file=sys.stderr, flush=True)
 password_env = "OPENCODE_PASSWORD" if v2 else "OPENCODE_SERVER_PASSWORD"
-if options.get("print_password"):
-    secret = os.environ[password_env].encode()
-    if v2:
-        os.write(1, b"server password " + secret + b"\n")
-    os.write(1, b"password=" + secret[:31])
-    time.sleep(0.01)
-    os.write(1, secret[31:] + b"\n")
-    os.write(2, b"authorization=" + base64.b64encode(b"opencode:" + secret) + b"\n")
-remaining = options.get("spam_bytes", 0)
-while remaining:
-    chunk = b"N" * min(remaining, 16384)
-    remaining -= os.write(1, chunk)
-time.sleep(options.get("delay", 0))
+def startup_noise():
+    if options.get("print_password"):
+        secret = os.environ[password_env].encode()
+        if v2:
+            os.write(1, b"server password " + secret + b"\n")
+        os.write(1, b"password=" + secret[:31])
+        time.sleep(0.01)
+        os.write(1, secret[31:] + b"\n")
+        os.write(2, b"authorization=" + base64.b64encode(b"opencode:" + secret) + b"\n")
+    remaining = options.get("spam_bytes", 0)
+    while remaining:
+        chunk = b"N" * min(remaining, 16384)
+        remaining -= os.write(1, chunk)
+    if options.get("spam_bytes", 0):
+        print(flush=True)
 password = options.get("password", os.environ[password_env])
 started = time.monotonic()
 
@@ -253,4 +256,10 @@ class Health(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
-HTTPServer(("127.0.0.1", port), Health).serve_forever()
+server = HTTPServer(("127.0.0.1", port), Health)
+if not options.get("omit_port_line"):
+    print("opencode server listening on http://127.0.0.1:%d" % server.server_port,
+          file=sys.stderr if options.get("port_line_stderr") else sys.stdout, flush=True)
+startup_noise()
+time.sleep(options.get("delay", 0))
+server.serve_forever()

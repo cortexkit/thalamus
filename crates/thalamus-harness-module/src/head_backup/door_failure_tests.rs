@@ -12,7 +12,6 @@ use std::{
 };
 use subc_client_rs::CallError;
 use subc_protocol::ErrorBody as FrameError;
-use tracing_subscriber::layer::SubscriberExt;
 
 /// How the next `session.admit` fails.
 enum Script {
@@ -101,11 +100,11 @@ impl Transport for ScriptedTransport {
 
 type Fields = BTreeMap<String, String>;
 
-/// Collects `head_backup` warnings with their fields as text.
+/// Collects `head_backup` info and warning events with their fields as text.
 #[derive(Clone, Default)]
 struct Captured(Arc<Mutex<Vec<Fields>>>);
-impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Captured {
-    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+impl crate::test_tracing::Capture for Captured {
+    fn event(&self, event: &tracing::Event<'_>) {
         struct Visit<'a>(&'a mut Fields);
         impl tracing::field::Visit for Visit<'_> {
             fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
@@ -116,17 +115,149 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Captured {
             }
         }
         let metadata = event.metadata();
-        if metadata.target() != "head_backup" || *metadata.level() != tracing::Level::WARN {
+        if metadata.target() != "head_backup"
+            || !matches!(
+                *metadata.level(),
+                tracing::Level::INFO | tracing::Level::WARN
+            )
+        {
             return;
         }
         let mut fields = Fields::new();
+        fields.insert("level".into(), metadata.level().to_string());
         event.record(&mut Visit(&mut fields));
         self.0.lock().unwrap().push(fields);
     }
 }
+
+/// A live-client probe refusal, repeated so hourly checks exercise the same door.
+struct ProbeRefusal {
+    error: Value,
+    module_frame: bool,
+    calls: Arc<Mutex<usize>>,
+}
+impl Transport for ProbeRefusal {
+    fn send(
+        &self,
+        body: Vec<u8>,
+        _: Duration,
+    ) -> std::result::Result<Vec<u8>, crate::engram_door::DoorError> {
+        let request: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(request["method"], "session.checkpoint");
+        assert_eq!(request["params"]["start"], 0);
+        assert_eq!(request["params"]["end"], 0);
+        *self.calls.lock().unwrap() += 1;
+        if self.module_frame {
+            Err(crate::engram_door::live_call_failure(
+                &CallError::Module(FrameError {
+                    code: self.error["code"].as_str().unwrap().into(),
+                    message: self.error["message"].as_str().unwrap_or_default().into(),
+                    detail: self.error.get("detail").cloned(),
+                }),
+                None,
+            ))
+        } else {
+            Ok(serde_json::to_vec(&json!({"error": self.error})).unwrap())
+        }
+    }
+}
+
+#[test]
+fn unserved_checkpoint_probe_logs_info_once_and_keeps_checking() {
+    let mut f = Fixture::new("opencode");
+    f.tick(0);
+    for (module_frame, message) in [
+        (
+            false,
+            "service session-door does not serve method session.checkpoint",
+        ),
+        (true, "checkpoint support has not shipped"),
+    ] {
+        let backup = f.reopen();
+        let calls = Arc::new(Mutex::new(0));
+        let door = EngramDoor::new(LiveClient::with_transport(ProbeRefusal {
+            error: json!({
+                "code": "invalid_request",
+                "message": message,
+                "detail": {"method": "session.checkpoint", "service": "session-door"}
+            }),
+            module_frame,
+            calls: calls.clone(),
+        }));
+        let log = Captured::default();
+        log.run(|| {
+            for now in [0, 60, 3600, 7200] {
+                backup.probe_trimming(&door, std::slice::from_ref(&f.head), now);
+                assert_eq!(backup.trimming(), Some(checkpoints::Trimming::Off));
+            }
+        });
+        assert_eq!(*calls.lock().unwrap(), 3, "hourly checks must continue");
+        assert!(log
+            .with_message("engram session door call failed")
+            .is_empty());
+        assert!(log
+            .with_message("engram trimming probe answered")
+            .is_empty());
+        let info = log.with_message("engram trimming not available");
+        assert_eq!(info.len(), 1);
+        assert_eq!(info[0]["level"], "INFO");
+
+        // The once-only notice is runtime state, so a new module reports again.
+        let restarted = f.reopen();
+        log.run(|| restarted.probe_trimming(&door, std::slice::from_ref(&f.head), 0));
+        assert_eq!(log.with_message("engram trimming not available").len(), 2);
+        assert_eq!(*calls.lock().unwrap(), 4);
+    }
+}
+
+#[test]
+fn other_checkpoint_probe_refusals_still_warn() {
+    let mut f = Fixture::new("opencode");
+    f.tick(0);
+    for (code, detail) in [
+        (
+            "invalid_request",
+            json!({"method": "session.trim", "service": "session-door"}),
+        ),
+        (
+            "invalid_request",
+            json!({"method": "session.checkpoint", "service": "another-service"}),
+        ),
+        (
+            "unavailable",
+            json!({"method": "session.checkpoint", "service": "session-door"}),
+        ),
+        ("invalid_request", Value::Null),
+    ] {
+        let backup = f.reopen();
+        let calls = Arc::new(Mutex::new(0));
+        let door = EngramDoor::new(LiveClient::with_transport(ProbeRefusal {
+            error: json!({
+                "code": code,
+                "message": "service session-door does not serve method session.checkpoint",
+                "detail": detail
+            }),
+            module_frame: false,
+            calls: calls.clone(),
+        }));
+        let log = Captured::default();
+        log.run(|| {
+            for now in [0, 3600] {
+                backup.probe_trimming(&door, std::slice::from_ref(&f.head), now);
+                assert_eq!(backup.trimming(), Some(checkpoints::Trimming::Unknown));
+            }
+        });
+        assert_eq!(*calls.lock().unwrap(), 2);
+        let warnings = log.with_message("engram session door call failed");
+        assert_eq!(warnings.len(), 2, "code={code}, detail={detail}");
+        assert!(warnings.iter().all(|line| line["level"] == "WARN"));
+        assert!(log.with_message("engram trimming not available").is_empty());
+    }
+}
 impl Captured {
     fn run<T>(&self, run: impl FnOnce() -> T) -> T {
-        tracing::subscriber::with_default(tracing_subscriber::registry().with(self.clone()), run)
+        let _capture = crate::test_tracing::enter(self.clone());
+        run()
     }
     fn with_message(&self, message: &str) -> Vec<Fields> {
         self.0
@@ -176,6 +307,82 @@ impl Captured {
         let lines = self.with_message("head session backup skipped");
         assert_eq!(lines.len(), 1, "expected one skipped notice: {lines:?}");
         lines[0]["reason"].clone()
+    }
+}
+
+#[test]
+fn capture_survives_callsite_first_used_on_an_uncaptured_thread() {
+    // The child has exactly one dispatcher. Other tests' dispatchers would hide
+    // tracing-core's single-dispatcher interest-cache fast path.
+    const CHILD: &str = "THALAMUS_CAPTURE_CALLSITE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "head_backup::tests::door_failure_tests::capture_survives_callsite_first_used_on_an_uncaptured_thread",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "isolated capture failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    fn emit() {
+        tracing::warn!(target: "head_backup", "first used outside capture");
+    }
+    let captured = Captured::default();
+    captured.run(|| {
+        // Register the shared callsite without inheriting this test's observer,
+        // then emit on the observed thread while its capture is still active.
+        std::thread::spawn(emit).join().unwrap();
+        emit();
+    });
+    assert_eq!(captured.with_message("first used outside capture").len(), 1);
+}
+
+#[test]
+fn captures_are_thread_isolated_and_restore_after_nested_unwind() {
+    let outer = Captured::default();
+    let nested = Captured::default();
+    let parallel = Captured::default();
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            parallel.run(|| {
+                barrier.wait();
+                tracing::warn!(target: "head_backup", "parallel capture");
+                barrier.wait();
+            });
+        });
+        outer.run(|| {
+            barrier.wait();
+            let panic = std::panic::catch_unwind(|| {
+                nested.run(|| {
+                    tracing::warn!(target: "head_backup", "nested capture");
+                    panic!("unwind the nested observer");
+                });
+            });
+            assert!(panic.is_err());
+            tracing::warn!(target: "head_backup", "outer capture");
+            barrier.wait();
+        });
+    });
+    tracing::warn!(target: "head_backup", "outside capture");
+    for (capture, expected) in [
+        (&outer, "outer capture"),
+        (&nested, "nested capture"),
+        (&parallel, "parallel capture"),
+    ] {
+        let lines = capture.0.lock().unwrap();
+        assert_eq!(lines.len(), 1, "capture leaked events: {lines:?}");
+        assert_eq!(lines[0]["message"], expected);
     }
 }
 

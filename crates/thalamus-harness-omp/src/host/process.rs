@@ -62,7 +62,12 @@ pub(crate) fn spawn(command: &mut Command, token: &[u8]) -> Result<Group> {
     }
     // The launch reads the supervisor's identity as the leader of a new session and refuses
     // one it cannot read, killing only that directly owned child; Bun has not started then.
-    let child = identity::OwnedChild::spawn(command).map_err(Error::Identity)?;
+    let child = identity::OwnedChild::spawn_watched_with(
+        command,
+        &[3, 4, 5],
+        identity::HostEnvironment::Clear,
+    )
+    .map_err(Error::Identity)?;
     let record = child.group().identity().clone();
     let mut group = Group {
         child,

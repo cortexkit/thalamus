@@ -216,7 +216,7 @@ impl Runner {
             _ => {}
         }
         // A plan-named sender may send, read its own send status, read the head, and
-        // upload attachments for its sends. In llm-runner 0.6.2 the head's `sender`
+        // upload attachments for its sends. In llm-runner 0.6.4 the head's `sender`
         // member is the calling sender's own grant, and its `input` tells a sender what
         // a send can carry before it uploads. None of these reveal history; every
         // history read stays refused below.

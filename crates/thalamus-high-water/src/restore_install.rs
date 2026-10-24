@@ -25,7 +25,9 @@
 //!    the live journal records onto the copy;
 //! 5. moves `store.db`, `store.db-wal`, `store.db-shm` and `store.db-journal` into the
 //!    same undo folder, renames the verified copy to `store.db` and fsyncs the
-//!    directory.
+//!    directory on Unix. Windows flushes file contents but has no directory fsync;
+//!    the undo copy and placing journal support recovery, not power-loss durability
+//!    of directory entries.
 //!
 //! Every refusal leaves the live directory as it was, apart from what taking the lease
 //! itself does: it raises the epoch in the lease file, and creates the directory and
@@ -512,6 +514,10 @@ fn stage(
     dir: &Path,
 ) -> Result<(), Refusal> {
     fs::copy(scratch, incoming).map_err(|e| Refusal::Io(format!("copy the restored file: {e}")))?;
+    // CopyFile can copy the source ACL too; the private undo directory protects the
+    // copy until its own DACL is narrowed, before it can become the live store.
+    #[cfg(windows)]
+    broca_owner_only::repair(incoming)?;
     sync_file(incoming)?;
     // The replay runs inside the open, against the copy only: never on the file Engram
     // produced (it was copied above) and never through the module's normal open, whose
@@ -736,7 +742,14 @@ fn recover_interrupted(binary: &str, dir: &Path) -> Result<(), Refusal> {
 }
 
 fn write_placing(undo: &Path, names: &[&str]) -> Result<(), Refusal> {
+    #[cfg(unix)]
     let mut file = fs::File::create(undo.join(PLACING_FILE))?;
+    #[cfg(windows)]
+    let mut file = broca_owner_only::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(undo.join(PLACING_FILE))?;
     for name in names {
         writeln!(file, "{name}")?;
     }
@@ -748,12 +761,13 @@ fn write_placing(undo: &Path, names: &[&str]) -> Result<(), Refusal> {
 /// Create `restore-undo/<UTC stamp>/`, owner-only, with a numeric suffix if two
 /// installs land in the same second.
 fn create_undo_dir(dir: &Path) -> Result<PathBuf, Refusal> {
-    use std::os::unix::fs::DirBuilderExt;
     let root = dir.join(UNDO_DIR);
     if !root.is_dir() {
-        fs::DirBuilder::new().mode(0o700).create(&root)?;
+        create_private_dir(&root)?;
         sync_dir(dir)?;
     }
+    #[cfg(windows)]
+    broca_owner_only::repair(&root)?;
     let stamp = utc_stamp(std::time::SystemTime::now());
     for attempt in 0u32.. {
         let name = if attempt == 0 {
@@ -762,7 +776,7 @@ fn create_undo_dir(dir: &Path) -> Result<PathBuf, Refusal> {
             format!("{stamp}-{attempt}")
         };
         let undo = root.join(name);
-        match fs::DirBuilder::new().mode(0o700).create(&undo) {
+        match create_private_dir(&undo) {
             Ok(()) => {
                 sync_dir(&root)?;
                 return Ok(undo);
@@ -772,6 +786,16 @@ fn create_undo_dir(dir: &Path) -> Result<PathBuf, Refusal> {
         }
     }
     unreachable!("an unbounded range always yields")
+}
+
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(path)
+    }
+    #[cfg(windows)]
+    broca_owner_only::create_dir(path)
 }
 
 /// Remove an undo folder nothing was moved into, and `restore-undo/` with it when it
@@ -818,13 +842,29 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 }
 
 fn sync_file(path: &Path) -> Result<(), Refusal> {
-    fs::File::open(path)
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    // FlushFileBuffers requires a writable handle on Windows.
+    #[cfg(windows)]
+    options.write(true);
+    options
+        .open(path)
         .and_then(|file| file.sync_all())
         .map_err(|e| Refusal::Io(format!("fsync {}: {e}", path.display())))
 }
 
-fn sync_dir(dir: &Path) -> std::io::Result<()> {
+#[cfg(unix)]
+pub(crate) fn sync_dir(dir: &Path) -> std::io::Result<()> {
     fs::File::open(dir)?.sync_all()
+}
+
+#[cfg(windows)]
+pub(crate) fn sync_dir(_dir: &Path) -> std::io::Result<()> {
+    // Windows has no directory fsync. File sync_all flushes staged contents before
+    // std::fs::rename atomically publishes them; the placing journal and undo copy
+    // allow recovery of an interrupted install, but cannot guarantee that a rename
+    // survives power loss as a Unix directory fsync does.
+    Ok(())
 }
 
 /// Every check on the restored file that needs nothing but the file. It is opened
@@ -992,10 +1032,25 @@ fn open_read_only(path: &Path) -> rusqlite::Result<Connection> {
 /// the unreserved set and `/` percent-encoded, so `?`, `#` and `%` in a name stay part
 /// of it.
 fn uri_path(path: &Path) -> String {
-    use std::os::unix::ffi::OsStrExt;
     let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    #[cfg(windows)]
+    let absolute = {
+        // SQLite URIs use forward slashes, including for drive and UNC paths.
+        // Canonicalized paths can carry a Win32 verbatim prefix SQLite cannot use.
+        let path = absolute.to_string_lossy().replace('\\', "/");
+        let path = if let Some(unc) = path.strip_prefix("//?/UNC/") {
+            format!("//{unc}")
+        } else {
+            path.strip_prefix("//?/").unwrap_or(&path).to_owned()
+        };
+        PathBuf::from(if path.starts_with('/') {
+            path
+        } else {
+            format!("/{path}")
+        })
+    };
     let mut out = String::new();
-    for &byte in absolute.as_os_str().as_bytes() {
+    for &byte in absolute.as_os_str().as_encoded_bytes() {
         if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
             out.push(byte as char);
         } else {
@@ -1067,12 +1122,61 @@ fn read_store_id(conn: &Connection) -> rusqlite::Result<Option<String>> {
     .optional()
 }
 
-/// Whether two paths name the same file (the same inode, or the same path when
+/// Whether two paths name the same file (the same file identity, or the same path when
 /// either does not exist).
 fn same_file(a: &Path, b: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    match (fs::metadata(a), fs::metadata(b)) {
-        (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
+    use crate::sidecar::FileId;
+    match (FileId::of(a), FileId::of(b)) {
+        (Ok(a), Ok(b)) => a == b,
         _ => std::path::absolute(a).ok() == std::path::absolute(b).ok(),
+    }
+}
+
+#[cfg(test)]
+mod platform_tests {
+    use super::*;
+
+    #[test]
+    fn immutable_sqlite_uri_opens_unicode_and_uri_metacharacters() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("restored #100% café.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE probe(value INTEGER); INSERT INTO probe VALUES (41);")
+            .unwrap();
+        drop(conn);
+        let conn = open_read_only(&path).unwrap();
+        assert_eq!(
+            conn.query_row("SELECT value FROM probe", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            41
+        );
+        assert!(conn.execute("INSERT INTO probe VALUES (42)", []).is_err());
+    }
+
+    #[test]
+    fn file_identity_recognizes_hard_links_but_not_replacement_files() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("store.db");
+        let alias = root.path().join("alias.db");
+        let incoming = root.path().join("incoming.db");
+        fs::write(&path, b"old").unwrap();
+        fs::hard_link(&path, &alias).unwrap();
+        assert!(same_file(&path, &alias));
+        fs::write(&incoming, b"new").unwrap();
+        fs::rename(&incoming, &path).unwrap();
+        assert!(!same_file(&path, &alias));
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(fs::read(&alias).unwrap(), b"old");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn undo_directories_and_placing_journal_have_owner_only_acls() {
+        let root = tempfile::tempdir().unwrap();
+        let undo = create_undo_dir(root.path()).unwrap();
+        write_placing(&undo, &[STORE_FILE]).unwrap();
+        broca_owner_only::validate_inheritable_directory(root.path().join(UNDO_DIR)).unwrap();
+        broca_owner_only::validate_inheritable_directory(&undo).unwrap();
+        broca_owner_only::validate(undo.join(PLACING_FILE)).unwrap();
     }
 }

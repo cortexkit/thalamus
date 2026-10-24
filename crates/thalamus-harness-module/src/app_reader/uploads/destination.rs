@@ -2,11 +2,14 @@
 //! `<project>/.cortexkit/uploads/<YYYY-MM-DD>/`, on Windows, Linux and macOS alike.
 //!
 //! The project belongs to the user and to whatever the agent ran in it, so nothing on
-//! the way down is trusted. Each of `.cortexkit`, `uploads` and the date folder is
-//! inspected with `symlink_metadata`, which never follows a link: a symlink (on
-//! Windows any reparse point, junctions included), something that isn't a folder, or
-//! on Unix a folder owned by another user refuses the finish. The chain is checked
-//! again right before the file is given its name. The bytes go into a temporary file
+//! the way below the project root is trusted. The root comes from the session's
+//! Entorhinal binding and is trusted, so it may be reached through links. On Linux
+//! and macOS, it is resolved once and pinned; each child directory is then opened
+//! without following links and checked through its handle. All writes,
+//! listings, removals and the exclusive rename are relative to those handles, so a
+//! later symlink swap cannot redirect them. Windows retains the path-based checks
+//! (including refusal of every reparse point) and exclusive move; its final path
+//! lookup is not yet handle-relative. The bytes go into a temporary file
 //! inside the destination folder first (the project may be on another volume than
 //! the blob), are made durable and verified there, and are then moved to a name
 //! nobody holds yet, so an existing file is never replaced.
@@ -23,6 +26,13 @@ use std::{
 };
 
 use sha2::{Digest, Sha256};
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod anchored;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use anchored::place;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+pub(crate) use anchored::test_hook;
 
 /// Longest cleaned file name, in bytes. Every supported file system allows at least
 /// 255 (UTF-8 bytes or UTF-16 units); the margin leaves room for a `-N` suffix.
@@ -221,6 +231,7 @@ pub(crate) fn create_private_dir(path: &Path) -> io::Result<()> {
 /// only when the directory itself is synced. Windows has no directory sync: there
 /// the file is flushed with `FlushFileBuffers` (`sync_all`) and moved with
 /// `MOVEFILE_WRITE_THROUGH`, which returns only once the move is on disk.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn sync_dir(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     File::open(path)?.sync_all()?;
@@ -231,6 +242,7 @@ fn sync_dir(path: &Path) -> io::Result<()> {
 
 /// Check `path` is a folder this module may write into, creating it when missing.
 /// Returns whether it was created.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn private_dir(path: &Path, owner: u32) -> Result<bool, PlaceError> {
     let mut created = false;
     for _ in 0..2 {
@@ -265,6 +277,7 @@ fn private_dir(path: &Path, owner: u32) -> Result<bool, PlaceError> {
 }
 
 /// Check the existing folders of the chain again without creating anything.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn recheck(chain: &[PathBuf], owner: u32) -> Result<(), PlaceError> {
     for path in chain {
         let meta = std::fs::symlink_metadata(path)?;
@@ -290,6 +303,7 @@ pub(crate) fn create_private_file(path: &Path) -> io::Result<File> {
 
 /// Create the uploads folder's `.gitignore` containing `*`, so git ignores the
 /// uploads; an existing `.gitignore` there is left as it is.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn ignore_uploads(uploads: &Path) -> io::Result<()> {
     let path = uploads.join(".gitignore");
     match create_private_file(&path) {
@@ -319,6 +333,18 @@ fn digest(file: &mut File) -> io::Result<(String, u64)> {
         size += read as u64;
     }
     Ok((format!("{:x}", hasher.finalize()), size))
+}
+
+/// Check the destination's own bytes after syncing, not the source blob's bytes.
+fn verify(file: &mut File, request: &Request<'_>) -> Result<(), PlaceError> {
+    let (sha256, size) = digest(file)?;
+    if size != request.size || sha256 != request.sha256 {
+        return Err(PlaceError::Checksum(format!(
+            "the file holds {size} bytes with SHA-256 {sha256}, not {} bytes with {}",
+            request.size, request.sha256
+        )));
+    }
+    Ok(())
 }
 
 /// The file's identity on its volume: the inode on Unix, the file index on Windows.
@@ -352,6 +378,7 @@ pub(crate) struct Request<'a> {
 /// the folders made for uploads and the uploads folder's `.gitignore`; the temporary
 /// file is removed (a failed removal is retried by the next finish, which reuses
 /// the same temporary name).
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn place(blob: &mut File, request: &Request<'_>) -> Result<Placed, PlaceError> {
     // The project root comes from the session's Entorhinal binding, not from the
     // phone, so it is the one folder that may be reached through a link.
@@ -393,13 +420,7 @@ pub(crate) fn place(blob: &mut File, request: &Request<'_>) -> Result<Placed, Pl
         io::copy(blob, &mut file)?;
         file.sync_all()?;
         // Verified from the destination's own bytes, after they are durable there.
-        let (sha256, size) = digest(&mut file)?;
-        if size != request.size || sha256 != request.sha256 {
-            return Err(PlaceError::Checksum(format!(
-                "the file holds {size} bytes with SHA-256 {sha256}, not {} bytes with {}",
-                request.size, request.sha256
-            )));
-        }
+        verify(&mut file, request)?;
         let inode = file_identity(&file)?;
         let mtime_ns = mtime_ns(&file.metadata()?)?;
         // Closed before the move: Windows can't move a file another handle holds

@@ -4,6 +4,56 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owner_sigkill_stops_a_hung_version_probe() {
+    use thalamus_harness::test_support::owner_death;
+    let fixture = Fixture::new();
+    let Some(ready) = owner_death::run(
+        "host::tests::owner_sigkill_stops_a_hung_version_probe",
+        &fixture.root,
+    ) else {
+        return;
+    };
+    let pid_file = fixture.root.join("version-probe.pid");
+    let script = format!("#!/bin/sh\nif [ \"$1\" = --version ]; then\ntrap '' TERM\nprintf '%s' \"$$\" > '{}'\nexec /bin/sleep 8\nfi\nexit 64\n", pid_file.display());
+    write_fixture_executable(&fixture.plan.executable, &script, || {});
+    let plan = fixture.plan.clone();
+    let task = tokio::spawn(async move { start(plan).await });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let pid = loop {
+        if let Ok(text) = fs::read_to_string(&pid_file) {
+            if let Ok(pid) = text.parse::<u32>() {
+                break pid;
+            }
+        }
+        assert!(
+            !task.is_finished(),
+            "version probe ended before publication"
+        );
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "version probe never started"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    owner_death::publish_and_park(&ready, &[read_identity(pid).unwrap().unwrap()]);
+}
+
+#[tokio::test]
+async fn owner_sigkill_stops_the_private_claude_group() {
+    use thalamus_harness::test_support::owner_death;
+    let fixture = Fixture::new();
+    let Some(ready) = owner_death::run(
+        "host::tests::owner_sigkill_stops_the_private_claude_group",
+        &fixture.root,
+    ) else {
+        return;
+    };
+    fixture.fake("2.1.291 (Claude Code)", "trap '' TERM; exec sleep 8");
+    let host = start(fixture.plan.clone()).await.unwrap();
+    owner_death::publish_and_park(&ready, std::slice::from_ref(&host.record.process));
+}
+
 struct Fixture {
     _temp: tempfile::TempDir,
     root: PathBuf,

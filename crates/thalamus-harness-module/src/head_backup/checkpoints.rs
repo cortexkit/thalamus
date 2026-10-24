@@ -19,7 +19,7 @@
 //! below it. Pi streams carry Pi's exact file bytes and are never
 //! checkpointed or trimmed.
 use super::*;
-use crate::engram_door::{retention_class, retention_code, Retention};
+use crate::engram_door::{retention_class, retention_code, Retention, CHECKPOINT_NOT_SERVED};
 
 /// How often Engram is asked whether trimming is live.
 pub(super) const PROBE_SECONDS: u64 = 60 * 60;
@@ -138,9 +138,10 @@ impl Backup {
     /// Ask Engram whether trimming is live, at most once an hour, with the
     /// free probe `session.checkpoint {start: 0, end: 0}`, which writes
     /// nothing: `checkpoint_invalid_offsets` means the plane checks
-    /// checkpoints (on), `plane_version_unsupported` means it cannot (off),
-    /// anything else is unknown. Any OpenCode head whose stream this module
-    /// already backs up serves; with none, nothing is asked until one exists.
+    /// checkpoints (on), `plane_version_unsupported` or an explicitly unserved
+    /// checkpoint method means it cannot (off), anything else is unknown.
+    /// Probe an OpenCode head whose stream this module already backs up;
+    /// if none exists, wait until one does.
     pub(super) fn probe_trimming(&self, door: &dyn Door, heads: &[Head], now: u64) {
         let due = self.runtime.lock().is_ok_and(|runtime| {
             runtime
@@ -155,8 +156,13 @@ impl Backup {
         }) else {
             return;
         };
+        let mut not_served = false;
         let answer = match door.checkpoint(&head.reference(), 0, 0) {
             Ok(_) => Trimming::Unknown,
+            Err(error) if error.message == CHECKPOINT_NOT_SERVED => {
+                not_served = true;
+                Trimming::Off
+            }
             Err(error) => match retention_code(&error) {
                 Some("checkpoint_invalid_offsets") => Trimming::On,
                 Some("plane_version_unsupported") => Trimming::Off,
@@ -165,6 +171,13 @@ impl Backup {
         };
         if let Ok(mut runtime) = self.runtime.lock() {
             runtime.trimming = Some((now, answer));
+            if not_served {
+                if !runtime.trimming_unavailable_logged {
+                    tracing::info!(target: "head_backup", "engram trimming not available");
+                    runtime.trimming_unavailable_logged = true;
+                }
+                return;
+            }
         }
         tracing::info!(target: "head_backup", trimming = ?answer, "engram trimming probe answered");
     }

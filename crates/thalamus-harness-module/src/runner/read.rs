@@ -478,6 +478,13 @@ impl Runner {
                 .map(serde_json::from_str)
                 .transpose()
                 .map_err(|_| unreadable(index, "delivery_not_json"))?;
+            // Blocks identify the stored message and parts with intake-time digests.
+            // Inline keeps its existing envelope and does not load descriptor records.
+            let found = if media == MediaMode::Blocks {
+                Some(self.stored_description(session_ref, session, stored.ordinal)?)
+            } else {
+                None
+            };
             serde_json::to_string(&Entry {
                 ordinal: index as u64,
                 mid: &row.id,
@@ -493,8 +500,17 @@ impl Runner {
                 run,
                 tags,
                 message: exposed.as_deref().unwrap_or(&row.raw),
-                digest: None,
-                part_digests: None,
+                digest: found.as_ref().map(|found| found.digest.as_str()),
+                part_digests: found.as_ref().map(|found| {
+                    found
+                        .parts
+                        .iter()
+                        .map(|part| PartDigest {
+                            part: part.part.clone(),
+                            digest: part.digest.clone(),
+                        })
+                        .collect()
+                }),
             })
             .map_err(|_| unreadable(index, "entry_not_json"))
         };
@@ -660,6 +676,36 @@ impl Runner {
         }
     }
 
+    /// Reuse intake-time digests for blocks and descriptors. Older entries acquire a
+    /// descriptor record once, so later reads never hash their messages again.
+    fn stored_description(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        ordinal: u64,
+    ) -> Result<super::store::media::DescribedEntry, Refusal> {
+        let lineage = &session.lineage;
+        match self
+            .store
+            .snapshot(session_ref, |tx| tx.described_entry(lineage, ordinal))?
+        {
+            Some(found) => Ok(found),
+            None => self
+                .store
+                .write(session_ref, |tx| {
+                    if let Some(entry) = tx.entry_at(lineage, ordinal)? {
+                        tracing::info!(target: "runner", reason = "entry_descriptors_backfilled", ordinal, "descriptor record computed for an older entry");
+                        tx.describe_entry(lineage, ordinal, &entry.mid, &entry.raw, entry.tag_rendered);
+                    }
+                    tx.described_entry(lineage, ordinal)
+                })?
+                .ok_or_else(|| {
+                    tracing::warn!(target: "runner", reason = "read_entry_unreadable", ordinal, problem = "entry_descriptors_missing", "session.read page refused");
+                    Refusal::transient("a transcript entry cannot be read right now")
+                }),
+        }
+    }
+
     /// One descriptors-mode page entry, from the entry's envelope columns and its
     /// descriptor record: the message with media and large payloads already replaced at
     /// intake, the fixed-budget fallback applied with references hashed at intake, and
@@ -677,23 +723,7 @@ impl Runner {
             tracing::warn!(target: "runner", reason = "read_entry_unreadable", ordinal, problem, "session.read page refused");
             Refusal::transient("a transcript entry cannot be read right now")
         };
-        let lineage = &session.lineage;
-        let found = match self
-            .store
-            .snapshot(session_ref, |tx| tx.described_entry(lineage, ordinal))?
-        {
-            Some(found) => found,
-            None => self
-                .store
-                .write(session_ref, |tx| {
-                    if let Some(entry) = tx.entry_at(lineage, ordinal)? {
-                        tracing::info!(target: "runner", reason = "entry_descriptors_backfilled", ordinal, "descriptor record computed for an older entry");
-                        tx.describe_entry(lineage, ordinal, &entry.mid, &entry.raw, entry.tag_rendered);
-                    }
-                    tx.described_entry(lineage, ordinal)
-                })?
-                .ok_or_else(|| unreadable("entry_descriptors_missing"))?,
-        };
+        let found = self.stored_description(session_ref, session, ordinal)?;
         let base = &found.described.base;
         let mid = base["info"]["id"]
             .as_str()

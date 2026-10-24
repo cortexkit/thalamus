@@ -50,6 +50,7 @@ mod owned;
 mod recovery;
 pub use owned::{GroupEvent, OwnedAsyncChild, OwnedChild, OwnedProcessGroup};
 pub use recovery::{recovery_snapshot, report_recovery, RecoveryReport};
+pub use thalamus_host_supervisor::Environment as HostEnvironment;
 
 /// Why an identity could not be read or does not grant signalling authority. Each host maps
 /// these onto its own error type's variants of the same names.

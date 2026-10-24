@@ -426,9 +426,7 @@ struct DaemonEvents(Subscription);
 impl EventStream for DaemonEvents {
     async fn next(&mut self) -> Result<Option<Value>, ReadError> {
         match self.0.events().recv().await {
-            Some(bytes) => serde_json::from_slice(&bytes)
-                .map(Some)
-                .map_err(|error| invalid(error.to_string())),
+            Some(bytes) => decode_subscription_frame(&bytes).map(Some),
             None => {
                 let end = self.0.ended().await;
                 Err(ReadError::new(
@@ -438,6 +436,10 @@ impl EventStream for DaemonEvents {
             }
         }
     }
+}
+
+fn decode_subscription_frame(bytes: &[u8]) -> Result<Value, ReadError> {
+    serde_json::from_slice(bytes).map_err(|error| invalid(error.to_string()))
 }
 
 /// The serving layer keeps this registry for its lifetime. Repeated resolutions
@@ -867,19 +869,20 @@ impl BrocaSource {
         let value = self.route.read(ReadOp::Head, json!({})).await?;
         let meta: cortexkit_role_llm_runner::read::HeadMeta =
             serde_json::from_value(value.clone()).map_err(|error| invalid(error.to_string()))?;
+        // A never-written session has no lineage or lineage-dependent metadata.
+        // The contract also rejects partial snapshots, rather than filling in
+        // missing counters or times from a previous read.
+        if !meta.lineage_consistent() {
+            return Err(invalid(
+                "Broca session.head has inconsistent lineage metadata",
+            ));
+        }
         let history_version = value.get("history_version").and_then(Value::as_u64);
         let lineage_id = value
             .get("lineage_id")
             .and_then(Value::as_str)
             .map(str::to_string);
-        if history_version.is_none() && lineage_id.is_none() {
-            return Err(invalid(
-                "Broca session.head has no history counter or lineage",
-            ));
-        }
-        // `updated_at` is optional in the contract. Without it the session has no
-        // durable activity time to show, which is not a reason to refuse the read:
-        // the rows stay readable and only the activity time is left out.
+        // Only a session with a lineage has a durable transcript update time.
         let at = meta.updated_at.and_then(|at| i64::try_from(at).ok());
         *self.activity.lock().expect("Broca activity") = at.and_then(|at| {
             meta.last_run_state
@@ -1044,17 +1047,17 @@ impl BrocaSource {
         let event = &mut normalized["event"];
         let name = event["type"].as_str().unwrap_or_default().to_string();
         if matches!(name.as_str(), "text_delta" | "reasoning_delta") {
-            // Today's id is a provider id, not a transcript mid. Never infer a mapping
-            // from order, a run id, or an empty Gemini id. Deltas that explicitly carry
-            // the persisted transcript mid will not need this provider-id check.
+            // An explicit runner mid can precede its durable message, including on
+            // attach replay. Only legacy provider ids need the known-transcript check;
+            // never infer their mapping from message order or a run id.
             let id = event
                 .get("mid")
                 .or_else(|| event.get("message_id"))
                 .or_else(|| event.get("messageId"))
                 .or_else(|| event.get("messageID"))
                 .and_then(Value::as_str);
-            let matches_mid =
-                id.is_some_and(|id| self.mids.lock().expect("Broca mids").contains(id));
+            let matches_mid = event.get("mid").and_then(Value::as_str).is_some()
+                || id.is_some_and(|id| self.mids.lock().expect("Broca mids").contains(id));
             if !matches_mid {
                 return true;
             }
@@ -1395,6 +1398,7 @@ fn expired() -> ReadError {
 #[cfg(test)]
 mod tests {
     mod held;
+    mod live_frames;
 
     use super::super::resolve::{Entorhinal, Network, NetworkChange};
     use super::*;
@@ -1500,9 +1504,10 @@ mod tests {
             match request["method"].as_str().unwrap() {
                 "session.head" => {
                     let mut head = json!({"first_ordinal":20, "history_version":self.history.load(Ordering::Relaxed), "lineage_id":*self.lineage.lock().unwrap(),
+                    "cut":{"mid":"m19", "digest":"0000000000000000000000000000000000000000000000000000000000000000", "written_at":699},
                     "updated_at":self.updated_at.load(Ordering::Relaxed), "last_run_state":*self.run_state.lock().unwrap(),
                     "input":{"attachments":"yes", "modalities":["image", "pdf"]}});
-                    // `u64::MAX` stands for a head that leaves the optional update time out.
+                    // `u64::MAX` omits the required update time for a malformed-head test.
                     if self.updated_at.load(Ordering::Relaxed) == u64::MAX {
                         head.as_object_mut().unwrap().remove("updated_at");
                     }
@@ -2209,21 +2214,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_head_without_an_update_time_still_reads_without_an_activity_time() {
+    async fn a_lineage_head_without_its_required_update_time_is_malformed() {
         let route = FakeRoute::new();
         *route.run_state.lock().unwrap() = json!({"run_id":"r1", "state":"completed"});
         route.updated_at.store(u64::MAX, Ordering::Relaxed);
         let (sources, _) = serving(route.clone());
         let reader = TranscriptReader::default();
         let source = sources.source(&resolved().reference).await.unwrap();
-        let reply = reader.read(Some(source.as_ref()), params()).await.unwrap();
-        assert!(
-            reply["messages"]
-                .as_array()
-                .is_some_and(|rows| !rows.is_empty()),
-            "{reply}"
+        // updated_at is absent only before the session has a lineage; a written
+        // session cannot report a partial head without its durable update time.
+        let error = reader
+            .read(Some(source.as_ref()), params())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "invalid_provider_reply");
+        assert_eq!(
+            error.message,
+            "Broca session.head has inconsistent lineage metadata"
         );
-        assert!(reply.get("activityAtMs").is_none(), "{reply}");
     }
 
     #[tokio::test]
@@ -2605,6 +2613,7 @@ mod tests {
         );
     }
 
+    mod contract_goldens;
     mod part_keys;
     mod session_facts;
 }

@@ -1216,6 +1216,38 @@ async fn fresh_launch_refusal(host_error: &str, send_id: &str) -> Refusal {
     refusal
 }
 
+#[tokio::test]
+async fn fresh_supervisor_version_skew_is_retryable_and_named() {
+    let refusal =
+        fresh_launch_refusal("host_supervisor_version_skew", "supervisor-version-skew").await;
+    assert_host_refusal(&refusal, "host_supervisor_version_skew", "transient", true);
+}
+
+#[tokio::test]
+async fn fresh_supervisor_startup_failure_is_retryable_with_exit_detail() {
+    let f = fixture();
+    let diagnostic = "before handshake: EOF; supervisor exit status: 23";
+    *f.host.refuse.lock().unwrap() =
+        Some(json!({"error":"host_supervisor_startup_failed","detail":diagnostic}));
+    let refusal = f
+        .call(
+            &owner(),
+            "session.send",
+            send("hello", "supervisor-startup-failed"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(f.sessions_written(), 0);
+    assert_eq!(refusal.code, "transient");
+    assert!(cortexkit_role_llm_runner::errors::is_retryable(
+        &refusal.code
+    ));
+    assert_eq!(
+        refusal.detail,
+        Some(json!({"host_error":"host_supervisor_startup_failed","supervisor_detail":diagnostic}))
+    );
+}
+
 fn assert_host_refusal(refusal: &Refusal, host_error: &str, code: &str, retryable: bool) {
     assert_eq!(refusal.code, code);
     assert_eq!(refusal.detail, Some(json!({"host_error":host_error})));

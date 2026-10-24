@@ -1,5 +1,9 @@
 //! Executable fixtures shared by Unix harness tests.
 
+#[cfg(target_os = "linux")]
+#[path = "test_support/owner_death.rs"]
+pub mod owner_death;
+
 /// Write an executable in a separate process, not in the multithreaded test runner.
 /// Even a writer marked close-on-exec can be inherited by a concurrent fork until that
 /// child execs, causing Linux to reject our exec with ETXTBSY (text file busy). Waiting

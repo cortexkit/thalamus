@@ -1,0 +1,161 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+if [[ $# != 2 || $(uname -s) != Linux ]]; then
+    echo "Usage (Linux only): $0 MAGIC_CONTEXT_REPOSITORY_OR_BUNDLE CONTEXT_V103_FIXTURE" >&2
+    exit 2
+fi
+root="$(cd "$(dirname "$0")/.." && pwd)"
+source="$(realpath "$1")"
+fixture="$(realpath "$2")"
+cd "$root"
+probe="$root/probes/harness-llm-runner-conformance"
+evidence="${MC_LIVE_EVIDENCE:-$root/.cortexkit/internal-docs/investigations/live-mc-linux-$(date -u +%Y%m%dT%H%M%SZ)-$$}"
+mkdir -p "$evidence"
+evidence="$(cd "$evidence" && pwd)"
+export MC_LIVE_EVIDENCE="$evidence"
+if [[ ${KIT_RESOURCE_WATCHDOG_PID:-} != "$PPID" ]]; then
+    exec python3 "$root/probes/linux_resource_watchdog.py" --log "$evidence/resource.log" \
+        --case live-mc-setup -- bash "$root/probes/live-mc-linux.sh" "$source" "$fixture"
+fi
+export RUSTC_WRAPPER='' CARGO_BUILD_RUSTC_WRAPPER=''
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target/live-mc-linux}"
+mkdir -p "$CARGO_TARGET_DIR"
+CARGO_TARGET_DIR="$(cd "$CARGO_TARGET_DIR" && pwd)"
+jobs=${LINUX_MC_JOBS:-12}
+work="$(mktemp -d "${TMPDIR:?}/live-mc-linux.XXXXXX")"
+trap 'rm -rf "$work"' EXIT
+# Remote checkout ancestors can have another UID; daemon credentials require an
+# entirely trusted ancestor chain, so runtime state belongs under private TMPDIR.
+export THALAMUS_CONFORMANCE_SCRATCH="$work/scratch"
+
+# Read the same pins the test enforces, so setup cannot silently use another build.
+readarray -t pins < <(python3 - "$probe/tests/support/mc_rig.rs" "$root/Cargo.toml" <<'PY'
+import pathlib, re, sys, tomllib
+rig = pathlib.Path(sys.argv[1]).read_text()
+for name in ('MC_REVISION', 'MC_FENCES', 'MC_FIXTURE_SHA256'):
+    print(re.search(r'pub const ' + name + r': &str =\s*"([^"]+)";', rig)[1])
+with open(sys.argv[2], 'rb') as source:
+    daemon = tomllib.load(source)['workspace']['metadata']['subc-test-daemon']
+assert re.search(r'pub const SUBC_REVISION: &str = "([^"]+)";', rig)[1] == daemon['rev']
+print(daemon['rev'])
+print('https://github.com/' + daemon['repository'] + '.git')
+PY
+)
+[[ ${#pins[@]} == 5 ]]
+mc_pin="${pins[0]}"
+sub_pin="${pins[3]}"
+printf '%s  %s\n' "${pins[2]}" "$fixture" | sha256sum --check
+cp "$fixture" "$work/context-v103.db"
+export CK_MC_CONTEXT_FIXTURE="$work/context-v103.db"
+printf '%s  %s\n' "${pins[2]}" "$CK_MC_CONTEXT_FIXTURE" | sha256sum --check
+
+# Both checkouts are job-private; neither clone nor build writes into the source attachment.
+git -c advice.detachedHead=false clone --quiet --no-hardlinks --no-checkout "$source" "$work/mc"
+git -C "$work/mc" checkout --quiet --detach "$mc_pin"
+[[ $(git -C "$work/mc" rev-parse HEAD) == "$mc_pin" ]]
+git clone --quiet --filter=blob:none --no-checkout "${pins[4]}" "$work/sub"
+git -C "$work/sub" checkout --quiet --detach "$sub_pin"
+export THALAMUS_SUBCONSCIOUS_ROOT="$work/sub"
+{
+    printf 'Runner revision: '; git rev-parse HEAD
+    printf 'Magic Context revision: '; git -C "$work/mc" rev-parse HEAD
+    printf 'Daemon revision: '; git -C "$work/sub" rev-parse HEAD
+    sha256sum "$fixture"
+    rustc --version
+    cargo --version
+    python3 --version
+    nats-server --version
+    uname -sm
+} | tee "$evidence/versions.txt"
+echo "Evidence: $evidence"
+
+MC_BUILD_SHA="$mc_pin" cargo build --locked --release --manifest-path "$work/mc/Cargo.toml" \
+    --bin ck-mc --target-dir "$CARGO_TARGET_DIR/mc-$mc_pin" -j "$jobs" \
+    --message-format=json-render-diagnostics > "$evidence/mc-build.jsonl" \
+    2> >(tee "$evidence/mc-build.log" >&2)
+export CK_MC_BIN="$CARGO_TARGET_DIR/mc-$mc_pin/release/ck-mc"
+[[ $("$CK_MC_BIN" --version) == "ck-mc 0.49.13 ($mc_pin)" ]]
+[[ $("$CK_MC_BIN" --print-fences) == "${pins[1]}" ]]
+{
+    "$CK_MC_BIN" --version
+    "$CK_MC_BIN" --print-fences
+} | tee -a "$evidence/versions.txt"
+
+# The test verifies the daemon binary's enclosing checkout, as well as its revision.
+cargo build --locked --manifest-path "$work/sub/Cargo.toml" --bin ck-subc --bin ck-bus \
+    --target-dir "$work/sub/target" -j "$jobs" > "$evidence/daemon-build.log" \
+    2> >(tee -a "$evidence/daemon-build.log" >&2)
+export CK_SUBC_BIN="$work/sub/target/debug/ck-subc"
+export CK_BUS_BIN="$work/sub/target/debug/ck-bus"
+"$root/probes/opencode-linux/fetch.sh" "$work/opencode"
+# A killed harness cannot run its host shutdown hook. Reuse the private scaling
+# launcher's child ownership: it stops only the stock OpenCode child it started
+# when the launching harness exits, including the intentional mid-session restart.
+python3 - "$root/probes/opencode-scaling/owner-watch.sh" "$work" <<'PY'
+import pathlib, shlex, sys
+watcher, work = map(pathlib.Path, sys.argv[1:])
+launcher = work / 'opencode-owned'
+launcher.write_text('#!/bin/sh\nexec sh ' + shlex.quote(str(watcher)) + ' "$PPID" '
+                    + shlex.quote(str(work)) + ' ' + shlex.quote(str(work / 'opencode/opencode'))
+                    + ' "$@"\n')
+launcher.chmod(0o700)
+PY
+export THALAMUS_OPENCODE_BINS="$work/opencode-owned"
+# A full run, not the optional fold-only diagnostic, is this lane's verdict.
+unset MC_LIVE_FOLD_ONLY
+set +e
+cargo test --locked --manifest-path "$probe/Cargo.toml" -j "$jobs" \
+    --test compaction_live live_compaction_with_magic_context -- \
+    --ignored --exact --nocapture --test-threads=1 2>&1 | tee "$evidence/live.log"
+status=${PIPESTATUS[0]}
+set -e
+
+python3 - "$evidence" "$status" <<'PY'
+import pathlib, sys
+report = pathlib.Path(sys.argv[1]) / 'opencode-0-report.md'
+if report.exists():
+    print(report.read_text())
+elif sys.argv[2] == '0':
+    sys.exit('live test exited successfully without its checklist report')
+PY
+
+# The watchdog is a subreaper, so even an orphaned server stays in this job's
+# ownership tree. Inspect only that tree and report leaks; never signal saved PIDs.
+set +e
+python3 - "$root/probes" "$evidence" <<'PY'
+import json, os, pathlib, sys, time
+sys.path.insert(0, sys.argv[1])
+from linux_resource_watchdog import descendants, process_table
+root = int(os.environ['KIT_RESOURCE_WATCHDOG_PID'])
+left = []
+for attempt in range(40):
+    table = process_table(pathlib.Path('/proc'), os.sysconf('SC_PAGE_SIZE'))
+    left = []
+    for process in descendants(table, root):
+        try:
+            argv = pathlib.Path(f'/proc/{process.pid}/cmdline').read_bytes().split(b'\0')
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        name = pathlib.Path(os.fsdecode(argv[0])).name if argv else ''
+        if name.startswith(('ckdev-', 'opencode', 'ck-subc', 'ck-bus', 'ck-mc',
+                            'ck-thalamus-harness', 'conformance-provider', 'nats-server')):
+            left.append({'pid': process.pid, 'name': name})
+    if not left:
+        break
+    time.sleep(.25)
+result = {'remaining_owned_runtime_processes': left}
+text = 'LIVE_MC_TEARDOWN ' + json.dumps(result, sort_keys=True)
+print(text)
+(pathlib.Path(sys.argv[2]) / 'teardown.json').write_text(json.dumps(result, indent=2) + '\n')
+sys.exit(1 if left else 0)
+PY
+teardown_status=$?
+set -e
+printf 'live test exit status: %s; teardown exit status: %s\n' "$status" "$teardown_status" \
+    | tee "$evidence/status.txt"
+if [[ $status != 0 ]]; then
+    exit "$status"
+fi
+exit "$teardown_status"
