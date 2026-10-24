@@ -717,6 +717,12 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
       const state = sessions.get(input?.sessionID);
       if (state?.observed) state.events?.push({ type: "tool.denied", properties: { messageID: state.observed.info.id, callID: input.callID } });
     },
+    // Whether the session's newest tool gate record lets it run a real tool now. Only
+    // the open window connection holds a record; none is ever restored from disk.
+    toolGate(sessionID) {
+      const state = sessions.get(sessionID);
+      return !!state && !state.deleted && state.connection?.toolGate?.(sessionID) === true;
+    },
     cached: (sessionID) => sessions.get(sessionID)?.window?.view ?? sessions.get(sessionID)?.view ?? null,
     settled: async (sessionID) => {
       const state = sessions.get(sessionID);

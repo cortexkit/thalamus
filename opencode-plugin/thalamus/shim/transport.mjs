@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { failure, within } from "../transport.mjs";
 import { createQueue } from "./queue.mjs";
+import { createToolGate } from "./tool-gate.mjs";
 
 export const SHIM_PROTOCOL_VERSION = 3;
 // A view with tens of thousands of edits is several megabytes; the bridge's
@@ -99,6 +100,12 @@ export function connect(settings, sessionID, { push = () => {}, acknowledge = ()
   let watchRetryDelay = 100;
   const lifetime = new AbortController();
   const envelope = () => ({ protocol_version: 4, request_id: randomUUID(), session_id: sessionID });
+  // The tool gate record is taken only from a reply to a request sent in the current
+  // generation. Closing, reopening or losing the watch withdraws the gate at once and
+  // starts a new generation, so a reply that was already on its way cannot restore it.
+  const gate = createToolGate(sessionID);
+  let generation = 0;
+  const fence = () => { generation++; gate.withdraw(); };
   function advance(reply) {
     if (reply.seq === undefined) {
       if (reply.acknowledged_proofs?.length || reply.acknowledged_withdrawals?.length) throw failure("invalid_reply");
@@ -117,8 +124,12 @@ export function connect(settings, sessionID, { push = () => {}, acknowledge = ()
   }
   const queue = createQueue({ client: {
     async probe() {
+      const issued = generation;
       const state = await post("open", { session_id: sessionID });
-      if (state.accepted !== false) { advance(state); queue.configure(state); push(state); }
+      if (state.accepted !== false) {
+        if (issued === generation) gate.install(state.tool_gate, { open: true });
+        advance(state); queue.configure(state); push(state);
+      }
       return state;
     },
     batch: (request, encoded) => post("batch", request, encoded),
@@ -130,6 +141,7 @@ export function connect(settings, sessionID, { push = () => {}, acknowledge = ()
     try {
       while (!closed) {
         try {
+          const issued = generation;
           const request = { ...envelope(), after_seq: seq };
           const query = new URLSearchParams({ ...request, session: sessionID });
           const reply = await shimExchange(settings, `/bridge/v4/shim/watch?${query}`, request,
@@ -137,6 +149,8 @@ export function connect(settings, sessionID, { push = () => {}, acknowledge = ()
           if (closed) break;
           if (reply.accepted === false) throw failure(reply.reason ?? "invalid_reply");
           if (!Number.isSafeInteger(reply.seq) || reply.seq < 0) throw failure("invalid_reply");
+          // Before the sequence check: a revocation arrives on an unchanged-state reply.
+          if (issued === generation) gate.install(reply.tool_gate);
           if (reply.seq <= seq) continue;
           seq = reply.seq;
           watchRetryDelay = 100;
@@ -148,6 +162,7 @@ export function connect(settings, sessionID, { push = () => {}, acknowledge = ()
           }
         } catch (error) {
           if (closed) break;
+          fence();
           push({ error: error.code ?? "unreachable" });
           const delay = watchRetryDelay;
           watchRetryDelay = Math.min(watchRetryDelay * 2, 5000);
@@ -159,15 +174,20 @@ export function connect(settings, sessionID, { push = () => {}, acknowledge = ()
   }
   function open() {
     if (closed) return Promise.reject(failure("closed"));
-    if (!opening) opening = post("open", { session_id: sessionID }).then((state) => {
-      if (state.accepted === false) throw failure(state.reason ?? "invalid_reply");
-      advance(state);
-      queue.configure(state);
-      watchRetryDelay = 100;
-      push(state);
-      void watch();
-      return state;
-    }).catch((error) => { opening = null; throw error; });
+    if (!opening) {
+      fence();
+      const issued = generation;
+      opening = post("open", { session_id: sessionID }).then((state) => {
+        if (state.accepted === false) throw failure(state.reason ?? "invalid_reply");
+        if (issued === generation) gate.install(state.tool_gate, { open: true });
+        advance(state);
+        queue.configure(state);
+        watchRetryDelay = 100;
+        push(state);
+        void watch();
+        return state;
+      }).catch((error) => { opening = null; throw error; });
+    }
     return opening;
   }
   return {
@@ -187,16 +207,21 @@ export function connect(settings, sessionID, { push = () => {}, acknowledge = ()
       return shimExchange(settings, "/bridge/v4/shim/hold", request, JSON.stringify(request), deadline, undefined, { signal: lifetime.signal });
     },
     enqueue(batch) { queue.enqueue(batch); },
+    // Whether the newest tool gate record lets this session run a real tool now.
+    toolGate: (id) => gate.allows(id),
     resync(report) { queue.resync(report); },
     async synchronize() {
+      const issued = generation;
       await queue.idle();
       const state = await post("open", { session_id: sessionID });
       if (state.accepted === false) throw failure(state.reason ?? "resync_failed");
+      if (issued === generation) gate.install(state.tool_gate, { open: true });
       advance(state); queue.configure(state); push(state);
       return state;
     },
     close() {
       closed = true;
+      fence();
       queue.close();
       lifetime.abort();
       clearTimeout(retry);

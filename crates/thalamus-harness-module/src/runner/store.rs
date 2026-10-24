@@ -51,6 +51,10 @@ pub(crate) struct Tx<'a> {
     session_ref: &'a str,
     events: Vec<Value>,
     high_water: Option<&'a thalamus_high_water::HighWater>,
+    /// Set when this transaction ended or retired the session's lifetime. The writer
+    /// signals the session's watchers after the commit even when no event was appended,
+    /// so a waiting window watch can publish the tool gate's denial without delay.
+    lifetime_changed: std::cell::Cell<bool>,
 }
 
 pub(crate) struct Admission {
@@ -86,6 +90,7 @@ impl<'a> Tx<'a> {
             session_ref,
             events: Vec::new(),
             high_water: None,
+            lifetime_changed: Default::default(),
         }
     }
 }
@@ -166,6 +171,12 @@ impl Tx<'_> {
             thalamus_runner_core::retention::activate(self.tx, self.session_ref)?;
         }
         let old = self.session::<Value>()?.unwrap_or(Value::Null);
+        if ["ended_reason", "expired_at"]
+            .iter()
+            .any(|field| next[*field] != old[*field])
+        {
+            self.lifetime_changed.set(true);
+        }
         if next["lineage"].is_string() {
             let previous = old["history_version"].as_u64().unwrap_or(0);
             let rewritten = !preserve_history
@@ -312,6 +323,25 @@ impl Tx<'_> {
             params![self.session_ref, lineage, expired_at as i64],
         )?;
         Ok(())
+    }
+    /// The session record's lifetime facts, read without decoding the record or touching
+    /// its transcript: whether it expired or its current lineage has a tombstone (retired),
+    /// whether it ended for good, and the native session its host is bound to. `None`
+    /// when the runner holds no record of the session.
+    pub(crate) fn lifetime(&self) -> rusqlite::Result<Option<(bool, bool, Option<String>)>> {
+        self.tx
+            .query_row(
+                "SELECT json_extract(s.record,'$.expired_at') IS NOT NULL
+                        OR EXISTS(SELECT 1 FROM harness_runner_tombstone t
+                                  WHERE t.session_ref=s.session_ref
+                                    AND t.lineage=json_extract(s.record,'$.lineage')),
+                        json_extract(s.record,'$.ended_reason') IS NOT NULL,
+                        json_extract(s.record,'$.host.native_id')
+                 FROM harness_runner_session s WHERE s.session_ref=?1",
+                [self.session_ref],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
     }
     /// Whether `lineage`'s tombstone already records the host's copy as deleted.
     pub fn tombstone_host_deleted(&self, lineage: &str) -> rusqlite::Result<bool> {
@@ -485,6 +515,7 @@ impl Store {
                     session_ref: &session_ref,
                     events: Vec::new(),
                     high_water: None,
+                    lifetime_changed: Default::default(),
                 }
                 .rebuild_projections(&lineage, count)
             })?;
@@ -504,6 +535,7 @@ impl Store {
                     session_ref: &session_ref,
                     events: Vec::new(),
                     high_water: None,
+                    lifetime_changed: Default::default(),
                 }
                 .rebuild_compaction_facts(&lineage, count)
             })?;
@@ -584,13 +616,15 @@ impl Store {
                 session_ref,
                 events: Vec::new(),
                 high_water: self.high_water.as_deref(),
+                lifetime_changed: Default::default(),
             };
             let value = f(&mut handle)?;
+            let lifetime = handle.lifetime_changed.get();
             let appended = handle.flush()?;
-            Ok((value, appended))
+            Ok((value, appended || lifetime))
         })?;
         // `with_conn_fenced` has committed by the time it returns, so a woken subscriber
-        // reads the events this write appended.
+        // reads the events this write appended (or the lifetime it ended).
         if appended {
             self.sender(session_ref)
                 .send_modify(|n| *n = n.wrapping_add(1));
@@ -628,9 +662,11 @@ impl Store {
                     session_ref,
                     events: Vec::new(),
                     high_water: self.high_water.as_deref(),
+                    lifetime_changed: Default::default(),
                 };
                 let value = f(&mut handle)?;
-                out = Some((value, handle.flush()?));
+                let lifetime = handle.lifetime_changed.get();
+                out = Some((value, handle.flush()? || lifetime));
                 Ok(())
             })
             .map_err(|error| crate::removals::describe(&error))?;
@@ -662,6 +698,7 @@ impl Store {
                 session_ref,
                 events: Vec::new(),
                 high_water: None,
+                lifetime_changed: Default::default(),
             };
             f(&handle)
         })?)

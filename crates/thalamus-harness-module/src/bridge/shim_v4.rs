@@ -1,6 +1,7 @@
 //! Asynchronous window transport. The ingest owner supplies all durable state;
 //! this layer owns only disposable, bounded chunk staging files.
-use super::{response, uuid, valid_id, LaunchState};
+pub use super::tool_gate::Lifetime;
+use super::{response, tool_gate, uuid, valid_id, LaunchState};
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use bytes::Bytes;
@@ -191,6 +192,12 @@ pub trait WindowIngest: Send + Sync {
     async fn ride(&self, _session: &str, _request: RewriteRide) -> Result<Value, &'static str> {
         Ok(json!({"nothing":true}))
     }
+    /// The session record's lifetime facts for the tool gate, read without its
+    /// transcript; `Ok(None)` when no record exists. An ingest that cannot answer
+    /// returns an error, which every reader treats as "not served".
+    fn lifetime(&self, _session: &str) -> Result<Option<Lifetime>, &'static str> {
+        Err("lifetime_unavailable")
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -244,6 +251,10 @@ impl Transport {
             .map_err(|_| "shim_unavailable")?
             .clone()
             .ok_or("shim_unavailable")
+    }
+    /// The runner session's lifetime facts, for the tool gate and the execution fence.
+    pub(super) fn lifetime(&self, session: &str) -> Result<Option<Lifetime>, &'static str> {
+        self.ingest()?.lifetime(session)
     }
     fn chunk(&self, session: &str, value: &Value) -> Result<(), &'static str> {
         let id = value["upload_id"]
@@ -527,7 +538,7 @@ pub(super) async fn exchange(
     {
         return response(StatusCode::BAD_REQUEST, json!({"error":"invalid_request"}));
     }
-    let session_ref = {
+    let (session_ref, revoked) = {
         let Ok(launch) = launch.lock() else {
             return response(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -547,9 +558,27 @@ pub(super) async fn exchange(
                 json!({"error":"shim_unavailable"}),
             );
         };
-        session
+        (session, launch.gate.changed())
     };
-    let serve = transport.request(&session_ref, path, value.clone());
+    // A revocation answers a pending watch at once, as an unchanged-state reply whose
+    // tool gate record carries the denial, instead of after the long poll's timeout.
+    let revocation = revoked.notified();
+    tokio::pin!(revocation);
+    revocation.as_mut().enable();
+    let woken = path == WATCH && launch.lock().map_or(true, |state| !state.active);
+    let serve = async {
+        if path != WATCH {
+            return transport.request(&session_ref, path, value.clone()).await;
+        }
+        if woken {
+            return Ok(json!({"seq": value["after_seq"]}));
+        }
+        tokio::select! {
+            biased;
+            _ = revocation.as_mut() => Ok(json!({"seq": value["after_seq"]})),
+            result = transport.request(&session_ref, path, value.clone()) => result,
+        }
+    };
     #[cfg(test)]
     let result = if path == BATCH {
         crate::step_cost::record_batch(value.to_string().len(), serve, |reply| {
@@ -568,6 +597,12 @@ pub(super) async fn exchange(
         Ok(value) => value,
         Err(reason) => json!({"accepted":false,"reason":reason}),
     };
+    // Every successful open and watch reply carries the full tool gate record, built
+    // after the reply's state was read, so the plugin always holds the newest facts.
+    if matches!(path, OPEN | WATCH) && reply.get("accepted") != Some(&json!(false)) {
+        let native = value["session_id"].as_str().expect("validated session");
+        reply["tool_gate"] = tool_gate::record(launch, native, || transport.lifetime(&session_ref));
+    }
     // The private host's catalog is sealed by the admitted plan. Project MCP
     // servers cannot add tools here, so control pushes describe the whole surface.
     if let Some(system_digest) = reply

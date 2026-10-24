@@ -56,17 +56,27 @@ impl WindowIngest for std::sync::Weak<Runner> {
             .ok_or("shim_unavailable")?
             .store
             .changes(session);
+        let lifetime = self.lifetime(session).ok();
+        let mut force = false;
         loop {
             let update = self
                 .upgrade()
                 .ok_or("shim_unavailable")?
-                .window_update(session, after_seq)
+                .window_update(session, after_seq, force)
                 .await?;
             if let Some(update) = update {
                 return Ok(update);
             }
             changes.changed().await.map_err(|_| "runner_gone")?;
+            force = self.lifetime(session).ok() != lifetime;
         }
+    }
+
+    fn lifetime(
+        &self,
+        session: &str,
+    ) -> Result<Option<crate::bridge::shim_v4::Lifetime>, &'static str> {
+        WindowIngest::lifetime(&*self.upgrade().ok_or("shim_unavailable")?, session)
     }
 
     async fn ride(&self, session: &str, request: RewriteRide) -> Result<Value, &'static str> {
@@ -87,10 +97,13 @@ impl WindowIngest for std::sync::Weak<Runner> {
 impl Runner {
     /// Read the current watch answer separately from waiting for a change: no strong
     /// Runner reference may be retained across the idle wait by the bridge adapter.
+    /// `force` answers even when no new state was committed: the session's lifetime
+    /// changed, and the reply's tool gate record must reach the plugin now.
     async fn window_update(
         &self,
         session: &str,
         after_seq: u64,
+        force: bool,
     ) -> Result<Option<WatchState>, &'static str> {
         let lineage_changed = self
             .store
@@ -104,7 +117,7 @@ impl Runner {
             self.prepare_window(session).await?;
         }
         let (seq, state) = self.window_state(session, Some(Some(after_seq)))?;
-        Ok((seq > after_seq).then_some(WatchState {
+        Ok((force || seq > after_seq).then_some(WatchState {
             seq,
             render_tags: state.render_tags,
             fields: state.fields,
@@ -516,11 +529,33 @@ impl WindowIngest for Runner {
 
     async fn watch(&self, session: &str, after_seq: u64) -> Result<WatchState, &'static str> {
         let mut changes = self.store.changes(session);
+        let lifetime = WindowIngest::lifetime(self, session).ok();
+        let mut force = false;
         loop {
-            if let Some(update) = self.window_update(session, after_seq).await? {
+            if let Some(update) = self.window_update(session, after_seq, force).await? {
                 return Ok(update);
             }
             changes.changed().await.map_err(|_| "runner_gone")?;
+            // An end or retirement commits without a new window state; answer anyway
+            // so the plugin's tool gate learns of it before the long poll times out.
+            force = WindowIngest::lifetime(self, session).ok() != lifetime;
         }
+    }
+
+    fn lifetime(
+        &self,
+        session: &str,
+    ) -> Result<Option<crate::bridge::shim_v4::Lifetime>, &'static str> {
+        let facts = self
+            .store
+            .snapshot(session, |tx| tx.lifetime())
+            .map_err(|_| UNREADABLE)?;
+        Ok(facts.map(
+            |(retired, ended, native)| crate::bridge::shim_v4::Lifetime {
+                retired,
+                ended,
+                native,
+            },
+        ))
     }
 }

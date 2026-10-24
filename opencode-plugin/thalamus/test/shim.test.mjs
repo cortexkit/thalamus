@@ -59,8 +59,11 @@ async function shimModule(t, { maxBody = 1_048_576, other } = {}) {
       const state = stateOf(body.session_id);
       if (request.url.endsWith("/open")) {
         const view = views.get(body.session_id) ?? { version: 0, edits: [] };
+        // A live tool gate record, as the module's open reply carries for an admitted session.
+        const tool_gate = { schema: 1, launch_epoch: "6f1c2c1e-3a4b-4c5d-8e9f-0a1b2c3d4e5f", revision: 1,
+          session_id: body.session_id, active: true, recorded: true, serving: "live" };
         return json(response, { ...reply, ...windowInitial(), render_tags: false,
-          view: { view_version: view.version, edits: view.edits }, limits: limits.get(body.session_id) });
+          view: { view_version: view.version, edits: view.edits }, limits: limits.get(body.session_id), tool_gate });
       }
       assert.ok(request.url.endsWith("/batch"));
       const assigned = body.messages.map((message) => {
@@ -109,7 +112,9 @@ async function shimModule(t, { maxBody = 1_048_576, other } = {}) {
       while (!watchers.length) await new Promise((resolve) => watchWaiters.push(resolve));
       const watcher = watchers.shift();
       limits.set(SESSION, value);
-      json(watcher.response, { protocol_version: 4, request_id: watcher.request.request_id, seq: ++watchSeq, limits: value });
+      json(watcher.response, { protocol_version: 4, request_id: watcher.request.request_id, seq: ++watchSeq, limits: value,
+        tool_gate: { schema: 1, launch_epoch: "6f1c2c1e-3a4b-4c5d-8e9f-0a1b2c3d4e5f", revision: 1,
+          session_id: SESSION, active: true, recorded: true, serving: "live" } });
       while (!watchers.length) await new Promise((resolve) => watchWaiters.push(resolve));
     },
     handshakes: () => requests.filter((r) => r.path === HANDSHAKE),
@@ -868,8 +873,9 @@ test("runner output cap is the smaller of the session's cap and OpenCode's own l
 });
 
 test("runner final step refuses its tool calls with the never-executed result", async (t) => {
-  // The same server answers the v2 admission (runner-managed), the tool gate, and the
-  // shim routes.
+  // The same server answers the v2 admission (runner-managed) and the shim routes. A
+  // runner-managed session's tool calls are decided by the plugin's local gate from
+  // the record on the window's replies; none goes to the module's preflight.
   const module = await shimModule(t, {
     other: (request, response, body) => json(response, request.url === "/bridge/v2/observe"
       ? { protocol_version: 2, request_id: body.request_id, accepted: true }
@@ -881,18 +887,18 @@ test("runner final step refuses its tool calls with the never-executed result", 
   const gates = () => module.requests.filter((r) => r.path === "/bridge/v2/hook").length;
   await b.hooks["experimental.chat.messages.transform"]({}, { messages: history(["m1"]) });
   await call();
-  assert.equal(gates(), 1, "a step without limits did not reach the module's tool gate");
+  assert.equal(gates(), 0, "a runner-managed tool call asked the module's preflight");
   await module.pushLimits({ final_step: true });
   await b.hooks["experimental.chat.messages.transform"]({}, { messages: history(["m1", "m2"]) });
   // OpenCode calls tool.execute.before inside the tool's execute, before it runs: the
   // refusal there is the call's never-executed result, and no gate request is made.
   await assert.rejects(call(), { message: `${NOT_EXECUTED}: max_steps`, code: NOT_EXECUTED });
-  assert.equal(gates(), 1, "a blocked call still asked the module's tool gate");
+  assert.equal(gates(), 0, "a blocked call asked the module's preflight");
   // A later step without the flag lets tools run again.
   await module.pushLimits({});
   await b.hooks["experimental.chat.messages.transform"]({}, { messages: history(["m1", "m2", "m3"]) });
   await call();
-  assert.equal(gates(), 2);
+  assert.equal(gates(), 0);
   await b.idle();
 });
 

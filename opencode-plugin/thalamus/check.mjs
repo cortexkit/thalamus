@@ -12,6 +12,7 @@ const files = [
   "shim/tags.mjs", "test/tags.test.mjs", "shim/host-config.mjs", "shim/queue.mjs", "test/queue.test.mjs",
   "shim/rides.mjs", "test/rides.test.mjs",
   "shim/events.mjs", "test/events.test.mjs",
+  "shim/tool-gate.mjs", "test/tool-gate.test.mjs",
 ];
 console.log(`Node ${process.version}`);
 for (const file of files) {

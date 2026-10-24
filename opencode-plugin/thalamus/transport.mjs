@@ -122,7 +122,9 @@ export async function within(promise, deadline, now = () => performance.now()) {
 // `envelope: false` is for the user-mode admission reply, which the module
 // sends as a bare JSON object without protocol_version or request_id.
 // `maxBytes` bounds both the request and the reply; it defaults to MAX_BYTES.
-export async function exchange(settings, path, request, deadline, now = () => performance.now(), { envelope = true, maxBytes = MAX_BYTES } = {}) {
+// `bridgeErrors` keeps the HTTP status and the bridge's error code on an
+// `http_status` failure (see `bridgeErrorCode`); the failure's code is unchanged.
+export async function exchange(settings, path, request, deadline, now = () => performance.now(), { envelope = true, maxBytes = MAX_BYTES, bridgeErrors = false } = {}) {
   const body = encode(request, maxBytes);
   const controller = new AbortController();
   const remaining = deadline === null ? null : deadline - now();
@@ -142,8 +144,14 @@ export async function exchange(settings, path, request, deadline, now = () => pe
         body,
       });
       if (response.status !== 200) {
-        await response.body?.cancel();
-        throw failure("http_status");
+        const refused = failure("http_status");
+        if (bridgeErrors) {
+          refused.status = response.status;
+          refused.bridgeError = await bridgeErrorCode(response);
+        } else {
+          await response.body?.cancel();
+        }
+        throw refused;
       }
       const reader = response.body?.getReader();
       if (!reader) throw failure("invalid_reply");
@@ -178,10 +186,45 @@ export async function exchange(settings, path, request, deadline, now = () => pe
     if (error?.code === "deadline" || (deadline !== null && now() >= deadline) || controller.signal.aborted) {
       throw failure("deadline");
     }
-    throw failure(error?.code === "http_status" || error?.code === "invalid_reply" ? error.code : "unreachable");
+    // The `http_status` failure itself, so a captured status and bridge code survive.
+    if (error?.code === "http_status") throw error;
+    throw failure(error?.code === "invalid_reply" ? error.code : "unreachable");
   } finally {
     clearTimeout(timer);
     controller.abort();
   }
 }
 import { isAbsolute } from "node:path";
+
+// A refused request's body names the bridge's reason as `{"error": code}`. Reading it
+// is bounded: at most ERROR_BODY_BYTES, within ERROR_BODY_MS of the status arriving
+// (and within the request's own deadline, which still applies around this read). A
+// body that is too large, too slow or not that shape yields no code.
+export const ERROR_BODY_BYTES = 4096;
+export const ERROR_BODY_MS = 1_000;
+async function bridgeErrorCode(response) {
+  const reader = response.body?.getReader();
+  if (!reader) return undefined;
+  let timer;
+  try {
+    return await Promise.race([
+      (async () => {
+        const chunks = [];
+        let size = 0;
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          size += value.byteLength;
+          if (size > ERROR_BODY_BYTES) return undefined;
+          chunks.push(value);
+        }
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+        return typeof body?.error === "string" ? body.error : undefined;
+      })().catch(() => undefined),
+      new Promise((resolve) => { timer = setTimeout(() => resolve(undefined), ERROR_BODY_MS); }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+    reader.cancel().catch(() => {});
+  }
+}

@@ -5,6 +5,7 @@ import { createCost } from "./shim/cost.mjs";
 import { connect, postEvents } from "./shim/transport.mjs";
 import { numberParts, cleanModelText, exposeModelText } from "./shim/tags.mjs";
 import { hostCompactionRefusal } from "./shim/host-config.mjs";
+import { LOCALLY_REFUSED, toolCallRefusal } from "./shim/tool-gate.mjs";
 import {
   CAPABILITIES, DEADLINE_MS, PLUGIN_VERSION, PROTOCOL_VERSION,
   encode, exchange, failure, settingsFromEnv, within,
@@ -17,6 +18,24 @@ function identity(value) {
   if (typeof value !== "string" || !value.trim() || value.length > 512) {
     throw failure("invalid_identity");
   }
+  return value;
+}
+
+// Strings Rust's `str::trim` empties: the Unicode White_Space characters. JavaScript's
+// `trim` also removes U+FEFF but keeps U+0085, so neither rule alone matches the module.
+const RUST_BLANK = /^[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]*$/;
+// A JSON string escape of an unpaired UTF-16 surrogate. JSON.stringify escapes only
+// unpaired ones, and the module's JSON parser refuses them, so such a request never
+// reached a decision. The lookbehind skips an escaped backslash followed by "u".
+const LONE_SURROGATE = /(?<!\\)(?:\\\\)*\\ud[89a-f][0-9a-f]{2}/;
+// The fixed-length request id of the locally built envelope; only its size matters.
+const LOCAL_REQUEST_ID = "00000000-0000-4000-8000-000000000000";
+
+// An id the module's preflight accepted: this plugin's own rule and the module's
+// (at most 512 UTF-8 bytes, not blank after Rust's trim) together.
+function wireIdentity(value) {
+  identity(value);
+  if (RUST_BLANK.test(value) || Buffer.byteLength(value, "utf8") > 512) throw failure("invalid_identity");
   return value;
 }
 
@@ -45,6 +64,10 @@ export function createBridge({ env = process.env, now = () => performance.now(),
   let overflow = 0;
   let failed = 0;
   let nativeReady = false;
+  // Set once the module admits a session as runner-managed. A private host serves one
+  // session, so from then on every real tool call is decided by the local tool gate,
+  // including one for a session the module never admitted.
+  let runnerLaunch = false;
   let hostRefusal = null;
   let hostRefusalReported = false;
   const cost = createCost();
@@ -82,6 +105,7 @@ export function createBridge({ env = process.env, now = () => performance.now(),
           throw failure(reply.decision === "deny" ? "denied" : "invalid_reply");
         }
         state.runnerManaged = reply.runner_managed === true;
+        if (state.runnerManaged) runnerLaunch = true;
         state.admitted = true;
       })().finally(() => { state.pending = null; });
     }
@@ -155,11 +179,50 @@ export function createBridge({ env = process.env, now = () => performance.now(),
     }
   }
 
+  // Whether real tool calls of this session are decided by the local tool gate. The
+  // path follows the module's admission reply, never whether a gate record happens to
+  // be present: a runner-managed session without a usable record is refused, never
+  // sent to the module's preflight.
+  function runnerSession(sessionID) {
+    return runnerLaunch || sessions.get(sessionID)?.runnerManaged === true;
+  }
+
+  // The local tool gate: the checks the module's preflight made, decided from the
+  // newest record the module pushed. It sends nothing and awaits nothing. Returns the
+  // refusal to throw, or null when the call may go on to its tool.
+  function localToolRefusal(input, output) {
+    try {
+      if (!settings) throw failure("invalid_launch_settings");
+      const sessionID = wireIdentity(input?.sessionID);
+      const args = output?.args;
+      if (!args || typeof args !== "object" || Array.isArray(args)) throw failure("invalid_payload");
+      // The envelope the preflight sent, encoded under the same 1 MiB bound but never
+      // sent. Its wire form must be one the module could parse: no unpaired surrogate,
+      // and arguments that still serialize to an object (a toJSON may change them).
+      const text = encode({ protocol_version: PROTOCOL_VERSION, request_id: LOCAL_REQUEST_ID, session_id: sessionID,
+        hook: "tool.execute.before", payload: { tool: wireIdentity(input?.tool), call_id: wireIdentity(input?.callID), args } });
+      if (LONE_SURROGATE.test(text)) throw failure("invalid_payload");
+      const wire = JSON.parse(text).payload.args;
+      if (!wire || typeof wire !== "object" || Array.isArray(wire)) throw failure("invalid_payload");
+      if (sessions.get(sessionID)?.admitted !== true || !shim.toolGate(sessionID)) throw failure("denied");
+      return null;
+    } catch {
+      return toolCallRefusal(LOCALLY_REFUSED);
+    }
+  }
+
   async function gate(hook, marker, prepare, transform) {
     const deadline = now() + DEADLINE_MS;
     try {
-      const { sessionID, payload } = prepare();
+      const { sessionID, payload, local } = prepare();
       const state = await admit(sessionID, deadline);
+      // A tool call that raced this session's admission and found it runner-managed
+      // is decided locally like any other; it never reaches the module's preflight.
+      if (hook === "tool.execute.before" && state.runnerManaged) {
+        const refusal = localToolRefusal(...local);
+        if (refusal) throw refusal;
+        return;
+      }
       const shimStep = hook === "experimental.chat.messages.transform" && state.runnerManaged;
       if (!shimStep) {
         const reply = await exchange(settings, "/bridge/v2/hook", {
@@ -247,6 +310,12 @@ export function createBridge({ env = process.env, now = () => performance.now(),
       // call the model already made can still be kept from executing.
       const refusal = shim.toolRefusal(input?.sessionID);
       if (refusal) { shim.toolDenied(input); throw refusal; }
+      if (runnerSession(input?.sessionID)) {
+        const denied = localToolRefusal(input, output);
+        if (denied) { shim.toolDenied(input); throw denied; }
+        return;
+      }
+      // Sessions the module did not admit as runner-managed keep its preflight.
       return gate("tool.execute.before", "THALAMUS_TOOL_REFUSED", () => {
         if (!output?.args || typeof output.args !== "object" || Array.isArray(output.args)) {
           throw failure("invalid_payload");
@@ -254,6 +323,7 @@ export function createBridge({ env = process.env, now = () => performance.now(),
         return {
           sessionID: identity(input?.sessionID),
           payload: { tool: identity(input?.tool), call_id: identity(input?.callID), args: output.args },
+          local: [input, output],
         };
       }).catch((error) => { shim.toolDenied(input); throw error; });
     },
@@ -267,7 +337,22 @@ export function createBridge({ env = process.env, now = () => performance.now(),
     cost,
     async initializeNativeTools() {
       try {
-        const lane = await nativeTools({ settings, env, now, admit: (sessionID) => admit(sessionID, now() + DEADLINE_MS) });
+        const lane = await nativeTools({ settings, env, now,
+          authorize: async (sessionID, callID) => {
+            // A runner-managed session's call already passed the local gate in the
+            // before hook. Check it again here, without a request: a session deleted
+            // in between must be refused, never admitted again.
+            if (runnerSession(sessionID)) {
+              if (sessions.get(sessionID)?.admitted !== true || !shim.toolGate(sessionID)) {
+                shim.toolDenied({ sessionID, callID });
+                throw toolCallRefusal(LOCALLY_REFUSED);
+              }
+              return true;
+            }
+            await admit(sessionID, now() + DEADLINE_MS);
+            return false;
+          },
+          refused: (sessionID, callID) => shim.toolDenied({ sessionID, callID }) });
         if (lane) {
           Object.assign(hooks, lane);
           nativeReady = true;

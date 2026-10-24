@@ -61,6 +61,9 @@ struct LaunchState {
     /// The host's private session folder and the plan's root that stands for it in the
     /// host system text the shim freezes, so no model sees the folder.
     session_paths: Option<thalamus_harness_opencode::runner::host_text::SessionPaths>,
+    /// The facts the plugin's local tool gate is pushed on the window's open and watch
+    /// replies (see `tool_gate`).
+    gate: tool_gate::GateState,
 }
 #[derive(Clone)]
 pub struct Launch {
@@ -179,6 +182,7 @@ impl Launch {
             state.active = false;
             state.recorded = false;
             state.sink = None;
+            state.gate.rebound();
         }
     }
 }
@@ -409,6 +413,7 @@ impl Bridge {
             active: true,
             native_tools,
             ui_workers: self.state.ui_workers.clone(),
+            gate: tool_gate::GateState::new(),
             ..LaunchState::default()
         }));
         self.state
@@ -595,7 +600,7 @@ async fn dispatch(
             .map(BodyExt::boxed);
     }
     if path.starts_with("/bridge/v2/native-tools/") {
-        return native_exchange(&launch, &path, value)
+        return native_exchange(&state.shim_v4, &launch, &path, value)
             .await
             .map(BodyExt::boxed);
     }
@@ -604,12 +609,69 @@ async fn dispatch(
 
 pub mod shim;
 pub mod shim_v4;
+pub mod tool_gate;
 mod upload;
 
 #[path = "bridge/ui.rs"]
 mod ui;
 
+/// What a native tool request may use once the launch has authorized it: the frozen
+/// lane, the attached runner sink, and the runner session this launch serves.
+struct NativeAdmission {
+    lane: Arc<crate::native_tools::Lane>,
+    sink: Option<(Runner, SessionHandle)>,
+    runner_session: Option<String>,
+}
+
+/// The launch's authorization for a native tool request, decided under one short hold
+/// of the launch mutex. Execution calls it twice, before and after reading the runner's
+/// lifetime facts, so each rule here is one predicate that covers both checks.
+fn native_admission(
+    launch: &Mutex<LaunchState>,
+    path: &str,
+    value: &Value,
+) -> Result<NativeAdmission, Box<Response<Full<Bytes>>>> {
+    let Ok(launch) = launch.lock() else {
+        return Err(Box::new(response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error":"unavailable"}),
+        )));
+    };
+    if !launch.active {
+        return Err(Box::new(response(
+            StatusCode::UNAUTHORIZED,
+            json!({"error":"unauthorized"}),
+        )));
+    }
+    if path != "/bridge/v2/native-tools/catalog"
+        && (!launch.recorded || launch.session.as_deref() != value["session_id"].as_str())
+    {
+        return Err(Box::new(response(
+            StatusCode::UNAUTHORIZED,
+            json!({"error":"not_admitted"}),
+        )));
+    }
+    let Some(lane) = launch.native_tools.clone() else {
+        if launch.scope_missing && path == "/bridge/v2/native-tools/execute" {
+            return Err(Box::new(response(
+                StatusCode::OK,
+                json!({"protocol_version":2,"request_id":value["request_id"],"result":{"outcome":"session_scope_missing"}}),
+            )));
+        }
+        return Err(Box::new(response(
+            StatusCode::NOT_FOUND,
+            json!({"error":"lane_disabled"}),
+        )));
+    };
+    Ok(NativeAdmission {
+        lane,
+        sink: launch.sink.clone(),
+        runner_session: launch.runner_session_ref.clone(),
+    })
+}
+
 async fn native_exchange(
+    transport: &shim_v4::Transport,
     launch: &Mutex<LaunchState>,
     path: &str,
     value: Value,
@@ -617,32 +679,11 @@ async fn native_exchange(
     if value["protocol_version"] != 2 || !uuid(&value["request_id"]) {
         return response(StatusCode::BAD_REQUEST, json!({"error":"invalid_request"}));
     }
-    let (lane, sink) = {
-        let Ok(launch) = launch.lock() else {
-            return response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                json!({"error":"unavailable"}),
-            );
-        };
-        if !launch.active {
-            return response(StatusCode::UNAUTHORIZED, json!({"error":"unauthorized"}));
-        }
-        if path != "/bridge/v2/native-tools/catalog"
-            && (!launch.recorded || launch.session.as_deref() != value["session_id"].as_str())
-        {
-            return response(StatusCode::UNAUTHORIZED, json!({"error":"not_admitted"}));
-        }
-        let Some(lane) = launch.native_tools.clone() else {
-            if launch.scope_missing && path == "/bridge/v2/native-tools/execute" {
-                return response(
-                    StatusCode::OK,
-                    json!({"protocol_version":2,"request_id":value["request_id"],"result":{"outcome":"session_scope_missing"}}),
-                );
-            }
-            return response(StatusCode::NOT_FOUND, json!({"error":"lane_disabled"}));
-        };
-        (lane, launch.sink.clone())
+    let admitted = match native_admission(launch, path, &value) {
+        Ok(admitted) => admitted,
+        Err(refused) => return *refused,
     };
+    let lane = admitted.lane.clone();
     let mut reply = json!({"protocol_version":2,"request_id":value["request_id"]});
     match path {
         "/bridge/v2/native-tools/catalog" => reply["catalog"] = lane.catalog(),
@@ -656,13 +697,50 @@ async fn native_exchange(
                 && valid_id(&value["tool"])
                 && value["args"].is_object() =>
         {
-            let Some((runner, session)) = sink else {
+            if admitted.sink.is_none() {
+                return response(
+                    StatusCode::CONFLICT,
+                    json!({"error":"session_not_attached"}),
+                );
+            }
+            let admitted = match admitted.runner_session.as_deref() {
+                // A launch without a runner session has no runner lifetime to check.
+                None => admitted,
+                Some(session_ref) => {
+                    // The plugin decided this call from a pushed record that may be
+                    // stale, so the runner's committed lifetime is read here: an ended
+                    // or retired session never reaches its provider. The read holds
+                    // only the store's connection, never the launch mutex, and both are
+                    // released before the tool runs. A lifetime the runner cannot read
+                    // refuses the call.
+                    let native = value["session_id"].as_str().expect("admitted session");
+                    let lifetime = transport.lifetime(session_ref);
+                    let serving = lifetime
+                        .as_ref()
+                        .map(|lifetime| tool_gate::Serving::of(lifetime.as_ref(), native))
+                        .unwrap_or(tool_gate::Serving::Unbound);
+                    if serving != tool_gate::Serving::Live {
+                        return response(
+                            StatusCode::UNAUTHORIZED,
+                            json!({"error":"session_not_served"}),
+                        );
+                    }
+                    // Take the lane and sink the launch holds now, after the lifetime
+                    // read, so a revocation or rebind that landed during it is honoured.
+                    match native_admission(launch, path, &value) {
+                        Ok(current) => current,
+                        Err(refused) => return *refused,
+                    }
+                }
+            };
+            let Some((runner, session)) = admitted.sink else {
                 return response(
                     StatusCode::CONFLICT,
                     json!({"error":"session_not_attached"}),
                 );
             };
-            let outcome = lane
+            let outcome = admitted
+                .lane
                 .execute(
                     runner,
                     session,
@@ -721,6 +799,7 @@ fn handle(
                     reply["runner_managed"] = json!(true);
                 }
                 launch.recorded = true;
+                launch.gate.rebound();
                 reply["decision"] = json!("allow");
             }
         }

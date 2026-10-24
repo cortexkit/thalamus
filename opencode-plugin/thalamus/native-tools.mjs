@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { exchange, failure, PROTOCOL_VERSION } from "./transport.mjs";
+import { toolCallRefusal } from "./shim/tool-gate.mjs";
 
 const DISCOVERY_MS = 30_000;
 
@@ -36,7 +37,13 @@ function identifier(value) {
   return value;
 }
 
-export async function nativeTools({ settings, env, admit, now = () => performance.now() }) {
+// `authorize(sessionID, callID)` admits the call before it reaches the module. It
+// resolves true when the session is runner-managed and the plugin's own tool gate
+// allowed the call without a request, and false when it awaited ordinary admission.
+// `refused(sessionID, callID)` records a call the module refused for authorization.
+// The OpenCode 2 lane passes only `admit`, which keeps its ordinary admission.
+export async function nativeTools({ settings, env, admit, refused = () => {}, now = () => performance.now(),
+  authorize = async (sessionID) => { await admit(sessionID); return false; } }) {
   if (env.THALAMUS_NATIVE_TOOLS !== "true") return null;
   if (!settings) throw failure("invalid_launch_settings");
   const envelope = () => ({ protocol_version: PROTOCOL_VERSION, request_id: randomUUID() });
@@ -65,7 +72,7 @@ export async function nativeTools({ settings, env, admit, now = () => performanc
       async execute(args, context) {
         const sessionID = identifier(context?.sessionID);
         const callID = identifier(context?.callID);
-        await admit(sessionID);
+        const local = await authorize(sessionID, callID);
         const budget = deadlineMs(tool, args, catalog.fallback_ms);
         const cancel = () => {
           void exchange(settings, "/bridge/v2/native-tools/cancel", {
@@ -88,7 +95,8 @@ export async function nativeTools({ settings, env, admit, now = () => performanc
           const response = await exchange(settings, "/bridge/v2/native-tools/execute", request,
             // The module enforces the first-reply budget. After a held reply it
             // owns a deadline-free wait, which a bridge timer must not cut short.
-            catalog.held_calls === true ? null : now() + budget + catalog.relay_margin_ms, now, { maxBytes: NATIVE_REPLY_MAX_BYTES });
+            catalog.held_calls === true ? null : now() + budget + catalog.relay_margin_ms, now,
+            { maxBytes: NATIVE_REPLY_MAX_BYTES, bridgeErrors: local });
           const outcome = response.result;
            if (outcome?.outcome === "provider_unavailable") return `provider_unavailable: ${moduleID}`;
           if (outcome?.outcome !== "completed") {
@@ -97,6 +105,14 @@ export async function nativeTools({ settings, env, admit, now = () => performanc
           }
           return renderResult(outcome.result);
         } catch (error) {
+          // The module refused to run the call because the session may not run tools:
+          // nothing ran, so there is nothing to cancel, and the model reads the same
+          // refusal the plugin's own gate gives.
+          const refusal = local ? toolCallRefusal(error) : null;
+          if (refusal) {
+            refused(sessionID, callID);
+            throw refusal;
+          }
           cancel();
           throw error;
         } finally {

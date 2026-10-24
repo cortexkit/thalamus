@@ -38,6 +38,8 @@ mod step_cost_wiring;
 mod subscribe;
 #[path = "tests_subscribe_live.rs"]
 mod subscribe_live;
+#[path = "tests_tool_gate.rs"]
+mod tool_gate;
 #[path = "tests_tool_result.rs"]
 mod tool_result_sends;
 #[path = "tests_030.rs"]

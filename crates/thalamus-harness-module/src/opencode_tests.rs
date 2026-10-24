@@ -3,6 +3,8 @@ use super::*;
 mod core_open;
 #[path = "lane_tests.rs"]
 mod lanes;
+#[path = "native_gate_tests.rs"]
+mod native_gate;
 use crate::tests::open;
 use crate::tests::scratch;
 use std::{
