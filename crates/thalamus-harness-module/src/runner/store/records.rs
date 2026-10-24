@@ -285,13 +285,20 @@ impl Tx<'_> {
     }
 
     pub(crate) fn note_pending_native(&self, mid: &str, message: &Value) -> rusqlite::Result<()> {
-        if message["parts"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|part| part["type"] == "tool" && part["state"]["status"] == "pending")
+        if (message["info"]["role"] == "assistant"
+            && !message["info"]["time"]["completed"].is_number()
+            && !message["info"]["error"].is_object())
+            || message["parts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|part| part["type"] == "tool" && part["state"]["status"] == "pending")
         {
-            self.tx.execute("INSERT OR IGNORE INTO harness_runner_native_pending(session_ref,mid) VALUES (?1,?2)",params![self.session_ref,mid])?;
+            self.defer_native_input(
+                mid,
+                message,
+                message["info"]["time"]["completed"].is_number(),
+            )?;
         } else {
             self.forget_pending_native(mid)?;
         }
@@ -303,7 +310,74 @@ impl Tx<'_> {
             "DELETE FROM harness_runner_native_pending WHERE session_ref=?1 AND mid=?2",
             params![self.session_ref, mid],
         )?;
+        let (_, mut state) = self.transport()?;
+        if state["native_pending"]
+            .as_object_mut()
+            .and_then(|map| map.remove(mid))
+            .is_some()
+        {
+            if state["native_pending"]
+                .as_object()
+                .is_some_and(|map| map.is_empty())
+            {
+                state.as_object_mut().unwrap().remove("native_pending");
+            }
+            self.put_transport(&state)?;
+        }
         Ok(())
+    }
+
+    /// Keep a native write's identity and existing creation time without giving it
+    /// a transcript ordinal. Receipts and owners do not prove a finished prefix.
+    pub(crate) fn defer_native_input(
+        &self,
+        mid: &str,
+        message: &Value,
+        settled: bool,
+    ) -> rusqlite::Result<()> {
+        self.tx.execute(
+            "INSERT OR IGNORE INTO harness_runner_native_pending(session_ref,mid) VALUES (?1,?2)",
+            params![self.session_ref, mid],
+        )?;
+        let (_, mut state) = self.transport()?;
+        if !state["native_pending"].is_object() {
+            state["native_pending"] = serde_json::json!({});
+        }
+        let previous = &state["native_pending"][mid];
+        let pending = serde_json::json!({"created":message["info"]["time"]["created"].as_u64().or_else(||previous["created"].as_u64()).unwrap_or(0),"role":message["info"]["role"],"settled":settled || previous["settled"]==true});
+        if previous == &pending {
+            return Ok(());
+        }
+        state["native_pending"][mid] = pending;
+        self.put_transport(&state)?;
+        Ok(())
+    }
+
+    pub(crate) fn unfinished_native_before(&self, message: &Value) -> rusqlite::Result<bool> {
+        if message["info"]["thalamus_delivery"]["mode"] == "tool_result" {
+            return Ok(false);
+        }
+        let Some(mid) = message["info"]["id"].as_str() else {
+            return Err(rusqlite::Error::InvalidQuery);
+        };
+        let created = message["info"]["time"]["created"].as_u64().unwrap_or(0);
+        let (_, state) = self.transport()?;
+        for (other, fence) in state["native_pending"].as_object().into_iter().flatten() {
+            if self.message_assignment(other)?.is_some() {
+                continue;
+            }
+            if other == mid {
+                if fence["settled"] != true
+                    && !message["info"]["time"]["completed"].is_number()
+                    && !message["info"]["error"].is_object()
+                {
+                    return Ok(true);
+                }
+            } else if (fence["created"].as_u64().unwrap_or(0), other.as_str()) < (created, mid) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     pub(crate) fn upsert_call(

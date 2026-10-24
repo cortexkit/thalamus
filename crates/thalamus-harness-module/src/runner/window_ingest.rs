@@ -1,0 +1,631 @@
+//! Ordered native-window ingestion, shared by the bridge and pending-prefix drain.
+use super::window::UNREADABLE;
+use super::{store, Runner};
+use crate::bridge::shim_v4::{Assigned, Batch, BatchAck, ProofAck};
+use serde_json::{json, Value};
+
+impl Runner {
+    pub(super) async fn batch_locked(
+        &self,
+        session_ref: &str,
+        mut batch: Batch,
+        observe: bool,
+    ) -> Result<BatchAck, &'static str> {
+        let session = self
+            .session(session_ref)
+            .map_err(|_| UNREADABLE)?
+            .ok_or("session_missing")?;
+        if session.lineage != batch.lineage {
+            return Err("reopen");
+        }
+        if session.expired_at.is_some() {
+            return Err("session_expired");
+        }
+        if batch.resync.is_some() {
+            let ack = self.resync_window(session_ref, session, &batch).await?;
+            #[cfg(feature = "runner-crash-hooks")]
+            if !ack.staged {
+                self.capture_window_steps(session_ref, &batch.steps);
+            }
+            return Ok(ack);
+        }
+        // Live payloads use the same bounded chunk transport, but never acquire
+        // a transcript ordinal. Only a later finished message can enter history.
+        let (live, finished): (Vec<_>, Vec<_>) = std::mem::take(&mut batch.messages)
+            .into_iter()
+            .partition(|message| message.live);
+        batch.messages = finished;
+        for message in live {
+            if self
+                .store
+                .snapshot(session_ref, |tx| tx.source_retired(&message.mid))
+                .map_err(|_| UNREADABLE)?
+            {
+                continue;
+            }
+            if message.message["info"]["id"] != message.mid
+                || message.message["info"]["role"] != "assistant"
+            {
+                return Err("invalid_message");
+            }
+            batch.steps.push(crate::bridge::shim_v4::Step {
+                live: Some(message.message),
+                ..Default::default()
+            });
+        }
+        for message in &mut batch.messages {
+            if !message.point_read
+                || self
+                    .store
+                    .snapshot(session_ref, |tx| tx.message_assignment(&message.mid))
+                    .map_err(|_| UNREADABLE)?
+                    .is_some()
+            {
+                continue;
+            }
+            let host = session.host.as_ref().ok_or("host_missing")?;
+            let raw = self
+                .host
+                .message(&session.key, &host.id, &message.mid)
+                .await
+                .map_err(|_| "final_message_unavailable")?
+                .ok_or("final_message_missing")?;
+            let value: Value = serde_json::from_str(raw.get()).map_err(|_| "invalid_message")?;
+            if (!value["info"]["time"]["completed"].is_number()
+                && !value["info"]["error"].is_object())
+                || value["parts"].as_array().into_iter().flatten().any(|part| {
+                    part["type"] == "tool"
+                        && !matches!(
+                            part["state"]["status"].as_str(),
+                            Some("completed" | "error")
+                        )
+                })
+            {
+                return Err("final_message_unfinished");
+            }
+            message.digest = store::transcript::digest(&value);
+            message.message = value;
+        }
+        // A restart can replay a persisted landing before the queued carrier batch
+        // reached the module. Recover that one named message, never the host list.
+        if let Some(mid) = batch
+            .steps
+            .iter()
+            .flat_map(|s| &s.landings)
+            .map(|l| &l.mid)
+            .find(|mid| {
+                !batch.messages.iter().any(|m| &m.mid == *mid)
+                    && self
+                        .store
+                        .snapshot(session_ref, |tx| tx.message_assignment(mid))
+                        .ok()
+                        .flatten()
+                        .is_none()
+            })
+            .cloned()
+        {
+            let host = session.host.as_ref().ok_or("host_missing")?;
+            let raw = self
+                .host
+                .message(&session.key, &host.id, &mid)
+                .await
+                .map_err(|_| "carrier_unavailable")?
+                .ok_or("carrier_missing")?;
+            let message: Value = serde_json::from_str(raw.get()).map_err(|_| "invalid_message")?;
+            batch.messages.push(crate::bridge::shim_v4::Message {
+                live: false,
+                point_read: false,
+                mid,
+                digest: store::transcript::digest(&message),
+                message,
+                tags: vec![],
+                tag_rendered: None,
+            });
+        }
+        let now = self.now();
+        let raw: Vec<_> = batch
+            .messages
+            .iter()
+            .map(|m| m.message.to_string())
+            .collect();
+        let tags: Vec<Vec<store::window::RenderedTag>> = batch
+            .messages
+            .iter()
+            .map(|m| {
+                m.tags
+                    .iter()
+                    .map(|t| store::window::RenderedTag {
+                        part_id: t.part_id.clone(),
+                        n: t.n,
+                    })
+                    .collect()
+            })
+            .collect();
+        if batch
+            .messages
+            .iter()
+            .any(|m| m.message["info"]["id"] != m.mid)
+        {
+            let run = self
+                .store
+                .write(session_ref, |tx| {
+                    let (_, mut state) = tx.transport()?;
+                    state["lineage"] = json!(session.lineage);
+                    state["ingest_error"] = json!("invalid_message");
+                    state["refusal"] = json!({"reason":"transcript_unreadable"});
+                    tx.put_transport(&state)?;
+                    Ok(tx
+                        .live_runs::<super::RunRecord>()?
+                        .into_iter()
+                        .rev()
+                        .find(|run| run.state == "active")
+                        .map(|run| run.run_id))
+                })
+                .map_err(|_| UNREADABLE)?;
+            if let (Some(run_id), Some(compaction)) = (run, self.compaction()) {
+                compaction.set_step_refusal(
+                    session_ref,
+                    Some(crate::compaction::service::StepRefusal {
+                        run_id,
+                        reason: "transcript_unreadable".into(),
+                    }),
+                );
+            }
+            return Err("invalid_message");
+        }
+        let mut sends: Vec<super::SendRecord> = self
+            .store
+            .read(session_ref, |tx| tx.live_sends())
+            .map_err(|_| UNREADABLE)?;
+        let mut known: std::collections::BTreeSet<_> = sends
+            .iter()
+            .filter_map(|send| super::tool_result::proof_id(send).map(str::to_owned))
+            .collect();
+        let proof_ids: std::collections::BTreeSet<_> = batch
+            .steps
+            .iter()
+            .flat_map(|step| {
+                step.steers
+                    .iter()
+                    .chain(step.landings.iter().map(|proof| &proof.id))
+            })
+            .cloned()
+            .collect();
+        let withdrawals: std::collections::BTreeSet<_> = batch
+            .steps
+            .iter()
+            .flat_map(|step| &step.withdrawn)
+            .cloned()
+            .collect();
+        for id in proof_ids.iter().chain(&withdrawals) {
+            if known.insert(id.clone()) {
+                if let Some(send) = self
+                    .store
+                    .read(session_ref, |tx| tx.send_by_proof(id))
+                    .map_err(|_| UNREADABLE)?
+                {
+                    sends.push(send);
+                }
+            }
+        }
+        let (mut messages, steer_receipts) = {
+            let ledger = self.ledger.lock().map_err(|_| UNREADABLE)?;
+            let mut messages = std::collections::BTreeMap::new();
+            let mut steers = std::collections::BTreeMap::new();
+            for send in &sends {
+                if let Some(receipt) = ledger
+                    .record(&thalamus_harness::contract::DeliveryId(
+                        send.delivery_id.clone(),
+                    ))
+                    .map_err(|_| UNREADABLE)?
+                {
+                    if let Some(ids) = receipt.host_metadata {
+                        steers.insert(send.send_id.clone(), ids.message_id.0.clone());
+                        messages.insert(ids.message_id.0, send.run_id.clone());
+                    }
+                }
+            }
+            (messages, steers)
+        };
+        let mut deliveries = self.entry_deliveries(&sends).map_err(|_| UNREADABLE)?;
+        let (mut current, fresh_users) = self
+            .store
+            .snapshot(session_ref, |tx| {
+                let state = tx.transport()?.1;
+                let current = match state.get("last_user_run") {
+                    Some(value) => value.as_str().map(str::to_owned),
+                    None => tx.newest_entry_run(&session.lineage)?.flatten(),
+                };
+                let mut fresh = std::collections::BTreeSet::new();
+                for message in &batch.messages {
+                    let user = message.message["info"]["role"] == "user";
+                    let parent = if user {
+                        Some(message.mid.as_str())
+                    } else {
+                        message.message["info"]["parentID"].as_str()
+                    };
+                    if let Some(mid) = parent {
+                        if let Some((owner, delivery)) = tx.mid_owner(mid)? {
+                            messages.insert(mid.into(), owner);
+                            if let Some(delivery) = delivery {
+                                deliveries.insert(mid.into(), delivery);
+                            }
+                        }
+                    }
+                    if user && tx.message_assignment(&message.mid)?.is_none() {
+                        fresh.insert(message.mid.clone());
+                    }
+                }
+                Ok((current, fresh))
+            })
+            .map_err(|_| UNREADABLE)?;
+        let owners: Vec<_> = batch
+            .messages
+            .iter()
+            .map(|m| {
+                let info = &m.message["info"];
+                if info["role"] == "user" {
+                    let owner = messages.get(&m.mid).cloned().or_else(|| {
+                        (thalamus_harness_opencode::runner::native_run_start(&m.mid) == Some(false))
+                            .then(|| current.clone())
+                            .flatten()
+                    });
+                    if fresh_users.contains(&m.mid) {
+                        current = owner.clone();
+                    }
+                    owner
+                } else if let Some(parent) = info["parentID"].as_str() {
+                    messages.get(parent).cloned()
+                } else {
+                    current.clone()
+                }
+            })
+            .collect();
+        let policy = self
+            .store
+            .snapshot(session_ref, |tx| {
+                let mut policy = std::collections::BTreeMap::new();
+                for owner in owners.iter().flatten() {
+                    if !policy.contains_key(owner) {
+                        if let Some(run) = tx.run_state::<super::RunRecord>(owner)? {
+                            policy.insert(owner.clone(), run.tag_rendered);
+                        }
+                    }
+                }
+                Ok(policy)
+            })
+            .map_err(|_| UNREADABLE)?;
+        let inputs: Vec<_> = raw
+            .iter()
+            .zip(&tags)
+            .zip(&batch.messages)
+            .zip(&owners)
+            .map(
+                |(((raw, tags), message), owner)| store::window::WindowInput {
+                    entry: store::transcript::NewEntry {
+                        raw,
+                        written_at: super::read::written_at(&message.message["info"]["time"], now),
+                        run_id: owner.as_deref(),
+                        delivered_as: deliveries.get(&message.mid).map(String::as_str),
+                        tag_rendered: message.tag_rendered.unwrap_or_else(|| {
+                            owner
+                                .as_ref()
+                                .and_then(|owner| policy.get(owner))
+                                .copied()
+                                .unwrap_or(session.render_tags)
+                        }),
+                    },
+                    tags,
+                },
+            )
+            .collect();
+        let mut landed = false;
+        let mut closed_result = false;
+        let (assigned, commit_seq) = self
+            .store
+            .write(session_ref, |tx| {
+                if let Some(base) = &batch.base {
+                    if !tx
+                        .message_assignment(&base.mid)?
+                        .is_some_and(|a| a.ordinal == base.ordinal)
+                    {
+                        return Err(rusqlite::Error::InvalidParameterName(
+                            "cursor_mismatch".into(),
+                        ));
+                    }
+                }
+                let mut seen = std::collections::BTreeSet::new();
+                let fresh: Vec<_> = batch
+                    .messages
+                    .iter()
+                    .map(|message| {
+                        tx.message_assignment(&message.mid)
+                            .map(|a| a.is_none() && seen.insert(message.mid.clone()))
+                    })
+                    .collect::<rusqlite::Result<_>>()?;
+                for ((message, owner), fresh) in batch.messages.iter().zip(&owners).zip(&fresh) {
+                    if *fresh && message.message["info"]["role"] == "user" {
+                        if let Some(owner) = owner {
+                            tx.bind_mid_owner(
+                                &message.mid,
+                                owner,
+                                deliveries.get(&message.mid).map(String::as_str),
+                            )?;
+                        }
+                    }
+                }
+                // A live predecessor is a fence even when the same batch also
+                // carries a later finished user message.
+                for live in batch.steps.iter().filter_map(|step| step.live.as_ref()) {
+                    if let Some(mid) = live["info"]["id"].as_str() {
+                        tx.note_pending_native(mid, live)?;
+                    }
+                }
+                for message in &batch.messages {
+                    if tx.transport()?.1["native_pending"]
+                        .get(&message.mid)
+                        .is_some()
+                    {
+                        let settled = message.message["info"]["role"] != "assistant"
+                            || message.message["info"]["time"]["completed"].is_number()
+                            || message.message["info"]["error"].is_object();
+                        tx.defer_native_input(&message.mid, &message.message, settled)?;
+                    }
+                }
+                let assigned = tx.ingest_window(&session, &inputs, None)?;
+                let mut fresh = fresh;
+                for (at, message) in batch.messages.iter().enumerate() {
+                    if !assigned.iter().any(|entry| entry.mid == message.mid) {
+                        fresh[at] = false;
+                    } else {
+                        tx.note_pending_native(&message.mid, &message.message)?;
+                    }
+                }
+                if batch
+                    .messages
+                    .iter()
+                    .zip(&fresh)
+                    .any(|(message, fresh)| *fresh && message.message["info"]["role"] == "user")
+                {
+                    let (_, mut state) = tx.transport()?;
+                    state["lineage"] = json!(session.lineage);
+                    if let Some(at) =
+                        batch
+                            .messages
+                            .iter()
+                            .zip(&fresh)
+                            .rposition(|(message, fresh)| {
+                                *fresh && message.message["info"]["role"] == "user"
+                            })
+                    {
+                        state["last_user_mid"] = json!(batch.messages[at].mid);
+                        state["last_user_run"] = json!(owners[at]);
+                    }
+                    for (message, fresh) in batch.messages.iter().zip(&fresh) {
+                        if *fresh && message.message["info"]["role"] == "user" {
+                            state["last_native_user_mid"] = json!(message.mid);
+                            match thalamus_harness_opencode::runner::native_run_start(&message.mid)
+                            {
+                                Some(true) => state["native_unlimited"] = json!(false),
+                                Some(false) => {
+                                    if state.get("native_unlimited").is_none() {
+                                        state["native_unlimited"] = json!(current.is_none());
+                                    }
+                                }
+                                None => state["native_unlimited"] = json!(true),
+                            }
+                        }
+                    }
+                    tx.put_transport(&state)?;
+                }
+                for (message, fresh) in batch.messages.iter().zip(&fresh) {
+                    if *fresh {
+                        super::subscribe::record_message(tx, &message.message, true)?;
+                    }
+                }
+                for live in batch.steps.iter().filter_map(|step| step.live.as_ref()) {
+                    let Some(mid) = live["info"]["id"].as_str() else {
+                        continue;
+                    };
+                    tx.note_pending_native(mid, live)?;
+                    if tx.message_assignment(mid)?.is_some() {
+                        continue;
+                    }
+                    super::subscribe::record_message(tx, live, false)?;
+                    let owner = match live["info"]["parentID"].as_str() {
+                        Some(parent) => messages
+                            .get(parent)
+                            .cloned()
+                            .or(tx.mid_owner(parent)?.map(|(owner, _)| owner)),
+                        None => current.clone(),
+                    };
+                    let Some(owner) = owner else { continue };
+                    let Some(run) = tx.run_state::<super::RunRecord>(&owner)? else {
+                        continue;
+                    };
+                    if run.terminal() || run.calls_lineage_changed {
+                        continue;
+                    }
+                    let row =
+                        super::read::parse_rows(vec![serde_json::value::RawValue::from_string(
+                            live.to_string(),
+                        )
+                        .expect("batch JSON")]);
+                    for call in super::tool_calls::unfinished_calls(
+                        &row[0],
+                        tx.entry_catalog(&session.lineage)?.entry_count,
+                        &session.registrations,
+                    ) {
+                        tx.put_live_call(&owner, mid, &call)?;
+                        closed_result |= tx.upsert_call(&owner, mid, &call)?;
+                    }
+                }
+                for (((message, assigned), owner), fresh) in batch
+                    .messages
+                    .iter()
+                    .zip(&assigned)
+                    .zip(&owners)
+                    .zip(&fresh)
+                {
+                    tx.clear_live_message(&message.mid)?;
+                    if !fresh {
+                        continue;
+                    }
+                    let Some(owner) = owner else { continue };
+                    let Some(run) = tx.run_state::<super::RunRecord>(owner)? else {
+                        continue;
+                    };
+                    if run.calls_lineage_changed {
+                        continue;
+                    }
+                    let rows =
+                        super::read::parse_rows(vec![serde_json::value::RawValue::from_string(
+                            message.message.to_string(),
+                        )
+                        .expect("batch JSON")]);
+                    for call in
+                        super::tool_calls::calls(&rows[0], assigned.ordinal, &session.registrations)
+                    {
+                        closed_result |= tx.upsert_call(owner, &message.mid, &call)?;
+                    }
+                }
+                landed =
+                    self.window_step_evidence(tx, &session, &batch.steps, &steer_receipts, now)?;
+                let (_, mut state) = tx.transport()?;
+                if landed {
+                    state["view_dirty"] = json!(true);
+                }
+                state["ingest_error"] = Value::Null;
+                if state["refusal"]["reason"] == "window_ingest_failed" {
+                    state["refusal"] = Value::Null;
+                }
+                if let Some(step) = batch
+                    .steps
+                    .iter()
+                    .rev()
+                    .find(|s| s.included_through_mid.is_some())
+                {
+                    state["last_step"] = json!(step);
+                }
+                let confirmed: Vec<_> = batch
+                    .steps
+                    .iter()
+                    .flat_map(|s| s.landings.iter().map(|l| &l.id))
+                    .collect();
+                if !confirmed.is_empty() {
+                    state["confirmed_landings"] = json!(confirmed);
+                }
+                if let Some(refusal) = batch.refusal {
+                    tx.refuse_window(&refusal.reason, now)?;
+                    state["refusal"] = json!(refusal);
+                }
+                if let Some(resync) = batch.resync {
+                    state["resync"] = resync;
+                }
+                let seq = tx.put_transport(&state)?;
+                Ok((
+                    assigned
+                        .into_iter()
+                        .map(|a| Assigned {
+                            mid: a.mid,
+                            ordinal: a.ordinal,
+                        })
+                        .collect::<Vec<_>>(),
+                    seq,
+                ))
+            })
+            .map_err(|error| {
+                let detail = error.to_string();
+                self.observation_errors
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(session_ref.into(), detail.clone());
+                let _ = self.store.write(session_ref, |tx| {
+                    let (_, mut state) = tx.transport()?;
+                    state["ingest_error"] = json!(detail);
+                    state["refusal"] = json!({"reason":"window_ingest_failed"});
+                    tx.put_transport(&state)
+                });
+                self.store.window_changed(session_ref);
+                "window_ingest_failed"
+            })?;
+        for message in &batch.messages {
+            self.finish_display(session_ref, &message.mid, &message.message);
+        }
+        for live in batch.steps.iter().filter_map(|step| step.live.as_ref()) {
+            if !batch
+                .messages
+                .iter()
+                .any(|message| message.mid == live["info"]["id"])
+            {
+                self.restore_live_display(session_ref, live);
+            }
+        }
+        if closed_result {
+            #[cfg(feature = "runner-crash-hooks")]
+            super::crash_hook::reached(cortexkit_role_llm_runner::points::TOOL_RESULT_RECORDED);
+        }
+        if observe {
+            Box::pin(self.observe_locked(session_ref)).await;
+        }
+        #[cfg(feature = "runner-crash-hooks")]
+        self.capture_window_steps(session_ref, &batch.steps);
+        let (acknowledged_proofs, acknowledged_withdrawals) = self
+            .store
+            .snapshot(session_ref, |tx| {
+                let mut proofs = Vec::new();
+                let mut hidden = Vec::new();
+                for id in &proof_ids {
+                    let Some(send) = tx.send_by_proof::<super::SendRecord>(id)? else {
+                        continue;
+                    };
+                    if !send.delivered.as_ref().is_some_and(|delivered| {
+                        matches!(delivered.r#as.as_str(), "step" | "unknown")
+                    }) {
+                        continue;
+                    }
+                    let mid = send
+                        .ordered
+                        .as_ref()
+                        .and_then(|order| order.tool_result.as_ref())
+                        .map(|landing| landing.entry_mid.as_str())
+                        .or_else(|| steer_receipts.get(&send.send_id).map(String::as_str));
+                    let entry = mid
+                        .map(|mid| tx.message_assignment(mid))
+                        .transpose()?
+                        .flatten()
+                        .map(|assigned| Assigned {
+                            mid: assigned.mid,
+                            ordinal: assigned.ordinal,
+                        });
+                    proofs.push(ProofAck {
+                        id: id.clone(),
+                        entry,
+                    });
+                }
+                for id in &withdrawals {
+                    if let Some(send) = tx.send_by_proof::<super::SendRecord>(id)? {
+                        if matches!(
+                            send.state,
+                            super::SendState::Retracted
+                                | super::SendState::Superseded
+                                | super::SendState::Expired
+                        ) {
+                            hidden.push(id.clone());
+                        }
+                    }
+                }
+                Ok((proofs, hidden))
+            })
+            .map_err(|_| UNREADABLE)?;
+        self.store.window_changed(session_ref);
+        Ok(BatchAck {
+            staged: assigned.len() != batch.messages.len(),
+            reopen: false,
+            assigned,
+            acknowledged_proofs,
+            acknowledged_withdrawals,
+            seq: Some(commit_seq),
+        })
+    }
+}

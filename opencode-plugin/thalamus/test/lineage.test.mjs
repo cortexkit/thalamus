@@ -130,6 +130,18 @@ test("window_capture_is_opt_in_and_records_native_parts_before_host_reuse", () =
   assert.equal(normal.step([user("u")]).steps[0].model_input,undefined);
 });
 
+test("resync_keeps_the_model_trace_without_confirming_old_delivery_controls", async () => {
+  const batches=[];
+  const queue=createQueue({client:{async batch(batch) {batches.push(batch);return {accepted:true,assigned:batch.messages.map(({mid},ordinal)=>({mid,ordinal}))};}}});
+  queue.configure(initial);
+  const model_input={id:"real-window-step",messages:[user("u")]};
+  queue.resync({lineage:"root",reason:"removed",messages:[user("u")]});
+  queue.enqueue({lineage:"root",messages:[],steps:[{included_through_mid:"old",steers:["old-send"],model_input}]});
+  await queue.idle();
+  assert.deepEqual(batches.at(-1).steps,[{model_input}]);
+  queue.close();
+});
+
 test("steady_steps_never_call_cut_handshake", async () => {
   const cost = createCost();
   let calls = 0;

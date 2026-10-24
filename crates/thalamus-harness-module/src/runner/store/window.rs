@@ -227,7 +227,33 @@ impl Tx<'_> {
                 .to_owned();
             messages.push((mid, value, input));
         }
-        for (mid, value, input) in messages {
+        let (_, state) = self.transport()?;
+        let pending = state["native_pending"]
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+        let positions: std::collections::BTreeMap<_, _> = messages
+            .iter()
+            .enumerate()
+            .map(|(at, (mid, _, _))| (mid.as_str(), at))
+            .collect();
+        let mut before = std::collections::BTreeSet::new();
+        let mut unfinished = std::collections::BTreeSet::new();
+        let mut outside = std::collections::BTreeSet::new();
+        for (mid, fence) in &pending {
+            if self.message_assignment(mid)?.is_some() {
+                continue;
+            }
+            if let Some(at) = positions.get(mid.as_str()) {
+                before.insert(*at);
+                if fence["settled"] != true {
+                    unfinished.insert(*at);
+                }
+            } else {
+                outside.insert((fence["created"].as_u64().unwrap_or(0), mid.as_str()));
+            }
+        }
+        for (position, (mid, value, input)) in messages.iter().enumerate() {
             let mid = mid.as_str();
             if crash_edits.iter().any(|edit| edit.mid == mid) {
                 self.refresh_crash_positions(&[serde_json::value::RawValue::from_string(
@@ -238,6 +264,23 @@ impl Tx<'_> {
             if let Some(existing) = self.message_assignment(mid)? {
                 assigned.push(existing);
                 continue;
+            }
+            let created = value["info"]["time"]["created"].as_u64().unwrap_or(0);
+            let native = value["info"]["thalamus_delivery"]["mode"] != "tool_result";
+            let blocked = native
+                && (unfinished.contains(&position)
+                    || before.first().is_some_and(|at| *at < position)
+                    || outside.first().is_some_and(|key| *key < (created, mid)));
+            if blocked {
+                for (id, message, _) in &messages[position..] {
+                    self.defer_native_input(
+                        id,
+                        message,
+                        message["info"]["role"] != "assistant"
+                            || message["info"]["time"]["completed"].is_number(),
+                    )?;
+                }
+                break;
             }
             // The catalog retains the ordinal high-water mark even when the
             // retained window is empty.
@@ -250,7 +293,10 @@ impl Tx<'_> {
                 self.tx.execute("UPDATE harness_runner_lineage SET entry_count=?3,projection_through=?3 WHERE session_ref=?1 AND lineage=?2", params![self.session_ref,lineage,next])?;
                 self.tx.execute("INSERT INTO harness_runner_window(session_ref,lineage,first_ordinal) VALUES (?1,?2,?3) ON CONFLICT(session_ref,lineage) DO UPDATE SET first_ordinal=excluded.first_ordinal", params![self.session_ref,lineage,next])?;
             }
-            self.insert_entry(session, &value, input.entry, &crash_edits)?;
+            self.insert_entry(session, value, input.entry, &crash_edits)?;
+            before.remove(&position);
+            unfinished.remove(&position);
+            self.forget_pending_native(mid)?;
             for tag in input.tags {
                 self.tx.execute("INSERT INTO harness_runner_window_tag(session_ref,lineage,mid,part_id,n) VALUES (?1,?2,?3,?4,?5)", params![self.session_ref,lineage,mid,tag.part_id,tag.n])?;
             }

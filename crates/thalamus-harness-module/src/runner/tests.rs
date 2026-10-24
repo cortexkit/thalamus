@@ -18,6 +18,8 @@ mod entry_authority;
 pub(super) mod fakes;
 #[path = "tests_lineage.rs"]
 mod lineage;
+#[path = "tests_native_hold.rs"]
+mod native_hold;
 #[path = "tests_plugin_contract.rs"]
 mod plugin_contract;
 #[path = "tests_recovery.rs"]

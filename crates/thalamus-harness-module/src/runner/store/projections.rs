@@ -64,8 +64,8 @@ fn parse(raw: &str) -> rusqlite::Result<serde_json::Value> {
 }
 
 impl Tx<'_> {
-    /// A receipt can arrive after an unowned input was ingested. Repair only that
-    /// input and its direct replies; leave unrelated messages unassigned.
+    /// Record a receipt's owner even before its input can acquire an ordinal.
+    /// Repair only that input and its direct replies if they were already ingested.
     pub(crate) fn attribute_receipt(
         &self,
         lineage: &str,
@@ -73,6 +73,7 @@ impl Tx<'_> {
         run: &str,
         delivered: Option<&str>,
     ) -> rusqlite::Result<()> {
+        self.bind_mid_owner(mid, run, delivered)?;
         let mut query = self.tx.prepare(&format!("SELECT {COLUMNS} FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND (mid=?3 OR parent_mid=?3) AND run_id IS NULL ORDER BY ordinal"))?;
         let entries = query
             .query_map(params![self.session_ref, lineage, mid], extract)?
@@ -88,7 +89,6 @@ impl Tx<'_> {
             self.tx.execute("UPDATE harness_runner_entry SET run_id=?4,delivered_as=CASE WHEN mid=?3 THEN ?5 ELSE delivered_as END WHERE session_ref=?1 AND lineage=?2 AND ordinal=?6", params![self.session_ref,lineage,mid,run,delivered,entry.ordinal])?;
             summary.fold(entry.ordinal, facts(&parse(&entry.raw)?));
         }
-        self.bind_mid_owner(mid, run, delivered)?;
         if rebuild {
             self.reproject_runs(lineage, [run])?;
         } else {

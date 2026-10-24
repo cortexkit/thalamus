@@ -80,7 +80,10 @@ export function createQueue({ client, acknowledge = () => {}, push = () => {}, c
       let pending = overflow ? replayNow() : latest;
       latest = null;
       while (!closed && pending) {
-        if (report) pending = { lineage: report.lineage, snapshot: report, messages: report.messages.map((message) => ({ mid: message.info.id, message, tags: [] })), steps: [] };
+        if (report) pending = { lineage: report.lineage, snapshot: report, messages: report.messages.map((message) => ({ mid: message.info.id, message, tags: [] })),
+          // Resync must not confirm old delivery controls, but its diagnostic
+          // window still describes a real request and must survive this replay.
+          steps: (pending.steps ?? []).filter((step) => step.model_input).map((step) => ({ model_input: step.model_input })) };
         const snapshot = pending.snapshot;
         const source = pending.messages ?? [];
         let position = 0;

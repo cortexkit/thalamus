@@ -639,6 +639,12 @@ impl Runner {
             .map_err(|_| UNREADABLE)?;
         let raws: Vec<String> = super::recovery::visible_rows(&crash_edits, native.clone())
             .into_iter()
+            .take_while(|raw| {
+                let value: Value = serde_json::from_str(raw.get()).expect("batch JSON");
+                value["info"]["role"] != "assistant"
+                    || value["info"]["time"]["completed"].is_number()
+                    || value["info"]["error"].is_object()
+            })
             .filter(|raw| {
                 !crate::compaction::opencode::marker(
                     &serde_json::from_str(raw.get()).expect("batch JSON"),
@@ -795,8 +801,8 @@ impl Runner {
                 }
                 tx.retarget_lineage(&old_lineage, &session.lineage)?;
                 tx.refresh_crash_positions(&native)?;
-                tx.put_transcript(&session, &snapshot, &attribution, &runs, None)?;
                 tx.retire_sources(&retired)?;
+                tx.put_transcript(&session, &snapshot, &attribution, &runs, None)?;
                 for (_, value) in &fresh {
                     let mid = value["info"]["id"]
                         .as_str()

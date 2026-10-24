@@ -16786,7 +16786,7 @@ build_timeout_s = 1800
 [[control]]
 id = "oc1-open-call-reserves-unfinished-slot"
 guards = "A live call reserves the next transcript ordinal without committing its unfinished body."
-file = "crates/thalamus-harness-module/src/runner/window.rs"
+file = "crates/thalamus-harness-module/src/runner/window_ingest.rs"
 old = "tx.entry_catalog(&session.lineage)?.entry_count,"
 new = "tx.entry_catalog(&session.lineage)?.entry_count + 1 /* NON-VACUITY BREAK */,"
 test_file = "crates/thalamus-harness-module/src/runner/tests_usage.rs"
@@ -16917,7 +16917,7 @@ timeout_s = 60
 [[control]]
 id = "opencode-s5-final-point-read"
 guards = "Final-event completion resolves native bytes before committing the run."
-file = "crates/thalamus-harness-module/src/runner/window.rs"
+file = "crates/thalamus-harness-module/src/runner/window_ingest.rs"
 old = "if !message.point_read"
 new = "if true /* NON-VACUITY BREAK */ || !message.point_read"
 test_file = "crates/thalamus-harness-module/src/runner/tests_window_events.rs"
@@ -17070,7 +17070,7 @@ build_timeout_s = 1800
 [[control]]
 id = "opencode-s5-live-never-finished"
 guards = "An unfinished live-call payload never acquires a finished-entry ordinal or appears in session.read."
-file = "crates/thalamus-harness-module/src/runner/window.rs"
+file = "crates/thalamus-harness-module/src/runner/window_ingest.rs"
 old = 'partition(|message| message.live)'
 new = 'partition(|_| false /* NON-VACUITY BREAK */)'
 test_file = "crates/thalamus-harness-module/src/runner/tests_window_events.rs"
@@ -17085,7 +17085,7 @@ build_timeout_s = 1800
 [[control]]
 id = "opencode-s5-live-finished-replaces"
 guards = "Finished-message ingestion deletes the current live state in the same transaction."
-file = "crates/thalamus-harness-module/src/runner/window.rs"
+file = "crates/thalamus-harness-module/src/runner/window_ingest.rs"
 old = 'tx.clear_live_message(&message.mid)?;'
 new = 'let _ = &message.mid; // NON-VACUITY BREAK'
 test_file = "crates/thalamus-harness-module/src/runner/tests_window_events.rs"
@@ -18648,7 +18648,7 @@ build_timeout_s = 1800
 [[control]]
 id = "opencode-live-window-recovers-controls"
 guards = "Finished window ingestion reconstructs lifecycle controls even if every plugin control was lost."
-file = "crates/thalamus-harness-module/src/runner/window.rs"
+file = "crates/thalamus-harness-module/src/runner/window_ingest.rs"
 old = 'super::subscribe::record_message(tx, &message.message, true)?;'
 new = '// NON-VACUITY BREAK: omit finished-window control recovery'
 test_file = "crates/thalamus-harness-module/src/runner/tests_subscribe.rs"
@@ -18937,6 +18937,19 @@ target = "--lib"
 features = ["runner-crash-hooks"]
 select = "expected"
 expect_red = ["runner::tests::compaction_tests::model_capture_tests::window_confirmations_capture_actual_parts_once_after_native_assignment"]
+
+[[control]]
+id = "opencode-normal-build-drops-window-capture"
+guards = "Normal builds discard unsolicited rendered-window traces at decode and cannot persist them as last_step."
+file = "crates/thalamus-harness-module/src/bridge/shim_v4.rs"
+old = '#[cfg_attr(not(feature = "runner-crash-hooks"), serde(skip))]'
+new = '// NON-VACUITY BREAK: deserialize and persist capture payloads in normal builds'
+test_file = "crates/thalamus-harness-module/src/bridge/shim_v4.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["bridge::shim_v4::tests::normal_build_discards_model_input_at_decode_and_serialization"]
 
 [[control]]
 id = "opencode-revert-never-reads-host-history"

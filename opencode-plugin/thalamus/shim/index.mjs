@@ -689,7 +689,7 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
       if (type === "message.updated" && info?.role === "assistant") {
         if (state.observed?.info.id !== info.id) { state.observed = { info, parts: [] }; state.live = null; }
         else state.observed.info = info;
-        if (typeof info.time?.completed === "number" && state.window) {
+        if ((typeof info.time?.completed === "number" || info.error) && state.window) {
           state.live = null;
           // The final answer never reaches another transform. Request an exact
           // host read, since event delivery can race the last tool-part update.

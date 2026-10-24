@@ -32,6 +32,49 @@ struct Setup {
     provider: Arc<FakeProvider>,
 }
 
+impl Setup {
+    /// Supply the fake host's finished input prefix through the plugin protocol.
+    /// Reads no longer pull the host's message list into the runner's store.
+    async fn ingest(&self) {
+        use hm::bridge::shim_v4::{Batch, Message, WindowIngest};
+        let key = owner().session_ref().unwrap();
+        let state = self.runner.open(&key).await.unwrap();
+        let host = self.host.only();
+        let rows = self.host.sessions.lock().unwrap()[&host].rows.clone();
+        let messages = rows
+            .iter()
+            .map(|raw| serde_json::from_str::<Value>(raw).unwrap())
+            .take_while(|message| {
+                message["info"]["role"] != "assistant"
+                    || message["info"]["time"]["completed"].is_number()
+            })
+            .map(|message| Message {
+                mid: message["info"]["id"].as_str().unwrap().into(),
+                live: false,
+                point_read: false,
+                tag_rendered: None,
+                digest: String::new(),
+                tags: vec![],
+                message,
+            })
+            .collect();
+        self.runner
+            .batch(
+                &key,
+                Batch {
+                    lineage: state.fields["lineage"].as_str().unwrap().into(),
+                    base: None,
+                    messages,
+                    steps: vec![],
+                    refusal: None,
+                    resync: None,
+                },
+            )
+            .await
+            .unwrap();
+    }
+}
+
 fn setup() -> Setup {
     let dir = tempfile::tempdir().unwrap();
     let ack = ModuleHelloAckBody {
@@ -228,13 +271,13 @@ fn role_describe_reply_is_pinned() {
         hm::runner::describe(),
         json!({
             "majors": [{"version": "llm-runner/v1", "ops": [
-                "role.describe", "session.baseline", "session.send", "send.status", "session.read", "session.head",
+                "role.describe", "session.baseline", "session.send", "send.status", "session.read", "session.history", "session.head",
                 "run.result", "run.status", "run.cancel", "session.retract", "session.subscribe", "run.tool_calls",
                 "session.resolve", "session.user_command", "session.user_command_status",
                 "session.upload_begin", "session.upload_append", "session.upload_status", "session.upload_commit", "session.media_read"
             ], "stability": "alpha"}],
             "implementation_version": env!("CARGO_PKG_VERSION"),
-            "capabilities": ["transcript_reads", "run_ops", "run_status", "held_calls", "run_cancel", "queue", "steer", "interrupt", "retract", "streaming", "plans", "retention", "delivery_order", "send_status", "run_tool_calls", "run_usage", "turn_directives", "interrupt_reason", "tags", "compaction", "user_commands", "attachments"],
+            "capabilities": ["transcript_reads", "host_history", "history_display", "run_ops", "run_status", "held_calls", "run_cancel", "queue", "steer", "interrupt", "retract", "streaming", "live_events", "plans", "retention", "delivery_order", "send_status", "run_tool_calls", "run_usage", "turn_directives", "interrupt_reason", "tags", "compaction", "user_commands", "attachments"],
             "delivery_order_modes": ["tool_result", "steer", "idle_start"],
             "session_capabilities_from": "admission",
             "max_bytes": {"default": 1048576, "maximum": 3145728},
@@ -313,6 +356,7 @@ async fn request_and_reply_vectors_are_pinned() {
     );
     s.host
         .answer(&s.host.only(), "Read it.", Some("call_read_1"));
+    s.ingest().await;
     // One page entry with a tool call: the envelope is the runner's, the body is the
     // host row byte for byte.
     let page = s
@@ -326,13 +370,13 @@ async fn request_and_reply_vectors_are_pinned() {
         .await
         .unwrap();
     assert_eq!(page, PINNED_PAGE, "the page bytes changed");
-    // A row the runner didn't write (a person's own turn). Its key order, spacing and
-    // number spelling would all change if re-encoded, and it comes back byte for byte,
-    // with no run attached. It has a part, because a user row with no parts may be one
+    // A row the runner didn't write (a person's own turn), in the JSON form the
+    // plugin submits. It comes back with no run attached. It has a part, because a user row with no parts may be one
     // OpenCode is still writing: the runner takes such a row only once it's been
     // answered, or once it has parts while the session is idle.
-    let raw = r#"{ "parts": [{"type": "text", "text": "mine"}], "info": {"sessionID": "ses_fake1", "role": "user", "id": "msg_9999", "time": {"created": 1.50e3}} }"#;
+    let raw = r#"{"info":{"id":"msg_9999","role":"user","sessionID":"ses_fake1","time":{"created":1500}},"parts":[{"text":"mine","type":"text"}]}"#;
     s.host.push_raw(raw);
+    s.ingest().await;
     let typed = s
         .runner
         .dispatch(

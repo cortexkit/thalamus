@@ -172,8 +172,106 @@ impl Runner {
         self.observe_locked(session_ref).await;
     }
 
+    /// Read only the named pending window, never a host history list. Native
+    /// creation times order these rows; the next model array remains untouched.
+    async fn drain_native_prefix(&self, session_ref: &str) -> Result<(), Error> {
+        use crate::bridge::shim_v4::{Batch, Message, Step};
+        let Some(session) = self
+            .store
+            .read(session_ref, |tx| tx.session::<SessionRecord>())?
+        else {
+            return Ok(());
+        };
+        let Some(host) = &session.host else {
+            return Ok(());
+        };
+        let pending = self.store.snapshot(session_ref, |tx| {
+            tx.pending_call_mids()?
+                .into_iter()
+                .filter_map(|mid| match tx.message_assignment(&mid) {
+                    Ok(None) => Some(Ok(mid)),
+                    Ok(Some(_)) => None,
+                    Err(error) => Some(Err(error)),
+                })
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })?;
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let mut finished = Vec::new();
+        let mut live = Vec::new();
+        for mid in pending {
+            let raw = self
+                .host
+                .message(&session.key, &host.id, &mid)
+                .await
+                .map_err(|_| crate::Error::from("pending_native_read_unavailable"))?;
+            let Some(raw) = raw else {
+                self.store.write(session_ref, |tx| {
+                    tx.retire_sources(std::slice::from_ref(&mid))
+                })?;
+                self.finish_display(session_ref, &mid, &Value::Null);
+                continue;
+            };
+            let message: Value = serde_json::from_str(raw.get())?;
+            let settled = message["info"]["role"] != "assistant"
+                || message["info"]["time"]["completed"].is_number()
+                || message["info"]["error"].is_object();
+            self.store.write(session_ref, |tx| {
+                tx.defer_native_input(&mid, &message, settled)
+            })?;
+            if settled {
+                finished.push(Message {
+                    mid,
+                    digest: store::transcript::digest(&message),
+                    message,
+                    tags: vec![],
+                    tag_rendered: None,
+                    live: false,
+                    point_read: false,
+                });
+            } else {
+                live.push(Step {
+                    live: Some(message),
+                    ..Default::default()
+                });
+            }
+        }
+        if finished.is_empty() {
+            return Ok(());
+        }
+        finished.sort_by(|a, b| {
+            (
+                a.message["info"]["time"]["created"].as_u64().unwrap_or(0),
+                &a.mid,
+            )
+                .cmp(&(
+                    b.message["info"]["time"]["created"].as_u64().unwrap_or(0),
+                    &b.mid,
+                ))
+        });
+        Box::pin(self.batch_locked(
+            session_ref,
+            Batch {
+                lineage: session.lineage,
+                base: None,
+                messages: finished,
+                steps: live,
+                refusal: None,
+                resync: None,
+            },
+            false,
+        ))
+        .await
+        .map_err(crate::Error::from)?;
+        Ok(())
+    }
+
     /// Bring `session_ref`'s records up to date. Callers hold its lock.
     pub(super) async fn observe_locked(&self, session_ref: &str) {
+        if let Err(error) = self.drain_native_prefix(session_ref).await {
+            tracing::warn!(target:"runner", error=%error, "pending native prefix could not be drained");
+        }
         match self.observe_inner(session_ref, false).await {
             Ok(host_state) => {
                 if let Ok(Some(error)) = self.store.read(session_ref, |tx| {
@@ -196,6 +294,9 @@ impl Runner {
                 let step = super::compaction::StepState::of_host(host_state);
                 if let Err(error) = self.compaction_observed(session_ref, step).await {
                     tracing::warn!(target: "runner", reason = "compaction_observe_failed", error = %error, "tags or notices were not brought up to date");
+                }
+                if let Err(error) = self.drain_native_prefix(session_ref).await {
+                    tracing::warn!(target:"runner", error=%error, "new native receipt could not be drained");
                 }
             }
             Err(error) => {
@@ -1003,24 +1104,10 @@ impl Runner {
                             ) {
                                 let value: Value = serde_json::from_str(raw.get())?;
                                 let delivery=send.ordered.as_ref().and_then(|order| order.landed_as).map(|mode| serde_json::to_string(&cortexkit_role_llm_runner::delivery_order::EntryDelivery::new(mode)).expect("delivery JSON"));
-                                let assigned = self.store.write(session_ref, |tx| {
-                                    let assigned = tx.ingest_window(
-                                        &session,
-                                        &[store::window::WindowInput {
-                                            entry: store::transcript::NewEntry {
-                                                raw: raw.get(),
-                                                written_at: super::read::written_at(
-                                                    &value["info"]["time"],
-                                                    now,
-                                                ),
-                                                run_id: Some(&send.run_id),
-                                                delivered_as: delivery.as_deref(),
-                                                tag_rendered: session.render_tags,
-                                            },
-                                            tags: &[],
-                                        }],
-                                        None,
-                                    )?;
+                                self.store.write(session_ref, |tx| {
+                                    // Native delivery proves a write, not that every
+                                    // earlier assistant in the model array is finished.
+                                    tx.defer_native_input(&ids.message_id.0, &value, true)?;
                                     tx.bind_mid_owner(
                                         &ids.message_id.0,
                                         &send.run_id,
@@ -1033,11 +1120,8 @@ impl Runner {
                                     state["last_native_user_mid"] = json!(ids.message_id.0);
                                     state["native_unlimited"] = json!(false);
                                     tx.put_transport(&state)?;
-                                    Ok(assigned)
+                                    Ok(())
                                 })?;
-                                if let Some(entry) = assigned.first() {
-                                    events.push(json!({"event":"message","ordinal":entry.ordinal,"mid":entry.mid,"role":"user"}));
-                                }
                             }
                         }
                     }
@@ -1045,10 +1129,11 @@ impl Runner {
             }
             if matches!(receipt.state, ReceiptState::Landed { .. }) && !ordered_steer {
                 let assigned = match &receipt.host_metadata {
-                    Some(ids) => self
-                        .store
-                        .snapshot(session_ref, |tx| tx.message_assignment(&ids.message_id.0))?
-                        .is_some(),
+                    Some(ids) => self.store.snapshot(session_ref, |tx| {
+                        Ok(tx.message_assignment(&ids.message_id.0)?.is_some()
+                            || tx.transport()?.1["native_pending"][&ids.message_id.0]["role"]
+                                == "user")
+                    })?,
                     None => false,
                 };
                 if !assigned {

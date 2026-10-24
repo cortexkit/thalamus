@@ -199,6 +199,11 @@ impl Tx<'_> {
             let prior = prior_entries.get(mid).copied();
             let catalog = self.entry_catalog(&session.lineage)?;
             let assigned = self.message_assignment(mid)?;
+            if assigned.is_none() && self.unfinished_native_before(&value)? {
+                return Err(rusqlite::Error::InvalidParameterName(
+                    "unfinished_native_prefix".into(),
+                ));
+            }
             let ordinal = assigned.as_ref().map_or(catalog.entry_count, |a| a.ordinal);
             if catalog.entry_count != ordinal {
                 self.tx.execute("UPDATE harness_runner_lineage SET entry_count=?3,projection_through=?3 WHERE session_ref=?1 AND lineage=?2", params![self.session_ref,session.lineage,ordinal])?;

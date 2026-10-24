@@ -100,6 +100,7 @@ pub struct Step {
     #[serde(default)]
     pub passed: Vec<String>,
     /// Test-only rendered-window trace, requested only by a crash-hook build.
+    #[cfg_attr(not(feature = "runner-crash-hooks"), serde(skip))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_input: Option<Value>,
 }
@@ -643,6 +644,26 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use tokio::sync::Notify;
+
+    #[cfg(not(feature = "runner-crash-hooks"))]
+    #[test]
+    fn normal_build_discards_model_input_at_decode_and_serialization() {
+        let value = json!({"included_through_mid":"native", "model_input":{"id":"trace","messages":[{"secret":"not a stored step field"}]}});
+        let mut step: Step = serde_json::from_value(value).unwrap();
+        assert!(step.model_input.is_none());
+        assert!(serde_json::to_value(&step)
+            .unwrap()
+            .get("model_input")
+            .is_none());
+        step.model_input = Some(json!({"id":"constructed-internally"}));
+        assert!(
+            serde_json::to_value(step)
+                .unwrap()
+                .get("model_input")
+                .is_none(),
+            "last_step persistence uses the same serialization"
+        );
+    }
 
     #[derive(Default)]
     struct Fake {

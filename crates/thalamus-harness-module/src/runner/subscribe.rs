@@ -424,6 +424,11 @@ pub(super) fn record_message(
     if tx.source_retired(mid)? {
         return Ok(());
     }
+    if finished && tx.message_assignment(mid)?.is_none() {
+        tx.defer_native_input(mid, message, true)?;
+    } else {
+        tx.note_pending_native(mid, message)?;
+    }
     let (_, mut state) = tx.transport()?;
     if !state["live_controls"].is_object() {
         state["live_controls"] = json!({});
