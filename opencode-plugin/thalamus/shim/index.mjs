@@ -543,8 +543,9 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
         }).catch((error) => { state.error = error; });
         // A saved view is available before the connection finishes opening. A
         // session with no persisted window waits for the initial open reply.
-        // Diagnostic captures need this process's renderer token. Production
-        // snapshots still render immediately without waiting for an open reply.
+        // Diagnostic captures need a fresh lookup key from open to attribute
+        // replacement messages to the provider response that supplied them.
+        // Production snapshots still render without waiting for an open reply.
         if (!saved || saved.capture_steps === true || saved.limits == null || runLimitsOf(saved.limits)?.maxSteps !== undefined) await state.opening;
       }
       if (state.reopen) {

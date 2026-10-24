@@ -18737,9 +18737,10 @@ timeout_s = 120
 [[control]]
 id = "opencode-landing-fresh-carrier-only"
 guards = "A landing cannot attach to a result already rendered before staging or renumber its neighboring text."
-file = "opencode-plugin/thalamus/shim/window.mjs"
-old = "const carrier = tagged.output.findLast("
-new = "const carrier = [...current.prefix, ...tagged.output].findLast( /* NON-VACUITY BREAK */"
+edits = [
+  { file = "opencode-plugin/thalamus/shim/window.mjs", old = "const carrier = tagged.output.findLast(", new = "const carrier = [...current.prefix, ...tagged.output].findLast( /* NON-VACUITY BREAK */" },
+  { file = "opencode-plugin/thalamus/shim/window.mjs", old = "tagged.landingNumbers.get(carrier.info.id)[applied.length]", new = "tagged.landingNumbers.get(carrier.info.id)?.[applied.length] ?? ++tagged.highest /* NON-VACUITY BREAK: allocate a late number for a shown carrier */" },
+]
 test_file = "opencode-plugin/thalamus/test/lineage.test.mjs"
 runner = "command"
 command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/lineage.test.mjs"]

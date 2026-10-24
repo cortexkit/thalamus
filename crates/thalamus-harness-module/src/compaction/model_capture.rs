@@ -47,7 +47,8 @@ fn fingerprint(message: &Value) -> String {
 }
 
 /// Preserve the renderer's replacement provenance, not a guessed native ordinal.
-/// Applied provider views have no CompactionMessage source and remain unsupported.
+/// Replacement edits from later provider views have no initial CompactionMessage
+/// id, so their source cannot be represented in the diagnostic ModelEntry.
 pub(crate) fn remember_sources(
     session: &str,
     lineage: &str,
