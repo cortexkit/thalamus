@@ -267,11 +267,18 @@ impl Tx<'_> {
             }
             let created = value["info"]["time"]["created"].as_u64().unwrap_or(0);
             let native = value["info"]["thalamus_delivery"]["mode"] != "tool_result";
+            // A response follows its parent input even when native creation
+            // timestamps tie; that unfinished response cannot fence its parent.
             let blocked = native
                 && (unfinished.contains(&position)
                     || before.first().is_some_and(|at| *at < position)
                     || outside
-                        .first()
+                        .iter()
+                        .find(|(_, other)| {
+                            pending
+                                .get(*other)
+                                .is_none_or(|fence| fence["parent"].as_str() != Some(mid))
+                        })
                         .is_some_and(|key| key.0 == 0 || created == 0 || *key < (created, mid)));
             if blocked {
                 for (id, message, _) in &messages[position..] {

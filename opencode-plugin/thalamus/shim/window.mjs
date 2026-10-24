@@ -93,6 +93,7 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
     lineage: state.lineage, first_ordinal: state.first_ordinal, cut: state.cut ?? null,
     checkpoint: state.checkpoint, view: state.view, ordinals: ordinalRanges(map),
     render_tags: state.render_tags, tag_rendered: [...bits],
+    ...(captureSteps ? { capture_steps: true } : {}),
     limits: state.limits ?? {}, native_run_ids: state.native_run_ids ?? false,
     native_unlimited: state.native_unlimited ?? false, owned_ranges: ownedRanges,
     landing_receipts: receipts,

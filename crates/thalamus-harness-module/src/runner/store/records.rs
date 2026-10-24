@@ -350,7 +350,11 @@ impl Tx<'_> {
             state["native_pending"] = serde_json::json!({});
         }
         let previous = &state["native_pending"][mid];
-        let pending = serde_json::json!({"created":message["info"]["time"]["created"].as_u64().or_else(||previous["created"].as_u64()).unwrap_or(0),"role":message["info"]["role"],"settled":settled || previous["settled"]==true});
+        let parent = message["info"]
+            .get("parentID")
+            .cloned()
+            .unwrap_or_else(|| previous["parent"].clone());
+        let pending = serde_json::json!({"created":message["info"]["time"]["created"].as_u64().or_else(||previous["created"].as_u64()).unwrap_or(0),"role":message["info"]["role"],"parent":parent,"settled":settled || previous["settled"]==true});
         if previous == &pending {
             return Ok(());
         }
@@ -379,6 +383,8 @@ impl Tx<'_> {
                 {
                     return Ok(true);
                 }
+            } else if fence["parent"].as_str() == Some(mid) {
+                continue;
             } else if fence["created"].as_u64().unwrap_or(0) == 0
                 || created == 0
                 || (fence["created"].as_u64().unwrap_or(0), other.as_str()) < (created, mid)

@@ -824,7 +824,14 @@ impl Runner {
                     }
                 }
                 for value in &surviving_live {
-                    super::subscribe::record_message(tx, value, false)?;
+                    let mid = value["info"]["id"]
+                        .as_str()
+                        .ok_or(rusqlite::Error::InvalidQuery)?;
+                    if value["info"]["role"] == "user" && tx.message_assignment(mid)?.is_none() {
+                        tx.defer_native_input(mid, value, true)?;
+                    } else {
+                        super::subscribe::record_message(tx, value, false)?;
+                    }
                 }
                 snapshot
                     .history

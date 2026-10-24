@@ -784,17 +784,34 @@ impl LlmRunnerSubject for Subject {
         &self,
         session: &str,
     ) -> Result<cortexkit_role_llm_runner_conformance::CompactionObservation, HarnessError> {
-        let calls = self
-            .model
-            .shared
-            .0
-            .lock()
-            .unwrap()
+        use std::io::Write;
+        #[cfg(unix)]
+        use std::os::unix::fs::OpenOptionsExt;
+        let model = self.model.shared.0.lock().unwrap();
+        let actual_model_requests = model::observations(&model, session).len();
+        let calls = model
             .compaction
             .get(session)
             .map(|script| script.calls.clone())
             .unwrap_or_default();
-        self.captures.lock().unwrap().observe(session, calls)
+        drop(model);
+        let captures = self.captures.lock().unwrap();
+        let mut log = std::fs::OpenOptions::new();
+        log.create(true).append(true);
+        #[cfg(unix)]
+        log.mode(0o600);
+        writeln!(
+            log.open(
+                captures
+                    .root_for(session)?
+                    .join("compaction-model-counts.jsonl")
+            )
+            .map_err(error)?,
+            "{}",
+            json!({"session":session,"actual_model_requests":actual_model_requests})
+        )
+        .map_err(error)?;
+        captures.observe(session, calls)
     }
     fn tool_provider_module(&self) -> String {
         "conformance-tools".into()

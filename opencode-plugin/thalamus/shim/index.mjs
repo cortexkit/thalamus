@@ -537,13 +537,15 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
         state.opening = Promise.resolve(state.connection.open()).then((reply) => {
           if (state.deleted) return;
           if (!state.window) initialize(reply);
-          push(reply);
+          push({ ...reply, capture_steps: reply.capture_steps === true });
           for (const change of controls.splice(0)) push(change);
           if (!saved && state.persistence) return state.stageSaving ?? state.persistence.save(state.window.snapshot());
         }).catch((error) => { state.error = error; });
         // A saved view is available before the connection finishes opening. A
         // session with no persisted window waits for the initial open reply.
-        if (!saved || saved.limits == null || runLimitsOf(saved.limits)?.maxSteps !== undefined) await state.opening;
+        // Diagnostic captures need this process's renderer token. Production
+        // snapshots still render immediately without waiting for an open reply.
+        if (!saved || saved.capture_steps === true || saved.limits == null || runLimitsOf(saved.limits)?.maxSteps !== undefined) await state.opening;
       }
       if (state.reopen) {
         state.reopen = false;

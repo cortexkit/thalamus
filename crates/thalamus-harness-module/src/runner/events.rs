@@ -185,17 +185,29 @@ impl Runner {
         let Some(host) = &session.host else {
             return Ok(());
         };
-        let pending = self.store.snapshot(session_ref, |tx| {
-            tx.pending_call_mids()?
-                .into_iter()
-                .filter_map(|mid| match tx.message_assignment(&mid) {
-                    Ok(None) => Some(Ok(mid)),
-                    Ok(Some(_)) => None,
-                    Err(error) => Some(Err(error)),
-                })
-                .collect::<rusqlite::Result<Vec<_>>>()
+        let (pending, has_input) = self.store.snapshot(session_ref, |tx| {
+            let mut pending = Vec::new();
+            for mid in tx.pending_call_mids()? {
+                if !tx.source_retired(&mid)? && tx.message_assignment(&mid)?.is_none() {
+                    pending.push(mid);
+                }
+            }
+            let state = tx.transport()?.1;
+            let has_input = pending
+                .iter()
+                .any(|mid| state["native_pending"][mid]["role"] == "user");
+            Ok((pending, has_input))
         })?;
         if pending.is_empty() {
+            return Ok(());
+        }
+        let host_state = self
+            .host
+            .state(&session.key, &host.id)
+            .await
+            .map(|(state, _)| state)
+            .unwrap_or(host::HostState::Unknown);
+        if !has_input && matches!(host_state, host::HostState::Busy | host::HostState::Unknown) {
             return Ok(());
         }
         let mut finished = Vec::new();
@@ -207,6 +219,12 @@ impl Runner {
                 .await
                 .map_err(|_| crate::Error::from("pending_native_read_unavailable"))?;
             let Some(raw) = raw else {
+                // A live event may arrive before the host exposes the message.
+                // Keep the pending source while the host is busy or its state is
+                // unknown; absence proves removal only in a known non-busy state.
+                if matches!(host_state, host::HostState::Busy | host::HostState::Unknown) {
+                    continue;
+                }
                 self.store.write(session_ref, |tx| {
                     tx.retire_sources(std::slice::from_ref(&mid))
                 })?;

@@ -18996,6 +18996,18 @@ select = "expected"
 expect_red = ["runner::tests::compaction_tests::model_capture_tests::window_confirmations_capture_actual_parts_once_after_native_assignment"]
 
 [[control]]
+id = "opencode-restored-capture-waits-for-open-controls"
+guards = "A restored diagnostic window waits for fresh runtime capture controls without adding a wait to production cached views."
+file = "opencode-plugin/thalamus/shim/index.mjs"
+old = "saved.capture_steps === true || "
+new = "/* NON-VACUITY BREAK: use cached diagnostics before open */ "
+test_file = "opencode-plugin/thalamus/test/shim.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/shim.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["a_restored_diagnostic_window_waits_for_fresh_capture_controls"]
+
+[[control]]
 id = "opencode-revert-never-reads-host-history"
 guards = "A revert uses the reported array, never an unbounded page of the host's long session."
 file = "crates/thalamus-harness-module/src/runner/lineage.rs"

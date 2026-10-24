@@ -1219,6 +1219,35 @@ test("persisted view renders before open answers and writes only on control chan
   await restarted.settled(SESSION);
 });
 
+test("a_restored_diagnostic_window_waits_for_fresh_capture_controls", {timeout:10000}, async (t) => {
+  const scratch=resolve("target/scratch");
+  const {mkdir}=await import("node:fs/promises");
+  await mkdir(scratch,{recursive:true});
+  const directory=await mkdtemp(resolve(scratch,"shim-capture-"));
+  t.after(()=>rm(directory,{recursive:true,force:true}));
+  const module=fakeWindowModule({initial:windowInitial({capture_steps:true,capture_source:"old-process-token"})});
+  const first=createShim({connect:module.connect,numberParts:windowNumbers,exposeModelText:windowExposeModelText,stateDirectory:directory});
+  await first.step({},SESSION,windowHistory(["m0"]));
+  await first.settled(SESSION);
+  const saved=JSON.parse(await readFile(createPersistence(directory,SESSION).path,"utf8"));
+  assert.equal(saved.capture_steps,true);
+  assert.equal(Object.hasOwn(saved,"capture_source"),false,"a runtime renderer token must not survive a restart");
+  let answer,markOpened;
+  const opened=new Promise((resolve)=>{markOpened=resolve;});
+  const restartedModule=fakeWindowModule({open:()=>new Promise((resolve)=>{answer=resolve;markOpened();})});
+  const restarted=createShim({connect:restartedModule.connect,numberParts:windowNumbers,exposeModelText:windowExposeModelText,stateDirectory:directory});
+  const sending=restarted.step({},SESSION,windowHistory(["m0","m1"]));
+  await opened;
+  await new Promise(setImmediate);
+  assert.equal(restartedModule.batches.length,0,"a model step escaped before capture bootstrap");
+  answer(windowInitial({capture_steps:true,capture_source:"fresh-process-token"}));
+  await sending;
+  const trace=restartedModule.batches.at(-1).steps[0].model_input;
+  assert.equal(trace.source,"fresh-process-token");
+  assert.ok(trace.messages.some((message)=>message.info.id==="m1"));
+  await restarted.settled(SESSION);
+});
+
 test("idle keeps the window prefix and removal events reach its check", async () => {
   const module = fakeWindowModule(), cost = createCost();
   cost.start();

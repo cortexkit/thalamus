@@ -401,7 +401,7 @@ impl Runner {
                         state["last_user_mid"] = json!(batch.messages[at].mid);
                         state["last_user_run"] = json!(owners[at]);
                     }
-                    for (message, fresh) in batch.messages.iter().zip(&fresh) {
+                    for (at, (message, fresh)) in batch.messages.iter().zip(&fresh).enumerate() {
                         if *fresh && message.message["info"]["role"] == "user" {
                             state["last_native_user_mid"] = json!(message.mid);
                             match thalamus_harness_opencode::runner::native_run_start(&message.mid)
@@ -412,7 +412,7 @@ impl Runner {
                                         state["native_unlimited"] = json!(current.is_none());
                                     }
                                 }
-                                None => state["native_unlimited"] = json!(true),
+                                None => state["native_unlimited"] = json!(owners[at].is_none()),
                             }
                         }
                     }
