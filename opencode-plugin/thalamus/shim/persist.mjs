@@ -67,7 +67,8 @@ export function createPersistence(directory, sessionID) {
           const stat = await lstat(landingPath);
           if (!stat.isFile() || (stat.mode & 0o077) !== 0 || (process.getuid && stat.uid !== process.getuid())) throw new Error("unsafe_state_file");
           const landed = JSON.parse(await readFile(landingPath, "utf8"));
-          if (landed.lineage === value.lineage) {
+          if (landed.lineage === value.lineage && (landed.seq ?? 0) >= (value.seq ?? 0)) {
+            for (const field of ["seq", "landing_templates", "staged_landings", "staged_steers"]) if (Object.hasOwn(landed, field)) value[field] = landed[field];
             const templates = new Map((value.landing_templates ?? []).map((landing) => [landing.id, landing]));
             value.landing_receipts = landed.landing_receipts.map((receipt) => {
               const material = templates.get(receipt.id);
@@ -77,6 +78,7 @@ export function createPersistence(directory, sessionID) {
             });
             value.steer_receipts = landed.steer_receipts ?? [];
             const edits = [...value.view.edits];
+            for (const edit of landed.landing_edits ?? []) if (!edits.some((known) => known.op === "append" && known.mid === edit.mid && known.part === edit.part && known.text === edit.text)) edits.push(edit);
             for (const receipt of value.landing_receipts) if (!edits.some((edit) => edit.op === "append" && edit.mid === receipt.mid && edit.part === receipt.part && edit.text === receipt.rendered)) edits.push({ op: "append", mid: receipt.mid, part: receipt.part, field: "output", text: receipt.rendered });
             value.view = { view_version: Math.max(2 ** 52, value.view.view_version + 1), edits };
           }

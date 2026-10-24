@@ -262,10 +262,10 @@ test("held_call_is_reported_when_its_info_event_precedes_the_connection", async 
   const shim = createShim({ connect: () => ({ open: async () => initial(), enqueue: (batch) => queued.push(batch), resync() {}, close() {} }) });
   const info = { id: "held", sessionID: "session", role: "assistant", parentID: "u1", time: { created: 2 } };
   shim.event({ type: "message.updated", properties: { info } }, "session");
-  await shim.step({}, "session", [user(), { info, parts: [] }]);
+  await shim.step({}, "session", [user()]);
   const part = { id: "call", messageID: "held", sessionID: "session", type: "tool", tool: "read", callID: "native-call", state: { status: "running", input: { path: "/x" } } };
   shim.event({ type: "message.part.updated", properties: { part } }, "session");
-  const live = queued.at(-1).steps.find((step) => step.live)?.live;
+  const live = queued.at(-1).messages.find((message) => message.live)?.message;
   assert.equal(live.info.id, "held");
   assert.deepEqual(live.parts[0].state, { status: "running", input: { path: "/x" } });
   assert.equal(live.parts[0].callID, "native-call");
@@ -306,4 +306,75 @@ test("landing_persistence_latency", async (t) => {
   samples.sort((a, b) => a - b);
   t.diagnostic(`landing fsync+rename: n=100 p50=${samples[49].toFixed(3)}ms p99=${samples[98].toFixed(3)}ms max=${samples[99].toFixed(3)}ms`);
   assert.equal(samples.length, 100);
+});
+
+
+test("acknowledged_steers_and_templates_do_not_accumulate_in_step_evidence", () => {
+  const w = window();
+  const raw = [user()];
+  w.step([...raw]);
+  for (let index = 0; index < 1000; index++) {
+    const id = `proof-${index}`;
+    const mid = `steer-${index}`;
+    w.push({ seq: index * 2 + 1, pending_landings: [landing(id)], pending_steers: [{ id: `native-${id}`, mid, slot: `native-slot-${index}` }] });
+    raw.push({ info: { id: mid, role: "user" }, parts: [{ id: `text-${index}`, type: "text", text: "native reminder" }] });
+    w.step([...raw]);
+    w.acknowledge({ accepted: true, assigned: [{ mid, ordinal: index + 1 }], seq: index * 2 + 2,
+      acknowledged_proofs: [{ id: `native-${id}`, entry: { mid, ordinal: index + 1 } }], acknowledged_withdrawals: [id] });
+    assert.equal(w.steerReceipts.length, 0);
+    assert.equal(w.snapshot().landing_templates.length, 0);
+    assert.equal(w.snapshot().staged_steers.length, 0);
+  }
+  const next = w.step([...raw, tool("next")]);
+  assert.deepEqual(next.steps[0].steers, []);
+  assert.deepEqual(next.steps[0].landings, []);
+});
+
+test("acknowledged_landing_keeps_its_rendered_history_after_restart_and_rejects_stale_offers", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "shim-retired-landing-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const persistence = createPersistence(directory, "session");
+  const w = window();
+  await persistence.save(w.snapshot());
+  w.push({ seq: 1, pending_landings: [landing("applied")] });
+  w.step([user(), tool()]);
+  await persistence.saveLanding(w.landingState);
+  w.acknowledge({ accepted: true, assigned: [], seq: 2, acknowledged_proofs: [{ id: "applied" }] });
+  await persistence.saveLanding(w.landingState);
+  const restored = await createPersistence(directory, "session").load();
+  assert.deepEqual(restored.landing_receipts, []);
+  assert.deepEqual(restored.landing_templates, []);
+  const restarted = createWindow({ initial: restored });
+  restarted.push({ seq: 1, pending_landings: [landing("applied")] });
+  const request = [user(), tool(), tool("a2")];
+  const next = restarted.step(request);
+  assert.equal(output(request), "tool bytes\n\n" + landing().text);
+  assert.equal(output(request, "a2"), "tool bytes");
+  assert.deepEqual(next.steps[0].landings, []);
+  assert.deepEqual(next.steps[0].staged, []);
+});
+
+
+test("ordinary_hook_batches_do_not_replay_acknowledged_steer_history", async () => {
+  let observers;
+  let last;
+  const shim = createShim({ stateDirectory: "/virtual", persistence: () => ({ load: async () => null, save: async () => {}, saveLanding: async () => {}, flush: async () => {} }),
+    connect: (_settings, _session, hooks) => {
+      observers = hooks;
+      return { open: async () => initial(), enqueue: (batch) => { last = batch; }, resync() {}, close() {} };
+    } });
+  const raw = [user()];
+  await shim.step({}, "session", [...raw]);
+  for (let index = 0; index < 1000; index++) {
+    const id = `native-proof-${index}`;
+    const mid = `native-message-${index}`;
+    observers.push({ seq: index * 2 + 1, pending_landings: [], pending_steers: [{ id, mid, slot: `slot-${index}` }] });
+    await shim.settled("session");
+    raw.push({ info: { id: mid, role: "user" }, parts: [{ id: `part-${index}`, type: "text", text: "native reminder" }] });
+    await shim.step({}, "session", [...raw]);
+    observers.acknowledge({ accepted: true, seq: index * 2 + 2, assigned: [{ mid, ordinal: index + 1 }], acknowledged_proofs: [{ id, entry: { mid, ordinal: index + 1 } }] });
+    await shim.settled("session");
+    await shim.step({}, "session", [...raw]);
+    assert.equal(last.steps.flatMap((step) => step.steers ?? []).length, 0);
+  }
 });

@@ -9,7 +9,7 @@ use http_body_util::{BodyExt, Full};
 
 const NATIVE: &str = "ses_step_cost";
 
-async fn post(url: &str, token: &str, path: &str, body: &str) -> (u16, Value) {
+pub(super) async fn post(url: &str, token: &str, path: &str, body: &str) -> (u16, Value) {
     let client = hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
         .build_http::<Full<Bytes>>();
     let request = hyper::Request::builder()
@@ -28,7 +28,7 @@ async fn post(url: &str, token: &str, path: &str, body: &str) -> (u16, Value) {
     )
 }
 
-fn envelope(protocol: u64) -> Value {
+pub(super) fn envelope(protocol: u64) -> Value {
     json!({"protocol_version": protocol, "request_id": uuid::Uuid::new_v4().to_string(),
            "session_id": NATIVE})
 }
@@ -72,7 +72,10 @@ fn opencode_message(native: &str, id: &str, role: &str, text: &str, parent: Opti
     json!({"info": info, "parts": [{"id": format!("part_{id}"), "type": "text", "text": text}]})
 }
 
-async fn runner_bridge(f: &Fixture, session_ref: &str) -> (Bridge, crate::bridge::Launch) {
+pub(super) async fn runner_bridge(
+    f: &Fixture,
+    session_ref: &str,
+) -> (Bridge, crate::bridge::Launch) {
     let bridge = Bridge::with_shim_store_for_tests(
         Arc::new(crate::health::Health::default()),
         f.store.clone(),

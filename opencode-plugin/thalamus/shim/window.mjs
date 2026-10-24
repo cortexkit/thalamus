@@ -75,6 +75,7 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
 
   const hiddenMarker = (message, state) => midOf(message) === state.cut?.mid || midOf(message) === state.cut?.summary_mid;
   const snapshot = (state, map = ordinals, bits = tagRendered) => ({
+    seq: state.seq ?? 0,
     lineage: state.lineage, first_ordinal: state.first_ordinal, cut: state.cut ?? null,
     checkpoint: state.checkpoint, view: state.view, ordinals: ordinalRanges(map),
     render_tags: state.render_tags, tag_rendered: [...bits],
@@ -258,6 +259,7 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
   function push(change, { save = true, stage = true } = {}) {
     if (deleted) return;
     const prior = pending ?? current;
+    if (Number.isSafeInteger(change.seq) && change.seq < (prior.seq ?? 0)) return;
     if (Array.isArray(change.owned_ranges)) {
       let end = -1;
       for (const range of change.owned_ranges) {
@@ -275,6 +277,8 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
       }
       desired = change.pending_landings;
       if (stage) activateLandings(desired);
+      const needed = new Set([...desired, ...receipts].map((landing) => landing.id));
+      for (const id of templates.keys()) if (!needed.has(id)) templates.delete(id);
     }
     const rode = new Set([...receipts, ...steerReceipts].map((receipt) => receipt.id));
     const spentSlots = new Set([...receipts, ...steerReceipts].map((receipt) => receipt.slot));
@@ -349,6 +353,29 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
     unacknowledged = unacknowledged.filter((entry) => !ordinals.has(entry.mid));
     for (const mid of entries.keys()) if (ordinals.has(mid)) entries.delete(mid);
     steps = steps.filter((step) => !ordinals.has(step.included_through_mid));
+    if (Number.isSafeInteger(reply.seq)) {
+      current.seq = Math.max(current.seq ?? 0, reply.seq);
+      if (pending) pending.seq = Math.max(pending.seq ?? 0, reply.seq);
+    }
+    const retired = new Set([...(reply.acknowledged_proofs ?? []).map((proof) => proof.id), ...(reply.acknowledged_withdrawals ?? [])]);
+    if (retired.size) {
+      receipts = receipts.filter((receipt) => !retired.has(receipt.id));
+      steerReceipts = steerReceipts.filter((receipt) => !retired.has(receipt.id));
+      desired = desired.filter((landing) => !retired.has(landing.id));
+      staged = staged.filter((landing) => !retired.has(landing.id));
+      stagedSteers = stagedSteers.filter((steer) => !retired.has(steer.id));
+      nativeWithdrawals = nativeWithdrawals.filter((withdrawal) => !retired.has(withdrawal.id));
+      withdrawn = withdrawn.filter((id) => !retired.has(id));
+      for (const id of retired) { templates.delete(id); passed.delete(id); }
+      const retireStep = (step) => ({ ...step,
+        landings: (step.landings ?? []).filter((landing) => !retired.has(landing.id)),
+        steers: (step.steers ?? []).filter((id) => !retired.has(id)),
+        staged: (step.staged ?? []).filter((id) => !retired.has(id)),
+        withdrawn: (step.withdrawn ?? []).filter((id) => !retired.has(id)),
+        passed: (step.passed ?? []).filter((id) => !retired.has(id)) });
+      steps = steps.map(retireStep);
+      if (pending) pending.frame.steps = pending.frame.steps.map(retireStep);
+    }
   }
 
   function swapPending() {
@@ -403,7 +430,9 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
     get nativeWithdrawals() { return nativeWithdrawals; },
     get controlVersion() { return (pending ?? current).view.view_version; },
     get receipts() { return receipts; },
-    get landingState() { return { lineage: current.lineage, landing_receipts: receipts, steer_receipts: steerReceipts }; },
+    get landingState() { return { lineage: current.lineage, seq: current.seq ?? 0, landing_receipts: receipts, steer_receipts: steerReceipts,
+      landing_edits: (pending ?? current).view.edits.filter((edit) => edit.op === "append" && edit.field === "output"),
+      landing_templates: [...templates.values()], staged_landings: desired.map((landing) => landing.id), staged_steers: stagedSteers }; },
     get withdrawn() { return withdrawn; },
     get passed() { return [...passed]; },
     refresh(messages) {

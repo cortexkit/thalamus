@@ -92,6 +92,14 @@ export function connect(settings, sessionID, { push = () => {}, acknowledge = ()
   let watchRetryDelay = 100;
   const lifetime = new AbortController();
   const envelope = () => ({ protocol_version: 4, request_id: randomUUID(), session_id: sessionID });
+  function advance(reply) {
+    if (reply.seq === undefined) {
+      if (reply.acknowledged_proofs?.length || reply.acknowledged_withdrawals?.length) throw failure("invalid_reply");
+      return;
+    }
+    if (!Number.isSafeInteger(reply.seq) || reply.seq < 0) throw failure("invalid_reply");
+    seq = Math.max(seq, reply.seq);
+  }
   async function post(route, fields, encoded) {
     const request = { ...envelope(), ...fields };
     const body = encoded ? `${JSON.stringify({ ...request, messages: undefined }).slice(0, -1)},"messages":[${encoded.join(",")}]}`
@@ -103,12 +111,12 @@ export function connect(settings, sessionID, { push = () => {}, acknowledge = ()
   const queue = createQueue({ client: {
     async probe() {
       const state = await post("open", { session_id: sessionID });
-      if (state.accepted !== false) push(state);
+      if (state.accepted !== false) { advance(state); push(state); }
       return state;
     },
     batch: (request, encoded) => post("batch", request, encoded),
     chunk: (request) => post("chunk", request),
-  }, push, acknowledge, cost });
+  }, push, acknowledge: (reply) => { advance(reply); acknowledge(reply); }, cost });
   async function watch() {
     if (watching || closed) return;
     watching = true;
@@ -121,7 +129,8 @@ export function connect(settings, sessionID, { push = () => {}, acknowledge = ()
             undefined, performance.now() + 27_000, undefined, { method: "GET", signal: lifetime.signal });
           if (closed) break;
           if (reply.accepted === false) throw failure(reply.reason ?? "invalid_reply");
-          if (!Number.isSafeInteger(reply.seq) || reply.seq < seq) throw failure("invalid_reply");
+          if (!Number.isSafeInteger(reply.seq) || reply.seq < 0) throw failure("invalid_reply");
+          if (reply.seq <= seq) continue;
           seq = reply.seq;
           watchRetryDelay = 100;
           queue.available();
@@ -145,6 +154,7 @@ export function connect(settings, sessionID, { push = () => {}, acknowledge = ()
     if (closed) return Promise.reject(failure("closed"));
     if (!opening) opening = post("open", { session_id: sessionID }).then((state) => {
       if (state.accepted === false) throw failure(state.reason ?? "invalid_reply");
+      advance(state);
       queue.configure(state);
       watchRetryDelay = 100;
       push(state);

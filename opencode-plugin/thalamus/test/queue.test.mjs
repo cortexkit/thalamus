@@ -361,3 +361,94 @@ test("unreachable_watch_uses_exponential_backoff_and_resets_on_success", async (
     assert.equal(attempts.length, count + 1, "a successful watch resets the retry delay to 100 ms");
   } finally { connection.close(); }
 });
+
+
+test("a_batch_ack_fences_an_older_in_flight_watch_before_retiring_proofs", async () => {
+  const watching = deferred();
+  const acknowledged = deferred();
+  const fresh = deferred();
+  const states = [];
+  const after = [];
+  let held;
+  const server = createServer(async (request, response) => {
+    const url = new URL(request.url, "http://localhost");
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const value = request.method === "GET" ? Object.fromEntries(url.searchParams) : JSON.parse(Buffer.concat(chunks));
+    const reply = { protocol_version: 4, request_id: value.request_id };
+    if (url.pathname.endsWith("open")) Object.assign(reply, { seq: 1, lineage: "l", acked: null, render_tags: false });
+    else if (url.pathname.endsWith("watch")) {
+      after.push(+value.after_seq);
+      if (after.length === 1) { held = { response, reply }; watching.resolve(); return; }
+      if (after.length > 2) return;
+      Object.assign(reply, { seq: 4, pending_landings: [] });
+    } else Object.assign(reply, { seq: 3, accepted: true, assigned: value.messages.map((m, i) => ({ mid: m.mid, ordinal: i })) });
+    response.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(reply));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const connection = connect({ origin: `http://127.0.0.1:${server.address().port}`, token: "secret" }, "s", {
+    push: (state) => { states.push(state); if (state.seq === 4) fresh.resolve(); },
+    acknowledge: () => acknowledged.resolve(),
+  });
+  try {
+    await connection.open();
+    await watching.promise;
+    connection.enqueue({ lineage: "l", messages: [message("m")], steps: [] });
+    await acknowledged.promise;
+    held.response.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ ...held.reply, seq: 2, pending_landings: [{ id: "stale" }] }));
+    await fresh.promise;
+    assert.deepEqual(states.map((state) => state.seq), [1, 4]);
+    assert.deepEqual(after.slice(0, 2), [1, 3]);
+  } finally {
+    connection.close(); server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+
+test("a_two_mib_live_argument_uses_chunks_and_preserves_its_live_flag", async () => {
+  const chunks = [];
+  let sent;
+  let claimed;
+  const cost = createCost();
+  cost.start();
+  const queue = createQueue({ cost, client: {
+    async chunk(chunk) { chunks.push(Buffer.from(chunk.data, "base64")); claimed = chunk.sha256; return { accepted: true }; },
+    async batch(batch) { if (batch.messages.length) sent = batch.messages[0]; return { accepted: true, assigned: batch.messages.filter((message) => message.live !== true).map((message, ordinal) => ({ mid: message.mid, ordinal })) }; },
+  } });
+  queue.configure({ lineage: "l" });
+  const args = { large: "x".repeat(2 * 1024 * 1024) };
+  queue.enqueue({ messages: [{ mid: "live", live: true, tags: [], message: {
+    info: { id: "live", role: "assistant" }, parts: [{ id: "tool", type: "tool", callID: "call", tool: "read", state: { status: "running", input: args } }],
+  } }] });
+  assert.equal(cost.snapshot().serialized, 0);
+  await queue.idle();
+  assert.equal(sent.live, true);
+  assert.ok(sent.upload_id);
+  assert.equal(sent.message, undefined);
+  const payload = Buffer.concat(chunks);
+  assert.equal(createHash("sha256").update(payload).digest("hex"), claimed);
+  assert.deepEqual(JSON.parse(payload.toString("utf8")).parts[0].state.input, args);
+  assert.equal(queue.cursor, null, "a live payload cannot acquire a finished-message cursor");
+  queue.close();
+});
+
+test("a_live_payload_above_256_mib_is_refused_by_the_same_bound", async () => {
+  let refused;
+  const queue = createQueue({ push: (state) => { refused = state; }, client: {
+    async chunk() { assert.fail("an oversized live payload must not upload a prefix"); },
+    async batch(batch) {
+      assert.equal(batch.messages[0].live, true);
+      assert.ok(batch.messages[0].message_bytes > 256 * 1024 * 1024);
+      return { accepted: false, reason: "message_too_large" };
+    },
+  } });
+  queue.configure({ lineage: "l" });
+  queue.enqueue({ messages: [{ ...message("large-live", "x".repeat(300 * 1024 * 1024)), live: true }] });
+  await queue.idle();
+  assert.equal(refused.reason, "message_too_large");
+  assert.equal(queue.refusal, "message_too_large");
+  assert.equal(queue.cursor, null);
+  queue.close();
+});

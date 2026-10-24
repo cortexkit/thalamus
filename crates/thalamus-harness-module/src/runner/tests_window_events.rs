@@ -19,7 +19,13 @@ fn proof_for(f: &Fixture, submission: &str) -> String {
 
 async fn call(f: &Fixture, method: &str, params: Value) -> Value {
     let body = json!({"method":method,"params":params}).to_string();
-    serde_json::from_str(&f.runner.dispatch(&owner(), body.as_bytes()).await.unwrap()).unwrap()
+    serde_json::from_str(
+        &f.runner
+            .dispatch(&owner(), body.as_bytes())
+            .await
+            .unwrap_or_else(|error| panic!("{method} refused: {error:?}")),
+    )
+    .unwrap()
 }
 
 async fn batch(f: &Fixture, messages: Vec<Value>, steps: Vec<Step>) {
@@ -31,6 +37,7 @@ async fn batch_impl(f: &Fixture, messages: Vec<Value>, steps: Vec<Step>, point_r
     let messages = messages
         .into_iter()
         .map(|message| Message {
+            live: false,
             point_read,
             mid: message["info"]["id"].as_str().unwrap().into(),
             digest: store::transcript::digest(&message),
@@ -53,6 +60,53 @@ async fn batch_impl(f: &Fixture, messages: Vec<Value>, steps: Vec<Step>, point_r
         )
         .await
         .unwrap();
+}
+
+async fn chunked_message(
+    f: &Fixture,
+    bridge: &crate::bridge::Bridge,
+    launch: &crate::bridge::Launch,
+    message: Value,
+    live: bool,
+) -> Value {
+    use base64::Engine as _;
+    let raw = serde_json::to_vec(&message).unwrap();
+    let hash = format!("{:x}", sha2::Sha256::digest(&raw));
+    let upload = uuid::Uuid::new_v4().to_string();
+    let mid = message["info"]["id"].as_str().unwrap();
+    let mut offset = 0;
+    for bytes in raw.chunks(256 * 1024) {
+        let mut chunk = super::step_cost_wiring::envelope(4);
+        chunk["upload_id"] = json!(upload);
+        chunk["mid"] = json!(mid);
+        chunk["offset"] = json!(offset);
+        chunk["data"] = json!(base64::engine::general_purpose::STANDARD.encode(bytes));
+        offset += bytes.len();
+        chunk["final"] = json!(offset == raw.len());
+        chunk["sha256"] = json!(hash);
+        let (_, reply) = super::step_cost_wiring::post(
+            &bridge.url,
+            &launch.token,
+            crate::bridge::shim_v4::CHUNK,
+            &chunk.to_string(),
+        )
+        .await;
+        assert_eq!(reply["accepted"], true, "{reply}");
+    }
+    let mut request = super::step_cost_wiring::envelope(4);
+    request["lineage"] = json!(f.runner.session(&key()).unwrap().unwrap().lineage);
+    request["messages"] =
+        json!([{"mid":mid,"live":live,"upload_id":upload,"digest":hash,"tags":[]}]);
+    request["steps"] = json!([]);
+    let (_, reply) = super::step_cost_wiring::post(
+        &bridge.url,
+        &launch.token,
+        crate::bridge::shim_v4::BATCH,
+        &request.to_string(),
+    )
+    .await;
+    assert_eq!(reply["accepted"], true, "{reply}");
+    reply
 }
 
 fn tool_message(parent: &str, complete: bool) -> Value {
@@ -868,4 +922,257 @@ async fn watch_never_resends_an_unchanged_view() {
     let (_, large) = stable_view_work(2 * 1024 * 1024).await;
     assert_eq!(small, large, "watch work grew with an unchanged view");
     assert_eq!((large.view_decoded_bytes, large.view_encoded_bytes), (0, 0));
+}
+
+#[tokio::test]
+async fn an_idle_ordered_send_is_offered_when_the_next_owner_input_lands() {
+    let f = fixture();
+    let (_, _) = active(&f).await;
+    f.host.answer(&f.host.only(), "first answer", None);
+    let final_message = f
+        .host
+        .session(|session| serde_json::from_str(session.rows.last().unwrap()).unwrap());
+    batch(&f, vec![final_message], vec![]).await;
+    let waiting = call(&f, "session.send", json!({"send_id":"waiting", "prompt":"queued reminder", "delivery":["tool_result","turn_system","steer"]})).await;
+    assert_eq!(waiting["state"], "pending", "{waiting}");
+    let next = call(&f, "session.send", send("next owner input", "next")).await;
+    let state = f.runner.open(&key()).await.unwrap();
+    let offers = state.fields["pending_steers"].as_array().unwrap();
+    assert_eq!(
+        offers.len(),
+        1,
+        "the landed input did not promote the older queued send: {state:?}"
+    );
+    let id = offers[0]["id"].as_str().unwrap().to_owned();
+    let mid = offers[0]["mid"].as_str().unwrap().to_owned();
+    let input = f
+        .host
+        .session(|session| serde_json::from_str(session.rows.last().unwrap()).unwrap());
+    batch(
+        &f,
+        vec![input],
+        vec![Step {
+            staged: vec![id.clone()],
+            ..Default::default()
+        }],
+    )
+    .await;
+    let steer = f.host.session(|session| {
+        session
+            .rows
+            .iter()
+            .map(|raw| serde_json::from_str::<Value>(raw).unwrap())
+            .find(|message| message["info"]["id"] == mid)
+            .unwrap()
+    });
+    batch(
+        &f,
+        vec![steer],
+        vec![Step {
+            included_through_mid: Some(mid.clone()),
+            steers: vec![id],
+            ..Default::default()
+        }],
+    )
+    .await;
+    let delivered = call(&f, "send.status", json!({"send_id":"waiting"})).await;
+    assert_eq!(delivered["run_id"], next["run_id"]);
+    assert_eq!(delivered["delivered"], json!({"as":"step","ref":mid}));
+    let page = call(&f, "session.read", json!({})).await;
+    let reminders: Vec<_> = page["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| {
+            entry["message"]["parts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|part| part["text"] == "queued reminder")
+        })
+        .collect();
+    assert_eq!(reminders.len(), 1);
+    assert_eq!(reminders[0]["delivered_as"]["mode"], "steer");
+}
+
+#[tokio::test]
+async fn a_partial_user_point_read_never_freezes_the_input_before_its_parts_arrive() {
+    let f = fixture();
+    *f.host.half_write_next_user_row.lock().unwrap() = true;
+    call(&f, "session.send", send("half written", "partial")).await;
+    let session = f.runner.session(&key()).unwrap().unwrap();
+    assert!(f.host.point_reads.load(Ordering::SeqCst) >= 1);
+    assert_eq!(
+        f.runner
+            .store
+            .snapshot(&key(), |tx| tx.entry_catalog(&session.lineage))
+            .unwrap()
+            .entry_count,
+        0
+    );
+    f.host.finish_user_rows();
+    f.runner.observe_locked(&key()).await;
+    let entry = f
+        .runner
+        .store
+        .snapshot(&key(), |tx| tx.entry_at(&session.lineage, 0))
+        .unwrap()
+        .unwrap_or_else(|| {
+            panic!(
+                "input was not ingested: sends={} native={:?} points={}",
+                serde_json::to_string(
+                    &f.runner
+                        .store
+                        .read(&key(), |tx| tx.sends::<SendRecord>())
+                        .unwrap()
+                )
+                .unwrap(),
+                f.host.session(|session| session.rows.clone()),
+                f.host.point_reads.load(Ordering::SeqCst)
+            )
+        });
+    let value: Value = serde_json::from_str(&entry.raw).unwrap();
+    assert_eq!(value["parts"][0]["text"], "half written");
+    assert_eq!(
+        f.runner
+            .store
+            .snapshot(&key(), |tx| tx.entry_catalog(&session.lineage))
+            .unwrap()
+            .entry_count,
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_large_output_cap_is_safe_on_the_javascript_wire_without_changing_the_frozen_limit() {
+    let f = fixture();
+    let mut params = send("hello", "large cap");
+    params["generation"] = json!({"max_output_tokens":u64::MAX});
+    call(&f, "session.send", params).await;
+    let opened = f.runner.open(&key()).await.unwrap();
+    assert_eq!(
+        opened.fields["limits"]["max_output_tokens"],
+        9_007_199_254_740_991_u64
+    );
+    let session = f.runner.session(&key()).unwrap().unwrap();
+    assert_eq!(session.frozen["generation"]["max_output_tokens"], u64::MAX);
+}
+
+#[tokio::test]
+async fn a_chunkable_two_mib_live_call_is_private_and_replaced_by_its_finished_message() {
+    let f = fixture();
+    let (started, parent) = active(&f).await;
+    let (bridge, launch) = super::step_cost_wiring::runner_bridge(&f, &key()).await;
+    let live_count = || {
+        f.store
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT count(*) FROM harness_runner_live_call WHERE session_ref=?1",
+                    [key()],
+                    |row| row.get::<_, u64>(0),
+                )
+            })
+            .unwrap()
+    };
+    let mut live = tool_message(&parent, false);
+    let mut args = json!({"large":"x".repeat(2 * 1024 * 1024), "revision":1});
+    live["parts"][0]["state"]["input"] = args.clone();
+    f.host.history_reads.store(0, Ordering::SeqCst);
+    f.host.point_reads.store(0, Ordering::SeqCst);
+    let ack = chunked_message(&f, &bridge, &launch, live.clone(), true).await;
+    let page = call(&f, "session.read", json!({"max_bytes":4_000_000})).await;
+    assert_eq!(
+        page["messages"].as_array().unwrap().len(),
+        1,
+        "a live payload escaped as a finished entry"
+    );
+    assert_eq!(ack["assigned"], json!([]));
+    assert_eq!(
+        call(&f, "run.status", json!({"run_id":started["run_id"]})).await["state"],
+        "active"
+    );
+    let held = call(&f, "run.tool_calls", json!({"run_id":started["run_id"]})).await;
+    assert_eq!(held["calls"].as_array().unwrap().len(), 1);
+    assert_eq!(held["calls"][0]["args"], args);
+    assert_eq!(held["calls"][0]["outcome"], "indeterminate");
+    assert!(held["calls"][0].get("result_ordinal").is_none());
+    assert_eq!(live_count(), 1);
+    assert_eq!(f.host.history_reads.load(Ordering::SeqCst), 0);
+    assert!(f.host.point_reads.load(Ordering::SeqCst) <= 1);
+    args["revision"] = json!(2);
+    live["parts"][0]["state"]["input"] = args.clone();
+    chunked_message(&f, &bridge, &launch, live.clone(), true).await;
+    assert_eq!(
+        live_count(),
+        1,
+        "live updates accumulated instead of replacing the call"
+    );
+    let stored: String = f
+        .store
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT record FROM harness_runner_live_call WHERE session_ref=?1",
+                [key()],
+                |row| row.get(0),
+            )
+        })
+        .unwrap();
+    let stored: Value = serde_json::from_str(&stored).unwrap();
+    assert_eq!(stored["args"]["revision"], 2);
+    assert_eq!(stored["args"], args);
+    assert_eq!(
+        call(&f, "run.tool_calls", json!({"run_id":started["run_id"]})).await["calls"][0]["args"],
+        args
+    );
+    let mut finished = live.clone();
+    finished["info"]["time"]["completed"] = json!(6);
+    finished["info"]["finish"] = json!("tool-calls");
+    finished["parts"][0]["state"]["status"] = json!("completed");
+    finished["parts"][0]["state"]["output"] = json!("finished result");
+    chunked_message(&f, &bridge, &launch, finished, false).await;
+    assert_eq!(live_count(), 0, "finished ingest left the live copy behind");
+    let complete = call(&f, "run.tool_calls", json!({"run_id":started["run_id"]})).await;
+    assert_eq!(complete["calls"][0]["args"], args);
+    assert_eq!(complete["calls"][0]["outcome"], "succeeded");
+    assert_eq!(complete["calls"][0]["result_ordinal"], 1);
+    live["info"]["id"] = json!("next-live");
+    chunked_message(&f, &bridge, &launch, live, true).await;
+    assert_eq!(live_count(), 1);
+    // Deletion uses the same journaled lifetime cleanup as expiry, not a role op.
+    let mut deleted = f.runner.session(&key()).unwrap().unwrap();
+    deleted.ended_reason = Some("deleted".into());
+    f.runner.expire(&key(), deleted).await.unwrap();
+    assert_eq!(
+        live_count(),
+        0,
+        "session deletion did not erase live arguments"
+    );
+}
+
+#[tokio::test]
+async fn an_oversized_live_payload_refuses_by_name_and_ends_its_run() {
+    let f = fixture();
+    let (started, _) = active(&f).await;
+    let (bridge, launch) = super::step_cost_wiring::runner_bridge(&f, &key()).await;
+    let session = f.runner.session(&key()).unwrap().unwrap();
+    let mut request = super::step_cost_wiring::envelope(4);
+    request["lineage"] = json!(session.lineage);
+    request["messages"] =
+        json!([{"mid":"oversized-live","live":true,"message_bytes":256_u64 * 1024 * 1024 + 1}]);
+    request["steps"] = json!([]);
+    let (_, reply) = super::step_cost_wiring::post(
+        &bridge.url,
+        &launch.token,
+        crate::bridge::shim_v4::BATCH,
+        &request.to_string(),
+    )
+    .await;
+    assert_eq!(reply["reason"], "message_too_large", "{reply}");
+    let status = call(&f, "run.status", json!({"run_id":started["run_id"]})).await;
+    assert_eq!(status["state"], "interrupted", "{status}");
+    assert_eq!(status["reason"], "message_too_large", "{status}");
+    assert_eq!(
+        f.runner.open(&key()).await.unwrap().fields["refusal"]["reason"],
+        "message_too_large"
+    );
 }

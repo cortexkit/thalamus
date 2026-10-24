@@ -273,7 +273,9 @@ impl Runner {
             if state["native_unlimited"]==true {run=None;}
             let facts=match &run {Some(run)=>tx.run_facts(&session.lineage,&run.run_id)?,None=>None};
             let steps=facts.as_ref().map_or(0,|facts|facts.completed_steps);
-            state["limits"] = json!({"max_output_tokens":limits.max_output_tokens,"max_steps":limits.max_steps.map(|max|max.min((1<<53)-1)),"run_id":run.as_ref().map(|r| &r.run_id),"start_mid":run.as_ref().and_then(|run|run.start_message.as_deref()),"completed_steps":steps,"completed_through_ordinal":facts.as_ref().and_then(|facts|facts.final_assistant),"final_step":limits.max_steps.is_some_and(|max| steps + 1 >= max)});
+            // Wire limits must be exact JavaScript integers. OpenCode still applies
+            // the model's smaller output limit; the frozen contract value is unchanged.
+            state["limits"] = json!({"max_output_tokens":limits.max_output_tokens.map(|cap|cap.min((1<<53)-1)),"max_steps":limits.max_steps.map(|max|max.min((1<<53)-1)),"run_id":run.as_ref().map(|r| &r.run_id),"start_mid":run.as_ref().and_then(|run|run.start_message.as_deref()),"completed_steps":steps,"completed_through_ordinal":facts.as_ref().and_then(|facts|facts.final_assistant),"final_step":limits.max_steps.is_some_and(|max| steps + 1 >= max)});
             state["native_run_ids"] = json!(true);
             let mut ordered_pending=Vec::new();
             for send in &sends {if let Some(slot)=super::tool_result::slot(send) {if let Some(landing)=pending.remove(&slot) {ordered_pending.push(landing);}}}
@@ -406,6 +408,23 @@ impl WindowIngest for Runner {
         if session.expired_at.is_some() {
             return Err("session_expired");
         }
+        // Live payloads use the same bounded chunk transport, but never acquire
+        // a transcript ordinal. Only a later finished message can enter history.
+        let (live, finished): (Vec<_>, Vec<_>) = std::mem::take(&mut batch.messages)
+            .into_iter()
+            .partition(|message| message.live);
+        batch.messages = finished;
+        for message in live {
+            if message.message["info"]["id"] != message.mid
+                || message.message["info"]["role"] != "assistant"
+            {
+                return Err("invalid_message");
+            }
+            batch.steps.push(crate::bridge::shim_v4::Step {
+                live: Some(message.message),
+                ..Default::default()
+            });
+        }
         for message in &mut batch.messages {
             if !message.point_read
                 || self
@@ -465,6 +484,7 @@ impl WindowIngest for Runner {
                 .ok_or("carrier_missing")?;
             let message: Value = serde_json::from_str(raw.get()).map_err(|_| "invalid_message")?;
             batch.messages.push(crate::bridge::shim_v4::Message {
+                live: false,
                 point_read: false,
                 mid,
                 digest: store::transcript::digest(&message),
@@ -732,10 +752,12 @@ impl WindowIngest for Runner {
                     if run.terminal() || run.calls_lineage_changed { continue; }
                     let row = super::read::parse_rows(vec![serde_json::value::RawValue::from_string(live.to_string()).expect("batch JSON")]);
                     for call in super::tool_calls::unfinished_calls(&row[0], tx.entry_catalog(&session.lineage)?.entry_count, &session.registrations) {
+                        tx.put_live_call(&owner, mid, &call)?;
                         closed_result |= tx.upsert_call(&owner,mid,&call)?;
                     }
                 }
                 for (((message, assigned), owner), fresh) in batch.messages.iter().zip(&assigned).zip(&owners).zip(&fresh) {
+                    tx.clear_live_message(&message.mid)?;
                     if !fresh { continue; }
                     let Some(owner) = owner else { continue };
                     let Some(run) = tx.run_state::<super::RunRecord>(owner)? else { continue };

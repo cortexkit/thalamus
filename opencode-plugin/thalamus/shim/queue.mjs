@@ -92,6 +92,7 @@ export function createQueue({ client, acknowledge = () => {}, push = () => {}, c
             const message = entry.message ?? entry;
             const raw = serialize(message);
             const item = { mid: entry.mid ?? message.info.id,
+              ...(entry.live === true ? { live: true } : {}),
               ...(entry.point_read === true ? { point_read: true } : {}),
               digest: entry.digest ?? createHash("sha256").update(raw).digest("hex"),
               tags: entry.tags ?? [],
@@ -158,12 +159,13 @@ export function createQueue({ client, acknowledge = () => {}, push = () => {}, c
               if (reply.reason === "message_too_large") { refusal = reply.reason; return; }
               throw Object.assign(new Error(reply.reason ?? "invalid_ack"), { code: reply.reason });
             }
-            if (messages.length && (reply.assigned?.length !== messages.length ||
-                reply.assigned.some((assigned, index) => assigned.mid !== messages[index].mid))) {
+            const finished = messages.filter((message) => message.live !== true);
+            if (messages.length && (reply.assigned?.length !== finished.length ||
+                reply.assigned.some((assigned, index) => assigned.mid !== finished[index].mid))) {
               throw new Error("invalid_ack");
             }
             available();
-            if (messages.length) cursor = reply.assigned.at(-1);
+            if (reply.assigned?.length) cursor = reply.assigned.at(-1);
             if (report === resync) report = null;
             if (stepRefusal === sentRefusal) stepRefusal = null;
             acknowledge(reply);

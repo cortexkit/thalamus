@@ -211,6 +211,28 @@ impl Tx<'_> {
         self.tx.query_row("SELECT EXISTS(SELECT 1 FROM harness_runner_call WHERE session_ref=?1 AND run_id=?2 AND outcome IN ('pending','indeterminate'))",params![self.session_ref,id],|row| row.get(0))
     }
 
+    pub(crate) fn put_live_call(
+        &self,
+        run: &str,
+        mid: &str,
+        call: &cortexkit_role_llm_runner::tool_calls::RunToolCall,
+    ) -> rusqlite::Result<()> {
+        encoded(Kind::Call);
+        let record = encode(call)?;
+        if self.tx.execute("INSERT INTO harness_runner_live_call(session_ref,run_id,native_mid,position,tool_call_id,record) VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(session_ref,native_mid,position) DO UPDATE SET run_id=excluded.run_id,tool_call_id=excluded.tool_call_id,record=excluded.record WHERE record!=excluded.record",params![self.session_ref,run,mid,call.position.unwrap_or(0),call.tool_call_id,record])? > 0 {
+            written(Kind::Call);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn clear_live_message(&self, mid: &str) -> rusqlite::Result<()> {
+        self.tx.execute(
+            "DELETE FROM harness_runner_live_call WHERE session_ref=?1 AND native_mid=?2",
+            params![self.session_ref, mid],
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn pending_call_mids(&self) -> rusqlite::Result<Vec<String>> {
         self.tx.prepare("SELECT native_mid FROM harness_runner_call WHERE session_ref=?1 AND outcome='pending' UNION SELECT mid FROM harness_runner_native_pending WHERE session_ref=?1")?
             .query_map([self.session_ref], |row| row.get(0))?.collect()

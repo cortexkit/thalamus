@@ -204,6 +204,7 @@ impl Fixture {
                     return None;
                 }
                 Some(Message {
+                    live: false,
                     point_read: false,
                     mid: message["info"]["id"].as_str().unwrap_or_default().into(),
                     digest: store::transcript::digest(&message),
@@ -1892,6 +1893,7 @@ async fn an_outcome_recorded_just_before_a_restart_is_picked_up_by_the_next_runn
     assert!(!delivered(&f.runner.poll(&mut stream).unwrap()));
 
     // The outcome is recorded, and the module stops before its runner records it.
+    steer_races::publish_first_delivery(&f);
     f.ledger
         .lock()
         .unwrap()

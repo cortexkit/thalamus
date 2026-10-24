@@ -3,6 +3,9 @@
 -- Older builds still refuse startup if this store contains runner sessions whose
 -- entries were pruned below a cut: their catalog invariant requires the prefix.
 -- Deployment must check semantic rollback compatibility as well as schema versions.
+-- Externalized cursor maps and new content tables also need that deployment check:
+-- older binaries can break continuations or retain live arguments after expiry
+-- even when the transcript is unpruned.
 CREATE TABLE harness_runner_window (
     session_ref TEXT NOT NULL, lineage TEXT NOT NULL,
     first_ordinal INTEGER NOT NULL DEFAULT 0 CHECK (first_ordinal >= 0),
@@ -73,6 +76,12 @@ WHERE outcome IN ('pending','indeterminate');
 CREATE TABLE harness_runner_native_pending (
     session_ref TEXT NOT NULL, mid TEXT NOT NULL,
     PRIMARY KEY(session_ref, mid)
+) WITHOUT ROWID;
+CREATE TABLE harness_runner_live_call (
+    session_ref TEXT NOT NULL, run_id TEXT NOT NULL,
+    native_mid TEXT NOT NULL, position INTEGER NOT NULL,
+    tool_call_id TEXT NOT NULL, record TEXT NOT NULL,
+    PRIMARY KEY(session_ref, native_mid, position)
 ) WITHOUT ROWID;
 CREATE TABLE harness_runner_run_steer (
     session_ref TEXT NOT NULL, run_id TEXT NOT NULL, seq INTEGER NOT NULL, send_id TEXT NOT NULL,

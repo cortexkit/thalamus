@@ -551,6 +551,9 @@ impl Runner {
             Err(_) => host::HostState::Unknown,
         };
         let mut sends: Vec<SendRecord> = self.store.read(session_ref, |tx| tx.live_sends())?;
+        // Confirm handed-off inputs before choosing modes for older queued sends.
+        // A newly landed owner input can open the run those sends must join.
+        sends.sort_by_key(|send| send.delivery.is_empty());
         let mut runs: Vec<RunRecord> = self.store.read(session_ref, |tx| tx.live_runs())?;
         for send in &sends {
             let ids = self
@@ -945,22 +948,20 @@ impl Runner {
             if send.reconcile_deadline_ms.take().is_some() {
                 changed_sends.push(index);
             }
-            // The first input must be available before the shim opens its initial
-            // view. A confirmed handoff gives its exact id; one point read can
-            // ingest it without waiting for a transform that needs that view.
             if matches!(receipt.state, ReceiptState::Landed { .. })
-                && !point_read
-                && send.first
-                && runs.iter().any(|run| {
-                    run.run_id == send.run_id
-                        && run.send_id == send.send_id
-                        && run.state == "pending"
-                })
-                && self
-                    .store
-                    .snapshot(session_ref, |tx| tx.entry_catalog(&session.lineage))?
-                    .entry_count
-                    == 0
+                && send.delivered.as_ref().is_some_and(|d| d.r#as == "unknown")
+            {
+                // A final role receipt stays final, but the native ledger must still
+                // record late evidence without reopening the run that timed out.
+                events.push(
+                    json!({"event":"landed_late", "send_id":send.send_id, "run_id":send.run_id}),
+                );
+                continue;
+            }
+            // A handoff names its input, but a half-written row is not landing
+            // evidence. Recover at most one missing input by exact id per pass.
+            let ordered_steer = send.ordered.is_some() && send.delivery == "steer";
+            if matches!(receipt.state, ReceiptState::Landed { .. }) && !point_read && !ordered_steer
             {
                 if let Some(ids) = &receipt.host_metadata {
                     if self
@@ -1021,15 +1022,17 @@ impl Runner {
                     }
                 }
             }
-            if matches!(receipt.state, ReceiptState::Landed { .. })
-                && send.delivered.as_ref().is_some_and(|d| d.r#as == "unknown")
-            {
-                // A final role receipt stays final, but the native ledger must still
-                // record late evidence without reopening the run that timed out.
-                events.push(
-                    json!({"event":"landed_late", "send_id":send.send_id, "run_id":send.run_id}),
-                );
-                continue;
+            if matches!(receipt.state, ReceiptState::Landed { .. }) && !ordered_steer {
+                let assigned = match &receipt.host_metadata {
+                    Some(ids) => self
+                        .store
+                        .snapshot(session_ref, |tx| tx.message_assignment(&ids.message_id.0))?
+                        .is_some(),
+                    None => false,
+                };
+                if !assigned {
+                    continue;
+                }
             }
             // OpenCode can write a steer's user row while a tool call is held.
             // A native HostHistory receipt proves the user-row write, not that a later

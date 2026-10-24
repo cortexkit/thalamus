@@ -70,6 +70,8 @@ pub struct Tag {
 pub struct Message {
     pub mid: String,
     #[serde(default)]
+    pub live: bool,
+    #[serde(default)]
     pub point_read: bool,
     #[serde(default)]
     pub tag_rendered: Option<bool>,

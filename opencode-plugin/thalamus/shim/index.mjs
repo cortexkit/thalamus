@@ -434,24 +434,29 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
             steers: (step.steers ?? []).filter((id) => durableSteers.has(id)),
             landings: (step.landings ?? []).filter((receipt) => durable.has(receipt.id)) }));
           const control = { included_through_mid: null, staged,
-            steers: [...durableSteers], landings: state.durableReceipts, withdrawn, live: state.live, passed: state.window.passed };
-          const extra = staged.length || durableSteers.size || state.durableReceipts.length || withdrawn.length || state.live || control.passed.length ? [control] : [];
+            steers: [...durableSteers], landings: state.durableReceipts, withdrawn, passed: state.window.passed };
+          const extra = staged.length || durableSteers.size || state.durableReceipts.length || withdrawn.length || control.passed.length ? [control] : [];
+          const live = () => state.live ? [{ mid: state.live.info.id, live: true, message: state.live, tags: [] }] : [];
           const replay = () => {
             const input = state.window.replay();
             const messages = new Map(input.messages.map((m) => [m.mid, m]));
             for (const [mid, message] of state.pendingMessages) if (!messages.has(mid)) messages.set(mid, message);
             return { lineage: state.window.lineage,
-              messages: [...messages.values()].filter((message) => !uncommittedNative.has(message.mid)),
+              messages: [...messages.values()].filter((message) => !uncommittedNative.has(message.mid)).concat(live()),
               steps: [...evidence(input.steps), ...extra], ...(refusal ? { refusal } : {}) };
           };
           const messages = [...(batch.messages ?? [])];
           for (const [mid, entry] of state.pendingMessages) if (!state.queuedEvents.has(mid)) { messages.push(entry); state.queuedEvents.add(mid); }
-          state.connection.enqueue({ lineage: state.window.lineage, messages: messages.filter((message) => !uncommittedNative.has(message.mid)),
+          state.connection.enqueue({ lineage: state.window.lineage, messages: messages.filter((message) => !uncommittedNative.has(message.mid)).concat(live()),
             steps: [...evidence(batch.steps ?? []), ...extra], ...(refusal ? { refusal } : {}), replay });
         };
         const push = (change) => {
           if (state.deleted) return;
             try {
+              if (Number.isSafeInteger(change.seq)) {
+                if (state.controlSeq !== undefined && change.seq < state.controlSeq) return;
+                state.controlSeq = change.seq;
+              }
               rides.observe(sessionID, change);
              if (Object.hasOwn(change, "limits")) state.limits = runLimitsOf(change.limits);
               if (Object.hasOwn(change, "refusal")) state.refusal = change.refusal;
@@ -462,6 +467,9 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
              if (change.reason === "message_too_large") state.refusal = { reason: change.reason };
             if (change.reopen) { state.reopen = true; return; }
             if (state.window) {
+              if (change.lineage && change.lineage !== state.window.lineage) {
+                state.pendingMessages.clear(); state.queuedEvents.clear(); state.live = null; state.observed = null;
+              }
               state.window.push(change, { stage: false });
               const retained = new Set(state.window.receipts.map((receipt) => receipt.id));
               state.durableReceipts = state.durableReceipts.filter((receipt) => retained.has(receipt.id));
@@ -489,11 +497,25 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
         };
         state.connection = connect(settings, sessionID, { push, acknowledge: (reply) => {
           try {
-            for (const assigned of reply.assigned ?? []) { state.pendingMessages.delete(assigned.mid); state.queuedEvents.delete(assigned.mid); }
+            for (const assigned of [...(reply.assigned ?? []), ...(reply.acknowledged_proofs ?? []).map((proof) => proof.entry).filter(Boolean)]) { state.pendingMessages.delete(assigned.mid); state.queuedEvents.delete(assigned.mid); }
             state.window?.acknowledge(reply);
+            if (Number.isSafeInteger(reply.seq)) state.controlSeq = Math.max(state.controlSeq ?? 0, reply.seq);
+            if (reply.acknowledged_proofs?.length || reply.acknowledged_withdrawals?.length) {
+              const retained = new Set(state.window.receipts.map((receipt) => receipt.id));
+              state.durableReceipts = state.durableReceipts.filter((receipt) => retained.has(receipt.id));
+              const steers = new Set(state.window.steerReceipts.map((receipt) => receipt.id));
+              state.durableSteers = state.durableSteers.filter((receipt) => steers.has(receipt.id));
+              for (const id of [...(reply.acknowledged_proofs ?? []).map((proof) => proof.id), ...(reply.acknowledged_withdrawals ?? [])]) {
+                state.durableNativeStages.delete(id); state.durableWithdrawals.delete(id);
+              }
+              // Retire proof metadata without losing edits already sent to the
+              // model. This off-hook sidecar remains authoritative after a crash.
+              state.ackSaving = state.persistence?.saveLanding(state.window.landingState).catch((error) => { state.error = error; });
+            }
           } catch (error) { state.error = error; }
          }, cost });
         const initialize = (initial) => {
+            state.controlSeq = Math.max(state.controlSeq ?? 0, initial.seq ?? 0);
             if (initial.limits != null && state.limits === null) state.limits = runLimitsOf(initial.limits);
             state.nativeRunIds ??= initial.native_run_ids === true;
             state.serverUnlimited ??= initial.native_unlimited === true;
@@ -528,12 +550,6 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
        if (state.error) throw state.error;
        if (!state.window) throw failure("invalid_reply");
         if (state.refusal) throw failure(state.refusal.reason);
-        const assistant = messages.at(-1);
-        if (assistant?.info?.role === "assistant" && typeof assistant.info.time?.completed !== "number") {
-          // OpenCode creates the assistant before the first transform. Its initial
-          // info event can precede this connection, but the request retains it.
-          state.observed = { info: assistant.info, parts: assistant.parts.map((part) => ({ ...part })) };
-        }
         if (!refusal) await state.window.before(messages, (model) => rides.before({ settings, sessionID, model, push: (change) => state.window.push(change) }));
         const batch = refusal ? { lineage: state.window.lineage, messages: [], steps: [], refusal } : state.window.step(messages, (frame) => stepBudget(state, frame));
         if (batch.landing_changed) {
@@ -634,18 +650,24 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
     },
     // Idle is not a transcript boundary: the next turn reuses its rendered
     // prefix. Deletion alone releases the window and its persisted view.
-    event(event, sessionID) {
+    event(event, sessionID, managed = true) {
       const type = event?.type;
       if (type === "session.deleted") this.forget(sessionID);
       if (type === "message.removed" || type === "message.part.removed") sessions.get(sessionID)?.window?.remove(event?.properties?.messageID);
-      const state = sessions.get(sessionID);
-      if (!state?.connection || state.deleted) return;
       const info = event?.properties?.info;
       const part = event?.properties?.part;
+      let state = sessions.get(sessionID);
+      if (!state && managed && type === "message.updated" && info?.role === "assistant") {
+        // The assistant's first info event precedes the transform, whose input
+        // contains only older history. Keep that one active message for tool events.
+        state = { cursor: null, maxBody: 0, view: null, limits: null, tail: Promise.resolve() };
+        sessions.set(sessionID, state);
+      }
+      if (!state || state.deleted) return;
       if (type === "message.updated" && info?.role === "assistant") {
-        if (state.observed?.info.id !== info.id) state.observed = { info, parts: [] };
+        if (state.observed?.info.id !== info.id) { state.observed = { info, parts: [] }; state.live = null; }
         else state.observed.info = info;
-        if (typeof info.time?.completed === "number") {
+        if (typeof info.time?.completed === "number" && state.window) {
           state.live = null;
           // The final answer never reaches another transform. Request an exact
           // host read, since event delivery can race the last tool-part update.
@@ -658,7 +680,7 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
         else state.observed.parts[at] = part;
         if (part.type === "tool" && part.state?.status !== "pending") {
           state.live = { info: state.observed.info, parts: state.observed.parts.filter((p) => p.type === "tool").map((p) => ({ id: p.id, type: p.type, callID: p.callID, tool: p.tool, state: { input: p.state?.input, status: p.state?.status } })) };
-          state.enqueue();
+          state.enqueue?.();
         }
       } else if (type === "message.part.delta" && state.observed?.info.id === event?.properties?.messageID) {
         const props = event.properties;
@@ -671,6 +693,7 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
       const state = sessions.get(sessionID);
       await state?.opening;
       await state?.stageSaving;
+      await state?.ackSaving;
       await state?.persistence?.flush();
       if (state?.error) throw state.error;
     },

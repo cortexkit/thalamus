@@ -187,7 +187,9 @@ export function createBridge({ env = process.env, now = () => performance.now(),
     event(input) {
       const event = input?.event;
       const sessionID = eventSession(event);
-      shim.event(event, sessionID);
+      const state = sessions.get(sessionID);
+      if (state && !state.admitted && event?.type === "message.updated" && event.properties?.info?.role === "assistant") state.assistantInfo = event;
+      shim.event(event, sessionID, state?.runnerManaged === true);
       if (event?.type === "session.created") startAdmission(sessionID);
       observe("event", sessionID, { event });
       if (event?.type === "session.deleted") sessions.delete(sessionID);
@@ -221,7 +223,12 @@ export function createBridge({ env = process.env, now = () => performance.now(),
         });
         return { sessionID, payload: { message_ids: messageIDs, message_count: messages.length } };
       }, async (sessionID, state) => {
-        if (state.runnerManaged) await shim.step(settings, sessionID, output.messages, hostRefusal);
+        if (state.runnerManaged) {
+          // Admission can finish after the assistant's first info event. Replay
+          // that one event before streaming, without reading the history array.
+          if (state.assistantInfo) { shim.event(state.assistantInfo, sessionID); state.assistantInfo = null; }
+          await shim.step(settings, sessionID, output.messages, hostRefusal);
+        }
       }).finally(() => {
         if (env.THALAMUS_SHIM_TIMING === "1") {
           try { report({ code: "THALAMUS_SHIM_STEP_TIME", hook_ms: now() - started }); } catch {}

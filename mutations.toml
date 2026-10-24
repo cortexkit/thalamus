@@ -16752,11 +16752,11 @@ guards = "An incomplete native user point read is not accepted as a delivered in
 file = "crates/thalamus-harness-module/src/runner/events.rs"
 old = "rows.iter().any(|row| {"
 new = "rows.iter().any(|row| { if row.id == ids.message_id.0 { return true; } // NON-VACUITY BREAK"
-test_file = "crates/thalamus-harness-module/src/runner/tests_steer.rs"
+test_file = "crates/thalamus-harness-module/src/runner/tests_window_events.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
 target = "--lib"
-expect_red = ["runner::tests::steer_races::a_half_written_user_row_is_ingested_only_once_its_parts_are_written"]
+expect_red = ["runner::tests::window_events::a_partial_user_point_read_never_freezes_the_input_before_its_parts_arrive"]
 select = "expected"
 timeout_s = 600
 build_timeout_s = 1800
@@ -16765,8 +16765,8 @@ build_timeout_s = 1800
 id = "harness-runner-joined-run-id-durable"
 guards = "A queued steer persists the run it joined across restart."
 file = "crates/thalamus-harness-module/src/runner/events.rs"
-old = "tx.put_send(&send.send_id, send)?;"
-new = "let mut forgotten = send.clone(); forgotten.run_id = \"lost\".into(); tx.put_send(&forgotten.send_id, &forgotten)?; // NON-VACUITY BREAK"
+old = "send.run_id = active.run_id.clone();"
+new = 'send.run_id = "lost".into(); // NON-VACUITY BREAK'
 test_file = "crates/thalamus-harness-module/src/runner/tests_send_status.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
@@ -16811,7 +16811,7 @@ id = "oc1-open-call-reserves-unfinished-slot"
 guards = "A live call reserves the next transcript ordinal without committing its unfinished body."
 file = "crates/thalamus-harness-module/src/runner/window.rs"
 old = "tx.entry_catalog(&session.lineage)?.entry_count,"
-new = "tx.entry_catalog(&session.lineage)?.entry_count + 1, // NON-VACUITY BREAK"
+new = "tx.entry_catalog(&session.lineage)?.entry_count + 1 /* NON-VACUITY BREAK */,"
 test_file = "crates/thalamus-harness-module/src/runner/tests_usage.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
@@ -16824,9 +16824,9 @@ build_timeout_s = 1800
 [[control]]
 id = "harness-runner-entry-delivery-projection"
 guards = "Batch ingestion freezes delivery metadata on each delivered native input."
-file = "crates/thalamus-harness-module/src/runner/window.rs"
-old = "self.entry_deliveries(&sends).map_err(|_| UNREADABLE)?"
-new = "std::collections::BTreeMap::<String,String>::new() /* NON-VACUITY BREAK */"
+file = "crates/thalamus-harness-module/src/runner/store/entries.rs"
+old = "input.delivered_as,"
+new = "None::<&str>, /* NON-VACUITY BREAK */"
 test_file = "crates/thalamus-harness-module/src/runner/tests_projections.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
@@ -16999,11 +16999,181 @@ timeout_s = 60
 id = "opencode-s5-held-call-event"
 guards = "A running tool is observable even when the assistant info event preceded the first shim connection."
 file = "opencode-plugin/thalamus/shim/index.mjs"
-old = 'state.observed = { info: assistant.info, parts: assistant.parts.map((part) => ({ ...part })) };'
-new = 'state.observed = undefined; // NON-VACUITY BREAK'
+old = 'if (!state && managed && type === "message.updated" && info?.role === "assistant") {'
+new = 'if (false && !state && managed && type === "message.updated" && info?.role === "assistant") { // NON-VACUITY BREAK'
 test_file = "opencode-plugin/thalamus/test/staging.test.mjs"
 runner = "command"
 command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/staging.test.mjs"]
 test_count_pattern = "# tests {count}\n# suites"
 expect_red = ["held_call_is_reported_when_its_info_event_precedes_the_connection"]
 timeout_s = 60
+
+[[control]]
+id = "opencode-s5-retire-steer-history"
+guards = "Ordinary hook batches contain only outstanding steer evidence after durable acknowledgements."
+file = "opencode-plugin/thalamus/shim/index.mjs"
+old = 'state.durableSteers = state.durableSteers.filter((receipt) => steers.has(receipt.id));'
+new = 'state.durableSteers = state.durableSteers; // NON-VACUITY BREAK'
+test_file = "opencode-plugin/thalamus/test/staging.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/staging.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["ordinary_hook_batches_do_not_replay_acknowledged_steer_history"]
+timeout_s = 60
+
+[[control]]
+id = "opencode-s5-ack-fences-watch"
+guards = "A batch acknowledgement fences older in-flight watch state before proof retirement."
+file = "opencode-plugin/thalamus/shim/transport.mjs"
+old = '}, push, acknowledge: (reply) => { advance(reply); acknowledge(reply); }, cost });'
+new = '}, push, acknowledge: (reply) => { acknowledge(reply); }, cost }); // NON-VACUITY BREAK'
+test_file = "opencode-plugin/thalamus/test/queue.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/queue.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["a_batch_ack_fences_an_older_in_flight_watch_before_retiring_proofs"]
+timeout_s = 60
+
+[[control]]
+id = "opencode-s5-retired-landing-history"
+guards = "Retiring a landing proof preserves the rendered history before the full view push is persisted."
+file = "opencode-plugin/thalamus/shim/window.mjs"
+old = 'landing_edits: (pending ?? current).view.edits.filter((edit) => edit.op === "append" && edit.field === "output"),'
+new = 'landing_edits: [], // NON-VACUITY BREAK'
+test_file = "opencode-plugin/thalamus/test/staging.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/staging.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["acknowledged_landing_keeps_its_rendered_history_after_restart_and_rejects_stale_offers"]
+timeout_s = 60
+
+[[control]]
+id = "opencode-s5-retire-templates"
+guards = "Acknowledged and withdrawn landing templates are not retained as session history."
+file = "opencode-plugin/thalamus/shim/window.mjs"
+old = 'for (const id of retired) { templates.delete(id); passed.delete(id); }'
+new = 'for (const id of retired) { passed.delete(id); } // NON-VACUITY BREAK'
+test_file = "opencode-plugin/thalamus/test/staging.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/staging.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["acknowledged_steers_and_templates_do_not_accumulate_in_step_evidence"]
+timeout_s = 60
+
+[[control]]
+id = "opencode-s5-promote-owner-before-queued-send"
+guards = "A newly landed owner input opens its run before an older idle queued send chooses a delivery mode."
+file = "crates/thalamus-harness-module/src/runner/events.rs"
+old = 'sends.sort_by_key(|send| send.delivery.is_empty());'
+new = 'sends.sort_by_key(|_| false); // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-module/src/runner/tests_window_events.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::window_events::an_idle_ordered_send_is_offered_when_the_next_owner_input_lands"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "opencode-s5-large-output-cap-wire"
+guards = "An output cap above JavaScript's exact integer range remains usable without changing the session's frozen cap."
+file = "crates/thalamus-harness-module/src/runner/window.rs"
+old = 'limits.max_output_tokens.map(|cap|cap.min((1<<53)-1))'
+new = 'limits.max_output_tokens /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/runner/tests_window_events.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::window_events::a_large_output_cap_is_safe_on_the_javascript_wire_without_changing_the_frozen_limit"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "opencode-s5-live-never-finished"
+guards = "An unfinished live-call payload never acquires a finished-entry ordinal or appears in session.read."
+file = "crates/thalamus-harness-module/src/runner/window.rs"
+old = 'partition(|message| message.live)'
+new = 'partition(|_| false /* NON-VACUITY BREAK */)'
+test_file = "crates/thalamus-harness-module/src/runner/tests_window_events.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::window_events::a_chunkable_two_mib_live_call_is_private_and_replaced_by_its_finished_message"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "opencode-s5-live-finished-replaces"
+guards = "Finished-message ingestion deletes the current live state in the same transaction."
+file = "crates/thalamus-harness-module/src/runner/window.rs"
+old = 'tx.clear_live_message(&message.mid)?;'
+new = 'let _ = &message.mid; // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-module/src/runner/tests_window_events.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::window_events::a_chunkable_two_mib_live_call_is_private_and_replaced_by_its_finished_message"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "opencode-s5-live-erased"
+guards = "Session deletion and expiry erase the dedicated live-call content table."
+file = "crates/thalamus-harness-module/src/runner/store/retention.rs"
+old = '    "harness_runner_live_call",'
+new = '    // NON-VACUITY BREAK: omit live-call content from erasure'
+test_file = "crates/thalamus-harness-module/src/runner/tests_window_events.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::window_events::a_chunkable_two_mib_live_call_is_private_and_replaced_by_its_finished_message"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "opencode-s5-live-keeps-newest"
+guards = "A repeated live-call update replaces that call's arguments instead of preserving stale live state."
+file = "crates/thalamus-harness-module/src/runner/store/records.rs"
+old = 'WHERE record!=excluded.record'
+new = 'WHERE 0 /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/runner/tests_window_events.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::window_events::a_chunkable_two_mib_live_call_is_private_and_replaced_by_its_finished_message"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "opencode-s5-live-flag-chunked"
+guards = "Chunked live payloads retain their live flag without acquiring a finished cursor."
+file = "opencode-plugin/thalamus/shim/queue.mjs"
+old = '...(entry.live === true ? { live: true } : {}),'
+new = '...{}, /* NON-VACUITY BREAK */'
+test_file = "opencode-plugin/thalamus/test/queue.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/queue.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["a_two_mib_live_argument_uses_chunks_and_preserves_its_live_flag"]
+timeout_s = 60
+
+[[control]]
+id = "opencode-s5-live-size-seals-run"
+guards = "An oversized live payload uses the common named refusal and cannot leave its run open."
+file = "crates/thalamus-harness-module/src/runner/window.rs"
+old = 'tx.refuse_window(reason, self.now())?;'
+new = 'let _ = (reason, self.now()); // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-module/src/runner/tests_window_events.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::window_events::an_oversized_live_payload_refuses_by_name_and_ends_its_run"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
