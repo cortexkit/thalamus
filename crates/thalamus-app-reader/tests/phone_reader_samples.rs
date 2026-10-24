@@ -50,6 +50,58 @@ fn the_part_key_samples_are_complete_and_their_checksums_verify() {
     verify_published_set("test-vectors/phone-reader-broca-v2-keys", 8);
 }
 
+#[test]
+fn the_contract_valid_head_part_key_samples_are_complete_and_their_checksums_verify() {
+    verify_published_set("test-vectors/phone-reader-broca-v3-keys", 8);
+}
+
+#[test]
+fn the_contract_valid_head_session_fact_samples_are_complete_and_their_checksums_verify() {
+    verify_published_set("test-vectors/phone-session-facts-v2", 7);
+}
+
+#[test]
+fn contract_valid_head_samples_change_only_the_opaque_activity_token() {
+    for (old, new, changed_files) in [
+        ("phone-session-facts-v1", "phone-session-facts-v2", 2),
+        (
+            "phone-reader-broca-v2-keys",
+            "phone-reader-broca-v3-keys",
+            1,
+        ),
+    ] {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test-vectors");
+        let old_sums = std::fs::read_to_string(root.join(old).join("SHA256SUMS")).unwrap();
+        let mut changed = 0;
+        for line in old_sums.lines() {
+            let (_, name) = line.split_once("  ").unwrap();
+            let before = std::fs::read(root.join(old).join(name)).unwrap();
+            let after = std::fs::read(root.join(new).join(name)).unwrap();
+            if before == after {
+                continue;
+            }
+            let mut before: serde_json::Value = serde_json::from_slice(&before).unwrap();
+            let mut after: serde_json::Value = serde_json::from_slice(&after).unwrap();
+            for value in [&mut before, &mut after] {
+                let reply = if value.get("result").is_some() {
+                    &mut value["result"]
+                } else {
+                    value
+                };
+                let token = reply
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("activityToken")
+                    .unwrap();
+                assert!(token.as_str().unwrap().starts_with("broca-activity-"));
+            }
+            assert_eq!(before, after, "{old}/{name}: only activityToken may change");
+            changed += 1;
+        }
+        assert_eq!(changed, changed_files, "{old} -> {new}");
+    }
+}
+
 /// Live text recorded from a real Broca worker through the production module. Its
 /// README says what each file shows.
 #[test]

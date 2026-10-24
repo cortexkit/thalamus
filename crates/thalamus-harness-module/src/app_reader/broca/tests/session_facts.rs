@@ -8,7 +8,7 @@ use crate::app_reader::{resolve::Entorhinal, AppReader, DETAILS, TRANSCRIPT_PAGE
 use cortexkit_role_llm_runner::capabilities::HEAD_SENDER;
 use thalamus_app_reader::source::SENDER_UNKNOWN;
 
-const SAMPLES: &str = "../thalamus-app-reader/test-vectors/phone-session-facts-v1";
+const SAMPLES: &str = "../thalamus-app-reader/test-vectors/phone-session-facts-v2";
 
 fn model() -> Value {
     json!({"provider":"anthropic", "model":"claude-opus-4-1", "variant":"thinking"})
