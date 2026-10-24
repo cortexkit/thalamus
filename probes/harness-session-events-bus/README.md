@@ -70,8 +70,7 @@ slots) passed. The test was therefore moved here with its own workspace and lock
 This workspace links the same wire group as the root workspace, kept level with it
 so the two never disagree: subc-protocol 0.33, subc-client-rs 0.31, subc-control
 0.33, subc-transport 0.14 and subc-os 0.1.16, with the bus testkit at 0.2.0 because
-that is the release built on that group. The root workspace's pins, daemon revision
-and Cargo.lock are unchanged. The kit remains a versioned
+that is the release built on that group. The kit remains a versioned
 **dev-dependency**, only in this separate package; the harness module is consumed
 by path with the opt-in `test-support` feature. The old transport-only unit smoke
 was removed, not left as a second unregistered ignored test.

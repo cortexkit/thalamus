@@ -327,8 +327,9 @@ pub(super) fn data_url_range(url: &str, start: u64, end: u64) -> Option<Vec<u8>>
     decoded.get(skip..skip + take).map(<[u8]>::to_vec)
 }
 
-/// The SHA-256 state over an open upload's accepted bytes. Open uploads do not survive
-/// a restart, so an open upload without a state was never begun by this runner.
+/// The SHA-256 state over an open upload's accepted bytes. Every upload this runner
+/// begins stores one, and open uploads are dropped at startup, so an upload with no
+/// state is refused as gone.
 fn digest_state(
     upload: &super::store::uploads::Upload,
 ) -> Result<crate::stream_digest::State, Refusal> {

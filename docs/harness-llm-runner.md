@@ -425,9 +425,10 @@ unknown. The host receives the files through OpenCode 1's prompt file parts.
 For `tool_result` delivery, the text remains on the carrier's result and the file
 parts follow it in an inserted user message at that same model step. Both are
 replayed from the durable send entry rather than rebuilt from upload requests.
-Prompt-only sends retain their existing prompt body bytes. Committed uploads are
-retained until session expiry or deletion; unreferenced commits are not otherwise
-collected before one hour.
+Prompt-only sends retain their existing prompt body bytes. Committed uploads,
+whether or not a send names them, are kept until the session expires or is
+deleted. The contract allows a runner to drop an unnamed upload after one hour;
+this runner doesn't.
 
 `session.media_read {sha256, offset, length}` serves at most 2 MiB decoded bytes
 per response. A zero-length probe omits `data`; EOF returns empty data, and past

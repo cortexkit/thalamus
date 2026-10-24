@@ -194,10 +194,11 @@ impl Runner {
             }
             _ => {}
         }
-        // A plan-named sender may read the head: llm-runner 0.6.2 defines the head's
-        // `sender` member as the calling sender's own grant (CONTRACT §4.3), so senders
-        // read it, and its `input` tells a sender what a send can carry before it
-        // uploads. The head is metadata only; every history read stays refused below.
+        // A plan-named sender may send, read its own send status, read the head, and
+        // upload attachments for its sends. In llm-runner 0.6.2 the head's `sender`
+        // member is the calling sender's own grant, and its `input` tells a sender what
+        // a send can carry before it uploads. None of these reveal history; every
+        // history read stays refused below.
         if matches!(
             method,
             ops::SESSION_SEND

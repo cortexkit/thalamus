@@ -4,7 +4,7 @@
 `cortexkit-role-llm-runner-conformance = 0.12.0` kit against the real
 `ck-thalamus-harness` process and stock OpenCode **1.18.35**. It is not a CI job.
 The kit is a dev-dependency of this separate workspace, with its own lockfile;
-the kit, probes and production all resolve one SUBC 0.32 wire crate. The runner
+the kit, probes and production all resolve one SUBC 0.33 wire crate. The runner
 contract matches the production workspace's 0.6.2 pin. Results recorded below
 under older kits are historical, not results for 0.12.0; rerun the kit before
 quoting a verdict. The dependency move does not declare the new history, display,
@@ -236,13 +236,12 @@ caches. Set `LINUX_KIT_EVIDENCE` to choose another absolute durable directory. C
 the evidence out before an ephemeral remote checkout is removed; remote writes
 are not copied into the Mac worktree automatically.
 
-The probe's pinned kit 0.10.2 has no per-case progress observer. The wrapper emits
+The pinned kit 0.12.0 has a per-case progress observer, which this probe doesn't
+use yet. Instead, the wrapper emits
 timestamped suite heartbeats and adapter session/spawn events, snapshots live logs
 under the evidence directory's `inflight/` subdirectory every 15 seconds, and prints
 recent daemon/module logs every three minutes. These are diagnostic snapshots, not
-individual case outcomes or consistent database backups. Kit 0.10.5 adds per-case
-progress but requires llm-runner ^0.5.4; upgrading it must wait for the workspace's
-=0.5.2 contract pin to move.
+individual case outcomes or consistent database backups.
 
 The evidence directory's `host-samples.jsonl` records live `opencode serve` PIDs every
 30 seconds. A host belongs to this run when its environment contains a path under
