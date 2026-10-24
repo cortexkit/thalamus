@@ -143,6 +143,12 @@ impl Runner {
                 .map_err(|_| "window_render_failed")?;
             session.compaction = Some(record);
         }
+        #[cfg(feature = "runner-crash-hooks")]
+        let capture_source = crate::compaction::model_capture::source_token(
+            session_ref,
+            &session.lineage,
+            rendered.version,
+        );
         if self
             .compaction()
             .is_some_and(|compaction| compaction.marker_due(session_ref).ok().flatten().is_some())
@@ -171,6 +177,10 @@ impl Runner {
                 }
                 state["lineage"] = json!(session.lineage);
                 state["view_dirty"] = json!(false);
+                #[cfg(feature = "runner-crash-hooks")]
+                {
+                    state["capture_source"] = json!(capture_source);
+                }
                 tx.put_session(&session, self.now())?;
                 tx.put_transport(&state)?;
                 tx.put_view(

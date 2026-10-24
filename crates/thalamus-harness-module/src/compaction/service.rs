@@ -481,6 +481,14 @@ impl Compaction {
         }
         let marker = render_marker(&engine, state.marker.as_ref());
         let edits = lin.source.render(&plan, marker.as_ref())??;
+        #[cfg(feature = "runner-crash-hooks")]
+        super::model_capture::remember_sources(
+            lin.session_ref,
+            lin.lineage,
+            rendered_version(&edits),
+            &edits,
+            version.is_none().then_some(&setup.initial),
+        );
         if let Some(version) = version {
             record.applied_floor = record.applied_floor.max(version);
         }

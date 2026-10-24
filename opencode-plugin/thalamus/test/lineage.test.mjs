@@ -130,13 +130,27 @@ test("window_capture_is_opt_in_and_records_native_parts_before_host_reuse", () =
   assert.equal(normal.step([user("u")]).steps[0].model_input,undefined);
 });
 
+test("window_capture_preserves_renderer_provenance_across_local_landings", () => {
+  const window=createWindow({initial:{...initial,capture_steps:true,capture_source:"initial-render",view:{view_version:1,edits:[{op:"replace",from:0,to:0,messages:[user("memory")]}]}}});
+  const first=window.step([user("u")]);
+  assert.deepEqual(first.steps[0].model_input.authored,[true,false]);
+  assert.equal(first.steps[0].model_input.source,"initial-render");
+  window.acknowledge({accepted:true,assigned:[{mid:"u",ordinal:0}]});
+  window.push({pending_landings:[{id:"note",slot:"slot",text:"remember",fallback:false}]});
+  const next=window.step([user("u"),answer("carrier"),user("later")]);
+  assert.deepEqual(next.steps[0].model_input.authored,[true,false,false,false]);
+  assert.equal(next.steps[0].model_input.source,"initial-render");
+  assert.equal(next.steps[0].model_input.lineage,"root");
+});
+
 test("resync_keeps_the_model_trace_without_confirming_old_delivery_controls", async () => {
   const batches=[];
   const queue=createQueue({client:{async batch(batch) {batches.push(batch);return {accepted:true,assigned:batch.messages.map(({mid},ordinal)=>({mid,ordinal}))};}}});
   queue.configure(initial);
   const model_input={id:"real-window-step",messages:[user("u")]};
   queue.resync({lineage:"root",reason:"removed",messages:[user("u")]});
-  queue.enqueue({lineage:"root",messages:[],steps:[{included_through_mid:"old",steers:["old-send"],model_input}]});
+  const frame={lineage:"root",messages:[],steps:[{included_through_mid:"old",steers:["old-send"],model_input}]};
+  queue.enqueue({...frame,replay:()=>frame});
   await queue.idle();
   assert.deepEqual(batches.at(-1).steps,[{model_input}]);
   queue.close();

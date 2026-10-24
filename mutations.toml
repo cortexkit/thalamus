@@ -18952,6 +18952,50 @@ select = "expected"
 expect_red = ["bridge::shim_v4::tests::normal_build_discards_model_input_at_decode_and_serialization"]
 
 [[control]]
+id = "opencode-native-steer-waits-for-finished-prefix"
+guards = "Receipt reconciliation records owner/write evidence immediately but cannot assign a steer ahead of an unfinished native predecessor."
+file = "crates/thalamus-harness-module/src/runner/events.rs"
+old = "tx.defer_native_input(&ids.message_id.0, &value, true)?;"
+new = '''let (_, mut unfenced) = tx.transport()?;
+                                    unfenced.as_object_mut().unwrap().remove("native_pending");
+                                    tx.put_transport(&unfenced)?;
+                                    tx.ingest_window(&session, &[store::window::WindowInput { entry: store::transcript::NewEntry { raw:raw.get(), written_at:super::read::written_at(&value["info"]["time"],now),run_id:Some(&send.run_id),delivered_as:delivery.as_deref(),tag_rendered:session.render_tags }, tags:&[] }], None)?; // NON-VACUITY BREAK: restore the unguarded receipt-time writer'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_native_hold.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::tests::native_hold::native_steer_tag_numbers_match_the_captured_model_order"]
+
+[[control]]
+id = "opencode-window-capture-preserves-authored-sources"
+guards = "Authored replacement messages use renderer provenance, never a native ordinal merely because an ID is known."
+file = "crates/thalamus-harness-module/src/compaction/model_capture.rs"
+old = 'if input["authored"][at] == true {'
+new = 'if false && input["authored"][at] == true { // NON-VACUITY BREAK: borrow the native source'
+test_file = "crates/thalamus-harness-module/src/compaction/model_capture.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+features = ["runner-crash-hooks"]
+select = "expected"
+expect_red = ["compaction::model_capture::tests::authored_capture_never_borrows_a_native_ordinal"]
+
+[[control]]
+id = "opencode-window-capture-records-setup-head"
+guards = "A Ready retry's initial CompactionMessage has a real replacement source and cannot make an actual model request disappear from the capture."
+file = "crates/thalamus-harness-module/src/compaction/service.rs"
+old = 'version.is_none().then_some(&setup.initial),'
+new = 'None, // NON-VACUITY BREAK: lose initial-head provenance'
+test_file = "crates/thalamus-harness-module/src/runner/tests_model_capture.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+features = ["runner-crash-hooks"]
+select = "expected"
+expect_red = ["runner::tests::compaction_tests::model_capture_tests::window_confirmations_capture_actual_parts_once_after_native_assignment"]
+
+[[control]]
 id = "opencode-revert-never-reads-host-history"
 guards = "A revert uses the reported array, never an unbounded page of the host's long session."
 file = "crates/thalamus-harness-module/src/runner/lineage.rs"

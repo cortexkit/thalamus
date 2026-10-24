@@ -253,6 +253,12 @@ impl Tx<'_> {
         for mid in mids {
             self.clear_live_message(mid)?;
             self.forget_pending_native(mid)?;
+            if let Some(pending) = state["native_pending"].as_object_mut() {
+                pending.remove(mid);
+                if pending.is_empty() {
+                    state.as_object_mut().unwrap().remove("native_pending");
+                }
+            }
             // Native IDs are never reused. Keep only an ID fence so a delayed
             // plugin update cannot recreate a source that cleanup removed.
             self.tx.execute(
@@ -373,7 +379,10 @@ impl Tx<'_> {
                 {
                     return Ok(true);
                 }
-            } else if (fence["created"].as_u64().unwrap_or(0), other.as_str()) < (created, mid) {
+            } else if fence["created"].as_u64().unwrap_or(0) == 0
+                || created == 0
+                || (fence["created"].as_u64().unwrap_or(0), other.as_str()) < (created, mid)
+            {
                 return Ok(true);
             }
         }

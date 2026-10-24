@@ -36,6 +36,8 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
   }
   let current = metadata(initial ?? {});
   let captureSteps = initial?.capture_steps === true;
+  let captureSource = initial?.capture_source ?? null;
+  const authoredMessages = new WeakSet();
   let pending = null;
   let raw = [];
   let positions = new Map();
@@ -187,6 +189,7 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
     }
     const tagged = tag(messages, checkpoint, cutMid, state, bits, false, reservations);
     const output = render(tagged.output, view, map).map((message) => {
+      if (view.authoredInfo?.has(message.info)) authoredMessages.add(message.info);
       const raw = original.get(midOf(message));
       if (!raw || !state.render_tags || view.authoredInfo?.has(message.info)) return message;
       const removedParts = new Set((view.parts.get(midOf(message)) ?? []).filter((edit) => edit.op === "remove_part").map((edit) => edit.part));
@@ -326,10 +329,11 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
     staged = incoming.filter((landing) => !spent.has(landing.slot) && !passed.has(landing.id));
   }
   function push(change, { save = true, stage = true } = {}) {
-    if (typeof change.capture_steps === "boolean") captureSteps = change.capture_steps;
     if (deleted) return;
     const prior = pending ?? current;
     if (Number.isSafeInteger(change.seq) && change.seq < (prior.seq ?? 0)) return;
+    if (typeof change.capture_steps === "boolean") captureSteps = change.capture_steps;
+    if (Object.hasOwn(change, "capture_source")) captureSource = change.capture_source;
     if (Array.isArray(change.owned_ranges)) {
       let end = -1;
       for (const range of change.owned_ranges) {
@@ -639,7 +643,8 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
         steers: steerReceipts.map((steer) => steer.id) };
       // The conformance recorder observes the actual window sent to OpenCode,
       // asynchronously with its existing confirmation, never a second step call.
-      if (captureSteps) confirmation.model_input = { id: randomUUID(), messages: structuredClone(messages) };
+      if (captureSteps) confirmation.model_input = { id: randomUUID(), lineage:current.lineage, source:captureSource,
+        authored:messages.map((message)=>authoredMessages.has(message.info)), messages: structuredClone(messages) };
       steps = [confirmation];
       return { lineage: current.lineage, base: current.acked ? { mid: current.acked.mid, ordinal: current.acked.ordinal } : null,
         messages: added, steps: [confirmation], replay, landing_changed: applied.length > 0 || carried.length > 0,

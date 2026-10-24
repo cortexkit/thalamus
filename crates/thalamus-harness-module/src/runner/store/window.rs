@@ -270,7 +270,9 @@ impl Tx<'_> {
             let blocked = native
                 && (unfinished.contains(&position)
                     || before.first().is_some_and(|at| *at < position)
-                    || outside.first().is_some_and(|key| *key < (created, mid)));
+                    || outside
+                        .first()
+                        .is_some_and(|key| key.0 == 0 || created == 0 || *key < (created, mid)));
             if blocked {
                 for (id, message, _) in &messages[position..] {
                     self.defer_native_input(

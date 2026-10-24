@@ -116,7 +116,7 @@ async fn non_compaction_plain_and_tag_only_steps_are_captured() {
 async fn window_confirmations_capture_actual_parts_once_after_native_assignment() {
     const NAME: &str = "runner::tests::compaction_tests::model_capture_tests::window_confirmations_capture_actual_parts_once_after_native_assignment";
     if let Some(root) = std::env::var_os(CAPTURE_ROOT) {
-        use crate::bridge::shim_v4::Step;
+        use crate::bridge::shim_v4::{Batch, Step, WindowIngest};
         let path =
             std::path::Path::new(&root).join(crate::compaction::model_capture::MODEL_INPUTS_FILE);
         let h = hosted();
@@ -166,6 +166,32 @@ async fn window_confirmations_capture_actual_parts_once_after_native_assignment(
                 mid: messages[0]["info"]["id"].as_str().unwrap().into()
             }
         );
+        let original: Vec<Value> = raw
+            .iter()
+            .map(|raw| serde_json::from_str(raw).unwrap())
+            .collect();
+        h.f.runner
+            .batch(
+                &h.session_ref(),
+                Batch {
+                    lineage: session.lineage.clone(),
+                    base: None,
+                    messages: vec![],
+                    steps: vec![Step {
+                        model_input: Some(json!({"id":"resync-window-step","messages":messages})),
+                        ..Default::default()
+                    }],
+                    refusal: None,
+                    resync: Some(json!({"reason":"capture-retry","messages":original})),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap().lines().count(),
+            2,
+            "resync returned before recording its real request"
+        );
         let later = json!({"info":{"id":"later-native","role":"user"},"parts":[{"id":"later-part","type":"text","text":"later"}]});
         h.f.batch_for(
             &h.session_ref(),
@@ -175,7 +201,7 @@ async fn window_confirmations_capture_actual_parts_once_after_native_assignment(
             }],
         )
         .await;
-        assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 1);
+        assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 2);
         h.f.host.push_raw(&later.to_string());
         h.f.observe(&h.session_ref()).await;
         let lines: Vec<Value> = std::fs::read_to_string(&path)
@@ -185,10 +211,80 @@ async fn window_confirmations_capture_actual_parts_once_after_native_assignment(
             .collect();
         assert_eq!(
             lines.len(),
-            2,
+            3,
             "a deferred tail is captured once its native ordinal exists"
         );
-        assert_eq!(lines[1]["entries"][0]["message"], later);
+        assert_eq!(lines[2]["entries"][0]["message"], later);
+        let headed = hosted();
+        *headed.mc.setup.lock().unwrap() = Some(
+            json!({"answer":"ready","initial":{"compaction_id":"retry-head","version":1,"range":{"from":0,"to":0},"replacement":[
+            {"info":{"role":"user"},"parts":[{"type":"text","text":"retry-head-head"}]},
+            {"info":{"role":"user"},"parts":[{"type":"text","text":"retry-head-note"}]}]}}),
+        );
+        headed.admit().await;
+        let state =
+            serde_json::to_value(headed.f.runner.open(&headed.session_ref()).await.unwrap())
+                .unwrap();
+        let mut input: Vec<Value> = state["view"]["edits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|edit| edit["op"] == "replace")
+            .flat_map(|edit| edit["messages"].as_array().unwrap().iter().cloned())
+            .collect();
+        assert_eq!(input.len(), 2);
+        let mut authored = vec![true; input.len()];
+        let current = headed
+            .f
+            .runner
+            .session(&headed.session_ref())
+            .unwrap()
+            .unwrap();
+        let page = headed
+            .f
+            .runner
+            .store
+            .snapshot(&headed.session_ref(), |tx| {
+                tx.temporary_full_snapshot(&current.lineage)
+            })
+            .unwrap();
+        for raw in page.history {
+            let mut message: Value = serde_json::from_str(&raw).unwrap();
+            if state["render_tags"] == true {
+                let text = message["parts"][0]["text"].as_str().unwrap();
+                message["parts"][0]["text"] = json!(format!("§1§ {text}"));
+            }
+            input.push(message);
+            authored.push(false);
+        }
+        headed.f.batch_for(&headed.session_ref(),vec![Step{model_input:Some(json!({"id":"ready-after-refusal","lineage":state["lineage"],"source":state["capture_source"],"authored":authored,"messages":input})),..Default::default()}]).await;
+        let records: Vec<Value> = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            records.len(),
+            4,
+            "Setup's initial head left a real model request unrecorded"
+        );
+        let entries: Vec<ModelEntry> =
+            serde_json::from_value(records[3]["entries"].clone()).unwrap();
+        assert_eq!(
+            entries[0].source,
+            EntrySource::Replacement {
+                compaction_id: "retry-head".into(),
+                version: 1,
+                from_ordinal: 0,
+                to_ordinal: 0
+            }
+        );
+        assert_eq!(entries[1].source, entries[0].source);
+        assert_eq!(entries[0].message["parts"][0]["text"], "retry-head-head");
+        assert!(matches!(
+            entries[2].source,
+            EntrySource::Message { ordinal: 0, .. }
+        ));
         return;
     }
     use std::os::unix::fs::PermissionsExt;

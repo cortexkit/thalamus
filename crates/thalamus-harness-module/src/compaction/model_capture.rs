@@ -22,6 +22,108 @@ use thalamus_runner_core::compaction::{Edit, Plan};
 /// The file, in the crash directory, that holds one JSON line per recorded step.
 pub(crate) const MODEL_INPUTS_FILE: &str = "runner-model-inputs.jsonl";
 
+#[derive(Default)]
+struct SourceRegistry {
+    latest: HashMap<(String, String, u64), String>,
+    frames: HashMap<String, FrameSources>,
+}
+
+type Templates = HashMap<String, Option<EntrySource>>;
+struct FrameSources {
+    session: String,
+    lineage: String,
+    entries: Templates,
+}
+
+fn sources() -> &'static std::sync::Mutex<SourceRegistry> {
+    static SOURCES: std::sync::OnceLock<std::sync::Mutex<SourceRegistry>> =
+        std::sync::OnceLock::new();
+    SOURCES.get_or_init(Default::default)
+}
+
+fn fingerprint(message: &Value) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(message.to_string().as_bytes()))
+}
+
+/// Preserve the renderer's replacement provenance, not a guessed native ordinal.
+/// Applied provider views have no CompactionMessage source and remain unsupported.
+pub(crate) fn remember_sources(
+    session: &str,
+    lineage: &str,
+    version: u64,
+    edits: &[crate::bridge::shim::Edit],
+    initial: Option<&CompactionMessage>,
+) {
+    let Some(dir) = std::env::var_os(crate::runner::crash_hook::CRASH_DIR_ENV).map(PathBuf::from)
+    else {
+        return;
+    };
+    if !crate::runner::crash_hook::owner_only(&dir) {
+        return;
+    }
+    let mut entries = HashMap::new();
+    for edit in edits {
+        if let crate::bridge::shim::Edit::Replace { from, to, messages } = edit {
+            for message in messages {
+                let source = initial.map(|initial| EntrySource::Replacement {
+                    compaction_id: initial.compaction_id.clone(),
+                    version: initial.version,
+                    from_ordinal: *from,
+                    to_ordinal: *to,
+                });
+                entries.insert(fingerprint(message), source);
+            }
+        }
+    }
+    let token = uuid::Uuid::new_v4().to_string();
+    let mut registry = sources().lock().unwrap();
+    registry.frames.insert(
+        token.clone(),
+        FrameSources {
+            session: session.into(),
+            lineage: lineage.into(),
+            entries,
+        },
+    );
+    registry
+        .latest
+        .insert((session.into(), lineage.into(), version), token);
+}
+
+pub(crate) fn source_token(session: &str, lineage: &str, version: u64) -> Option<String> {
+    sources()
+        .lock()
+        .unwrap()
+        .latest
+        .get(&(session.into(), lineage.into(), version))
+        .cloned()
+}
+
+fn window_entries(
+    input: &Value,
+    templates: &Templates,
+    mut ordinal: impl FnMut(&str) -> Option<u64>,
+) -> Option<Vec<ModelEntry>> {
+    input["messages"]
+        .as_array()?
+        .iter()
+        .enumerate()
+        .map(|(at, message)| {
+            let source = if input["authored"][at] == true {
+                templates.get(&fingerprint(message))?.clone()?
+            } else {
+                let mid = message["info"]["id"].as_str()?;
+                EntrySource::Message {
+                    ordinal: ordinal(mid)?,
+                    mid: mid.into(),
+                }
+            };
+            Some(ModelEntry::new(source, message.clone()))
+        })
+        .collect()
+}
+
 /// Record a canonical renderer plan, including steps with no head or edits.
 pub(crate) fn record_step(
     session_ref: &str,
@@ -197,7 +299,19 @@ pub(crate) fn record_window_inputs<'a>(
         if let Some(id) = input["id"].as_str() {
             let key = (dir.clone(), session_ref.to_owned(), id.to_owned());
             if !traces.recorded.contains(&key) {
-                traces.pending.entry(key).or_insert_with(|| input.clone());
+                if let std::collections::btree_map::Entry::Vacant(entry) = traces.pending.entry(key)
+                {
+                    if let Ok(mut file) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .mode(0o600)
+                        .open(dir.join("runner-model-input-traces.jsonl"))
+                    {
+                        let _ =
+                            writeln!(file, "{}", json!({"session_ref":session_ref,"input":input}));
+                    }
+                    entry.insert(input.clone());
+                }
             }
         }
     }
@@ -206,22 +320,17 @@ pub(crate) fn record_window_inputs<'a>(
         if key.0 != dir || key.1 != session_ref {
             continue;
         }
-        let Some(messages) = input["messages"].as_array() else {
-            continue;
-        };
-        let entries: Option<Vec<ModelEntry>> = messages
-            .iter()
-            .map(|message| {
-                let mid = message["info"]["id"].as_str()?;
-                Some(ModelEntry::new(
-                    EntrySource::Message {
-                        ordinal: ordinal(mid)?,
-                        mid: mid.into(),
-                    },
-                    message.clone(),
-                ))
+        let templates = sources()
+            .lock()
+            .unwrap()
+            .frames
+            .get(input["source"].as_str().unwrap_or_default())
+            .filter(|frame| {
+                frame.session == session_ref && input["lineage"] == frame.lineage.as_str()
             })
-            .collect();
+            .map(|frame| frame.entries.clone())
+            .unwrap_or_default();
+        let entries = window_entries(input, &templates, &mut ordinal);
         if let Some(entries) = entries {
             record(session_ref, &entries);
             ready.push(key.clone());
@@ -237,6 +346,34 @@ pub(crate) fn record_window_inputs<'a>(
 mod tests {
     use super::*;
     use crate::compaction::contract::message::Range;
+
+    #[test]
+    fn authored_capture_never_borrows_a_native_ordinal() {
+        let message = json!({"info":{"id":"native-id","role":"user"},"parts":[{"type":"text","text":"replacement"}]});
+        let input = json!({"messages":[message],"authored":[true]});
+        let source = EntrySource::Replacement {
+            compaction_id: "initial-head".into(),
+            version: 1,
+            from_ordinal: 0,
+            to_ordinal: 1,
+        };
+        let mut templates = HashMap::from([(fingerprint(&message), Some(source.clone()))]);
+        let entries = window_entries(&input, &templates, |_| Some(9)).unwrap();
+        assert_eq!(entries[0].source, source);
+        templates.insert(fingerprint(&message), None);
+        assert!(
+            window_entries(&input, &templates, |_| Some(9)).is_none(),
+            "an unattributable applied view borrowed a native identity"
+        );
+        let native = json!({"messages":[message],"authored":[false]});
+        assert_eq!(
+            window_entries(&native, &templates, |_| Some(9)).unwrap()[0].source,
+            EntrySource::Message {
+                mid: "native-id".into(),
+                ordinal: 9
+            }
+        );
+    }
 
     #[test]
     fn a_step_records_the_head_then_each_entry_as_the_shim_renders_it() {

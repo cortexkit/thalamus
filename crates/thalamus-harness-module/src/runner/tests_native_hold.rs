@@ -28,14 +28,7 @@ async fn held_native_steer(release: &str) {
         .unwrap();
     let mut native = send("cf-held-steer-7", "native-steer");
     native["delivery"] = json!("steer");
-    let reply =
-        h.f.call(
-            &owner(),
-            "session.send",
-            native,
-        )
-        .await
-        .unwrap();
+    let reply = h.f.call(&owner(), "session.send", native).await.unwrap();
     let steer = h.f.host.session(|session| {
         serde_json::from_str::<Value>(session.rows.last().unwrap()).unwrap()["info"]["id"]
             .as_str()
@@ -66,6 +59,71 @@ async fn held_native_steer(release: &str) {
             Ok(())
         })
         .unwrap();
+    {
+        use crate::bridge::shim_v4::{Batch, Message, Step, WindowIngest};
+        let user = h.f.host.session(|session| {
+            serde_json::from_str::<Value>(session.rows.last().unwrap()).unwrap()
+        });
+        let session = h.f.runner.session(&key).unwrap().unwrap();
+        let ack =
+            h.f.runner
+                .batch(
+                    &key,
+                    Batch {
+                        lineage: session.lineage.clone(),
+                        base: None,
+                        messages: vec![Message {
+                            mid: steer.clone(),
+                            digest: store::transcript::digest(&user),
+                            message: user.clone(),
+                            live: false,
+                            point_read: false,
+                            tag_rendered: Some(true),
+                            tags: vec![],
+                        }],
+                        steps: vec![Step {
+                            live: Some(assistant.clone()),
+                            ..Default::default()
+                        }],
+                        refusal: None,
+                        resync: None,
+                    },
+                )
+                .await
+                .unwrap();
+        assert!(
+            ack.staged,
+            "batch ingest bypassed the unfinished-prefix hold"
+        );
+        assert!(ack.assigned.is_empty());
+        let rejected =
+            h.f.runner
+                .batch(
+                    &key,
+                    Batch {
+                        lineage: session.lineage,
+                        base: None,
+                        messages: vec![],
+                        steps: vec![],
+                        refusal: None,
+                        resync: Some(
+                            json!({"reason":"unfinished-prefix-probe","messages":[parent,user]}),
+                        ),
+                    },
+                )
+                .await;
+        assert!(
+            rejected.is_err(),
+            "snapshot replacement assigned a later native row across the hold"
+        );
+        assert!(h
+            .f
+            .runner
+            .store
+            .snapshot(&key, |tx| tx.message_assignment(&steer))
+            .unwrap()
+            .is_none());
+    }
     let model_calls = h.f.host.session(|session| session.model_requests);
     let host = h.f.host.only();
     {
