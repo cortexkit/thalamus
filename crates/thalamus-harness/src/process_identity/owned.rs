@@ -34,6 +34,8 @@ pub enum GroupEvent {
 enum Child {
     Sync(std::process::Child),
     Async(tokio::process::Child),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Watched(crate::owner_watch::OwnerWatch),
 }
 
 #[derive(Debug)]
@@ -57,6 +59,8 @@ impl Leader {
         let status = match &mut self.child {
             Child::Sync(child) => child.try_wait(),
             Child::Async(child) => child.try_wait(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Child::Watched(child) => child.try_reap(),
         }?;
         if let Some(status) = status {
             self.status = Some(status);
@@ -121,9 +125,13 @@ impl OwnedProcessGroup {
     /// The leader's exit status if it has exited, without reaping it. The leader stays a zombie
     /// that reserves its PID and group number until [`Self::try_reap`] or [`Self::reap`].
     pub fn peek_exit(&self) -> io::Result<Option<ExitStatus>> {
-        let leader = self.lock()?;
+        let mut leader = self.lock()?;
         if let Some(status) = leader.status {
             return Ok(Some(status));
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Child::Watched(child) = &mut leader.child {
+            return child.peek_exit();
         }
         wait_exit(self.identity.pid, true)
     }
@@ -132,22 +140,10 @@ impl OwnedProcessGroup {
     /// so the stop ladder can still signal the group meanwhile.
     pub fn wait_for_exit(&self) -> io::Result<ExitStatus> {
         loop {
-            if let Some(status) = self.lock()?.status {
+            if let Some(status) = self.peek_exit()? {
                 return Ok(status);
             }
-            match wait_exit(self.identity.pid, false) {
-                Ok(Some(status)) => return Ok(status),
-                Ok(None) => {}
-                Err(error) if error.raw_os_error() == Some(libc_echild()) => {
-                    // Someone else reaped the leader while this thread was blocked.
-                    if let Some(status) = self.lock()?.status {
-                        return Ok(status);
-                    }
-                    return Err(error);
-                }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(error),
-            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
 
@@ -173,14 +169,22 @@ impl OwnedProcessGroup {
         let mut leader = self.lock()?;
         let reaped = leader.status.is_some();
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let sent = signal_group_with(
-            &self.identity,
-            reaped,
-            signal,
-            super::current_uid()?,
-            read_identity,
-            super::dispatch,
-        );
+        let sent = if let Child::Watched(child) = &mut leader.child {
+            if reaped {
+                Ok(false)
+            } else {
+                child.signal(signal).map_err(IdentityError::Io)
+            }
+        } else {
+            signal_group_with(
+                &self.identity,
+                reaped,
+                signal,
+                super::current_uid()?,
+                read_identity,
+                super::dispatch,
+            )
+        };
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let sent: Result<bool, IdentityError> = {
             let _ = (reaped, signal);
@@ -203,6 +207,8 @@ impl OwnedProcessGroup {
         match &mut leader.child {
             Child::Sync(child) => child.kill(),
             Child::Async(child) => child.start_kill(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Child::Watched(child) => child.kill_leader(),
         }
     }
 }
@@ -264,16 +270,6 @@ fn wait_exit(_: u32, _: bool) -> io::Result<Option<ExitStatus>> {
     Err(io::Error::other("process sessions are unsupported here"))
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn libc_echild() -> i32 {
-    libc::ECHILD
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn libc_echild() -> i32 {
-    10
-}
-
 /// Reads the new leader's identity and requires it to lead its own group as this user.
 fn capture(pid: u32) -> Result<ProcessIdentity, IdentityError> {
     let identity = read_identity(pid)?.ok_or(IdentityError::Mismatch(pid))?;
@@ -292,6 +288,39 @@ pub struct OwnedChild {
 }
 
 impl OwnedChild {
+    /// Launches under a fork-local supervisor. The module owns only a socket;
+    /// signals and reaps execute in the supervisor that actually forked the host.
+    /// Closing the socket also runs the bounded stop ladder after module death.
+    pub fn spawn_watched(command: &mut std::process::Command) -> Result<Self, IdentityError> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let watch = crate::owner_watch::PreparedWatch::install(command)?;
+            let mut supervisor = command.spawn()?;
+            let stdin = supervisor.stdin.take();
+            let stdout = supervisor.stdout.take();
+            let stderr = supervisor.stderr.take();
+            let (mut watch, pid) = watch.finish(supervisor)?;
+            let identity = match capture(pid) {
+                Ok(identity) => identity,
+                Err(error) => {
+                    let _ = watch.kill_leader();
+                    return Err(error);
+                }
+            };
+            Ok(Self {
+                group: OwnedProcessGroup::new(identity, Child::Watched(watch)),
+                stdin,
+                stdout,
+                stderr,
+            })
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = command;
+            Err(IdentityError::UnsupportedPlatform)
+        }
+    }
+
     /// Spawns `command` as the leader of a new session. The command must not also ask for a
     /// process group: `setsid` refuses a process that already leads one.
     pub fn spawn(command: &mut std::process::Command) -> Result<Self, IdentityError> {
@@ -374,6 +403,29 @@ pub struct OwnedAsyncChild {
 }
 
 impl OwnedAsyncChild {
+    /// Tokio pipes with the same socket-owned supervisor as [`OwnedChild::spawn_watched`].
+    pub fn spawn_watched(command: &mut tokio::process::Command) -> Result<Self, IdentityError> {
+        let mut child = OwnedChild::spawn_watched(command.as_std_mut())?;
+        Ok(Self {
+            group: child.group(),
+            stdin: child
+                .stdin
+                .take()
+                .map(tokio::process::ChildStdin::from_std)
+                .transpose()?,
+            stdout: child
+                .stdout
+                .take()
+                .map(tokio::process::ChildStdout::from_std)
+                .transpose()?,
+            stderr: child
+                .stderr
+                .take()
+                .map(tokio::process::ChildStderr::from_std)
+                .transpose()?,
+        })
+    }
+
     /// Spawns `command` as the leader of a new session; see [`OwnedChild::spawn`].
     pub fn spawn(command: &mut tokio::process::Command) -> Result<Self, IdentityError> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]

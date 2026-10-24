@@ -22,5 +22,6 @@ tokio = { workspace = true, features = ["process"] }
 tokio-stream = { workspace = true, features = ["sync"] }
 
 [dev-dependencies]
+thalamus-harness = { path = "../thalamus-harness", features = ["test-support"] }
 cortexkit-store = { workspace = true }
 thalamus-core = { path = "../thalamus-core" }

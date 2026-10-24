@@ -1012,7 +1012,7 @@ fn spawn(prepared: Prepared, version: String) -> Result<(PiHost, PiStdio), HostE
             Ok(())
         });
     }
-    let spawned = identity::OwnedChild::spawn(&mut command);
+    let spawned = identity::OwnedChild::spawn_watched(&mut command);
     // The child has its own copy now. Keeping none here means the extension's read reaches
     // end of file, and nothing in the module can read the token back.
     drop(token_read);

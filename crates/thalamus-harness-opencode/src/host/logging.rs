@@ -17,6 +17,8 @@ pub(super) const IDLE_FLUSH_INTERVAL: Duration = Duration::from_millis(25);
 pub(super) struct StartupLog {
     stop: Arc<AtomicBool>,
     reader: Option<JoinHandle<io::Result<()>>>,
+    stdout_reader: Option<JoinHandle<io::Result<()>>>,
+    bound_port: Option<tokio::sync::oneshot::Receiver<u16>>,
 }
 
 impl StartupLog {
@@ -25,12 +27,31 @@ impl StartupLog {
         password: &str,
         bridge_token: Option<&str>,
     ) -> io::Result<(Self, Stdio, Stdio)> {
+        Self::open_inner(path, password, bridge_token, false)
+    }
+
+    pub(super) fn open_with_port(
+        path: &Path,
+        password: &str,
+        bridge_token: Option<&str>,
+    ) -> io::Result<(Self, Stdio, Stdio)> {
+        Self::open_inner(path, password, bridge_token, true)
+    }
+
+    pub(super) fn take_bound_port(&mut self) -> Option<tokio::sync::oneshot::Receiver<u16>> {
+        self.bound_port.take()
+    }
+
+    fn open_inner(
+        path: &Path,
+        password: &str,
+        bridge_token: Option<&str>,
+        discover_port: bool,
+    ) -> io::Result<(Self, Stdio, Stdio)> {
         let file = super::private_file(path)?;
         let (reader, writer) = UnixStream::pair()?;
         reader.set_read_timeout(Some(IDLE_FLUSH_INTERVAL))?;
         let stderr = writer.try_clone()?;
-        let stdout: OwnedFd = writer.into();
-        let stderr: OwnedFd = stderr.into();
         let mut secrets = vec![
             password.as_bytes().to_vec(),
             base64::engine::general_purpose::STANDARD
@@ -41,6 +62,23 @@ impl StartupLog {
             secrets.push(token.as_bytes().to_vec());
         }
         let stop = Arc::new(AtomicBool::new(false));
+        let (stdout, stdout_reader, bound_port) = if discover_port {
+            let (stdout_reader, stdout_writer) = UnixStream::pair()?;
+            stdout_reader.set_read_timeout(Some(IDLE_FLUSH_INTERVAL))?;
+            writer.set_write_timeout(Some(Duration::from_millis(100)))?;
+            let (send, receive) = tokio::sync::oneshot::channel();
+            let stdout_stop = stop.clone();
+            let thread = std::thread::Builder::new()
+                .name("opencode-bound-port".into())
+                .spawn(move || {
+                    super::bound_port::forward(stdout_reader, writer, send, stdout_stop)
+                })?;
+            (stdout_writer, Some(thread), Some(receive))
+        } else {
+            (writer, None, None)
+        };
+        let stdout: OwnedFd = stdout.into();
+        let stderr: OwnedFd = stderr.into();
         let requested_stop = stop.clone();
         let reader = std::thread::Builder::new()
             .name("opencode-startup-log".into())
@@ -49,6 +87,8 @@ impl StartupLog {
             Self {
                 stop,
                 reader: Some(reader),
+                stdout_reader,
+                bound_port,
             },
             stdout.into(),
             stderr.into(),
@@ -59,6 +99,9 @@ impl StartupLog {
 impl Drop for StartupLog {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        if let Some(reader) = self.stdout_reader.take() {
+            let _ = reader.join();
+        }
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
         }

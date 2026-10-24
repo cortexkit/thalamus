@@ -4,6 +4,24 @@ use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+#[tokio::test]
+async fn owner_sigkill_stops_the_private_pi_group() {
+    use thalamus_harness::test_support::owner_death;
+    let fixture = Fixture::new(serde_json::json!({"ignore_eof":true,"ignore_term":true}));
+    let Some(ready) = owner_death::run(
+        "host::tests::owner_sigkill_stops_the_private_pi_group",
+        &fixture.root,
+    ) else {
+        return;
+    };
+    owner_death::bound_fake(&fixture.config.executable);
+    let (host, _stdio) = fixture
+        .start(SessionStart::Open(new_session_id()))
+        .await
+        .unwrap();
+    owner_death::publish_and_park(&ready, &[host.record().process.clone()]);
+}
+
 /// Shared by every assertion that a stop observed the wrong steps, so a mutation that
 /// reorders the ladder is recognised by the same message in each test it breaks.
 const SKIPPED_STEP: &str = "stop ladder skipped a step";

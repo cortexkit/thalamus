@@ -4,6 +4,8 @@ import json
 import os
 import socket
 import sys
+import signal
+import time
 
 if sys.argv[1:] == ["--version"]:
     print("1.4.2")
@@ -14,6 +16,10 @@ with open(sys.argv[1], encoding="utf-8") as source:
 if sys.argv[-1] == "--version":
     print("omp/18.10.4" if mode == "wrong-version" else "omp/18.11.1")
     raise SystemExit(1 if mode == "version-exit-failure" else 0)
+
+if mode == "owner-death":
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    signal.alarm(8)
 
 root = os.path.dirname(os.environ["PI_CODING_AGENT_DIR"])
 with open(os.path.join(root, "fake-launched"), "w", encoding="utf-8") as out:
@@ -62,3 +68,6 @@ for line in sys.stdin:
         emit({"type": "prompt_result", "id": request["id"], "agentInvoked": True,
               "status": "completed", "sessionSettled": True})
         emit({"type": "session_settled"})
+
+if mode == "owner-death":
+    time.sleep(8)

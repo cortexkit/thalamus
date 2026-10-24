@@ -4,6 +4,21 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+#[tokio::test]
+async fn owner_sigkill_stops_the_private_claude_group() {
+    use thalamus_harness::test_support::owner_death;
+    let fixture = Fixture::new();
+    let Some(ready) = owner_death::run(
+        "host::tests::owner_sigkill_stops_the_private_claude_group",
+        &fixture.root,
+    ) else {
+        return;
+    };
+    fixture.fake("2.1.291 (Claude Code)", "trap '' TERM; exec sleep 8");
+    let host = start(fixture.plan.clone()).await.unwrap();
+    owner_death::publish_and_park(&ready, std::slice::from_ref(&host.record.process));
+}
+
 struct Fixture {
     _temp: tempfile::TempDir,
     root: PathBuf,

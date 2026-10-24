@@ -490,7 +490,7 @@ impl GroupOwner {
         }
         // The launch captures the new session leader's identity, and refuses a child whose
         // identity it could not read, so the group number comes only from this spawn.
-        let child = identity::OwnedChild::spawn(cmd)
+        let child = identity::OwnedChild::spawn_watched(cmd)
             .map_err(|e| format!("could not capture private process identity: {e}"))?;
         let identity = child.group().identity().clone();
         Ok(Self {

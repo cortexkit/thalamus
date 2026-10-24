@@ -435,7 +435,7 @@ async fn spawn(prepared: Prepared) -> Result<HostChild, HostError> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let mut child = identity::OwnedAsyncChild::spawn(&mut command)?;
+    let mut child = identity::OwnedAsyncChild::spawn_watched(&mut command)?;
     let pid = child.id().ok_or(HostError::ChildExited)?;
     let process = match read_identity(pid) {
         Ok(Some(process)) if process.group == process.pid => process,
