@@ -34,6 +34,7 @@ mod run_params;
 mod scaling_tests;
 mod send;
 pub(crate) mod store;
+mod subscribe;
 #[cfg(test)]
 mod system_tests;
 #[cfg(test)]
@@ -46,8 +47,8 @@ mod usage;
 mod user_commands;
 mod window;
 
-pub use events::Subscription;
 pub(crate) use retention::{backfill_removals, replay_removal};
+pub use subscribe::Subscription;
 
 use crate::native_tools::{Provider, Registration};
 use cortexkit_role_llm_runner::{

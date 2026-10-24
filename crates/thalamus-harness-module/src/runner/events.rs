@@ -9,15 +9,12 @@
 use super::read::{outcome, parse_rows, Row};
 use super::send::delivered_for;
 use super::*;
-use cortexkit_role_llm_runner::subscribe::{kinds, SubscribeFrom};
 use thalamus_harness::{
     contract::{DeliveryId, DeliveryOrigin, LandedVia},
     ledger::{LandedEvidence, NotSentReason, Receipt, ReceiptState, Timestamp},
 };
 
 const WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
-/// Events one subscription poll returns at most; the stream continues on the next poll.
-pub const SUBSCRIBE_BATCH: usize = 256;
 pub(super) const RECOVERY_CONCURRENCY: usize = 4;
 pub(super) const RECOVERY_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 // The daemon allows 25 seconds for module shutdown. Use at most five seconds to seal
@@ -101,15 +98,6 @@ fn history_confirms(receipt: &Receipt, native_id: &str, rows: &[Row], files: &[V
             && (part.get("synthetic").is_none() || part["synthetic"].is_boolean())
             && (part.get("ignored").is_none() || part["ignored"] == false)
     })
-}
-
-/// One open `session.subscribe`: the session it follows, the last event it served, and
-/// the session's change signal.
-#[derive(Clone, Debug)]
-pub struct Subscription {
-    pub session_ref: String,
-    pub after: Option<Cursor>,
-    changes: tokio::sync::watch::Receiver<u64>,
 }
 
 impl Runner {
@@ -1481,107 +1469,6 @@ impl Runner {
                 runner.sweep().await;
             }
         })
-    }
-
-    /// Start a subscription on the bound session. `from` is `"start"`, `"live"` (the
-    /// default), or a `head` cursor returned by an earlier read page or event.
-    pub async fn subscribe(
-        &self,
-        binding: &Binding,
-        params: &Value,
-    ) -> Result<Subscription, Refusal> {
-        self.admit_session(binding, ops::SESSION_SUBSCRIBE)?;
-        if let Some(name) = params
-            .as_object()
-            .and_then(|p| p.keys().find(|k| k.as_str() != "from"))
-        {
-            return Err(Refusal::invalid(name.clone()));
-        }
-        let from = match params.get("from") {
-            None | Some(Value::Null) => SubscribeFrom::Live,
-            Some(value) => {
-                serde_json::from_value(value.clone()).map_err(|_| Refusal::invalid("from"))?
-            }
-        };
-        let session_ref = binding.session_ref()?;
-        self.wait_for_recovery(&session_ref, tokio::time::Instant::now() + RECOVERY_WAIT)
-            .await?;
-        if let Some(session) = self.session(&session_ref)? {
-            if let Some(at) = session.expired_at {
-                return Err(Refusal::expired(at));
-            }
-        }
-        // Register on the change signal before the position is read, so an append that
-        // commits in between is still signalled to this subscription.
-        let changes = self.store.changes(&session_ref);
-        let last = self.store.last_cursor(&session_ref)?;
-        let after = match from {
-            SubscribeFrom::Start => None,
-            SubscribeFrom::Live => last,
-            SubscribeFrom::After(head) => {
-                let cursor: Cursor = serde_json::from_value(Value::Object(head))
-                    .map_err(|_| Refusal::invalid("from"))?;
-                // A position this stream never reached is not one to continue from.
-                if cursor.epoch != self.store.epoch() || last.is_none_or(|last| cursor > last) {
-                    return Err(Refusal::invalid("from"));
-                }
-                Some(cursor)
-            }
-        };
-        Ok(Subscription {
-            session_ref,
-            after,
-            changes,
-        })
-    }
-
-    /// Wait for the next durable events after the subscription's position and return
-    /// them as stream events.
-    ///
-    /// It reads the log, and when nothing is new it sleeps on the session's change
-    /// signal with no timer: every append to this log goes through `Store::write` in this
-    /// process, which signals after its commit, so there is no signal to lose and an idle
-    /// subscription makes no reads at all. The signal is marked seen before each read, so
-    /// an append committed between the read and the wait wakes the wait at once.
-    pub async fn next_events(&self, subscription: &mut Subscription) -> Result<Vec<Value>, Error> {
-        loop {
-            subscription.changes.borrow_and_update();
-            let events = self.poll(subscription)?;
-            if !events.is_empty() {
-                return Ok(events);
-            }
-            if subscription.changes.changed().await.is_err() {
-                return Err("the session's change signal closed".into());
-            }
-        }
-    }
-
-    /// How many times the event log has been read, for tests that prove an idle
-    /// subscription costs nothing.
-    #[cfg(test)]
-    pub(crate) fn event_reads(&self) -> u64 {
-        self.store.event_reads()
-    }
-
-    /// Return the durable events after the subscription's position as stream events, and
-    /// move the position past them.
-    pub fn poll(&self, subscription: &mut Subscription) -> Result<Vec<Value>, Error> {
-        let events = self.store.events_after(
-            &subscription.session_ref,
-            subscription.after.clone(),
-            SUBSCRIBE_BATCH,
-        )?;
-        Ok(events
-            .into_iter()
-            .map(|(cursor, mut event)| {
-                subscription.after = Some(cursor.clone());
-                if let Some(object) = event.as_object_mut() {
-                    object.insert("kind".into(), json!(kinds::CONTROL));
-                    object.insert("cursor".into(), Value::Object(cursor.to_head()));
-                }
-                event
-            })
-            .collect())
     }
 }
 
