@@ -17702,3 +17702,15 @@ select = "expected"
 expect_red = ["head_backup::tests::checkpoint_tests::after_a_trim_a_mismatching_inflight_suffix_stops_the_head_by_name", "head_backup::tests::audit_regressions::tampered_inflight_prefix_stops_without_confirming", "engram_door::tests::journaled_baseline_is_proved_by_its_suffix_above_a_trimmed_floor"]
 timeout_s = 600
 build_timeout_s = 1800
+
+[[control]]
+id = "opencode-plugin-early-deadline-stays-deadline"
+guards = "A bridge call whose deadline timer fires a moment before the clock reaches the deadline is reported as a deadline, not as an unreachable module."
+file = "opencode-plugin/thalamus/transport.mjs"
+old = '''    if (error?.code === "deadline" || (deadline !== null && now() >= deadline) || controller.signal.aborted) {'''
+new = '''    if ((deadline !== null && now() >= deadline) || controller.signal.aborted) { // NON-VACUITY BREAK'''
+test_file = "opencode-plugin/thalamus/test/transport.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/transport.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["a deadline whose timer fires before the clock reaches it is still a deadline"]

@@ -168,7 +168,11 @@ export async function exchange(settings, path, request, deadline, now = () => pe
       return reply;
     })(), deadline, now);
   } catch (error) {
-    if ((deadline !== null && now() >= deadline) || controller.signal.aborted) throw failure("deadline");
+    // `within`'s timer can fire a moment before the clock reads the deadline, so its own
+    // deadline failure is kept as one rather than relabelled `unreachable` below.
+    if (error?.code === "deadline" || (deadline !== null && now() >= deadline) || controller.signal.aborted) {
+      throw failure("deadline");
+    }
     throw failure(error?.code === "http_status" || error?.code === "invalid_reply" ? error.code : "unreachable");
   } finally {
     clearTimeout(timer);
