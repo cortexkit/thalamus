@@ -95,6 +95,12 @@ mod launch;
 mod notice;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod runtime;
+
+#[cfg(all(
+    feature = "test-support",
+    any(target_os = "linux", target_os = "macos")
+))]
+pub mod test_support;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use launch::{OwnerWatch, PreparedWatch};
 #[cfg(any(target_os = "linux", target_os = "macos"))]

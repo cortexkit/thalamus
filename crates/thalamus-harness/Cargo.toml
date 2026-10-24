@@ -6,7 +6,7 @@ publish = false
 description = "Pure harness adapter contract, liveness merge, and durable delivery receipt ledger"
 
 [features]
-test-support = []
+test-support = ["thalamus-host-supervisor/test-support"]
 
 [dependencies]
 thalamus-host-supervisor = { path = "../thalamus-host-supervisor" }

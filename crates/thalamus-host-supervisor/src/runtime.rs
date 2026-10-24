@@ -138,10 +138,14 @@ impl UnreapedChild {
                 }
             }
             self.reaped = true;
+            #[cfg(feature = "test-support")]
+            crate::test_support::owner_event(&format!("reaped child={}", self.pid));
         }
         Ok(self.status)
     }
     fn stop(&mut self) -> io::Result<i32> {
+        #[cfg(feature = "test-support")]
+        crate::test_support::owner_event(&format!("SIGTERM child={}", self.pid));
         self.signal(libc::SIGTERM);
         let deadline = Instant::now() + Duration::from_millis(500);
         while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
@@ -150,6 +154,8 @@ impl UnreapedChild {
                 libc::poll(std::ptr::null_mut(), 0, timeout);
             }
         }
+        #[cfg(feature = "test-support")]
+        crate::test_support::owner_event(&format!("SIGKILL child={}", self.pid));
         self.signal(libc::SIGKILL);
         self.reap()
     }
@@ -403,10 +409,14 @@ fn supervise(
         // This descriptor is watched even before setsid or exec has completed.
         // The child is already ours, so pre-session cleanup targets only its PID.
         if ready[0].revents != 0 {
+            #[cfg(feature = "test-support")]
+            crate::test_support::owner_event("owner poll woke");
             let mut buffer = [0; 256];
             loop {
                 match owner.read(&mut buffer) {
                     Ok(0) => {
+                        #[cfg(feature = "test-support")]
+                        crate::test_support::owner_event("owner EOF");
                         let status = child.stop()?;
                         let _ = word(exit, status);
                         return Ok(());

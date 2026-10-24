@@ -77,6 +77,10 @@ impl ExecImage {
                 values.remove(key);
             }
         }
+        #[cfg(feature = "test-support")]
+        if let Some(path) = std::env::var_os(crate::test_support::OWNER_TRACE) {
+            values.insert(crate::test_support::OWNER_TRACE.into(), path);
+        }
         let mut env = Vec::new();
         for (key, value) in values {
             let mut bytes = key.as_bytes().to_vec();
@@ -148,6 +152,12 @@ impl PreparedWatch {
         };
         let (owner, watcher) = pair()?;
         let (exit_reader, exit_writer) = pair()?;
+        #[cfg(all(feature = "test-support", target_os = "linux"))]
+        crate::test_support::owner_event(&format!(
+            "owner endpoint={} watcher={}",
+            std::fs::read_link(format!("/proc/self/fd/{}", owner.as_raw_fd()))?.display(),
+            std::fs::read_link(format!("/proc/self/fd/{}", watcher.as_raw_fd()))?.display(),
+        ));
         let owner_fd = watcher.as_raw_fd();
         let exit_fd = exit_writer.as_raw_fd();
         let image = ExecImage::new(
